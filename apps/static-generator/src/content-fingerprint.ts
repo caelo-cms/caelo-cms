@@ -132,10 +132,19 @@ const withoutSourceRegions = (bodyHtml: string): string => replaceSourceRegions(
  * {@link pluginRegionsDigest}, because the plugin-data build changes them
  * without a Publish live (epic #1893).
  */
-export function bodyContentDigests(bodyHtml: string, v1BodyHtml: string = bodyHtml): BodyDigests {
-  const v = visibleContents(withoutSourceRegions(bodyHtml));
-  const v1 =
-    v1BodyHtml === bodyHtml ? v.all : visibleContents(withoutSourceRegions(v1BodyHtml)).all;
+export function bodyContentDigests(
+  bodyHtml: string,
+  v1BodyHtml: string = bodyHtml,
+  /**
+   * False when the build knows the body holds no page-data region: it is
+   * read as it is (#1875: one pass less per page). Marker-shaped comments
+   * in it are comments, which show nothing either way.
+   */
+  regions = true,
+): BodyDigests {
+  const strip = regions ? withoutSourceRegions : (html: string) => html;
+  const v = visibleContents(strip(bodyHtml));
+  const v1 = v1BodyHtml === bodyHtml ? v.all : visibleContents(strip(v1BodyHtml)).all;
   return { current: sha256(v.withoutNavigation), v1: sha256(v1) };
 }
 

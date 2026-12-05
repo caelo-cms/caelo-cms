@@ -1151,7 +1151,7 @@ async function buildSite(
   // #1900 — a body's digests. Fingerprint version 1 saw `{{page.updated_at}}`
   // as the page row's date, so a body that shows one is read that way once
   // more for it: a page whose live row is of version 1 stays unchanged.
-  const bodyDigestsOf = (body: string): BodyDigests =>
+  const bodyDigestsOf = (body: string, regionsShown: boolean): BodyDigests =>
     bodyContentDigests(
       body,
       hasPageUpdatedToken(body)
@@ -1168,6 +1168,7 @@ async function buildSite(
             formatDate,
           )
         : body,
+      regionsShown,
     );
   // #1307 — the list-resolve overlays, asked per batch for what its pages
   // can show (never the whole site at once); none asked without variants
@@ -1543,15 +1544,22 @@ async function buildSite(
           chrome: { renders: chromeRenders, variant: chromeVariant(page.page_id) },
           ...(reads ? { reads } : {}),
         });
-        // Epic #1893 — no marker but the build's own: neutralise, then put the regions in.
-        const finish = (html: string): string =>
-          pageRegions ? pageRegions.apply(html) : neutraliseSourceMarkers(html);
+        // Epic #1893 — no marker but the build's own: neutralise, then put
+        // the regions in. `contentHtml` feeds only the body digests, which
+        // read no comment: it needs the regions where the page has any.
+        const regionsShown = pageRegions?.rendered() === true;
         return {
           composed: {
             ...composed,
-            html: finish(composed.html),
-            contentHtml: finish(composed.contentHtml),
+            html: pageRegions
+              ? pageRegions.apply(composed.html)
+              : neutraliseSourceMarkers(composed.html),
+            contentHtml:
+              pageRegions && regionsShown
+                ? pageRegions.apply(composed.contentHtml)
+                : composed.contentHtml,
           },
+          regionsShown,
           lists,
           linkResolver,
         };
@@ -1571,7 +1579,7 @@ async function buildSite(
 
     const seenTargets = new Set<string>();
     const seenCrossVariant = new Set<string>();
-    renders.forEach(({ composed, lists, linkResolver }, index) => {
+    renders.forEach(({ composed, regionsShown, lists, linkResolver }, index) => {
       const n = index + 1;
       listOverlays?.noteIssues(lists.overlayIssues());
       pages.push({
@@ -1582,7 +1590,9 @@ async function buildSite(
         ...(pageOutput && n === 1 ? { composed: composedRefs(blocks, layoutBlocks) } : {}),
         // What the page itself shows, without the layout's chrome: page 1
         // stands for the page in the live record (docs/dev/search-engine-feed.md).
-        bodyDigests: n === 1 ? bodyDigestsOf(stripContentInstances(composed.contentHtml)) : null,
+        bodyDigests:
+          n === 1 ? bodyDigestsOf(stripContentInstances(composed.contentHtml), regionsShown) : null,
+        hasSourceRegions: regionsShown,
         relPath:
           n === 1
             ? outputPathOf(page)
@@ -2668,6 +2678,8 @@ interface BuiltPage {
   relPath: string;
   /** The digests of what the page's own body shows (page 1 only; see SeoPagesContext). */
   bodyDigests: BodyDigests | null;
+  /** Epic #1893 — whether the page carries a page-data region (SeoPagesContext). */
+  hasSourceRegions?: boolean;
   /** #1142 — the trail the page's breadcrumbs showed, for the BreadcrumbList JSON-LD. */
   breadcrumbTrail: readonly string[] | null;
   /** #1759 — the pages its page queries showed, for an overview's ItemList. */

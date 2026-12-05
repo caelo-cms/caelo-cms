@@ -77,6 +77,8 @@ export interface PageRegions {
   readonly recorders: (name: string) => SourceRegionRecorder | null;
   /** Neutralise marker-shaped comments, then put the real regions in. */
   apply(html: string): string;
+  /** Whether the page's render made a region so far. */
+  rendered(): boolean;
 }
 
 /** Every region of one build, collected while its pages render. */
@@ -170,6 +172,7 @@ export class PageDataRegions {
         for (const [key, region] of standIns) out = out.split(key).join(region);
         return out;
       },
+      rendered: () => standIns.size > 0,
     };
   }
 
