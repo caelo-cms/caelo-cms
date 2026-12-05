@@ -32,9 +32,9 @@ export type { PlanReason, StagePlan } from "./build-record/plan.js";
 export { loadChanges, stageConsumerName } from "./build-record/record-io.js";
 export { SiteFiles } from "./build-record/site-files.js";
 export { RENDER_EPOCH } from "./build-record/site-key.js";
-export { withChunkTransactions } from "./chunk-transactions.js";
 // #1875 D2 — the check verdicts a build leaves, stored after its transaction.
 export { storeVerdicts, type VerdictWrites } from "./check-verdicts.js";
+export { withChunkTransactions } from "./chunk-transactions.js";
 // docs/dev/search-engine-feed.md — what a build changes live per page.
 export {
   type BodyDigests,
