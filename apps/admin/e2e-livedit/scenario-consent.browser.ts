@@ -183,9 +183,9 @@ test("bau mir einen Cookie-Banner — categories as data, hooks wired, runtime o
       html,
     );
   expect(previewData, "consent-manager build data in the preview").not.toBeNull();
-  expect(
-    (JSON.parse(previewData?.[1] ?? "{}") as { recordEndpoint?: string }).recordEndpoint,
-  ).toBe("/api/plugin/consent-manager/record_consent");
+  expect((JSON.parse(previewData?.[1] ?? "{}") as { recordEndpoint?: string }).recordEndpoint).toBe(
+    "/api/plugin/consent-manager/record_consent",
+  );
 
   // The property the layout placement exists for: the banner is on
   // EVERY page, including one the AI never looked at. Bound to the page
