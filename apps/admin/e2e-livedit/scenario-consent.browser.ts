@@ -175,7 +175,17 @@ test("bau mir einen Cookie-Banner — categories as data, hooks wired, runtime o
   // The plugin's runtime reached the page (#449) — inlined in preview,
   // linked on deploy.
   expect(html).toContain("caelo-consent-ask");
-  expect(html).toContain("/api/plugin/consent-manager/record_consent");
+  // The endpoint reaches the runtime as build data. The data block's JSON
+  // escapes `/` (#1929, so it stays inert wherever it lands), so read the
+  // block's value instead of searching the page's text for the path.
+  const previewData =
+    /<script type="application\/json" data-caelo-plugin-data="consent-manager">([^<]*)<\/script>/.exec(
+      html,
+    );
+  expect(previewData, "consent-manager build data in the preview").not.toBeNull();
+  expect(
+    (JSON.parse(previewData?.[1] ?? "{}") as { recordEndpoint?: string }).recordEndpoint,
+  ).toBe("/api/plugin/consent-manager/record_consent");
 
   // The property the layout placement exists for: the banner is on
   // EVERY page, including one the AI never looked at. Bound to the page
