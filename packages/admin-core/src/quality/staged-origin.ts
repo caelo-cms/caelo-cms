@@ -376,8 +376,10 @@ export async function serveStagedBuild(
     handle(req, res).catch((e: unknown) => {
       // The detail (a file system error names the server's paths) goes to
       // the log; the answer only says the origin failed, not a page missing.
+      // One line per failure: no line break of the request reaches the log.
+      const line = (v: string) => v.replace(/[\r\n]+/g, " ");
       console.error(
-        `[staged-origin] ${req.method ?? "?"} ${req.url ?? "?"} failed: ${e instanceof Error ? e.message : String(e)}`,
+        `[staged-origin] ${line(req.method ?? "?")} ${line(req.url ?? "?")} failed: ${line(e instanceof Error ? e.message : String(e))}`,
       );
       if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("staged origin error: the file could not be read (the audit's log names the cause)");
