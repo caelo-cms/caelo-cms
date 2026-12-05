@@ -29,6 +29,7 @@
     TableHeader,
     TableRow,
   } from "#lib/components/ui/table/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
   // #968/#1636 — token access is for those who may mint tokens (everyone who
@@ -288,7 +289,7 @@
                         <form method="post" action="?/revoke" use:confirmSubmit={{ title: `Revoke token ${t.displayName}?`, description: "Every agent using this token loses access immediately. A revoked token cannot be restored.", confirmLabel: "Revoke token" }}>
                           <input type="hidden" name="_csrf" value={data.csrfToken} />
                           <input type="hidden" name="id" value={t.id} />
-                          <Button type="submit" variant="destructive" size="sm">Revoke</Button>
+                          <Button type="submit" disabled={untilHydrated()} variant="destructive" size="sm">Revoke</Button>
                         </form>
                       {/if}
                     </TableCell>

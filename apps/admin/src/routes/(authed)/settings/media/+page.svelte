@@ -21,6 +21,7 @@
   } from "#lib/components/ui/card/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 
@@ -56,6 +57,7 @@
         <div class="flex items-center gap-2">
           <input
             type="checkbox"
+            disabled={untilHydrated()}
             id="enabled-input"
             checked={enabled}
             onchange={(e) => (enabled = (e.currentTarget as HTMLInputElement).checked)}

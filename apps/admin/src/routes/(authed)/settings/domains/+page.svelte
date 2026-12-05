@@ -21,6 +21,7 @@
     TableHeader,
     TableRow,
   } from "#lib/components/ui/table/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
   let kind = $state<"admin" | "public">("public");
@@ -137,7 +138,7 @@
         </label>
         <label class="grid gap-1 text-sm">
           <span>Kind</span>
-          <select bind:value={kind} name="kind" class="rounded border px-3 py-2 text-sm">
+          <select disabled={untilHydrated()} bind:value={kind} name="kind" class="rounded border px-3 py-2 text-sm">
             <option value="public">Public site</option>
             <option value="admin">Admin app</option>
           </select>
@@ -195,7 +196,7 @@
                     </form>
                     <form method="post" action="?/remove" use:enhance use:confirmSubmit={{ title: `Remove ${d.hostname}?`, description: "The site stops being served on this domain.", confirmLabel: "Remove domain" }}>
                       <input type="hidden" name="domainId" value={d.id} />
-                      <Button type="submit" size="sm" variant="destructive"><Trash2 class="size-3" /></Button>
+                      <Button type="submit" disabled={untilHydrated()} size="sm" variant="destructive"><Trash2 class="size-3" /></Button>
                     </form>
                   </div>
                 </TableCell>

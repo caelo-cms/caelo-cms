@@ -29,6 +29,7 @@
     Trash2,
   } from "lucide-svelte";
   import { type DndEvent, dndzone, TRIGGERS } from "svelte-dnd-action";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { entrySummary } from "#lib/lists/field-form.js";
   import {
     addableKinds,
@@ -126,6 +127,7 @@
         {/if}
         <button
           type="button"
+          disabled={untilHydrated()}
           class="min-w-0 flex-1 truncate text-left"
           data-testid="entry-select"
           onclick={() => onselect(it.id)}
@@ -140,21 +142,23 @@
         </button>
         {#if !readOnly}
           <div class="flex items-center opacity-70 group-hover:opacity-100">
-            <button type="button" class="rounded p-1 hover:bg-accent" aria-label="Move up" onclick={() => onaction("up", it.id)}><ArrowUp class="size-3.5" /></button>
-            <button type="button" class="rounded p-1 hover:bg-accent" aria-label="Move down" onclick={() => onaction("down", it.id)}><ArrowDown class="size-3.5" /></button>
-            <button type="button" class="rounded p-1 hover:bg-accent" aria-label="Nest under the entry above" onclick={() => onaction("indent", it.id)}><ArrowRight class="size-3.5" /></button>
+            <button type="button" disabled={untilHydrated()} class="rounded p-1 hover:bg-accent" aria-label="Move up" onclick={() => onaction("up", it.id)}><ArrowUp class="size-3.5" /></button>
+            <button type="button" disabled={untilHydrated()} class="rounded p-1 hover:bg-accent" aria-label="Move down" onclick={() => onaction("down", it.id)}><ArrowDown class="size-3.5" /></button>
+            <button type="button" disabled={untilHydrated()} class="rounded p-1 hover:bg-accent" aria-label="Nest under the entry above" onclick={() => onaction("indent", it.id)}><ArrowRight class="size-3.5" /></button>
             {#if depth > 1}
-              <button type="button" class="rounded p-1 hover:bg-accent" aria-label="Move out one level" onclick={() => onaction("outdent", it.id)}><ArrowLeft class="size-3.5" /></button>
+              <button type="button" disabled={untilHydrated()} class="rounded p-1 hover:bg-accent" aria-label="Move out one level" onclick={() => onaction("outdent", it.id)}><ArrowLeft class="size-3.5" /></button>
             {/if}
             {#if addable.length === 1}
               <button
                 type="button"
+                disabled={untilHydrated()}
                 class="rounded p-1 hover:bg-accent"
                 aria-label={`Add ${nodeLabel(def, addable[0] ?? "")} inside`}
                 onclick={() => onadd(it.id, addable[0] ?? "")}><Plus class="size-3.5" /></button
               >
             {:else if addable.length > 1}
               <select
+                disabled={untilHydrated()}
                 class="h-6 rounded border bg-transparent px-1 text-xs"
                 aria-label="Add inside"
                 onchange={(e) => {
@@ -167,7 +171,7 @@
                 {#each addable as k (k)}<option value={k}>{nodeLabel(def, k)}</option>{/each}
               </select>
             {/if}
-            <button type="button" class="rounded p-1 text-destructive hover:bg-accent" aria-label="Remove entry" onclick={() => onaction("remove", it.id)}><Trash2 class="size-3.5" /></button>
+            <button type="button" disabled={untilHydrated()} class="rounded p-1 text-destructive hover:bg-accent" aria-label="Remove entry" onclick={() => onaction("remove", it.id)}><Trash2 class="size-3.5" /></button>
           </div>
         {/if}
       </div>

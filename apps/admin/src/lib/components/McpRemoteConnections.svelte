@@ -29,6 +29,7 @@
     TableHeader,
     TableRow,
   } from "#lib/components/ui/table/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let {
     connections,
@@ -139,7 +140,7 @@
               >
                 <input type="hidden" name="_csrf" value={csrfToken} />
                 <input type="hidden" name="actorId" value={p.actorId} />
-                <Button type="submit" variant="destructive" size="sm">Block all apps</Button>
+                <Button type="submit" disabled={untilHydrated()} variant="destructive" size="sm">Block all apps</Button>
               </form>
             {/if}
           {/if}
@@ -256,7 +257,7 @@
                         >
                           <input type="hidden" name="_csrf" value={csrfToken} />
                           <input type="hidden" name="id" value={c.id} />
-                          <Button type="submit" variant="destructive" size="sm">Revoke</Button>
+                          <Button type="submit" disabled={untilHydrated()} variant="destructive" size="sm">Revoke</Button>
                         </form>
                       {/if}
                     {/if}

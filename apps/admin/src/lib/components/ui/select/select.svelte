@@ -10,13 +10,23 @@
    * One source of truth for the select styling — every previous
    * `<select class="flex h-9 w-full rounded-md ...">` in the admin
    * routes pulls from this component.
+   *
+   * Disabled until the page is hydrated (#1950) when it needs JavaScript:
+   * without a `name`, no form posts it, so it only works through its
+   * handler or binding; and with a `value`, Svelte sets the selection from
+   * that value when it hydrates, which undoes an option picked before. Only
+   * an uncontrolled, named select keeps working in its form without
+   * JavaScript.
    */
 
   import type { HTMLSelectAttributes } from "svelte/elements";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { cn } from "#lib/utils.js";
 
   type Props = HTMLSelectAttributes & { class?: string };
-  let { class: className, value = $bindable(), children, ...rest }: Props = $props();
+  let { class: className, value = $bindable(), children, name, disabled, ...rest }: Props = $props();
+
+  const off = $derived(name && value === undefined ? disabled : untilHydrated(disabled));
 </script>
 
 <select
@@ -25,6 +35,8 @@
     className,
   )}
   bind:value
+  {name}
+  disabled={off}
   {...rest}
 >
   {@render children?.()}

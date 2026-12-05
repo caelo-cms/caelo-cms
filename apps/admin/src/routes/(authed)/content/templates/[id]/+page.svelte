@@ -13,6 +13,7 @@
   import { Input } from "#lib/components/ui/input/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
   import { Textarea } from "#lib/components/ui/textarea/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
   const template = data.template as {
@@ -121,7 +122,7 @@
       <CardContent>
         <form method="post" action="?/delete" use:confirmSubmit={{ title: `Delete template ${template.slug}?`, description: "Pages using this template can no longer be built from it.", confirmLabel: "Delete template" }}>
           <input type="hidden" name="_csrf" value={data.csrfToken} />
-          <Button type="submit" variant="destructive">Soft-delete this template</Button>
+          <Button type="submit" disabled={untilHydrated()} variant="destructive">Soft-delete this template</Button>
         </form>
       </CardContent>
     </Card>

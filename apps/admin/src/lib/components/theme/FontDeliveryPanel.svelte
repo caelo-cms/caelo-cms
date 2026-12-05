@@ -13,6 +13,7 @@
   import { Button } from "#lib/components/ui/button/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import type { FontDeliveryReport } from "./font-delivery-report.js";
 
   interface Props {
@@ -108,6 +109,7 @@
               <div class="grid gap-1">
                 <Label for={`mode-${key}`} class="text-xs">{AXIS_NAMES[tag] ?? tag} ({axis.min}–{axis.max})</Label>
                 <select
+                  disabled={untilHydrated()}
                   id={`mode-${key}`}
                   name={`mode_${tag}`}
                   class="rounded border bg-background p-2 text-xs"

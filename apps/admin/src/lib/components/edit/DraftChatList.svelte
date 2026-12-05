@@ -18,6 +18,7 @@
   import { enhance, type SubmitFunction } from "$app/forms";
   import { Badge } from "#lib/components/ui/badge/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { cn } from "#lib/utils.js";
   import {
     changeCount,
@@ -157,6 +158,7 @@
             {#if chat.summary.rows.length > 0}
               <button
                 type="button"
+                disabled={untilHydrated()}
                 class="text-link underline-offset-2 hover:underline"
                 aria-expanded={open}
                 onclick={() => toggleDetails(chat.chatSessionId)}
@@ -166,9 +168,11 @@
               </button>
             {/if}
             {#if discardFormId}
+              <!-- Its form asks before it posts: wait for the dialog (#1950). -->
               <Button
                 type="submit"
                 form={discardFormId(chat.chatSessionId)}
+                disabled={untilHydrated()}
                 size="sm"
                 variant="ghost"
                 class="ml-auto h-7 px-2 text-red-700 dark:text-red-300"

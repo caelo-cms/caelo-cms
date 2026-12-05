@@ -13,6 +13,7 @@
     CardTitle,
   } from "#lib/components/ui/card/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
   const access = $derived(data.access);
@@ -185,7 +186,7 @@
             <form method="post" action="?/rotate" use:enhance use:confirmSubmit={{ title: `${label}?`, description: "Everyone using the current value, including crawlers, loses access to staging until they get the new one.", confirmLabel: "Rotate" }}>
               <input type="hidden" name="_csrf" value={data.csrfToken} />
               <input type="hidden" name="which" value={which} />
-              <Button type="submit" variant="destructive">{label}</Button>
+              <Button type="submit" disabled={untilHydrated()} variant="destructive">{label}</Button>
             </form>
           {/each}
         </div>

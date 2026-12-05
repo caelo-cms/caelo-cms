@@ -14,6 +14,7 @@
   } from "#lib/components/ui/card/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
   /** #970 — the user whose "Change email" field is open. */
@@ -208,7 +209,7 @@
                 <form method="post" action="?/delete" use:enhance={whileSyncing(false)} use:confirmSubmit={{ title: `Delete user ${user.email}?`, description: "They lose access to the admin immediately.", confirmLabel: "Delete user" }}>
                   <input type="hidden" name="_csrf" value={data.csrfToken} />
                   <input type="hidden" name="userId" value={user.id} />
-                  <Button type="submit" size="sm" variant="destructive" disabled={syncing}>Delete</Button>
+                  <Button type="submit" size="sm" variant="destructive" disabled={untilHydrated(syncing)}>Delete</Button>
                 </form>
               {/if}
             </div>
@@ -228,7 +229,7 @@
                   placeholder="min 10 chars"
                 />
               </div>
-              <Button type="submit" size="sm" variant="outline">Reset password</Button>
+              <Button type="submit" disabled={untilHydrated()} size="sm" variant="outline">Reset password</Button>
             </form>
           </li>
         {/each}

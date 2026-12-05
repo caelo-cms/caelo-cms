@@ -21,6 +21,7 @@
     TableHeader,
     TableRow,
   } from "#lib/components/ui/table/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
   let maxBodyBytes = $state(data.settings.maxBodyBytes);
@@ -77,7 +78,7 @@
         </label>
         <label class="grid gap-1 text-sm">
           <span>Captcha provider</span>
-          <select bind:value={captchaProvider} name="captchaProvider" class="rounded border px-3 py-2 text-sm">
+          <select disabled={untilHydrated()} bind:value={captchaProvider} name="captchaProvider" class="rounded border px-3 py-2 text-sm">
             <option value="off">Off (visitors not challenged)</option>
             <option value="pow">PoW (default — zero-config)</option>
             <option value="turnstile" disabled>Cloudflare Turnstile (P15)</option>
@@ -105,7 +106,7 @@
     </CardHeader>
     <CardContent>
       <form method="post" action="?/rotateSecret" use:enhance use:confirmSubmit={{ title: "Rotate the cookie secret?", description: "Every visitor is signed out and has to log in again.", confirmLabel: "Rotate secret" }}>
-        <Button type="submit" variant="destructive">Rotate cookie secret</Button>
+        <Button type="submit" disabled={untilHydrated()} variant="destructive">Rotate cookie secret</Button>
       </form>
     </CardContent>
   </Card>

@@ -11,6 +11,7 @@
     CardTitle,
   } from "#lib/components/ui/card/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
   // P16 hardening — preview text lives in component-local state only;
@@ -107,6 +108,7 @@
     <CardContent>
       <button
         type="button"
+        disabled={untilHydrated()}
         class="border-input bg-background hover:bg-accent inline-flex h-9 items-center justify-center rounded-md border px-4 text-sm font-medium"
         onclick={async () => {
           const r = await fetch("/settings/ai/telemetry/preview", { method: "POST" });

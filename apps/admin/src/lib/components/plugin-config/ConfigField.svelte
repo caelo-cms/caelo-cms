@@ -14,6 +14,7 @@
   import { Label } from "#lib/components/ui/label/index.js";
   import { Select } from "#lib/components/ui/select/index.js";
   import { Textarea } from "#lib/components/ui/textarea/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import PageRefPicker from "./PageRefPicker.svelte";
 
   interface Spec {
@@ -84,7 +85,7 @@
 
   {#snippet scalar(s: Spec, v: unknown, inputId: string, set: (x: unknown) => void)}
     {#if s.type === "bool"}
-      <input id={inputId} type="checkbox" class="size-4" checked={v === true} onchange={(e) => set((e.currentTarget as HTMLInputElement).checked)} />
+      <input id={inputId} type="checkbox" disabled={untilHydrated()} class="size-4" checked={v === true} onchange={(e) => set((e.currentTarget as HTMLInputElement).checked)} />
     {:else if s.type === "int" || s.type === "number"}
       <Input id={inputId} type="number" class="max-w-40" min={s.min} max={s.max} step={s.type === "int" ? 1 : "any"} value={v === null || v === undefined ? "" : String(v)} oninput={(e) => set(scalarFromInput(s, (e.currentTarget as HTMLInputElement).value))} />
     {:else if s.type === "enum"}

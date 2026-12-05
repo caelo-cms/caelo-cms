@@ -7,8 +7,14 @@
   import SubmitLoadingObserver from "#lib/components/SubmitLoadingObserver.svelte";
   import { Toaster } from "#lib/components/ui/sonner/index.js";
   import { CSRF_DEPENDENCY, fetchFreshCsrfToken, keepCsrfTokenFresh } from "#lib/csrf-refresh.js";
+  import { markHydrated } from "#lib/hydration.svelte.js";
   import { fullLoad } from "#lib/version-skew.js";
+  import { onMount } from "svelte";
   let { children, data } = $props();
+
+  // The page's controls that only work with JavaScript render disabled until
+  // here (#1950, `lib/hydration.svelte.ts`).
+  onMount(markHydrated);
 
   // #1656 — once a newer release is deployed, this tab's components may not
   // read the server's page data any more: load the target fully instead.

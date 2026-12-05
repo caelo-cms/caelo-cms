@@ -12,6 +12,7 @@
     CardHeader,
     CardTitle,
   } from "#lib/components/ui/card/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { cn } from "#lib/utils.js";
   import type { BugForwarding, BugReport } from "./+page.server";
 
@@ -243,6 +244,7 @@
         <tbody>
           {#each reports as r (r.id)}
             <tr
+              aria-disabled={untilHydrated()}
               class="cursor-pointer border-b last:border-0 hover:bg-muted/30 focus-visible:bg-muted/40 focus-visible:outline-none"
               role="button"
               tabindex="0"
