@@ -37,7 +37,7 @@
     updateItem,
   } from "#lib/lists/tree.js";
   import { usageSummary } from "#lib/lists/usage.js";
-  import { untrack } from "svelte";
+  import { onMount, untrack } from "svelte";
 
   let { data, form } = $props();
 
@@ -56,6 +56,14 @@
   let purpose = $state(untrack(() => data.list.purpose));
   let loadedVersion = $state(untrack(() => data.list.version));
   let dirty = $state(false);
+  // The tree's buttons only work once the page is hydrated. The server
+  // renders them disabled until then, so a click in that window is visibly
+  // refused instead of lost (the same rule as the chat composer's
+  // `hydrated`).
+  let hydrated = $state(false);
+  onMount(() => {
+    hydrated = true;
+  });
   let selectedId = $state<string | null>(null);
   let notice = $state<string | null>(null);
   $effect(() => {
@@ -177,30 +185,32 @@
       {#if tree.length === 0}
         <p class="text-sm text-muted-foreground">No entries yet.</p>
       {/if}
-      <ListTreeLevel
-        {def}
-        {tree}
-        items={tree}
-        parentId={null}
-        depth={1}
-        {selectedId}
-        {readOnly}
-        {dragging}
-        onselect={(id) => (selectedId = id)}
-        {onlevel}
-        {ondragstart}
-        {onaction}
-        {onadd}
-      />
-      {#if rootKinds.length > 0}
-        <div class="flex flex-wrap gap-2">
-          {#each rootKinds as k (k)}
-            <Button type="button" variant="outline" size="sm" onclick={() => onadd(null, k)}
-              >Add {nodeLabel(def, k).toLowerCase()}</Button
-            >
-          {/each}
-        </div>
-      {/if}
+      <fieldset class="min-w-0 space-y-3" disabled={!hydrated}>
+        <ListTreeLevel
+          {def}
+          {tree}
+          items={tree}
+          parentId={null}
+          depth={1}
+          {selectedId}
+          {readOnly}
+          {dragging}
+          onselect={(id) => (selectedId = id)}
+          {onlevel}
+          {ondragstart}
+          {onaction}
+          {onadd}
+        />
+        {#if rootKinds.length > 0}
+          <div class="flex flex-wrap gap-2">
+            {#each rootKinds as k (k)}
+              <Button type="button" variant="outline" size="sm" onclick={() => onadd(null, k)}
+                >Add {nodeLabel(def, k).toLowerCase()}</Button
+              >
+            {/each}
+          </div>
+        {/if}
+      </fieldset>
     </CardContent>
   </Card>
 

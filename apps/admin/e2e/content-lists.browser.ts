@@ -240,8 +240,24 @@ async function save(page: Page, testId: string): Promise<void> {
   expect(response.ok(), await response.text()).toBe(true);
 }
 
-test("edit a menu: add, nest, reorder, save", async ({ page }) => {
+test("edit a menu: add, nest, reorder, save", async ({ page, browser }) => {
   await login(page, "dev-owner@example.com", "dev owner password");
+
+  // Until the page is hydrated the tree's buttons do nothing, so the server
+  // renders them disabled: a click waits for them instead of being lost (on
+  // a busy machine "Add menu entry" was clicked before hydration and the
+  // entry form never came).
+  const serverOnly = await browser.newContext({
+    javaScriptEnabled: false,
+    storageState: await page.context().storageState(),
+  });
+  const unhydrated = await serverOnly.newPage();
+  await unhydrated.goto(`${BASE}/content/lists/${MENU}`);
+  await expect(
+    unhydrated.getByRole("button", { name: "Add menu entry", exact: true }),
+  ).toBeDisabled();
+  await serverOnly.close();
+
   await page.goto("/content/lists");
   await expect(page.getByRole("link", { name: "E2E main menu" })).toBeVisible();
   await page.getByRole("link", { name: "E2E main menu" }).click();
