@@ -49,19 +49,27 @@ import {
   type PageFetchError,
   type PageToFetch,
 } from "./fetch-pages.js";
+import { factsCodeIdentity } from "./page-facts-code.js";
 import { type FactsPart, joinFacts, partDigest, partRefs, splitFacts } from "./page-facts-parts.js";
 import type { CheckDeadline } from "./runner.js";
 
 /**
- * Raised when what a check's `facts` step takes of a page changes in a way
- * the release version does not show (development, CI): kept facts of an
- * older shape are then taken again. `page-facts-epoch.test.ts` fails until
- * it is raised with a recorded digest of the facts of a fixed corpus.
+ * The manual override: raised only when what a facts step takes changes in
+ * a way neither the release nor the digest of the facts code shows (a
+ * change in a package the facts code imports by name, between releases).
+ * Any change to the facts code itself is in the key already
+ * (page-facts-code.ts).
  */
 export const AUDIT_FACTS_EPOCH = 1;
 
-/** Kept facts are this Caelo's only: an update takes every page's facts again. */
-export const FACTS_VERSION = `${AUDIT_FACTS_EPOCH}/${CAELO_VERSION}`;
+/**
+ * What kept facts were taken with: the override, Caelo's release (an update
+ * takes every page's facts again) and the digest of the facts code as this
+ * process runs it (a change to a facts step off a release does too).
+ */
+export function factsVersion(): string {
+  return `${AUDIT_FACTS_EPOCH}/${CAELO_VERSION}/${factsCodeIdentity(import.meta.url)}`;
+}
 
 /** Kept pages each audit reads again and compares with the record. */
 export const FACTS_SAMPLE = 3;
@@ -177,11 +185,12 @@ export function factsKey(
   checkIds: readonly string[],
   page: Pick<PageToFetch, "path" | "url" | "notFoundPage">,
   hash: string,
+  version: string = factsVersion(),
 ): string {
   return createHash("sha256")
     .update(
       JSON.stringify([
-        FACTS_VERSION,
+        version,
         [...checkIds].sort(),
         hash,
         page.path,
@@ -245,6 +254,7 @@ export async function collectPageFacts(
   // The key names every check that takes facts, also one that could not
   // prepare: facts kept without its part never stand for a full set.
   const factCheckIds = checks.flatMap((c) => (c.facts ? [c.id] : [])).sort();
+  const version = factsVersion();
   const store = options.store;
 
   const shared = new Map<string, readonly string[]>();
@@ -262,7 +272,8 @@ export async function collectPageFacts(
   const corrupt: string[] = [];
   if (store !== null && prepared.size > 0 && prepared.size === factCheckIds.length) {
     for (const p of pages) {
-      if (p.outputHash !== null) expected.set(p.pageId, factsKey(factCheckIds, p, p.outputHash));
+      if (p.outputHash !== null)
+        expected.set(p.pageId, factsKey(factCheckIds, p, p.outputHash, version));
     }
     const asks = [...expected].map(([pageId, key]) => ({ pageId, key }));
     const records = new Map<string, KeptFacts>();
@@ -378,7 +389,7 @@ export async function collectPageFacts(
         ) {
           pending.push({
             pageId: page.pageId,
-            key: factsKey(factCheckIds, page, hash),
+            key: factsKey(factCheckIds, page, hash, version),
             deps: taken.deps,
             facts: split.record,
             parts: partRefs(split.record, shared),
@@ -489,9 +500,13 @@ function takeFacts(
   let failed = false;
   for (const [checkId, check] of prepared) {
     try {
-      facts[checkId] = check.extract(atFactsOrigin, (dep) => {
+      const taken = check.extract(atFactsOrigin, (dep) => {
         deps[`${checkId}/${dep}`] = check.digest(dep);
       });
+      // Kept facts come back through JSON: facts that JSON would change (a
+      // Set, an undefined field, NaN) would make kept and fresh differ.
+      assertPlainJson(taken, `the facts of check '${checkId}'`);
+      facts[checkId] = taken;
     } catch (e) {
       failed = true;
       const known = failures.get(checkId);
@@ -505,6 +520,42 @@ function takeFacts(
     }
   }
   return { facts, deps, failed };
+}
+
+/**
+ * Throws unless `value` is what JSON gives back unchanged: null, a boolean,
+ * a string, a finite number, a plain array, or a plain object without an
+ * undefined field. Exported for tests.
+ */
+export function assertPlainJson(value: unknown, where: string): void {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value))
+      throw new Error(`${where} hold ${value}, which JSON keeps as null`);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      if (!(i in value)) throw new Error(`${where} hold an array with a hole at ${i}`);
+      assertPlainJson(value[i], where);
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error(
+        `${where} hold a ${proto?.constructor?.name ?? "non-plain object"}, which JSON does not keep`,
+      );
+    }
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined)
+        throw new Error(`${where} hold an undefined field '${k}', which JSON drops`);
+      assertPlainJson(v, where);
+    }
+    return;
+  }
+  throw new Error(`${where} hold a ${typeof value}, which JSON does not keep`);
 }
 
 function mismatch(page: PageToCheck, hash: string): PageFetchError {
