@@ -15,6 +15,10 @@
  * that crosses a size writes every part anew under its new name (the old
  * parts leave the build with it); that is a few files, once.
  *
+ * The news and video sitemaps (#1761) are split the same way under their
+ * own stems (`sitemap-news-<b>.xml`), each part kept when its bytes are the
+ * last Stage's, and robots.txt lists their parts.
+ *
  * robots.txt names the index, as it named the sitemap before. Every reader
  * of the sitemap (the plugin-data build, the quality checks) reads the
  * index and its parts through {@link readWholeSitemap} or
@@ -55,12 +59,30 @@ export function sitemapPartUrlsOf(env: Readonly<Record<string, string | undefine
 }
 
 /** The part that holds a page's entries under a split. */
-export function sitemapPartOf(pageId: string, split: SitemapSplit): string {
-  if (split === 0) return "sitemap-pages.xml";
+export function sitemapPartOf(
+  pageId: string,
+  split: SitemapSplit,
+  stem: string = "sitemap-pages",
+): string {
+  if (split === 0) return `${stem}.xml`;
   const bucket = pageId.slice(0, split).toLowerCase();
   if (!/^[0-9a-f]+$/.test(bucket))
     throw new Error(`sitemap-index: page id "${pageId}" does not start with hex digits`);
-  return `sitemap-pages-${bucket}.xml`;
+  return `${stem}-${bucket}.xml`;
+}
+
+/**
+ * Every file a sitemap of `stem` can be written as, at any split: the
+ * whole one, its 16 parts and its 256 parts (a reader that lists the
+ * files a build carries asks for each).
+ */
+export function sitemapPartNames(stem: string): string[] {
+  const hex = [..."0123456789abcdef"];
+  return [
+    `${stem}.xml`,
+    ...hex.map((a) => `${stem}-${a}.xml`),
+    ...hex.flatMap((a) => hex.map((b) => `${stem}-${a}${b}.xml`)),
+  ];
 }
 
 /** True for a sitemap part's file name. */

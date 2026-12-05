@@ -139,6 +139,7 @@ export {
   patchIndexLastmod,
   readWholeSitemap,
   SITEMAP_INDEX_FILE,
+  SITEMAP_PART_URLS,
   sitemapPartFiles,
   sitemapPartIn,
 } from "./sitemap-index.js";

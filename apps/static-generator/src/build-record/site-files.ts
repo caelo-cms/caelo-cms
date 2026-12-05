@@ -100,7 +100,7 @@ export class SiteFiles {
       });
     }
     if (e.news || e.video) {
-      this.extra.add({
+      this.extra.add(pageId, {
         ...(e.news ? { news: e.news } : {}),
         ...(e.video ? { video: e.video } : {}),
       });

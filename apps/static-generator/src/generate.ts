@@ -2300,7 +2300,26 @@ async function buildSite(
   }
   // #1761 — the news and video sitemaps, listed in robots.txt below. Gated
   // with sitemap.xml: robots.txt lists them next to it.
-  const extraSitemapFiles = sitemapEmitted ? await extraSitemaps.write(writeBuildFile) : [];
+  const extraSitemapFiles: string[] = [];
+  if (sitemapEmitted) {
+    const base = plan?.kind === "incremental" ? buildPlan?.base : null;
+    const extra = await extraSitemaps.write(
+      async (file, xml) => {
+        if (servedPaths.has(file))
+          throw new BuildRefusal(
+            `static-generator: a page is published at /${file}, where a part of the site's sitemap belongs. Give the page another URL, then Stage again.`,
+          );
+        // A part the last Stage shipped with the same bytes is kept.
+        if (base && base.siteFiles[file] === fileHash(xml) && output.keep) {
+          await output.keep(file, base.runId);
+          servedPaths.add(file);
+        } else await writeBuildFile(file, xml);
+      },
+      { partUrls: sitemapPartUrlsOf(process.env), hash: fileHash },
+    );
+    Object.assign(sitemapHashes, extra.hashes);
+    extraSitemapFiles.push(...extra.files);
+  }
   fileCount += extraSitemapFiles.length;
   // docs/dev/search-engine-feed.md — what this build changes live, the feed
   // of the latest changes, and the IndexNow key file. The run that ships the
