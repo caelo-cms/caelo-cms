@@ -215,8 +215,12 @@ export const pluginMails = z
 /** Mail name → declaration. */
 export type PluginMails = z.infer<typeof pluginMails>;
 
-/** Every `{{…}}` in a template part, with what is inside (trimmed). */
-const PLACEHOLDER_RE = /\{\{(\{?)\s*([^{}]*?)\s*\}?\}\}/g;
+/**
+ * Every `{{…}}` in a template part, with what is inside (trimmed in code:
+ * a `\s*` on each side of a lazy name read a run of blanks in quadratic
+ * time).
+ */
+const PLACEHOLDER_RE = /\{\{(\{?)([^{}]*)\}?\}\}/g;
 
 /** The placeholder names a template uses (subject, text and HTML), and whether one is triple-braced. */
 export function mailPlaceholders(template: {
@@ -229,7 +233,7 @@ export function mailPlaceholders(template: {
   for (const part of [template.subject, ...template.text, template.html ?? ""]) {
     for (const m of part.matchAll(PLACEHOLDER_RE)) {
       if (m[1] === "{") raw = true;
-      names.push(m[2] ?? "");
+      names.push((m[2] ?? "").trim());
     }
   }
   return { names, raw };

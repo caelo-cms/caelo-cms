@@ -165,13 +165,11 @@ test("the stars wait for functional consent, then a click sends the vote", async
   await expect(parked).toHaveAttribute("data-caelo-consent", "functional");
   await expect(control).toBeHidden();
 
-  // What the consent provider does once the visitor allows functional cookies.
-  await page.evaluate(() => {
-    const p = document.querySelector('script[type="text/plain"][data-caelo-plugin="ratings"]');
-    const s = document.createElement("script");
-    s.src = p?.getAttribute("data-caelo-src") ?? "";
-    document.head.appendChild(s);
-  });
+  // What the consent provider does once the visitor allows functional cookies:
+  // load the parked script, a file of the ratings plugin on this site.
+  const parkedSrc = await parked.getAttribute("data-caelo-src");
+  expect(parkedSrc).toMatch(/^\/_caelo\/plugin\/ratings\/[\w./-]+\.js$/);
+  await page.addScriptTag({ url: new URL(parkedSrc as string, origin).toString() });
   await expect(control).toBeVisible();
 
   await page.route("**/api/plugin/ratings/submit", async (route) => {

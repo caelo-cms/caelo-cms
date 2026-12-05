@@ -43,6 +43,7 @@ import {
   type PluginTables,
 } from "@caelo-cms/plugin-sdk";
 import { checkMailHtml } from "@caelo-cms/shared/mail-html";
+import { Parser } from "htmlparser2";
 
 /** The placeholder a frame puts the mail body at, exactly once. */
 export const MAIL_FRAME_CONTENT_PLACEHOLDER = "content";
@@ -192,8 +193,13 @@ interface Filled {
   readonly text: string;
 }
 
+/**
+ * Fill every `{{name}}` of `part`. The pattern reads what is between the
+ * braces as one run and trims it in code: a `\s*` on each side of a lazy
+ * name read a run of blanks in quadratic time.
+ */
 function substitute(part: string, fill: (name: string) => string): string {
-  return part.replace(/\{\{\s*([^{}]*?)\s*\}\}/g, (_, name: string) => fill(name));
+  return part.replace(/\{\{([^{}]*)\}\}/g, (_, name: string) => fill(name.trim()));
 }
 
 function visitorInputBlock(values: MailRenderValues): Filled {
@@ -266,18 +272,46 @@ function fillOf(
   return `unknown placeholder {{${name}}}`;
 }
 
-/** A readable text version of approved HTML (a campaign's body slot). */
+/** Elements whose end starts a new line in the text version. */
+const TEXT_BLOCKS: ReadonlySet<string> = new Set([
+  "p",
+  "div",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "li",
+  "tr",
+]);
+
+/**
+ * A readable text version of approved HTML (a campaign's body slot): its
+ * text, read by an HTML parser (entities decoded, markup dropped), with a
+ * line break at each `<br>` and at the end of each block. The result is
+ * the mail's text/plain part, never HTML.
+ */
 function htmlToText(html: string): string {
-  return html
-    .replace(/<\s*br\s*\/?>/gi, "\n")
-    .replace(/<\/\s*(p|div|h[1-6]|li|tr)\s*>/gi, "\n")
-    .replace(/<[^>]*>/g, "")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&amp;/g, "&")
+  let out = "";
+  const parser = new Parser(
+    {
+      ontext: (text) => {
+        out += text;
+      },
+      onopentag: (name) => {
+        if (name === "br") out += "\n";
+      },
+      onclosetag: (name) => {
+        if (TEXT_BLOCKS.has(name)) out += "\n";
+      },
+    },
+    { decodeEntities: true },
+  );
+  parser.write(html);
+  parser.end();
+  return out
+    .replaceAll("\u00a0", " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }

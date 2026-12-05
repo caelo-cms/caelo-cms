@@ -190,6 +190,34 @@ describe("renderMail", () => {
     expect(bad.ok).toBe(false);
   });
 
+  it("fills placeholders in linear time, and a campaign's text part reads its HTML as text (CodeQL)", () => {
+    const t0 = performance.now();
+    const slow = renderMail(
+      input({ template: { subject: `{{{{${"\t".repeat(100_000)}`, text: ["x"] } }),
+    );
+    expect(performance.now() - t0).toBeLessThan(1_000);
+    // An unclosed placeholder is text: the mail renders it as written.
+    expect(slow.ok && slow.subject.startsWith("{{{{")).toBe(true);
+    const campaign = pluginMailDecl.parse({
+      description: "A campaign.",
+      on: { send: true },
+      to: { recipient: true },
+      values: { body: { label: "Body", maxLength: 1000, html: true } },
+      template: { subject: "News", text: ["{{values.body}}"], html: "{{values.body}}" },
+    }) as PluginMailDecl;
+    const base = input({ mail: campaign, template: campaign.template });
+    const r = renderMail({
+      ...base,
+      values: {
+        ...base.values,
+        row: null,
+        slots: { body: "<p>Fish &amp; chips&nbsp;now</p><p>a<br>b &lt;3</p>" },
+      },
+    });
+    if (!r.ok) throw new Error(r.problems.join("; "));
+    expect(r.text).toContain("Fish & chips now\na\nb <3");
+  });
+
   it("refuses a site without an http(s) address or without a name", () => {
     const r = renderMail(input({ values: { ...input().values, site: { ...site, url: "" } } }));
     expect(r.ok).toBe(false);

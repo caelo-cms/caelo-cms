@@ -200,6 +200,17 @@ describe("mailPlaceholders", () => {
   });
 });
 
+describe("mailPlaceholders reads in linear time (CodeQL js/polynomial-redos)", () => {
+  it("reads an open placeholder followed by a long run of blanks quickly, and trims names", () => {
+    const t0 = performance.now();
+    mailPlaceholders({ subject: `{{{{${"\t".repeat(100_000)}`, text: [] });
+    expect(performance.now() - t0).toBeLessThan(1_000);
+    expect(mailPlaceholders({ subject: "{{  site.name\t}}", text: [] }).names).toEqual([
+      "site.name",
+    ]);
+  });
+});
+
 describe("checkMails", () => {
   it("needs requires: [email] and the email capability", () => {
     const out = problems({ receipt }, { requires: [], requestedCapabilities: [] });
