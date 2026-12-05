@@ -13,6 +13,7 @@ import { findingSchema } from "../findings.js";
 import {
   createLinksCheck,
   LINKS_CHECK_ID,
+  LinkWalk,
   linkFindings,
   MAX_PROBES,
   type ReportedDraftLink,
@@ -132,6 +133,40 @@ const rules = (fs: { ruleId: string; pageId?: string }[], pageId?: string) =>
   fs.filter((f) => pageId === undefined || f.pageId === pageId).map((f) => f.ruleId);
 
 describe("links/broken-internal", () => {
+  it("#1885 review — `http:foo` is relative to each page: the first page's resolution never stands for another's", async () => {
+    // On the homepage it is /team (served); on /about/ it is /about/team.
+    const home = page(1, "/", mod(TEXT, '<a href="http:team">Team</a>'));
+    const about = page(2, "/about", mod(TEXT, '<a href="http:team">Team</a>'));
+    const { findings } = await findingsOf([home, about, TEAM]);
+    const broken = findings.filter((f) => f.ruleId === "links/broken-internal");
+    expect(broken.map((f) => f.pageId)).toEqual([about.pageId]);
+    expect(broken[0]?.message).toContain("nothing is served at /about/team");
+  });
+
+  it("#1885 review — only links rooted at `/` or absolute are kept resolved across pages", async () => {
+    const toc = Array.from({ length: 20 }, (_, i) => `<a href="#s${i}">${i}</a>`).join("");
+    const pages = Array.from({ length: 30 }, (_, i) =>
+      page(10 + i, `/p${i}`, mod(TEXT, `${toc}<a href="sibling">s</a><a href="/team">t</a>`)),
+    );
+    const check = createLinksCheck({
+      modules: async () => INPUT.modules,
+      layouts: async () => INPUT.layouts,
+      redirects: async () => [],
+      siteUrls: async () => INPUT.siteUrls,
+      reportedDraftLinks: async () => [],
+      neverLivePageIds: async () => new Set<string>(),
+    });
+    const walk = new LinkWalk(await auditPagesOf([check], pages), new Set(["127.0.0.1:4100"]));
+    let visits = 0;
+    walk.each(() => {
+      visits += 1;
+    });
+    // Per page: the menu's two links, "sibling" and "/team"; no anchor.
+    expect(visits).toBe(30 * 4);
+    // "/", "/about/" and "/team" once each; neither the anchors nor "sibling".
+    expect(walk.cached).toBe(3);
+  });
+
   it("a link to a path nothing serves is an error naming the page, the href and the fix", async () => {
     const about = page(2, "/about", mod(TEXT, '<p>See <a href="/pricng">pricing</a>.</p>'));
     const { findings } = await findingsOf([HOME, about, TEAM]);

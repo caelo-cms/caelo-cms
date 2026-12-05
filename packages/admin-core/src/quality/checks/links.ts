@@ -321,16 +321,21 @@ async function linkFindingsOf(
 /** A link of a page's facts with how often the page carries it. */
 type CountedLink = ExtractedLink & { readonly n?: number };
 
-/** A link that cannot be judged without the page URL it is resolved against. */
-const ROOTED = /^(?:\/|[a-zA-Z][a-zA-Z0-9+.-]*:)/;
+/**
+ * A link that resolves the same against every page of an origin: rooted at
+ * `/` (a `//host` one included) or absolute (`scheme://`). Not `http:foo`:
+ * with the base's scheme it is relative to the page's own path.
+ */
+const ROOTED = /^(?:\/|[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)/;
 
 /**
- * #1885 — every same-site link of every page, in page and document order,
- * resolved once per distinct link: a link rooted at `/` or with a scheme
- * resolves the same against every page of an origin (the chrome's links on
- * every page), so it is resolved once per audit, not once per page.
+ * #1885 — every same-site link of every page, in page and document order.
+ * A rooted link (the chrome's links on every page) is resolved once per
+ * origin and audit, not once per page. Any other link is resolved against
+ * its page and not kept: kept per page, a table of contents of twenty
+ * anchors on 50,000 pages would hold a million entries for nothing.
  */
-class LinkWalk {
+export class LinkWalk {
   readonly #resolved = new Map<string, SameSiteUrl | null>();
 
   constructor(
@@ -345,12 +350,20 @@ class LinkWalk {
       const origin = new URL(base).origin;
       for (const link of facts.links) {
         const value = link.raw.trim();
-        const key = `${ROOTED.test(value) ? origin : base}\u0000${link.raw}`;
-        let target = this.#resolved.get(key);
-        if (target === undefined) {
-          const t = resolveLink(link.raw, base, this.hosts);
-          target = t.kind === "skip" ? null : t;
-          this.#resolved.set(key, target);
+        // The page itself, or nothing: resolveLink skips both.
+        if (value === "" || value.startsWith("#")) continue;
+        let target: SameSiteUrl | null;
+        if (ROOTED.test(value)) {
+          const key = `${origin}\u0000${link.raw}`;
+          const known = this.#resolved.get(key);
+          if (known === undefined) {
+            target = this.#resolve(link.raw, base);
+            this.#resolved.set(key, target);
+          } else {
+            target = known;
+          }
+        } else {
+          target = this.#resolve(link.raw, base);
         }
         if (target === null) continue;
         // #1600 — the render check reports it, with the URL to write instead;
@@ -360,6 +373,16 @@ class LinkWalk {
         visit(link, page, target);
       }
     }
+  }
+
+  /** How many links are kept resolved (tests: only rooted ones are). */
+  get cached(): number {
+    return this.#resolved.size;
+  }
+
+  #resolve(raw: string, base: string): SameSiteUrl | null {
+    const t = resolveLink(raw, base, this.hosts);
+    return t.kind === "skip" ? null : t;
   }
 }
 
