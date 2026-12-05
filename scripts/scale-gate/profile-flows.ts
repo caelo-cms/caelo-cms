@@ -174,6 +174,8 @@ const BLOCK_BYTES = 8192;
 /** What starts a flow's marker statement in the server log (plan-scans.ts). */
 export const FLOW_MARKER = "caelo-flow: ";
 
+/** Tables below this many pages are rewritten compactly before the first flow. */
+const SMALL_TABLE_PAGES = 128;
 /** The plugin host renews its runtime heartbeat at a request's start once it is this old. */
 const HEARTBEAT_REFRESH_SECONDS = 30;
 /**
@@ -396,6 +398,26 @@ async function main(): Promise<void> {
         await Bun.sleep(100);
       }
       await db.unsafe("VACUUM");
+      await flushStats(db);
+    }
+  };
+
+  /**
+   * Rewrite every table of the site's databases smaller than
+   * {@link SMALL_TABLE_PAGES} pages (`VACUUM (FULL)`: the table and its
+   * indexes rebuilt compactly), so their layout does not depend on the
+   * boot's history. Larger tables are left to the vacuum before each flow.
+   */
+  const compactSmallTables = async (): Promise<void> => {
+    for (const db of databases) {
+      const small = (await db`
+        SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS t
+          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind = 'r' AND c.relpersistence = 'p'
+           AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+           AND c.relpages < ${SMALL_TABLE_PAGES}
+         ORDER BY 1`) as { t: string }[];
+      for (const r of small) await db.unsafe(`VACUUM (FULL) ${r.t}`);
       await flushStats(db);
     }
   };
@@ -637,6 +659,13 @@ async function main(): Promise<void> {
   if (!opened.ok) throw new Error(`MCP session: HTTP ${opened.status} ${await opened.text()}`);
   chatSessionId = ((await opened.json()) as { chatSessionId: string }).chatSessionId;
   await tool("list_plugins", {});
+  // Small tables rewritten compactly once, before the first flow: how many
+  // times the boot rewrote a small table's rows (every plugin load updates
+  // its `plugins` row) decides how many pages and index levels a lookup
+  // walks, and one run of seven read `plugins` at 4 blocks a lookup where
+  // the others read 2. The flows themselves do not write those tables.
+  await quiet(STATS_FLUSH_MS);
+  await compactSmallTables();
   await settleDraftPasses();
 
   await flow("editor page load (3 pages)", async () => {

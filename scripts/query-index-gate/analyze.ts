@@ -211,30 +211,33 @@ function scansOf(entry: PlanEntry, catalog: Catalog): ScanFinding[] {
     } else if (indexCond) continue;
     if (relation.startsWith("pg_catalog.")) continue;
     const ownNames = [alias, relation.split(".").pop() ?? ""];
-    let filter = normaliseFilter(
+    const filter = normaliseFilter(
       raw,
       ownNames,
       policyTermsOf(catalog.policies.get(relation) ?? [], ownNames),
     );
-    // A whole read with no filter of its own reads a partial index whole
-    // (its predicate is the query's filter, unseen in the plan): named by
-    // the index, never dropped.
-    if (filter === "" && isIndexWalk && raw === "") filter = `(whole index ${scan[3] ?? "?"})`;
-    if (filter === "" && isBitmap && raw === "") filter = `(whole index ${wholeIndex ?? "?"})`;
+    // No filter of its own (a list of every row): not an unindexed filter,
+    // as for a Seq Scan; the flow budget's whole-read rule measures it.
     if (filter === "") continue;
     // A whole-index walk where another index leads with a filter column is
     // a cost tie on a near-empty test table, not a missing index: with
     // rows, the planner takes the lookup (seq scans have no such tie —
     // `enable_seqscan=off` prices them out).
-    const leading = catalog.leadingColumns.get(relation) ?? [];
-    if ((isIndexWalk || isBitmap) && filterColumns(filter).some((c) => leading.includes(c)))
+    const leading = catalog.leadingColumns.get(relation);
+    if ((isIndexWalk || isBitmap) && filterColumns(filter).some((c) => (leading ?? []).includes(c)))
       continue;
+    // A bitmap read can be the same tie: on a near-empty table the planner
+    // may read a partial live-row index whole rather than the index on the
+    // filter's column. Without the table's indexes in the catalog dump (a
+    // plugin schema the tests dropped before it) that cannot be told from
+    // a missing index, so the finding is advisory, like an index walk.
+    const tieUnknown = isBitmap && leading === undefined;
     out.push({
       op: entry.holder,
       relation,
       filter,
       kind,
-      scan: isIndexWalk ? "index" : isBitmap ? "bitmap" : "seq",
+      scan: isIndexWalk || tieUnknown ? "index" : isBitmap ? "bitmap" : "seq",
       sample: entry.query.slice(0, 200),
     });
   }
@@ -578,9 +581,9 @@ export function renderReport(verdict: GateVerdict, entries: number): string {
   }
   if (verdict.advisory.length > 0) {
     out.push(
-      `<details><summary>${verdict.advisory.length} whole-index walks with a filter (advisory, not gated)</summary>`,
+      `<details><summary>${verdict.advisory.length} whole-index walks, or bitmap reads of a table the catalog dump lacks, with a filter (advisory, not gated)</summary>`,
       "",
-      "The planner walked a whole index for its order and filtered each row. On a near-empty test table that can be a cost tie with the lookup it takes on real data, so these do not fail the gate; one on a growing table is worth a look.",
+      "The planner walked a whole index for its order, or read a partial live-row index whole as a bitmap, and filtered each row. On a near-empty test table that can be a cost tie with the lookup it takes on real data, so these do not fail the gate; one on a growing table is worth a look.",
       "",
     );
     for (const a of verdict.advisory) out.push(...findingLines(a));

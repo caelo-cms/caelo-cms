@@ -121,7 +121,11 @@ describe("query index gate analyzer (#1293)", () => {
         `\t  Filter: ((r.deleted_at IS NULL) AND ${policy} AND ((r."values")::text ~* 'font|--'::text))`,
       ]),
     );
-    const catalog = { policies: new Map(), leadingColumns: new Map() };
+    // The core table is in the catalog dump; no index leads with a filter column.
+    const catalog = {
+      policies: new Map(),
+      leadingColumns: new Map([["public.content_instances", ["id", "module_id"]]]),
+    };
     const found = distinctFindings(bitmap, catalog);
     expect(found.map((f) => [f.relation, f.filter, f.scan])).toEqual([
       ["public.content_instances", '(deleted_at IS NULL) AND (("values")~* ?)', "bitmap"],
@@ -160,7 +164,9 @@ describe("query index gate analyzer (#1293)", () => {
     expect(distinctFindings(selective, catalog)).toEqual([]);
   });
 
-  it("#1853: names a partial index read whole without a filter of its own (advisory)", () => {
+  it("#1853: a whole read without a filter is no finding; a bitmap tie on an uncatalogued table is advisory", () => {
+    // `count(*) … WHERE deleted_at IS NULL`: no filter of its own (the
+    // flow budget's whole-read rule measures it, not this gate).
     const whole = parsePlanLog(
       [
         "@@caelo/pages.count@@ LOG:  plan:",
@@ -170,10 +176,23 @@ describe("query index gate analyzer (#1293)", () => {
         "@@END",
       ].join("\n"),
     );
-    const found = distinctFindings(whole, { policies: new Map(), leadingColumns: new Map() });
-    expect(found.map((f) => [f.filter, f.scan])).toEqual([
-      ["(whole index content_instances_shared_first_idx)", "index"],
-    ]);
+    expect(distinctFindings(whole, { policies: new Map(), leadingColumns: new Map() })).toEqual([]);
+    // A plugin table the catalog dump lacks: the read by group_id may be a
+    // tie with its group_id index, so it is reported, not gated.
+    const plugin = parsePlanLog(
+      [
+        "@@caelo/plugin_storage.read_by_keys@@ LOG:  plan:",
+        "\tQuery Text: SELECT t.id FROM plugin_international_site.page_variants t WHERE t.group_id IN ($1)",
+        "\tBitmap Heap Scan on plugin_international_site.page_variants t",
+        "\t  Recheck Cond: ((t.caelo_deleted_at IS NULL) AND (t.caelo_chat_branch_id IS NULL))",
+        "\t  Filter: (t.group_id = ANY ($1))",
+        "\t  ->  Bitmap Index Scan on caelo_ix_page_variants_live",
+        "@@END",
+      ].join("\n"),
+    );
+    const found = distinctFindings(plugin, { policies: new Map(), leadingColumns: new Map() });
+    expect(found.map((f) => f.scan)).toEqual(["index"]);
+    expect(evaluate(found, []).violations).toEqual([]);
   });
 
   it("fails unexplained findings and leaves core FK checks to the FK lint", () => {
