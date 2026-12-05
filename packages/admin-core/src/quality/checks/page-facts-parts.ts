@@ -19,7 +19,11 @@
  * array, the ordered digests of its runs ({@link PARTS_REF}); joining the
  * runs in that order gives back the array as it was taken, item for item.
  * Which runs repeat across pages decides only how much is shared, never
- * what a check reads.
+ * what a check reads. Only the fields a check declares are read as
+ * references: a value of another field that looks like one stays a value.
+ * The audit checks each part it reads against its digest
+ * (page-facts-pipeline.ts): the key a part is kept under is what vouches
+ * for its items.
  */
 
 import { createHash } from "node:crypto";
@@ -97,48 +101,55 @@ export function splitFacts(
   return { record, parts };
 }
 
-/** Every digest `record` names, once each. */
-export function partRefs(record: Readonly<Record<string, unknown>>): string[] {
+/** The digests a shared field of a record holds, or null when it holds none. */
+function refsOf(field: unknown): string[] | null {
+  if (!isRecord(field)) return null;
+  const refs = field[PARTS_REF];
+  if (!Array.isArray(refs) || !refs.every((d) => typeof d === "string")) return null;
+  return refs as string[];
+}
+
+/** Every digest the shared fields of `record` name, once each. */
+export function partRefs(
+  record: Readonly<Record<string, unknown>>,
+  shared: SharedFields,
+): string[] {
   const out = new Set<string>();
-  for (const value of Object.values(record)) {
+  for (const [checkId, fields] of shared) {
+    const value = record[checkId];
     if (!isRecord(value)) continue;
-    for (const field of Object.values(value)) {
-      if (isRecord(field) && Array.isArray(field[PARTS_REF])) {
-        for (const d of field[PARTS_REF] as unknown[]) if (typeof d === "string") out.add(d);
-      }
-    }
+    for (const field of fields) for (const d of refsOf(value[field]) ?? []) out.add(d);
   }
   return [...out];
 }
 
 /**
- * The facts of `record`, every part taken from `parts`: the arrays a page
- * carries hold the same item objects as every other page carrying the part.
- * Returns null when a part is missing (the page is then read again).
+ * The facts of `record`, every part of its shared fields taken from
+ * `parts`: the arrays a page carries hold the same item objects as every
+ * other page carrying the part. Returns null when a part is missing, or a
+ * shared field holds no references (the page is then read again).
  */
 export function joinFacts(
   record: Readonly<Record<string, unknown>>,
   parts: ReadonlyMap<string, readonly unknown[]>,
+  shared: SharedFields,
 ): Record<string, unknown> | null {
-  const out: Record<string, unknown> = {};
-  for (const [checkId, value] of Object.entries(record)) {
-    if (!isRecord(value)) {
-      out[checkId] = value;
-      continue;
-    }
-    const copy: Record<string, unknown> = {};
-    for (const [key, field] of Object.entries(value)) {
-      if (isRecord(field) && Array.isArray(field[PARTS_REF])) {
-        const items: unknown[] = [];
-        for (const d of field[PARTS_REF] as string[]) {
-          const part = parts.get(d);
-          if (part === undefined) return null;
-          for (const item of part) items.push(item);
-        }
-        copy[key] = items;
-      } else {
-        copy[key] = field;
+  const out: Record<string, unknown> = { ...record };
+  for (const [checkId, fields] of shared) {
+    const value = record[checkId];
+    if (!isRecord(value)) continue;
+    const copy: Record<string, unknown> = { ...value };
+    for (const field of fields) {
+      if (!(field in value)) continue;
+      const refs = refsOf(value[field]);
+      if (refs === null) return null;
+      const items: unknown[] = [];
+      for (const d of refs) {
+        const part = parts.get(d);
+        if (part === undefined) return null;
+        for (const item of part) items.push(item);
       }
+      copy[field] = items;
     }
     out[checkId] = copy;
   }

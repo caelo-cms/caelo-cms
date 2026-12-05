@@ -11,7 +11,7 @@ import { describe, expect, it } from "bun:test";
 import type { AuditPage, PageCheck, SiteCheck, StagedPage } from "../check.js";
 import { factsOf } from "../check.js";
 import { createLinksCheck } from "../links.js";
-import { type FactsPart, joinFacts, partRefs, splitFacts } from "../page-facts-parts.js";
+import { type FactsPart, joinFacts, PARTS_REF, partRefs, splitFacts } from "../page-facts-parts.js";
 import {
   collectPageFacts,
   FACTS_WRITE_BATCH,
@@ -509,11 +509,26 @@ describe("#1885 — facts kept as parts, each once", () => {
       },
       flat: true,
     };
-    const { record, parts } = splitFacts(facts, new Map([["items", ["items"]]]));
+    const shared = new Map([["items", ["items"]]]);
+    const { record, parts } = splitFacts(facts, shared);
     expect(parts.map((p) => p.items.length)).toEqual([2, 1, 1]);
-    expect(partRefs(record)).toHaveLength(3);
-    expect(joinFacts(record, new Map(parts.map((p) => [p.digest, p.items])))).toEqual(facts);
-    expect(joinFacts(record, new Map())).toBeNull();
+    expect(partRefs(record, shared)).toHaveLength(3);
+    expect(joinFacts(record, new Map(parts.map((p) => [p.digest, p.items])), shared)).toEqual(
+      facts,
+    );
+    expect(joinFacts(record, new Map(), shared)).toBeNull();
+  });
+
+  it("reads references only in the fields a check declares", () => {
+    // A value of another field shaped like a reference stays a value.
+    const lookalike = { [PARTS_REF]: ["x".repeat(22)] };
+    const facts = { items: { items: [{ moduleId: "a" }], other: lookalike } };
+    const shared = new Map([["items", ["items"]]]);
+    const { record, parts } = splitFacts(facts, shared);
+    expect(partRefs(record, shared)).toEqual([parts[0]?.digest]);
+    expect(joinFacts(record, new Map(parts.map((p) => [p.digest, p.items])), shared)).toEqual(
+      facts,
+    );
   });
 
   it("cuts a module's items at the list they come from: a shared menu is one run on every page", () => {
@@ -567,5 +582,36 @@ describe("#1885 — facts kept as parts, each once", () => {
     });
     expect(r).toMatchObject({ read: 1, kept: 2 });
     expect(store.parts.has(lost)).toBe(true);
+  });
+
+  it("a kept part whose items are not what its digest names fails the audit; its pages are read again", async () => {
+    const s = site(3, page);
+    const store = new MemoryStore();
+    const first = await collectPageFacts([itemsCheck], s.pages, {
+      store,
+      fetcher: s.fetcher,
+      sample: 0,
+    });
+    // The chrome's run, carried by every page, altered in the store.
+    const chrome = [...store.parts].find(([, items]) => items.length === 2)?.[0] as string;
+    store.parts.set(chrome, [
+      { moduleId: "h", text: "evil" },
+      { moduleId: "h", text: "about" },
+    ]);
+    const r = await collectPageFacts([itemsCheck], s.pages, {
+      store,
+      fetcher: s.fetcher,
+      sample: 0,
+    });
+    expect(r).toMatchObject({ read: 3, kept: 0 });
+    expect(r.errors).toEqual([
+      { code: "facts-part-mismatch", message: expect.stringContaining(`(the first: ${chrome})`) },
+    ]);
+    // The checks judge the facts as built, and the part is kept anew.
+    expect(r.pages.map((p) => p.facts)).toEqual(first.pages.map((p) => p.facts));
+    expect(store.parts.get(chrome)).toEqual([
+      { moduleId: "h", text: "home" },
+      { moduleId: "h", text: "about" },
+    ]);
   });
 });

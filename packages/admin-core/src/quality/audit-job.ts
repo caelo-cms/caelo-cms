@@ -31,6 +31,8 @@ import {
 } from "../reporting-jobs/job-reporter.js";
 import {
   type AuditStart,
+  FACTS_WRITE_MAX_PAGES,
+  FACTS_WRITE_MAX_PARTS,
   type PageIndexWire,
   pageIndexFromWire,
   pluginCallDigest,
@@ -157,23 +159,34 @@ export function reportedFactsStore(reporter: JobReporter): FactsStore {
       });
     },
     async write(records, parts) {
-      await reporter.call("facts-write", {
-        pages: records.map(
-          (f): WireKeptFacts => ({
-            pageId: f.pageId,
-            key: f.key,
-            deps: { ...f.deps },
-            facts: gzipSync(JSON.stringify(f.facts)).toString("base64"),
-            parts: [...f.parts],
-          }),
-        ),
-        parts: parts.map(
-          (p): WireFactsPart => ({
-            digest: p.digest,
-            items: gzipSync(JSON.stringify(p.items)).toString("base64"),
-          }),
-        ),
-      });
+      const wireParts = parts.map(
+        (p): WireFactsPart => ({
+          digest: p.digest,
+          items: gzipSync(JSON.stringify(p.items)).toString("base64"),
+        }),
+      );
+      const wirePages = records.map(
+        (f): WireKeptFacts => ({
+          pageId: f.pageId,
+          key: f.key,
+          deps: { ...f.deps },
+          facts: gzipSync(JSON.stringify(f.facts)).toString("base64"),
+          parts: [...f.parts],
+        }),
+      );
+      // #1885 review — the parts of a batch of pages are not bounded by its
+      // page count (a page of many modules has many runs): they go in
+      // reports under the report's own caps, and the records that name them
+      // ride with the last of them (one report in the usual case).
+      let p = 0;
+      let r = 0;
+      while (p < wireParts.length || r < wirePages.length) {
+        const partsNow = wireParts.slice(p, p + FACTS_WRITE_MAX_PARTS);
+        p += partsNow.length;
+        const pagesNow = p < wireParts.length ? [] : wirePages.slice(r, r + FACTS_WRITE_MAX_PAGES);
+        r += pagesNow.length;
+        await reporter.call("facts-write", { pages: pagesNow, parts: partsNow });
+      }
     },
     bytesRead: () => bytes,
   };

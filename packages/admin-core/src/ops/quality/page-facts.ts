@@ -151,8 +151,12 @@ export const writePageFactsOp = defineOperation({
   handler: async (_ctx, input, tx) => {
     const target = await runningAuditTarget(tx, input.auditRunId);
     if (target === null) return notRunning("quality_audits.write_page_facts", input.auditRunId);
-    if (input.pages.length === 0) return ok({ kept: 0, skipped: 0 });
-    const rows = (await tx.execute(sql`
+    // A report may carry parts only (a batch whose parts exceed one
+    // report's cap sends them ahead of its records, audit-job.ts).
+    const rows =
+      input.pages.length === 0
+        ? []
+        : ((await tx.execute(sql`
       INSERT INTO quality_page_facts AS f
         (target_id, page_id, facts_key, deps, facts, parts, updated_at)
       SELECT r.target_id, r.page_id, x.facts_key, x.deps, decode(x.facts, 'base64'),
@@ -171,14 +175,18 @@ export const writePageFactsOp = defineOperation({
         facts_key = EXCLUDED.facts_key, deps = EXCLUDED.deps, facts = EXCLUDED.facts,
         parts = EXCLUDED.parts, updated_at = EXCLUDED.updated_at
       RETURNING f.page_id
-    `)) as unknown as { page_id: string }[];
+    `)) as unknown as { page_id: string }[]);
     // A part another record keeps already is the same bytes: kept once.
     if (input.parts.length > 0) {
       await tx.execute(sql`
         INSERT INTO quality_fact_parts (target_id, digest, items)
         SELECT ${target}::uuid, x.digest, decode(x.items, 'base64')
         FROM jsonb_to_recordset(${jsonbParam(input.parts)}) AS x(digest text, items text)
-        ON CONFLICT (target_id, digest) DO NOTHING
+        -- A part is written only when the audit holds none it could trust:
+        -- one kept with other items than its digest names (#1885 review)
+        -- is replaced; the same items leave the row as it is.
+        ON CONFLICT (target_id, digest) DO UPDATE SET items = EXCLUDED.items
+          WHERE quality_fact_parts.items IS DISTINCT FROM EXCLUDED.items
       `);
     }
     return ok({ kept: rows.length, skipped: input.pages.length - rows.length });
@@ -205,6 +213,9 @@ export const rebuildPageFactsOp = defineOperation({
   },
 });
 
+/** Parts one sweep call deletes at most (each call is its own transaction). */
+export const FACT_PARTS_SWEEP_LIMIT = 5000;
+
 export const gcFactPartsOp = defineOperation({
   name: "quality_audits.gc_fact_parts",
   // Why human-only: system-only. The scheduler tick's daily sweep of
@@ -213,19 +224,43 @@ export const gcFactPartsOp = defineOperation({
   // Why site-wide: a sweep of every kept part against the records (its purpose).
   readScope: "site",
   database: "cms_admin",
-  input: z.object({}).strict(),
-  output: z.object({ removed: z.number().int().nonnegative() }),
-  handler: async (_ctx, _input, tx) => {
-    // Each part is looked up in the records' GIN index on `parts`.
-    const rows = (await tx.execute(sql`
-      WITH gone AS (
-        DELETE FROM quality_fact_parts p
-        WHERE NOT EXISTS (
-          SELECT 1 FROM quality_page_facts f
-          WHERE f.parts @> ARRAY[p.digest] AND f.target_id = p.target_id)
-        RETURNING 1)
-      SELECT count(*)::int AS n FROM gone
-    `)) as unknown as { n: number }[];
-    return ok({ removed: rows[0]?.n ?? 0 });
+  input: z
+    .object({ limit: z.number().int().min(1).max(FACT_PARTS_SWEEP_LIMIT).optional() })
+    .strict(),
+  output: z.object({ removed: z.number().int().nonnegative(), more: z.boolean() }),
+  handler: async (_ctx, input, tx) => {
+    const limit = input.limit ?? FACT_PARTS_SWEEP_LIMIT;
+    const targets = (await tx.execute(sql`
+      SELECT id::text AS id FROM deploy_targets ORDER BY id
+    `)) as unknown as { id: string }[];
+    let removed = 0;
+    let more = false;
+    for (const t of targets) {
+      const room = limit - removed;
+      if (room <= 0) {
+        more = true;
+        break;
+      }
+      // One pass over the target's parts and its records' references, set
+      // against each other by hash (EXCEPT): no lookup per part, so the
+      // cost is the target's size once, whatever share of it is unused.
+      const dead = (await tx.execute(sql`
+        SELECT d.digest FROM (
+          SELECT digest FROM quality_fact_parts WHERE target_id = ${t.id}::uuid
+          EXCEPT
+          SELECT unnest(parts) FROM quality_page_facts WHERE target_id = ${t.id}::uuid
+        ) d
+        LIMIT ${room + 1}
+      `)) as unknown as { digest: string }[];
+      if (dead.length > room) more = true;
+      const take = dead.slice(0, room).map((d) => d.digest);
+      if (take.length === 0) continue;
+      await tx.execute(sql`
+        DELETE FROM quality_fact_parts
+        WHERE target_id = ${t.id}::uuid AND digest = ANY(${textArray(take)})
+      `);
+      removed += take.length;
+    }
+    return ok({ removed, more });
   },
 });

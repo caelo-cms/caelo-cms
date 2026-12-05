@@ -212,10 +212,16 @@ export const auditFactsPartsReadSchema = z
   .object({ digests: z.array(partDigestSchema).max(1000) })
   .strict();
 
+/** #1885 — the most records one `facts-write` report carries. */
+export const FACTS_WRITE_MAX_PAGES = 200;
+
+/** #1885 — the most parts one `facts-write` report carries, whatever its records. */
+export const FACTS_WRITE_MAX_PARTS = 5000;
+
 /** #1885 — what `facts-write` carries: records, and the parts the store does not keep yet. */
 export const auditFactsWriteSchema = z
   .object({
-    pages: z.array(wireKeptFactsSchema).max(200),
-    parts: z.array(wireFactsPartSchema).max(5000),
+    pages: z.array(wireKeptFactsSchema).max(FACTS_WRITE_MAX_PAGES),
+    parts: z.array(wireFactsPartSchema).max(FACTS_WRITE_MAX_PARTS),
   })
   .strict();

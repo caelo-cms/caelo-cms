@@ -49,7 +49,7 @@ import {
   type PageFetchError,
   type PageToFetch,
 } from "./fetch-pages.js";
-import { type FactsPart, joinFacts, partRefs, splitFacts } from "./page-facts-parts.js";
+import { type FactsPart, joinFacts, partDigest, partRefs, splitFacts } from "./page-facts-parts.js";
 import type { CheckDeadline } from "./runner.js";
 
 /**
@@ -259,6 +259,7 @@ export async function collectPageFacts(
   const facts = new Map<string, Readonly<Record<string, unknown>>>();
   const kept = new Set<string>();
   const expected = new Map<string, string>();
+  const corrupt: string[] = [];
   if (store !== null && prepared.size > 0 && prepared.size === factCheckIds.length) {
     for (const p of pages) {
       if (p.outputHash !== null) expected.set(p.pageId, factsKey(factCheckIds, p, p.outputHash));
@@ -275,13 +276,20 @@ export async function collectPageFacts(
     const wanted = [...new Set([...records.values()].flatMap((r) => r.parts))];
     for (let i = 0; i < wanted.length; i += FACTS_READ_BATCH) {
       for (const part of await store.readParts(wanted.slice(i, i + FACTS_READ_BATCH))) {
+        // The digest a part is kept under vouches for its items: one whose
+        // items are not what it names is not used (its pages are read
+        // again and write it anew), and fails the audit loudly.
+        if (partDigest(part.items) !== part.digest) {
+          corrupt.push(part.digest);
+          continue;
+        }
         parts.set(part.digest, part.items);
         stored.add(part.digest);
       }
     }
     for (const [pageId, record] of records) {
       // A part the store no longer keeps: the page is read again.
-      const joined = joinFacts(record.facts, parts);
+      const joined = joinFacts(record.facts, parts, shared);
       if (joined === null) continue;
       facts.set(pageId, joined);
       kept.add(pageId);
@@ -358,7 +366,7 @@ export async function collectPageFacts(
             fresh.push(part);
           }
         }
-        facts.set(page.pageId, joinFacts(split.record, parts) as Record<string, unknown>);
+        facts.set(page.pageId, joinFacts(split.record, parts, shared) as Record<string, unknown>);
         if (got.redirectedTo !== undefined) redirected.set(page.pageId, got.redirectedTo);
         // Only facts of the file as built are kept: a redirect answers for
         // another document, and a broken step takes it again next time.
@@ -373,7 +381,7 @@ export async function collectPageFacts(
             key: factsKey(factCheckIds, page, hash),
             deps: taken.deps,
             facts: split.record,
-            parts: partRefs(split.record),
+            parts: partRefs(split.record, shared),
           });
           pendingParts.push(...fresh);
           flush(false);
@@ -403,6 +411,13 @@ export async function collectPageFacts(
     });
   }
   checkErrors.push(...stepErrors(failures));
+  const firstCorrupt = corrupt[0];
+  if (firstCorrupt !== undefined) {
+    errors.push({
+      code: "facts-part-mismatch",
+      message: `${corrupt.length} kept facts part(s) are not what their digest names (the first: ${firstCorrupt}): the pages that carry them were read again and the parts kept anew, so this audit's findings stand, but the kept facts were altered outside the audit. A Caelo bug: report it with bug_report, then Stage again.`,
+    });
+  }
   const auditPages: AuditPage[] = [];
   for (const p of pages) {
     const f = facts.get(p.pageId);

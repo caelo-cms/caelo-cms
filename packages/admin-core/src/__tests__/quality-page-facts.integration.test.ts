@@ -173,14 +173,51 @@ describe("#1885 — kept page facts", () => {
     expect(read.value?.parts).toEqual([part(PART_B, [{ only: 0 }])]);
   });
 
+  it("a part written again with other items replaces the kept one (a corrupt part repaired)", async () => {
+    await op("quality_audits.write_page_facts", {
+      auditRunId: run.auditRunId,
+      pages: [],
+      parts: [part(PART_B, [{ only: "altered" }])],
+    });
+    const altered = await op<{ parts: { digest: string; items: string }[] }>(
+      "quality_audits.read_fact_parts",
+      { auditRunId: run.auditRunId, digests: [PART_B] },
+    );
+    expect(altered.value?.parts).toEqual([part(PART_B, [{ only: "altered" }])]);
+    await op("quality_audits.write_page_facts", {
+      auditRunId: run.auditRunId,
+      pages: [],
+      parts: [part(PART_B, [{ only: 0 }])],
+    });
+    const read = await op<{ parts: { digest: string; items: string }[] }>(
+      "quality_audits.read_fact_parts",
+      { auditRunId: run.auditRunId, digests: [PART_B] },
+    );
+    expect(read.value?.parts).toEqual([part(PART_B, [{ only: 0 }])]);
+  });
+
   it("a page's facts taken again replace the kept ones; the sweep drops a part no record names", async () => {
     await op("quality_audits.write_page_facts", {
       auditRunId: run.auditRunId,
       pages: [wire(pageIds[0] as string, OTHER_KEY, { n: 9 }, [PART_A])],
       parts: [],
     });
-    const swept = await op<{ removed: number }>("quality_audits.gc_fact_parts", {});
-    expect(swept.value?.removed).toBeGreaterThanOrEqual(1);
+    // Three more parts no record names: the sweep takes them a batch at a
+    // time and says when more are left.
+    const unused = ["e", "f", "g"].map((c) => c.repeat(22));
+    await op("quality_audits.write_page_facts", {
+      auditRunId: run.auditRunId,
+      pages: [],
+      parts: unused.map((d) => part(d, [{ unused: d }])),
+    });
+    const first = await op<{ removed: number; more: boolean }>("quality_audits.gc_fact_parts", {
+      limit: 2,
+    });
+    expect(first.value).toEqual({ removed: 2, more: true });
+    let rest = await op<{ removed: number; more: boolean }>("quality_audits.gc_fact_parts", {});
+    // Other targets' unused parts (none in a clean run) would be swept too.
+    while (rest.value?.more) rest = await op("quality_audits.gc_fact_parts", {});
+    expect(rest.value?.removed).toBeGreaterThanOrEqual(2);
     const left = await asSystem(
       (tx) => tx`SELECT digest FROM quality_fact_parts WHERE target_id = ${targetId}::uuid`,
     );
