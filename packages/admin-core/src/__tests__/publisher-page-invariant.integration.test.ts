@@ -286,11 +286,16 @@ async function stageAndPublish(
     const location = staged.stagingLocation;
     if (!location) throw new Error(`${h.name}: the Stage named no staging location`);
     h.servedStagingLocation = location;
-    // #1881 — what deploy.finish_trigger does with a Stage's record.
+    // #1881 — what deploy.finish_trigger does with a Stage's record, and
+    // the run it ends (a record row of a run that did not end is unknown).
     if (incremental && built.record) {
       const summary = built.record;
       await adapter.withAdminTransaction(SYSTEM, (tx) =>
         applyBuildRecord(tx, { runId, summary, pluginReads: {} }),
+      );
+      await asSystem(
+        (tx) => tx`UPDATE deploy_runs SET status = 'succeeded', finished_at = now()
+                   WHERE id = ${runId}::uuid`,
       );
     }
     await publisher.promoteToProduction({
@@ -319,9 +324,14 @@ async function stageAndPublish(
 /**
  * #1883 — a Stage of every page of `targetId` that stops once its first
  * page batch committed (as one asked to stop between chunks does): its
- * upload is given up, as deploy.trigger gives up a failed Stage's.
+ * upload is given up, as deploy.trigger gives up a failed Stage's. With
+ * `force: null` it plans as a Stage does (and continues a stopped build).
  */
-async function stageThatStops(h: Harness, targetId: string): Promise<void> {
+async function stageThatStops(
+  h: Harness,
+  targetId: string,
+  opts: { readonly force: string | null } = { force: "a build that stops" },
+): Promise<void> {
   const runId = crypto.randomUUID();
   const { publisher } = h;
   await asSystem(
@@ -356,7 +366,7 @@ async function stageThatStops(h: Harness, targetId: string): Promise<void> {
         retainBuilds: retainedBuildsFor(publisher),
         mediaDelivery: mediaDeliveryFor(publisher),
         ...(upload ? { output: uploadOutput(upload, h.inEnv) } : {}),
-        record: { targetId, force: "a build that stops" },
+        record: { targetId, force: opts.force },
       }),
   ).then(
     () => null,
@@ -711,4 +721,110 @@ describe("#1881 — an incremental Stage keeps every page it does not build, on 
       });
     }
   }, 240_000);
+
+  /** Second review of #1883 — pages whose module runs the same script (one file, by its hash). */
+  const SCRIPT =
+    "document.querySelectorAll('.t').forEach((b)=>b.addEventListener('click',()=>b.classList.toggle('on')));";
+  async function scriptedPage(name: string): Promise<void> {
+    const { pageId } = await ok<{ pageId: string }>("pages.build_page", {
+      page: { slug: `${PFX}-${name}`, title: name, templateId, status: "published" },
+      modules: [
+        {
+          blockName: "content",
+          displayName: `${PFX} ${name}`,
+          description: "A page with a toggle.",
+          kind: "content",
+          html: '<button class="t">{{label}}</button>',
+          js: SCRIPT,
+          fields: [{ name: "label", kind: "text", label: "Label" }],
+          content: { source: "inline", values: { label: name } },
+        },
+      ],
+    });
+    await ok("pages_seo.autofill_many", {
+      items: [{ pageId, metaDescription: `The ${name} page of the invariant site.` }],
+    });
+  }
+
+  /**
+   * Every published page with another first publication, which no page
+   * shows: an incremental Stage builds them all (their faces changed), and
+   * builds them as they were. Content that changed would make them pages
+   * whose state changed at this Stage, built again at every Stage in this
+   * harness: it publishes through the publisher, not deploy.promote, so the
+   * live record does not catch up.
+   */
+  async function touchEveryPage(minutes: number): Promise<void> {
+    await asSystem(
+      (tx) => tx`UPDATE pages
+                 SET first_published_at = now() - interval '2 days' - ${minutes} * interval '1 minute'
+                 WHERE slug LIKE ${`${PFX}-%`} AND status = 'published' AND deleted_at IS NULL`,
+    );
+  }
+
+  /** Stage through `h` with `vars` set; the build stops after its first batch (see stageThatStops). */
+  const stopsWith = (h: Harness, i: number, vars: Record<string, string>) =>
+    withEnv(vars, () => stageThatStops(h, targetOf(i), { force: null }));
+
+  it("three runs of a build that began incremental: the second builds the first's pages again unchanged, the third keeps them (second review of #1883)", async () => {
+    // The sorted-first pages run one script: each run writes it again.
+    for (const n of ["a0-s1", "a1-s2", "a2-s3", "a3-s4"]) await scriptedPage(n);
+    await touchEveryPage(0);
+    // Live through the ops, so the live record holds them: a page whose
+    // content differs from it is built again at every Stage.
+    await stageAndPublishThroughTheOps();
+    for (const [i, h] of harnesses.entries()) await stageAndPublish(h, { targetId: targetOf(i) });
+    await touchEveryPage(1);
+    const expected = await publishedPageFiles();
+    for (const [i, h] of harnesses.entries()) {
+      await stopsWith(h, i, { CAELO_PAGE_BATCH: "2" });
+      // The second run's sample check builds every page the first wrote,
+      // which it writes to the slot unchanged; it stops after its own first
+      // batch, so its checkpoint names them too.
+      await stopsWith(h, i, { CAELO_PAGE_BATCH: "2", CAELO_STAGE_SAMPLE_PAGES: "1000" });
+      const out = await stageAndPublish(h, { targetId: targetOf(i) });
+      const plan = out.built.record?.plan;
+      expect({ publisher: h.name, plan: plan?.kind }).toEqual({
+        publisher: h.name,
+        plan: "incremental",
+      });
+      expect(plan?.kind === "incremental" && plan.kept + plan.sampled).toBeGreaterThan(0);
+      expect({ publisher: h.name, staged: pageFilesOf(out.staged) }).toEqual({
+        publisher: h.name,
+        staged: expected,
+      });
+      expect({ publisher: h.name, served: pageFilesOf(out.served) }).toEqual({
+        publisher: h.name,
+        served: expected,
+      });
+      expect([...(out.staged ?? [])].some((f) => f.endsWith(".js"))).toBe(true);
+    }
+  }, 300_000);
+
+  it("three runs of a build whose pages share a script: the third keeps it from either run that wrote it (second review of #1883)", async () => {
+    for (const [i, h] of harnesses.entries()) await stageAndPublish(h, { targetId: targetOf(i) });
+    await touchEveryPage(2);
+    const expected = await publishedPageFiles();
+    for (const [i, h] of harnesses.entries()) {
+      // One page a batch: the first run builds scripted pages, the second the
+      // next ones (no sample), and both write the script.
+      const vars = { CAELO_PAGE_BATCH: "1", CAELO_STAGE_SAMPLE_PAGES: "0" };
+      await stopsWith(h, i, vars);
+      await stopsWith(h, i, vars);
+      const out = await withEnv({ CAELO_STAGE_SAMPLE_PAGES: "0" }, () =>
+        stageAndPublish(h, { targetId: targetOf(i) }),
+      );
+      const plan = out.built.record?.plan;
+      expect({ publisher: h.name, plan: plan?.kind }).toEqual({
+        publisher: h.name,
+        plan: "incremental",
+      });
+      expect(plan?.kind === "incremental" && plan.kept).toBeGreaterThan(0);
+      expect({ publisher: h.name, staged: pageFilesOf(out.staged) }).toEqual({
+        publisher: h.name,
+        staged: expected,
+      });
+      expect([...(out.staged ?? [])].some((f) => f.endsWith(".js"))).toBe(true);
+    }
+  }, 300_000);
 });

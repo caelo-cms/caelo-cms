@@ -1319,6 +1319,24 @@ async function buildSite(
           : false,
     });
   }
+  // #1883 — the stopped runs this build continues. Review of #1883 — a
+  // build of every page starts a new lineage: nothing an earlier run of it
+  // wrote is kept. (The bake and observer steps below add pages to an
+  // incremental plan; they never make it a build of every page.)
+  const lineage = buildPlan?.plan.kind === "full" ? null : (buildPlan?.continuing ?? null);
+  // Review of #1883 — what the stopped runs it continues delivered to the
+  // content feed is this build's (it keeps their pages without offering
+  // them as new); what other unfinished Stages left is dropped. Only a
+  // build the feed serves (a plugin subscribes) left or takes over any.
+  // Second review of #1883 — before the observers are asked which kept
+  // pages they need: they answer from what was delivered, and what a
+  // stopped run delivered is delivered once it is this run's. The takeover
+  // commits on its own, before this run's first chunk does: a run that
+  // dies in between holds what it took over, no Stage continues it, and
+  // the next Stage delivers those pages again (time, never a wrong page).
+  if (pageOutput && recording !== null && buildPlan !== null) {
+    await args.plugins.feedStageAdopt(runId, recording.targetId, [...(lineage?.adopted ?? [])]);
+  }
   // Review of #1927 — a kept page whose baked region's data moved (an
   // approved comment, an imported one, a popular query) is built: its
   // signature now differs from the one its record keeps (bake-keys.ts).
@@ -1375,10 +1393,10 @@ async function buildSite(
   const plan = buildPlan?.plan ?? null;
   // #1883 — what this build plans, before it builds a page: should it stop,
   // the next Stage continues from it (its runs, its site key, its pages).
-  // Review of #1883 — a build of every page starts a new lineage: nothing
-  // an earlier run of it wrote is kept, so its mark and facts are this
-  // run's. A continuing incremental build keeps the first run's.
-  const lineage = plan?.kind === "full" ? null : (buildPlan?.continuing ?? null);
+  // A continuing build keeps the first run's mark: the keys noted before it
+  // are in the pages the lineage planned. Second review of #1883 — the
+  // facts are this run's own: the next run plans from what changed since
+  // this one planned (build-plan.ts).
   const progressRuns = [...(lineage?.runIds ?? []), runId];
   const fullProgress = plan?.kind === "full" || (lineage?.fullBuild ?? false);
   if (recording !== null && buildPlan !== null && plan !== null && siteKey !== null) {
@@ -1386,17 +1404,10 @@ async function buildSite(
       runIds: progressRuns,
       siteKey: siteKey.key,
       keysThrough: lineage ? lineage.keysThrough : buildPlan.throughSeq,
-      keyFacts: lineage ? lineage.keyFacts : keyFacts,
+      keyFacts,
       fullBuild: fullProgress,
       pages: plan.kind === "incremental" ? [...plan.render] : [],
     });
-  }
-  // Review of #1883 — what the stopped runs it continues delivered to the
-  // content feed is this build's (it keeps their pages without offering
-  // them as new); what other unfinished Stages left is dropped. Only a
-  // build the feed serves (a plugin subscribes) left or takes over any.
-  if (pageOutput && recording !== null && buildPlan !== null && plan !== null) {
-    await args.plugins.feedStageAdopt(runId, recording.targetId, [...(lineage?.adopted ?? [])]);
   }
   // #1881 — the sample check: a few pages the plan keeps are built again
   // and must come out as their record says (build-record/sample.ts).

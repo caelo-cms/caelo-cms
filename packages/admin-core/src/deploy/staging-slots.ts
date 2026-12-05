@@ -81,10 +81,10 @@ export class GcsSlotSync {
   /**
    * #1883 — what stopped syncs of this slot checkpointed (folded from
    * `<slot>.partial/`), when no manifest describes the slot: each file the
-   * slot holds as they wrote it, with the run that wrote it, less any this
-   * sync writes again (retracted before the write starts).
+   * slot holds as they wrote it, with the runs that wrote those bytes, less
+   * any this sync writes again (retracted before the write starts).
    */
-  readonly #known = new Map<string, CheckpointedFile>();
+  readonly #known = new Map<string, FoldedFile>();
   /** #1883 — the runs whose files the stopped syncs' checkpoints name. */
   readonly #partialRuns: readonly string[];
   /** #1883 — whether `<slot>.partial/` holds objects (to delete at the end). */
@@ -174,15 +174,18 @@ export class GcsSlotSync {
    * #1883 — take `path` over from a stopped sync of this slot: its bytes
    * are here already, written by run `runId` (the run whose record row
    * keeps the page), so nothing is written. Bytes another run wrote there
-   * are never taken over under this run's record.
+   * are never taken over under this run's record. Second review of #1883 —
+   * a later run that wrote the same bytes again (the sample check, a page
+   * an observer needed, a script two runs' pages share) adds itself to the
+   * runs that wrote them: either run's record keeps the file.
    */
   async keepTaken(path: string, runId: string): Promise<StagedFileEntry> {
     const known = this.#known.get(path);
-    if (known === undefined || known.run !== runId) {
+    if (known === undefined || !known.runs.includes(runId)) {
       throw new Error(
         known === undefined
           ? `staging slot: the build record keeps ${path} from the stopped Stage ${runId}, but no checkpoint of its slot names it. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`
-          : `staging slot: the build record keeps ${path} from the stopped Stage ${runId}, but the slot holds what Stage ${known.run} wrote there. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+          : `staging slot: the build record keeps ${path} from the stopped Stage ${runId}, but the slot holds what Stage ${known.runs.join(", ")} wrote there. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
       );
     }
     const entry = { type: known.type, hash: known.hash };
@@ -317,7 +320,8 @@ export class GcsSlotSync {
    *
    * @param writtenBy #1883 — the run whose build wrote the file (a file of
    *   the build, not one kept from another): its next checkpoint names it,
-   *   so a Stage continuing that run keeps it.
+   *   so a Stage continuing that run keeps it. Bytes the slot holds already
+   *   are named too: the checkpoints then name both runs for them.
    */
   async take(
     path: string,
@@ -459,6 +463,17 @@ const checkpointedFileSchema = z
 type CheckpointedFile = z.infer<typeof checkpointedFileSchema>;
 
 /**
+ * Second review of #1883 — a file as the checkpoints, folded, name it: its
+ * type, the provider's hash, and every run that wrote those bytes (oldest
+ * first). A run that wrote other bytes there retracted the file first.
+ */
+interface FoldedFile {
+  readonly type: string;
+  readonly hash: string;
+  readonly runs: readonly string[];
+}
+
+/**
  * #1883 — one checkpoint object: files a chunk of the build wrote, or the
  * files the sync is about to write over (`retract`), which the checkpoints
  * before it named.
@@ -474,7 +489,7 @@ type CheckpointObject = z.infer<typeof checkpointObjectSchema>;
 
 /** #1883 — a slot's checkpoints, folded in order. */
 interface FoldedCheckpoints {
-  readonly files: ReadonlyMap<string, CheckpointedFile>;
+  readonly files: ReadonlyMap<string, FoldedFile>;
   readonly runs: readonly string[];
   /** How many objects there were. */
   readonly objects: number;
@@ -502,7 +517,7 @@ async function readCheckpoints(bucket: Bucket, location: string): Promise<Folded
   const [objects] = await bucket.getFiles({ prefix: checkpointPrefix(location) });
   if (objects.length === 0) return NO_CHECKPOINTS;
   const sorted = [...objects].sort((a, b) => (a.name < b.name ? -1 : 1));
-  const files = new Map<string, CheckpointedFile>();
+  const files = new Map<string, FoldedFile>();
   let next = 0;
   for (const object of sorted) {
     const n = Number(object.name.slice(checkpointPrefix(location).length, -".json".length));
@@ -512,9 +527,17 @@ async function readCheckpoints(bucket: Bucket, location: string): Promise<Folded
     );
     if (!parsed.success) return { files: new Map(), runs: [], objects: objects.length, next };
     for (const path of parsed.data.retract) files.delete(path);
-    for (const [path, file] of Object.entries(parsed.data.files)) files.set(path, file);
+    for (const [path, file] of Object.entries(parsed.data.files)) {
+      const was = files.get(path);
+      files.set(
+        path,
+        was !== undefined && was.hash === file.hash && was.type === file.type
+          ? { ...was, runs: was.runs.includes(file.run) ? was.runs : [...was.runs, file.run] }
+          : { type: file.type, hash: file.hash, runs: [file.run] },
+      );
+    }
   }
-  const runs = [...new Set([...files.values()].map((f) => f.run))].sort();
+  const runs = [...new Set([...files.values()].flatMap((f) => f.runs))].sort();
   return { files, runs, objects: objects.length, next };
 }
 

@@ -45,8 +45,9 @@ CREATE TABLE IF NOT EXISTS stage_build_progress (
   -- earlier run built reaches that page.
   keys_through  bigint NULL,
   full_build    boolean NOT NULL,
-  -- The key facts the first run planned with (module verdicts, placement
-  -- counts): a build of every page that continues compares them with now.
+  -- The key facts the last run planned with (module verdicts, placement
+  -- counts): the run that continues plans the readers of every fact that
+  -- changed since.
   key_facts     jsonb NOT NULL CHECK (jsonb_typeof(key_facts) = 'object'),
   started_at    timestamptz NOT NULL DEFAULT clock_timestamp()
 );
@@ -64,6 +65,10 @@ CREATE TABLE IF NOT EXISTS stage_run_plugin_reads (
 
 -- The pages a run of the build wrote (its continuation keeps them).
 CREATE INDEX IF NOT EXISTS stage_page_records_run_idx ON stage_page_records (target_id, run_id);
+-- Whether a run belongs to a build that has not ended: the feed backstop
+-- at every site build's start keeps what such a run delivered (the Stage
+-- that continues it takes it over).
+CREATE INDEX IF NOT EXISTS stage_build_progress_runs_idx ON stage_build_progress USING gin (run_ids);
 
 ALTER TABLE stage_build_progress ENABLE ROW LEVEL SECURITY;
 ALTER TABLE stage_build_progress FORCE ROW LEVEL SECURITY;

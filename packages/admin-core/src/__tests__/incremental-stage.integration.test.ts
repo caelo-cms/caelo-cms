@@ -544,6 +544,52 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     await site.expectOracleEquals(last);
   }, 300_000);
 
+  it("rows a stopped run wrote that no progress row holds are unknown: the next Stage builds every page (second review of #1883)", async () => {
+    await site.stage();
+    await stageThatStops(4, { rebuildAll: { reason: "a build whose progress is lost" } });
+    const x = (await progressRow())?.run_ids[0] as string;
+    expect((await builtBy(x)).length).toBeGreaterThan(0);
+    // A sample-mismatch retry that failed before it wrote its progress
+    // leaves the stopped run's rows without one.
+    await site.sql(async (tx) => {
+      await tx`DELETE FROM stage_build_progress_pages WHERE target_id = ${site.stagingTargetId}::uuid`;
+      await tx`DELETE FROM stage_build_progress WHERE target_id = ${site.stagingTargetId}::uuid`;
+    });
+    const next = await site.stage();
+    expect(next.plan).toMatchObject({ kind: "full" });
+    if (next.plan.kind === "full") expect(next.plan.cause).toContain("no Stage continues");
+    await site.expectOracleEquals(next);
+    // The build of every page replaced the record: no row of the stopped run is left.
+    expect(await builtBy(x)).toEqual([]);
+  }, 300_000);
+
+  it("a run's plugin reads only grow: a note of fewer reads that lands last keeps the earlier ones (second review of #1883)", async () => {
+    const { runId } = await site.stage();
+    const plugin = crypto.randomUUID();
+    const note = (tables: string[], coreOps: string[]) =>
+      site.run("stage_build.note_run_plugin_reads", {
+        runId,
+        pluginReads: { [plugin]: { slug: "p", tables, coreOps } },
+      });
+    await note(["a", "b"], ["pages.list"]);
+    // Answered concurrently: the note taken before "b" was read lands last.
+    await note(["a"], []);
+    await site.run("stage_build.note_run_plugin_reads", {
+      runId,
+      pluginReads: { [crypto.randomUUID()]: { slug: "q", tables: ["c"], coreOps: [] } },
+    });
+    const [row] = (await site.sql(
+      (tx) => tx`SELECT plugin_reads FROM stage_run_plugin_reads WHERE run_id = ${runId}::uuid`,
+    )) as { plugin_reads: Record<string, { slug: string; tables: string[]; coreOps: string[] }> }[];
+    expect(row?.plugin_reads[plugin]).toEqual({
+      slug: "p",
+      tables: ["a", "b"],
+      coreOps: ["pages.list"],
+    });
+    expect(Object.keys(row?.plugin_reads ?? {})).toHaveLength(2);
+    await site.sql((tx) => tx`DELETE FROM stage_run_plugin_reads WHERE run_id = ${runId}::uuid`);
+  }, 300_000);
+
   it("the first Stage of a target that stops is continued by the next one (review of #1883)", async () => {
     await site.stage();
     // The target as before its first Stage: no record, no state.

@@ -28,6 +28,7 @@ import {
   mergeReads,
   progressRemainder,
   recordReader,
+  runsNeitherEndedNorContinued,
 } from "./record-io.js";
 import type { SiteKey } from "./site-key.js";
 
@@ -167,6 +168,19 @@ export async function planBuild(
     else if (progress.fullBuild || (loaded?.base && baseForce === null)) continuing = progress;
   }
   if (force === null && continuing === null) force = baseForce;
+  // Second review of #1883 — rows of a run that neither ended nor belongs to
+  // the build this Stage continues (a retry after a sample mismatch that
+  // failed before it wrote its progress, a progress row lost otherwise)
+  // hold pages whose files no Stage keeps: what they recorded is unknown.
+  if (force === null && loaded !== null) {
+    const stray = await runsNeitherEndedNorContinued(
+      tx,
+      [...new Set([...loaded.recorded.values()].flatMap((r) => (r.runId ? [r.runId] : [])))],
+      continuing?.runIds ?? [],
+    );
+    if (stray.length > 0)
+      force = `the build record holds pages of a Stage that stopped and that no Stage continues (build ${stray[0]}${stray.length > 1 ? ` and ${stray.length - 1} more` : ""})`;
+  }
   const changes = await loadChanges(
     tx,
     args.targetId,
@@ -232,7 +246,13 @@ export async function planBuild(
   // one now; a stopped first build has no earlier one to keep pages from.
   // Review of #1883 — the pages kept from the stopped runs read what their
   // plugin calls read; a build of every page keeps no other page, so the
-  // base's reads and facts count only for an incremental one.
+  // base's reads count only for an incremental one. Second review of
+  // #1883 — the facts are the last run's: every page the lineage planned
+  // until then is in its progress (continued below), every other page shows
+  // the facts as that run planned with them, so what changed since is what
+  // reaches pages now. (Against the served build's, a fact that went A, B,
+  // A between runs would keep the pages a run built under B, and a fact
+  // that moved once would plan its readers again at every run.)
   const lineageReads = await loadRunPluginReads(tx, adopted);
   const oldBase = continuing !== null && !continuing.fullBuild ? (loaded?.base ?? null) : null;
   const base: PlanBase | null =
@@ -243,7 +263,7 @@ export async function planBuild(
           siteKey: now.siteKey,
           siteKeyParts: now.siteKeyParts,
           pluginReads: oldBase ? mergeReads([oldBase.pluginReads, lineageReads]) : lineageReads,
-          keyFacts: oldBase ? oldBase.keyFacts : continuing.keyFacts,
+          keyFacts: continuing.keyFacts,
           siteFiles: loaded?.base?.siteFiles ?? {},
         };
   let plan = await planStage({

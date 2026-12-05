@@ -93,6 +93,48 @@ describe("staging slot checkpoints (review of #1883)", () => {
     expect(await other.keepTaken("a.html", RUN_A)).toEqual(html("a"));
   });
 
+  it("keeps a file a later stopped run wrote again unchanged from either run (second review of #1883)", async () => {
+    const b = fakeStagingBucket({ latencyMs: 5 });
+    // X writes a page and a script its pages share, and stops.
+    const x = await GcsSlotSync.open(b.bucket, null);
+    await put(x, "p.html", "p", RUN_A);
+    await put(x, "s.js", "s", RUN_A);
+    await x.checkpoint({ final: true });
+    // Y continues: the sample check builds X's page again, identically, and
+    // a page of its own writes the shared script again; Y stops too.
+    const y = await GcsSlotSync.open(b.bucket, null);
+    await put(y, "p.html", "p", RUN_B);
+    await put(y, "s.js", "s", RUN_B);
+    await put(y, "q.html", "q", RUN_B);
+    await y.checkpoint({ final: true });
+    // Z keeps the page from X (its record row still names X) and the
+    // script from either run whose pages it keeps.
+    const z = await GcsSlotSync.open(b.bucket, null);
+    expect(z.partialRuns).toEqual([RUN_A, RUN_B].sort());
+    expect(await z.keepTaken("p.html", RUN_A)).toEqual(html("p"));
+    expect(await z.keepTaken("s.js", RUN_A)).toEqual(html("s"));
+    expect(await z.keepTaken("q.html", RUN_B)).toEqual(html("q"));
+    const z2 = await GcsSlotSync.open(b.bucket, null);
+    expect(await z2.keepTaken("s.js", RUN_B)).toEqual(html("s"));
+    expect(await z2.keepTaken("p.html", RUN_B)).toEqual(html("p"));
+    // A run that never wrote those bytes is still refused.
+    await expect(z2.keepTaken("q.html", RUN_A)).rejects.toThrow(/wrote there/);
+  });
+
+  it("names only the later run for a file it wrote over with other bytes (second review of #1883)", async () => {
+    const b = fakeStagingBucket({ latencyMs: 5 });
+    const x = await GcsSlotSync.open(b.bucket, null);
+    await put(x, "p.html", "old", RUN_A);
+    await x.checkpoint({ final: true });
+    const y = await GcsSlotSync.open(b.bucket, null);
+    await put(y, "p.html", "new", RUN_B);
+    await y.checkpoint({ final: true });
+    const z = await GcsSlotSync.open(b.bucket, null);
+    await expect(z.keepTaken("p.html", RUN_A)).rejects.toThrow(/wrote there/);
+    const z2 = await GcsSlotSync.open(b.bucket, null);
+    expect(await z2.keepTaken("p.html", RUN_B)).toEqual(html("new"));
+  });
+
   it("retracts a checkpointed file before it writes over it, in one object for many", async () => {
     const b = fakeStagingBucket({ latencyMs: 10 });
     const stopped = await GcsSlotSync.open(b.bucket, null);

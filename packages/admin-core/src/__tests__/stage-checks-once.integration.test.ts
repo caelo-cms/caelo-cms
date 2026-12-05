@@ -3,11 +3,12 @@
 /**
  * #1873 — the work a Stage does before its build follows what it merged.
  *
- *   - The reference check reads the site's content instances once per
- *     Stage: the build's start (`deploy.start_trigger`) checks the merged
- *     state, and the merge the Stage flow runs before it no longer checks
- *     the same state a second time (it was most of a merge's time, and
- *     grew with every page of the site).
+ *   - The reference check reads the site's content instances at most once
+ *     per Stage: the merge the Stage flow runs no longer checks the merged
+ *     state (it was most of a merge's time, and grew with every page of
+ *     the site), nor does the build's start (#1926: the check runs after
+ *     the Stage's drain, `links.stage_references`, from its records; a
+ *     check of every page reads every instance once).
  *   - The merge of a one-list change reads the same rows at 40 and at 400
  *     pages.
  *
@@ -28,6 +29,7 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { sql } from "drizzle-orm";
 import { mergeDraftToMainOp } from "../ops/chat/draft-ops.js";
+import { stageReferencesOp } from "../ops/content/link-integrity.js";
 import { startTriggerOp } from "../ops/deploy-trigger.js";
 import { registerAdminOps } from "../register.js";
 import { mergeWithReferencesLeftToBuild } from "../stage/references-checked-by-build.js";
@@ -285,7 +287,7 @@ describe("#1873 — the checks before a Stage's build", () => {
 
   // After the list test: the site has 400 pages, so every read the planner
   // can serve from an index is served from one.
-  it("read the content instances once: the build's start checks, the Stage's merge does not", async () => {
+  it("read the content instances once: the reference check after the drain checks, the Stage's merge and the build's start do not", async () => {
     const chat = await openChat("Broken link");
     const ids = new Map(
       (
@@ -321,18 +323,37 @@ describe("#1873 — the checks before a Stage's build", () => {
       const r0 = await rowsRead(tx);
       const merged = await stageMerge(tx, chat.id, true);
       const r1 = await rowsRead(tx);
+      const runId = crypto.randomUUID();
       const started = (await startTriggerOp.handler(
         OWNER,
-        { targetName: "staging", runId: crypto.randomUUID(), leaseTtlMs: 60_000 },
+        { targetName: "staging", runId, leaseTtlMs: 60_000 },
         tx,
       )) as Result;
       if (!started.ok) throw new Error(`start: ${JSON.stringify(started.error)}`);
       const r2 = await rowsRead(tx);
+      const [staging] = (await tx.execute(
+        sql`SELECT id::text AS id FROM deploy_targets WHERE name = 'staging'`,
+      )) as unknown as { id: string }[];
+      // A check of every page: the most a Stage's check reads.
+      const checked = (await stageReferencesOp.handler(
+        { actorId: OWNER_ID, actorKind: "system", requestId: "t1873" },
+        {
+          targetId: staging?.id as string,
+          runId,
+          keysThrough: null,
+          force: "the test checks every page",
+        },
+        tx,
+      )) as Result;
+      if (!checked.ok) throw new Error(`references: ${JSON.stringify(checked.error)}`);
+      const r3 = await rowsRead(tx);
       return {
         merged,
-        started: started.value as { linkWarnings: string[]; phases: { phase: string }[] },
+        started: started.value as { phases: { phase: string }[] },
+        checked: checked.value as { warnings: string[] },
         mergeReads: readSince(r0, r1, "content_instances"),
         startReads: readSince(r1, r2, "content_instances"),
+        checkReads: readSince(r2, r3, "content_instances"),
       };
     });
     // Any other caller's merge checks, and reads every instance itself: the
@@ -343,20 +364,22 @@ describe("#1873 — the checks before a Stage's build", () => {
       return { merged, reads: readSince(r0, await rowsRead(tx), "content_instances") };
     });
     console.info(
-      `[t1873] content-instance rows read: merge ${stage.mergeReads}, build start ${stage.startReads}, a merge that checks ${checking.reads}; live instances ${instances}`,
+      `[t1873] content-instance rows read: merge ${stage.mergeReads}, build start ${stage.startReads}, check after the drain ${stage.checkReads}, a merge that checks ${checking.reads}; live instances ${instances}`,
     );
     // The merge reads what it merges, not the site.
     expect(stage.mergeReads).toBeLessThan(instances / 4);
-    // The build's start reads every instance, once.
-    expect(stage.startReads).toBeGreaterThanOrEqual(instances);
-    expect(stage.startReads).toBeLessThan(2 * instances);
-    // The check moved, it was not lost: the build's start reports the link.
-    expect(stage.merged.linkWarnings).toEqual([]);
-    expect(stage.started.linkWarnings.join(" ")).toContain(target);
-    // …and times it (start.references, inside `start`).
+    // #1926 — the build's start checks nothing on staging (a production
+    // build's gate does, start.references)…
+    expect(stage.startReads).toBe(0);
     expect(stage.started.phases.map((p) => p.phase)).toEqual(
       expect.arrayContaining(["start.seo", "start.references", "start.plugins", "start"]),
     );
+    // …the check after the drain reads every instance, once, at most…
+    expect(stage.checkReads).toBeGreaterThanOrEqual(instances);
+    expect(stage.checkReads).toBeLessThan(2 * instances);
+    // …and the check moved, it was not lost: it reports the link.
+    expect(stage.merged.linkWarnings).toEqual([]);
+    expect(stage.checked.warnings.join(" ")).toContain(target);
 
     expect(checking.reads).toBeGreaterThanOrEqual(instances);
     expect(checking.merged.linkWarnings.join(" ")).toContain(target);

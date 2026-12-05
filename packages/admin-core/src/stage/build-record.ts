@@ -364,6 +364,17 @@ export async function applyBuildRecord(
     `);
   }
   await foldLineagePageChanges(tx, summary.progress.runIds);
+  // Second review of #1883 — the rows the stopped runs wrote are this
+  // build's: the next Stage keeps their pages from the build staging serves
+  // (this one), so a row's run says only which build of the target holds
+  // it. Every row of the record is then a run's that ended, and a row of
+  // one that did not is a build no Stage continues (build-plan.ts).
+  const earlier = summary.progress.runIds.filter((id) => id !== runId);
+  if (earlier.length > 0)
+    await tx.execute(sql`
+      UPDATE stage_page_records SET run_id = ${runId}::uuid
+      WHERE target_id = ${target}::uuid AND run_id = ANY(${uuidArray(earlier)})
+    `);
   // The build ended: nothing is left to continue.
   await clearBuildProgress(tx, target);
   await tx.execute(sql`
@@ -389,6 +400,9 @@ export async function applyBuildRecord(
  * calls it before it answers the plugin call that read something new, so
  * every page the run commits has its reads stored: a Stage that continues
  * the run plans with them ({@link applyBuildRecord} merges them at the end).
+ * Second review of #1883 — a note adds to what is stored, never replaces
+ * it: plugin calls are answered concurrently, so a note of fewer reads can
+ * land after one of more. One statement, the union per plugin.
  */
 export const noteRunPluginReadsOp = defineOperation({
   name: "stage_build.note_run_plugin_reads",
@@ -416,7 +430,20 @@ export const noteRunPluginReadsOp = defineOperation({
     await tx.execute(sql`
       INSERT INTO stage_run_plugin_reads (run_id, plugin_reads)
       VALUES (${input.runId}::uuid, ${jsonbParam(input.pluginReads)})
-      ON CONFLICT (run_id) DO UPDATE SET plugin_reads = EXCLUDED.plugin_reads
+      ON CONFLICT (run_id) DO UPDATE SET plugin_reads = coalesce((
+        SELECT jsonb_object_agg(k.id, jsonb_build_object(
+          'slug', coalesce(n.v ->> 'slug', o.v ->> 'slug'),
+          'tables', (SELECT coalesce(jsonb_agg(DISTINCT t.x ORDER BY t.x), '[]'::jsonb) FROM (
+            SELECT jsonb_array_elements_text(coalesce(o.v -> 'tables', '[]'::jsonb))
+            UNION SELECT jsonb_array_elements_text(coalesce(n.v -> 'tables', '[]'::jsonb))) AS t(x)),
+          'coreOps', (SELECT coalesce(jsonb_agg(DISTINCT c.x ORDER BY c.x), '[]'::jsonb) FROM (
+            SELECT jsonb_array_elements_text(coalesce(o.v -> 'coreOps', '[]'::jsonb))
+            UNION SELECT jsonb_array_elements_text(coalesce(n.v -> 'coreOps', '[]'::jsonb))) AS c(x))))
+        FROM (SELECT jsonb_object_keys(stage_run_plugin_reads.plugin_reads)
+              UNION SELECT jsonb_object_keys(EXCLUDED.plugin_reads)) AS k(id)
+        LEFT JOIN LATERAL (SELECT stage_run_plugin_reads.plugin_reads -> k.id) AS o(v) ON true
+        LEFT JOIN LATERAL (SELECT EXCLUDED.plugin_reads -> k.id) AS n(v) ON true
+      ), '{}'::jsonb)
     `);
     return ok({});
   },

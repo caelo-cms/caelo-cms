@@ -15,7 +15,7 @@ Per staging target (migration 1130):
 | `stage_page_records` | per page: its face digest and link digest, its stored set face, whether it is built, its files with their hashes, the page sets it showed (`page_sets`), whether it showed the run's time (`clock`), and its entries for the site files (`entries`). A row the Stage wrote as it was is not rewritten |
 | `stage_page_deps` | per built page: the read keys its build read (GIN-indexed for the planner's join), rewritten only when they changed — a Stage rebuilds many pages whose keys stay the same |
 | `stage_page_records_pending` | unused since #1883 (the record is written per chunk); dropped by a later contract migration |
-| `stage_build_progress`, `stage_build_progress_pages` | migration 1150 (#1883): the build that has not ended yet — its runs, its site key, the changed-key mark and key facts of its first run, whether it builds every page, and (incremental) the pages it planned |
+| `stage_build_progress`, `stage_build_progress_pages` | migration 1150 (#1883): the build that has not ended yet — its runs, its site key, the changed-key mark of its first run, the key facts of its last run, whether it builds every page, and (incremental) the pages it planned |
 | `stage_reference_pages`, `stage_reference_state` | migration 1152 (#1926): per page, its link issues and what its references read; per target, which Stage brought them up to date (see "The reference check") |
 | `stage_run_plugin_reads` | migration 1150 (#1883): per run, what its plugins' per-page calls read so far, for the Stage that continues it |
 | `stage_changed_keys` | the read keys the journal reports changed since the record's build, numbered; a Stage plans from them and clears what it read |
@@ -54,9 +54,9 @@ the chunk it was in.
 
 Before its first page the build writes its progress (`stage_build_progress`,
 `writeProgress`): the runs of the build that has not ended (oldest first),
-its site key, whether it builds every page, the changed-key mark and the key
-facts of its FIRST run, and an incremental build's planned pages
-(`stage_build_progress_pages`). `stage_build_state.base_run_id` stays the
+its site key, whether it builds every page, the changed-key mark of its
+FIRST run, the key facts of the run that wrote it (the last one), and an
+incremental build's planned pages (`stage_build_progress_pages`). `stage_build_state.base_run_id` stays the
 last Stage that ended, so a reader of the record that must know what is
 built (the audit, `stage_run_pages`) reads the progress row too: while one
 exists, the record holds pages of runs that did not end.
@@ -64,6 +64,9 @@ exists, the record holds pages of runs that did not end.
 What the plugins' per-page calls of a run read is stored as it grows
 (`stage_run_plugin_reads`, written by the admin before it answers the call
 that read something new), so every page a run commits has its reads stored.
+A note adds to what is stored (the union per plugin, in one statement):
+plugin calls are answered concurrently, and a note of fewer reads may land
+after one of more.
 
 `deploy.finish_trigger` ends the build (`applyBuildRecord`): a build of every
 page drops the rows of no run of it; the plugin reads of all its runs merge
@@ -88,21 +91,40 @@ went away, kill the generator at once, also while it ends its chunk.
 The next Stage continues the build (`build-plan.ts`) when it is not told to
 build every page and its site key is the stopped build's: it plans every key
 noted after the first run's mark, so a change to a page an earlier run built
-reaches that page; keeps the pages the stopped runs wrote from their files
+reaches that page; plans the readers of every key fact that differs from
+the facts the last run planned with (every page planned until then is in
+the progress, every other page shows those facts; against the served
+build's facts a fact that went A, B, A between runs would keep the pages a
+run built under B, and one that moved once would plan its readers again at
+every run); keeps the pages the stopped runs wrote from their files
 where it can keep from them; and builds the rest (a stopped incremental
 build's planned pages it did not write: reason `continued`). An incremental
 build continues only while the record's base can be planned from; a build of
 every page does not depend on the base, so it also continues the first Stage
 of a target (no state yet) and a Stage whose base a plugin problem makes
 unusable. A plan that builds every page starts a new lineage of its own run.
-Under another site key, or after 99 runs, the Stage builds every page.
+Under another site key, or after 99 runs, the Stage builds every page. So
+does a Stage whose record holds rows of a run that neither ended nor belongs
+to the build it continues (a sample-mismatch retry that failed before it
+wrote its progress): what those rows say was built is not in any slot a
+Stage keeps from, so the rows are unknown (`runsNeitherEndedNorContinued`).
+The Stage that ends a build makes its stopped runs' rows its own
+(`applyBuildRecord`), so every other row is of a run that ended.
 
 What the stopped runs delivered to the content feed is taken over by the run
-that continues them (`content_feed.adopt_runs`): it offers their pages
-without reading them again, unless they changed, and their deliveries commit
-with it. A plugin whose state moved since gets nothing taken over. What a
-Stage that is not continued left pending is discarded at the next Stage's
-start; a run that failed, not stopped, discards its own at once.
+that continues them (`content_feed.adopt_runs`), right after its plan and
+before the observers are asked which kept pages they need (they answer from
+what was delivered): it offers their pages without reading them again,
+unless they changed, and their deliveries commit with it. A plugin whose
+state moved since gets nothing taken over. The takeover commits on its own,
+before the run's first chunk: a run that dies in between holds what it took
+over, no Stage continues it, and the next Stage delivers those pages again
+(time, never a wrong page). What a Stage that is not continued left pending
+is discarded by the run that does not continue it, or, when no plugin
+subscribes then, by the feed backstop at the next site build's start
+(`discardOrphanedFeedState`, with the run's collection changes), which never
+drops a run a progress row still holds. A run that failed, not stopped,
+discards its own at once.
 
 ### Staging slot checkpoints
 
@@ -112,8 +134,11 @@ one checkpoint file, it writes one small object per chunk under
 each with that run. One serialized writer writes them, each object once (a
 bucket takes about one write per second per object). A file a checkpoint
 names is written over only after a retraction is stored, many retractions to
-one object. A continuing Stage keeps a file only from the run that wrote it
-(`keepTaken`). Files kept from the served build are not checkpointed (a
+one object. A continuing Stage keeps a file only from a run that wrote it
+(`keepTaken`). A later run that writes bytes the slot holds already (the
+sample check builds a stopped run's page again, a script two runs' pages
+share) names itself too, and the folded checkpoints keep every run that
+wrote those bytes: a record row of either run keeps the file. Files kept from the served build are not checkpointed (a
 continuing Stage keeps them from the served build again), so a one-page
 Stage writes a checkpoint of a few files. The checkpoints are deleted before
 the slot's manifest is written, so a slot with a manifest has none.

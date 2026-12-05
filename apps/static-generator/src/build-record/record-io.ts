@@ -119,6 +119,31 @@ export async function loadRecordBase(
 }
 
 /**
+ * Second review of #1883 — the runs among `runIds` (those the record's rows
+ * name) that did not end with success and are not among `continued`: their
+ * rows were written by a build that stopped, and no Stage keeps its files.
+ * A run whose record is gone counts too (unknown is not ended). One read of
+ * the runs, not of the rows.
+ */
+export async function runsNeitherEndedNorContinued(
+  tx: TransactionRunner,
+  runIds: readonly string[],
+  continued: readonly string[],
+): Promise<string[]> {
+  const open = runIds.filter((id) => !continued.includes(id));
+  if (open.length === 0) return [];
+  const ended = new Set(
+    (
+      (await tx.execute(sql`
+        SELECT id::text AS id FROM deploy_runs
+        WHERE id = ANY(${uuidArray(open)}) AND status = 'succeeded'
+      `)) as unknown as { id: string }[]
+    ).map((r) => r.id),
+  );
+  return open.filter((id) => !ended.has(id)).sort();
+}
+
+/**
  * Review of #1883 — what the plugins' per-page calls of `runIds` read
  * (`stage_run_plugin_reads`), merged: a Stage that continues those runs
  * keeps their pages, so it plans with what those pages read.
@@ -464,7 +489,12 @@ export async function writeProgress(
 
 /**
  * #1883 — the pages an unfinished incremental build planned that none of
- * its runs wrote: the build that continues it builds them.
+ * its runs built: the build that continues it builds them. Second review of
+ * #1883 — built is what a run's page changes say (`stage_run_pages`, a row
+ * for every page it built, `same` included, committed with the page's
+ * record): a page a run built as its record already was keeps its row as
+ * it was, under an earlier run, and asking the rows would build it again
+ * at every run of the build.
  */
 export async function progressRemainder(
   tx: TransactionRunner,
@@ -473,9 +503,10 @@ export async function progressRemainder(
 ): Promise<string[]> {
   const rows = (await tx.execute(sql`
     SELECT p.page_id::text AS page_id FROM stage_build_progress_pages p
-    LEFT JOIN stage_page_records r ON r.target_id = p.target_id AND r.page_id = p.page_id
     WHERE p.target_id = ${targetId}::uuid
-      AND (r.page_id IS NULL OR NOT (r.run_id = ANY(${uuidArray(runIds)})))
+      AND NOT EXISTS (
+        SELECT 1 FROM stage_run_pages s
+        WHERE s.run_id = ANY(${uuidArray(runIds)}) AND s.page_id = p.page_id)
   `)) as unknown as { page_id: string }[];
   return rows.map((r) => r.page_id);
 }
