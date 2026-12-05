@@ -3,6 +3,7 @@
   import { confirmSubmit } from "#lib/confirm.svelte.js";
   import { enhance } from '$app/forms';
   import { Button } from '#lib/components/ui/button/index.js';
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   let { data, form } = $props();
 </script>
 
@@ -177,7 +178,7 @@
           <form method="post" action="?/revoke" use:enhance use:confirmSubmit={{ title: `Revoke ${capability} from ${item.slug}?`, description: "The plugin can no longer use this capability; features that rely on it stop working.", confirmLabel: "Revoke" }}>
           <input type="hidden" name="_csrf" value={data.csrfToken} />
             <input type="hidden" name="installationId" value={item.id} /><input type="hidden" name="capability" value={capability} />
-            <Button type="submit" variant="outline">Revoke {capability}</Button>
+            <Button type="submit" disabled={untilHydrated()} variant="outline">Revoke {capability}</Button>
           </form>
         {/each}
       {/if}

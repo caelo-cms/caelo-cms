@@ -29,6 +29,7 @@
   const isDark = $derived(mode.current === "dark");
   import CaeloMark from "#lib/components/CaeloMark.svelte";
   import NotificationBell from "#lib/components/NotificationBell.svelte";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { isNavigatingTo } from "#lib/navigation-feedback.js";
   import RunningAgentsIndicator from "#lib/components/agents/RunningAgentsIndicator.svelte";
   import { Button } from "#lib/components/ui/button/index.js";
@@ -251,6 +252,7 @@
       {#if nav.content.length > 0}
         <button
           type="button"
+          disabled={untilHydrated()}
           class="flex w-full items-center gap-3 rounded-md px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground motion-reduce:transition-none"
           aria-expanded={contentExpanded}
           aria-controls="{idPrefix}nav-group-{CONTENT_GROUP_ID}"
@@ -281,6 +283,7 @@
       {#if nav.plugins.length > 0}
         <button
           type="button"
+          disabled={untilHydrated()}
           class="flex w-full items-center gap-3 rounded-md px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground motion-reduce:transition-none"
           aria-expanded={pluginsExpanded}
           aria-controls="{idPrefix}nav-group-{PLUGINS_GROUP_ID}"

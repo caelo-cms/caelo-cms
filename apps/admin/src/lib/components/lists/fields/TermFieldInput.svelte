@@ -6,6 +6,7 @@
    * value is the array of `caelo:term/<listId>/<itemId>` references.
    */
   import { Select } from "#lib/components/ui/select/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { type VocabularyChoice, termChoices } from "#lib/lists/field-context.js";
 
   interface Props {
@@ -49,7 +50,7 @@
         <input
           type="checkbox"
           checked={selected.includes(c.ref)}
-          {disabled}
+          disabled={untilHydrated(disabled)}
           onchange={(e) => toggle(c.ref, (e.currentTarget as HTMLInputElement).checked)}
         />
         {c.name}

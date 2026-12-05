@@ -34,6 +34,7 @@
   import { Input } from "#lib/components/ui/input/index.js";
   import { Textarea } from "#lib/components/ui/textarea/index.js";
   import { Toggle } from "#lib/components/ui/toggle/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { cn } from "#lib/utils.js";
   import RunningAgentsBar from "#lib/components/agents/RunningAgentsBar.svelte";
   import { coalescedRefresh } from "#lib/components/edit/coalesced-refresh.js";
@@ -197,15 +198,6 @@
 
   let messages = $state<ChatMessage[]>(initialMessages);
   let composer = $state("");
-  /**
-   * SSR renders the composer disabled; onMount flips it. Until
-   * hydration the keydown/submit handlers don't exist, so a visitor
-   * (or Playwright) typing into the server-rendered textarea would
-   * hit Enter into the void — CI lost exactly that race on every
-   * cold-started run. Disabled-until-hydrated makes readiness visible
-   * to actionability checks instead of a silent no-op window.
-   */
-  let hydrated = $state(false);
   let composerEl = $state<HTMLTextAreaElement | null>(null);
   // #1460 — the Owner runs this install without an AI key: the composer gives
   // way to a notice, and nothing here starts a turn. Approval cards stay,
@@ -1711,8 +1703,6 @@
    * action for the operator, in the editor's own trusted UI.
    */
   onMount(() => {
-    // Hydration gate — see the composer's `disabled` binding.
-    hydrated = true;
     // v0.2.63 — initial fetch of pending proposals scoped to this
     // chat. Subsequent refreshes are triggered by tool-result events
     // (the runner just queued or executed something).
@@ -2704,6 +2694,7 @@
           {#if !followBottom && hasNewContent}
             <button
               type="button"
+              disabled={untilHydrated()}
               onclick={jumpToLatest}
               class="absolute bottom-2 left-1/2 inline-flex -translate-x-1/2 items-center gap-1 rounded-full border bg-background px-3 py-1 text-xs shadow-md hover:bg-accent"
               data-testid="chat-jump-latest"
@@ -2717,7 +2708,7 @@
         {#if previewSelection}
           <div class="flex items-center gap-2 px-2 text-xs" data-testid="plugin-selection-chip">
             <span class="rounded-full bg-primary/10 px-2 py-1">{previewSelection.label}</span>
-            {#if onClearPreviewSelection}<button type="button" onclick={onClearPreviewSelection} aria-label="Remove preview reference">×</button>{/if}
+            {#if onClearPreviewSelection}<button type="button" disabled={untilHydrated()} onclick={onClearPreviewSelection} aria-label="Remove preview reference">×</button>{/if}
           </div>
         {/if}
         {#if chips.length > 0}
@@ -2738,6 +2729,7 @@
                 </span>
                 <button
                   type="button"
+                  disabled={untilHydrated()}
                   onclick={() => void togglePin(i)}
                   class="text-muted-foreground hover:text-foreground"
                   aria-label={c.pinned ? "Unpin chip" : "Pin chip across messages"}
@@ -2747,6 +2739,7 @@
                 </button>
                 <button
                   type="button"
+                  disabled={untilHydrated()}
                   onclick={() => removeChip(i)}
                   class="text-muted-foreground hover:text-foreground"
                   aria-label="Remove chip">×</button
@@ -2903,6 +2896,7 @@
                       </span>
                       <div class="flex gap-1.5">
                         <select
+                          disabled={untilHydrated()}
                           class="rounded border bg-background px-1 py-0.5"
                           value={k.provider}
                           onchange={(e) =>
@@ -2917,6 +2911,7 @@
                         </select>
                         <input
                           type="password"
+                          disabled={untilHydrated()}
                           autocomplete="off"
                           class="min-w-0 flex-1 rounded border bg-background px-1.5 py-0.5"
                           placeholder="API key"
@@ -2931,6 +2926,7 @@
                       <label class="flex items-center gap-1.5">
                         <input
                           type="checkbox"
+                          disabled={untilHydrated()}
                           checked={k.staging}
                           onchange={(e) =>
                             (visitorAiKeys = {
@@ -2956,15 +2952,15 @@
                     <button
                       type="button"
                       class={buttonVariants({ variant: "decide", size: "sm" })}
-                      disabled={(external ? approvalDeciding[a.approvalId] === true : streaming) ||
-                        missing.length > 0}
+                      disabled={untilHydrated((external ? approvalDeciding[a.approvalId] === true : streaming) ||
+                        missing.length > 0)}
                       data-testid="chat-approval-approve"
                       onclick={() => resolveSdkApproval(a, true)}>Approve</button
                     >
                     <button
                       type="button"
                       class={buttonVariants({ variant: "outline", size: "sm" })}
-                      disabled={external ? approvalDeciding[a.approvalId] === true : streaming}
+                      disabled={untilHydrated(external ? approvalDeciding[a.approvalId] === true : streaming)}
                       data-testid="chat-approval-reject"
                       onclick={() => resolveSdkApproval(a, false)}>Reject</button
                     >
@@ -3102,6 +3098,7 @@
               {#each firstRunSuggestions as sug (sug.label)}
                 <button
                   type="button"
+                  disabled={untilHydrated()}
                   data-kind={sug.kind}
                   class="rounded-full border border-primary/30 bg-primary/5 px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-primary/10"
                   onclick={() => void sendAutoMessage(sug.message, "operator")}
@@ -3123,6 +3120,7 @@
                   />
                   <button
                     type="button"
+                    disabled={untilHydrated()}
                     aria-label={`Remove ${att.alt}`}
                     class="absolute -right-1.5 -top-1.5 flex size-4 items-center justify-center rounded-full bg-foreground text-[10px] leading-none text-background"
                     onclick={() => {
@@ -3141,6 +3139,7 @@
             <input
               bind:this={imageInput}
               type="file"
+              disabled={untilHydrated()}
               accept={CHAT_IMAGE_MIMES.join(",")}
               multiple
               class="sr-only"
@@ -3154,7 +3153,7 @@
               }}
             />
             <Button type="button" variant="outline" size="sm"
-              disabled={!hydrated || uploadingImages || pendingAttachments.length >= MAX_PENDING_ATTACHMENTS}
+              disabled={untilHydrated(uploadingImages || pendingAttachments.length >= MAX_PENDING_ATTACHMENTS)}
               onclick={() => imageInput?.click()} data-testid="chat-attach-images">
               <ImagePlus class="mr-1.5 size-4" />
               {uploadingImages ? "Uploading…" : "Add images"}
@@ -3177,7 +3176,7 @@
               dragOver && "border-primary ring-2 ring-primary/30",
             )}
             data-testid="chat-composer"
-            disabled={!hydrated}
+            disabled={untilHydrated()}
             oninput={() => {
               autoSizeComposer();
               detectMention();
@@ -3198,6 +3197,7 @@
                     <li>
                       <button
                         type="button"
+                        disabled={untilHydrated()}
                         class={cn(
                           "flex w-full items-center gap-2 px-3 py-1.5 text-left",
                           i === mentionIndex ? "bg-accent" : "hover:bg-accent/60",
@@ -3217,6 +3217,7 @@
                     <li>
                       <button
                         type="button"
+                        disabled={untilHydrated()}
                         class={cn(
                           "flex w-full flex-col items-start px-3 py-1.5 text-left",
                           i === mentionIndex ? "bg-accent" : "hover:bg-accent/60",
@@ -3296,7 +3297,7 @@
                 type="submit"
                 size="sm"
                 class="ml-auto"
-                disabled={!hydrated || uploadingImages || (composer.trim().length === 0 && pendingAttachments.length === 0)}
+                disabled={untilHydrated(uploadingImages || (composer.trim().length === 0 && pendingAttachments.length === 0))}
                 data-testid="chat-send"
               >
                 Send
