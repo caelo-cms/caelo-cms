@@ -432,9 +432,36 @@ export interface PublishNowReport {
 const HOLDER = `publish-now:${process.pid}:${crypto.randomUUID()}`;
 
 /**
+ * Review of #1944 — the drain of each plugin this process runs now, so the
+ * next one waits for it. Every drain of the process claims the consumer as
+ * {@link HOLDER}, and a holder may claim again, so the claim keeps only
+ * other instances out: two drains of one process at once could each read
+ * a batch, and the one holding a row's older value could write it outside
+ * after the other published the newer value and moved the cursor past it.
+ */
+const draining = new Map<string, Promise<void>>();
+
+/** Run `drain` once the plugin's earlier drain in this process has ended. */
+async function oneDrainAtATime<T>(pluginId: string, drain: () => Promise<T>): Promise<T> {
+  const before = draining.get(pluginId) ?? Promise.resolve();
+  const mine = before.then(drain);
+  const ended = mine.then(
+    () => undefined,
+    () => undefined,
+  );
+  draining.set(pluginId, ended);
+  try {
+    return await mine;
+  } finally {
+    if (draining.get(pluginId) === ended) draining.delete(pluginId);
+  }
+}
+
+/**
  * Publish a plugin's pending now and both changes outside: poll, write,
  * commit, until the journal has nothing more or `deadline` passes. Throws
- * when a database refuses: the cursor stays, so nothing is skipped.
+ * when a database refuses: the cursor stays, so nothing is skipped. Drains
+ * of one plugin in this process run one after the other.
  *
  * @param opts.waitForClaimMs how long to wait while another instance
  *   holds the consumer (a drain right after a write waits, so the write
@@ -448,6 +475,16 @@ export async function drainPublishNow(
   registerPublishNowOps(infra.registry);
   const tables = publishedTablesOf(plugin.tables);
   if (tables.length === 0) return { written: 0, deleted: 0, busy: false, more: false };
+  return oneDrainAtATime(plugin.pluginId, () => drainOnce(infra, plugin, tables, opts));
+}
+
+/** One drain of {@link drainPublishNow}, alone among the plugin's drains in this process. */
+async function drainOnce(
+  infra: PublishNowInfra,
+  plugin: { readonly pluginId: string; readonly slug: string },
+  tables: readonly PublishedTable[],
+  opts: { readonly deadline: number; readonly waitForClaimMs?: number },
+): Promise<PublishNowReport> {
   const name = publishNowConsumerName(plugin.pluginId);
   const schema = pluginTablesSchema(plugin.slug);
   const ctx = tablesContext(plugin.pluginId, "plugin-tables-publish-now");

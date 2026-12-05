@@ -25,7 +25,7 @@ import { bootstrap, loadedPlugins, resetPluginHost } from "../index.js";
 import { registerPluginStorageOps, STORAGE_OPS } from "../storage-ops.js";
 import { collectBatch, collectSources, drainTable, tablesContext } from "./collect.js";
 import { COLLECT_OPS, registerCollectOps } from "./collect-ops.js";
-import { drainPublishNow } from "./publish-now.js";
+import { drainPublishNow, PUBLISH_NOW_OPS } from "./publish-now.js";
 import { runPluginCollect, runPluginRetention } from "./tick.js";
 
 const actorId = "00000000-0000-0000-0000-00000000ffff";
@@ -632,6 +632,51 @@ describe("publish now (#1893)", () => {
       tx.unsafe(`SELECT blocked FROM ${SCHEMA}.accounts`),
     )) as { blocked: boolean }[];
     expect(outside).toEqual([{ blocked: true }]);
+  });
+
+  it("runs one drain of a plugin at a time in a process (review of #1944)", async () => {
+    // Every drain of a process claims the consumer as the same holder, so
+    // only the process itself can keep two of them from overlapping: two at
+    // once could publish a row's older value over its newer one.
+    let inFlight = 0;
+    let most = 0;
+    const watched = new Proxy(registry, {
+      get(target, prop) {
+        if (prop === "lookup")
+          return (name: string) => {
+            const found = target.lookup(name);
+            if (name !== PUBLISH_NOW_OPS.poll || !found.ok) return found;
+            const op = found.value;
+            return {
+              ok: true,
+              value: {
+                ...op,
+                handler: async (...args: Parameters<typeof op.handler>) => {
+                  inFlight += 1;
+                  most = Math.max(most, inFlight);
+                  try {
+                    await Bun.sleep(150);
+                    return await op.handler(...args);
+                  } finally {
+                    inFlight -= 1;
+                  }
+                },
+              },
+            };
+          };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const drain = () =>
+      drainPublishNow(
+        { adapter, stagingAdapter, registry: watched },
+        { ...plugin(), tables: TABLES },
+        { deadline: Date.now() + 30_000 },
+      );
+    const [a, b] = await Promise.all([drain(), drain()]);
+    expect([a.busy, b.busy]).toEqual([false, false]);
+    expect(most).toBe(1);
   });
 
   it("rebuilds after a lost cursor: every admin row out, stale outside rows gone", async () => {
