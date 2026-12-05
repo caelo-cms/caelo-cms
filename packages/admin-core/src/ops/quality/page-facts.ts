@@ -9,13 +9,24 @@
  *   quality_audits.read_page_facts    the kept facts of a running audit's
  *                                     pages whose key matches
  *   quality_audits.write_page_facts   keep facts the audit's job took
- *   quality_audits.rebuild_page_facts empty the table: the next audit of
+ *   quality_audits.rebuild_page_facts empty both tables: the next audit of
  *                                     each target reads every page
  *
  * The admin never reads facts: it keeps the gzip the job sent and returns
  * it as it is. A page's row follows the build record's row of the page
  * (foreign key, ON DELETE CASCADE), so a page a Stage drops loses its
  * facts with its record, and facts exist only for pages a record names.
+ *
+ * #1885 (migration 1171) — a record names parts (page-facts-parts.ts), each
+ * kept once per target by its digest: the chrome's facts once for the
+ * site, not once per page.
+ *
+ *   quality_audits.read_fact_parts    the parts kept records name
+ *   quality_audits.gc_fact_parts      drop parts no record names (daily)
+ *
+ * A part no record names any more goes with the daily sweep; a record
+ * naming a part that went (a sweep racing a write) only makes the next
+ * audit read that page again.
  */
 
 import { defineOperation, type QueryError, textArray, uuidArray } from "@caelo-cms/query-api";
@@ -23,9 +34,12 @@ import { err, ok, type Result } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  auditFactsPartsReadSchema,
   auditFactsReadSchema,
   auditFactsWriteSchema,
+  type WireFactsPart,
   type WireKeptFacts,
+  wireFactsPartSchema,
   wireKeptFactsSchema,
 } from "../../quality/audit-job-wire.js";
 import { jsonbParam } from "../../sql-helpers.js";
@@ -66,7 +80,8 @@ export const readPageFactsOp = defineOperation({
     if (target === null) return notRunning("quality_audits.read_page_facts", input.auditRunId);
     if (input.pages.length === 0) return ok({ facts: [] });
     const rows = (await tx.execute(sql`
-      SELECT f.page_id::text AS page_id, f.facts_key, f.deps, encode(f.facts, 'base64') AS facts
+      SELECT f.page_id::text AS page_id, f.facts_key, f.deps, encode(f.facts, 'base64') AS facts,
+             f.parts
       FROM unnest(${uuidArray(input.pages.map((p) => p.pageId))},
                   ${textArray(input.pages.map((p) => p.key))}) AS t(page_id, facts_key)
       JOIN quality_page_facts f
@@ -76,6 +91,7 @@ export const readPageFactsOp = defineOperation({
       facts_key: string;
       deps: Record<string, string>;
       facts: string;
+      parts: string[];
     }[];
     return ok({
       facts: rows.map(
@@ -85,7 +101,34 @@ export const readPageFactsOp = defineOperation({
           deps: r.deps,
           // `encode(…, 'base64')` breaks lines every 76 characters.
           facts: r.facts.replace(/\n/g, ""),
+          parts: r.parts,
         }),
+      ),
+    });
+  },
+});
+
+export const readFactPartsOp = defineOperation({
+  name: "quality_audits.read_fact_parts",
+  readScope: "request",
+  // Why human-only: job-internal — the audit's job asks for the parts its
+  // kept records name (#1885, quality/audit-job-kind.ts `facts-parts-read`).
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: auditFactsPartsReadSchema.extend({ auditRunId: z.string().uuid() }).strict(),
+  output: z.object({ parts: z.array(wireFactsPartSchema) }),
+  handler: async (_ctx, input, tx) => {
+    const target = await runningAuditTarget(tx, input.auditRunId);
+    if (target === null) return notRunning("quality_audits.read_fact_parts", input.auditRunId);
+    if (input.digests.length === 0) return ok({ parts: [] });
+    const rows = (await tx.execute(sql`
+      SELECT p.digest, encode(p.items, 'base64') AS items
+      FROM quality_fact_parts p
+      WHERE p.target_id = ${target}::uuid AND p.digest = ANY(${textArray(input.digests)})
+    `)) as unknown as { digest: string; items: string }[];
+    return ok({
+      parts: rows.map(
+        (r): WireFactsPart => ({ digest: r.digest, items: r.items.replace(/\n/g, "") }),
       ),
     });
   },
@@ -110,22 +153,34 @@ export const writePageFactsOp = defineOperation({
     if (target === null) return notRunning("quality_audits.write_page_facts", input.auditRunId);
     if (input.pages.length === 0) return ok({ kept: 0, skipped: 0 });
     const rows = (await tx.execute(sql`
-      INSERT INTO quality_page_facts AS f (target_id, page_id, facts_key, deps, facts, updated_at)
-      SELECT r.target_id, r.page_id, x.facts_key, x.deps, decode(x.facts, 'base64'), clock_timestamp()
+      INSERT INTO quality_page_facts AS f
+        (target_id, page_id, facts_key, deps, facts, parts, updated_at)
+      SELECT r.target_id, r.page_id, x.facts_key, x.deps, decode(x.facts, 'base64'),
+             ARRAY(SELECT jsonb_array_elements_text(x.parts)), clock_timestamp()
       FROM jsonb_to_recordset(${jsonbParam(
         input.pages.map((p) => ({
           page_id: p.pageId,
           facts_key: p.key,
           deps: p.deps,
           facts: p.facts,
+          parts: p.parts,
         })),
-      )}) AS x(page_id uuid, facts_key text, deps jsonb, facts text)
+      )}) AS x(page_id uuid, facts_key text, deps jsonb, facts text, parts jsonb)
       JOIN stage_page_records r ON r.target_id = ${target}::uuid AND r.page_id = x.page_id
       ON CONFLICT (target_id, page_id) DO UPDATE SET
         facts_key = EXCLUDED.facts_key, deps = EXCLUDED.deps, facts = EXCLUDED.facts,
-        updated_at = EXCLUDED.updated_at
+        parts = EXCLUDED.parts, updated_at = EXCLUDED.updated_at
       RETURNING f.page_id
     `)) as unknown as { page_id: string }[];
+    // A part another record keeps already is the same bytes: kept once.
+    if (input.parts.length > 0) {
+      await tx.execute(sql`
+        INSERT INTO quality_fact_parts (target_id, digest, items)
+        SELECT ${target}::uuid, x.digest, decode(x.items, 'base64')
+        FROM jsonb_to_recordset(${jsonbParam(input.parts)}) AS x(digest text, items text)
+        ON CONFLICT (target_id, digest) DO NOTHING
+      `);
+    }
     return ok({ kept: rows.length, skipped: input.pages.length - rows.length });
   },
 });
@@ -144,6 +199,32 @@ export const rebuildPageFactsOp = defineOperation({
   handler: async (_ctx, _input, tx) => {
     const rows = (await tx.execute(sql`
       WITH gone AS (DELETE FROM quality_page_facts RETURNING 1) SELECT count(*)::int AS n FROM gone
+    `)) as unknown as { n: number }[];
+    await tx.execute(sql`DELETE FROM quality_fact_parts`);
+    return ok({ removed: rows[0]?.n ?? 0 });
+  },
+});
+
+export const gcFactPartsOp = defineOperation({
+  name: "quality_audits.gc_fact_parts",
+  // Why human-only: system-only. The scheduler tick's daily sweep of
+  // derived state (scheduler/core-tasks.ts `quality-fact-parts-gc`); no tool.
+  actorScope: ["system"],
+  // Why site-wide: a sweep of every kept part against the records (its purpose).
+  readScope: "site",
+  database: "cms_admin",
+  input: z.object({}).strict(),
+  output: z.object({ removed: z.number().int().nonnegative() }),
+  handler: async (_ctx, _input, tx) => {
+    // Each part is looked up in the records' GIN index on `parts`.
+    const rows = (await tx.execute(sql`
+      WITH gone AS (
+        DELETE FROM quality_fact_parts p
+        WHERE NOT EXISTS (
+          SELECT 1 FROM quality_page_facts f
+          WHERE f.parts @> ARRAY[p.digest] AND f.target_id = p.target_id)
+        RETURNING 1)
+      SELECT count(*)::int AS n FROM gone
     `)) as unknown as { n: number }[];
     return ok({ removed: rows[0]?.n ?? 0 });
   },

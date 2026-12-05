@@ -196,6 +196,7 @@ export function createStructureCheck(sources: StructureSources): SiteCheck {
           digest: (dep) => prepared.digests.get(dep.slice("module:".length)) ?? "",
         };
       },
+      shared: ["roots", "listing"],
     },
     async run({ pages, build }) {
       const [modules, layouts, pageIndex] = await Promise.all([
@@ -308,26 +309,30 @@ function weightFindings(
 ): Finding[] {
   const pageTypes = new Map([...pageIndex.pages].map(([id, p]) => [id, p.pageTypeId]));
   const fold = createRenderedFold(layouts, pageIndex.pageLayouts, pageTypes);
-  const weights: PageWeight[] = pages.map((p) => {
-    fold.add(p.pageId, new Set(p.facts.renderedClasses));
-    return {
-      pageId: p.pageId,
-      path: p.path,
-      parts: new Map(
-        p.facts.weight.map(([part, elements, svg]): [string, PartWeight] => [
-          part,
-          { elements, svg },
-        ]),
-      ),
-    };
-  });
-  const rendered = fold.result();
   const chromeSlugs = new Set(layouts.flatMap((l) => l.chromeModuleSlugs));
   const frame = frameModuleIds(modules, chromeSlugs, analysis.placements, pages.length);
+  // #1885 — one page's weight and classes at a time, never every page's.
+  function* weights(): Generator<PageWeight> {
+    for (const p of pages) {
+      fold.add(p.pageId, new Set(p.facts.renderedClasses));
+      yield {
+        pageId: p.pageId,
+        path: p.path,
+        parts: new Map(
+          p.facts.weight.map(([part, elements, svg]): [string, PartWeight] => [
+            part,
+            { elements, svg },
+          ]),
+        ),
+      };
+    }
+  }
+  const heavy = heavyChromeFindings(weights(), frame, byId);
+  const rendered = fold.result();
   const placed = modules.filter((m) => analysis.placements.has(m.id));
   const typeNames = new Map([...pageIndex.pageTypes].map(([id, t]) => [id, t.name]));
   return [
-    ...heavyChromeFindings(weights, frame, byId),
+    ...heavy,
     ...repeatedRenderFindings(analysis.listRenders, byId),
     ...unusedCssFindings(layouts, placed, rendered, scriptClassNames(modules.map((m) => m.js))),
     ...pageSpecificLayoutCssFindings(layouts, rendered, analysis.classUse, typeNames),

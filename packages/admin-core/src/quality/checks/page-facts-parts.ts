@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * #1885 — a page's facts kept as parts, each part once by its content.
+ *
+ * Most of a page's facts come from markup every page carries: the header's
+ * and the footer's links, roots and listings are the same on every page of
+ * a site. Kept per page, they made the audit read and hold the same bytes
+ * once per page (about 20 KB of JSON a page, 83 % of it the chrome's links).
+ * So a check names the array fields of its facts whose items carry the
+ * module they sit in (`PageFactsExtractor.shared`), and each such array is
+ * cut into runs of items of one module, in document order. A run is a part:
+ * stored once per staging target under the SHA-256 of its JSON
+ * (`quality_fact_parts`), and held once in the audit's memory, every page
+ * that carries it pointing at the same items.
+ *
+ * Lossless by construction: a page's record holds, in place of each such
+ * array, the ordered digests of its runs ({@link PARTS_REF}); joining the
+ * runs in that order gives back the array as it was taken, item for item.
+ * Which runs repeat across pages decides only how much is shared, never
+ * what a check reads.
+ */
+
+import { createHash } from "node:crypto";
+
+/** The key a record holds in place of an array it keeps as parts. */
+export const PARTS_REF = "$parts";
+
+/** One part: the items of one run, and the digest of their JSON. */
+export interface FactsPart {
+  readonly digest: string;
+  readonly items: readonly unknown[];
+}
+
+/** Check id → the fields of its facts kept as parts. */
+export type SharedFields = ReadonlyMap<string, readonly string[]>;
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+/** The module an item sits in: its run's boundary. */
+function moduleOf(item: unknown): string {
+  return isRecord(item) && typeof item.moduleId === "string" ? item.moduleId : "";
+}
+
+/** The digest of a run: SHA-256 of its JSON, hex. */
+export function partDigest(items: readonly unknown[]): string {
+  return createHash("sha256").update(JSON.stringify(items)).digest("hex");
+}
+
+/**
+ * Cut every shared field of `facts` into parts. Returns the page's record
+ * (each shared array replaced by its runs' digests), its parts in order
+ * (a part a page carries twice is listed twice), and every digest it names.
+ */
+export function splitFacts(
+  facts: Readonly<Record<string, unknown>>,
+  shared: SharedFields,
+): { record: Record<string, unknown>; parts: FactsPart[] } {
+  const record: Record<string, unknown> = { ...facts };
+  const parts: FactsPart[] = [];
+  for (const [checkId, fields] of shared) {
+    const value = facts[checkId];
+    if (!isRecord(value)) continue;
+    const copy: Record<string, unknown> = { ...value };
+    for (const field of fields) {
+      const items = value[field];
+      if (!Array.isArray(items)) continue;
+      const digests: string[] = [];
+      let start = 0;
+      for (let i = 1; i <= items.length; i += 1) {
+        if (i < items.length && moduleOf(items[i]) === moduleOf(items[start])) continue;
+        const run = items.slice(start, i);
+        const part = { digest: partDigest(run), items: run };
+        parts.push(part);
+        digests.push(part.digest);
+        start = i;
+      }
+      copy[field] = { [PARTS_REF]: digests };
+    }
+    record[checkId] = copy;
+  }
+  return { record, parts };
+}
+
+/** Every digest `record` names, once each. */
+export function partRefs(record: Readonly<Record<string, unknown>>): string[] {
+  const out = new Set<string>();
+  for (const value of Object.values(record)) {
+    if (!isRecord(value)) continue;
+    for (const field of Object.values(value)) {
+      if (isRecord(field) && Array.isArray(field[PARTS_REF])) {
+        for (const d of field[PARTS_REF] as unknown[]) if (typeof d === "string") out.add(d);
+      }
+    }
+  }
+  return [...out];
+}
+
+/**
+ * The facts of `record`, every part taken from `parts`: the arrays a page
+ * carries hold the same item objects as every other page carrying the part.
+ * Returns null when a part is missing (the page is then read again).
+ */
+export function joinFacts(
+  record: Readonly<Record<string, unknown>>,
+  parts: ReadonlyMap<string, readonly unknown[]>,
+): Record<string, unknown> | null {
+  const out: Record<string, unknown> = {};
+  for (const [checkId, value] of Object.entries(record)) {
+    if (!isRecord(value)) {
+      out[checkId] = value;
+      continue;
+    }
+    const copy: Record<string, unknown> = {};
+    for (const [key, field] of Object.entries(value)) {
+      if (isRecord(field) && Array.isArray(field[PARTS_REF])) {
+        const items: unknown[] = [];
+        for (const d of field[PARTS_REF] as string[]) {
+          const part = parts.get(d);
+          if (part === undefined) return null;
+          for (const item of part) items.push(item);
+        }
+        copy[key] = items;
+      } else {
+        copy[key] = field;
+      }
+    }
+    out[checkId] = copy;
+  }
+  return out;
+}

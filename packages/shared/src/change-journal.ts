@@ -427,6 +427,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   import_run_links: "links found by a site import",
   quality_audit_runs: "quality audits; reach editors as the op-classified `quality` topic",
   quality_audit_pages: "quality audit results per page",
+  quality_fact_parts:
+    "#1885: parts of the audit's kept page facts, each once per target by its digest; derived, swept daily, an audit missing one reads the page again",
   quality_page_facts:
     "#1885: what the audit's checks took of each staged page, kept by the page's bytes; derived, an audit without a row reads the page again",
   quality_audit_plugin_calls:

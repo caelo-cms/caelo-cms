@@ -115,6 +115,12 @@ export interface AuditPage {
  */
 export interface PageFactsExtractor {
   prepare(): Promise<PreparedFacts>;
+  /**
+   * Array fields of the facts whose items carry the module they sit in
+   * (`moduleId`): kept as runs of one module each, once per site by their
+   * content (page-facts-parts.ts), so the chrome's items are held once.
+   */
+  readonly shared?: readonly string[];
 }
 
 /** A {@link PageFactsExtractor} ready for one audit's pages. */

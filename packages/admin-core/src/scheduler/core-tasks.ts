@@ -23,6 +23,7 @@
  * | proposal + staging-bucket GC | daily       |
  * | chat-image GC                | daily       |
  * | reporting-job rows GC        | daily       |
+ * | audit facts parts GC (#1885) | daily       |
  *
  * Every-tick tasks come first: they are cheap, and the order decides which
  * tasks wait when a tick's budget runs out.
@@ -58,6 +59,7 @@ import {
 import { runPluginDataBuildIfDue } from "../plugin-data/worker.js";
 import { sweepStaleProposals } from "../proposal-gc-worker.js";
 import type { PublicProjectionPublisher } from "../public-projection.js";
+import { sweepFactParts } from "../quality/fact-parts-gc.js";
 import { sweepExpiredRateLimitBuckets } from "../rate-limit-gc-worker.js";
 import { retryRedirectSync } from "../redirect-sync-worker.js";
 import { type ReleaseCheckOpts, runReleaseCheck } from "../release-check-worker.js";
@@ -275,6 +277,11 @@ export function coreScheduledTasks(deps: CoreTaskDeps): ScheduledTask[] {
     task("reporting-jobs-gc", 24 * HOUR, async () => {
       const deleted = await sweepFinishedReportingJobs({ adapter, registry });
       return deleted > 0 ? `${deleted} finished job row(s) and build order(s) deleted` : undefined;
+    }),
+    // #1885 — parts of the audit's kept page facts no record names any more.
+    task("quality-fact-parts-gc", 24 * HOUR, async () => {
+      const removed = await sweepFactParts({ adapter, registry });
+      return removed > 0 ? `${removed} unused facts part(s) deleted` : undefined;
     }),
   );
   return tasks;

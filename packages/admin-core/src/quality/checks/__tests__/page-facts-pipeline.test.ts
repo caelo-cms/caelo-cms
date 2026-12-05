@@ -11,6 +11,7 @@ import { describe, expect, it } from "bun:test";
 import type { PageCheck, SiteCheck, StagedPage } from "../check.js";
 import { factsOf } from "../check.js";
 import { createLinksCheck } from "../links.js";
+import { type FactsPart, joinFacts, partRefs, splitFacts } from "../page-facts-parts.js";
 import {
   collectPageFacts,
   FACTS_WRITE_BATCH,
@@ -31,16 +32,30 @@ const BASE = "http://s.test";
 /** A store in memory that counts what it is asked. */
 class MemoryStore implements FactsStore {
   readonly rows = new Map<string, KeptFacts>();
+  readonly parts = new Map<string, readonly unknown[]>();
   writes = 0;
+  partsWritten = 0;
+  partsRead = 0;
   async read(pages: readonly { pageId: string; key: string }[]) {
     return pages.flatMap((p) => {
       const row = this.rows.get(p.pageId);
       return row && row.key === p.key ? [structuredClone(row)] : [];
     });
   }
-  async write(facts: readonly KeptFacts[]) {
+  async readParts(digests: readonly string[]): Promise<FactsPart[]> {
+    this.partsRead += digests.length;
+    return digests.flatMap((digest) => {
+      const items = this.parts.get(digest);
+      return items ? [{ digest, items: structuredClone(items) }] : [];
+    });
+  }
+  async write(records: readonly KeptFacts[], parts: readonly FactsPart[]) {
     this.writes += 1;
-    for (const f of facts) this.rows.set(f.pageId, structuredClone(f));
+    for (const f of records) this.rows.set(f.pageId, structuredClone(f));
+    for (const p of parts) {
+      this.partsWritten += 1;
+      this.parts.set(p.digest, structuredClone(p.items));
+    }
   }
 }
 
@@ -394,7 +409,7 @@ describe("#1885 — the checks find the same with kept facts", () => {
     });
     const fresh = await runChecksOnStagedBuild(checks, input(s.pages));
     const kept = await runChecksOnStagedBuild(checks, input(s.pages));
-    expect(fresh.stats).toEqual({ read: 4, kept: 0 });
+    expect(fresh.stats).toMatchObject({ read: 4, kept: 0 });
     expect(kept.stats.kept).toBe(4);
     expect(fresh.errors).toEqual([]);
     expect(kept.findings).toEqual(fresh.findings);
@@ -409,11 +424,97 @@ describe("#1885 — the checks find the same with kept facts", () => {
       return { ...p, html, outputHash: htmlHash(html) };
     });
     const after = await runChecksOnStagedBuild(checks, input(edited));
-    expect(after.stats).toEqual({ read: 1, kept: 3 });
+    expect(after.stats).toMatchObject({ read: 1, kept: 3 });
     expect(after.findings.map((f) => f.ruleId)).not.toContain("structure/repeated-markup");
     const reread = await runChecksOnStagedBuild(checks, { ...input(edited), store: null });
     expect(after.findings).toEqual(reread.findings);
     if (sample === undefined) delete process.env.CAELO_AUDIT_FACTS_SAMPLE;
     else process.env.CAELO_AUDIT_FACTS_SAMPLE = sample;
+  });
+});
+
+describe("#1885 — facts kept as parts, each once", () => {
+  /** A check whose facts are a list of items, each in a module, kept as parts. */
+  const itemsCheck: PageCheck = {
+    id: "items",
+    title: "items",
+    scope: "page",
+    facts: {
+      prepare: async () => ({
+        extract: (page) => ({
+          items: [...page.html.matchAll(/<b m="([^"]*)">([^<]*)<\/b>/g)].map((m) => ({
+            moduleId: m[1] === "" ? null : m[1],
+            text: m[2],
+          })),
+        }),
+        digest: () => "",
+      }),
+      shared: ["items"],
+    },
+    run: () => [],
+  };
+  const chrome = '<b m="h">home</b><b m="h">about</b>';
+  const page = (i: number) => `${chrome}<b m="c">page ${i}</b><b m="">free ${i}</b>${chrome}`;
+
+  it("split and join give the facts back item for item", () => {
+    const facts = {
+      items: {
+        items: [
+          { moduleId: "a", x: 1 },
+          { moduleId: "a", x: 2 },
+          { moduleId: null, x: 3 },
+          { moduleId: "a", x: 4 },
+        ],
+        other: 7,
+      },
+      flat: true,
+    };
+    const { record, parts } = splitFacts(facts, new Map([["items", ["items"]]]));
+    expect(parts.map((p) => p.items.length)).toEqual([2, 1, 1]);
+    expect(partRefs(record)).toHaveLength(3);
+    expect(joinFacts(record, new Map(parts.map((p) => [p.digest, p.items])))).toEqual(facts);
+    expect(joinFacts(record, new Map())).toBeNull();
+  });
+
+  it("keeps a part every page carries once, and the pages share its items", async () => {
+    const s = site(20, page);
+    const store = new MemoryStore();
+    const first = await collectPageFacts([itemsCheck], s.pages, {
+      store,
+      fetcher: s.fetcher,
+      sample: 0,
+    });
+    // The chrome's run once, the content and free runs once per page.
+    expect(first.parts).toBe(1 + 20 * 2);
+    expect(store.partsWritten).toBe(1 + 20 * 2);
+    const second = await collectPageFacts([itemsCheck], s.pages, {
+      store,
+      fetcher: s.fetcher,
+      sample: 0,
+    });
+    expect(second).toMatchObject({ read: 0, kept: 20, parts: 41 });
+    expect(second.pages.map((p) => p.facts)).toEqual(first.pages.map((p) => p.facts));
+    const items = (i: number) =>
+      (second.pages[i]?.facts as { items: { items: unknown[] } }).items.items;
+    // The same objects, not copies: a site's chrome is held once.
+    expect(items(0)[0]).toBe(items(7)[0]);
+    expect(items(0)[2]).not.toBe(items(7)[2]);
+  });
+
+  it("a page whose kept record names a part the store lost is read again", async () => {
+    const s = site(3, page);
+    const store = new MemoryStore();
+    await collectPageFacts([itemsCheck], s.pages, { store, fetcher: s.fetcher, sample: 0 });
+    const lost = (store.rows.get(s.pages[1]?.pageId as string)?.parts ?? []).find(
+      (d) => (store.parts.get(d) ?? []).length === 1,
+    ) as string;
+    store.parts.delete(lost);
+    const r = await collectPageFacts([itemsCheck], s.pages, {
+      store,
+      fetcher: s.fetcher,
+      sample: 0,
+    });
+    expect(r).toMatchObject({ read: 1, kept: 2 });
+    expect(store.parts.has(lost)).toBe(true);
   });
 });

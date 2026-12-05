@@ -16,6 +16,7 @@
  *                    pages (#1843): no plugin call
  *   facts-read       the kept facts of staged pages (#1885), by the key
  *                    of the file each was taken from
+ *   facts-parts-read the parts those facts name (each once per site)
  *   facts-write      facts the job took of pages it read, to keep
  *   result           the audit's outcome, recorded by
  *                    `quality_audits.record_result`
@@ -163,6 +164,9 @@ export const auditFeedFindingsSchema = z
 /** A facts key: SHA-256 hex (page-facts-pipeline.ts `factsKey`). */
 const factsKeySchema = z.string().regex(/^[0-9a-f]{64}$/);
 
+/** A part's digest: SHA-256 hex of its JSON (page-facts-parts.ts). */
+const partDigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
+
 /** #1885 — what `facts-read` carries: the pages and the key their facts must have. */
 export const auditFactsReadSchema = z
   .object({
@@ -171,9 +175,9 @@ export const auditFactsReadSchema = z
   .strict();
 
 /**
- * #1885 — one page's kept facts on the wire: the dependencies they noted,
- * and the facts as the gzip of their JSON, base64 (the admin keeps them
- * without reading them).
+ * #1885 — one page's kept record on the wire: the dependencies its facts
+ * noted, the record as the gzip of its JSON, base64 (the admin keeps it
+ * without reading it), and the parts it names.
  */
 export const wireKeptFactsSchema = z
   .object({
@@ -184,12 +188,34 @@ export const wireKeptFactsSchema = z
       .string()
       .min(1)
       .max(4 * 1024 * 1024),
+    parts: z.array(partDigestSchema).max(10_000),
   })
   .strict();
 
 export type WireKeptFacts = z.infer<typeof wireKeptFactsSchema>;
 
-/** #1885 — what `facts-write` carries. */
+/** #1885 — one part on the wire: its digest and its items as gzip of their JSON, base64. */
+export const wireFactsPartSchema = z
+  .object({
+    digest: partDigestSchema,
+    items: z
+      .string()
+      .min(1)
+      .max(4 * 1024 * 1024),
+  })
+  .strict();
+
+export type WireFactsPart = z.infer<typeof wireFactsPartSchema>;
+
+/** #1885 — what `facts-parts-read` carries: the parts the job holds no items of. */
+export const auditFactsPartsReadSchema = z
+  .object({ digests: z.array(partDigestSchema).max(1000) })
+  .strict();
+
+/** #1885 — what `facts-write` carries: records, and the parts the store does not keep yet. */
 export const auditFactsWriteSchema = z
-  .object({ pages: z.array(wireKeptFactsSchema).max(200) })
+  .object({
+    pages: z.array(wireKeptFactsSchema).max(200),
+    parts: z.array(wireFactsPartSchema).max(5000),
+  })
   .strict();

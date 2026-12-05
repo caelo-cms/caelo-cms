@@ -29,10 +29,16 @@ export interface StagedCheckInput {
   readonly deadline?: CheckDeadline;
 }
 
-/** What one run did besides its outcome: pages read and kept (the audit's own log). */
+/** What one run did besides its outcome (the audit's own log). */
 export interface StagedCheckStats {
+  /** Pages read from the staged origin, and pages whose facts were kept. */
   readonly read: number;
   readonly kept: number;
+  /** Bytes of HTML read, and of kept facts read (records and parts). */
+  readonly htmlBytes: number;
+  readonly keptBytes: number;
+  /** Distinct facts parts the pages share. */
+  readonly parts: number;
 }
 
 /**
@@ -46,7 +52,13 @@ export async function runChecksOnStagedBuild(
 ): Promise<ChecksOutcome & { readonly stats: StagedCheckStats }> {
   const ran = checks.map((c) => ({ id: c.id, title: c.title, scope: c.scope, source: c.source }));
   if (checks.length === 0) {
-    return { ran, pages: [], findings: [], errors: [], stats: { read: 0, kept: 0 } };
+    return {
+      ran,
+      pages: [],
+      findings: [],
+      errors: [],
+      stats: { read: 0, kept: 0, htmlBytes: 0, keptBytes: 0, parts: 0 },
+    };
   }
   const fetcher = input.fetcher ?? fetch;
   const collected = await collectPageFacts(
@@ -92,6 +104,12 @@ export async function runChecksOnStagedBuild(
         message: e.message,
       })),
     ],
-    stats: { read: collected.read, kept: collected.kept },
+    stats: {
+      read: collected.read,
+      kept: collected.kept,
+      htmlBytes: collected.htmlBytes,
+      keptBytes: collected.keptBytes,
+      parts: collected.parts,
+    },
   };
 }

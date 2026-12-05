@@ -408,7 +408,7 @@ export async function auditClaimedRun(
       },
     });
     console.log(
-      `[quality-audit] ${run.auditRunId}: the findings checks read ${checked.stats.read} page(s) and kept the facts of ${checked.stats.kept}`,
+      `[quality-audit] ${run.auditRunId}: the findings checks read ${checked.stats.read} page(s) (${checked.stats.htmlBytes} bytes of HTML) and kept the facts of ${checked.stats.kept} (${checked.stats.keptBytes} bytes read, ${checked.stats.parts} distinct parts)`,
     );
     if (run.pages.length > 0 && runLighthouse) {
       deps.beforeLighthouse?.();

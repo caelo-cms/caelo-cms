@@ -208,7 +208,10 @@ export function createLinksCheck(sources: LinkSources): SiteCheck {
     title: "Links",
     scope: "site",
     timeoutMs: LINKS_CHECK_TIMEOUT_MS,
-    facts: { prepare: async () => ({ extract: (page) => linkFacts(page), digest: () => "" }) },
+    facts: {
+      prepare: async () => ({ extract: (page) => linkFacts(page), digest: () => "" }),
+      shared: ["links"],
+    },
     async run({ pages, build }) {
       const [modules, layouts, redirects, siteUrls, reportedDraftLinks] = await Promise.all([
         sources.modules(),
@@ -269,24 +272,22 @@ async function linkFindingsOf(
   const pageByKey = new Map(pages.map((p) => [pathKey(new URL(p.url).pathname), p]));
   const redirects = indexRedirects(input.redirects);
   const limits: string[] = [];
+  const links = new LinkWalk(pages, hosts);
 
-  const occurrences: Occurrence[] = [];
+  // #1885 — two passes over the pages' links, never one object per link and
+  // page: the first collects each distinct target in the order first seen
+  // (the probes' order), the second judges every link against its target.
+  const targets = new Map<string, SameSiteUrl>();
   for (const page of pages) {
-    const extracted = factsOf<LinkFacts>(page, LINKS_CHECK_ID);
-    if (extracted.truncated) limits.push(`${page.path} has more URLs than the check reads`);
-    const base = documentBase(page.url, extracted.baseHref);
-    for (const { n, ...link } of extracted.links) {
-      const target = resolveLink(link.raw, base, hosts);
-      if (target.kind === "skip") continue;
-      // #1600 — the render check reports it, with the URL to write instead;
-      // baked plugin output joins the page after the media pass.
-      if (link.pluginSlug === null && isUnpublishedMediaUrl(link.raw, target.requestPath)) continue;
-      occurrences.push({ ...link, page, target, count: n ?? 1 });
+    if (factsOf<LinkFacts>(page, LINKS_CHECK_ID).truncated) {
+      limits.push(`${page.path} has more URLs than the check reads`);
     }
   }
-
+  links.each((_link, _page, target) => {
+    if (!targets.has(target.requestPath)) targets.set(target.requestPath, target);
+  });
   const resolutions = await resolveAll(
-    occurrences.map((o) => o.target),
+    [...targets.values()],
     { pageByKey, redirects, base: build.baseUrl, hosts },
     build,
   );
@@ -299,10 +300,11 @@ async function linkFindingsOf(
     modules: new Map(input.modules.map((m) => [m.id, m])),
     layouts: input.layouts,
   };
+  const judged = linkProblems(links, resolutions, ctx, input.reportedDraftLinks);
   const findings = [
     ...redirectsOnPages(pages, input.redirects, input.neverLivePageIds),
-    ...linkProblems(occurrences, resolutions, ctx, input.reportedDraftLinks),
-    ...orphanPages(pages, occurrences, resolutions),
+    ...judged.problems,
+    ...orphanPages(pages, judged.linked),
   ];
   if (limits.length > 0) {
     findings.push({
@@ -314,6 +316,51 @@ async function linkFindingsOf(
     });
   }
   return capped(findings);
+}
+
+/** A link of a page's facts with how often the page carries it. */
+type CountedLink = ExtractedLink & { readonly n?: number };
+
+/** A link that cannot be judged without the page URL it is resolved against. */
+const ROOTED = /^(?:\/|[a-zA-Z][a-zA-Z0-9+.-]*:)/;
+
+/**
+ * #1885 — every same-site link of every page, in page and document order,
+ * resolved once per distinct link: a link rooted at `/` or with a scheme
+ * resolves the same against every page of an origin (the chrome's links on
+ * every page), so it is resolved once per audit, not once per page.
+ */
+class LinkWalk {
+  readonly #resolved = new Map<string, SameSiteUrl | null>();
+
+  constructor(
+    readonly pages: readonly AuditPage[],
+    readonly hosts: ReadonlySet<string>,
+  ) {}
+
+  each(visit: (link: CountedLink, page: AuditPage, target: SameSiteUrl) => void): void {
+    for (const page of this.pages) {
+      const facts = factsOf<LinkFacts>(page, LINKS_CHECK_ID);
+      const base = documentBase(page.url, facts.baseHref);
+      const origin = new URL(base).origin;
+      for (const link of facts.links) {
+        const value = link.raw.trim();
+        const key = `${ROOTED.test(value) ? origin : base}\u0000${link.raw}`;
+        let target = this.#resolved.get(key);
+        if (target === undefined) {
+          const t = resolveLink(link.raw, base, this.hosts);
+          target = t.kind === "skip" ? null : t;
+          this.#resolved.set(key, target);
+        }
+        if (target === null) continue;
+        // #1600 — the render check reports it, with the URL to write instead;
+        // baked plugin output joins the page after the media pass.
+        if (link.pluginSlug === null && isUnpublishedMediaUrl(link.raw, target.requestPath))
+          continue;
+        visit(link, page, target);
+      }
+    }
+  }
 }
 
 function documentBase(pageUrl: string, baseHref: string | null): string {
@@ -389,23 +436,51 @@ async function resolveAll(
   return out;
 }
 
-/** One finding per page, rule and URL; repeats on the page are counted. */
+/**
+ * One finding per page, rule and URL; repeats on the page are counted. Also
+ * the pages a navigational link of another page reaches (the orphan rule's).
+ */
 function linkProblems(
-  occurrences: readonly Occurrence[],
+  links: LinkWalk,
   resolutions: ReadonlyMap<string, Resolution>,
   ctx: OriginContext,
   reported: readonly ReportedDraftLink[],
-): Finding[] {
+): { problems: Finding[]; linked: Set<string> } {
   const reportedByPath = new Map<string, ReportedDraftLink[]>();
   for (const d of reported) {
     const key = pathKey(d.targetPath);
     reportedByPath.set(key, [...(reportedByPath.get(key) ?? []), d]);
   }
+  const linked = new Set<string>();
+  // Groups of one page at a time: a page's findings in the order first met.
   const groups = new Map<string, { first: Occurrence; ruleId: string; count: number }>();
-  for (const o of occurrences) {
-    const r = resolutions.get(o.target.requestPath);
-    const ruleId = r ? ruleOf(o.kind, r) : null;
-    if (!ruleId) continue;
+  let groupsOf: string | null = null;
+  const problems: Finding[] = [];
+  const emit = () => {
+    for (const { first: o, ruleId, count } of groups.values()) {
+      const r = resolutions.get(o.target.requestPath) as Resolution;
+      const ref = `${o.where} "${o.raw}" ${describeOrigin(o, ctx)}${count > 1 ? ` (${count}× on this page)` : ""}`;
+      problems.push({
+        ruleId,
+        severity: ruleId === "links/redirect-chain" ? "warning" : "error",
+        pageId: o.page.pageId,
+        message: clip(messageOf(ruleId, ref, r)),
+        fix: fixFor(ruleId, o, ctx, finalTarget(r)),
+      });
+    }
+    groups.clear();
+  };
+  links.each((link, page, target) => {
+    if (groupsOf !== page.pageId) {
+      emit();
+      groupsOf = page.pageId;
+    }
+    const r = resolutions.get(target.requestPath);
+    if (link.navigational && r?.kind === "page" && r.pageId !== page.pageId) linked.add(r.pageId);
+    const ruleId = r ? ruleOf(link.kind, r) : null;
+    if (!ruleId) return;
+    const { n, ...fields } = link;
+    const o: Occurrence = { ...fields, page, target, count: n ?? 1 };
     // A stored link to a draft page is the `references` check's finding
     // (#724 F) — but only that one: anything else ending at a draft page
     // ships a 404 that only this finding blocks.
@@ -414,26 +489,15 @@ function linkProblems(
       r?.kind === "missing" &&
       (reportedByPath.get(pathKey(r.path)) ?? []).some((d) => reportedHere(d, o))
     ) {
-      continue;
+      return;
     }
-    const key = `${o.page.pageId}\u0000${ruleId}\u0000${o.target.requestPath}`;
+    const key = `${ruleId}\u0000${target.requestPath}`;
     const g = groups.get(key);
     if (g) g.count += o.count;
     else groups.set(key, { first: o, ruleId, count: o.count });
-  }
-  const findings: Finding[] = [];
-  for (const { first: o, ruleId, count } of groups.values()) {
-    const r = resolutions.get(o.target.requestPath) as Resolution;
-    const ref = `${o.where} "${o.raw}" ${describeOrigin(o, ctx)}${count > 1 ? ` (${count}× on this page)` : ""}`;
-    findings.push({
-      ruleId,
-      severity: ruleId === "links/redirect-chain" ? "warning" : "error",
-      pageId: o.page.pageId,
-      message: clip(messageOf(ruleId, ref, r)),
-      fix: fixFor(ruleId, o, ctx, finalTarget(r)),
-    });
-  }
-  return findings;
+  });
+  emit();
+  return { problems, linked };
 }
 
 /** True when the rendered link `o` is the stored draft link `d` renders. */
@@ -579,17 +643,7 @@ function redirectsOnPages(
 }
 
 /** Pages no other page links to (homepage and 404 page excepted). */
-function orphanPages(
-  pages: readonly AuditPage[],
-  occurrences: readonly Occurrence[],
-  resolutions: ReadonlyMap<string, Resolution>,
-): Finding[] {
-  const linked = new Set<string>();
-  for (const o of occurrences) {
-    if (!o.navigational) continue;
-    const r = resolutions.get(o.target.requestPath);
-    if (r?.kind === "page" && r.pageId !== o.page.pageId) linked.add(r.pageId);
-  }
+function orphanPages(pages: readonly AuditPage[], linked: ReadonlySet<string>): Finding[] {
   return pages
     .filter((p) => !p.notFoundPage && pathKey(p.path) !== "/" && !linked.has(p.pageId))
     .map((p) => ({

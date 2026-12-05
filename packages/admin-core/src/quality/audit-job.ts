@@ -35,6 +35,7 @@ import {
   pageIndexFromWire,
   pluginCallDigest,
   type SiteAuditCallArgs,
+  type WireFactsPart,
   type WireKeptFacts,
 } from "./audit-job-wire.js";
 import {
@@ -44,6 +45,7 @@ import {
   type OriginEnv,
 } from "./audit-run.js";
 import type { LinkSources } from "./checks/links.js";
+import type { FactsPart } from "./checks/page-facts-parts.js";
 import type { FactsStore, KeptFacts } from "./checks/page-facts-pipeline.js";
 import {
   type FeedAuditContributor,
@@ -123,45 +125,67 @@ export function reportedCheckSources(reporter: JobReporter): {
 }
 
 /**
- * #1885 — the pages' facts kept by the admin (`quality_page_facts`): read
- * and written through the job's reports. Facts travel as the gzip of their
- * JSON: the admin keeps them without reading them.
+ * #1885 — the pages' facts kept by the admin (`quality_page_facts`,
+ * `quality_fact_parts`): read and written through the job's reports. Records
+ * and parts travel as the gzip of their JSON: the admin keeps them without
+ * reading them. Counts the bytes it was answered (the audit's log).
  */
 export function reportedFactsStore(reporter: JobReporter): FactsStore {
+  let bytes = 0;
   return {
     async read(pages) {
       const wire = await reporter.call<WireKeptFacts[]>("facts-read", { pages });
-      return wire.map(
-        (w): KeptFacts => ({
+      return wire.map((w): KeptFacts => {
+        bytes += w.facts.length;
+        return {
           pageId: w.pageId,
           key: w.key,
           deps: w.deps,
-          facts: parseFacts(w.facts, w.pageId),
-        }),
-      );
+          facts: parseFacts(w.facts, `page ${w.pageId}`) as Record<string, unknown>,
+          parts: w.parts,
+        };
+      });
     },
-    async write(facts) {
+    async readParts(digests) {
+      const wire = await reporter.call<WireFactsPart[]>("facts-parts-read", { digests });
+      return wire.map((w): FactsPart => {
+        bytes += w.items.length;
+        const items = parseFacts(w.items, `part ${w.digest}`);
+        if (!Array.isArray(items))
+          throw new Error(`the kept part ${w.digest} is no list: a Caelo bug`);
+        return { digest: w.digest, items };
+      });
+    },
+    async write(records, parts) {
       await reporter.call("facts-write", {
-        pages: facts.map(
+        pages: records.map(
           (f): WireKeptFacts => ({
             pageId: f.pageId,
             key: f.key,
             deps: { ...f.deps },
             facts: gzipSync(JSON.stringify(f.facts)).toString("base64"),
+            parts: [...f.parts],
+          }),
+        ),
+        parts: parts.map(
+          (p): WireFactsPart => ({
+            digest: p.digest,
+            items: gzipSync(JSON.stringify(p.items)).toString("base64"),
           }),
         ),
       });
     },
+    bytesRead: () => bytes,
   };
 }
 
-/** Kept facts back from their wire form; anything but an object is no facts. */
-function parseFacts(wire: string, pageId: string): Readonly<Record<string, unknown>> {
+/** Kept facts or a part back from their wire form; a record must be an object, a part a list. */
+function parseFacts(wire: string, what: string): unknown {
   const value: unknown = JSON.parse(gunzipSync(Buffer.from(wire, "base64")).toString("utf8"));
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`the kept facts of page ${pageId} are not an object: a Caelo bug`);
+  if (value === null || typeof value !== "object") {
+    throw new Error(`the kept facts of ${what} are not an object: a Caelo bug`);
   }
-  return value as Record<string, unknown>;
+  return value;
 }
 
 /**

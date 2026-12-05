@@ -49,6 +49,7 @@ import {
   type PageFetchError,
   type PageToFetch,
 } from "./fetch-pages.js";
+import { type FactsPart, joinFacts, partRefs, splitFacts } from "./page-facts-parts.js";
 import type { CheckDeadline } from "./runner.js";
 
 /**
@@ -74,7 +75,7 @@ function defaultSample(): number {
 /** Pages whose facts are handed to the admin in one report. */
 export const FACTS_WRITE_BATCH = 50;
 
-/** Pages whose kept facts are asked for in one report. */
+/** Pages whose kept facts are asked for in one report, and parts in one report. */
 export const FACTS_READ_BATCH = 500;
 
 /** A page of the staged build to check, with the hash of its file. */
@@ -94,16 +95,25 @@ export interface KeptFacts {
   readonly key: string;
   /** `<checkId>/<dependency>` → its digest when the facts were taken (a check id has no `/`). */
   readonly deps: Readonly<Record<string, string>>;
-  /** Check id → its facts. */
+  /**
+   * Check id → its facts, each shared field as the digests of its parts
+   * (page-facts-parts.ts): the page's record.
+   */
   readonly facts: Readonly<Record<string, unknown>>;
+  /** Every part the record names. */
+  readonly parts: readonly string[];
 }
 
 /** Where the audit keeps facts (the admin's `quality_page_facts`, through the job's reports). */
 export interface FactsStore {
-  /** The kept facts of `pages` whose key is the one given; others are absent. */
+  /** The kept records of `pages` whose key is the one given; others are absent. */
   read(pages: readonly { readonly pageId: string; readonly key: string }[]): Promise<KeptFacts[]>;
-  /** Keep these facts (a page's earlier facts are replaced). */
-  write(facts: readonly KeptFacts[]): Promise<void>;
+  /** The kept parts among `digests`; a part not kept is absent. */
+  readParts(digests: readonly string[]): Promise<FactsPart[]>;
+  /** Keep these records (a page's earlier record is replaced) and these parts. */
+  write(records: readonly KeptFacts[], parts: readonly FactsPart[]): Promise<void>;
+  /** Bytes the store has answered so far (the audit's log). */
+  bytesRead?(): number;
 }
 
 /** A check's facts step failing (on a page, or before any): the check then fails loudly. */
@@ -124,6 +134,11 @@ export interface CollectedPages {
   /** How many pages were read from the staged origin, and how many kept. */
   readonly read: number;
   readonly kept: number;
+  /** Bytes of HTML read, and bytes of kept facts read (records and parts). */
+  readonly htmlBytes: number;
+  readonly keptBytes: number;
+  /** Distinct parts the pages' facts share. */
+  readonly parts: number;
   /** Most pages' HTML held at once (tests: never more than the readers). */
   readonly peakHeld: number;
 }
@@ -217,24 +232,48 @@ export async function collectPageFacts(
   const factCheckIds = checks.flatMap((c) => (c.facts ? [c.id] : [])).sort();
   const store = options.store;
 
+  const shared = new Map<string, readonly string[]>();
+  for (const c of checks)
+    if (c.facts?.shared && prepared.has(c.id)) shared.set(c.id, c.facts.shared);
+  // Every part the audit holds, once: each page carrying it points at its items.
+  const parts = new Map<string, readonly unknown[]>();
+  // Parts the store keeps already (read, or written by this audit).
+  const stored = new Set<string>();
+
   // Kept facts by page, where the key and every noted dependency still hold.
-  const kept = new Map<string, KeptFacts>();
+  const facts = new Map<string, Readonly<Record<string, unknown>>>();
+  const kept = new Set<string>();
   const expected = new Map<string, string>();
   if (store !== null && prepared.size > 0 && prepared.size === factCheckIds.length) {
     for (const p of pages) {
       if (p.outputHash !== null) expected.set(p.pageId, factsKey(factCheckIds, p, p.outputHash));
     }
     const asks = [...expected].map(([pageId, key]) => ({ pageId, key }));
+    const records = new Map<string, KeptFacts>();
     for (let i = 0; i < asks.length; i += FACTS_READ_BATCH) {
       for (const k of await store.read(asks.slice(i, i + FACTS_READ_BATCH))) {
-        if (expected.get(k.pageId) === k.key && depsHold(k.deps, prepared)) kept.set(k.pageId, k);
+        if (expected.get(k.pageId) === k.key && depsHold(k.deps, prepared)) {
+          records.set(k.pageId, k);
+        }
       }
+    }
+    const wanted = [...new Set([...records.values()].flatMap((r) => r.parts))];
+    for (let i = 0; i < wanted.length; i += FACTS_READ_BATCH) {
+      for (const part of await store.readParts(wanted.slice(i, i + FACTS_READ_BATCH))) {
+        parts.set(part.digest, part.items);
+        stored.add(part.digest);
+      }
+    }
+    for (const [pageId, record] of records) {
+      // A part the store no longer keeps: the page is read again.
+      const joined = joinFacts(record.facts, parts);
+      if (joined === null) continue;
+      facts.set(pageId, joined);
+      kept.add(pageId);
     }
   }
 
-  const facts = new Map<string, Readonly<Record<string, unknown>>>();
   const redirected = new Map<string, string>();
-  for (const [pageId, k] of kept) facts.set(pageId, k.facts);
   const verify = new Set(
     sampleOf(
       pages.filter((p) => kept.has(p.pageId)),
@@ -247,14 +286,18 @@ export async function collectPageFacts(
   const errors: PageFetchError[] = [];
   const unread: PageToCheck[] = [];
   let pending: KeptFacts[] = [];
+  let pendingParts: FactsPart[] = [];
   let writing: Promise<void> = Promise.resolve();
   const flush = (all: boolean) => {
     if (store === null || pending.length === 0) return;
     if (!all && pending.length < FACTS_WRITE_BATCH) return;
     const batch = pending;
+    const batchParts = pendingParts;
     pending = [];
-    writing = writing.then(() => store.write(batch));
+    pendingParts = [];
+    writing = writing.then(() => store.write(batch, batchParts));
   };
+  let htmlBytes = 0;
   let held = 0;
   let peakHeld = 0;
   let read = 0;
@@ -273,6 +316,7 @@ export async function collectPageFacts(
       }
       held += 1;
       peakHeld = Math.max(peakHeld, held);
+      htmlBytes += got.html.length;
       try {
         const hash = htmlHash(got.html);
         if (
@@ -287,7 +331,18 @@ export async function collectPageFacts(
           continue;
         }
         const taken = takeFacts(got, prepared, checkErrors);
-        facts.set(page.pageId, taken.facts);
+        // The page's runs of shared items, each held once: a part another
+        // page carries already gives this page that page's items.
+        const split = splitFacts(taken.facts, shared);
+        const fresh: FactsPart[] = [];
+        for (const part of split.parts) {
+          if (!parts.has(part.digest)) parts.set(part.digest, part.items);
+          if (!stored.has(part.digest)) {
+            stored.add(part.digest);
+            fresh.push(part);
+          }
+        }
+        facts.set(page.pageId, joinFacts(split.record, parts) as Record<string, unknown>);
         if (got.redirectedTo !== undefined) redirected.set(page.pageId, got.redirectedTo);
         // Only facts of the file as built are kept: a redirect answers for
         // another document, and a broken step takes it again next time.
@@ -301,8 +356,10 @@ export async function collectPageFacts(
             pageId: page.pageId,
             key: factsKey(factCheckIds, page, hash),
             deps: taken.deps,
-            facts: taken.facts,
+            facts: split.record,
+            parts: partRefs(split.record),
           });
+          pendingParts.push(...fresh);
           flush(false);
         }
       } finally {
@@ -350,6 +407,9 @@ export async function collectPageFacts(
     read,
     kept: kept.size,
     peakHeld,
+    htmlBytes,
+    keptBytes: store?.bytesRead?.() ?? 0,
+    parts: parts.size,
   };
 }
 

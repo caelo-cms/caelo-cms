@@ -87,11 +87,18 @@ async function publishedPage(): Promise<string> {
   return page.value.pageId;
 }
 
-const wire = (pageId: string, key: string, facts: unknown) => ({
+const PART_A = "c".repeat(64);
+const PART_B = "d".repeat(64);
+const wire = (pageId: string, key: string, facts: unknown, parts: string[] = []) => ({
   pageId,
   key,
   deps: { "structure/module:x": "d1" },
   facts: gzipSync(JSON.stringify(facts)).toString("base64"),
+  parts,
+});
+const part = (digest: string, items: unknown[]) => ({
+  digest,
+  items: gzipSync(JSON.stringify(items)).toString("base64"),
 });
 
 beforeAll(async () => {
@@ -127,7 +134,8 @@ describe("#1885 — kept page facts", () => {
   it("keeps the facts of pages the record names, and returns them by their key only", async () => {
     const written = await op<{ kept: number; skipped: number }>("quality_audits.write_page_facts", {
       auditRunId: run.auditRunId,
-      pages: pageIds.map((id, i) => wire(id, KEY, { n: i })),
+      pages: pageIds.map((id, i) => wire(id, KEY, { n: i }, [PART_A, i === 0 ? PART_B : PART_A])),
+      parts: [part(PART_A, [{ shared: true }]), part(PART_B, [{ only: 0 }])],
     });
     expect(written).toEqual({ ok: true, value: { kept: 2, skipped: 1 } });
     const read = await op<{ facts: { pageId: string; facts: string }[] }>(
@@ -146,11 +154,37 @@ describe("#1885 — kept page facts", () => {
     expect(read.value?.facts[0]?.facts).toBe(wire(pageIds[0] as string, KEY, { n: 0 }).facts);
   });
 
-  it("a page's facts taken again replace the kept ones", async () => {
+  it("keeps each part once and returns the ones asked for", async () => {
+    // The same part written again by another page's write is kept once.
     await op("quality_audits.write_page_facts", {
       auditRunId: run.auditRunId,
-      pages: [wire(pageIds[0] as string, OTHER_KEY, { n: 9 })],
+      pages: [],
+      parts: [part(PART_A, [{ shared: true }])],
     });
+    const rows = await asSystem(
+      (tx) =>
+        tx`SELECT digest FROM quality_fact_parts WHERE target_id = ${targetId}::uuid ORDER BY digest`,
+    );
+    expect(rows).toEqual([{ digest: PART_A }, { digest: PART_B }]);
+    const read = await op<{ parts: { digest: string; items: string }[] }>(
+      "quality_audits.read_fact_parts",
+      { auditRunId: run.auditRunId, digests: [PART_B, "e".repeat(64)] },
+    );
+    expect(read.value?.parts).toEqual([part(PART_B, [{ only: 0 }])]);
+  });
+
+  it("a page's facts taken again replace the kept ones; the sweep drops a part no record names", async () => {
+    await op("quality_audits.write_page_facts", {
+      auditRunId: run.auditRunId,
+      pages: [wire(pageIds[0] as string, OTHER_KEY, { n: 9 }, [PART_A])],
+      parts: [],
+    });
+    const swept = await op<{ removed: number }>("quality_audits.gc_fact_parts", {});
+    expect(swept.value?.removed).toBeGreaterThanOrEqual(1);
+    const left = await asSystem(
+      (tx) => tx`SELECT digest FROM quality_fact_parts WHERE target_id = ${targetId}::uuid`,
+    );
+    expect(left).toEqual([{ digest: PART_A }]);
     const read = await op<{ facts: { pageId: string }[] }>("quality_audits.read_page_facts", {
       auditRunId: run.auditRunId,
       pages: [{ pageId: pageIds[0], key: OTHER_KEY }],
@@ -175,7 +209,8 @@ describe("#1885 — kept page facts", () => {
     expect(r.value?.removed).toBeGreaterThanOrEqual(1);
     const rows = await asSystem(
       (tx) =>
-        tx`SELECT count(*)::int AS n FROM quality_page_facts WHERE target_id = ${targetId}::uuid`,
+        tx`SELECT (SELECT count(*)::int FROM quality_page_facts WHERE target_id = ${targetId}::uuid)
+                    + (SELECT count(*)::int FROM quality_fact_parts WHERE target_id = ${targetId}::uuid) AS n`,
     );
     expect(rows).toEqual([{ n: 0 }]);
   });

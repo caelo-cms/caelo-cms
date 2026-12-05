@@ -35,6 +35,7 @@ import {
 import {
   type AuditSourceRequest,
   type AuditStart,
+  auditFactsPartsReadSchema,
   auditFactsReadSchema,
   auditFactsWriteSchema,
   auditFeedFindingsSchema,
@@ -215,6 +216,16 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
         return { value: r.facts };
       },
     },
+    "facts-parts-read": {
+      input: auditFactsPartsReadSchema,
+      async handle(deps, subjectId, input: z.infer<typeof auditFactsPartsReadSchema>) {
+        const r = await op<{ parts: unknown[] }>(deps, "quality_audits.read_fact_parts", {
+          auditRunId: subjectId,
+          digests: input.digests,
+        });
+        return { value: r.parts };
+      },
+    },
     "facts-write": {
       input: auditFactsWriteSchema,
       async handle(deps, subjectId, input: z.infer<typeof auditFactsWriteSchema>) {
@@ -222,6 +233,7 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
           value: await op(deps, "quality_audits.write_page_facts", {
             auditRunId: subjectId,
             pages: input.pages,
+            parts: input.parts,
           }),
         };
       },
