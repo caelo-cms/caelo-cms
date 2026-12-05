@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { request } from "node:http";
 import { connect } from "node:http2";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { gunzipSync } from "node:zlib";
 import {
   composeSiteHeaders,
@@ -17,6 +18,7 @@ import {
 } from "@caelo-cms/shared";
 import { createLoopbackTls } from "../loopback-tls.js";
 import {
+  fileInsideBuild,
   localBuildSource,
   type StagedOrigin,
   serveStagedBuild,
@@ -358,5 +360,49 @@ describe("serveStagedBuild for the audit browser: HTTP/2 over TLS", () => {
     const plain = await serveStagedBuild(localBuildSource(root));
     expect(plain.browser).toBeUndefined();
     await plain.close();
+  });
+});
+
+describe("#1885 — a build file with another hard link is the build's", () => {
+  // The self-hosted `current/` mirror hard-links every file of the build
+  // (#1877). On macOS `realpath` of such a file may name its other link:
+  // the audit caught `realpath(builds/<run>/index.html)` answering
+  // `…/current/index.html`, and a probe saw it for 4 in 10 fresh links in
+  // one directory and none in another, so no test on the real file system
+  // can fail on it reliably. This one answers as macOS did, every time.
+  let dir: string;
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), "t1885-links-"));
+    mkdirSync(join(dir, "builds", "r1", "about"), { recursive: true });
+    mkdirSync(join(dir, "current", "about"), { recursive: true });
+    for (const rel of ["index.html", "about/index.html"]) {
+      writeFileSync(join(dir, "builds", "r1", rel), `<p>${rel}</p>`);
+      linkSync(join(dir, "builds", "r1", rel), join(dir, "current", rel));
+    }
+    writeFileSync(join(dir, "outside.txt"), "secret");
+    symlinkSync(join(dir, "outside.txt"), join(dir, "builds", "r1", "leak.txt"));
+    symlinkSync(join(dir, "builds", "r1", "index.html"), join(dir, "builds", "r1", "alias.html"));
+  });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("is served when the file's realpath names its other link", async () => {
+    // macOS's answer, every time: a file is named by its `current/` link.
+    const asMacOs = async (p: string) => {
+      const real = await realpath(p);
+      return real.includes(`${sep}builds${sep}r1${sep}`) && real.endsWith(".html")
+        ? real.replace(`${sep}builds${sep}r1${sep}`, `${sep}current${sep}`)
+        : real;
+    };
+    const build = join(dir, "builds", "r1");
+    expect(await fileInsideBuild(build, "about/index.html", asMacOs)).toBe(
+      join(await realpath(build), "about/index.html"),
+    );
+    expect(await fileInsideBuild(build, "index.html", asMacOs)).not.toBeNull();
+  });
+
+  it("never serves a symlink, inside the build or out of it", async () => {
+    const build = join(dir, "builds", "r1");
+    expect(await fileInsideBuild(build, "leak.txt")).toBeNull();
+    expect(await fileInsideBuild(build, "alias.html")).toBeNull();
   });
 });

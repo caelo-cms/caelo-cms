@@ -34,11 +34,11 @@
  *   the plain HTTP listener stays for the checks that fetch pages.
  */
 
-import { readFile, realpath } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import { createServer, type IncomingHttpHeaders } from "node:http";
 import { createSecureServer } from "node:http2";
 import type { Socket } from "node:net";
-import { join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
   isHtmlContentType,
@@ -73,6 +73,37 @@ export interface StagedFileSource {
 /** #1330 — moved to @caelo-cms/shared staged-site.ts (the staging gateway uses it too). */
 export { stagedKeysFor } from "@caelo-cms/shared";
 
+/**
+ * #1885 — the file `key` names inside the build directory `root`, or null
+ * when it leaves the build or is no plain file (a symlink is never served:
+ * a build holds files and hard links only).
+ *
+ * The directory is resolved, the file's own name is not. A directory has
+ * one name, but a file can have several: the self-hosted `current/` mirror
+ * hard-links every file of the build (#1877), and on macOS `realpath` of
+ * such a file may return its other link's path (the kernel names the
+ * vnode by its last lookup). Resolving the file named it outside the
+ * build, and the audit's origin answered 404 for a page the build has: a
+ * quality gate failed on a page that was there (and, while the audit
+ * dropped the error of an unread page, passed without it). Linux resolves
+ * component by component, so only macOS showed it.
+ *
+ * @param resolve - `realpath`; a test passes one that names a file by
+ *   another of its links, as macOS may.
+ */
+export async function fileInsideBuild(
+  root: string,
+  key: string,
+  resolve: (path: string) => Promise<string> = realpath,
+): Promise<string | null> {
+  const base = await resolve(root);
+  const path = join(base, key);
+  const dir = await resolve(dirname(path));
+  if (dir !== base && !dir.startsWith(base + sep)) return null;
+  const file = join(dir, basename(path));
+  return (await lstat(file)).isFile() ? file : null;
+}
+
 /** Files of a build directory on this machine (`<outDir>/builds/<runId>`). */
 export function localBuildSource(buildDir: string): StagedFileSource {
   let overrides: Promise<Record<string, string>> | null = null;
@@ -101,21 +132,13 @@ export function localBuildSource(buildDir: string): StagedFileSource {
   };
   return {
     async read(key) {
-      let root: string;
-      let file: string;
-      try {
-        root = await realpath(buildDir);
-        file = await realpath(join(root, key));
-      } catch (e) {
-        return absent(e);
-      }
-      // Symlinks or anything else resolving outside the build are refused.
-      if (!file.startsWith(root + sep)) return null;
+      const file = await fileInsideBuild(buildDir, key).catch(absent);
+      if (file === null) return null;
       let bytes: Buffer;
       try {
         bytes = await readFile(file);
       } catch (e) {
-        return absent(e); // a directory, or vanished
+        return absent(e); // vanished
       }
       const type = (await contentTypes())[key] ?? contentTypeFor(key);
       return { bytes: new Uint8Array(bytes), contentType: type };
