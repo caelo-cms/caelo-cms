@@ -537,49 +537,90 @@ function findingLines(f: ScanFinding): string[] {
   ];
 }
 
-/** Less raw log than this means auto_explain did not observe the run (a run logs ~1 GB). */
+/**
+ * The plan entries of a run logged in shards (CI runs the integration tier
+ * in several jobs, each with its own database and stream filter): every
+ * shard's entries, a plan two shards both logged once. The verdict over
+ * them is the one a single run over every file would get: a finding fails
+ * whichever shard logged it, and an entry is stale only when no shard
+ * matched it.
+ */
+export function unitePlanLogs(logs: readonly string[]): PlanEntry[] {
+  const seen = new Set<string>();
+  const out: PlanEntry[] = [];
+  for (const log of logs) {
+    for (const entry of parsePlanLog(log)) {
+      const key = `${entry.holder}\n${entry.lines.join("\n")}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+/** Bytes of server log a stream filter's stats file says it read (`seqscan-filter.ts`). */
+export function serverLogBytes(statsText: string): number {
+  return Math.max(0, ...[...statsText.matchAll(/^(\d+) bytes/gm)].map((m) => Number(m[1])));
+}
+
+/** Less raw log than this means auto_explain did not observe a shard (a shard logs ~1 GB). */
 const MIN_SERVER_LOG_BYTES = 50_000_000;
+
+const USAGE =
+  "usage: bun scripts/query-index-gate/analyze.ts <filtered-plan-log> --policies <policies.tsv> --indexes <indexes.tsv> --stats <filter-stats.txt> [<log> --policies … --indexes … --stats … per further shard] [--json <out>]";
 
 if (import.meta.main) {
   const { values, positionals } = parseArgs({
     args: process.argv.slice(2),
     options: {
       json: { type: "string" },
-      policies: { type: "string" },
-      indexes: { type: "string" },
-      stats: { type: "string" },
+      policies: { type: "string", multiple: true },
+      indexes: { type: "string", multiple: true },
+      stats: { type: "string", multiple: true },
     },
     allowPositionals: true,
   });
-  const logPath = positionals[0];
-  if (!logPath || !values.policies || !values.indexes || !values.stats) {
-    console.error(
-      "usage: bun scripts/query-index-gate/analyze.ts <filtered-plan-log> --policies <policies.tsv> --indexes <indexes.tsv> --stats <filter-stats.txt> [--json <out>]",
-    );
+  // One plan log, one pair of catalog dumps and one stats file per shard.
+  const logPaths = positionals;
+  const { policies = [], indexes = [], stats = [] } = values;
+  if (
+    logPaths.length === 0 ||
+    [policies, indexes, stats].some((list) => list.length !== logPaths.length)
+  ) {
+    console.error(USAGE);
     process.exit(2);
   }
+  const read = (path: string): Promise<string> => Bun.file(path).text();
+  const policyDumps = await Promise.all(policies.map(read));
+  const indexDumps = await Promise.all(indexes.map(read));
+  for (const [i, policyDump] of policyDumps.entries()) {
+    if (parseCatalogTsv(policyDump).size === 0 || parseCatalogTsv(indexDumps[i] ?? "").size === 0) {
+      console.error(
+        `[query-index-gate] the catalog dumps (${policies[i]}, ${indexes[i]}) are empty: the dump step failed. Every table has an RLS policy and a primary key, so the gate cannot judge plans without them.`,
+      );
+      process.exit(1);
+    }
+  }
+  // Each shard's dumps hold the plugin schemas its own tests created; the
+  // core schema is the same in all of them.
   const catalog: Catalog = {
-    policies: parseCatalogTsv(await Bun.file(values.policies).text()),
-    leadingColumns: parseCatalogTsv(await Bun.file(values.indexes).text()),
+    policies: parseCatalogTsv(policyDumps.join("\n")),
+    leadingColumns: parseCatalogTsv(indexDumps.join("\n")),
   };
-  if (catalog.policies.size === 0 || catalog.leadingColumns.size === 0) {
-    console.error(
-      `[query-index-gate] the catalog dumps (${values.policies}, ${values.indexes}) are empty: the dump step failed. Every table has an RLS policy and a primary key, so the gate cannot judge plans without them.`,
-    );
-    process.exit(1);
-  }
   // An empty plan log is a pass once every query is indexed; what must not
-  // pass is a run where nothing was logged at all. The stream filter counts
-  // the raw log it read; an integration run logs about a gigabyte.
-  const statsText = await Bun.file(values.stats).text();
-  const read = Math.max(0, ...[...statsText.matchAll(/^(\d+) bytes/gm)].map((m) => Number(m[1])));
-  if (read < MIN_SERVER_LOG_BYTES) {
-    console.error(
-      `[query-index-gate] the stream filter read only ${read} bytes of server log (${values.stats}): auto_explain did not log the run. Failing rather than passing an unobserved run.`,
-    );
-    process.exit(1);
+  // pass is a shard where nothing was logged at all. The stream filter counts
+  // the raw log it read; a shard logs about a gigabyte.
+  for (const path of stats) {
+    const bytes = serverLogBytes(await read(path));
+    if (bytes < MIN_SERVER_LOG_BYTES) {
+      console.error(
+        `[query-index-gate] the stream filter read only ${bytes} bytes of server log (${path}): auto_explain did not log the run. Failing rather than passing an unobserved run.`,
+      );
+      process.exit(1);
+    }
   }
-  const entries = parsePlanLog(await Bun.file(logPath).text());
+  const entries = unitePlanLogs(await Promise.all(logPaths.map(read)));
   const findings = distinctFindings(entries, catalog);
   const verdict = evaluate(findings);
   const report = renderReport(verdict, entries.length);
