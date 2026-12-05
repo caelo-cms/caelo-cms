@@ -13,7 +13,7 @@
   import { Button } from "#lib/components/ui/button/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
-  import { untilHydrated } from "#lib/hydration.svelte.js";
+  import { Select } from "#lib/components/ui/select/index.js";
   import type { FontDeliveryReport } from "./font-delivery-report.js";
 
   interface Props {
@@ -108,18 +108,17 @@
             <div class="grid grid-cols-1 items-end gap-2 sm:grid-cols-4">
               <div class="grid gap-1">
                 <Label for={`mode-${key}`} class="text-xs">{AXIS_NAMES[tag] ?? tag} ({axis.min}–{axis.max})</Label>
-                <select
-                  disabled={untilHydrated()}
+                <Select
                   id={`mode-${key}`}
                   name={`mode_${tag}`}
-                  class="rounded border bg-background p-2 text-xs"
+                  class="h-auto w-auto rounded border bg-background p-2 text-xs"
                   bind:value={modes[key]}
                 >
                   <option value="default">Default</option>
                   <option value="full">Keep full range</option>
                   <option value="range">Limit to a range</option>
                   <option value="pin">Fix to one value</option>
-                </select>
+                </Select>
               </div>
               {#if modes[key] === "range"}
                 <Input aria-label={`${tag} minimum`} name={`min_${tag}`} type="number" step="any" min={axis.min} max={axis.max} value={typeof setting === "object" ? setting.min : axis.min} class="text-xs" />

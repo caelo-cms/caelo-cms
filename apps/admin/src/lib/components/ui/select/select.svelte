@@ -17,6 +17,11 @@
    * that value when it hydrates, which undoes an option picked before. Only
    * an uncontrolled, named select keeps working in its form without
    * JavaScript.
+   *
+   * A disabled field is left out of its form's data. So while a named select
+   * waits, a hidden copy posts the value the server rendered: a submit
+   * before hydration (or without JavaScript) keeps the saved setting instead
+   * of clearing it.
    */
 
   import type { HTMLSelectAttributes } from "svelte/elements";
@@ -27,6 +32,12 @@
   let { class: className, value = $bindable(), children, name, disabled, ...rest }: Props = $props();
 
   const off = $derived(name && value === undefined ? disabled : untilHydrated(disabled));
+  /** The values a waiting named select still posts. */
+  const carried = $derived(
+    name && value !== undefined && !disabled && untilHydrated()
+      ? (Array.isArray(value) ? value : [value]).map((v) => String(v ?? ""))
+      : [],
+  );
 </script>
 
 <select
@@ -41,3 +52,6 @@
 >
   {@render children?.()}
 </select>
+{#each carried as carriedValue, i (i)}
+  <input type="hidden" {name} value={carriedValue} form={rest.form} />
+{/each}

@@ -23,7 +23,7 @@ The UI wrappers in `lib/components/ui/` apply it themselves:
 | Wrapper | Gated when |
 |---|---|
 | `Button` | `type="button"` (the default). A submit button posts its form and keeps its own `disabled`. |
-| `Select` | it has no `name`, or a `value` is passed |
+| `Select` | it has no `name`, or a `value` is passed. A disabled field is left out of its form, so while a named one waits, a hidden copy posts the value the server rendered: a submit before hydration keeps the saved setting. |
 | `Input`, `Textarea` | it has no `name` and an `oninput` / `onchange` handler drives it |
 | `Toggle`, `TabsTrigger`, `PopoverTrigger`, `DropdownMenuTrigger`, `DialogTrigger` / `SheetTrigger`, `Combobox` | always |
 
@@ -31,7 +31,7 @@ A raw control in a route or component uses `untilHydrated()` itself:
 
 ```svelte
 <button type="button" disabled={untilHydrated(busy)} onclick={save}>Save</button>
-<select disabled={untilHydrated()} bind:value={kind} name="kind">…</select>
+<select disabled={untilHydrated()} onchange={pick}>…</select>
 <tr role="button" aria-disabled={untilHydrated()} onclick={toggle}>…</tr>
 ```
 
@@ -44,7 +44,7 @@ What stays enabled without JavaScript: links, and the fields and submit buttons 
 `apps/admin/src/lib/hydration-gate.test.ts` scans every `.svelte` file outside `lib/components/ui/` and fails when it finds one of these without `untilHydrated(`:
 
 - a raw button with a handler that does not submit or reset a form;
-- a select without a `name`, or with `value=` / `bind:value`;
+- a select without a `name`; a raw named select with `value=` / `bind:value` must be the `Select` wrapper, which keeps posting its value while it waits;
 - an unnamed field driven by `oninput` / `onchange`;
 - another element with `onclick` / `onkeydown`, except a link with an `href`;
 - a form that only `onsubmit` sends, or one with `use:confirmSubmit`;

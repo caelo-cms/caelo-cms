@@ -1,5 +1,6 @@
 <script lang="ts">
   // SPDX-License-Identifier: MPL-2.0
+  import { Select } from "#lib/components/ui/select/index.js";
   import { confirmSubmit } from "#lib/confirm.svelte.js";
   import { CheckCircle, Globe, ShieldAlert, ShieldQuestion, Trash2 } from "lucide-svelte";
   import { enhance } from "$app/forms";
@@ -138,10 +139,10 @@
         </label>
         <label class="grid gap-1 text-sm">
           <span>Kind</span>
-          <select disabled={untilHydrated()} bind:value={kind} name="kind" class="rounded border px-3 py-2 text-sm">
+          <Select bind:value={kind} name="kind" class="h-auto w-auto rounded border px-3 py-2 text-sm">
             <option value="public">Public site</option>
             <option value="admin">Admin app</option>
-          </select>
+          </Select>
         </label>
         <div class="md:col-span-3"><Button type="submit">Add</Button></div>
       </form>

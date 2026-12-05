@@ -8,9 +8,11 @@
  *
  * A raw control counts as JavaScript-only when nothing else makes it work:
  * - a `<button>` with an event handler, unless it submits or resets a form;
- * - a `<select>` without a `name` (no form posts it), or one whose `value`
- *   Svelte sets (`value=` / `bind:value`): at hydration Svelte selects that
- *   value again, which undoes an option picked before;
+ * - a `<select>` without a `name` (no form posts it). A named one whose
+ *   `value` Svelte sets (`value=` / `bind:value`) must be the `Select`
+ *   wrapper instead: at hydration Svelte selects that value again, which
+ *   undoes an option picked before, and a disabled select is left out of
+ *   its form, so the wrapper waits AND posts the rendered value meanwhile;
  * - an `<input>` or `<textarea>` without a `name` whose `oninput` /
  *   `onchange` feeds state (a `bind:` field is taken over by Svelte at
  *   hydration, so it is not checked);
@@ -122,8 +124,7 @@ function needsGate(tag: Tag): string | null {
         ? "a button that only works through its handler"
         : null;
     case "select":
-      if (!attr(text, NAMED)) return "a select no form posts";
-      return attr(text, /\s(bind:)?value=/) ? "a select whose value hydration resets" : null;
+      return attr(text, NAMED) ? null : "a select no form posts";
     case "input":
     case "textarea":
       return attr(text, VALUE_HANDLER) && !attr(text, NAMED) && !attr(text, NOT_VALUE_INPUT)
@@ -136,6 +137,11 @@ function needsGate(tag: Tag): string | null {
     default:
       return attr(text, CLICK_HANDLER) ? `a clickable <${name}>` : null;
   }
+}
+
+/** A raw named `<select>` whose selection Svelte sets: only the `Select` wrapper handles it. */
+function isRawBoundNamedSelect(tag: Tag): boolean {
+  return tag.name === "select" && attr(tag.text, NAMED) && attr(tag.text, /\s(bind:)?value=/);
 }
 
 interface Finding {
@@ -173,6 +179,13 @@ function findings(): Finding[] {
     for (const tag of openingTags(body)) {
       const why = needsGate(tag);
       if (why && !GATE.test(tag.text)) report(tag.start, why, tag.text);
+      if (isRawBoundNamedSelect(tag)) {
+        report(
+          tag.start,
+          "a named select whose value Svelte sets: use the Select wrapper",
+          tag.text,
+        );
+      }
       if (tag.name === "form") {
         const jsOnly = attr(tag.text, /\sonsubmit=/) && !attr(tag.text, /\smethod="post"/);
         const confirmed = attr(tag.text, /\suse:confirmSubmit\b/);
@@ -245,7 +258,8 @@ describe("hydration gate (#1950)", () => {
     expect(check(`<button type="submit" onclick={go}>Go</button>`)).toHaveLength(0);
     expect(check(`<select onchange={pick}></select>`)).toHaveLength(1);
     expect(check(`<select name="kind"></select>`)).toHaveLength(0);
-    expect(check(`<select name="kind" bind:value={kind}></select>`)).toHaveLength(1);
+    const [bound] = [...openingTags(`<select name="kind" bind:value={kind}></select>`)];
+    expect(bound && isRawBoundNamedSelect(bound)).toBe(true);
     expect(check(`<input type="checkbox" checked={on} onchange={flip} />`)).toHaveLength(1);
     expect(check(`<input type="checkbox" bind:checked={on} />`)).toHaveLength(0);
     expect(check(`<input value={v} oninput={(e) => (v = e.currentTarget.value)} />`)).toHaveLength(
