@@ -28,6 +28,11 @@
  * links plus those of nested card modules and template-owned scalar
  * fields (`card1_href`) — resolved to site paths. A separate collection,
  * so `duplicate-navigation` keeps its meaning.
+ *
+ * #1885 — in two steps: `analysisPageFacts` takes what the rules need of
+ * one page (JSON, kept by the page's bytes and the templates it noted),
+ * and `foldStructure` folds every page's facts into the analysis. The fold
+ * reads facts only, so kept facts and facts taken now give one analysis.
  */
 
 import { createHash } from "node:crypto";
