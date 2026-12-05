@@ -229,11 +229,15 @@ async function recordCompleted(
 }> {
   const checks = outcome.checks;
   // A page deleted outright while the audit ran has nothing left to gate;
-  // its measurement is dropped and named in the audit record.
+  // its measurement is dropped and named in the audit record. #1885: the
+  // pages the checks could not read are named too: an error of a page that
+  // still exists is never dropped (it was, and the audit passed without
+  // the page).
   const named = [
     ...outcome.pages.map((p) => p.pageId),
     ...outcome.pageErrors.map((e) => e.pageId),
     ...checks.pages.map((p) => p.pageId),
+    ...checks.errors.flatMap((e) => (e.pageId === undefined ? [] : [e.pageId])),
   ];
   const existing = new Set(
     (
