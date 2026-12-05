@@ -156,14 +156,17 @@ async function catchUp(): Promise<void> {
   expect(slice.failed).toEqual({});
 }
 
-/** The built file of a page in the Stage `runId` wrote. */
-async function builtFile(runId: string, slug: string): Promise<string> {
-  const files = await readdir(root, { recursive: true });
-  const name = files.find(
-    (f) => f.includes(runId) && f.endsWith(join(slug, "index.html")),
-  ) as string;
-  if (!name) throw new Error(`no built file of ${slug} in ${runId}`);
-  return readFile(join(root, name), "utf8");
+/** The built file of a page in the Stage `runId` wrote, and the page's path. */
+async function builtFile(runId: string, slug: string): Promise<{ html: string; path: string }> {
+  const [row] = (await sqlSystem(
+    (tx) => tx`SELECT current_path FROM pages WHERE slug = ${slug} AND deleted_at IS NULL`,
+  )) as { current_path: string }[];
+  const path = row?.current_path ?? `/${slug}/`;
+  const rel = path === "/" ? "index.html" : join(path.replace(/^\/|\/$/g, ""), "index.html");
+  const any = (await readdir(root, { recursive: true })).find((f) => f.includes(runId));
+  if (!any) throw new Error(`no built file in ${runId}`);
+  const name = join(any.slice(0, any.indexOf(runId) + runId.length), rel);
+  return { html: await readFile(join(root, name), "utf8"), path };
 }
 
 /** The store's chrome parts: hash → references. */
@@ -351,9 +354,8 @@ describe("slim delivery of page facts (S3, #1876)", () => {
     for (const slug of [...PAGES, HOME]) {
       const pageId = pageIds.get(slug) as string;
       const got = delivered.get(pageId) as { output: PageOutputFacts; audit: PluginAuditPageFacts };
-      const html = await builtFile(first, slug);
-      const path = `/${slug}/`;
-      const url = `${BASE}${path}`;
+      const { html, path } = await builtFile(first, slug);
+      const url = new URL(path, BASE).toString();
       const old = extractPageHtmlFacts({
         pageId,
         path,
