@@ -19,9 +19,9 @@ import { clearLoginRateBucket, runBunInline } from "./helpers.js";
 const ts = Date.now();
 const LIST = `e2e-nojs-${ts}`;
 
-/** Runs one admin operation as the system actor, through the Query API. */
-function systemOp(name: string, input: unknown): void {
-  runBunInline(
+/** Runs one admin operation as the system actor, through the Query API; returns its output. */
+function systemOp<T = unknown>(name: string, input: unknown): T {
+  const out = runBunInline(
     `
     import { DatabaseAdapter, OperationRegistry, execute } from "@caelo-cms/query-api";
     import { registerAdminOps } from "@caelo-cms/admin-core";
@@ -31,9 +31,11 @@ function systemOp(name: string, input: unknown): void {
     const r = await execute(registry, adapter, SYS, process.env.OP, JSON.parse(process.env.INPUT));
     await adapter.close();
     if (!r.ok) throw new Error(JSON.stringify(r.error));
+    process.stdout.write(JSON.stringify(r.value ?? null));
     `,
     { OP: name, INPUT: JSON.stringify(input) },
   );
+  return JSON.parse(out) as T;
 }
 
 test.beforeAll(() => {
@@ -68,16 +70,15 @@ async function signIn(page: Page): Promise<void> {
 }
 
 /**
- * A named select bound to the page waits for hydration, and a disabled field
- * is left out of its form: a hidden copy posts the rendered value meanwhile,
- * so a submit before hydration keeps the saved setting (PR #1951 review).
+ * A named select whose value the page sets waits for hydration, which would
+ * undo a choice made before: it is inert and aria-disabled, but not
+ * disabled, so a submit before hydration still posts the option it shows.
  */
-async function expectWaitingSelectStillPosts(page: Page, name: string): Promise<void> {
+async function expectHeldSelect(page: Page, name: string): Promise<void> {
   const select = page.locator(`select[name="${name}"]`);
   await expect(select).toBeDisabled();
-  await expect(page.locator(`input[type="hidden"][name="${name}"]`)).toHaveValue(
-    await select.inputValue(),
-  );
+  await expect(select).toHaveAttribute("inert", "");
+  await expect(select).not.toHaveAttribute("disabled");
 }
 
 test.describe("without JavaScript", () => {
@@ -98,10 +99,11 @@ test.describe("without JavaScript", () => {
     await expect(page.getByRole("button", { name: "Content", exact: true })).toBeDisabled();
   });
 
-  test("live edit: the page search and the toolbar menu wait for the script", async ({ page }) => {
+  test("live edit: the chat and the toolbar menus wait for the script", async ({ page }) => {
     await signIn(page);
     await page.goto("/edit");
-    await expect(page.getByTestId("page-search-input")).toBeDisabled();
+    await expect(page.getByTestId("chat-composer")).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Switch chat" })).toBeDisabled();
     await expect(page.getByRole("button", { name: "More", exact: true })).toBeDisabled();
   });
 
@@ -133,13 +135,26 @@ test.describe("without JavaScript", () => {
     await expect(page.getByRole("button", { name: "Create token" })).toBeEnabled();
     // Bound to the page's state: hydration would select its value again
     // and undo a choice made before.
-    await expectWaitingSelectStillPosts(page, "scope");
+    await expectHeldSelect(page, "scope");
+  });
+
+  test("a required select with nothing chosen keeps the browser's required check", async ({
+    page,
+  }) => {
+    await signIn(page);
+    await page.goto("/content/templates");
+    // Nothing saved to keep, so it does not wait: a submit without a choice
+    // is stopped by the browser, as without the gate.
+    const pageType = page.locator('select[name="pageType"]');
+    await expect(pageType).toBeEnabled();
+    await expect(pageType).toHaveAttribute("required", "");
+    await expect(pageType).not.toHaveAttribute("inert");
   });
 
   test("email settings: the transport select, bound to the page, waits", async ({ page }) => {
     await signIn(page);
     await page.goto("/settings/email");
-    await expectWaitingSelectStillPosts(page, "transport");
+    await expectHeldSelect(page, "transport");
   });
 
   test("theme editor: reached by links; its tabs wait for the script", async ({ page }) => {
@@ -170,8 +185,54 @@ test("with JavaScript the same controls work once the page is hydrated", async (
   await page.locator('a[href^="/design/themes/"]').first().click();
   await expect(page.getByRole("tab", { name: "Colors" })).toBeEnabled();
 
-  // Hydrated, the select posts itself: no hidden copy is left behind.
+  // Hydrated, the held select is released.
   await page.goto("/settings/email");
   await expect(page.locator('select[name="transport"]')).toBeEnabled();
-  await expect(page.locator('input[type="hidden"][name="transport"]')).toHaveCount(0);
+  await expect(page.locator('select[name="transport"]')).not.toHaveAttribute("inert");
+});
+
+test("a box ticked before the script runs is the one that is saved (#1950)", async ({ page }) => {
+  // A one-way `checked={…}` was set back to the server's value at hydration,
+  // so the box came out unticked and Save posted the old roles. The roles
+  // checkboxes use `defaultChecked` now.
+  const email = `e2e-nojs-${ts}@example.com`;
+  const { userId } = systemOp<{ userId: string }>("users.create", {
+    email,
+    displayName: "E2E no-JS user",
+    password: "no-js dev password",
+    roleNames: ["reviewer"],
+  });
+  try {
+    await signIn(page);
+    // Hold the page's script, so the tick lands before hydration.
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route(/\/_app\/immutable\/.+\.js$/, async (route) => {
+      await held;
+      await route.continue();
+    });
+    await page.goto("/settings/users", { waitUntil: "commit" });
+    const form = page
+      .locator('form[action="?/setRoles"]')
+      .filter({ has: page.locator(`input[name="userId"][value="${userId}"]`) });
+    const editor = form.getByRole("checkbox", { name: "editor", exact: true });
+    await editor.check();
+    await expect(page.locator("html")).not.toHaveAttribute("data-hydrated");
+
+    release();
+    await expect(page.locator("html")).toHaveAttribute("data-hydrated", "");
+    await expect(editor).toBeChecked();
+    const saved = page.waitForResponse(
+      (r) => r.request().method() === "POST" && r.url().includes("?/setRoles"),
+    );
+    await form.getByRole("button", { name: "Update roles" }).click();
+    expect((await saved).ok()).toBe(true);
+
+    const { users } = systemOp<{ users: { id: string; roles: string[] }[] }>("users.list", {});
+    expect(users.find((u) => u.id === userId)?.roles.sort()).toEqual(["editor", "reviewer"]);
+  } finally {
+    systemOp("users.delete", { userId });
+  }
 });

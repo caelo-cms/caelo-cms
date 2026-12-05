@@ -63,7 +63,7 @@
             name="installPingEnabled"
             type="checkbox"
             value="1"
-            checked={data.settings.installPingEnabled}
+            defaultChecked={data.settings.installPingEnabled}
             class="mt-1"
           />
           <div class="space-y-1">
@@ -80,7 +80,7 @@
             name="errorReportingEnabled"
             type="checkbox"
             value="1"
-            checked={data.settings.errorReportingEnabled}
+            defaultChecked={data.settings.errorReportingEnabled}
             class="mt-1"
           />
           <div class="space-y-1">

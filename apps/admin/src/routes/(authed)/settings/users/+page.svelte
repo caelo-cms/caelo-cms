@@ -197,7 +197,7 @@
                       type="checkbox"
                       name="roleNames"
                       value={roleName}
-                      checked={user.roles.includes(roleName)}
+                      defaultChecked={user.roles.includes(roleName)}
                       class="h-4 w-4 rounded border-input"
                     />
                     {roleName}

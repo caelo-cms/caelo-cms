@@ -38,7 +38,11 @@
       ]
     },
     "apps/admin": {
-      "entry": ["scripts/scan-media-alt.ts", "scripts/sign-tier1-manifest.ts"]
+      "entry": [
+        "scripts/scan-media-alt.ts",
+        "scripts/sign-tier1-manifest.ts",
+        "e2e/fixtures/hydration-mark/Root.svelte"
+      ]
     },
     "apps/api-gateway": {
       "entry": ["e2e/*.ts", "image.ts", "src/image-self-check.ts"]

@@ -20,11 +20,14 @@
  * `disabled` (or `aria-disabled`). `hydration-gate.test.ts` fails when a raw
  * one is missing it. Controls that work without JavaScript stay enabled:
  * links, and the fields and submit buttons of forms that post as plain form
- * actions. See docs/dev/hydration-gate.md.
+ * actions. Such a named field never sets its state one way (`checked={…}`,
+ * `value={…}`): Svelte writes that state back when it hydrates and undoes
+ * what was entered before, so it uses `defaultChecked` / `defaultValue` or
+ * a `bind:`. See docs/dev/hydration-gate.md.
  *
- * `ready` is false in every server render: only the root layout's `onMount`
- * sets it, and that runs in the browser only, after the whole page is
- * hydrated. A client-side navigation keeps it true.
+ * `ready` is false in every server render: only `markHydratedAfterHydration()`
+ * sets it, which the root layout's script calls and which does nothing on
+ * the server. A client-side navigation keeps it true.
  */
 
 let ready = $state(false);
@@ -40,11 +43,21 @@ export function untilHydrated(disabled?: boolean | null): boolean {
 }
 
 /**
- * Marks the page hydrated. Called once, by the root layout's `onMount`. It
- * also sets `data-hydrated` on `<html>`: drags have no control to disable, so
- * tests that drag wait for that attribute.
+ * Marks the page hydrated once the current hydration is done. The root
+ * layout's script calls it, once; on the server it does nothing.
+ *
+ * It queues a microtask rather than waiting for the root layout's `onMount`:
+ * Svelte hydrates the whole tree synchronously, so the microtask runs after
+ * every element and event handler is in place, and it runs even when a
+ * component's mount effect throws. That error aborts the effect flush, which
+ * would skip the root `onMount` and leave every gated control of the admin
+ * disabled (PR #1951 review). It also sets `data-hydrated` on `<html>`: drags
+ * have no control to disable, so tests that drag wait for that attribute.
  */
-export function markHydrated(): void {
-  ready = true;
-  document.documentElement.dataset.hydrated = "";
+export function markHydratedAfterHydration(): void {
+  if (typeof document === "undefined") return;
+  queueMicrotask(() => {
+    ready = true;
+    document.documentElement.dataset.hydrated = "";
+  });
 }

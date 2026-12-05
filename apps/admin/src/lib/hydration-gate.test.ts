@@ -1,36 +1,41 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * #1950: a control that only works with JavaScript renders disabled until
- * the page is hydrated (`lib/hydration.svelte.ts`). The UI wrappers do it
- * themselves; this test finds the raw controls in routes and components that
- * do not, and checks that the wrappers keep doing it.
+ * #1950: a control that only works with JavaScript waits until the page is
+ * hydrated (`lib/hydration.svelte.ts`). The UI wrappers do it themselves;
+ * this test finds the raw controls in routes and components that do not, and
+ * checks that the wrappers and the root layout keep doing their part.
  *
  * A raw control counts as JavaScript-only when nothing else makes it work:
  * - a `<button>` with an event handler, unless it submits or resets a form;
- * - a `<select>` without a `name` (no form posts it). A named one whose
- *   `value` Svelte sets (`value=` / `bind:value`) must be the `Select`
- *   wrapper instead: at hydration Svelte selects that value again, which
- *   undoes an option picked before, and a disabled select is left out of
- *   its form, so the wrapper waits AND posts the rendered value meanwhile;
+ * - a `<select>` without a `name` (no form posts it);
  * - an `<input>` or `<textarea>` without a `name` whose `oninput` /
- *   `onchange` feeds state (a `bind:` field is taken over by Svelte at
- *   hydration, so it is not checked);
- * - any other HTML element with `onclick` / `onkeydown`, except a link with
- *   an `href`, which navigates without JavaScript;
- * - a `<form>` with `onsubmit` that is not a `method="post"` form, or one
- *   that asks for confirmation first (`use:confirmSubmit`): before hydration
- *   the first would do nothing and the second would post without asking, so
- *   something inside it (its submit control) must carry the gate;
- * - bits-ui used directly instead of through `lib/components/ui`.
- *
+ *   `onchange` feeds state;
+ * - any other HTML element (also `<svelte:element>`) with `onclick` /
+ *   `onkeydown`, except a link with an `href`, which navigates without
+ *   JavaScript;
+ * - every submit control of a form that asks for confirmation first
+ *   (`use:confirmSubmit`) or that only its `onsubmit` sends (no
+ *   `method="post"`): before hydration the first would post without asking,
+ *   the second would do nothing.
  * Such a control must call `untilHydrated(` (in its `disabled` or
- * `aria-disabled`). The rule goes by what the control is, not
- * by where it renders: inside a menu or a dialog that only the browser
- * renders the gate is a no-op, and a component that is browser-only today
- * can be server-rendered tomorrow, so it is asked for there too. Drags
- * (pointer handlers, `use:dndzone`) are not checked: without JavaScript
- * there is no drag at all, and tests wait for `html[data-hydrated]`.
+ * `aria-disabled`).
+ *
+ * Two kinds are wrong whatever they carry, because Svelte sets their state
+ * back from the page when it hydrates, which undoes what was entered before:
+ * - a named field with a one-way `checked={…}` or `value={…}`: use
+ *   `defaultChecked` / `defaultValue`, or `bind:checked` / `bind:group` /
+ *   `bind:value`, which keep what was entered;
+ * - a named `<select>` with `value=` / `bind:value`: use the `Select`
+ *   wrapper, which holds it until then and still posts the option it shows.
+ *
+ * Also wrong: bits-ui used directly instead of through `lib/components/ui`.
+ *
+ * The rules go by what a control is, not by where it renders: inside a menu
+ * or a dialog that only the browser renders the gate is a no-op, and a
+ * component that is browser-only today can be server-rendered tomorrow.
+ * Drags (pointer handlers, `use:dndzone`) are not checked: without
+ * JavaScript there is no drag at all, and tests wait for `html[data-hydrated]`.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -62,12 +67,21 @@ const SUBMITTED_ELSEWHERE: Record<string, string> = {
   "routes/(authed)/content/changes/+page.svelte": "lib/components/edit/DraftChatList.svelte",
 };
 
+interface Attr {
+  /** Attribute or directive name; for `{name}` shorthand, the identifier. */
+  name: string;
+  /** Raw value text (quoted or `{…}`), or null for a bare or shorthand attribute. */
+  value: string | null;
+  shorthand: boolean;
+}
+
 interface Tag {
   name: string;
   /** The whole opening tag, from `<` to `>`. */
   text: string;
   start: number;
   end: number;
+  attrs: Attr[];
 }
 
 /**
@@ -82,7 +96,7 @@ function blankBlocks(src: string, open: string, close: string): string {
   let from = 0;
   for (let start = lower.indexOf(open, from); start >= 0; start = lower.indexOf(open, from)) {
     // `<script` must not be the start of a longer name (`<ScriptEditor`).
-    if (/[\w-]/.test(lower[start + open.length] ?? "") && open !== "<!--") {
+    if (open !== "<!--" && /[\w-]/.test(lower[start + open.length] ?? "")) {
       out += src.slice(from, start + open.length);
       from = start + open.length;
       continue;
@@ -102,66 +116,196 @@ function markup(src: string): string {
   return blankBlocks(out, "<!--", "-->");
 }
 
-/** Opening tags, skipping `>` inside `{…}` expressions and quoted values. */
+/** Index after the string literal that starts at `i` (`"`, `'` or a template literal). */
+function skipString(src: string, i: number): number {
+  const quote = src[i];
+  let k = i + 1;
+  while (k < src.length) {
+    const c = src[k];
+    if (c === "\\") k += 2;
+    else if (c === quote) return k + 1;
+    else if (quote === "`" && c === "$" && src[k + 1] === "{") k = skipExpression(src, k + 1);
+    else k++;
+  }
+  return k;
+}
+
+/** Index after the `{…}` expression or block tag that starts at `i`, string-aware. */
+function skipExpression(src: string, i: number): number {
+  let depth = 0;
+  let k = i;
+  while (k < src.length) {
+    const c = src[k];
+    if (c === '"' || c === "'" || c === "`") {
+      k = skipString(src, k);
+      continue;
+    }
+    if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return k + 1;
+    k++;
+  }
+  return k;
+}
+
+/** Parses the attributes of the opening tag whose name ends at `i`; returns them and the tag end. */
+function parseAttrs(src: string, i: number): { attrs: Attr[]; end: number } {
+  const attrs: Attr[] = [];
+  let k = i;
+  while (k < src.length) {
+    while (k < src.length && /\s/.test(src[k] ?? "")) k++;
+    const c = src[k];
+    if (c === undefined) break;
+    if (c === ">") return { attrs, end: k + 1 };
+    if (c === "/" && src[k + 1] === ">") return { attrs, end: k + 2 };
+    if (c === "{") {
+      const after = skipExpression(src, k);
+      const inner = src.slice(k + 1, after - 1).trim();
+      if (!inner.startsWith("...")) attrs.push({ name: inner, value: null, shorthand: true });
+      k = after;
+      continue;
+    }
+    const nameStart = k;
+    while (
+      k < src.length &&
+      !/[\s=>]/.test(src[k] ?? "") &&
+      !(src[k] === "/" && src[k + 1] === ">")
+    )
+      k++;
+    const name = src.slice(nameStart, k);
+    if (name === "") {
+      k++;
+      continue;
+    }
+    let value: string | null = null;
+    if (src[k] === "=") {
+      k++;
+      const valueStart = k;
+      const q = src[k];
+      if (q === '"' || q === "'") {
+        k++;
+        while (k < src.length && src[k] !== q) k = src[k] === "{" ? skipExpression(src, k) : k + 1;
+        k++;
+      } else if (q === "{") {
+        k = skipExpression(src, k);
+      } else {
+        while (k < src.length && !/[\s>]/.test(src[k] ?? "")) k++;
+      }
+      value = src.slice(valueStart, k);
+    }
+    attrs.push({ name, value, shorthand: false });
+  }
+  return { attrs, end: src.length };
+}
+
+/**
+ * Opening tags of the markup. Svelte expressions and blocks between tags are
+ * skipped whole (`{#if a<b}` is not a tag), and inside a tag `>` and `}` in
+ * quoted values and string literals do not end anything.
+ */
 function* openingTags(src: string): Generator<Tag> {
   const head = /<([A-Za-z][\w.:-]*)/y;
-  for (let i = src.indexOf("<"); i >= 0; i = src.indexOf("<", i + 1)) {
-    head.lastIndex = i;
-    const m = head.exec(src);
-    if (!m?.[1]) continue;
-    let k = i + m[0].length;
-    let depth = 0;
-    let quote: string | null = null;
-    for (; k < src.length; k++) {
-      const c = src[k];
-      if (quote) {
-        if (c === quote) quote = null;
-      } else if (depth === 0 && (c === '"' || c === "'")) quote = c;
-      else if (c === "{") depth++;
-      else if (c === "}") depth--;
-      else if (c === ">" && depth === 0) break;
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "{") {
+      i = skipExpression(src, i);
+      continue;
     }
-    yield { name: m[1], text: src.slice(i, k + 1), start: i, end: k + 1 };
-    i = k;
+    if (c === "<") {
+      head.lastIndex = i;
+      const m = head.exec(src);
+      if (m?.[1]) {
+        const { attrs, end } = parseAttrs(src, i + m[0].length);
+        yield { name: m[1], text: src.slice(i, end), start: i, end, attrs };
+        i = end;
+        continue;
+      }
+    }
+    i++;
   }
 }
 
-const attr = (tag: string, re: RegExp) => re.test(tag.replace(/\s+/g, " "));
-const HANDLER = /\son[a-z]+=/;
-const VALUE_HANDLER = /\son(input|change)=/;
-const CLICK_HANDLER = /\son(click|keydown|keyup|dblclick)=/;
-const NAMED = /\sname=|\s\{name\}/;
-const SUBMIT_OR_RESET = /\stype="(submit|reset)"/;
-const NOT_VALUE_INPUT = /\stype="(hidden|submit|reset|button|image)"/;
+const has = (tag: Tag, name: string) => tag.attrs.some((a) => a.name === name);
+const attrValue = (tag: Tag, name: string) =>
+  tag.attrs.find((a) => a.name === name)?.value?.replace(/^["']|["']$/g, "") ?? null;
+/** Whether the tag handles one of `events` (`onclick=`, `{onclick}` or Svelte 4's `on:click`). */
+const handles = (tag: Tag, events: RegExp) =>
+  tag.attrs.some((a) =>
+    a.name.startsWith("on:")
+      ? events.test(a.name.slice(3).split("|")[0] ?? "")
+      : /^on[a-z]+$/.test(a.name) && events.test(a.name.slice(2)),
+  );
+const ANY_EVENT = /^[a-z]+$/;
+const VALUE_EVENT = /^(input|change)$/;
+const CLICK_EVENT = /^(click|keydown|keyup|dblclick)$/;
+/** A one-way, page-set attribute: `name={…}` or the `{name}` shorthand, not a literal. */
+const oneWay = (tag: Tag, name: string) =>
+  tag.attrs.some((a) => a.name === name && (a.shorthand || (a.value ?? "").includes("{")));
+const NOT_A_FIELD = /^(hidden|submit|reset|button|image|file)$/;
+
+/** The element a tag renders: `<svelte:element this="button">` is a button. */
+function elementOf(tag: Tag): string | null {
+  if (tag.name === "svelte:element") {
+    const literal = attrValue(tag, "this");
+    return literal && !literal.startsWith("{") ? literal.toLowerCase() : "svelte:element";
+  }
+  if (tag.name.startsWith("svelte:") || /^[A-Z]/.test(tag.name) || tag.name.includes("."))
+    return null;
+  return tag.name;
+}
 
 /** Why a raw control needs the gate, or null when it does not. */
 function needsGate(tag: Tag): string | null {
-  const { name, text } = tag;
-  if (name.startsWith("svelte:") || /^[A-Z]/.test(name)) return null;
-  switch (name) {
+  const element = elementOf(tag);
+  if (element === null || element === "form") return null;
+  const type = attrValue(tag, "type")?.toLowerCase() ?? null;
+  switch (element) {
     case "button":
-      return attr(text, HANDLER) && !attr(text, SUBMIT_OR_RESET)
+      return handles(tag, ANY_EVENT) && type !== "submit" && type !== "reset"
         ? "a button that only works through its handler"
         : null;
     case "select":
-      return attr(text, NAMED) ? null : "a select no form posts";
+      return has(tag, "name") ? null : "a select no form posts";
     case "input":
     case "textarea":
-      return attr(text, VALUE_HANDLER) && !attr(text, NAMED) && !attr(text, NOT_VALUE_INPUT)
+      return handles(tag, VALUE_EVENT) && !has(tag, "name") && !NOT_A_FIELD.test(type ?? "")
         ? "a field whose handler feeds state"
         : null;
     case "a":
-      return attr(text, CLICK_HANDLER) && !attr(text, /\shref=/) ? "a link without href" : null;
-    case "form":
-      return null;
+      return handles(tag, CLICK_EVENT) && !has(tag, "href") ? "a link without href" : null;
     default:
-      return attr(text, CLICK_HANDLER) ? `a clickable <${name}>` : null;
+      return handles(tag, CLICK_EVENT) ? `a clickable <${element}>` : null;
   }
 }
 
-/** A raw named `<select>` whose selection Svelte sets: only the `Select` wrapper handles it. */
-function isRawBoundNamedSelect(tag: Tag): boolean {
-  return tag.name === "select" && attr(tag.text, NAMED) && attr(tag.text, /\s(bind:)?value=/);
+/** Why a raw control is wrong whatever gate it carries, or null. */
+function resetByHydration(tag: Tag): string | null {
+  const element = elementOf(tag);
+  if (!has(tag, "name")) return null;
+  if (element === "select" && (has(tag, "value") || has(tag, "bind:value"))) {
+    return "a named select whose value Svelte sets: use the Select wrapper";
+  }
+  if (element !== "input" && element !== "textarea") return null;
+  const type =
+    attrValue(tag, "type")?.toLowerCase() ?? (element === "textarea" ? "textarea" : "text");
+  if (NOT_A_FIELD.test(type)) return null;
+  if (type === "checkbox" || type === "radio") {
+    return oneWay(tag, "checked")
+      ? "a one-way checked={…} is set back at hydration: use defaultChecked or bind:checked / bind:group"
+      : null;
+  }
+  return oneWay(tag, "value")
+    ? "a one-way value={…} is set back at hydration: use defaultValue or bind:value"
+    : null;
+}
+
+/** Whether a tag is a submit control. */
+function isSubmit(tag: Tag): boolean {
+  const type = attrValue(tag, "type")?.toLowerCase() ?? null;
+  if (tag.name === "Button") return type === "submit";
+  const element = elementOf(tag);
+  if (element === "button") return type === null || type === "submit";
+  return element === "input" && (type === "submit" || type === "image");
 }
 
 interface Finding {
@@ -177,9 +321,62 @@ function lineOf(src: string, index: number): number {
 /** Whether the file has a submit button that names its form (`form=`) and carries the gate. */
 function gatedFormButtonIn(file: string): boolean {
   const body = markup(readFileSync(join(SRC, file), "utf8"));
-  return [...openingTags(body)].some(
-    (t) => /^(Button|button)$/.test(t.name) && attr(t.text, /\sform=/) && GATE.test(t.text),
-  );
+  return [...openingTags(body)].some((t) => isSubmit(t) && has(t, "form") && GATE.test(t.text));
+}
+
+/** Every rule, for one `.svelte` source (`rel` is its path relative to `src/`). */
+function scan(rel: string, src: string): Finding[] {
+  const out: Finding[] = [];
+  const body = markup(src);
+  const report = (index: number, why: string, text: string) =>
+    out.push({
+      where: `${rel}:${lineOf(src, index)}`,
+      why,
+      tag: text.replace(/\s+/g, " ").slice(0, 120),
+    });
+  const tags = [...openingTags(body)];
+  for (const tag of tags) {
+    const why = needsGate(tag);
+    if (why && !GATE.test(tag.text)) report(tag.start, why, tag.text);
+    const reset = resetByHydration(tag);
+    if (reset) report(tag.start, reset, tag.text);
+    if (tag.name !== "form") continue;
+    const confirmed = has(tag, "use:confirmSubmit");
+    const jsOnly =
+      handles(tag, /^submit$/) && (attrValue(tag, "method")?.toLowerCase() ?? "get") !== "post";
+    if (!confirmed && !jsOnly) continue;
+    const why2 = confirmed
+      ? "a form that must ask before it posts"
+      : "a form only its onsubmit handler sends";
+    const elsewhere = SUBMITTED_ELSEWHERE[rel];
+    if (elsewhere) {
+      if (!gatedFormButtonIn(elsewhere)) report(tag.start, why2, tag.text);
+      continue;
+    }
+    const closeAt = body.toLowerCase().indexOf("</form", tag.end);
+    const close = closeAt < 0 ? body.length : closeAt;
+    const submits = tags.filter((t) => t.start > tag.start && t.start < close && isSubmit(t));
+    if (submits.length === 0) {
+      // The submit is rendered from elsewhere (a snippet): the gate must be
+      // passed into it from inside the form.
+      if (!GATE.test(body.slice(tag.end, close))) report(tag.start, why2, tag.text);
+    }
+    for (const submit of submits) {
+      if (!GATE.test(submit.text)) report(submit.start, `the submit of ${why2}`, submit.text);
+    }
+  }
+  if (/from\s+["']bits-ui["']/.test(src)) {
+    if (!(rel in BITS_UI_OUTSIDE_WRAPPERS)) {
+      report(
+        src.indexOf("bits-ui"),
+        "bits-ui outside lib/components/ui",
+        'import … from "bits-ui"',
+      );
+    } else if (!GATE.test(body)) {
+      report(0, "bits-ui controls without the gate", rel);
+    }
+  }
+  return out;
 }
 
 function findings(): Finding[] {
@@ -187,49 +384,7 @@ function findings(): Finding[] {
   for (const path of new Glob("**/*.svelte").scanSync({ cwd: SRC, absolute: true })) {
     const rel = relative(SRC, path);
     if (rel.startsWith(UI)) continue;
-    const src = readFileSync(path, "utf8");
-    const body = markup(src);
-    const report = (index: number, why: string, tag: string) =>
-      out.push({
-        where: `${rel}:${lineOf(src, index)}`,
-        why,
-        tag: tag.replace(/\s+/g, " ").slice(0, 120),
-      });
-
-    for (const tag of openingTags(body)) {
-      const why = needsGate(tag);
-      if (why && !GATE.test(tag.text)) report(tag.start, why, tag.text);
-      if (isRawBoundNamedSelect(tag)) {
-        report(
-          tag.start,
-          "a named select whose value Svelte sets: use the Select wrapper",
-          tag.text,
-        );
-      }
-      if (tag.name === "form") {
-        const jsOnly = attr(tag.text, /\sonsubmit=/) && !attr(tag.text, /\smethod="post"/);
-        const confirmed = attr(tag.text, /\suse:confirmSubmit\b/);
-        const close = body.indexOf("</form>", tag.end);
-        const inside = body.slice(tag.start, close < 0 ? undefined : close);
-        if (jsOnly && !GATE.test(inside))
-          report(tag.start, "a form only its onsubmit handler sends", tag.text);
-        const elsewhere = SUBMITTED_ELSEWHERE[rel];
-        const gated = elsewhere ? gatedFormButtonIn(elsewhere) : GATE.test(inside);
-        if (confirmed && !gated)
-          report(tag.start, "a form that must ask before it posts", tag.text);
-      }
-    }
-    if (/from\s+["']bits-ui["']/.test(src)) {
-      if (!(rel in BITS_UI_OUTSIDE_WRAPPERS)) {
-        report(
-          src.indexOf("bits-ui"),
-          "bits-ui outside lib/components/ui",
-          'import … from "bits-ui"',
-        );
-      } else if (!GATE.test(body)) {
-        report(0, "bits-ui controls without the gate", rel);
-      }
-    }
+    out.push(...scan(rel, readFileSync(path, "utf8")));
   }
   return out.sort((a, b) => a.where.localeCompare(b.where));
 }
@@ -248,8 +403,11 @@ const GATED_WRAPPERS = [
   "combobox/combobox.svelte",
 ];
 
+/** The rules on a snippet: what they report, by reason. */
+const probe = (html: string) => scan("probe.svelte", html).map((f) => f.why);
+
 describe("hydration gate (#1950)", () => {
-  it("every raw control that only works with JavaScript is disabled until hydration", () => {
+  it("every raw control that only works with JavaScript waits for hydration", () => {
     expect(findings()).toEqual([]);
   });
 
@@ -272,49 +430,87 @@ describe("hydration gate (#1950)", () => {
     }
   });
 
-  it("finds an ungated control (the rules themselves)", () => {
-    const check = (html: string) => [...openingTags(markup(html))].map(needsGate).filter(Boolean);
-    expect(check(`<button type="button" onclick={go}>Go</button>`)).toHaveLength(1);
-    expect(check(`<button type="submit" onclick={go}>Go</button>`)).toHaveLength(0);
-    expect(check(`<select onchange={pick}></select>`)).toHaveLength(1);
-    expect(check(`<select name="kind"></select>`)).toHaveLength(0);
-    const [bound] = [...openingTags(`<select name="kind" bind:value={kind}></select>`)];
-    expect(bound && isRawBoundNamedSelect(bound)).toBe(true);
-    expect(check(`<input type="checkbox" checked={on} onchange={flip} />`)).toHaveLength(1);
-    expect(check(`<input type="checkbox" bind:checked={on} />`)).toHaveLength(0);
-    expect(check(`<input value={v} oninput={(e) => (v = e.currentTarget.value)} />`)).toHaveLength(
-      1,
+  it("the root layout, and only it, marks the page hydrated", () => {
+    const callers = [...new Glob("**/*.{svelte,ts}").scanSync({ cwd: SRC })].filter(
+      (rel) =>
+        !rel.endsWith(".test.ts") &&
+        rel !== "lib/hydration.svelte.ts" &&
+        /markHydratedAfterHydration\(\)/.test(readFileSync(join(SRC, rel), "utf8")),
     );
-    expect(check(`<input name="q" value={v} oninput={set} />`)).toHaveLength(0);
-    expect(check(`<a href="/x" onclick={() => (open = false)}>x</a>`)).toHaveLength(0);
-    expect(check(`<tr role="button" onclick={() => (open = !open)}></tr>`)).toHaveLength(1);
-    expect(check(`<div onpointerdown={drag}></div>`)).toHaveLength(0);
-    expect(check(`<!-- <button type="button" onclick={go}> -->`)).toHaveLength(0);
-    expect(check(`<SCRIPT>const x = "<button type='button' onclick={go}>";</SCRIPT>`)).toHaveLength(
-      0,
-    );
-    expect(check(`<ScriptEditor /><button type="button" onclick={go}>Go</button>`)).toHaveLength(1);
+    expect(callers).toEqual(["routes/+layout.svelte"]);
   });
 
-  it("finds a form that would post before it can ask for confirmation", () => {
-    const formFindings = (html: string) => {
-      const body = markup(html);
-      return [...openingTags(body)].filter(
-        (t) =>
-          t.name === "form" &&
-          attr(t.text, /\suse:confirmSubmit\b/) &&
-          !GATE.test(body.slice(t.start, body.indexOf("</form>", t.end))),
-      );
-    };
+  it("finds the controls that need the gate", () => {
+    expect(probe(`<button type="button" onclick={go}>Go</button>`)).toHaveLength(1);
+    expect(probe(`<button type="button" {onclick}>Go</button>`)).toHaveLength(1);
+    expect(probe(`<button type="button" on:click={go}>Go</button>`)).toHaveLength(1);
+    expect(probe(`<button type="button" on:click|preventDefault={go}>Go</button>`)).toHaveLength(1);
+    expect(probe(`<button type="button" disabled={untilHydrated()} {onclick}>Go</button>`)).toEqual(
+      [],
+    );
+    expect(probe(`<button type="submit" onclick={go}>Go</button>`)).toEqual([]);
+    expect(probe(`<select onchange={pick}></select>`)).toHaveLength(1);
+    expect(probe(`<select name="kind"></select>`)).toEqual([]);
+    expect(probe(`<input type="checkbox" checked={on} onchange={flip} />`)).toHaveLength(1);
+    expect(probe(`<input type="checkbox" bind:checked={on} />`)).toEqual([]);
+    expect(probe(`<input value={v} {oninput} />`)).toHaveLength(1);
+    expect(probe(`<a href="/x" onclick={() => (open = false)}>x</a>`)).toEqual([]);
+    expect(probe(`<tr role="button" onclick={() => (open = !open)}></tr>`)).toHaveLength(1);
+    expect(probe(`<div onpointerdown={drag}></div>`)).toEqual([]);
+    expect(probe(`<svelte:element this="button" type="button" onclick={go} />`)).toHaveLength(1);
+    expect(probe(`<svelte:element this={tag} onclick={go} />`)).toHaveLength(1);
+  });
+
+  it("finds a named field whose state hydration sets back", () => {
+    expect(probe(`<input type="checkbox" name="on" checked={on} />`)).toHaveLength(1);
+    expect(probe(`<input type="radio" name="r" value="a" checked={r === "a"} />`)).toHaveLength(1);
+    expect(probe(`<input name="title" value={title} />`)).toHaveLength(1);
+    expect(probe(`<input name="title" {value} />`)).toHaveLength(1);
+    expect(probe(`<input name="title" value="{title}" />`)).toHaveLength(1);
+    expect(probe(`<input name="title" value="fixed" />`)).toEqual([]);
+    expect(probe(`<textarea name="body" value={body}></textarea>`)).toHaveLength(1);
+    expect(probe(`<select name="kind" bind:value={kind}></select>`)).toHaveLength(1);
+    expect(probe(`<input type="checkbox" name="on" defaultChecked={on} />`)).toEqual([]);
+    expect(probe(`<input type="checkbox" name="on" bind:checked={on} />`)).toEqual([]);
+    expect(probe(`<input type="checkbox" name="ids" value={id} bind:group={ids} />`)).toEqual([]);
+    expect(probe(`<input type="radio" name="g" value="a" checked />`)).toEqual([]);
+    expect(probe(`<input name="title" defaultValue={title} />`)).toEqual([]);
+    expect(probe(`<input name="title" bind:value={title} />`)).toEqual([]);
+    expect(probe(`<input type="hidden" name="id" value={id} />`)).toEqual([]);
+  });
+
+  it("checks every submit of a form that asks first, or that only its handler sends", () => {
+    const confirm = (inner: string) =>
+      probe(`<form method="post" use:confirmSubmit={opts}>${inner}</form>`);
+    expect(confirm(`<Button type="submit">Delete</Button>`)).toHaveLength(1);
+    expect(confirm(`<Button type="submit" disabled={untilHydrated()}>Delete</Button>`)).toEqual([]);
+    // Another gated control in the form does not cover its submit.
     expect(
-      formFindings(
-        `<form method="post" use:confirmSubmit={opts}><Button type="submit">Delete</Button></form>`,
+      confirm(
+        `<Button type="submit" disabled={untilHydrated()}>A</Button><button>B</button><input type="checkbox" disabled={untilHydrated()} onchange={x} />`,
       ),
     ).toHaveLength(1);
+    // A submit rendered from a snippet gets the gate passed in from the form.
+    expect(confirm(`{@render body(untilHydrated(disabled))}`)).toEqual([]);
+    expect(confirm(`{@render body(disabled)}`)).toHaveLength(1);
+    expect(probe(`<form onsubmit={send}><button type="submit">Send</button></form>`)).toHaveLength(
+      1,
+    );
+    // A plain form action posts without JavaScript, whatever the method's case.
+    expect(probe(`<form method="POST" onsubmit={check}><button>Save</button></form>`)).toEqual([]);
+  });
+
+  it("reads past expressions and strings without losing the next control", () => {
     expect(
-      formFindings(
-        `<form method="post" use:confirmSubmit={opts}><Button type="submit" disabled={untilHydrated()}>Delete</Button></form>`,
-      ),
-    ).toHaveLength(0);
+      probe(`<span title={"}"}></span><button type="button" onclick={go}>Go</button>`),
+    ).toHaveLength(1);
+    expect(
+      probe(`<span title={\`a \${"}"} b\`}></span><button type="button" onclick={go}>Go</button>`),
+    ).toHaveLength(1);
+    expect(probe(`{#if a<b}<button type="button" onclick={go}>Go</button>{/if}`)).toHaveLength(1);
+    expect(probe(`<p>{"<button type='button' onclick={go}>"}</p>`)).toEqual([]);
+    expect(probe(`<!-- <button type="button" onclick={go}> -->`)).toEqual([]);
+    expect(probe(`<SCRIPT>const x = "<button type='button' onclick={go}>";</SCRIPT>`)).toEqual([]);
+    expect(probe(`<ScriptEditor /><button type="button" onclick={go}>Go</button>`)).toHaveLength(1);
   });
 });

@@ -35,8 +35,7 @@ test("Owner sets and clears the translation model", async ({ page }) => {
   }
 
   const select = translationForm.getByLabel("Translation model", { exact: true });
-  // The select, not its hidden copy that posts the value until hydration (#1950).
-  const chatModel = providerForm.locator('select[name="model"]');
+  const chatModel = providerForm.locator('[name="model"]');
   const chatBefore = await chatModel.inputValue();
   const previous = await select.inputValue();
   const options = await select

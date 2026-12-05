@@ -245,7 +245,7 @@
           {#each reports as r (r.id)}
             <tr
               aria-disabled={untilHydrated()}
-              class="cursor-pointer border-b last:border-0 hover:bg-muted/30 focus-visible:bg-muted/40 focus-visible:outline-none"
+              class="cursor-pointer border-b last:border-0 hover:bg-muted/30 focus-visible:bg-muted/40 focus-visible:outline-none aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
               role="button"
               tabindex="0"
               aria-expanded={!!expanded[r.id]}

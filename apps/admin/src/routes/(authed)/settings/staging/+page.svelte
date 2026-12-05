@@ -101,14 +101,14 @@
       <form method="post" action="?/save" use:enhance class="grid max-w-xl gap-4">
         <input type="hidden" name="_csrf" value={data.csrfToken} />
         <label class="flex items-start gap-2 text-sm">
-          <input type="checkbox" name="cookieEnabled" checked={s.cookieEnabled} disabled={!data.canWrite} />
+          <input type="checkbox" name="cookieEnabled" defaultChecked={s.cookieEnabled} disabled={!data.canWrite} />
           <span>
             <span class="font-medium">Open staging from the admin</span><br />
             <span class="text-muted-foreground">Admin users get a 12-hour staging session, no password.</span>
           </span>
         </label>
         <label class="flex items-start gap-2 text-sm">
-          <input type="checkbox" name="basicAuthEnabled" checked={s.basicAuthEnabled} disabled={!data.canWrite} />
+          <input type="checkbox" name="basicAuthEnabled" defaultChecked={s.basicAuthEnabled} disabled={!data.canWrite} />
           <span>
             <span class="font-medium">Basic auth</span>
             {#if s.basicAuthEnabled && !s.basicAuthGenerated}<Badge variant="outline">no password yet</Badge>{/if}<br />
@@ -120,7 +120,7 @@
           <Input name="basicAuthUser" value={s.basicAuthUser} disabled={!data.canWrite} required />
         </label>
         <label class="flex items-start gap-2 text-sm">
-          <input type="checkbox" name="headerEnabled" checked={s.headerEnabled} disabled={!data.canWrite} />
+          <input type="checkbox" name="headerEnabled" defaultChecked={s.headerEnabled} disabled={!data.canWrite} />
           <span>
             <span class="font-medium">Secret header</span><br />
             <span class="text-muted-foreground">Crawlers send a generated value in this request header.</span>

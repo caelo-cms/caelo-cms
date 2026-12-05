@@ -221,7 +221,7 @@
                               type="checkbox"
                               name="allowCaeloAi"
                               value="on"
-                              checked={c.allowCaeloAi}
+                              defaultChecked={c.allowCaeloAi}
                               class="size-4 accent-primary"
                             />
                             may use Caelo's AI

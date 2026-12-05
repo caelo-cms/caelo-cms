@@ -202,7 +202,7 @@
                 type="checkbox"
                 name="isActive"
                 value="1"
-                checked={p.isActive}
+                defaultChecked={p.isActive}
                 disabled={p.apiKeySource === null}
               />
               Activate (only one provider can be active at a time)

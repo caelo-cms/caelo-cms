@@ -18,8 +18,7 @@ test("Owner saves separate Google chat and image models without re-entering the 
   const form = page
     .locator('form[action="?/set"]')
     .filter({ has: page.locator('input[name="name"][value="google"]') });
-  // The select, not its hidden copy that posts the value until hydration (#1950).
-  const model = form.locator('select[name="model"]');
+  const model = form.locator('[name="model"]');
   const image = form.getByLabel("Image model", { exact: true });
   const previousModel = await model.inputValue();
   const previousImage = await image.inputValue();
