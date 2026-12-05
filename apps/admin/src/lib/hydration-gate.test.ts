@@ -70,16 +70,36 @@ interface Tag {
   end: number;
 }
 
-/** Blanks out a range but keeps its newlines, so line numbers stay right. */
-function blank(src: string, re: RegExp): string {
-  return src.replace(re, (m) => m.replace(/[^\n]/g, " "));
+/**
+ * Blanks every block from `open` to the next `close` (case-insensitive), but
+ * keeps its newlines so line numbers stay right. Plain index search rather
+ * than a regular expression: this reads `.svelte` sources, it filters
+ * nothing a browser renders.
+ */
+function blankBlocks(src: string, open: string, close: string): string {
+  const lower = src.toLowerCase();
+  let out = "";
+  let from = 0;
+  for (let start = lower.indexOf(open, from); start >= 0; start = lower.indexOf(open, from)) {
+    // `<script` must not be the start of a longer name (`<ScriptEditor`).
+    if (/[\w-]/.test(lower[start + open.length] ?? "") && open !== "<!--") {
+      out += src.slice(from, start + open.length);
+      from = start + open.length;
+      continue;
+    }
+    const closeAt = lower.indexOf(close, start + open.length);
+    const end = closeAt < 0 ? src.length : closeAt + close.length;
+    out += src.slice(from, start) + src.slice(start, end).replace(/[^\n]/g, " ");
+    from = end;
+  }
+  return out + src.slice(from);
 }
 
-/** Markup only: scripts, styles and comments blanked. */
+/** Markup only: script and style blocks and comments blanked. */
 function markup(src: string): string {
-  let out = blank(src, /<script[\s\S]*?<\/script>/g);
-  out = blank(out, /<style[\s\S]*?<\/style>/g);
-  return blank(out, /<!--[\s\S]*?-->/g);
+  let out = blankBlocks(src, "<script", "</script>");
+  out = blankBlocks(out, "<style", "</style>");
+  return blankBlocks(out, "<!--", "-->");
 }
 
 /** Opening tags, skipping `>` inside `{…}` expressions and quoted values. */
@@ -270,6 +290,10 @@ describe("hydration gate (#1950)", () => {
     expect(check(`<tr role="button" onclick={() => (open = !open)}></tr>`)).toHaveLength(1);
     expect(check(`<div onpointerdown={drag}></div>`)).toHaveLength(0);
     expect(check(`<!-- <button type="button" onclick={go}> -->`)).toHaveLength(0);
+    expect(check(`<SCRIPT>const x = "<button type='button' onclick={go}>";</SCRIPT>`)).toHaveLength(
+      0,
+    );
+    expect(check(`<ScriptEditor /><button type="button" onclick={go}>Go</button>`)).toHaveLength(1);
   });
 
   it("finds a form that would post before it can ask for confirmation", () => {
