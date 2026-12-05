@@ -69,12 +69,6 @@ export function gcBatchStatements(limit: number): readonly { table: string; quer
         WHERE created_at < now() - interval '90 days' LIMIT ${limit}) RETURNING 1 AS d`,
     },
     {
-      table: "gateway_plugin_op_events",
-      query: sql`DELETE FROM gateway_plugin_op_events WHERE id IN (
-        SELECT id FROM gateway_plugin_op_events
-        WHERE created_at < now() - interval '30 days' LIMIT ${limit}) RETURNING 1 AS d`,
-    },
-    {
       // #1338 — IP-hash keys two days after their day ended (ip-hash-key.ts).
       table: "gateway_ip_hash_keys",
       query: sql`DELETE FROM gateway_ip_hash_keys
@@ -84,8 +78,8 @@ export function gcBatchStatements(limit: number): readonly { table: string; quer
 }
 
 /**
- * One sweep: delete expired buckets, challenges, log rows, op events and
- * IP-hash keys, in batches.
+ * One sweep: delete expired buckets, challenges, log rows and IP-hash
+ * keys, in batches.
  *
  * @returns whether a table still had a full batch left (sweep again soon).
  */

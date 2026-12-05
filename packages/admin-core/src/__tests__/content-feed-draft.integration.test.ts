@@ -74,20 +74,30 @@ function subscriber(slug: string, withInstances: boolean) {
     slug,
     version: "1.0.0",
     tier: 1,
-    schema: {},
-    adminSchema: {
-      notes: { id: "uuid", module_id: "uuid", length: "int" },
-      pages_seen: { id: "uuid", page_id: "uuid", label: "text" },
-      settings: { id: "uuid", label: "text" },
-    },
-    indexes: {
-      adminSchema: { notes: [["module_id"]], pages_seen: [["page_id"], ["label"]] },
+    manifestFormat: 2,
+    tables: {
+      notes: {
+        description: "notes.",
+        columns: { module_id: "uuid", length: "int" },
+        direction: { adminOnly: { draft: true } },
+        indexes: [["module_id"]],
+      },
+      pages_seen: {
+        description: "pages seen.",
+        columns: { page_id: "uuid", label: "text" },
+        direction: { adminOnly: { draft: true } },
+        indexes: [["page_id"], ["label"]],
+      },
+      settings: {
+        description: "settings.",
+        columns: { label: "text" },
+        direction: { adminOnly: { draft: true } },
+      },
     },
     requestedCapabilities: [
       "page_output",
       "change_journal",
       "cms_admin",
-      "cms_admin_schema",
       "list_sources",
       "collections",
     ],
@@ -485,7 +495,9 @@ describe("own rows with a render chunk (#1843 wave 3)", () => {
       if (!r.ok) throw new Error(JSON.stringify(r.error));
     }
     renderCalls.length = 0;
-    const { ops } = await counting(() => resolveListSources(pages, MAIN_RENDER, "directory"));
+    const { ops } = await counting(() =>
+      resolveListSources(pages, MAIN_RENDER, "directory", "skip"),
+    );
     const mine = renderCalls.filter((c) => c.slug === A);
     expect(mine).toHaveLength(1);
     expect(mine[0]?.ownRows.pages_seen?.map((r) => r.page_id).sort()).toEqual(

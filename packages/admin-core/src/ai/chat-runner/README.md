@@ -24,7 +24,7 @@ directory, so every existing import path keeps resolving.
 | `context/catalog.ts` | Theme, modules (+ usage signal), content library, media blocks. |
 | `context/site.ts` | Layouts, site defaults, site identity blocks. |
 | `context/domains.ts` | Redirects, locales, pending proposals, users, roles, AI providers, domains blocks. |
-| `context/skills.ts` | Skill engagement + allowlist resolution; the post-catalogue blocks (subagents, plugin submissions, plugin promptContext). |
+| `context/skills.ts` | Skill engagement + allowlist resolution; the post-catalogue blocks (subagents, plugin submissions). |
 | `compaction.ts` | issue-#261 pure history compaction: size estimator (chars/4 heuristic), two-stage compactor (truncate old tool results, then digest the oldest span), prompt-too-long error detection. `loop.ts` compacts pre-flight over a threshold and retries ONCE on a live provider context-overflow rejection. |
 | `persistence.ts` | `chat.*` / `ai_memory.*` wrappers: load memory/session, persist user/assistant turns, mark interrupted, record the `ai_calls` row. |
 | `limits.ts` | Cost/token constants + `microcents` / cost helpers. |

@@ -9,7 +9,9 @@
  *
  * A plugin whose page output read data that changed builds every page
  * (until it says which pages its data reaches, #1880); the plan names it.
- * The test logs each plan, so its reach on a two-language site is visible.
+ * A plugin's declared page data (epic #1893) is followed row by row: a
+ * changed row reaches the pages that show it, by its key. The test logs
+ * each plan, so its reach on a two-language site is visible.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -54,17 +56,20 @@ const PLUGINS = [
 let site: OracleSite;
 
 async function dropPluginSchemas(): Promise<void> {
-  const db = new SQL(process.env.ADMIN_DATABASE_URL as string);
-  const pub = new SQL(process.env.PUBLIC_ADMIN_DATABASE_URL as string);
+  // Epic #1893 — a plugin's tables live in the admin and in both public
+  // databases (the outside twins of live and staging).
+  const dbs = [
+    process.env.ADMIN_DATABASE_URL,
+    process.env.PUBLIC_ADMIN_DATABASE_URL,
+    process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL,
+  ].map((url) => new SQL(url as string));
   try {
     for (const p of PLUGINS) {
       const schema = `plugin_${p.slug.replaceAll("-", "_")}`;
-      await db.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-      await pub.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      for (const db of dbs) await db.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
     }
   } finally {
-    await db.end();
-    await pub.end();
+    for (const db of dbs) await db.end();
   }
 }
 
@@ -168,24 +173,27 @@ beforeAll(async () => {
     },
   });
   if (!mapped.ok) throw new Error(`set_schema_mappings_many: ${mapped.error.message}`);
-  // Review of #1927 — two pages carrying the regions of the plugins that
-  // bake data the journal does not see: a comment thread and the popular
-  // search queries.
-  for (const name of ["talk1", "talk2"] as const) {
-    site.ids[name] = await site.page(name);
-    await site.run("pages.build_page", {
-      page: { pageId: site.ids[name] },
-      modules: [
-        {
-          blockName: "content",
-          displayName: `${PFX} talk ${name}`,
-          description: "A page with its comment thread and the popular search queries.",
-          kind: "content",
-          html: '<h1>Talk</h1><div data-caelo-plugin="comments" data-page-id="{{page.id}}"></div><div data-caelo-plugin="site-search" data-page-id="{{page.id}}"></div>',
-          fields: [],
-          content: { source: "inline", values: {} },
-        },
-      ],
+  // Epic #1893 — two pages showing plugin page data, placed as the AI
+  // places it (copies of the plugins' module templates): the approved
+  // comments (keyed by page, a region) and the popular search queries
+  // (keyed by site, shown while the switch is on). The two language
+  // versions show the language switcher (keyed by language group).
+  for (const name of ["talk1", "talk2"] as const) site.ids[name] = await site.page(name);
+  const talks = [site.ids.talk1 as string, site.ids.talk2 as string];
+  for (const [plugin, template, pageIds] of [
+    ["comments", "comment-section", talks],
+    ["site-search", "search-results", talks],
+    ["international-site", "language-switcher", [site.ids.about as string, site.ids.ueber]],
+  ] as const) {
+    await site.run("modules.insert_from_plugin_template", {
+      plugin,
+      template,
+      displayName: `${PFX} ${template}`,
+      place: {
+        target: { kind: "pages", pageIds: [...pageIds] },
+        blockName: "content",
+        position: "bottom",
+      },
     });
   }
   // Review of #1927 — a privacy page listing the consent categories with
@@ -305,18 +313,20 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
     expect(existsSync(join(site.root, "output/staging/current", image as string))).toBe(true);
   }, 300_000);
 
-  // Review of #1927 — a baked region is kept while its data's signature
-  // holds, and built when it moved; the pages the change does not reach
-  // keep their files.
+  // Epic #1893 — a declared source's changed row reaches the pages that
+  // show it, by its key; the pages the change does not reach keep their
+  // files, and their regions stay with the run (the oracle compares them).
   it("a comment approved between Stages: only its page is built again", async () => {
-    const plan = await unsampled(() =>
-      site.sql(
-        (tx) => tx`
-          INSERT INTO comment_archive (public_row_id, page_id, author_name, content, status, submitted_at)
-          VALUES (gen_random_uuid(), ${site.ids.talk1}::uuid, 'Approved Ada', 'Hello', 'approved', now())`,
-      ),
-    );
-    expect(plan).toMatchObject({ kind: "incremental", rendered: 1, reasons: { bakes: 1 } });
+    const plan = await unsampled(async () => {
+      const r = await runPluginOperation({
+        invocation: { origin: "owner-panel", actorId: ORACLE_SYS.actorId },
+        pluginSlug: "comments",
+        operationName: "post_team",
+        args: { page: site.ids.talk1, authorName: "Approved Ada", content: "Hello" },
+      });
+      if (!r.ok) throw new Error(`post_team: ${r.error.message}`);
+    });
+    expect(plan).toMatchObject({ kind: "incremental", rendered: 1, reasons: { keys: 1 } });
     expect(talk("talk1")).toContain("Approved Ada");
   }, 300_000);
 
@@ -351,7 +361,7 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
       );
       if (!r.ok) throw new Error(r.message);
     });
-    expect(plan).toMatchObject({ kind: "incremental", rendered: 1, reasons: { bakes: 1 } });
+    expect(plan).toMatchObject({ kind: "incremental", rendered: 1, reasons: { keys: 1 } });
     expect(talk("talk2")).toContain("Imported Ivo");
   }, 300_000);
 

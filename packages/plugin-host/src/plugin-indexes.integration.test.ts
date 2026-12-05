@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * #1292 — plugin table indexes against real Postgres: the emitters create
- * the declared and automatic indexes in both databases, a new version
- * drops what it no longer declares and keeps the rest untouched, and the
- * storage `list` operation refuses a filter no index covers.
+ * #1292, epic #1893 — plugin table indexes against real Postgres: the
+ * emitters create a table's declared and automatic indexes on its admin
+ * twin and its `outside` ones on the outside twin, a new version drops
+ * what it no longer declares and keeps the rest untouched, and the storage
+ * `list` operation refuses a filter no index covers.
  * (The shipped plugins' reads: admin-core
  * `plugin-indexes-shipped.integration.test.ts`.)
  */
@@ -12,12 +13,15 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
   adminGrantTarget,
-  adminSchemaFromSpec,
   PRIVATE_LIVE_ROW_PREDICATE,
   pluginIndexName,
   publicGrantTargets,
-  schemaFromSpec,
 } from "@caelo-cms/plugin-sandbox";
+import {
+  adminTablesFromSpec,
+  outsideTablesFromSpec,
+} from "@caelo-cms/plugin-sandbox/tables-schema";
+import type { PluginTableDecl, TableIndexSpec } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { DEFAULT_INSTALL_NAMES } from "@caelo-cms/shared";
 import { SQL } from "bun";
@@ -86,82 +90,73 @@ afterAll(async () => {
   await adapter.close();
 });
 
-const PUBLIC_TABLE = {
-  entries: {
-    id: "uuid",
-    slug: "string",
-    status: "string",
-    page_id: "string",
-    created_at: "timestamp",
-  },
+/** A publish-now table: its outside twin holds the published columns. */
+const entries = (indexes?: readonly TableIndexSpec[]): PluginTableDecl => ({
+  description: "Entries visitors read.",
+  columns: { slug: "string", status: "string", page_id: "string" },
+  direction: { publish: { when: "now", columns: ["slug", "status", "page_id"] } },
+  ...(indexes ? { indexes } : {}),
+});
+/** The outside twin's columns, as the storage operations bind them. */
+const OUTSIDE_COLUMNS = { id: "uuid", slug: "string", status: "string", page_id: "string" };
+
+const provisionOutside = async (indexes?: readonly TableIndexSpec[]) => {
+  const emitted = outsideTablesFromSpec({
+    target: LIVE_TARGET,
+    pluginId: PLUGIN_ID,
+    slug: SLUG,
+    tables: { entries: entries(indexes) },
+  });
+  await adapter.provisionPluginPublicSchema({ pluginId: PLUGIN_ID, sql: emitted.sql });
 };
 
 describe("#1292 — emitted plugin indexes", () => {
-  it("cms_public: creates the declared indexes, and a new version drops only what it stopped declaring", async () => {
-    const v1 = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: Object.fromEntries(
-        Object.keys(PUBLIC_TABLE).map((t) => [t, "visitor-state" as const]),
-      ),
-      pluginId: PLUGIN_ID,
-      slug: SLUG,
-      schema: PUBLIC_TABLE,
-      indexes: {
-        entries: [["slug"], ["status", "created_at"], { columns: ["page_id"], unique: true }],
-      },
-    });
-    await adapter.provisionPluginPublicSchema({ pluginId: PLUGIN_ID, sql: v1.sql });
+  it("outside twin: creates the outside indexes, and a new version drops only what it stopped declaring", async () => {
+    await provisionOutside([
+      { columns: ["slug"], outside: true },
+      { columns: ["status", "page_id"], outside: true },
+      { columns: ["page_id"], unique: true, outside: true },
+    ]);
     const slugIx = pluginIndexName("entries", ["slug"], false, "");
-    const statusIx = pluginIndexName("entries", ["status", "created_at"], false, "");
+    const statusIx = pluginIndexName("entries", ["status", "page_id"], false, "");
     const uniqueIx = pluginIndexName("entries", ["page_id"], true, "");
     const first = await indexes(PUBLIC_URL, "entries");
     expect([...first.keys()].sort()).toEqual(["entries_pkey", slugIx, statusIx, uniqueIx].sort());
     expect(first.get(uniqueIx)).toContain("CREATE UNIQUE INDEX");
     const statusOid = await oidOf(PUBLIC_URL, statusIx);
 
-    const v2 = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: Object.fromEntries(
-        Object.keys(PUBLIC_TABLE).map((t) => [t, "visitor-state" as const]),
-      ),
-      pluginId: PLUGIN_ID,
-      slug: SLUG,
-      schema: PUBLIC_TABLE,
-      indexes: { entries: [["status", "created_at"], ["page_id"]] },
-    });
-    await adapter.provisionPluginPublicSchema({ pluginId: PLUGIN_ID, sql: v2.sql });
+    await provisionOutside([
+      { columns: ["status", "page_id"], outside: true },
+      { columns: ["page_id"], outside: true },
+    ]);
     const second = await indexes(PUBLIC_URL, "entries");
     const plainPageIx = pluginIndexName("entries", ["page_id"], false, "");
     expect([...second.keys()].sort()).toEqual(["entries_pkey", plainPageIx, statusIx].sort());
     // Kept, not rebuilt.
     expect(await oidOf(PUBLIC_URL, statusIx)).toBe(statusOid);
 
-    const v3 = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: Object.fromEntries(
-        Object.keys(PUBLIC_TABLE).map((t) => [t, "visitor-state" as const]),
-      ),
-      pluginId: PLUGIN_ID,
-      slug: SLUG,
-      schema: PUBLIC_TABLE,
-      indexes: undefined,
-    });
-    await adapter.provisionPluginPublicSchema({ pluginId: PLUGIN_ID, sql: v3.sql });
+    await provisionOutside(undefined);
     expect([...(await indexes(PUBLIC_URL, "entries")).keys()]).toEqual(["entries_pkey"]);
   });
 
-  it("cms_admin: declared indexes are partial on live main-line rows; ref: and branch columns are indexed automatically", async () => {
-    const adminSchema = {
-      variants: { page_id: "ref:pages:cascade", group_id: "uuid", locale_code: "string" },
-    };
-    const emitted = adminSchemaFromSpec({
-      target: ADMIN_TARGET,
-      pluginId: PLUGIN_ID,
-      slug: SLUG,
-      adminSchema,
-      indexes: { variants: [["group_id", "locale_code"]] },
+  it("admin twin: declared indexes are partial on live main-line rows; ref:, import and branch columns are indexed automatically", async () => {
+    const variants = (indexes?: readonly TableIndexSpec[]): PluginTableDecl => ({
+      description: "Language versions.",
+      columns: { page_id: "ref:pages:cascade", group_id: "uuid", locale_code: "string" },
+      direction: { adminOnly: { draft: true } },
+      ...(indexes ? { indexes } : {}),
     });
-    await adapter.provisionPluginAdminSchema({ pluginId: PLUGIN_ID, sql: emitted.sql });
+    const provision = async (indexes?: readonly TableIndexSpec[]) => {
+      const emitted = adminTablesFromSpec({
+        target: ADMIN_TARGET,
+        pluginId: PLUGIN_ID,
+        slug: SLUG,
+        tables: { variants: variants(indexes) },
+        sources: [],
+      });
+      await adapter.provisionPluginAdminSchema({ pluginId: PLUGIN_ID, sql: emitted.sql });
+    };
+    await provision([["group_id", "locale_code"]]);
     const found = await indexes(ADMIN_URL, "variants");
     const declared = found.get(
       pluginIndexName("variants", ["group_id", "locale_code"], false, PRIVATE_LIVE_ROW_PREDICATE),
@@ -181,18 +176,16 @@ describe("#1292 — emitted plugin indexes", () => {
         ),
       ),
     ).toContain("WHERE (caelo_chat_branch_id IS NOT NULL)");
-    expect(found.size).toBe(4); // + the primary key
+    expect(
+      found.get(
+        pluginIndexName("variants", ["caelo_import_id"], false, `"caelo_import_id" IS NOT NULL`),
+      ),
+    ).toContain("(caelo_import_id)");
+    expect(found.size).toBe(5); // + the primary key
 
     // Dropping the declaration keeps the automatic ones.
-    const bare = adminSchemaFromSpec({
-      target: ADMIN_TARGET,
-      pluginId: PLUGIN_ID,
-      slug: SLUG,
-      adminSchema,
-      indexes: undefined,
-    });
-    await adapter.provisionPluginAdminSchema({ pluginId: PLUGIN_ID, sql: bare.sql });
-    expect((await indexes(ADMIN_URL, "variants")).size).toBe(3);
+    await provision(undefined);
+    expect((await indexes(ADMIN_URL, "variants")).size).toBe(4);
   });
 });
 
@@ -209,42 +202,28 @@ describe("#1292 — the list operation refuses reads no index covers", () => {
     execute(registry, adapter, ctx, STORAGE_OPS.public.list, {
       schema: SCHEMA,
       table: "entries",
-      columns: PUBLIC_TABLE.entries,
+      columns: OUTSIDE_COLUMNS,
       filter,
     });
-  const provision = async (indexes: Parameters<typeof schemaFromSpec>[0]["indexes"]) => {
-    const emitted = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: Object.fromEntries(
-        Object.keys(PUBLIC_TABLE).map((t) => [t, "visitor-state" as const]),
-      ),
-      pluginId: PLUGIN_ID,
-      slug: SLUG,
-      schema: PUBLIC_TABLE,
-      indexes,
-    });
-    await adapter.provisionPluginPublicSchema({ pluginId: PLUGIN_ID, sql: emitted.sql });
-  };
+  const provision = provisionOutside;
   const messageOf = (r: Awaited<ReturnType<typeof list>>) =>
     r.ok ? "" : "message" in r.error ? String(r.error.message) : r.error.kind;
 
-  beforeAll(() => provision({ entries: [["status", "created_at"]] }));
+  const STATUS = [{ columns: ["status", "page_id"], outside: true as const }];
+  beforeAll(() => provision(STATUS));
 
   it("refuses an unindexed filter with the index to declare", async () => {
     const message = messageOf(await list({ slug: "a" }));
     expect(message).toContain('no index covers this read of "entries" (it filters by slug)');
-    expect(message).toContain('indexes: { schema: { entries: [["slug"]] } }');
+    expect(message).toContain('tables.entries.indexes: [{ columns: ["slug"], outside: true }]');
   });
 
-  it("refuses an unindexed order and a since/before range", async () => {
+  it("refuses an unindexed order", async () => {
     expect(messageOf(await list({ orderBy: "page_id" }))).toContain("orders by page_id");
-    expect(messageOf(await list({ since: "2026-01-01T00:00:00Z" }))).toContain(
-      "orders by created_at",
-    );
   });
 
   it("serves reads an index drives, and reads by id or with only a limit", async () => {
-    expect((await list({ status: "new", orderBy: "created_at" })).ok).toBe(true);
+    expect((await list({ status: "new", orderBy: "page_id" })).ok).toBe(true);
     expect((await list({ anyOf: { status: ["new", "old"] } })).ok).toBe(true);
     expect((await list({ id: "6f1d2c3b-4a59-4e6f-8a7b-9c0d1e2f3a4b" })).ok).toBe(true);
     expect((await list({ orderBy: "id", orderDir: "asc" })).ok).toBe(true);
@@ -252,7 +231,7 @@ describe("#1292 — the list operation refuses reads no index covers", () => {
   });
 
   it("lets a hash index drive an equality filter but not an order or IS NULL", async () => {
-    await provision({ entries: [{ columns: ["slug"], method: "hash" }] });
+    await provision([{ columns: ["slug"], method: "hash", outside: true }]);
     const def = (await indexes(PUBLIC_URL, "entries")).get(
       pluginIndexName("entries", ["slug"], false, "", "hash"),
     );
@@ -261,7 +240,7 @@ describe("#1292 — the list operation refuses reads no index covers", () => {
     expect(messageOf(await list({ orderBy: "slug" }))).toContain("orders by slug");
     // IS NULL is not `=`: a hash index cannot answer it.
     expect(messageOf(await list({ slug: null }))).toContain("filters by slug");
-    await provision({ entries: [["status", "created_at"]] });
+    await provision(STATUS);
   });
 
   it("follows the indexes the table has, not what a caller claims", async () => {
@@ -269,7 +248,7 @@ describe("#1292 — the list operation refuses reads no index covers", () => {
     // that stops declaring the index loses the read with it.
     await provision(undefined);
     expect(messageOf(await list({ status: "new" }))).toContain("filters by status");
-    await provision({ entries: [["status", "created_at"]] });
+    await provision(STATUS);
     expect((await list({ status: "new" })).ok).toBe(true);
   });
 });

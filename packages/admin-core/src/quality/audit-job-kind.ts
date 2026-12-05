@@ -50,6 +50,7 @@ import {
   recordedLinkCheckFromOps,
   referenceSourcesOf,
 } from "./checks/links-sources.js";
+import { moduleContractAnswer } from "./checks/plugin-module-contract-source.js";
 import { MAX_FINDINGS_PER_CALL } from "./checks/runner.js";
 import { structureSourcesFromOps } from "./checks/structure-sources.js";
 import { holdForFeed } from "./feed-hold.js";
@@ -106,6 +107,8 @@ async function readSource(
       return [...(await links.neverLivePageIds(request.pageIds))];
     case "referenceIssues":
       return referenceSourcesOf(recorded).issues(request.limit);
+    case "moduleContract":
+      return moduleContractAnswer(registry, adapter, REPORTING_JOB_CTX);
   }
 }
 

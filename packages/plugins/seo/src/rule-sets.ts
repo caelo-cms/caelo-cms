@@ -37,7 +37,7 @@ export const AUDIT_RULES: readonly SeoAuditRule[] = [
   structuredDataAuditRule({
     authorPaths: async (ctx) => {
       if (!ctx.adminQuery)
-        throw new Error("seo: its private storage grant (cms_admin_schema) is missing");
+        throw new Error("seo: its own tables (`tables`) are not attached to this call");
       const values = await ctx.adminQuery.distinct(AUTHOR_REFS_TABLE, "author_path");
       return values.filter((v): v is string => typeof v === "string");
     },

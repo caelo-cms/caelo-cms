@@ -4,7 +4,7 @@
  * #605 — every plugin answer a static build needs, behind one interface.
  *
  * The plugin host lives in the admin process: loaded plugins, their data
- * list declarations, head contributions, staticRender, client assets. A
+ * list declarations, head contributions, client assets. A
  * real deploy runs the static generator as a SUBPROCESS (process
  * isolation, apps/static-generator/src/cli.ts) where none of that exists;
  * before #605 the subprocess consulted its own, empty registries, so every
@@ -27,7 +27,7 @@
  */
 
 import type { ListResolveScope } from "@caelo-cms/plugin-sdk";
-import type { ListOverlayIssue, LiveBuildUrls, PageUrlStyle } from "@caelo-cms/shared";
+import type { ListOverlayIssue } from "@caelo-cms/shared";
 import { resolveAgentFiles, type SiteAgentFiles } from "./agent-files.js";
 import { collectBuildAssets, type PluginClientAsset } from "./client-assets.js";
 import {
@@ -49,18 +49,7 @@ import {
   type ResolvedDeferrals,
   resolveModuleDeferrals,
 } from "./deferrals.js";
-import {
-  hostInfra,
-  hostSystemActorId,
-  isPluginDisabled,
-  loadedPlugins,
-  MAIN_RENDER,
-  type RenderScope,
-  renderInvocation,
-  runPluginMetaSignature,
-  runPluginMetaSignatureBatch,
-  runPluginStaticRender,
-} from "./dispatch.js";
+import { MAIN_RENDER, type RenderScope } from "./dispatch.js";
 import { type CollectedContributions, collectContributions } from "./head-composition.js";
 import {
   hasLinkResolveContributors,
@@ -79,9 +68,10 @@ import {
   resolveListSources,
 } from "./list-source-resolution.js";
 import { pluginListSourcesRegistry } from "./list-sources.js";
+import type { DeclaredSourceUse } from "./page-data/declarations.js";
+import { pageDataUses } from "./page-data/registry.js";
 import { type PublicUrlContext, type PublicUrlPage, resolvePublicPageUrls } from "./public-urls.js";
 import type { PluginRenderReads } from "./render-reads.js";
-import { recordPluginError } from "./runtime-health.js";
 import { type ResolvedShareImages, resolveShareImages } from "./share-images.js";
 import {
   type CollectedSitemapEntries,
@@ -98,19 +88,6 @@ import {
 type ContentVariantPages = Parameters<typeof resolveContentVariants>[0];
 type DeferralCandidates = Parameters<typeof resolveModuleDeferrals>[0];
 
-/** A plugin whose `staticRender` fills `data-caelo-plugin` placeholders. */
-export interface StaticRenderPlugin {
-  readonly id: string;
-  readonly slug: string;
-  readonly version: string;
-  /**
-   * Review of #1927 — the plugin bakes data the change journal does not
-   * see (visitor rows, stamped imports; `bakedData`): a page carrying its
-   * region is built at every Stage.
-   */
-  readonly bakesData: boolean;
-}
-
 /** The plugin answers a static build consumes. All main-line renders. */
 export interface BuildPluginServices {
   /**
@@ -123,6 +100,12 @@ export interface BuildPluginServices {
   dormantListSourceNames(): Promise<Record<string, string>>;
   /** Every declared list-source name, running or not. */
   declaredListSourceNames(): Promise<string[]>;
+  /**
+   * Epic #1893 — every running plugin's declared list sources with their
+   * configuration answers: the build reads them from the plugin's tables
+   * in its own transaction (`page-data-pass.ts`), no plugin code runs.
+   */
+  declaredPageSources(): Promise<DeclaredSourceUse[]>;
   hasListResolveContributors(): Promise<boolean>;
   /**
    * The list-resolve point's overlays for these variants (epic #1107),
@@ -174,19 +157,6 @@ export interface BuildPluginServices {
     urlContext: PublicUrlContext,
   ): Promise<Map<string, string>>;
   collectBuildAssets(): Promise<PluginClientAsset[]>;
-  staticRenderPlugins(): Promise<StaticRenderPlugin[]>;
-  /** `runId`: the build's run, whose imported rows the signature covers (docs/data-imports.md). */
-  metaSignatureBatch(
-    pluginSlug: string,
-    pageIds: string[],
-    runId: string,
-  ): Promise<ReadonlyMap<string, string>>;
-  metaSignature(pluginSlug: string, pageId: string, runId: string): Promise<string>;
-  /**
-   * One placeholder's markup, its page links on the build's origin (#650),
-   * its dates and numbers in the page's language (#1511).
-   */
-  staticRender(pluginSlug: string, pageId: string, context: StaticRenderContext): Promise<string>;
   /** #1763 — the files for agents the build writes (`/llms.txt`), as plugins switch them. */
   resolveAgentFiles(): Promise<SiteAgentFiles>;
   /** #1843 — whether any active plugin subscribes to the staged pages (else the build reads none). */
@@ -207,23 +177,6 @@ export interface BuildPluginServices {
   ): Promise<FeedStageFinish>;
 }
 
-/** What one `staticRender` of a build renders for: the origin, URL style and page language. */
-export interface StaticRenderContext extends PublicUrlContext {
-  /** The page's document language, as its `<html lang>` carries it. */
-  readonly lang: string;
-  /** The build's run: the render shows the imported rows it carries (docs/data-imports.md). */
-  readonly runId: string;
-}
-
-/**
- * A build's bake renders: main, and the imported rows the build of `runId`
- * carries (docs/data-imports.md), never the editors' draft imports and
- * never those a later Stage stamped while this build still renders.
- */
-function buildRender(base: RenderScope, runId: string): RenderScope {
-  return { ...base, importView: { kind: "build", runId } };
-}
-
 /**
  * The plugin host of this process as a build's services, its render
  * points under `base`: main, and for one build its pass id
@@ -238,9 +191,12 @@ function localServices(base: RenderScope, reads?: PluginRenderReads): BuildPlugi
         pageIds,
         { ...main, siteBaseUrl: urlContext.siteBaseUrl },
         urlContext.pageUrlStyle,
+        // The build reads declared sources itself (page-batch.ts).
+        "skip",
       ),
     dormantListSourceNames: async () => dormantListSourceNames(),
     declaredListSourceNames: async () => pluginListSourcesRegistry.catalogue().map((c) => c.name),
+    declaredPageSources: () => pageDataUses(base),
     hasListResolveContributors: async () => hasListResolveContributors(),
     // The build's pass (#1307), as its marker and never as a `renderId`: a
     // render with one has the preview's time budget. Build-scoped services
@@ -265,49 +221,6 @@ function localServices(base: RenderScope, reads?: PluginRenderReads): BuildPlugi
       collectSitemapEntries(input, { ...main, ...urlContext }),
     resolvePublicPageUrls: (pages, urlContext) => resolvePublicPageUrls(pages, urlContext, main),
     collectBuildAssets: () => collectBuildAssets(base),
-    staticRenderPlugins: async () =>
-      loadedPlugins
-        .all()
-        // A hot-disabled plugin stays loaded until restart; it must not
-        // keep rendering into published pages.
-        .filter((lp) => !isPluginDisabled(lp.slug))
-        .filter((lp) => lp.tier === 1 && typeof lp.definition.staticRender === "function")
-        .map((lp) => ({
-          id: lp.pluginId,
-          slug: lp.slug,
-          version: lp.version,
-          bakesData: lp.definition.bakedData !== undefined,
-        })),
-    metaSignatureBatch: (pluginSlug, pageIds, runId) =>
-      runPluginMetaSignatureBatch({
-        invocation: renderInvocation(buildRender(base, runId)),
-        pluginSlug,
-        pageIds,
-      }),
-    metaSignature: (pluginSlug, pageId, runId) =>
-      runPluginMetaSignature({
-        invocation: renderInvocation(buildRender(base, runId)),
-        pluginSlug,
-        pageId,
-      }),
-    staticRender: async (pluginSlug, pageId, context) =>
-      (await runPluginStaticRender({
-        invocation: renderInvocation({
-          ...buildRender(base, context.runId),
-          // Review of #1927 — a region of baked data follows its signature,
-          // which a Stage compares page by page (static-generator
-          // bake-keys.ts): what its render reads reaches only the pages
-          // whose signature moved, not every page the plugin answered for.
-          ...(reads && loadedPlugins.bySlug(pluginSlug)?.definition.bakedData === undefined
-            ? { reads }
-            : {}),
-          siteBaseUrl: context.siteBaseUrl,
-        }),
-        pluginSlug,
-        pageId,
-        pageUrlStyle: context.pageUrlStyle,
-        lang: context.lang,
-      })) ?? "",
     resolveAgentFiles: () => resolveAgentFiles(),
     hasFeedSubscribers: async () => hasStageFeedSubscribers(),
     feedStageNeeds: (runId, pages, publishedPageCount) =>
@@ -322,12 +235,25 @@ function localServices(base: RenderScope, reads?: PluginRenderReads): BuildPlugi
 export const localBuildPluginServices: BuildPluginServices = localServices(MAIN_RENDER);
 
 /**
- * #1843 — the plugin host of this process for ONE build: every render
- * point then carries `passId` as `invocation.buildPassId`, so a plugin
- * reads what does not depend on the page batch once per build and shares
- * what several points need of the same pages. Without it each point of
- * each batch asked alone. The admin answers a generator subprocess with
- * these (generator-subprocess.ts), by the run's id.
+ * The render scope of one build's plugin calls: main, the run's id as the
+ * pass id (`invocation.buildPassId`), and the imported rows that run
+ * carries (`invocation.importView`, docs/data-imports.md), so a plugin's
+ * code reading its own tables in a build shows what the declared sources'
+ * reader shows: never an import a later Stage stamped, never one only the
+ * editors' draft holds.
+ */
+export function buildRenderScope(runId: string): RenderScope {
+  return { ...MAIN_RENDER, buildPassId: runId, importView: { kind: "build", runId } };
+}
+
+/**
+ * #1843 — the plugin host of this process for ONE build, the run `runId`:
+ * every render point then carries the run's id as `invocation.buildPassId`,
+ * so a plugin reads what does not depend on the page batch once per build
+ * and shares what several points need of the same pages ({@link
+ * buildRenderScope}). Without it each point of each batch asked alone.
+ * The admin answers a generator subprocess with these
+ * (generator-subprocess.ts).
  *
  * Epic #1872 (#1878): with `reads`, every per-page render call (the answers
  * that become part of single pages) notes what the plugin read
@@ -338,63 +264,10 @@ export const localBuildPluginServices: BuildPluginServices = localServices(MAIN_
  * and a method that returned fresh services would drop the replacements.
  */
 export function localBuildPluginServicesFor(
-  passId: string,
+  runId: string,
   reads?: PluginRenderReads,
 ): BuildPluginServices {
-  return localServices({ ...MAIN_RENDER, buildPassId: passId }, reads);
-}
-
-/**
- * #1495 — re-render one bake region for a plugin-data build, on what the
- * live build was published with. Not a {@link BuildPluginServices} method:
- * the generator renders main for a human's release, this renders into the
- * release that is live, so the two must not share a URL source.
- *
- * @returns the region's markup, or null when it asked for a page the live
- *   build does not ship: the region stays as published. An unrelated error
- *   thrown after such a refusal goes to `plugin_errors` (plugin health,
- *   #1008) rather than stopping the tick for every other plugin; any other
- *   render failure throws.
- */
-export async function renderPluginOnLiveBuild(
-  pluginSlug: string,
-  pageId: string,
-  live: {
-    readonly pageUrlStyle: PageUrlStyle;
-    /** The origin the live build recorded; null for a build that recorded none. */
-    readonly siteBaseUrl: string | null;
-    readonly liveUrls: LiveBuildUrls;
-    /** The `<html lang>` of the live page the region sits in (#1511). */
-    readonly lang: string;
-  },
-): Promise<string | null> {
-  const onLive: RenderScope = { ...MAIN_RENDER, importView: { kind: "live" } };
-  const scope = live.siteBaseUrl ? { ...onLive, siteBaseUrl: live.siteBaseUrl } : onLive;
-  let html = "";
-  try {
-    html =
-      (await runPluginStaticRender({
-        invocation: renderInvocation(scope),
-        pluginSlug,
-        pageId,
-        pageUrlStyle: live.pageUrlStyle,
-        lang: live.lang,
-        liveUrls: live.liveUrls,
-      })) ?? "";
-  } catch (e) {
-    if (live.liveUrls.unknownPageIds.size === 0) throw e;
-    if (!(e instanceof Error && live.liveUrls.refusals.has(e))) {
-      await recordPluginError({
-        infra: hostInfra(),
-        systemActorId: hostSystemActorId(),
-        slug: pluginSlug,
-        pluginId: loadedPlugins.bySlug(pluginSlug)?.pluginId ?? null,
-        phase: "render",
-        error: e,
-      });
-    }
-  }
-  return live.liveUrls.unknownPageIds.size > 0 ? null : html;
+  return localServices(buildRenderScope(runId), reads);
 }
 
 /** The method names a build may call — the RPC's whole surface. */
@@ -402,6 +275,7 @@ export const BUILD_PLUGIN_METHODS = [
   "resolveListSources",
   "dormantListSourceNames",
   "declaredListSourceNames",
+  "declaredPageSources",
   "hasListResolveContributors",
   "resolveListOverlays",
   "reportListOverlayIssues",
@@ -419,10 +293,6 @@ export const BUILD_PLUGIN_METHODS = [
   "collectSitemapEntries",
   "resolvePublicPageUrls",
   "collectBuildAssets",
-  "staticRenderPlugins",
-  "metaSignatureBatch",
-  "metaSignature",
-  "staticRender",
   "resolveAgentFiles",
   "hasFeedSubscribers",
   "feedStageNeeds",

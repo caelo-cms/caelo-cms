@@ -183,7 +183,7 @@ function storageOf(ctx: PluginContext, pluginSlug: string): PluginAdminQuery {
   const q = (ctx as { adminQuery?: PluginAdminQuery }).adminQuery;
   if (!q) {
     throw new Error(
-      `url-composition: plugin "${pluginSlug}" declares urlTables but cannot read its private storage on a render — it needs the cms_admin_schema grant`,
+      `url-composition: plugin "${pluginSlug}" declares urlTables but this call has no handle on its tables`,
     );
   }
   return q;

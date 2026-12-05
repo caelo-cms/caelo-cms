@@ -57,6 +57,7 @@ import {
   type PluginAuditAnswer,
   withPluginAuditChecks,
 } from "./checks/plugin-findings.js";
+import type { ModuleContractSources } from "./checks/plugin-module-contract.js";
 import type { ReferenceSources } from "./checks/references.js";
 import {
   type CheckRegistry,
@@ -92,6 +93,7 @@ export function reportedCheckSources(reporter: JobReporter): {
   readonly structure: StructureSources;
   readonly links: LinkSources;
   readonly references: ReferenceSources;
+  readonly moduleContract: ModuleContractSources;
 } {
   const memo = new Map<string, Promise<unknown>>();
   const source = <T>(request: { readonly name: string } & Record<string, unknown>): Promise<T> => {
@@ -123,6 +125,9 @@ export function reportedCheckSources(reporter: JobReporter): {
     },
     references: {
       issues: (limit) => source({ name: "referenceIssues", limit }),
+    },
+    moduleContract: {
+      copies: () => source({ name: "moduleContract" }),
     },
   };
 }
@@ -454,6 +459,7 @@ function auditChecks(
     links: sources.links,
     references: sources.references,
     render: claimedRenderSources(run),
+    moduleContract: sources.moduleContract,
   });
   return withPluginAuditChecks(
     core,

@@ -9,18 +9,24 @@ function manifest() {
     slug: "external-notes",
     version: "1.0.0",
     tier: 2,
-    schema: {},
-    adminSchema: { notes: { body: "text" } },
+    manifestFormat: 2,
+    tables: {
+      notes: {
+        description: "Private authoring notes.",
+        columns: { body: "text" },
+        direction: { adminOnly: { draft: true } },
+      },
+    },
     operations: ["save"],
-    requestedCapabilities: ["cms_admin_schema"],
-    capabilityReasons: { cms_admin_schema: "Store private authoring notes" },
+    requestedCapabilities: ["private_files"],
+    capabilityReasons: { private_files: "Store private authoring attachments" },
   });
 }
 describe("explicit external installation grants", () => {
   it("does not treat a declaration as approval", () => {
     expect(() => validateSelectedGrants(manifest(), [])).toThrow("explicitly");
-    expect(() => validateSelectedGrants(manifest(), ["cms_admin_schema"])).not.toThrow();
-    expect(() => validateSelectedGrants(manifest(), ["cms_admin_schema", "email"])).toThrow(
+    expect(() => validateSelectedGrants(manifest(), ["private_files"])).not.toThrow();
+    expect(() => validateSelectedGrants(manifest(), ["private_files", "email"])).toThrow(
       "explicitly",
     );
   });
@@ -34,7 +40,6 @@ describe("explicit external installation grants", () => {
       validateInstallationPolicy({
         ...manifest(),
         requestedCapabilities: ["cms_admin"],
-        adminSchema: {},
         capabilityReasons: { cms_admin: "Edit pages" },
       }),
     ).toThrow(isExternallyBrokered("cms_admin") ? "allowlist" : "not available");
@@ -46,8 +51,8 @@ describe("explicit external installation grants", () => {
       const refused = () =>
         validateInstallationPolicy({
           ...manifest(),
-          requestedCapabilities: ["cms_admin_schema", "url_slots"],
-          capabilityReasons: { cms_admin_schema: "Notes", url_slots: "Shape slugs" },
+          requestedCapabilities: ["private_files", "url_slots"],
+          capabilityReasons: { private_files: "Notes", url_slots: "Shape slugs" },
           urlContributions: [{ slot }],
         });
       expect(refused).toThrow(
@@ -64,21 +69,21 @@ describe("explicit external installation grants", () => {
       const refused = () =>
         validateInstallationPolicy({
           ...manifest(),
-          requestedCapabilities: ["cms_admin_schema", capability],
-          capabilityReasons: { cms_admin_schema: "Notes", [capability]: "Probe" },
+          requestedCapabilities: ["private_files", capability],
+          capabilityReasons: { private_files: "Notes", [capability]: "Probe" },
         });
       expect(refused).toThrow(
         new RegExp(`\`${capability}\`.*not available to runtime-installed plugins yet \\(#\\d+\\)`),
       );
-      expect(refused).toThrow(/can request: .*cms_admin_schema/);
+      expect(refused).toThrow(/can request: .*private_files/);
     }
   });
   it("ai_provider needs the daily cap the Owner approves, and only ai_provider takes one (#1729 Q8 A)", () => {
     const ai = (capabilityConstraints?: Record<string, unknown>) =>
       validateInstallationPolicy({
         ...manifest(),
-        requestedCapabilities: ["cms_admin_schema", "ai_provider"],
-        capabilityReasons: { cms_admin_schema: "Notes", ai_provider: "Summaries" },
+        requestedCapabilities: ["private_files", "ai_provider"],
+        capabilityReasons: { private_files: "Notes", ai_provider: "Summaries" },
         ...(capabilityConstraints ? { capabilityConstraints } : {}),
       });
     expect(() => ai()).toThrow("`ai_provider` needs a daily AI spending cap");
@@ -87,7 +92,7 @@ describe("explicit external installation grants", () => {
     expect(() =>
       ai({
         ai_provider: { maxDailyCostMicrocents: 1 },
-        cms_admin_schema: { maxDailyCostMicrocents: 1 },
+        private_files: { maxDailyCostMicrocents: 1 },
       }),
     ).toThrow("limits `ai_provider` only");
   });
@@ -107,9 +112,9 @@ it("refuses unbounded host-side tool schemas and ambiguous approval declarations
   };
   const withTools = {
     ...manifest(),
-    requestedCapabilities: ["cms_admin_schema", "chat_runner_tools"] as const,
+    requestedCapabilities: ["private_files", "chat_runner_tools"] as const,
     capabilityReasons: {
-      cms_admin_schema: "Private notes",
+      private_files: "Private notes",
       chat_runner_tools: "Author notes in chat",
     },
     tools: [tool],
@@ -147,9 +152,17 @@ describe("installed plugins stay inside their own namespace (#515 review)", () =
     expect(() =>
       validateInstallationPolicy({
         ...manifest(),
-        adminSchema: { notes: { body: "text", page_id: "ref:pages" } },
+        tables: {
+          notes: {
+            description: "Private authoring notes.",
+            columns: { body: "text", page_id: "ref:pages" },
+            direction: { adminOnly: { draft: true } },
+          },
+        },
       }),
-    ).toThrow("cannot reference core tables");
+    ).toThrow(
+      'tables.notes.columns.page_id: installed plugins cannot reference core tables — declare it as "uuid"',
+    );
   });
 
   it("refuses a slug whose schema name Postgres would truncate", () => {
@@ -160,8 +173,8 @@ describe("installed plugins stay inside their own namespace (#515 review)", () =
   it("keeps tool names in an unambiguous per-slug namespace", () => {
     const withTool = (name: string) => ({
       ...manifest(),
-      requestedCapabilities: ["cms_admin_schema", "chat_runner_tools"] as const,
-      capabilityReasons: { cms_admin_schema: "notes", chat_runner_tools: "save notes" },
+      requestedCapabilities: ["private_files", "chat_runner_tools"] as const,
+      capabilityReasons: { private_files: "notes", chat_runner_tools: "save notes" },
       tools: [
         {
           name,
@@ -183,8 +196,8 @@ describe("tool names the model provider accepts", () => {
   const withTools = (...names: string[]) => ({
     ...manifest(),
     operations: names.map((_, i) => `op${i}`),
-    requestedCapabilities: ["cms_admin_schema", "chat_runner_tools"] as const,
-    capabilityReasons: { cms_admin_schema: "notes", chat_runner_tools: "tools" },
+    requestedCapabilities: ["private_files", "chat_runner_tools"] as const,
+    capabilityReasons: { private_files: "notes", chat_runner_tools: "tools" },
     tools: names.map((name, i) => ({
       name,
       description: "A tool",
@@ -220,7 +233,7 @@ it("requires scoped, explicitly granted companion skill declarations", () => {
       pluginManifest.parse({
         ...base,
         skills,
-        requestedCapabilities: ["cms_admin_schema", "companion_skills"],
+        requestedCapabilities: ["private_files", "companion_skills"],
         capabilityReasons: { ...base.capabilityReasons, companion_skills: "Teach note authoring" },
       }),
     );

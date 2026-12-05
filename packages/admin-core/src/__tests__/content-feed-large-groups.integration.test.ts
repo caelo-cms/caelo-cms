@@ -53,14 +53,18 @@ function plugin(slug: string, group: { table: string; column: string } | null) {
     slug,
     version: "1.0.0",
     tier: 1,
-    schema: {},
-    adminSchema: group
-      ? { [group.table]: { id: "uuid", page_id: "uuid", [group.column]: "text" } }
+    manifestFormat: 2,
+    tables: group
+      ? {
+          [group.table]: {
+            description: "One finding per page, with its group.",
+            columns: { page_id: "uuid", [group.column]: "text" },
+            direction: { adminOnly: { draft: false } },
+            indexes: [["page_id"], [group.column]],
+          },
+        }
       : {},
-    ...(group
-      ? { indexes: { adminSchema: { [group.table]: [["page_id"], [group.column]] } } }
-      : {}),
-    requestedCapabilities: ["page_output", ...(group ? (["cms_admin_schema"] as const) : [])],
+    requestedCapabilities: ["page_output", ...(group ? ([] as const) : [])],
     contentFeed: {
       operation: "feed",
       subscriptions: [

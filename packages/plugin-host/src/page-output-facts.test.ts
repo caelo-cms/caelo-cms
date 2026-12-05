@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from "bun:test";
 import { canonicalSitePath, FEED_CALL_BYTES } from "@caelo-cms/plugin-sdk";
+import { sourceRegionStart, wrapSourceRegion } from "@caelo-cms/shared";
 import { feedBatches } from "./content-feed/deliver.js";
 import { extractPageHtmlFacts, MAX_PAGE_TEXT_CHARS, sitePathOf } from "./page-output-facts.js";
 
@@ -77,6 +78,7 @@ describe("extractPageHtmlFacts", () => {
         contentInstanceId: null,
         zone: "layout",
         pluginSlug: null,
+        pluginSource: null,
       },
       {
         href: "https://other.org/x",
@@ -86,6 +88,7 @@ describe("extractPageHtmlFacts", () => {
         contentInstanceId: null,
         zone: "layout",
         pluginSlug: null,
+        pluginSource: null,
       },
     ]);
   });
@@ -138,6 +141,62 @@ describe("extractPageHtmlFacts", () => {
       siteOrigins: ORIGINS,
     });
     expect(again.outputHash).toBe(facts.outputHash);
+  });
+});
+
+describe("plugin page data (epic #1893)", () => {
+  const PAGE_ID = "0b9d6a3e-6f1c-4e21-9a55-3c1f2a7b8d90";
+  const TPL = "0123456789abcdef";
+  const region = wrapSourceRegion(
+    { slug: "comments", source: "approved_comments", pageId: PAGE_ID, tplHash: TPL },
+    `<li><b>Ann</b><p>Zauberwort im Kommentar</p><img src="/a.png" alt="Avatar"><a href="/blog/">Zum Blog</a></li>`,
+  );
+  const html = `<html lang="de"><head><title>Post</title>
+<link rel="stylesheet" href="/_caelo/plugins/comments/c.css" data-caelo-plugin="comments"></head><body>
+<section data-caelo-module-id="m-comments"><h2>Kommentare</h2><ul>${region}</ul></section>
+<div data-caelo-module-id="m-old"><div data-caelo-plugin="comments" data-page-id="${PAGE_ID}"><p>Alter Platzhalter</p></div></div>
+<ul data-caelo-module-id="m-cut">${sourceRegionStart({ slug: "ratings", source: "stars", pageId: PAGE_ID, tplHash: TPL })}<li>Ohne Ende</li></ul>
+<script defer src="/_caelo/plugins/comments/c.js" data-caelo-plugin="comments"></script>
+</body></html>`;
+  const facts = extractPageHtmlFacts({
+    pageId: PAGE_ID,
+    path: "/post/",
+    url: "https://example.com/post/",
+    html,
+    composed: [{ moduleId: "m-comments", zone: "page", contentInstanceId: null }],
+    siteOrigins: ORIGINS,
+  });
+  const by = (t: string) => facts.texts.find((x) => x.text === t);
+
+  it("attributes a region's text and links to its plugin and source, inside its module", () => {
+    for (const t of ["Ann", "Zauberwort im Kommentar", "Avatar", "Zum Blog"])
+      expect(by(t)).toMatchObject({
+        moduleId: "m-comments",
+        pluginSlug: "comments",
+        pluginSource: "approved_comments",
+      });
+    expect(by("Kommentare")).toMatchObject({ pluginSlug: null, pluginSource: null });
+    expect(facts.links).toEqual([
+      {
+        href: "/blog/",
+        path: "/blog",
+        text: "Zum Blog",
+        moduleId: "m-comments",
+        contentInstanceId: null,
+        zone: "page",
+        pluginSlug: "comments",
+        pluginSource: "approved_comments",
+      },
+    ]);
+  });
+
+  it("reads a 1.x placeholder and a start marker without its end as the module's own text", () => {
+    expect(by("Alter Platzhalter")).toMatchObject({ moduleId: "m-old", pluginSlug: null });
+    expect(by("Ohne Ende")).toMatchObject({ moduleId: "m-cut", pluginSlug: null });
+  });
+
+  it("counts neither a plugin's scripts and styles nor a region as withheld content", () => {
+    expect(facts.hasDeferredContent).toBe(false);
   });
 });
 

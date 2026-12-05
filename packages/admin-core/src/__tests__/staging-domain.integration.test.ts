@@ -522,7 +522,6 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
       "record-drain",
       "prepare",
       "generator",
-      "clear-staging-inbox",
       "publish",
       "finish",
     ]);

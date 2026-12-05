@@ -30,10 +30,12 @@
  * left in the database:
  *
  * - the core schema (`public`) alone: an install with no plugin active;
- * - the core schema with every shipped plugin's tables, provisioned here
- *   from each plugin's own definition under a throwaway slug, as
- *   plugin-indexes-shipped.integration.test.ts does: the most a release
- *   can ask of a connection.
+ * - the core schema with every shipped plugin active, provisioned here by
+ *   the plugin-host loader as an install that activated them all: the
+ *   admin twins with their journal triggers and declared sources'
+ *   indexes, the host's `caelo_*` configuration tables, and the outside
+ *   twins in cms_public and cms_public_staging. That is the most a
+ *   release can ask of a connection, in the shape production holds it.
  *
  * The prepared statements a pooled connection adds on top are not a
  * property of the schema; the doc has their measurement, and
@@ -53,32 +55,32 @@ import authPlugin from "@caelo-cms/plugin-auth";
 import commentsPlugin from "@caelo-cms/plugin-comments";
 import consentPlugin from "@caelo-cms/plugin-consent-manager";
 import formsPlugin from "@caelo-cms/plugin-forms";
+import { bootstrap, resetPluginHost } from "@caelo-cms/plugin-host";
 import intlPlugin from "@caelo-cms/plugin-international-site";
 import newsletterPlugin from "@caelo-cms/plugin-newsletter";
 import ratingsPlugin from "@caelo-cms/plugin-ratings";
-import {
-  adminGrantTarget,
-  adminSchemaFromSpec,
-  publicGrantTargets,
-  schemaFromSpec,
-} from "@caelo-cms/plugin-sandbox";
-import type { PluginSchemaMap, PluginTableKinds } from "@caelo-cms/plugin-sdk";
 import seoPlugin from "@caelo-cms/plugin-seo";
 import siteAssistantPlugin from "@caelo-cms/plugin-site-assistant";
 import siteSearchPlugin from "@caelo-cms/plugin-site-search";
-import { DatabaseAdapter } from "@caelo-cms/query-api";
+import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import {
   BACKEND_MEMORY_MB,
   installNamesFromEnv,
   MEASURED_POSTGRES_MAJORS,
 } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import { lockPluginRow } from "../locks.js";
+import { stagingPublicAdapter } from "../public-projection.js";
+import { registerAdminOps } from "../register.js";
 
 const env = process.env;
 const missing = ["POSTGRES_USER", "POSTGRES_PORT", "ADMIN_DATABASE_URL"].filter((n) => !env[n]);
 if (missing.length > 0) throw new Error(`${missing.join(", ")} required (see .env.example)`);
 const ADMIN_URL = env.ADMIN_DATABASE_URL as string;
 const PUBLIC_URL = (env.PUBLIC_ADMIN_DATABASE_URL ?? env.PUBLIC_DATABASE_URL) as string;
+const STAGING_URL = env.PUBLIC_STAGING_ADMIN_DATABASE_URL;
+if (!STAGING_URL) throw new Error("PUBLIC_STAGING_ADMIN_DATABASE_URL required (see .env.example)");
+const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
 
 const names = installNamesFromEnv();
 
@@ -91,19 +93,12 @@ const superuserUrl = (db: string) => {
   return u.toString();
 };
 
-/** The part of a shipped plugin's definition that declares tables. */
-interface Shipped {
-  readonly schema: PluginSchemaMap;
-  readonly tableKinds?: PluginTableKinds;
-  readonly adminSchema?: PluginSchemaMap;
-  readonly indexes?: {
-    readonly schema?: Parameters<typeof schemaFromSpec>[0]["indexes"];
-    readonly adminSchema?: Parameters<typeof adminSchemaFromSpec>[0]["indexes"];
-  };
-}
-
-/** Every plugin a release ships (packages/plugins/*). */
-const SHIPPED: readonly Shipped[] = [
+/**
+ * Every plugin a release ships (packages/plugins/*), a required plugin
+ * before the plugins that require it (the loader refuses one whose
+ * required plugin is not active yet).
+ */
+const SHIPPED = [
   authPlugin,
   commentsPlugin,
   consentPlugin,
@@ -112,16 +107,12 @@ const SHIPPED: readonly Shipped[] = [
   newsletterPlugin,
   ratingsPlugin,
   seoPlugin,
-  siteAssistantPlugin,
   siteSearchPlugin,
+  siteAssistantPlugin,
 ];
 
-/** Short, so every generated identifier stays within 63 bytes like a real slug's. */
-const slugOf = (i: number) => `bm${i}`;
-const schemaOf = (i: number) => `plugin_bm${i}`;
-/** One stable fake plugin id per plugin (the RLS policies scope to it). */
-const idOf = (i: number) => `1772${i.toString(16).padStart(4, "0")}-0000-4000-8000-000000001772`;
-const PLUGIN_SCHEMAS = SHIPPED.map((_, i) => schemaOf(i));
+/** A plugin's schema, in every database (the loader's naming). */
+const PLUGIN_SCHEMAS = SHIPPED.map((p) => `plugin_${p.slug.replace(/-/g, "_")}`);
 
 type Tx = Parameters<Parameters<SQL["begin"]>[0]>[0];
 
@@ -230,7 +221,7 @@ async function fireEveryTrigger(tx: Tx, role: string, schemas: readonly string[]
  */
 const IF_RAISED: Record<keyof typeof BACKEND_MEMORY_MB, string> = {
   adminPool:
-    "Raising adminPool lowers what a db-f1-micro holds, for every install on the default tier at its next update: at 33 to 35 MB seven gateway instances instead of eight, at 36 six, at 40 five, and at 51 MB the tier no longer holds the smallest install and its updates are refused.",
+    "Raising adminPool lowers what a db-f1-micro holds, for every install on the default tier at its next update: at 38 to 40 MB five gateway instances instead of six, at 41 to 42 four, at 43 to 45 three, at 46 to 48 two, at 49 to 50 one, and at 51 MB the tier no longer holds the smallest install and its updates are refused.",
   schemaWork:
     "schemaWork is part of the reserves (migrations and builds): each MB more takes 4 MB from what a db-f1-micro has for the admin's pool and its gateway instances.",
   small:
@@ -255,7 +246,7 @@ function expectWithin(
   if (measured > budgetMb) {
     throw new Error(
       `${what}: a connection now holds ${measured} MB, more than the ${budgetMb} MB the connection budget counts for it (BACKEND_MEMORY_MB.${constant} in packages/shared/src/pool-budget-memory.ts). ` +
-        "A migration or a shipped plugin added tables or triggers; each table with its triggers costs a pooled cms_admin connection about 0.12 MB. " +
+        "A migration or a shipped plugin added tables or triggers; each table with its triggers costs a pooled cms_admin connection about 0.16 MB. " +
         `${IF_RAISED[constant]} ` +
         'So this is a decision about the default database tier for the maintainer, not a constant to raise in passing: docs/dev/connection-budget.md, "What schema growth costs the default tier". ' +
         "After the decision: raise the constant, run the pool-budget tests (they show what each tier then holds) and update that doc.",
@@ -264,8 +255,14 @@ function expectWithin(
   expect(measured).toBeLessThanOrEqual(budgetMb);
 }
 
+/**
+ * Drop every shipped plugin's schema in all three databases: what an
+ * earlier test file left there (another shape, another version) must not
+ * be measured, and this file's must not outlive it.
+ */
 async function dropPluginSchemas(): Promise<void> {
-  for (const database of [names.databases.admin, names.databases.public]) {
+  const { admin, public: live, publicStaging } = names.databases;
+  for (const database of [admin, live, publicStaging]) {
     const sql = new SQL(superuserUrl(database), { max: 1 });
     try {
       await sql.begin(async (tx) => {
@@ -281,39 +278,35 @@ async function dropPluginSchemas(): Promise<void> {
   }
 }
 
-/** Provision every shipped plugin's public and private tables from its own definition. */
+/**
+ * Activate every shipped plugin through the plugin-host loader, as an
+ * install does (`provisionPluginStorage` and the journal attach): the
+ * admin twins with their declared sources' indexes and journal triggers,
+ * the host's configuration tables, and the outside twins in cms_public
+ * and cms_public_staging. The host is reset again; the schemas stay for
+ * the measurements.
+ */
 async function provisionShippedPlugins(): Promise<void> {
   const adapter = new DatabaseAdapter({
     adminDatabaseUrl: ADMIN_URL,
     publicDatabaseUrl: PUBLIC_URL,
   });
+  const staging = stagingPublicAdapter(STAGING_URL as string);
   try {
-    for (const [i, plugin] of SHIPPED.entries()) {
-      const pluginId = idOf(i);
-      if (Object.keys(plugin.schema).length > 0) {
-        const emitted = schemaFromSpec({
-          target: publicGrantTargets(names.roles).live,
-          tableKinds: plugin.tableKinds,
-          pluginId,
-          slug: slugOf(i),
-          schema: plugin.schema,
-          indexes: plugin.indexes?.schema,
-        });
-        await adapter.provisionPluginPublicSchema({ pluginId, sql: emitted.sql });
-      }
-      if (plugin.adminSchema) {
-        const emitted = adminSchemaFromSpec({
-          target: adminGrantTarget(names.roles),
-          pluginId,
-          slug: slugOf(i),
-          adminSchema: plugin.adminSchema,
-          indexes: plugin.indexes?.adminSchema,
-        });
-        await adapter.provisionPluginAdminSchema({ pluginId, sql: emitted.sql });
-      }
-    }
+    const registry = new OperationRegistry();
+    registerAdminOps(registry);
+    const report = await bootstrap({
+      infra: { adapter, stagingAdapter: staging, registry, lockPluginRow },
+      pluginsRoot: "/dev/null/unused",
+      systemActorId: SYSTEM_ACTOR_ID,
+      testPlugins: SHIPPED.map((definition) => ({ definition })),
+    });
+    expect(report.failed).toEqual([]);
+    expect(report.loaded.map((p) => p.slug)).toEqual(SHIPPED.map((p) => p.slug));
   } finally {
+    resetPluginHost();
     await adapter.close();
+    await staging.close();
   }
 }
 
@@ -324,7 +317,7 @@ describe("#1772 — what a connection holds stays within the connection budget's
   beforeAll(async () => {
     await dropPluginSchemas();
     await provisionShippedPlugins();
-  }, 120_000);
+  }, 300_000);
 
   afterAll(async () => {
     await dropPluginSchemas();
@@ -360,7 +353,7 @@ describe("#1772 — what a connection holds stays within the connection budget's
     const { mb, result: tables } = await heldAfter(names.databases.admin, (tx) =>
       readEveryTable(tx, names.roles.admin, CORE),
     );
-    // 210 tables at migration 0950.
+    // 228 tables at migration 1125.
     expect(tables).toBeGreaterThan(200);
     expectWithin(mb, "schemaWork", `read every core table (${tables})`);
   });
@@ -382,7 +375,7 @@ describe("#1772 — what a connection holds stays within the connection budget's
       const triggers = await fireEveryTrigger(tx, names.roles.admin, WITH_PLUGINS);
       return { tables, triggers };
     });
-    // 333 triggers on the core schema at migration 0950.
+    // 335 triggers on the core schema at migration 1125.
     expect(result.triggers).toBeGreaterThan(333);
     expectWithin(
       mb,
@@ -404,5 +397,25 @@ describe("#1772 — what a connection holds stays within the connection budget's
       readEveryTable(tx, names.roles.admin, WITH_PLUGINS),
     );
     expectWithin(mb, "small", `the admin read every table of cms_public (${tables})`);
+  });
+
+  it("the staging gateway's and the admin's connections on cms_public_staging: small", async () => {
+    const gateway = await heldAfter(names.databases.publicStaging, (tx) =>
+      readEveryTable(tx, names.roles.publicStaging, WITH_PLUGINS),
+    );
+    expect(gateway.result).toBeGreaterThan(10);
+    expectWithin(
+      gateway.mb,
+      "small",
+      `the staging gateway's login read every table it may (${gateway.result})`,
+    );
+    const admin = await heldAfter(names.databases.publicStaging, (tx) =>
+      readEveryTable(tx, names.roles.admin, WITH_PLUGINS),
+    );
+    expectWithin(
+      admin.mb,
+      "small",
+      `the admin read every table of cms_public_staging (${admin.result})`,
+    );
   });
 });

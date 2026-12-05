@@ -54,8 +54,6 @@ export {
   type SkipReason,
   siteHostsOf,
 } from "./audit-facts/site-urls.js";
-export { type BakedDataPlugin, bakedDataPlugin, bakedDataVisitorTrigger } from "./baked-data.js";
-export { bakedDataPageIds, MAX_BAKED_PAGES_PER_CALL } from "./baked-data-pages.js";
 export {
   branchOverlayJournalFilter,
   branchOverlayReadCount,
@@ -72,9 +70,6 @@ export {
   localBuildPluginServices,
   localBuildPluginServicesFor,
   remoteBuildPluginServices,
-  renderPluginOnLiveBuild,
-  type StaticRenderContext,
-  type StaticRenderPlugin,
   serveBuildPluginCall,
 } from "./build-services.js";
 export { makePluginContext } from "./capabilities.js";
@@ -223,6 +218,7 @@ export {
 } from "./dev-signing.js";
 export {
   assertInvocationConsistent,
+  type DeclaredMailSender,
   type EmailTransport,
   hostInfra,
   hostSystemActorId,
@@ -238,15 +234,12 @@ export {
   type RunPluginOperationResult,
   renderInvocation,
   resetDisabledSet,
-  runPluginMetaSignature,
-  runPluginMetaSignatureBatch,
   runPluginOperation,
-  runPluginStaticRender,
   setPluginDisabled,
   toolArgsProblem,
   type VisitorDispatchContext,
 } from "./dispatch.js";
-export { operatorHasPermission } from "./external-authorization.js";
+export { operatorHasPermission, storedManifestOf } from "./external-authorization.js";
 export { resolvePreviewFonts } from "./font-preview.js";
 export {
   bootstrapDispatchOnly,
@@ -257,11 +250,6 @@ export {
   servesVisitorOperations,
   syncDispatchPlugins,
 } from "./gateway-attach.js";
-export {
-  commentArchiveListForPageOp,
-  importedCommentsClause,
-  registerGatewayOperations,
-} from "./gateway-ops.js";
 export {
   type CollectedContributions,
   collectContributions,
@@ -282,8 +270,10 @@ export {
 export { checkPluginRuntime, type PluginRuntimeReport } from "./image-self-check.js";
 export {
   type ImportView,
+  importedRowShownSql,
   importShownSql,
   importViewOf,
+  importViewOfTableRead,
   pluginImportRowsOp,
   registerImportRowOps,
 } from "./import-rows.js";
@@ -353,7 +343,9 @@ export {
   pluginFailedHereReason,
   pluginRunsHere,
 } from "./local-availability.js";
-export { verifyMailUnsubscribeToken } from "./mail-link-token.js";
+// Epic #1893 part C — the mail framework: renderer, signed links, transports, sending.
+export * from "./mail/index.js";
+export { signMailUnsubscribeToken, verifyMailUnsubscribeToken } from "./mail-link-token.js";
 // #1340 — a plugin as its manifest alone (the gateway's view).
 export {
   declarativeDefinition,
@@ -361,6 +353,18 @@ export {
   unapprovedCapabilities,
   verifyDiskManifest,
 } from "./manifest-definition.js";
+// Epic #1893 — after-success work of an admin-side plugin operation.
+export {
+  type OperationHook,
+  type OperationHookFailure,
+  type OperationSuccessEvent,
+  operationHookNames,
+  registerOperationHook,
+  runOperationHooks,
+  unregisterOperationHook,
+} from "./operation-hooks.js";
+// Epic #1893 part B — page data (declared list sources).
+export * from "./page-data/index.js";
 export {
   type ComposedModuleRef,
   extractPageHtmlFacts,
@@ -398,13 +402,7 @@ export {
 // Epic #1644 (R5, #1646) — plugin batches in a job container.
 export { notifyPluginRegistered, onPluginRegistered } from "./plugin-registered.js";
 export { type ListPlan, type PluginRowLocker, privateListSql } from "./private-storage.js";
-export {
-  type PromptContextRenderer,
-  pluginPromptContextRegistry,
-} from "./prompt-context-registry.js";
-export { COMMENT_THREAD_PAGE_SIZE } from "./public-blocks/comment-thread.js";
-export { optInEmailHash } from "./public-blocks/mail-blocks.js";
-export { argon2InFlight } from "./public-blocks/visitor-auth.js";
+export { argon2InFlight } from "./public-blocks/visitor-auth-core.js";
 export {
   GENERIC_VISITOR_FAILURE,
   refusePublicCall,
@@ -413,11 +411,6 @@ export {
 } from "./public-contract.js";
 // #1340 — public operations run as declarations (core code), never plugin code.
 export { runDeclaredPublicOperation } from "./public-run-host.js";
-export {
-  dropPluginPublicSchemas,
-  type PluginPublicSchemaSpec,
-  provisionPluginPublicSchemas,
-} from "./public-schemas.js";
 export {
   type PublicUrlContext,
   type PublicUrlPage,
@@ -439,16 +432,6 @@ export {
   resetPluginHostSync,
   syncPluginHost,
 } from "./reconcile.js";
-// #1845 — an approved release that still declares a field #1843 removed runs without it.
-export {
-  noteRunsWithout,
-  type PluginRunningWithout,
-  pluginsRunningWithout,
-  type RemovedDeclaration,
-  removedDeclarationsOf,
-  runsWithoutReason,
-  withoutRemovedDeclarations,
-} from "./removed-declarations.js";
 export {
   createPluginRenderFailureSink,
   type PluginRenderFailure,
@@ -520,6 +503,8 @@ export {
   hasStructuredDataContributors,
   type StructuredDataInput,
 } from "./structured-data.js";
+// Epic #1893 — a format-2 plugin's tables: provisioning, collect, publish now, retention.
+export * from "./tables/index.js";
 export { recordExternalToolApproval } from "./tool-approval-binding.js";
 export {
   pluginToolsRegistry,
@@ -554,6 +539,17 @@ export {
   type VisitorConsentRule,
   visitorConsentGranted,
 } from "./visitor-consent.js";
+// Epic #1893 — after-write work of a visitor's write (the gateway's mails).
+export {
+  registerVisitorWriteHook,
+  runVisitorWriteHooks,
+  unregisterVisitorWriteHook,
+  type VisitorInsertedRow,
+  type VisitorWriteEvent,
+  type VisitorWriteHook,
+  type VisitorWriteHookFailure,
+  visitorWriteHookNames,
+} from "./visitor-write-hooks.js";
 export {
   collectPluginWriteHints,
   type PluginWriteHintsResult,

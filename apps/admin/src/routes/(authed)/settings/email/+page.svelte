@@ -2,6 +2,7 @@
   // SPDX-License-Identifier: MPL-2.0
   import { Mail } from "lucide-svelte";
   import { enhance } from "$app/forms";
+  import GatewayMailCard from "#lib/components/GatewayMailCard.svelte";
   import { Button } from "#lib/components/ui/button/index.js";
   import {
     Card,
@@ -140,11 +141,12 @@
 
   <Card>
     <CardHeader>
-      <CardTitle>Visitor mail caps</CardTitle>
+      <CardTitle>Mail caps</CardTitle>
       <CardDescription>
-        How many sign-up confirmations, password resets and newsletter opt-ins the site sends.
-        Mails over a cap are dropped, which protects your mail quota and your domain's sending
-        reputation from abuse.
+        How many mails the admin sends: newsletter campaigns, your team's notices and test mails.
+        Mails over a cap are not sent, which protects your mail quota and your domain's sending
+        reputation. Mails to visitors (sign-up confirmations, password resets, opt-ins) have the
+        gateway's own limits below.
       </CardDescription>
     </CardHeader>
     <CardContent>
@@ -154,12 +156,8 @@
           <Input name="perRecipientPerDay" type="number" min="1" max="100" required value={data.mailCaps.perRecipientPerDay} />
         </label>
         <label class="grid gap-1 text-sm">
-          <span>Live site, per hour</span>
+          <span>Per hour, all recipients together</span>
           <Input name="livePerHour" type="number" min="1" max="100000" required value={data.mailCaps.livePerHour} />
-        </label>
-        <label class="grid gap-1 text-sm">
-          <span>Staging site, per hour (team members only)</span>
-          <Input name="stagingPerHour" type="number" min="1" max="10000" required value={data.mailCaps.stagingPerHour} />
         </label>
         <div>
           <Button type="submit" variant="secondary">Save caps</Button>
@@ -167,6 +165,8 @@
       </form>
     </CardContent>
   </Card>
+
+  <GatewayMailCard settings={data.gatewayMail} health={data.gatewayMailHealth} />
 
   {#if data.config.transport === "resend"}
     <Card>

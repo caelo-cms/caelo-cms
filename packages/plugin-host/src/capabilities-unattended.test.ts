@@ -3,10 +3,10 @@
 /**
  * #1729 decision Q1 A — what a runtime-installed plugin's context holds in a
  * call that acts for nobody (a worker run, `onActivate`, a journal batch on
- * main, a content-feed call, a batch): private storage on main, as the plugin
- * actor, when the Owner granted it for the running artifact, and nothing
- * else. Render and visitor calls stay without author handles, and the
- * gateway gets the read-only visitor projection only. No database:
+ * main, a content-feed call, a batch): its own tables on main, as the plugin
+ * actor (they need no grant, epic #1893), and nothing else. Render and
+ * visitor calls stay without author handles, and the gateway gets the
+ * outside twins and the read-only released rows only. No database:
  * building the handles touches none.
  */
 
@@ -15,6 +15,7 @@ import type { PluginContextTier1, PluginDefinition, PluginInvocation } from "@ca
 import { OperationRegistry } from "@caelo-cms/query-api";
 import { makePluginContext } from "./capabilities.js";
 import type { LoadedPlugin, PluginHostInfra } from "./dispatch.js";
+import type { PublicRunContext } from "./public-run-context.js";
 
 const ADMIN_INFRA = {
   adapter: { hasAdminDatabase: true } as never,
@@ -44,8 +45,14 @@ function external(capabilities: string[], extra: Record<string, unknown> = {}): 
       slug: "unattended-probe",
       version: "1.0.0",
       tier: 2,
-      schema: {},
-      adminSchema: { notes: { body: "text" } },
+      manifestFormat: 2,
+      tables: {
+        notes: {
+          description: "Notes.",
+          columns: { body: "text" },
+          direction: { adminOnly: { draft: true } },
+        },
+      },
       operations: {},
       ...extra,
     } as unknown as PluginDefinition,
@@ -76,7 +83,7 @@ describe("#1729 Q1 A — unattended calls of a runtime-installed plugin", () => 
       { origin: "feed", feed: "stage", actorId, stageRunId: actorId },
       { origin: "batch", actorId, batchRunId: actorId },
     ] as PluginInvocation[]) {
-      const ctx = await ctxFor(external(["cms_admin_schema"]), invocation);
+      const ctx = await ctxFor(external([]), invocation);
       expect({ origin: invocation.origin, storage: Boolean(ctx.adminQuery) }).toEqual({
         origin: invocation.origin,
         storage: true,
@@ -88,35 +95,44 @@ describe("#1729 Q1 A — unattended calls of a runtime-installed plugin", () => 
     }
   });
 
-  it("without the receipt there is no storage, on any origin", async () => {
-    expect((await ctxFor(external([]), { origin: "worker", actorId })).adminQuery).toBeUndefined();
-    expect((await ctxFor(external([]), { origin: "render", actorId })).adminQuery).toBeUndefined();
+  it("holds its own tables without a grant, and no other author handle", async () => {
+    for (const origin of ["worker", "render"] as const) {
+      const ctx = await ctxFor(external([]), { origin, actorId });
+      expect(ctx.adminQuery).toBeDefined();
+      expect(ctx.cms).toBeUndefined();
+    }
   });
 
   it("a render point reads private storage and cannot write it (#1729)", async () => {
-    const render = await ctxFor(external(["cms_admin_schema"]), { origin: "render", actorId });
+    const render = await ctxFor(external([]), { origin: "render", actorId });
     expect(render.adminQuery).toBeDefined();
     await expect(
       render.adminQuery?.insert("notes", { body: "x" }) as Promise<unknown>,
     ).rejects.toThrow("cannot write from a render call");
   });
 
-  it("the gateway gets the read-only visitor projection, only when one is declared", async () => {
-    const projected = await ctxFor(
-      external(["cms_admin_schema"], { visitorProjection: { notes: ["body"] } }),
+  it("the gateway gets the outside twins, and the read-only released rows only when a table is released", async () => {
+    const released = await ctxFor(
+      external([], {
+        tables: {
+          notes: {
+            description: "Notes visitors read.",
+            columns: { body: "text" },
+            direction: { publish: { when: "release", columns: ["body"] } },
+          },
+        },
+      }),
       { origin: "system", actorId },
       GATEWAY_INFRA,
     );
-    expect(projected.adminQuery).toBeDefined();
+    expect(released.adminQuery).toBeDefined();
+    expect((released as PublicRunContext).query).toBeDefined();
     await expect(
-      projected.adminQuery?.insert("notes", { body: "x" }) as Promise<unknown>,
+      released.adminQuery?.insert("notes", { body: "x" }) as Promise<unknown>,
     ).rejects.toThrow("the public side cannot write private storage");
-    const without = await ctxFor(
-      external(["cms_admin_schema"]),
-      { origin: "system", actorId },
-      GATEWAY_INFRA,
-    );
+    const without = await ctxFor(external([]), { origin: "system", actorId }, GATEWAY_INFRA);
     expect(without.adminQuery).toBeUndefined();
+    expect((without as PublicRunContext).query).toBeDefined();
   });
 });
 
@@ -125,7 +141,7 @@ describe("#1729 — the cms_admin and change_journal brokers in a runtime-instal
 
   it("a journal batch on a chat's branch acts unattended on that branch: storage and core calls", async () => {
     const ctx = await ctxFor(
-      external(["cms_admin_schema", "cms_admin"]),
+      external(["cms_admin"]),
       { origin: "chat", actorId, chatBranchId: branch },
       ADMIN_INFRA,
       "journal",
@@ -134,7 +150,7 @@ describe("#1729 — the cms_admin and change_journal brokers in a runtime-instal
     expect(ctx.cms).toBeDefined();
     expect(ctx.invocation.chatBranchId).toBe(branch);
     // Without the journal kind the same chat call (no person behind it) gets neither.
-    const plain = await ctxFor(external(["cms_admin_schema", "cms_admin"]), {
+    const plain = await ctxFor(external(["cms_admin"]), {
       origin: "chat",
       actorId,
       chatBranchId: branch,
@@ -144,7 +160,7 @@ describe("#1729 — the cms_admin and change_journal brokers in a runtime-instal
   });
 
   it("a render gets core reads through ctx.cms and refuses its writes, and no other author handle", async () => {
-    const ctx = await ctxFor(external(["cms_admin_schema", "cms_admin", "private_files"]), {
+    const ctx = await ctxFor(external(["cms_admin", "private_files"]), {
       origin: "render",
       actorId,
     });
@@ -157,23 +173,10 @@ describe("#1729 — the cms_admin and change_journal brokers in a runtime-instal
     );
   });
 
-  it("refuses public-table writes from journal batches and rebuilds, for every plugin (Q12)", async () => {
-    const withPublic = external(["cms_admin_schema"], { schema: { pub: { body: "text" } } });
-    for (const kind of ["journal", "rebuild"] as const) {
-      const ctx = await ctxFor(withPublic, { origin: "system", actorId }, ADMIN_INFRA, kind);
-      await expect(ctx.query.insert("pub", { body: "x" }) as Promise<unknown>).rejects.toThrow(
-        "cannot write its public tables from a change-journal",
-      );
+  it("holds no outside-twin handle on the admin side, for any call (epic #1893)", async () => {
+    for (const kind of ["journal", "rebuild", undefined] as const) {
+      const ctx = await ctxFor(external([]), { origin: "system", actorId }, ADMIN_INFRA, kind);
+      expect("query" in ctx).toBe(false);
     }
-    const shipped: LoadedPlugin = {
-      ...withPublic,
-      provenance: "release-signed",
-      externalApproval: undefined,
-      definition: { ...withPublic.definition, tier: 1 } as unknown as PluginDefinition,
-    } as LoadedPlugin;
-    const ctx = await ctxFor(shipped, { origin: "system", actorId }, ADMIN_INFRA, "journal");
-    await expect(ctx.query.insert("pub", { body: "x" }) as Promise<unknown>).rejects.toThrow(
-      "cannot write its public tables from a change-journal batch",
-    );
   });
 });

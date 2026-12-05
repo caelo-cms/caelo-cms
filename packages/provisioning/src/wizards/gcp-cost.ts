@@ -363,7 +363,7 @@ export function estimateGcpCost(inputs: CostEstimateInputs): {
     {
       name: "Secret Manager (runtime secrets)",
       monthlyUsd: secretManagerMonthlyUsd(RUNTIME_SECRETS.length),
-      notes: `${RUNTIME_SECRETS.length} secrets, one active version each: 6 free, then $${SECRET_VERSION_USD} each (the database logins of the admin and both gateways, the Google sign-in client, the remote-MCP seal key, the staging gate key and three internal keys; the staging database shares the Cloud SQL instance at no extra cost)`,
+      notes: `${RUNTIME_SECRETS.length} secrets, one active version each: 6 free, then $${SECRET_VERSION_USD} each (the database logins of the admin and both gateways, the Google sign-in client, the remote-MCP seal key, the staging gate key, three internal keys, and the visitor AI's (#1654) and the gateways' mail keys (#1896), one per environment each; the staging database shares the Cloud SQL instance at no extra cost)`,
     },
     {
       name: "Install state (ops bucket + Cloud KMS key)",

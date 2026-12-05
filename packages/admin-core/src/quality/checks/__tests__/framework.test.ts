@@ -85,6 +85,7 @@ describe("CheckRegistry", () => {
       },
       references: { issues: async () => ({ issues: [], truncated: false }) },
       render: { failures: async () => ({ failures: [], total: 0 }) },
+      moduleContract: { copies: async () => ({ copies: [], more: false }) },
     });
     expect(r.list().map((e) => [e.id, e.kind])).toEqual([
       [LIGHTHOUSE_CHECK_ID, "lighthouse"],
@@ -94,6 +95,7 @@ describe("CheckRegistry", () => {
       ["security-headers", "findings"],
       ["render", "findings"],
       ["structured-data", "findings"],
+      ["plugin-module-contract", "findings"],
       ["layout", "rendered"],
     ]);
     expect(r.findingChecks().map((e) => [e.id, e.scope, e.source])).toEqual([
@@ -103,6 +105,7 @@ describe("CheckRegistry", () => {
       ["security-headers", "site", { kind: "core" }],
       ["render", "site", { kind: "core" }],
       ["structured-data", "site", { kind: "core" }],
+      ["plugin-module-contract", "site", { kind: "core" }],
     ]);
     expect(r.lighthouse()?.id).toBe("lighthouse");
   });

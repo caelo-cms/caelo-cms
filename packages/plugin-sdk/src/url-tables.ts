@@ -29,8 +29,7 @@
  */
 
 import { z } from "zod";
-import type { PluginIndexes } from "./indexes.js";
-import { normalizePluginIndexes } from "./indexes.js";
+import { normalizeTableIndexes, type PluginTables } from "./tables.js";
 
 const ident = z.string().regex(/^[a-z_][a-z0-9_]*$/);
 
@@ -90,7 +89,7 @@ export function externalUrlSlotRefusal(slot: string, declaresTables: boolean): s
   if ((EXTERNAL_URL_SLOTS as readonly string[]).includes(slot)) {
     return declaresTables
       ? null
-      : `URL slot "${slot}" of a runtime-installed plugin is data the host reads, not code: declare \`urlTables\` (a \`pages\` table with page_id and a value, a \`values\` table with the value's ${slot === "host" ? "hostColumn" : "segmentColumn"}) in adminSchema.`;
+      : `URL slot "${slot}" of a runtime-installed plugin is data the host reads, not code: declare \`urlTables\` (a \`pages\` table with page_id and a value, a \`values\` table with the value's ${slot === "host" ? "hostColumn" : "segmentColumn"}) in \`tables\`, each with direction { adminOnly: { draft: true } }.`;
   }
   return `URL slot "${slot}" is not available to runtime-installed plugins: it maps every page's slug through code, and no plugin code runs while core composes addresses (#1729). Runtime-installed plugins may claim ${EXTERNAL_URL_SLOTS.join(" and ")}, declared as tables (\`urlTables\`). Remove "${slot}" from \`urlContributions\`.`;
 }
@@ -98,7 +97,7 @@ export function externalUrlSlotRefusal(slot: string, declaresTables: boolean): s
 /**
  * What is wrong with a plugin's `urlTables` against its own declarations,
  * as messages naming the fix: the tables and columns must exist in
- * `adminSchema` with the right types, `urlContributions` must claim
+ * `tables` with the right types, `urlContributions` must claim
  * exactly the slots the tables fill, and the reads the host makes must
  * have an index each (a page's row by `page_id`, the pages of a value by
  * its value column). Empty when the declaration is sound.
@@ -106,23 +105,21 @@ export function externalUrlSlotRefusal(slot: string, declaresTables: boolean): s
 export function urlTablesProblems(m: {
   readonly urlTables?: PluginUrlTables;
   readonly urlContributions?: ReadonlyArray<{ readonly slot: string }>;
-  readonly adminSchema?: Readonly<Record<string, Readonly<Record<string, string>>>>;
-  readonly indexes?: PluginIndexes;
+  readonly tables: PluginTables;
 }): string[] {
   const t = m.urlTables;
   if (!t) return [];
   const problems: string[] = [];
-  const admin = m.adminSchema ?? {};
   const column = (table: string, col: string, types: readonly string[], role: string) => {
-    const cols = admin[table];
+    const cols = m.tables[table]?.columns;
     if (!cols) {
-      problems.push(`urlTables: table "${table}" (${role}) is not declared in adminSchema`);
+      problems.push(`urlTables: table "${table}" (${role}) is not declared in tables`);
       return;
     }
     const declared = cols[col];
-    if (declared === undefined || !types.includes(declared))
+    if (typeof declared !== "string" || !types.includes(declared))
       problems.push(
-        `urlTables: ${table}.${col} (${role}) must be declared as ${types.map((x) => `"${x}"`).join(" or ")} in adminSchema (it is ${declared === undefined ? "missing" : `"${declared}"`})`,
+        `urlTables: ${table}.${col} (${role}) must be declared as ${types.map((x) => `"${x}"`).join(" or ")} in tables (it is ${declared === undefined ? "missing" : JSON.stringify(declared)})`,
       );
   };
   const text = ["text", "string"] as const;
@@ -135,12 +132,14 @@ export function urlTablesProblems(m: {
   if (t.pages.table === t.values.table)
     problems.push("urlTables: pages and values must be two tables");
   const leads = new Set(
-    normalizePluginIndexes(m.indexes?.adminSchema?.[t.pages.table]).map((i) => i.columns[0]),
+    normalizeTableIndexes(m.tables[t.pages.table]?.indexes)
+      .filter((i) => !i.outside)
+      .map((i) => i.columns[0]),
   );
   for (const col of ["page_id", t.pages.valueColumn]) {
     if (!leads.has(col))
       problems.push(
-        `urlTables: the host reads ${t.pages.table} by ${col}; declare an index that starts with it — indexes: { adminSchema: { ${t.pages.table}: [["${col}"]] } }`,
+        `urlTables: the host reads ${t.pages.table} by ${col}; declare an index that starts with it — tables.${t.pages.table}.indexes: [["${col}"]]`,
       );
   }
   const claimed = [...new Set((m.urlContributions ?? []).map((c) => c.slot))].sort();

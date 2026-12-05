@@ -66,6 +66,8 @@ export const auditSourceRequestSchema = z.discriminatedUnion("name", [
   z
     .object({ name: z.literal("referenceIssues"), limit: z.number().int().min(1).max(1000) })
     .strict(),
+  // Epic #1893 — the copies of plugin module templates, with their plugins' answers.
+  z.object({ name: z.literal("moduleContract") }).strict(),
 ]);
 
 export type AuditSourceRequest = z.infer<typeof auditSourceRequestSchema>;

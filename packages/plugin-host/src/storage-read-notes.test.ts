@@ -28,7 +28,7 @@ function plugin(): LoadedPlugin {
     externalApproval: {
       artifactDigest: "d".repeat(64),
       grantIds: ["1"],
-      capabilities: ["cms_admin_schema"] as never,
+      capabilities: [],
       systemActorId: "00000000-0000-0000-0000-00000000ffff",
       cmsOperations: null,
     },
@@ -36,8 +36,16 @@ function plugin(): LoadedPlugin {
       slug: "read-probe",
       version: "1.0.0",
       tier: 2,
-      schema: { votes: { page: "string" } },
-      adminSchema: { categories: { name: "string" } },
+      manifestFormat: 2,
+      // Epic #1893 — its own tables need no grant; visitor tables are read
+      // in the admin like every other (no public read on a render).
+      tables: {
+        categories: {
+          description: "Categories.",
+          columns: { name: "string" },
+          direction: { adminOnly: { draft: true } },
+        },
+      },
       operations: {},
     } as unknown as PluginDefinition,
   };
@@ -91,7 +99,6 @@ describe("review of #1927 — plugin storage reads in a build's render calls", (
         (ctx) => (ctx.adminQuery as unknown as Bulk).distinct("categories", "name"),
         "categories",
       ],
-      ["public list", (ctx) => ctx.query.list("votes", {}), "public:votes"],
     ];
     for (const [method, call, table] of calls) {
       const reads = new PluginRenderReads();

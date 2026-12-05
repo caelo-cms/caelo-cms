@@ -74,12 +74,16 @@ const plugin = definePlugin({
   slug: SLUG,
   version: "0.1.0",
   tier: 1,
-  schema: {},
-  // `created_at` for the since/before reads (#1843).
-  adminSchema: { notes: { label: "string", created_at: "timestamp" } },
-  // #1292 — the reads below order and filter by label.
-  indexes: { adminSchema: { notes: [["label"]] } },
-  requestedCapabilities: ["cms_admin_schema", "cms_admin", "list_sources"],
+  manifestFormat: 2,
+  tables: {
+    notes: {
+      description: "notes.",
+      columns: { label: "string" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["label"]],
+    },
+  },
+  requestedCapabilities: ["cms_admin", "list_sources"],
   listSources: [
     {
       name: "pbs_notes",
@@ -322,7 +326,8 @@ describe("branch-aware plugin storage", () => {
     const PAGE = "00000000-0000-4000-8000-0000000000aa";
     const listed = async (chatBranchId: string | null) =>
       (
-        (await resolveListSources([PAGE], { chatBranchId }, "directory")).get(PAGE)?.pbs_notes ?? []
+        (await resolveListSources([PAGE], { chatBranchId }, "directory", "skip")).get(PAGE)
+          ?.pbs_notes ?? []
       ).map((i) => pluginValueOf(i.values.label)?.value ?? i.values.label);
     expect(await listed(a.chatBranchId)).toEqual(["a-new", "seed-a"]);
     expect(await listed(MAIN_RENDER.chatBranchId)).toEqual(["seed"]);

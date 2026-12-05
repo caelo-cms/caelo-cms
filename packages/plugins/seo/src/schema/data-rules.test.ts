@@ -46,6 +46,7 @@ function facts(
         moduleId: null,
         listItem: null,
         pluginSlug: null,
+        pluginSource: null,
       },
     ],
     socialMeta: [],
@@ -61,6 +62,7 @@ const heading = (text: string) => ({
   moduleId: null,
   listItem: null,
   pluginSlug: null,
+  pluginSource: null,
 });
 
 const blog: SchemaMapping = {
@@ -116,7 +118,13 @@ describe("article rules", () => {
     expect(rules(f, blog)).toEqual([]);
   });
   it("finds a name markup split into runs, punctuation where the split put it (second review #1)", () => {
-    const run = (text: string) => ({ text, moduleId: null, listItem: null, pluginSlug: null });
+    const run = (text: string) => ({
+      text,
+      moduleId: null,
+      listItem: null,
+      pluginSlug: null,
+      pluginSource: null,
+    });
     const person = (name: string, texts: string[]) =>
       facts("/team/ana", [{ "@type": "Person", "@id": `${URL_}/team/ana#person`, name }], {
         texts: texts.map(run) as never,
@@ -264,6 +272,7 @@ describe("person and overview rules", () => {
           moduleId: "m",
           listItem: null,
           pluginSlug: null,
+          pluginSource: null,
         },
       ],
     } as unknown as PluginAuditPageFacts;

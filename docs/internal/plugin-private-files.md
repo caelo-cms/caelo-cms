@@ -2,7 +2,7 @@
 
 `private_files` grants an authenticated author workflow access to immutable,
 plugin-scoped files. External packages need a separate Owner receipt bound to
-that exact artifact, just like `cms_admin_schema`. The same SDK handle is
+that exact artifact. The same SDK handle is
 available to release-signed plugins with the declaration and an authenticated
 author context. Visitors and static rendering never receive it.
 

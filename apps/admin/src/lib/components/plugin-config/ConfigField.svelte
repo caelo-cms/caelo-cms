@@ -3,7 +3,8 @@
 
   /**
    * Epic #1644 (#1645) — one field of a plugin's generated settings form,
-   * rendered from its declaration. A map is a small table of key and value.
+   * rendered from its declaration. A map is a small table of key and value;
+   * an `emails` list is one address per line (epic #1893).
    */
 
   import { EMBEDDING_MODELS } from "@caelo-cms/shared";
@@ -56,6 +57,14 @@
   const selectedModel = $derived(
     spec.type === "catalogModel" ? EMBEDDING_MODELS.find((m) => m.id === value) : undefined,
   );
+
+  /** One address per line; blank lines dropped. The server checks each address. */
+  function emailsFromInput(raw: string): string[] {
+    return raw
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "");
+  }
 
   function setMapKey(key: string, v: unknown): void {
     onchange({ ...mapValue, [key]: v });
@@ -134,6 +143,9 @@
       {#each EMBEDDING_MODELS as m (m.id)}<option value={m.id}>{m.label}</option>{/each}
     </Select>
     {#if selectedModel}<p class="text-muted-foreground text-xs">{selectedModel.description} {selectedModel.licence}.</p>{/if}
+  {:else if spec.type === "emails"}
+    <Textarea id={id} rows={3} placeholder="team@example.org" value={(Array.isArray(value) ? value : []).join("\n")} oninput={(e) => onchange(emailsFromInput((e.currentTarget as HTMLTextAreaElement).value))} />
+    <p class="text-muted-foreground text-xs">One address per line.</p>
   {:else if spec.type === "pageRef"}
     <PageRefPicker {id} {label} value={(value as string | null) ?? null} onchange={(v) => onchange(v)} />
   {:else}

@@ -144,7 +144,7 @@ describe("#1659 — one stored translation per key", () => {
     });
     const rows = [variant("a"), variant("b")];
     const deps = {
-      q: indexCheckedQuery(plugin, "adminSchema", {
+      q: indexCheckedQuery(plugin, "tables", {
         list: async () => rows.map((r) => ({ ...r })),
         update: async (_t: string, id: string, patch: Record<string, unknown>) => {
           const row = rows.find((r) => r.id === id);

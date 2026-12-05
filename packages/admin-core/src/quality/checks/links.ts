@@ -57,6 +57,7 @@ import {
   indexRedirects,
   isUnpublishedMediaUrl,
   type LinkKind,
+  type LinkRegion,
   pathKey,
   type RedirectHop,
   type RedirectRow,
@@ -70,6 +71,7 @@ import {
   type LinkLayout,
   type LinkModule,
   type OriginContext,
+  pluginRowsOf,
 } from "./links-fix.js";
 import { MAX_FINDINGS_PER_CALL } from "./runner.js";
 
@@ -117,7 +119,7 @@ export interface ReportedDraftLink {
   readonly targetPath: string;
   /** Pages the link renders on; empty = every page (site-wide chrome). */
   readonly pageIds: readonly string[];
-  /** What renders it, matched against the rendered link's module / plugin stamp. */
+  /** What renders it, matched against the rendered link's module and page-data region. */
   readonly origin: ReportedDraftLinkOrigin;
 }
 
@@ -172,7 +174,7 @@ export function linkFacts(page: StagedPage): LinkFacts {
       l.kind,
       l.navigational,
       l.moduleId,
-      l.pluginSlug,
+      l.region,
       l.listItem,
     ]);
     const i = at.get(key);
@@ -196,7 +198,7 @@ interface Occurrence {
   readonly kind: LinkKind;
   readonly navigational: boolean;
   readonly moduleId: string | null;
-  readonly pluginSlug: string | null;
+  readonly region: LinkRegion | null;
   readonly listItem: string | null;
   readonly target: SameSiteUrl;
 }
@@ -366,10 +368,10 @@ export class LinkWalk {
           target = this.#resolve(link.raw, base);
         }
         if (target === null) continue;
-        // #1600 — the render check reports it, with the URL to write instead;
-        // baked plugin output joins the page after the media pass.
-        if (link.pluginSlug === null && isUnpublishedMediaUrl(link.raw, target.requestPath))
-          continue;
+        // #1600 — the render check reports it, with the URL to write instead.
+        // The media pass reads the composed page, page-data regions included;
+        // the plugin client assets the build adds after it are no media.
+        if (isUnpublishedMediaUrl(link.raw, target.requestPath)) continue;
         visit(link, page, target);
       }
     }
@@ -510,7 +512,7 @@ function linkProblems(
     if (
       ruleId === "links/broken-internal" &&
       r?.kind === "missing" &&
-      (reportedByPath.get(pathKey(r.path)) ?? []).some((d) => reportedHere(d, o))
+      (reportedByPath.get(pathKey(r.path)) ?? []).some((d) => reportedHere(d, o, ctx))
     ) {
       return;
     }
@@ -524,17 +526,18 @@ function linkProblems(
 }
 
 /** True when the rendered link `o` is the stored draft link `d` renders. */
-function reportedHere(d: ReportedDraftLink, o: Occurrence): boolean {
+function reportedHere(d: ReportedDraftLink, o: Occurrence, ctx: OriginContext): boolean {
   if (d.pageIds.length > 0 && !d.pageIds.includes(o.page.pageId)) return false;
+  const rows = pluginRowsOf(o, ctx);
   switch (d.origin.kind) {
     case "plugin":
-      return o.pluginSlug === d.origin.pluginSlug;
+      return rows?.slug === d.origin.pluginSlug;
     case "module":
-      return o.pluginSlug === null && o.moduleId === d.origin.moduleId;
+      return rows === null && o.moduleId === d.origin.moduleId;
     case "chrome":
-      return o.pluginSlug === null && o.moduleId === null;
+      return rows === null && o.moduleId === null;
     case "list-data":
-      return o.pluginSlug === null && o.moduleId !== null;
+      return rows === null && o.moduleId !== null;
   }
 }
 

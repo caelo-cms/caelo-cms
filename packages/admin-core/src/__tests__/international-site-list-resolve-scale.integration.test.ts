@@ -533,10 +533,10 @@ async function seedGroups(groups: number): Promise<void> {
     await tx.unsafe(
       `WITH pairs(en, de, g) AS (VALUES ${values})
        INSERT INTO plugin_international_site.page_variants
-         (group_id, page_id, locale_code, translation_status, created_at)
-       SELECT g, en::uuid, 'en', 'source', now() - interval '1 second' FROM pairs
+         (group_id, page_id, locale_code, translation_status, label, created_at)
+       SELECT g, en::uuid, 'en', 'source', 'English', now() - interval '1 second' FROM pairs
        UNION ALL
-       SELECT g, de::uuid, 'de', 'up_to_date', now() FROM pairs`,
+       SELECT g, de::uuid, 'de', 'up_to_date', 'Deutsch', now() FROM pairs`,
     );
   });
 }

@@ -33,11 +33,16 @@
  *   Orphaned rows whose removal a production build made live are collected
  *   once per such build: their targets come through `needs`.
  *
+ * - **Switcher labels** (epic #1893). A version that reaches main with
+ *   another name than its language's (made on a branch while a rename was
+ *   pending elsewhere) is relabelled; a pass's last call relabels every
+ *   version (./variant-labels.ts).
+ *
  * A change of the site's languages or a removed language version reaches
  * every target: the answer asks for a full pass of the draft, which walks
  * every page, instance and list on main (a list or page type change starts
- * one by itself). The pass's last call re-checks the layout chrome and the
- * plugin texts.
+ * one by itself). The pass's last call re-checks the layout chrome, the
+ * plugin texts and the switcher labels.
  */
 
 import type {
@@ -76,6 +81,8 @@ import {
   pageSourceOfDraft,
   propertiesStillCopies,
 } from "./page-translation.js";
+import { listAll } from "./store-reads.js";
+import { type LabelledRow, relabelRows } from "./variant-labels.js";
 
 /**
  * #1267 — prefix of a `source_hash` the backfill of releases before #1843
@@ -149,6 +156,11 @@ export async function judgeDraftChanges(
     )
   )
     return { requestFullPass: true };
+  // A version that reached main with an older language name.
+  const changedVariants = args.ownRowChanges.flatMap((c) =>
+    c.table === "page_variants" && c.row !== null ? [c.row as unknown as LabelledRow] : [],
+  );
+  if (changedVariants.length > 0) await relabelRows(q, run.list.locales, changedVariants);
   if (args.more) {
     // The second half of a collection: the targets the first half named.
     if (run.liveAt !== null)
@@ -166,6 +178,11 @@ export async function judgeDraftChanges(
   if (args.final) {
     // A pass's end: what no chunk carries.
     await markChromeStale(q, layoutChromeTargets(args.run.layoutPlacements ?? []));
+    await relabelRows(
+      q,
+      run.list.locales,
+      (await listAll(q, "page_variants")) as unknown as LabelledRow[],
+    );
     await reconcileListTranslations(
       run.list,
       run.liveAt,

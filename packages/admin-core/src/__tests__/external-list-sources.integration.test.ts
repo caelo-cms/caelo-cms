@@ -50,8 +50,14 @@ const manifest = {
   slug: SLUG,
   version: "1.0.0",
   tier: 2,
-  schema: {},
-  adminSchema: { items: { label: "text", body: "text", href: "text" } },
+  manifestFormat: 2,
+  tables: {
+    items: {
+      description: "items.",
+      columns: { label: "text", body: "text", href: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
   operations: ["entries"],
   hasOnActivate: true,
   listSources: [
@@ -70,10 +76,9 @@ const manifest = {
       },
     },
   ],
-  requestedCapabilities: ["list_sources", "cms_admin_schema"],
+  requestedCapabilities: ["list_sources"],
   capabilityReasons: {
     list_sources: "Offer the stored items to modules",
-    cms_admin_schema: "Keep the items private",
   },
 };
 const source = `export default {slug:"${SLUG}",version:"1.0.0",tier:2,
@@ -268,7 +273,7 @@ it("a build asks about many pages in chunks below the wire line", async () => {
     (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
   );
   const started = performance.now();
-  const resolved = await resolveListSources(ids, MAIN_RENDER, "directory");
+  const resolved = await resolveListSources(ids, MAIN_RENDER, "directory", "skip");
   const ms = performance.now() - started;
   expect(resolved.size).toBe(ids.length);
   expect(resolved.get(ids[29_999] as string)?.probe_items).toHaveLength(2);

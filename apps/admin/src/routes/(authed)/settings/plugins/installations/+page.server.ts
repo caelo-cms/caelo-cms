@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import {
-  activateApprovedExternalPlugin,
-  pluginManifest,
-  removedDeclarationsOf,
-  runsWithoutReason,
-  withoutRemovedDeclarations,
-} from "@caelo-cms/plugin-host";
+import { activateApprovedExternalPlugin, storedManifestOf } from "@caelo-cms/plugin-host";
 import {
   adminPanelOperations,
   externalCapabilityRefusal,
   externalDeclarationRefusals,
   externalUrlSlotRefusal,
+  type PluginMailDecl,
 } from "@caelo-cms/plugin-sdk";
 import {
   describePluginOperations,
@@ -49,11 +44,23 @@ export const load: PageServerLoad = async ({ locals }) => {
   ).installations;
   return {
     installations: rows.map((row) => {
-      // #1845 — a version approved before #1843 may still declare a field
-      // it removed: the page shows it all the same, and says so.
-      const manifest = pluginManifest.parse(withoutRemovedDeclarations(row.manifest));
-      const removed = removedDeclarationsOf(row.manifest);
+      // Epic #1893 — an artifact staged before this release may be of
+      // manifest format 1: shown as refused with the rebuild, so one old
+      // package does not take the whole page down.
+      const stored = storedManifestOf(row.manifest);
+      if (!stored.ok)
+        return {
+          kind: "refused" as const,
+          id: row.id,
+          slug: row.slug,
+          status: row.status,
+          currentStatus: row.currentStatus,
+          artifactDigest: row.artifactDigest,
+          refusal: stored.refusal,
+        };
+      const manifest = stored.manifest;
       return {
+        kind: "reviewable" as const,
         ...row,
         manifest,
         // #1729 — requested access no runtime-installed plugin can be granted
@@ -65,12 +72,6 @@ export const load: PageServerLoad = async ({ locals }) => {
           ),
           // #1737 — a declaration no runtime-installed plugin can make yet.
           ...externalDeclarationRefusals(manifest),
-          // #1845 — a running version runs without them; another is refused.
-          removed.length > 0
-            ? row.status === "active"
-              ? `Runs without part of this version: ${runsWithoutReason(removed)}`
-              : `This version declares ${removed.join(" and ")}, which Caelo removed (#1843): it cannot be approved. Submit a version on the content feed.`
-            : null,
           // A URL slot no runtime-installed plugin can claim (Q7 A).
           ...(manifest.urlContributions ?? []).map((claim) =>
             externalUrlSlotRefusal(claim.slot, manifest.urlTables !== undefined),
@@ -105,13 +106,17 @@ export const load: PageServerLoad = async ({ locals }) => {
         // #1729 (Q8 A) — the daily AI spending the Owner approves with this
         // exact package, in dollars; the ledger holds the plugin to it.
         aiDailyCapUsd: dollars(manifest.capabilityConstraints?.ai_provider?.maxDailyCostMicrocents),
-        // #1729 — every mail the plugin can send, as its recipient reads it.
-        mails: Object.entries(manifest.mailTemplates ?? {}).map(([name, t]) => ({
+        // #1735 — every mail the plugin can send, as its recipient reads it,
+        // with who gets it.
+        mails: Object.entries(manifest.mails ?? {}).map(([name, m]) => ({
           name,
-          subject: t.subject,
-          body: t.body,
-          linkLabel: t.link?.label ?? null,
+          to: mailRecipientLabel(m.to),
+          subject: m.template.subject,
+          body: m.template.text,
+          linkLabel: typeof m.link === "object" ? m.link.label : null,
         })),
+        // #1735 — how many declared mails it may send in any 24 hours.
+        mailDailyCap: manifest.capabilityConstraints?.email?.maxDailySends ?? null,
         // The editor toolbar items, with the text their "ask the AI"
         // buttons put into the chat composer.
         toolbarItems: (manifest.editorToolbar ?? []).map((item) => ({
@@ -125,6 +130,12 @@ export const load: PageServerLoad = async ({ locals }) => {
     }),
   };
 };
+/** Who a declared mail goes to, in the Owner's words. */
+function mailRecipientLabel(to: PluginMailDecl["to"]): string {
+  if ("team" in to) return "your team (the addresses you set)";
+  if ("recipient" in to) return "each person on a list the plugin keeps";
+  return "the visitor, at the address they gave";
+}
 /** Microcents as dollars; below a cent with four decimals, so a small cap does not read "$0.00". */
 function dollars(microcents: number | undefined): string | null {
   if (microcents === undefined) return null;

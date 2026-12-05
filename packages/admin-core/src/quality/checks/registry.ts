@@ -18,10 +18,12 @@
  * assets, redirect chains and loops, orphan pages) and `references` (#724:
  * stored links to deleted, language-less or unpublished pages),
  * `security-headers` (#1454: what the build's CSP cannot allow),
- * `render` (#1604: content the staged build could not render) and
- * `structured-data` (#1753: the integrity of each page's JSON-LD graph) and
- * the rendered check `layout` (text cut off in its box, a page wider than
- * the screen, measured in the audit browser) — maintainer decision:
+ * `render` (#1604: content the staged build could not render),
+ * `structured-data` (#1753: the integrity of each page's JSON-LD graph),
+ * `plugin-module-contract` (epic #1893: copies of a plugin's module
+ * templates the running plugin version no longer fits) and the rendered
+ * check `layout` (text cut off in its box, a page wider than the screen,
+ * measured in the audit browser) — maintainer decision:
  * core topics like Lighthouse, not plugin add-ons. The rule about pages without a meta description
  * is enforced before the build by `deploy.trigger` (#730,
  * deploy/missing-seo.ts), so a staged build can never contain such a page.
@@ -35,6 +37,10 @@ import type { QualityCheck, RenderedCheck } from "./check.js";
 import { checkIdSchema } from "./findings.js";
 import { createLayoutCheck, LAYOUT_CHECK_ID } from "./layout.js";
 import { createLinksCheck, type LinkSources } from "./links.js";
+import {
+  createPluginModuleContractCheck,
+  type ModuleContractSources,
+} from "./plugin-module-contract.js";
 import { createReferencesCheck, type ReferenceSources } from "./references.js";
 import { createRenderCheck, type RenderSources } from "./render.js";
 import { createSecurityHeadersCheck } from "./security-headers.js";
@@ -195,6 +201,8 @@ export function createCoreCheckRegistry(options: {
   readonly links: LinkSources;
   readonly references: ReferenceSources;
   readonly render: RenderSources;
+  /** Epic #1893 — copies of plugin module templates made from an older plugin version. */
+  readonly moduleContract: ModuleContractSources;
 }): CheckRegistry {
   const registry = new CheckRegistry();
   registry.registerLighthouse(options.lighthouse ?? runAuditJob);
@@ -204,6 +212,7 @@ export function createCoreCheckRegistry(options: {
   registry.register(createSecurityHeadersCheck(), CORE);
   registry.register(createRenderCheck(options.render), CORE);
   registry.register(createStructuredDataCheck(), CORE);
+  registry.register(createPluginModuleContractCheck(options.moduleContract), CORE);
   registry.registerRendered(createLayoutCheck(options.structure), CORE);
   return registry;
 }

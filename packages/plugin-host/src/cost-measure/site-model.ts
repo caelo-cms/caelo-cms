@@ -146,6 +146,7 @@ function modelPage(
       contentInstanceId: instance.id,
       listItem: null,
       pluginSlug: null,
+      pluginSource: null,
       source: "text",
       heading: t === 0 ? 2 : null,
       anchor: null,
@@ -161,6 +162,7 @@ function modelPage(
       contentInstanceId: instance.id,
       zone: "page",
       pluginSlug: null,
+      pluginSource: null,
     })),
     outputHash: `h-${i}`,
   } as unknown as PageOutputFacts;
@@ -184,6 +186,7 @@ function modelPage(
       moduleId: instance.moduleId,
       listItem: null,
       pluginSlug: null,
+      pluginSource: null,
     })),
     texts: [
       {
@@ -191,6 +194,7 @@ function modelPage(
         moduleId: instance.moduleId,
         listItem: null,
         pluginSlug: null,
+        pluginSource: null,
         source: "text",
       },
     ],

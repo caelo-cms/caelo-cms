@@ -31,9 +31,15 @@ describe("pagesReachedBy (review of #1927: a bug only for a page no later change
     expect([...pagesReachedBy(["list:l", "lists:*"], pages)]).toEqual(["s"]);
   });
 
-  it("reaches every plugin region on any change, and every page on a change the record cannot follow", () => {
-    const pages = [page("r", ["page:r", "placeholder:p1"]), page("c", ["page:c"])];
-    expect([...pagesReachedBy(["module:x"], pages)]).toEqual(["r"]);
+  it("reaches a declared source's readers by the key a changed row holds, and every page on a change the record cannot follow", () => {
+    const pages = [
+      page("r", ["page:r", "pluginSource:p1/comments", "pluginSourceKey:p1/comments/page:r"]),
+      page("c", ["page:c"]),
+    ];
+    expect([...pagesReachedBy(["module:x"], pages)]).toEqual([]);
+    expect([...pagesReachedBy(["pluginSourceKey:p1/comments/page:r"], pages)]).toEqual(["r"]);
+    expect([...pagesReachedBy(["pluginSourceKey:p1/comments/page:c"], pages)]).toEqual([]);
+    expect([...pagesReachedBy(["pluginSource:p1/comments"], pages)]).toEqual(["r"]);
     expect([...pagesReachedBy(["full:a page type changed"], pages)].sort()).toEqual(["c", "r"]);
   });
 });

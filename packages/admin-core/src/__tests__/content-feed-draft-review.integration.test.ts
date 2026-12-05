@@ -68,7 +68,8 @@ function subscriber(
     slug,
     version: "1.0.0",
     tier: 1,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     requestedCapabilities: [
       "page_output",
       "change_journal",
@@ -100,10 +101,16 @@ const cleanupPlugin = definePlugin<PluginContextTier1>({
   slug: CLEANUP,
   version: "1.0.0",
   tier: 1,
-  schema: {},
-  adminSchema: { refs: { id: "uuid", module_id: "uuid" } },
-  indexes: { adminSchema: { refs: [["module_id"]] } },
-  requestedCapabilities: ["page_output", "change_journal", "cms_admin", "cms_admin_schema"],
+  manifestFormat: 2,
+  tables: {
+    refs: {
+      description: "refs.",
+      columns: { module_id: "uuid" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["module_id"]],
+    },
+  },
+  requestedCapabilities: ["page_output", "change_journal", "cms_admin"],
   contentFeed: {
     operation: "feed",
     subscriptions: [
@@ -135,7 +142,8 @@ const listsPlugin = definePlugin<PluginContextTier1>({
   slug: LISTS,
   version: "1.0.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["page_output", "change_journal", "cms_admin"],
   contentFeed: {
     operation: "feed",

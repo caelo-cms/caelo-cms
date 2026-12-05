@@ -169,29 +169,19 @@ function feedContext(
   const refuse = (what: string) => async () => {
     throw new FeedRuleBroken(what);
   };
-  const publicWrite = refuse(
-    `ctx.query: plugin "${manifest.slug}" cannot write its public tables from a content-feed call — that is staged work, and visitors would see it before Publish live; write collections or private storage`,
-  );
   return {
     invocation: { origin: "feed", feed, actorId: FEED_ACTOR },
     // What every context carries; a feed call has no visitor.
     visitor: { id: null, ipHash: null, publicUserId: null },
     theme: { tokens: {} },
-    query: {
-      list: counted(meter, () => []),
-      insert: publicWrite,
-      update: publicWrite,
-      updateMany: publicWrite,
-      delete: publicWrite,
-      compareAndSwap: publicWrite,
-    },
     api: { list: counted(meter, () => []), get: counted(meter, () => null) },
     captcha: {
       requireProof: refuse(
         `ctx.captcha: plugin "${manifest.slug}" has no visitor to ask for proof in a content-feed call`,
       ),
     },
-    ...(granted.has("cms_admin_schema") ? { adminQuery: store.query(meter) } : {}),
+    // Epic #1893 — a plugin's own `tables` need no grant.
+    adminQuery: store.query(meter),
     ...(manifest.config
       ? {
           config: {
@@ -245,11 +235,8 @@ function feedContext(
     ...(granted.has("email")
       ? {
           email: {
-            queue: refuse(
-              `ctx.email.queue: plugin "${manifest.slug}" cannot mail from a feed call — send it from a worker, the Owner panel or an approved tool call`,
-            ),
-            unsubscribeLink: refuse(
-              `ctx.email.unsubscribeLink: plugin "${manifest.slug}" cannot mail from a feed call`,
+            send: refuse(
+              `ctx.email.send: plugin "${manifest.slug}" cannot mail from a feed call — send it from a worker, the Owner panel or an approved tool call`,
             ),
           },
         }

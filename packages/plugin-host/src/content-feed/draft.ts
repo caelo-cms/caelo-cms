@@ -566,10 +566,8 @@ function draftQuery(
   plugin: LoadedPlugin,
   branchId: string | null,
   kind: "journal" | "rebuild",
-): HostAdminQuery | null {
-  return hasGrantedCapability(plugin, "cms_admin_schema")
-    ? hostAdminQueryFor(plugin, hostInfra(), draftInvocation(branchId), kind)
-    : null;
+): HostAdminQuery {
+  return hostAdminQueryFor(plugin, hostInfra(), draftInvocation(branchId), kind);
 }
 
 /**
@@ -603,7 +601,7 @@ export function draftReadRefusal(sub: DraftSubscriber): string | null {
 /** Per item, the subscriber's own rows keyed to it: one read per table. */
 async function ownRowsOf(
   sub: DraftSubscriber,
-  query: HostAdminQuery | null,
+  query: HostAdminQuery,
   kind: DraftKind,
   ids: readonly string[],
 ): Promise<Map<string, Record<string, ContentFeedRow[]>>> {
@@ -611,10 +609,6 @@ async function ownRowsOf(
   for (const id of ids) out.set(id, {});
   const tables = sub.kinds.get(kind)?.ownRows ?? [];
   if (tables.length === 0 || ids.length === 0) return out;
-  if (!query)
-    throw new Error(
-      `plugin "${sub.plugin.slug}" subscribes to its own rows, but its private storage grant (cms_admin_schema) is missing — the Owner approves it in Settings → Plugins`,
-    );
   for (const { table, key } of tables) {
     for (const id of ids) (out.get(id) as Record<string, ContentFeedRow[]>)[table] = [];
     for (let i = 0; i < ids.length; i += BULK_KEYS_MAX) {
@@ -661,17 +655,12 @@ async function ownRowsOf(
 
 /** The subscriber's own written rows of a call, as the branch shows them now. */
 async function ownRowChangesOf(
-  sub: DraftSubscriber,
-  query: HostAdminQuery | null,
+  query: HostAdminQuery,
   own: Readonly<Record<string, readonly string[]>> | undefined,
 ): Promise<ContentFeedOwnRowChange[]> {
   const out: ContentFeedOwnRowChange[] = [];
   for (const [table, ids] of Object.entries(own ?? {})) {
     if (ids.length === 0) continue;
-    if (!query)
-      throw new Error(
-        `plugin "${sub.plugin.slug}" subscribes to its own rows, but its private storage grant (cms_admin_schema) is missing — the Owner approves it in Settings → Plugins`,
-      );
     const found = new Map<string, ContentFeedRow>();
     for (let i = 0; i < ids.length; i += BULK_KEYS_MAX) {
       const rows = await query.readByKeys<string, ContentFeedRow>(
@@ -695,7 +684,7 @@ async function ownRowChangesOf(
  */
 async function withGroups(
   sub: DraftSubscriber,
-  query: HostAdminQuery | null,
+  query: HostAdminQuery,
   branchId: string | null,
   items: Items,
   contents: Contents,
@@ -749,7 +738,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** The items of one call, with their content and own rows, and the pages' group units. */
 async function itemsOf(
   sub: DraftSubscriber,
-  query: HostAdminQuery | null,
+  query: HostAdminQuery,
   given: Items,
   given_contents: Contents,
   branchId: string | null,
@@ -800,7 +789,7 @@ async function itemsOf(
         const { placements: _placements, seo: _seo, ...rest } = p;
         return rest as ContentFeedDraftPage;
       }),
-      ownRowChanges: await ownRowChangesOf(sub, query, items.own),
+      ownRowChanges: await ownRowChangesOf(query, items.own),
     },
   };
 }
@@ -991,12 +980,12 @@ interface DraftFailure {
 interface DraftTarget {
   readonly sub: DraftSubscriber;
   readonly items: Items;
-  readonly query: HostAdminQuery | null;
+  readonly query: HostAdminQuery;
   readonly run: ContentFeedRunInputs;
 }
 
 /** Reads a subscriber's run inputs (once per delivery), as the stage feed does. */
-async function runInputsOf(sub: DraftSubscriber, query: HostAdminQuery | null) {
+async function runInputsOf(sub: DraftSubscriber, query: HostAdminQuery) {
   const declared = sub.plugin.definition.contentFeed?.runInputs;
   if (!declared) return { lists: {}, listsByRole: {}, ownTables: {} };
   // Any of its draft subscriptions names the feed whose run inputs these
@@ -1151,10 +1140,6 @@ export async function deliverDraft(input: {
       const { items, unitOf } = await itemsOf(t.sub, t.query, needs.items, more, input.branchId);
       const own: Record<string, ContentFeedRow[]> = {};
       for (const [table, want] of Object.entries(needs.ownRows)) {
-        if (!t.query)
-          throw new Error(
-            `plugin "${t.sub.plugin.slug}" asked for its own rows, but its private storage grant (cms_admin_schema) is missing`,
-          );
         own[table] = await t.query.readByKeys<string, ContentFeedRow>(
           table,
           want.column,
@@ -1374,7 +1359,6 @@ async function resolveFanOuts(
   for (const [d, p] of per) {
     if (p.seeds.ownRows.size === 0) continue;
     const query = draftQuery(d.sub.plugin, branchId, "journal");
-    if (!query) continue;
     const keys = pageRowKeys(d.sub);
     for (const [table, ids] of p.seeds.ownRows) {
       const key = keys.get(table) as string;
@@ -1976,8 +1960,7 @@ function parseCursor(
  * that no longer exists on main go, as rows of a deleted item. One read of
  * each table's keys and one existence read per 10,000 of them.
  */
-async function sweepOrphans(sub: DraftSubscriber, query: HostAdminQuery | null): Promise<void> {
-  if (!query) return;
+async function sweepOrphans(sub: DraftSubscriber, query: HostAdminQuery): Promise<void> {
   for (const [kind, s] of sub.kinds) {
     for (const { table, key, keepWhenGone } of s.ownRows ?? []) {
       // The plugin keeps these rows past their item (a restored page).
@@ -2071,7 +2054,7 @@ async function goneIds(
  */
 async function goneItemsOf(
   sub: DraftSubscriber,
-  query: HostAdminQuery | null,
+  query: HostAdminQuery,
 ): Promise<Map<DraftKind, string[]>> {
   const out = new Map<DraftKind, string[]>();
   for (const [kind, s] of sub.kinds) {
@@ -2082,10 +2065,6 @@ async function goneItemsOf(
         .map((o) => ({ table: o.table, column: o.key, prefix: undefined })),
     ];
     if (columns.length === 0) continue;
-    if (!query)
-      throw new Error(
-        `plugin "${sub.plugin.slug}" names its own rows in goneFrom, but its private storage grant (cms_admin_schema) is missing — the Owner approves it in Settings → Plugins`,
-      );
     const ids = new Set<string>();
     for (const c of columns)
       for (const id of await goneIds(query, kind, c.table, c.column, c.prefix ?? "")) ids.add(id);

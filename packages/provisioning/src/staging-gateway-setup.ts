@@ -153,7 +153,8 @@ export function stagingGatewayDeployArgs(inputs: StagingGatewayServiceInputs): s
         ? [`${e.name}=${e.valueSource.secretKeyRef.secret}:${e.valueSource.secretKeyRef.version}`]
         : [],
     ),
-    // #1654 — its own visitor-AI key, as a file (read at `latest` on every turn).
+    // Its own visitor-AI key (#1654) and mail key (#1896), as files read at
+    // `latest` on every use.
     ...SERVICE_SECRET_FILES["staging-gateway"].map(
       (f) => `${secretFilePath(f)}=${gcpSecretId(inputs.env, f.secret)}:${f.version}`,
     ),

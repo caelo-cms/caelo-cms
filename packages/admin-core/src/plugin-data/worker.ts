@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * #1155 — the plugin-data tick: the ONE entry point that brings stale
- * plugin bakes into the live HTML.
+ * #1155 — the plugin-data tick: the ONE entry point that brings changed
+ * plugin data into the live HTML.
  *
- * {@link runPluginDataBuildIfDue} reads the visitor hints that arrived
- * since the last run (plugin-data/visitor-hints.ts), then runs at most one
- * `deploy.build_plugin_data`, which batches every pending mark into one
- * build (plugin-data/build.ts). The op itself makes the call safe from every
+ * {@link runPluginDataBuildIfDue} reads the plugin-data changes page-data
+ * regions show (plugin-data/page-data-marks.ts, epic #1893), then runs at
+ * most one `deploy.build_plugin_data`, which batches every pending mark
+ * into one build (plugin-data/build.ts). The op itself makes the call safe from every
  * admin instance and as often as one likes: a try-lock lets one build run at
  * a time, and `minIntervalSeconds` skips a call that comes too soon after
  * the previous one (any instance's).
@@ -19,7 +19,6 @@
 import { type DatabaseAdapter, execute, type OperationRegistry } from "@caelo-cms/query-api";
 import { SYSTEM_ACTOR_ID } from "../audit.js";
 import type { PluginDataBuildOutcome } from "./build.js";
-import { ingestVisitorHints } from "./visitor-hints.js";
 
 const SYSTEM_CTX = {
   actorId: SYSTEM_ACTOR_ID,
@@ -27,18 +26,21 @@ const SYSTEM_CTX = {
   requestId: "plugin-data-tick",
 };
 
+/** Journal batches of the page-data consumer one tick reads at most (the rest: next tick). */
+const PAGE_DATA_DRAIN_ROUNDS = 20;
+
 /** What one tick did. */
 export interface PluginDataTickResult {
-  /** Pages the visitor hints of this tick marked stale. */
-  readonly hintedPages: number;
+  /** Pages the page-data changes of this tick marked stale. */
+  readonly markedPages: number;
   readonly outcome: PluginDataBuildOutcome;
   readonly runIds: readonly string[];
   readonly message: string | null;
 }
 
 /**
- * Run one plugin-data tick: ingest visitor hints, then build if anything
- * is pending and the previous build is at least `minIntervalSeconds` ago.
+ * Run one plugin-data tick: mark the pages whose page-data regions show
+ * changed rows, then build if anything is pending and the previous build is at least `minIntervalSeconds` ago.
  *
  * @param deps.minIntervalSeconds - the op's own spacing between builds
  *   (its default when omitted); the scheduler task passes 0, because the
@@ -53,7 +55,23 @@ export async function runPluginDataBuildIfDue(deps: {
   readonly maxMarks?: number;
   readonly repoRoot?: string;
 }): Promise<PluginDataTickResult> {
-  const hints = await ingestVisitorHints(deps.adapter, deps.registry);
+  // Epic #1893 — the pages whose page-data regions show changed rows.
+  let markedPages = 0;
+  for (let round = 0; round < PAGE_DATA_DRAIN_ROUNDS; round++) {
+    const drained = await execute(
+      deps.registry,
+      deps.adapter,
+      SYSTEM_CTX,
+      "plugin_data.drain_page_data",
+      {},
+    );
+    if (!drained.ok) {
+      throw new Error(`plugin_data.drain_page_data failed: ${JSON.stringify(drained.error)}`);
+    }
+    const { marked, more } = drained.value as { marked: number; more: boolean };
+    markedPages += marked;
+    if (!more) break;
+  }
   const r = await execute(deps.registry, deps.adapter, SYSTEM_CTX, "deploy.build_plugin_data", {
     ...(deps.minIntervalSeconds !== undefined
       ? { minIntervalSeconds: deps.minIntervalSeconds }
@@ -69,5 +87,5 @@ export async function runPluginDataBuildIfDue(deps: {
     runIds: string[];
     message: string | null;
   };
-  return { hintedPages: hints.marked, outcome: v.outcome, runIds: v.runIds, message: v.message };
+  return { markedPages, outcome: v.outcome, runIds: v.runIds, message: v.message };
 }

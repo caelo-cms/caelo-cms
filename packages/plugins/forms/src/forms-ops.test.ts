@@ -28,6 +28,7 @@ interface Row {
   slug: string;
   schema_json: unknown;
   module_id: string;
+  mail_answers?: boolean | null;
   updated_at: string;
 }
 
@@ -44,9 +45,11 @@ function site(modules: { id: string; slug: string; html: string }[], rows: Row[]
         return { modules: modules.filter((m) => !wanted || wanted.includes(m.id)) };
       },
     },
-    adminQuery: indexCheckedQuery(plugin, "adminSchema", {
+    adminQuery: indexCheckedQuery(plugin, "tables", {
       list: async (_t: string, filter: { slug?: string }) =>
         rows.filter((r) => filter.slug === undefined || r.slug === filter.slug),
+      readByKeys: async (_t: string, column: "slug", values: string[]) =>
+        rows.filter((r) => values.includes(r[column])),
       upsert: async (_t: string, key: { slug: string }, values: Omit<Row, "id" | "slug">) => {
         const known = rows.find((r) => r.slug === key.slug);
         if (known) {
@@ -100,8 +103,10 @@ describe("save_forms", () => {
           "enquiry_type (select, required: sales | support)",
           "message (textarea, required)",
         ],
+        mail: "answers",
       } as never,
     ]);
+    expect(s.rows[0]?.mail_answers).toBe(true);
     expect(s.rows[0]?.schema_json).toEqual({ fields: extractForms(skillMarkup())[0]?.fields });
 
     form.html = skillMarkup().replace('name="message" required', 'name="message"');
@@ -204,13 +209,21 @@ describe("write_hints", () => {
     expect(h[0]).toContain(`save_forms (moduleIds ["${MODULE}"])`);
   });
 
-  it("is quiet for the skill's form once its fields are registered", async () => {
+  it("is quiet for the skill's form once its fields and mail setting are registered", async () => {
     const fields = extractForms(skillMarkup())[0]?.fields;
-    expect(
-      await hints(skillMarkup(), [
-        { id: "r", slug: "enquiry", schema_json: { fields }, module_id: MODULE, updated_at: "x" },
-      ]),
-    ).toEqual([]);
+    const row = { id: "r", slug: "enquiry", schema_json: { fields }, module_id: MODULE };
+    expect(await hints(skillMarkup(), [{ ...row, mail_answers: true, updated_at: "x" }])).toEqual(
+      [],
+    );
+    // The markup now mails the answers, the registration does not: save again.
+    const h = await hints(skillMarkup(), [{ ...row, mail_answers: false, updated_at: "x" }]);
+    expect(h).toHaveLength(1);
+    expect(h[0]).toContain('data-form-mail="answers" is new');
+  });
+
+  it("asks for the sending text when a working form has none (#1864)", async () => {
+    const h = await hints(skillMarkup().replace(/<span data-form-busy hidden>[^<]*<\/span>/, ""));
+    expect(h.some((x) => x.includes("data-form-busy"))).toBe(true);
   });
 
   it("names what a module lacks: hidden, the page id, the messages, site texts", async () => {
@@ -246,6 +259,7 @@ describe("audit_findings", () => {
     slug,
     schema_json: { fields: extractForms(html)[0]?.fields },
     module_id: MODULE,
+    mail_answers: extractForms(html)[0]?.mailAnswers ?? false,
     updated_at: "x",
   });
 
@@ -270,6 +284,21 @@ describe("audit_findings", () => {
     expect(changed[0]?.rule).toBe("form-fields-differ");
     expect(changed[0]?.severity).toBe("error");
     expect(changed[0]?.message).toContain("enquiry_type offers other choices");
+  });
+
+  it("blocks a form whose mail setting changed since it was saved", async () => {
+    const changed = await findings(
+      [
+        {
+          ...form,
+          html: skillMarkup().replace('data-form-mail="answers"', 'data-form-mail="notice"'),
+        },
+      ],
+      [registered(skillMarkup())],
+    );
+    expect(changed.map((f) => [f.rule, f.severity, f.fix?.tool])).toEqual([
+      ["form-mail-differs", "error", "save_forms"],
+    ]);
   });
 
   it("blocks markup that cannot be sent and two modules sending one form two ways", async () => {

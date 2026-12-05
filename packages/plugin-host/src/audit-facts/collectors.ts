@@ -99,7 +99,12 @@ function cut(s: string): string {
 }
 
 function placeOf(scope: CollectorScope): PluginAuditPlace {
-  return { moduleId: scope.moduleId, listItem: scope.listItem, pluginSlug: scope.pluginSlug };
+  return {
+    moduleId: scope.moduleId,
+    listItem: scope.listItem,
+    pluginSlug: scope.pluginSlug,
+    pluginSource: scope.pluginSource,
+  };
 }
 
 /**

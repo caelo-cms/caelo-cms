@@ -71,7 +71,7 @@ config:
   caelo-gcp-firebase:gatewayMaxInstances:
     type: string
     default: ""
-    description: Gateway Cloud Run max instances; part of the connection budget (2 connections each). Empty (the default) on purpose — unset, up to 10, fewer only when the database tier could not hold one admin instance next to them (db-f1-micro: 8).
+    description: Gateway Cloud Run max instances; part of the connection budget (2 connections each). Empty (the default) on purpose — unset, up to 10, fewer only when the database tier could not hold one admin instance next to them (db-f1-micro: 6).
   caelo-gcp-firebase:iapAllowlist:
     type: string
     default: ""

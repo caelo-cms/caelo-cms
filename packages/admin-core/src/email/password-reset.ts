@@ -14,9 +14,13 @@
  * link and not surfaced, so it can't be used to probe whether an address exists.
  */
 
+import {
+  buildEmailTransport,
+  type EmailConfigRow,
+  emailDeliveryProblem,
+} from "@caelo-cms/plugin-host";
 import { type DatabaseAdapter, execute, type OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
-import { buildEmailTransport, type EmailConfigRow, emailDeliveryProblem } from "./transport.js";
 
 /** The registry handles the reset helpers read `email_config` through. */
 export interface ResetEmailContext {

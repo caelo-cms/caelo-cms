@@ -19,6 +19,17 @@
     <Button type="submit">Submit package for review</Button>
   </form>
   {#each data.installations as item (item.id)}
+    {#if item.kind === 'refused'}
+    <article class="space-y-3 rounded border p-4" data-testid="installation-{item.slug}">
+      <h2 class="font-semibold">{item.slug}</h2>
+      <p class="text-sm">Review: {item.status}. Current plugin: {item.currentStatus}.</p>
+      <p class="break-all font-mono text-xs">Package SHA-256: {item.artifactDigest}</p>
+      <div role="alert" class="space-y-1 rounded border border-red-500 p-3 text-sm" data-testid="installation-refused-{item.slug}">
+        <p class="font-semibold">This package cannot run on this release.</p>
+        <p>{item.refusal}</p>
+      </div>
+    </article>
+    {:else}
     <article class="space-y-3 rounded border p-4" data-testid="installation-{item.slug}">
       <h2 class="font-semibold">{item.slug} {item.manifest.version}</h2>
       <p class="text-sm">Review: {item.status}. Current plugin: {item.currentStatus}. Origin: {item.origin}.</p>
@@ -126,12 +137,16 @@
               <ul class="space-y-2">
                 {#each item.mails as mail (mail.name)}
                   <li class="rounded border p-2">
+                    <p class="text-xs">To {mail.to}</p>
                     <p class="font-semibold">{mail.subject}</p>
                     {#each mail.body as paragraph, i (i)}<p class="whitespace-pre-wrap text-sm">{paragraph}</p>{/each}
                     {#if mail.linkLabel}<p class="text-sm">Button: "{mail.linkLabel}"</p>{/if}
                   </li>
                 {/each}
               </ul>
+              {#if item.mailDailyCap !== null}
+                <p class="text-sm" data-testid="installation-mail-cap-{item.slug}">It can send at most <strong>{item.mailDailyCap}</strong> of these emails in any 24 hours; past that its emails are not sent. A higher limit needs a new version you approve; a lower one you can set any time under Daily email limits on the Plugins page.</p>
+              {/if}
             </section>
           {/if}
           <fieldset class="space-y-2"><legend class="font-semibold">Requested access</legend>
@@ -183,5 +198,6 @@
         {/each}
       {/if}
     </article>
+    {/if}
   {/each}
 </div>

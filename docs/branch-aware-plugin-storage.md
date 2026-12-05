@@ -4,7 +4,7 @@
 
 ## Problem
 
-CMS_REQUIREMENTS §14.7 requires that no plugin writes the live state of `cms_admin` directly: authoring writes — to core data and to the plugin's own private storage — go through named operations that validate, audit and snapshot, and a write that originates in a chat lands on that chat's branch, is undoable with it, and reaches live only on publish.
+CMS_REQUIREMENTS §14.7 requires that no plugin writes the live state of `cms_admin` directly: authoring writes — to core data and to the plugin's own tables that have a draft — go through named operations that validate, audit and snapshot, and a write that originates in a chat lands on that chat's branch, is undoable with it, and reaches live only on publish.
 
 Today none of that holds for plugins:
 
@@ -47,7 +47,7 @@ Plugin storage becomes a core Query API operation family, executed with the invo
 | `plugin_storage.lock_url_tables` | Not a write: the per-plugin lock every write to a declared URL table takes inside the transaction its checks and the write share (#1729, `urlTables`; external-plugin-brokers.md §6.8) |
 | `plugin_public_storage.*` | The same for the public zone (without `upsert`: a public table declares a `unique` index instead) |
 
-- **Two zones, two families.** `plugin_storage.*` for the private zone (the plugin's `cms_admin` schema) and `plugin_public_storage.*` for the public zone (`cms_public.<slug>`). The one batch write is `update_many` (#1391): `international-site`'s staleness rebuild flags thousands of variants, and one write with its own snapshot per row took minutes of database time on a small instance, because the journal and draft-head triggers on the snapshot tables run once per statement. `ctx.adminQuery` and `ctx.query` keep their SDK shape and become thin brokers over these operations; the host no longer issues SQL for plugins (§14.7).
+- **Two zones, two families.** `plugin_storage.*` for the admin twins (the plugin's `cms_admin` schema) and `plugin_public_storage.*` for the outside twins (`cms_public.<slug>`), which since manifest format 2 (#1895) only the gateway's declared visitor runs reach. The one batch write is `update_many` (#1391): `international-site`'s staleness rebuild flags thousands of variants, and one write with its own snapshot per row took minutes of database time on a small instance, because the journal and draft-head triggers on the snapshot tables run once per statement. `ctx.adminQuery` keeps its SDK shape and is a thin broker over these operations (format 1's `ctx.query` was one too, until #1895 removed it); the host no longer issues SQL for plugins (§14.7).
 - **Scoping is enforced twice:** the operation rejects tables not declared by the calling plugin, and RLS on `caelo.plugin_id` stays the backstop.
 - **`ctx.cms.call` inherits the invocation's branch and task**, so core writes a plugin makes from a chat are branched, locked and snapshotted like the AI's own, and its core reads see branch state. Audit records the plugin and the operator it acted for.
 
@@ -71,6 +71,21 @@ Writes follow the pattern `content_instances` and `modules` already use:
 - **Without a branch** (Owner panel, worker, §11.A-approved execution) writes go to main, still through the operations — so they are audited and snapshotted.
 - **Visitor and render calls** cannot write the private zone (the broker refuses them); visitor writes go to the public zone and stay live.
 - **Rows travel as `to_jsonb`**, so main and branch reads return the same value shapes (the overlay comes from JSON snapshots).
+
+**Tables without a draft (manifest format 2, epic #1893).** In
+`tables`, only a `publish release` table and an `adminOnly: { draft: true }`
+table are branch-aware as above. Every other table is operational data
+(collect, both, publish now, `adminOnly: { draft: false }`): a write acts
+at once on the main line, audited and without a snapshot, also from a
+chat. Its rows never carry `caelo_chat_branch_id` (the
+`caelo_never_branched` constraint). Collect and both rows also carry
+`environment`: the live or the staging site a visitor sent them to
+([plugin-tables.md](./plugin-tables.md) §2.7). A write to a publish now or
+both table reaches the outside twin right after it commits (§2.8 there).
+A data import's apply call writes every format-2 table that way, a draft
+table included: its rows go to the main line stamped with the import,
+whose own release holds them back until the Stage that ships it, and
+whose undo removes them (§2.11 there).
 
 ### 4. Publish, stage, undo, locks
 
@@ -107,7 +122,7 @@ The key must lead a declared index, like a `list` filter. A table has one key (t
 
 Data lists, deferrals, head contributions, build assets and URL annotations take a required `RenderScope` (`{ chatBranchId: string | null }`; `MAIN_RENDER` for main): the preview's branch in the admin preview, main in the static generator and for the live `current_path`. Required, so no call site can silently read main in a branch preview. A branch preview therefore renders plugin state exactly as it will look after publish, and the deployed site renders main only. A plugin's build data (`buildDataOperation`, #1729) is computed per preview branch; the deployed data comes from main. Its client files are the reviewed bytes on every branch.
 
-A scope that lives for exactly one render pass may also carry a `renderId` (#1213; the editor preview sets a fresh one per render). It reaches every plugin call of the pass as `invocation.renderId`, so a plugin can read its rows once for all of the pass's composition points (international-site: the locale registry, the page's variant group, the published-variant matrix behind hreflang and the language switcher). A plugin must not keep such reads past the pass: nothing tells it when its rows or the pages changed in between. `MAIN_RENDER` carries none.
+A scope that lives for exactly one render pass may also carry a `renderId` (#1213; the editor preview sets a fresh one per render). It reaches every plugin call of the pass as `invocation.renderId`, so a plugin can read its rows once for all of the pass's composition points (international-site: the locale registry, the page's variant group, the published versions behind hreflang). A plugin must not keep such reads past the pass: nothing tells it when its rows or the pages changed in between. `MAIN_RENDER` carries none.
 
 **A build names its pass too, with a marker of its own** (#1843): every plugin call of one build (a Stage, a production build) carries the same `invocation.buildPassId`, across its render points and its page batches (`localBuildPluginServicesFor`: the admin answers a generator subprocess with services scoped to the run's id). A plugin may share its reads the same way, with one difference a build forces: it asks about every page of the site, so a per-page memo must stay bounded (international-site keeps its most recent keys, `BATCH_MEMO_KEYS`). `buildPassId` is never a `renderId`: a render with a `renderId` is an editor preview and gets the preview's time budget in the sandbox (5 s; a build's call has 60 s, `sandboxKindOf`). A read that needs a pass of its own inside either (a kept link-resolve answer) gets one of the same kind (`ownPass`).
 
@@ -126,11 +141,11 @@ A scope that lives for exactly one render pass may also carry a `renderId` (#121
 Each step is its own PR, green on its own:
 
 1. **Invocation context** through every dispatch site; `ctx.invocation`. (`ctx.cms.call` does NOT inherit the branch yet — see step 3.)
-2. **`plugin_storage.*` operations**; `ctx.adminQuery` and `ctx.query` become brokers over them; host-owned columns added by the provisioner; soft delete. Behaviour on main unchanged.
+2. **`plugin_storage.*` operations**; `ctx.adminQuery` and (until #1895) `ctx.query` become brokers over them; host-owned columns added by the provisioner; soft delete. Behaviour on main unchanged.
 3. **Branch semantics:** branched insert/update/delete, overlay reads, `plugin_row_snapshots`, locks, merge, stage and pending-change listings, `chat.discard_branch` — and `ctx.cms.call` inheriting the invocation's branch and task. The last two must switch together: if a plugin's core writes went to the branch while its own rows still wrote live (e.g. international-site's `create_variant` duplicating a page on the branch but linking it in `page_variants` on main), the live site would link to unpublished pages.
 4. **Render hooks** receive the preview branch. (Shipped inside #511: a regression its E2E found needed the render scope.)
 5. **Plugin conversions:** consent-manager (seeding to `onActivate` — in #511 — and read-only `list_embeds` — #513); international-site needed no change beyond the core fixes (its writes come from tools, workers and the approved `set_locales`; its render paths only read).
-6. Then **#478** rebases onto this: external plugins get private storage and tools through the same path; approval bindings are consumed once.
+6. Then **#478** rebases onto this: external plugins get their own tables and tools through the same path; approval bindings are consumed once.
 
 ## Decisions (2026-09-30)
 

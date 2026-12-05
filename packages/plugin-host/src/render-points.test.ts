@@ -23,9 +23,9 @@ const base: PluginManifest = {
   slug: "point-probe",
   version: "1.0.0",
   tier: 2,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: ["sources", "other"],
-  hasStaticRender: false,
 };
 const sources: PluginManifest = {
   ...base,

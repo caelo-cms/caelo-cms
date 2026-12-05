@@ -206,6 +206,17 @@ describe("remote-MCP secrets + IAM (contract)", () => {
           member: "run-sa",
           target: { kind: "secret", name: "visitor-ai-staging-key" },
         }),
+        // #1896 — the gateway mail keys, the same add-version-only grant.
+        expect.objectContaining({
+          stackResource: "admin-gateway-mail-key-version-adder",
+          member: "run-sa",
+          target: { kind: "secret", name: "gateway-mail-key" },
+        }),
+        expect.objectContaining({
+          stackResource: "admin-gateway-mail-staging-key-version-adder",
+          member: "run-sa",
+          target: { kind: "secret", name: "gateway-mail-staging-key" },
+        }),
       ]);
       const adminReads = stackIamInvariants(provider).filter(
         (i) =>
@@ -220,8 +231,12 @@ describe("remote-MCP secrets + IAM (contract)", () => {
 
   it("mounts the OAuth client on the MCP-Auth-Proxy only, at latest, as the file its env names", () => {
     expect(SERVICE_SECRET_FILES.admin).toEqual([]);
-    // #1654 — the gateway's one file is its visitor-AI key, never the sign-in client.
-    expect(SERVICE_SECRET_FILES.gateway.map((f) => f.secret)).toEqual(["visitor-ai-key"]);
+    // #1654, #1896 — the gateway's files are its visitor-AI and mail keys,
+    // never the sign-in client.
+    expect(SERVICE_SECRET_FILES.gateway.map((f) => f.secret)).toEqual([
+      "visitor-ai-key",
+      "gateway-mail-key",
+    ]);
     expect(SERVICE_SECRET_FILES["mcp-auth-proxy"]).toEqual([OPERATOR_OAUTH_CLIENT_FILE]);
     expect(secretFileVolumesTemplate("mcp-auth-proxy", "production")).toEqual({
       volumes: [

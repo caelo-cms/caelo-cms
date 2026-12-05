@@ -97,7 +97,8 @@ const shipped = definePlugin({
   slug: SHIPPED,
   version: "1.0.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["batch_jobs", "collections"],
   config: {
     prefix: {
@@ -170,7 +171,7 @@ function installedSource(slug: string): string {
       let env = "readable";
       try { env = typeof globalThis.process?.env?.ADMIN_DATABASE_URL === "string" ? "leaked" : "none"; } catch (e) { env = "denied"; }
       let other = "readable";
-      try { await ctx.query.list("t1646_other_rows"); } catch (e) { other = "refused"; }
+      try { await ctx.adminQuery.list("t1646_other_rows"); } catch (e) { other = "refused"; }
       await ctx.collections.docs.upsert([{ id: "x", lang: "en", values: { title: "from the sandbox" } }]);
       return {
         env,
@@ -226,7 +227,8 @@ beforeAll(async () => {
     slug,
     version: "1.0.0",
     tier: 2,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     operations: ["probe"],
     requestedCapabilities: ["batch_jobs", "collections"],
     capabilityReasons: {
@@ -420,7 +422,8 @@ describe("plugin batches (#1646)", () => {
         slug,
         version: "1.0.0",
         tier: 2,
-        schema: {},
+        manifestFormat: 2,
+        tables: {},
         operations: ["probe"],
         requestedCapabilities: ["batch_jobs"],
         capabilityReasons: { batch_jobs: "Probe" },
