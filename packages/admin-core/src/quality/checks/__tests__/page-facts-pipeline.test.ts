@@ -8,7 +8,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import type { PageCheck, SiteCheck, StagedPage } from "../check.js";
+import type { AuditPage, PageCheck, SiteCheck, StagedPage } from "../check.js";
 import { factsOf } from "../check.js";
 import { createLinksCheck } from "../links.js";
 import { type FactsPart, joinFacts, partRefs, splitFacts } from "../page-facts-parts.js";
@@ -495,7 +495,7 @@ describe("#1885 — facts kept as parts, each once", () => {
     expect(second).toMatchObject({ read: 0, kept: 20, parts: 41 });
     expect(second.pages.map((p) => p.facts)).toEqual(first.pages.map((p) => p.facts));
     const items = (i: number) =>
-      (second.pages[i]?.facts as { items: { items: unknown[] } }).items.items;
+      ((second.pages[i] as AuditPage).facts as { items: { items: unknown[] } }).items.items;
     // The same objects, not copies: a site's chrome is held once.
     expect(items(0)[0]).toBe(items(7)[0]);
     expect(items(0)[2]).not.toBe(items(7)[2]);
