@@ -47,6 +47,7 @@
  * interrupted is finished by the next load without duplicates.
  */
 
+import { NEVER_BRANCHED_CONSTRAINT } from "@caelo-cms/plugin-sandbox/tables-schema";
 import {
   type PluginTableDecl,
   type PluginTables,
@@ -112,8 +113,16 @@ const prepareOp = defineOperation({
                      AND column_name = 'environment') AS has_environment,
           EXISTS (SELECT 1 FROM information_schema.columns
                    WHERE table_schema = ${input.schema} AND table_name = ${t.table}
-                     AND column_name = 'caelo_chat_branch_id') AS has_branch
-      `)) as unknown as { exists: boolean; has_environment: boolean; has_branch: boolean }[];
+                     AND column_name = 'caelo_chat_branch_id') AS has_branch,
+          EXISTS (SELECT 1 FROM pg_constraint
+                   WHERE conname = ${NEVER_BRANCHED_CONSTRAINT}
+                     AND conrelid = to_regclass(${`"${input.schema}"."${t.table}"`})) AS never_branched
+      `)) as unknown as {
+        exists: boolean;
+        has_environment: boolean;
+        has_branch: boolean;
+        never_branched: boolean;
+      }[];
       const state = found[0];
       if (!state?.exists) continue;
       const fq = fqTable(input.schema, t.table);
@@ -126,7 +135,10 @@ const prepareOp = defineOperation({
         await tx.execute(sql`ALTER TABLE ${fq} ALTER COLUMN "environment" DROP DEFAULT`);
         environmentAdded.push(t.table);
       }
-      if (t.noDraft && state.has_branch) {
+      // A table that carries the never-branched CHECK the loader adds holds
+      // no branch row: the scan below runs once, at the first format-2 load
+      // of a table from before, never at every boot.
+      if (t.noDraft && state.has_branch && !state.never_branched) {
         const moved = (await tx.execute(sql`
           UPDATE ${fq} SET "caelo_chat_branch_id" = NULL WHERE "caelo_chat_branch_id" IS NOT NULL RETURNING id
         `)) as unknown as unknown[];

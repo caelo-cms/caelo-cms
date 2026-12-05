@@ -121,9 +121,53 @@ export const ALLOWED: readonly AllowedRule[] = [
   {
     table: "plugin_*.*",
     op: "plugin_storage.list",
-    filter: "(caelo_deleted_at IS NULL) AND (caelo_chat_branch_id IS NULL) AND (id <> ALL (?))",
+    filter:
+      "(caelo_deleted_at IS NULL) AND (caelo_chat_branch_id IS NULL) AND (id <> ALL (?)) AND ((caelo_import_id IS NULL) OR EXISTS(SubPlan ?))",
     reason:
-      "A plugin's unfiltered private list on a branch: every live row minus the rows the branch overlays (private-storage.ts privateListSql). A whole-table read the plugin asked for; the exclusion selects nearly every row.",
+      "A plugin's unfiltered private list on a branch: every live row minus the rows the branch overlays (private-storage.ts privateListSql), with the import rule every read of a format-2 table applies (importedRowShownSql, epic #1893). A whole-table read the plugin asked for; the exclusion selects nearly every row.",
+  },
+  ...[
+    "(caelo_deleted_at IS NULL) AND (caelo_chat_branch_id IS NULL) AND ((caelo_import_id IS NULL) OR EXISTS(SubPlan ?))",
+    "(caelo_deleted_at IS NULL) AND (caelo_chat_branch_id IS NULL) AND ((caelo_import_id IS NULL) OR (ANY (caelo_import_id = (hashed SubPlan ?).col1)))",
+  ].map((filter) => ({
+    table: "plugin_*.*",
+    op: "plugin_storage.list",
+    filter,
+    reason:
+      "A plugin's unfiltered private list on the main line: every live row of a table the plugin reads whole (a settings row, the locales, a report), with the import rule every read of a format-2 table applies (importedRowShownSql, epic #1893). The plugin asked for the whole table; a filtered list names its columns and is served by the table's declared indexes.",
+  })),
+  ...["deploy.start_trigger", "withAdminTransaction"].map((op) => ({
+    table: "plugin_*.*",
+    op,
+    filter:
+      "(caelo_deleted_at IS NULL) AND (caelo_chat_branch_id IS NULL) AND ((caelo_import_id IS NULL) OR (ANY (caelo_import_id = (hashed SubPlan ?).col1)))",
+    reason:
+      "The release freeze reads every live row of a plugin's publish-release table (migrations public-projection.ts, epic #1893): a whole-table read by design, once per Stage or production build (deploy.start_trigger) and in the tests that freeze a release directly.",
+  })),
+  {
+    table: "plugin_*.*",
+    op: "plugin_tables.legacy_prepare",
+    filter: "(caelo_chat_branch_id IS NOT NULL)",
+    reason:
+      "The format-2 legacy step moves the branch rows of a no-draft table to the main line once, at the first load of a table from before format 2; the never-branched CHECK the loader then adds makes every later load skip it (tables/legacy.ts). A one-time maintenance pass per table.",
+  },
+  ...[
+    "(public_user_id ~* ?)",
+    "((public_user_id)~* ?)",
+    "(lower(btrim(NORMALIZE(email, NFC))) ~ ?) AND (char_length(lower(btrim(NORMALIZE(email, NFC)))) <= ?)",
+  ].map((filter) => ({
+    table: "plugin_*.*",
+    op: "plugin_tables.block_legacy_move",
+    filter,
+    reason:
+      "The one-time move of a format-1 visitor-login or double-opt-in table into its format-2 table (tables/block-legacy.ts): every old row is read once, checked and copied, then the old table goes. Runs at the first load of the new version, never again.",
+  })),
+  {
+    table: "plugin_*.*",
+    op: "plugin_tables.publish_now_outside_ids",
+    filter: "(NOT caelo_pending)",
+    reason:
+      "The publish-now consumer's rebuild (tables/publish-now.ts): after a lost journal cursor it walks every outside row of a both table once, by id, to delete those the admin no longer holds. A whole-table walk by design, only on a rebuild.",
   },
   {
     table: "public.audit_events",
@@ -147,11 +191,6 @@ export const ALLOWED: readonly AllowedRule[] = [
     reason: FIXTURE("a LIKE over the snapshot state"),
   },
   {
-    table: "plugin_newsletter.send_runs",
-    op: "withAdminTransaction",
-    reason: FIXTURE("p12-plugins.integration.test.ts reads a campaign's send runs"),
-  },
-  {
     table: "public.content_instances",
     op: "themes.rebuild_content_font_texts",
     filter: '(deleted_at IS NULL) AND (("values")~* ?)',
@@ -168,9 +207,9 @@ export const ALLOWED: readonly AllowedRule[] = [
   },
   {
     table: "plugin_ix*.*",
-    op: "withPublicTransaction",
+    op: "withAdminTransaction",
     reason: FIXTURE(
-      "plugin-indexes-shipped.integration.test.ts (#1292) EXPLAINs reads on its ix<n> copies of the shipped plugins",
+      "plugin-indexes-shipped.integration.test.ts (#1292) EXPLAINs reads on its ix<n> copies of the shipped plugins, whose format-2 tables live in cms_admin",
     ),
   },
 ];
