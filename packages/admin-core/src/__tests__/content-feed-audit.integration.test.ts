@@ -298,9 +298,11 @@ async function stage(
         facts: factsOf(pageId, title),
         audit,
         auditHash: hex(JSON.stringify(audit)),
+        chrome: { before: [], after: [] },
         placements: [],
       };
     }),
+    [],
   );
   const finish = await localBuildPluginServices.feedStageFinish(runId, [...built], []);
   // A Stage that fails after its build: nothing of it counts.

@@ -45,6 +45,7 @@ import {
   type NestedRenderResolver,
   renderPlacedModule,
 } from "./nested-module-render.js";
+import { PAGE_BODY_START, PAGE_BODY_STOP, PAGE_PART_CUT } from "./page-parts.js";
 import {
   anyPartEndsOutsideContent,
   type MarkupLeftOpen,
@@ -986,6 +987,14 @@ export interface ComposeWithLayoutInput extends ComposeInput {
    */
   readonly markBodyEnd?: boolean;
   /**
+   * S3 (#1876) — mark the page's own body (the `content` slot) and both
+   * sides of every layout placement (page-parts.ts), for the content feed:
+   * it stores and delivers each layout part by the hash of its facts. The
+   * build sets it while the feed reads the page, and removes the marks
+   * before the file is written (`splitPageParts`).
+   */
+  readonly markParts?: boolean;
+  /**
    * #1729 / #1875 D1 — the refusal an earlier compose of this page said
    * (`ComposeWithLayoutOutput.openRefusal`), which the caller applied to
    * the modules it rendered itself: the composer applies it to its own.
@@ -1344,12 +1353,17 @@ function composePageWithLayoutOnce(
   //    than layout/template because the layout/template parts went
   //    in first above).
   const layoutContentByName = new Map<string, string>();
-  layoutContentByName.set("content", innerBody);
+  layoutContentByName.set(
+    "content",
+    input.markParts === true ? `${PAGE_BODY_START}${innerBody}${PAGE_BODY_STOP}` : innerBody,
+  );
   for (const block of input.layoutBlocks) {
     if (block.blockName === "content") continue; // reserved for the page body
-    const renderedModuleHtml = block.modules.map((m, i) =>
-      renderPlaced(block.blockName, m, true, i),
-    );
+    const renderedModuleHtml = block.modules.map((m, i) => {
+      const html = renderPlaced(block.blockName, m, true, i);
+      // S3 (#1876) — each layout placement is a part of its own.
+      return input.markParts === true ? `${PAGE_PART_CUT}${html}${PAGE_PART_CUT}` : html;
+    });
     layoutContentByName.set(block.blockName, renderedModuleHtml.join("\n"));
     for (const m of block.modules) collectAssets(m);
     flushNestedAssets();

@@ -24,6 +24,8 @@ import {
   journalHeadSql,
   journalHorizonSql,
   snapshotCoversJournal,
+  type TransactionRunner,
+  textArray,
   uuidArray,
 } from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
@@ -278,7 +280,17 @@ export const contentFeedReadOp = defineOperation({
         facts: z.record(z.string(), z.unknown()),
         auditHash: z.string(),
         audit: z.record(z.string(), z.unknown()),
+        /** S3 (#1876) — its layout's parts around its body, by hash. */
+        chrome: z.object({ before: z.array(z.string()), after: z.array(z.string()) }),
         placements: z.array(z.tuple([z.string(), z.number().int()])),
+      }),
+    ),
+    /** Every chrome part the pages name, once. */
+    parts: z.array(
+      z.object({
+        hash: z.string(),
+        output: z.record(z.string(), z.unknown()),
+        audit: z.record(z.string(), z.unknown()),
       }),
     ),
     deliveries: z.array(
@@ -295,9 +307,20 @@ export const contentFeedReadOp = defineOperation({
   handler: async (_ctx, input, tx) => {
     // A store row's facts are in the facts set of the Stage it names.
     const columns = sql`f.page_id::text AS "pageId", f.source_hash AS "sourceHash", f.facts_hash AS "factsHash",
-      s.facts, f.audit_hash AS "auditHash", s.audit_facts AS audit, f.placements`;
+      s.facts, f.audit_hash AS "auditHash", s.audit_facts AS audit, f.chrome_before, f.chrome_after, f.placements`;
     const sets = sql`LEFT JOIN stage_page_fact_sets s ON s.run_id = f.run_id AND s.page_id = f.page_id`;
     const after = input.after;
+    type Row = {
+      pageId: string;
+      sourceHash: string;
+      factsHash: string;
+      facts: Record<string, unknown> | null;
+      auditHash: string;
+      audit: Record<string, unknown> | null;
+      chrome_before: string[];
+      chrome_after: string[];
+      placements: [string, number][];
+    };
     // One statement per form, so each reads the primary key in order.
     const stored = (input.pageIds !== undefined
       ? await tx.execute(
@@ -309,64 +332,64 @@ export const contentFeedReadOp = defineOperation({
           )
         : await tx.execute(
             sql`SELECT ${columns} FROM stage_page_facts f ${sets} ORDER BY f.page_id LIMIT ${after?.limit ?? 1}`,
-          )) as unknown as {
-      pageId: string;
-      sourceHash: string;
-      factsHash: string;
-      facts: Record<string, unknown> | null;
-      auditHash: string;
-      audit: Record<string, unknown> | null;
-      placements: [string, number][];
-    }[];
+          )) as unknown as Row[];
     const missing = stored.find((p) => p.facts === null || p.audit === null);
     if (missing)
       throw new Error(
         `the staged page store names facts of page ${missing.pageId} that its Stage no longer holds: a bug in the store's commit (report it with bug_report)`,
       );
-    const pages = stored as {
+    type Page = {
       pageId: string;
       sourceHash: string;
       factsHash: string;
       facts: Record<string, unknown>;
       auditHash: string;
       audit: Record<string, unknown>;
+      chrome: { before: string[]; after: string[] };
       placements: [string, number][];
-    }[];
+    };
+    const pageOf = (r: Row): Page => ({
+      pageId: r.pageId,
+      sourceHash: r.sourceHash,
+      factsHash: r.factsHash,
+      facts: r.facts as Record<string, unknown>,
+      auditHash: r.auditHash,
+      audit: r.audit as Record<string, unknown>,
+      chrome: { before: r.chrome_before, after: r.chrome_after },
+      placements: r.placements,
+    });
+    const pages = stored.map(pageOf);
     if (input.runId !== undefined && input.pageIds !== undefined && input.pageIds.length > 0) {
-      // The run's own facts of these pages win; a placements-only row
-      // (its HTML unchanged, its counts moved) keeps the committed facts.
+      // The run's own facts of these pages win; a row without facts (its
+      // own facts read as the store holds them: only its chrome, source or
+      // counts moved) keeps the committed facts and takes the rest.
       const mine = (await tx.execute(sql`
         SELECT page_id::text AS "pageId", source_hash AS "sourceHash", facts_hash AS "factsHash", facts,
-               audit_hash AS "auditHash", audit_facts AS audit, placements
+               audit_hash AS "auditHash", audit_facts AS audit, chrome_before, chrome_after, placements
         FROM stage_page_fact_sets
         WHERE run_id = ${input.runId}::uuid AND page_id = ANY(${uuidArray(input.pageIds)})
-      `)) as unknown as (Omit<
-        (typeof pages)[number],
-        "facts" | "audit" | "factsHash" | "auditHash"
-      > & {
-        facts: Record<string, unknown> | null;
-        audit: Record<string, unknown> | null;
-        factsHash: string | null;
-        auditHash: string | null;
-      })[];
+      `)) as unknown as Row[];
       const byId = new Map(pages.map((p) => [p.pageId, p] as const));
       for (const m of mine) {
         const committed = byId.get(m.pageId);
-        if (m.facts !== null)
+        if (m.facts !== null) byId.set(m.pageId, pageOf(m));
+        else if (committed)
           byId.set(m.pageId, {
-            pageId: m.pageId,
+            ...committed,
             sourceHash: m.sourceHash,
-            factsHash: m.factsHash as string,
-            facts: m.facts,
-            auditHash: m.auditHash as string,
-            audit: m.audit as Record<string, unknown>,
+            chrome: { before: m.chrome_before, after: m.chrome_after },
             placements: m.placements,
           });
-        else if (committed) byId.set(m.pageId, { ...committed, placements: m.placements });
       }
       pages.splice(0, pages.length, ...byId.values());
     }
-    if (pages.length === 0 || input.pluginIds.length === 0) return ok({ pages, deliveries: [] });
+    const parts = await readChromeParts(
+      tx,
+      [...new Set(pages.flatMap((p) => [...p.chrome.before, ...p.chrome.after]))],
+      input.runId ?? null,
+    );
+    if (pages.length === 0 || input.pluginIds.length === 0)
+      return ok({ pages, parts, deliveries: [] });
     const deliveries = (await tx.execute(sql`
       SELECT plugin_id::text AS "pluginId", item_id::text AS "pageId", source_hash AS "sourceHash",
              item_hash AS "itemHash", received_hash AS "receivedHash", digest
@@ -381,9 +404,50 @@ export const contentFeedReadOp = defineOperation({
       receivedHash: string;
       digest: string;
     }[];
-    return ok({ pages, deliveries });
+    return ok({ pages, parts, deliveries });
   },
 });
+
+/**
+ * S3 (#1876) — the facts of chrome parts by hash: the store's (the set of
+ * the Stage that holds each), else, for a Stage reading its own pages
+ * (`runId`), the parts it wrote. A part a page names that neither holds is
+ * a fault of the store's commit, and fails loudly.
+ */
+async function readChromeParts(
+  tx: TransactionRunner,
+  hashes: readonly string[],
+  runId: string | null,
+): Promise<{ hash: string; output: Record<string, unknown>; audit: Record<string, unknown> }[]> {
+  if (hashes.length === 0) return [];
+  const rows = (await tx.execute(sql`
+    SELECT s.hash, s.output, s.audit
+    FROM stage_chrome_parts p JOIN stage_chrome_part_sets s ON s.run_id = p.run_id AND s.hash = p.hash
+    WHERE p.hash = ANY(${textArray(hashes)})
+  `)) as unknown as {
+    hash: string;
+    output: Record<string, unknown>;
+    audit: Record<string, unknown>;
+  }[];
+  const found = new Set(rows.map((r) => r.hash));
+  const rest = hashes.filter((h) => !found.has(h));
+  if (rest.length > 0 && runId !== null) {
+    const own = (await tx.execute(sql`
+      SELECT hash, output, audit FROM stage_chrome_part_sets
+      WHERE run_id = ${runId}::uuid AND hash = ANY(${textArray(rest)})
+    `)) as unknown as typeof rows;
+    for (const r of own) {
+      rows.push(r);
+      found.add(r.hash);
+    }
+  }
+  const lost = hashes.find((h) => !found.has(h));
+  if (lost !== undefined)
+    throw new Error(
+      `the staged page store names chrome part ${lost}, which no Stage holds: a bug in the store's commit (report it with bug_report)`,
+    );
+  return rows;
+}
 
 /** Most pages one sweep call compares (one window of the store, by its primary key). */
 export const SWEEP_WINDOW_MAX = 2000;

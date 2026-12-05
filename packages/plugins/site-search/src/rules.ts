@@ -9,8 +9,9 @@
  * | module on up to `fullMax` pages                  | fully, on each                       |
  * | module on up to `reducedMax` pages               | reduced, on each                     |
  * | module on more, or on more than half (from 11)   | only on its home page (else not)     |
- * | header, navigation, footer (layout chrome)       | text only on its home page; links    |
- * |                                                  | describe their targets (anchor text) |
+ * | header, navigation, footer (layout chrome)       | text never (S3, #1876: the feed      |
+ * |                                                  | hands chrome apart, once per part);  |
+ * |                                                  | links describe their targets         |
  * | form fields, labels and buttons                  | never                                |
  * | template blocks (the page's own values)          | always                               |
  * | plugin regions, noindex, 404, results page,      | never (the page is not a result)     |
@@ -69,6 +70,9 @@ export function moduleWeighting(
   moduleSettings: ModuleSettings | undefined,
   instanceMode: SearchMode | undefined,
 ): ModuleVerdict {
+  // S3 (#1876): the layout's chrome is never a page's text, whatever its
+  // settings; its links describe the pages they point to (anchors).
+  if (m.zone === "layout") return { weighting: "none", reason: "chrome" };
   const homePage = moduleSettings?.homePage ?? null;
   const explicit =
     instanceMode && instanceMode !== "auto" ? instanceMode : (moduleSettings?.mode ?? "auto");
@@ -78,11 +82,6 @@ export function moduleWeighting(
         ? { weighting: "full", reason: "home-page" }
         : { weighting: "none", reason: homePage ? "not-home-page" : "no-home-page" };
     return { weighting: explicit === "never" ? "none" : explicit, reason: "explicit" };
-  }
-  if (m.zone === "layout") {
-    return homePage === pageId
-      ? { weighting: "full", reason: "home-page" }
-      : { weighting: "none", reason: "chrome" };
   }
   if (m.zone === "template") return { weighting: "full", reason: "template" };
   // What repeats is the content, not the design: a text module with each

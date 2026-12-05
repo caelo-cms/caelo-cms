@@ -12,6 +12,8 @@
  */
 
 import type {
+  ContentFeedChromePart,
+  ContentFeedChromeRefs,
   ContentFeedDraftList,
   ContentFeedDraftPage,
   ContentFeedModule,
@@ -26,6 +28,8 @@ export interface ModelPage {
   readonly path: string;
   readonly output: PageOutputFacts;
   readonly audit: PluginAuditPageFacts;
+  /** S3 (#1876) — its layout's parts: every page shows the one footer. */
+  readonly chrome: ContentFeedChromeRefs;
   readonly draft: ContentFeedDraftPage;
 }
 
@@ -35,6 +39,67 @@ export interface SiteModel {
   readonly modules: readonly ContentFeedModule[];
   readonly sharedContent: readonly ContentFeedSharedContent[];
   readonly lists: readonly ContentFeedDraftList[];
+  /** The chrome part every page names (a footer of the chrome module), by hash. */
+  readonly chrome: Readonly<Record<string, Required<ContentFeedChromePart>>>;
+}
+
+/** The footer every generated page shows: a chrome part, the same at every size. */
+function footerPart(moduleId: string): Required<ContentFeedChromePart> {
+  const links = [
+    { path: "/", text: "Home" },
+    { path: "/page-1/", text: "About us" },
+  ];
+  return {
+    hash: "f".repeat(64),
+    output: {
+      texts: links.map((l) => ({
+        text: l.text,
+        moduleId,
+        contentInstanceId: null,
+        listItem: null,
+        pluginSlug: null,
+        pluginSource: null,
+        source: "text",
+        heading: null,
+        anchor: null,
+        inForm: false,
+        inLink: true,
+      })),
+      links: links.map((l) => ({
+        href: l.path,
+        path: l.path,
+        targetPageId: null,
+        text: l.text,
+        moduleId,
+        contentInstanceId: null,
+        zone: "layout",
+        pluginSlug: null,
+        pluginSource: null,
+      })),
+    },
+    audit: {
+      texts: links.map((l) => ({
+        text: l.text,
+        moduleId,
+        listItem: null,
+        pluginSlug: null,
+        pluginSource: null,
+        source: "text",
+      })),
+      links: links.map((l) => ({
+        href: `${BASE}${l.path}`,
+        path: l.path,
+        hreflang: null,
+        text: l.text,
+        moduleId,
+        listItem: null,
+        pluginSlug: null,
+        pluginSource: null,
+      })),
+      headings: [],
+      images: [],
+    },
+  } as unknown as Required<ContentFeedChromePart>;
 }
 
 const BASE = "https://measure.example";
@@ -96,7 +161,8 @@ export function siteModel(pageCount: number): SiteModel {
     })),
   }));
   const pages = Array.from({ length: pageCount }, (_, i) => modelPage(i, pageCount, sharedContent));
-  return { pages, modules, sharedContent, lists };
+  const footer = footerPart((modules[0] as ContentFeedModule).id);
+  return { pages, modules, sharedContent, lists, chrome: { [footer.hash]: footer } };
 }
 
 function modelPage(
@@ -232,5 +298,5 @@ function modelPage(
       ogDescription: "",
     },
   };
-  return { pageId, path, output, audit, draft };
+  return { pageId, path, output, audit, chrome: { before: [], after: ["f".repeat(64)] }, draft };
 }

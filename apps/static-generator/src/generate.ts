@@ -111,6 +111,7 @@ import {
   staticFileCollisions,
   staticFileContentTypeHeader,
   stripContentInstances,
+  stripPageParts,
   type ThemeDocument,
   themeFaviconRendition,
   trimSlashes,
@@ -1537,6 +1538,9 @@ async function buildSite(
           // Epic #1644 — the feed tells two placements of one design apart by
           // their content instance; the stamp is stripped before the write.
           stampContentInstances: pageOutput !== null,
+          // S3 (#1876) — where the page's own body and each layout part
+          // begin, for the feed; the marks are removed before the write.
+          markParts: pageOutput !== null,
           // #1929 review — where the plugin scripts and data go (plugin-assets pass).
           markBodyEnd: true,
           // #1875 — the layout's header, footer and menus render once per
@@ -1799,8 +1803,8 @@ async function buildSite(
       // for room in the output's window of files in flight, never for the
       // destination: the next chunk composes while these upload.
       for (const p of pages) {
-        // The feed's placement stamps never reach a published file.
-        const content = pageOutput ? stripContentInstances(p.html) : p.html;
+        // The feed's placement stamps and part marks never reach a published file.
+        const content = pageOutput ? stripPageParts(stripContentInstances(p.html)) : p.html;
         // #1878 — the record names each file by its bytes.
         if (recording !== null) hashOf.set(p, fileHash(content));
         await writeBuildFile(p.relPath, content, contentTypeOverrides[p.relPath]);

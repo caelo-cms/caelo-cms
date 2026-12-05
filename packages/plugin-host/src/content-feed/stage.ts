@@ -17,9 +17,17 @@
  * catches it up from the store this Stage fills. Deliveries are pending
  * for the run until `collections.finish_stage` commits them; a failed
  * Stage discards them (`content_feed.discard_run`).
+ *
+ * S3 (#1876) — a page's facts come in parts: its own, and one per stretch
+ * of its layout's chrome, keyed by the hash of their facts. The store keeps
+ * a page's own facts again only when they changed (else the page's row
+ * names the facts it holds and takes the page's new chrome and source),
+ * and a part once however many pages name it: a menu change writes the new
+ * parts and a reference per page, not every page's facts.
  */
 
 import {
+  type ContentFeedChromeRefs,
   type ContentFeedSettings,
   FEED_CALL_PAGES,
   type PageOutputFacts,
@@ -30,6 +38,7 @@ import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { hostInfra, hostSystemActorId, loadedPlugins } from "../dispatch.js";
 import {
+  type ChunkChromePart,
   type ChunkPage,
   callFinal,
   type DeliveryRecord,
@@ -64,12 +73,18 @@ export interface OfferedPage {
 /** One page's facts, with the hash they were read from and its placements as offered. */
 export interface DeliveredPage {
   readonly htmlHash: string;
+  /** Its own output facts: the body's texts and links, everything page-wide. */
   readonly facts: PageOutputFacts;
-  /** Its audit facts (the content feed's `audit` detail) and their hash. */
+  /** Its own audit facts (the content feed's `audit` detail) and their hash. */
   readonly audit: PluginAuditPageFacts;
   readonly auditHash: string;
+  /** Its layout's parts around its body, by hash. */
+  readonly chrome: ContentFeedChromeRefs;
   readonly placements: Placements;
 }
+
+/** One chrome part a delivery's pages name, with both kinds of facts. */
+export type DeliveredChromePart = ChunkChromePart;
 
 /**
  * What the end of a build reports: which plugins' handlers failed, with
@@ -106,6 +121,14 @@ interface RunState {
   readonly settings: Map<string, Map<string, ContentFeedSettings>>;
   /** Per page offered, the hash it ships under. */
   readonly sources: Map<string, string>;
+  /**
+   * Per page to read that the store holds, the hashes of the own facts it
+   * holds: a page whose own facts read the same keeps them, and only its
+   * chrome, source and placements are written (S3).
+   */
+  readonly stored: Map<string, { readonly factsHash: string; readonly auditHash: string }>;
+  /** The chrome parts this run wrote, so each is written once. */
+  readonly written: Set<string>;
   /** Plugins whose handler failed in this run, with the first error. */
   readonly failed: Map<string, string>;
   /** Plugins whose answer to a call with pages asked for a full pass: asked at the Stage's end. */
@@ -177,6 +200,8 @@ async function openRun(runId: string): Promise<RunState> {
     needs: new Map(),
     settings: new Map(),
     sources: new Map(),
+    stored: new Map(),
+    written: new Set(),
     failed: new Map(),
     passWanted: new Set(),
   };
@@ -235,6 +260,7 @@ export async function feedStageNeeds(
     }
     const r = await op<{
       read: string[];
+      stored: { pageId: string; factsHash: string; auditHash: string }[];
       needs: { pluginId: string; pageId: string; receivedHash: string | null }[];
     }>("content_feed.stage_offer", {
       runId,
@@ -246,6 +272,8 @@ export async function feedStageNeeds(
       plugins,
     });
     for (const id of r.read) out.add(id);
+    for (const st of r.stored)
+      state.stored.set(st.pageId, { factsHash: st.factsHash, auditHash: st.auditHash });
     for (const n of r.needs) {
       let m = state.needs.get(n.pluginId);
       if (!m) {
@@ -259,31 +287,79 @@ export async function feedStageNeeds(
   return [...out];
 }
 
-/** Facts per store write: a page's facts can take a few hundred KB. */
-const STORE_WRITE_PAGES = 100;
+/**
+ * Rows per store write (the op's cap): a page's facts can take a few
+ * hundred KB, so a row with facts weighs {@link FACTS_ROW_WEIGHT}; one that
+ * names the held facts (its chrome and source only) weighs 1.
+ */
+const STORE_WRITE_ROWS = 500;
+/** A row with facts against one without: at most 100 pages' facts per write. */
+const FACTS_ROW_WEIGHT = 5;
 /** Bytes of facts per store write: one statement's parameter stays small. */
 const STORE_WRITE_BYTES = 8 * 1024 * 1024;
 
-/** The fresh pages in writes of at most {@link STORE_WRITE_PAGES} and {@link STORE_WRITE_BYTES}. */
-function storeWrites(pages: readonly DeliveredPage[]): DeliveredPage[][] {
-  const out: DeliveredPage[][] = [];
-  let batch: DeliveredPage[] = [];
+/** One page's row of a store write: its own facts, or none when the store holds them unchanged. */
+interface StoreWrite {
+  readonly page: DeliveredPage;
+  /** False: the store holds the page's own facts as they are; only its chrome, source and placements are written. */
+  readonly facts: boolean;
+}
+
+/** One store write: the pages' rows and the parts they name that the store lacks. */
+interface StoreBatch {
+  readonly rows: StoreWrite[];
+  readonly parts: DeliveredChromePart[];
+}
+
+/**
+ * The pages and new parts in writes of at most {@link STORE_WRITE_ROWS}
+ * weighted rows and {@link STORE_WRITE_BYTES} of facts.
+ */
+function storeWrites(
+  rows: readonly StoreWrite[],
+  parts: ReadonlyMap<string, DeliveredChromePart>,
+): StoreBatch[] {
+  const out: StoreBatch[] = [];
+  let batch: StoreBatch = { rows: [], parts: [] };
   let bytes = 0;
-  for (const p of pages) {
+  let weight = 0;
+  const placed = new Set<string>();
+  for (const row of rows) {
+    const p = row.page;
+    const fresh = [...p.chrome.before, ...p.chrome.after].filter(
+      (h) => parts.has(h) && !placed.has(h),
+    );
     const size =
-      Buffer.byteLength(JSON.stringify(p.facts)) + Buffer.byteLength(JSON.stringify(p.audit));
+      (row.facts
+        ? Buffer.byteLength(JSON.stringify(p.facts)) + Buffer.byteLength(JSON.stringify(p.audit))
+        : 256) +
+      fresh.reduce((n, h) => {
+        const part = parts.get(h) as DeliveredChromePart;
+        return (
+          n +
+          Buffer.byteLength(JSON.stringify(part.output)) +
+          Buffer.byteLength(JSON.stringify(part.audit))
+        );
+      }, 0);
+    const w = row.facts ? FACTS_ROW_WEIGHT : 1;
     if (
-      batch.length > 0 &&
-      (batch.length === STORE_WRITE_PAGES || bytes + size > STORE_WRITE_BYTES)
+      batch.rows.length > 0 &&
+      (weight + w > STORE_WRITE_ROWS || bytes + size > STORE_WRITE_BYTES)
     ) {
       out.push(batch);
-      batch = [];
+      batch = { rows: [], parts: [] };
       bytes = 0;
+      weight = 0;
     }
-    batch.push(p);
+    weight += w;
+    batch.rows.push(row);
+    for (const h of fresh) {
+      placed.add(h);
+      batch.parts.push(parts.get(h) as DeliveredChromePart);
+    }
     bytes += size;
   }
-  if (batch.length > 0) out.push(batch);
+  if (batch.rows.length > 0) out.push(batch);
   return out;
 }
 
@@ -291,24 +367,39 @@ function storeWrites(pages: readonly DeliveredPage[]): DeliveredPage[][] {
 export async function feedStageDeliver(
   runId: string,
   delivered: readonly DeliveredPage[],
+  chromeParts: readonly DeliveredChromePart[],
 ): Promise<void> {
   const state = await stateOf(runId);
+  const parts = new Map(chromeParts.map((p) => [p.hash, p] as const));
   // Every page read is kept for the run, also one whose HTML is unchanged
   // but which a plugin needed again (a module's placement step moved): its
-  // facts carry the counts this build saw (Codex on #1845).
-  for (const write of storeWrites(delivered)) {
+  // facts carry the counts this build saw (Codex on #1845). Its own facts
+  // are written only when they differ from what the store holds (S3), and
+  // a part only once per run (the op skips those the store holds).
+  const rows: StoreWrite[] = delivered.map((d) => {
+    const held = state.stored.get(d.facts.pageId);
+    state.stored.delete(d.facts.pageId);
+    return {
+      page: d,
+      facts: !(held && held.factsHash === d.facts.outputHash && held.auditHash === d.auditHash),
+    };
+  });
+  const unwritten = new Map([...parts].filter(([hash]) => !state.written.has(hash)));
+  for (const write of storeWrites(rows, unwritten)) {
     await op("content_feed.store_facts", {
       runId,
-      pages: write.map((d) => ({
+      pages: write.rows.map(({ page: d, facts }) => ({
         pageId: d.facts.pageId,
         sourceHash: d.htmlHash,
         factsHash: d.facts.outputHash,
-        facts: d.facts,
         auditHash: d.auditHash,
-        audit: d.audit,
+        ...(facts ? { facts: d.facts, audit: d.audit } : {}),
+        chrome: d.chrome,
         placements: d.placements,
       })),
+      parts: write.parts.map((p) => ({ hash: p.hash, output: p.output, audit: p.audit })),
     });
+    for (const p of write.parts) state.written.add(p.hash);
   }
   const pages = new Map<string, ChunkPage>(
     delivered.map((d) => [
@@ -319,6 +410,7 @@ export async function feedStageDeliver(
         facts: d.facts,
         audit: d.audit,
         auditHash: d.auditHash,
+        chrome: d.chrome,
         placements: d.placements,
       },
     ]),
@@ -356,6 +448,7 @@ export async function feedStageDeliver(
     pass: null,
     publishedPageCount: state.publishedPageCount,
     pages,
+    parts,
     targets: chunks,
   });
   for (const [pluginId, error] of result.failed)
@@ -470,12 +563,14 @@ async function regroupAfterRemoval(
     }
     for (let i = 0; i < again.length; i += FEED_CALL_PAGES) {
       const slice = again.slice(i, i + FEED_CALL_PAGES);
-      const pages = new Map((await storePages(slice, runId)).map((p) => [p.pageId, p] as const));
+      const stored = await storePages(slice, runId);
+      const pages = new Map(stored.pages.map((p) => [p.pageId, p] as const));
       const result = await deliverChunk({
         runId,
         pass: null,
         publishedPageCount: builtPageIds.length,
         pages,
+        parts: stored.parts,
         targets: [
           {
             target,

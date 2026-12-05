@@ -194,9 +194,42 @@ export function anchorDocuments(
     readonly placementOf: (moduleId: string) => number;
   },
 ): AnchorDoc[] {
+  return linkAnchors(facts.links, facts, opts);
+}
+
+/**
+ * S3 (#1876) — the anchor documents of a chrome part's links (the feed
+ * hands each part once per call, apart from the pages that show it): its
+ * navigation blocks' links, as {@link anchorDocuments} counts them on a
+ * page. A link of the layout's own markup outside every module names no
+ * block and is not counted.
+ */
+export function chromeAnchorDocuments(
+  links: PageOutputFacts["links"],
+  lang: string,
+  opts: {
+    readonly chromeLinks: boolean;
+    readonly placementOf: (moduleId: string) => number;
+  },
+): AnchorDoc[] {
+  return linkAnchors(
+    links.filter((l) => l.zone === "layout" && l.moduleId !== null),
+    { pageId: "", path: "", lang },
+    opts,
+  );
+}
+
+function linkAnchors(
+  links: PageOutputFacts["links"],
+  facts: Pick<PageOutputFacts, "pageId" | "path" | "lang">,
+  opts: {
+    readonly chromeLinks: boolean;
+    readonly placementOf: (moduleId: string) => number;
+  },
+): AnchorDoc[] {
   const out = new Map<string, AnchorDoc>();
-  const own = canonicalSitePath(facts.path);
-  for (const link of facts.links) {
+  const own = canonicalSitePath(facts.path || "/");
+  for (const link of links) {
     // A link names an address of the site, not the page this build found
     // there: the search resolves it to whatever page is there when the
     // visitor searches, so a page published or created at that address

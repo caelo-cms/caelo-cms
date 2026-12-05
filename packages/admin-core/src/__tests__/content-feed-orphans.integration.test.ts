@@ -72,7 +72,7 @@ async function analyze(): Promise<void> {
   const su = new SQL(u.toString());
   try {
     await su.unsafe(
-      "ANALYZE stage_page_fact_sets, stage_page_facts, stage_output_commits, deploy_runs, plugin_feed_rows_pending, plugin_feed_delivery_pending, plugin_feed_findings_pending",
+      "ANALYZE stage_page_fact_sets, stage_page_facts, stage_chrome_part_sets, stage_chrome_parts, stage_output_commits, deploy_runs, plugin_feed_rows_pending, plugin_feed_delivery_pending, plugin_feed_findings_pending",
     );
   } finally {
     await su.end();
@@ -93,15 +93,22 @@ async function seedRun(status: "running" | "failed" | "succeeded", lease: string
   });
 }
 
-/** Sets of `runId` no store row names: one with facts, one with only its placements. */
+/**
+ * Sets of `runId` no store row names: one with facts, one that names the
+ * facts the store holds (only its placements, chrome or source moved), and
+ * a chrome part (S3, #1876).
+ */
 async function seedSets(runId: string): Promise<void> {
   await sqlSystem(async (tx) => {
     await tx`
       INSERT INTO stage_page_fact_sets (run_id, page_id, source_hash, facts_hash, facts, audit_hash, audit_facts)
       VALUES (${runId}::uuid, ${crypto.randomUUID()}::uuid, ${HASH}, ${HASH}, '{}'::jsonb, ${HASH}, '{}'::jsonb)`;
     await tx`
-      INSERT INTO stage_page_fact_sets (run_id, page_id, source_hash, placements)
-      VALUES (${runId}::uuid, ${crypto.randomUUID()}::uuid, ${HASH}, '[]'::jsonb)`;
+      INSERT INTO stage_page_fact_sets (run_id, page_id, source_hash, facts_hash, audit_hash, placements)
+      VALUES (${runId}::uuid, ${crypto.randomUUID()}::uuid, ${HASH}, ${HASH}, ${HASH}, '[]'::jsonb)`;
+    await tx`
+      INSERT INTO stage_chrome_part_sets (run_id, hash, output, audit)
+      VALUES (${runId}::uuid, ${HASH}, '{}'::jsonb, '{}'::jsonb)`;
   });
 }
 
@@ -130,6 +137,7 @@ async function leftOf(runId: string): Promise<Record<string, number>> {
     const out: Record<string, number> = {};
     for (const table of [
       "stage_page_fact_sets",
+      "stage_chrome_part_sets",
       "plugin_feed_rows_pending",
       "plugin_feed_run_plugins",
       "plugin_feed_delivery_pending",
@@ -149,6 +157,7 @@ async function leftOf(runId: string): Promise<Record<string, number>> {
 
 const none = {
   stage_page_fact_sets: 0,
+  stage_chrome_part_sets: 0,
   plugin_feed_rows_pending: 0,
   plugin_feed_run_plugins: 0,
   plugin_feed_delivery_pending: 0,

@@ -380,9 +380,11 @@ async function openStage(
         facts: factsOf(pageId, title, modules),
         audit,
         auditHash: hex(JSON.stringify(audit)),
+        chrome: { before: [], after: [] },
         placements: modules.map((m) => [m.moduleId, m.count] as [string, number]),
       };
     }),
+    [],
   );
   return {
     runId,

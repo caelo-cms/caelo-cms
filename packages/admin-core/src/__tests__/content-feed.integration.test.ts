@@ -576,15 +576,20 @@ describe("the content feed at a Stage (#1843)", () => {
       ownCalls.length = 0;
       const needed = await services.feedStageNeeds(runId, offered, offered.length);
       expect(needed).toEqual([changed]);
-      await services.feedStageDeliver(runId, [
-        {
-          htmlHash: hex("edited"),
-          facts: factsOf(changed, "p3-edited"),
-          audit: auditOf(changed, "p3-edited"),
-          auditHash: hex("p3-edited audit"),
-          placements: [],
-        },
-      ]);
+      await services.feedStageDeliver(
+        runId,
+        [
+          {
+            htmlHash: hex("edited"),
+            facts: factsOf(changed, "p3-edited"),
+            audit: auditOf(changed, "p3-edited"),
+            auditHash: hex("p3-edited audit"),
+            chrome: { before: [], after: [] },
+            placements: [],
+          },
+        ],
+        [],
+      );
       expect(pagesOf(ownCalls).map((p) => p.pageId)).toEqual([changed]);
       expect(ownCalls.every((c) => c.runId === runId && c.pass === null)).toBe(true);
       const finish = await services.feedStageFinish(

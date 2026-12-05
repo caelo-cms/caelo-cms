@@ -80,7 +80,11 @@ export interface PageOutputText {
   readonly source: string;
   /** 1–6 when the run is inside a heading ({@link headingLevel}), else null. */
   readonly heading: number | null;
-  /** The `id` of the nearest heading or section at or before the run: the link target of its section. */
+  /**
+   * The `id` of the nearest heading or section at or before the run: the
+   * link target of its section. Null in a chrome part (S3, #1876): the
+   * layout's text belongs to no section of the page.
+   */
   readonly anchor: string | null;
   /** True inside a `<form>`; field labels and buttons are form text. */
   readonly inForm: boolean;

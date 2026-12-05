@@ -356,6 +356,10 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "a running Stage's end of the staged page store (#1843): its counts and the pages it no longer builds, applied or dropped with the run",
   stage_page_fact_sets:
     "each Stage's page facts (#1843): the staged page store names a committed Stage's sets, a failed Stage's go with the run; derived from the build",
+  stage_chrome_part_sets:
+    "each Stage's new chrome parts (#1876): the staged page store names a committed Stage's parts, a failed Stage's go with the run; derived from the build",
+  stage_chrome_parts:
+    "derived from Stage output (#1876): which Stage's set holds each chrome part of the staged page store and how many of its pages name it; a Stage refills what is missing",
   plugin_feed_rows_pending:
     "a running Stage's feed answer rows (#1843): applied as the plugin, through its storage operations (journaled there), at the Stage's commit, or dropped with the run",
   plugin_feed_run_plugins:

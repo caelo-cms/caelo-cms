@@ -38,6 +38,7 @@ import {
 } from "@caelo-cms/plugin-sdk";
 import { type SourceRegion, sourceRegionLookup } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
+import { PAGE_PARSE_OPTIONS, type ParseCursor, type ParseSink } from "../page-output-facts.js";
 import { type CollectorScope, createPageFactCollectors } from "./collectors.js";
 import { resolveLink, type SiteHosts } from "./site-urls.js";
 
@@ -186,6 +187,33 @@ export function extractPageFacts(
   hosts: SiteHosts,
   sitemap: SitemapAlternates,
 ): PluginAuditPageFacts {
+  let parser: Parser | null = null;
+  const sink = auditPageFactsSink(page, hosts, sitemap, () => parser as Parser);
+  parser = new Parser(sink, PAGE_PARSE_OPTIONS);
+  parser.write(page.html);
+  parser.end();
+  return sink.facts();
+}
+
+/** Where each entry of the audit facts' cut-able lists was taken (see `FactOffsets`). */
+export interface AuditFactOffsets {
+  readonly texts: readonly number[];
+  readonly links: readonly number[];
+  readonly headings: readonly number[];
+  readonly images: readonly number[];
+}
+
+/**
+ * The audit-facts reader as a sink of one parser pass over `page.html`
+ * ({@link extractPageFacts} drives it alone; the content feed drives it
+ * beside the output facts' reader, one parse for both).
+ */
+export function auditPageFactsSink(
+  page: AuditFactsPage,
+  hosts: SiteHosts,
+  sitemap: SitemapAlternates,
+  cursor: () => ParseCursor,
+): ParseSink & { facts(): PluginAuditPageFacts; offsets(): AuditFactOffsets } {
   let lang: string | null = null;
   let title: string | null = null;
   let metaDescription: string | null = null;
@@ -195,7 +223,9 @@ export function extractPageFacts(
   const ogLocaleAlternates: string[] = [];
   const alternates: Alternate[] = [];
   const links: PluginAuditPageFacts["links"][number][] = [];
+  const linkAt: number[] = [];
   const texts: PluginAuditPageFacts["texts"][number][] = [];
+  const textAt: number[] = [];
   const cutFacts = new Set<PluginAuditFactName>();
   let base = page.url;
   let inTitle = false;
@@ -218,14 +248,19 @@ export function extractPageFacts(
   const collectors = createPageFactCollectors(
     (raw) => urlOf(raw, base, hosts),
     (fact) => cutFacts.add(fact),
+    () => cursor().startIndex,
   );
   const regionAt = sourceRegionLookup(page.html);
-  /** `region`: the one at a text node's own offset, or an attribute's element's. */
+  /**
+   * `region`: the one at a text node's own offset, or an attribute's
+   * element's; `at`: the offset the run is taken at.
+   */
   const addText = (
     raw: string,
     scope: Scope,
     source: string,
     region: Pick<SourceRegion, "slug" | "source"> | null,
+    at: number,
   ) => {
     const text = collapse(raw);
     if (text === "" || !/\p{L}/u.test(text)) return;
@@ -241,144 +276,146 @@ export function extractPageFacts(
       pluginSource: region?.source ?? null,
       source: scope.code || scope.noTranslate ? "literal" : source,
     });
+    textAt.push(at);
   };
-  const parser: Parser = new Parser(
-    {
-      onopentag(name, attrs) {
-        const parent = top();
-        const moduleId = attrs["data-caelo-module-id"];
-        const translate = attrs.translate?.toLowerCase();
-        const region = regionAt(parser.startIndex);
-        const scope: Scope = {
-          tag: name,
-          moduleId: moduleId ?? parent.moduleId,
-          // A nested module root starts outside every list entry.
-          listItem:
-            attrs["data-caelo-list-item"] ?? (moduleId === undefined ? parent.listItem : null),
-          pluginSlug: region?.slug ?? null,
-          pluginSource: region?.source ?? null,
-          invisible: parent.invisible || INVISIBLE.has(name),
-          inert: parent.inert || name === "template",
-          ariaHidden: parent.ariaHidden || attrs["aria-hidden"]?.trim().toLowerCase() === "true",
-          code: parent.code || LITERAL.has(name),
-          noTranslate: translate === "no" || (translate !== "yes" && parent.noTranslate),
-        };
-        stack.push(scope);
-        collectors.open(name, attrs, scope, stack.length);
-        if (name === "html" && attrs.lang !== undefined) lang = attrs.lang;
-        if (name === "base" && attrs.href !== undefined && base === page.url) {
-          try {
-            base = new URL(attrs.href, page.url).toString();
-          } catch {
-            // A malformed <base> leaves the page URL as the base, as browsers do.
-          }
-        }
-        if (name === "title" && stack.some((s) => s.tag === "head")) {
-          inTitle = true;
-          titleText = "";
-        }
-        if (name === "meta") {
-          const key = (attrs.property ?? attrs.name ?? "").toLowerCase();
-          const content = attrs.content;
-          if (content !== undefined) {
-            if (key === "description") metaDescription = content;
-            else if (key === "robots") robots = content.toLowerCase();
-            else if (key === "og:locale") ogLocale = content;
-            else if (key === "og:locale:alternate") ogLocaleAlternates.push(content);
-          }
-        }
-        if (name === "link" && attrs.href !== undefined) {
-          const rels = (attrs.rel ?? "").toLowerCase().split(/\s+/);
-          if (rels.includes("canonical") && canonical === null) {
-            canonical = urlOf(attrs.href, base, hosts);
-          }
-          if (rels.includes("alternate") && attrs.hreflang !== undefined) {
-            alternates.push({ hreflang: attrs.hreflang, ...urlOf(attrs.href, base, hosts) });
-          }
-        }
-        if (scope.invisible) return;
-        for (const attr of VISIBLE_ATTRS) {
-          const v = attrs[attr];
-          if (v !== undefined) addText(v, scope, attr, placeRegion(scope));
-        }
-        // An image hidden from assistive technology (aria-hidden on it or
-        // around it) names nothing: screen readers never read its alt.
-        if (name === "img" && attrs.alt !== undefined && !scope.ariaHidden) {
-          for (const l of open) l.imageAlt += ` ${attrs.alt}`;
-        }
-        if (name === "input" && BUTTON_INPUTS.has((attrs.type ?? "").toLowerCase())) {
-          if (attrs.value !== undefined) addText(attrs.value, scope, "value", placeRegion(scope));
-        }
-        if (name === "a" && attrs.href !== undefined) {
-          open.push({
-            href: attrs.href,
-            hreflang: attrs.hreflang ?? null,
-            label: attrs["aria-label"] ?? attrs.title ?? null,
-            scope,
-            text: "",
-            imageAlt: "",
-            depth: stack.length,
-          });
-        }
-      },
-      ontext(raw) {
-        if (inTitle) titleText += raw;
-        const scope = top();
-        collectors.text(raw, scope);
-        if (scope.invisible) return;
-        for (const l of open) l.text += raw;
-        addText(raw, scope, "text", regionAt(parser.endIndex));
-      },
-      onclosetag(name) {
-        if (name === "title" && inTitle) {
-          inTitle = false;
-          if (title === null) title = collapse(titleText);
-        }
-        const last = open[open.length - 1];
-        if (name === "a" && last && last.depth === stack.length) {
-          open.pop();
-          if (links.length >= AUDIT_FACT_LIMITS.links) cutFacts.add("links");
-          else {
-            links.push({
-              ...urlOf(last.href, base, hosts),
-              hreflang: last.hreflang,
-              // The link's name: its visible text, else the alt of its
-              // images (a linked logo), else aria-label / title.
-              text: cut(
-                collapse(last.text) || collapse(last.imageAlt) || collapse(last.label ?? ""),
-              ),
-              moduleId: last.scope.moduleId,
-              listItem: last.scope.listItem,
-              pluginSlug: last.scope.pluginSlug,
-              pluginSource: last.scope.pluginSource,
-            });
-          }
-        }
-        collectors.close(name, stack.length);
-        stack.pop();
-      },
-    },
-    { decodeEntities: true, lowerCaseTags: true, lowerCaseAttributeNames: true },
-  );
-  parser.write(page.html);
-  parser.end();
   return {
-    pageId: page.pageId,
-    path: page.path,
-    lang,
-    title,
-    metaDescription,
-    canonical,
-    robots,
-    ogLocale,
-    ogLocaleAlternates,
-    alternates,
-    sitemapAlternates: pageSitemapAlternates(page, hosts, sitemap),
-    links,
-    texts,
-    ...collectors.result(),
-    truncated: cutFacts.size > 0,
-    truncatedFacts: FACT_ORDER.filter((f) => cutFacts.has(f)),
+    onopentag(name, attrs) {
+      const at = cursor().startIndex;
+      const parent = top();
+      const moduleId = attrs["data-caelo-module-id"];
+      const translate = attrs.translate?.toLowerCase();
+      const region = regionAt(at);
+      const scope: Scope = {
+        tag: name,
+        moduleId: moduleId ?? parent.moduleId,
+        // A nested module root starts outside every list entry.
+        listItem:
+          attrs["data-caelo-list-item"] ?? (moduleId === undefined ? parent.listItem : null),
+        pluginSlug: region?.slug ?? null,
+        pluginSource: region?.source ?? null,
+        invisible: parent.invisible || INVISIBLE.has(name),
+        inert: parent.inert || name === "template",
+        ariaHidden: parent.ariaHidden || attrs["aria-hidden"]?.trim().toLowerCase() === "true",
+        code: parent.code || LITERAL.has(name),
+        noTranslate: translate === "no" || (translate !== "yes" && parent.noTranslate),
+      };
+      stack.push(scope);
+      collectors.open(name, attrs, scope, stack.length);
+      if (name === "html" && attrs.lang !== undefined) lang = attrs.lang;
+      if (name === "base" && attrs.href !== undefined && base === page.url) {
+        try {
+          base = new URL(attrs.href, page.url).toString();
+        } catch {
+          // A malformed <base> leaves the page URL as the base, as browsers do.
+        }
+      }
+      if (name === "title" && stack.some((s) => s.tag === "head")) {
+        inTitle = true;
+        titleText = "";
+      }
+      if (name === "meta") {
+        const key = (attrs.property ?? attrs.name ?? "").toLowerCase();
+        const content = attrs.content;
+        if (content !== undefined) {
+          if (key === "description") metaDescription = content;
+          else if (key === "robots") robots = content.toLowerCase();
+          else if (key === "og:locale") ogLocale = content;
+          else if (key === "og:locale:alternate") ogLocaleAlternates.push(content);
+        }
+      }
+      if (name === "link" && attrs.href !== undefined) {
+        const rels = (attrs.rel ?? "").toLowerCase().split(/\s+/);
+        if (rels.includes("canonical") && canonical === null) {
+          canonical = urlOf(attrs.href, base, hosts);
+        }
+        if (rels.includes("alternate") && attrs.hreflang !== undefined) {
+          alternates.push({ hreflang: attrs.hreflang, ...urlOf(attrs.href, base, hosts) });
+        }
+      }
+      if (scope.invisible) return;
+      for (const attr of VISIBLE_ATTRS) {
+        const v = attrs[attr];
+        if (v !== undefined) addText(v, scope, attr, placeRegion(scope), at);
+      }
+      // An image hidden from assistive technology (aria-hidden on it or
+      // around it) names nothing: screen readers never read its alt.
+      if (name === "img" && attrs.alt !== undefined && !scope.ariaHidden) {
+        for (const l of open) l.imageAlt += ` ${attrs.alt}`;
+      }
+      if (name === "input" && BUTTON_INPUTS.has((attrs.type ?? "").toLowerCase())) {
+        if (attrs.value !== undefined) addText(attrs.value, scope, "value", placeRegion(scope), at);
+      }
+      if (name === "a" && attrs.href !== undefined) {
+        open.push({
+          href: attrs.href,
+          hreflang: attrs.hreflang ?? null,
+          label: attrs["aria-label"] ?? attrs.title ?? null,
+          scope,
+          text: "",
+          imageAlt: "",
+          depth: stack.length,
+        });
+      }
+    },
+    ontext(raw) {
+      if (inTitle) titleText += raw;
+      const scope = top();
+      collectors.text(raw, scope);
+      if (scope.invisible) return;
+      for (const l of open) l.text += raw;
+      const at = cursor().endIndex;
+      addText(raw, scope, "text", regionAt(at), at);
+    },
+    onclosetag(name) {
+      if (name === "title" && inTitle) {
+        inTitle = false;
+        if (title === null) title = collapse(titleText);
+      }
+      const last = open[open.length - 1];
+      if (name === "a" && last && last.depth === stack.length) {
+        open.pop();
+        if (links.length >= AUDIT_FACT_LIMITS.links) cutFacts.add("links");
+        else {
+          links.push({
+            ...urlOf(last.href, base, hosts),
+            hreflang: last.hreflang,
+            // The link's name: its visible text, else the alt of its
+            // images (a linked logo), else aria-label / title.
+            text: cut(collapse(last.text) || collapse(last.imageAlt) || collapse(last.label ?? "")),
+            moduleId: last.scope.moduleId,
+            listItem: last.scope.listItem,
+            pluginSlug: last.scope.pluginSlug,
+            pluginSource: last.scope.pluginSource,
+          });
+          linkAt.push(cursor().startIndex);
+        }
+      }
+      collectors.close(name, stack.length);
+      stack.pop();
+    },
+    facts() {
+      return {
+        pageId: page.pageId,
+        path: page.path,
+        lang,
+        title,
+        metaDescription,
+        canonical,
+        robots,
+        ogLocale,
+        ogLocaleAlternates,
+        alternates,
+        sitemapAlternates: pageSitemapAlternates(page, hosts, sitemap),
+        links,
+        texts,
+        ...collectors.result(),
+        truncated: cutFacts.size > 0,
+        truncatedFacts: FACT_ORDER.filter((f) => cutFacts.has(f)),
+      };
+    },
+    offsets() {
+      return { texts: textAt, links: linkAt, ...collectors.offsets() };
+    },
   };
 }
 

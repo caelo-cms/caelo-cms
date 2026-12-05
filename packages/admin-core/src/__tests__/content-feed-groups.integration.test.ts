@@ -297,9 +297,11 @@ async function stage(
         facts: factsOf(pageId, title),
         audit,
         auditHash: hex(JSON.stringify(audit)),
+        chrome: { before: [], after: [] },
         placements: [],
       };
     }),
+    [],
   );
   const finish = await localBuildPluginServices.feedStageFinish(runId, built, []);
   // A plugin that is catching up gets nothing of a Stage: its pass delivers it.

@@ -18,10 +18,22 @@
  * recorded without a call keeps its findings. A finding that names a page
  * the plugin was not given here fails the plugin's call: it would be
  * replaced by nothing when that page comes again.
+ *
+ * Chrome (S3, #1876): a page's facts come in parts, its own and one per
+ * stretch of its layout's chrome, each part keyed by the hash of its facts
+ * (`ChunkChromePart`). Every call carries the parts its pages name, once.
+ * What the plugin received of a page is its own facts' hash with its parts'
+ * (`receivedHashOf`, `<own>.<chrome>`), so a page whose only change is its
+ * chrome is told apart: to a subscription with `chrome: "items"` it comes
+ * as a reference change (`chromeChanges`, no own facts, its findings kept);
+ * with `chrome: "pages"` (the default) it comes again whole.
  */
 
 import {
   type ContentFeedArgs,
+  type ContentFeedChromeChange,
+  type ContentFeedChromePart,
+  type ContentFeedChromeRefs,
   type ContentFeedMore,
   type ContentFeedPage,
   type ContentFeedPassProgress,
@@ -74,15 +86,42 @@ export interface FeedTarget {
   readonly run: ContentFeedRunInputs;
 }
 
-/** One page of a chunk: the hash of what it ships, its facts, and its placements as the build counted them. */
+/**
+ * One page of a chunk: the hash of what it ships, its own facts, its
+ * chrome's parts, and its placements as the build counted them.
+ */
 export interface ChunkPage {
   readonly pageId: string;
   readonly sourceHash: string;
+  /** Its own output facts: the body's texts and links, everything page-wide. */
   readonly facts: PageOutputFacts;
-  /** Its audit facts (`details: ["audit"]`) and their hash. */
+  /** Its own audit facts (`details: ["audit"]`) and their hash. */
   readonly audit: PluginAuditPageFacts;
   readonly auditHash: string;
+  /** Its layout's parts around its body, by hash. */
+  readonly chrome: ContentFeedChromeRefs;
   readonly placements: Placements;
+}
+
+/** One part of a page's chrome with both kinds of facts, as the store and a chunk hold it. */
+export interface ChunkChromePart {
+  readonly hash: string;
+  readonly output: NonNullable<ContentFeedChromePart["output"]>;
+  readonly audit: NonNullable<ContentFeedChromePart["audit"]>;
+}
+
+/** The chrome parts a chunk's pages name, by hash. */
+export type ChunkParts = ReadonlyMap<string, ChunkChromePart>;
+
+/** The hashes of a page's parts, in document order. */
+function partsOf(refs: ContentFeedChromeRefs): string[] {
+  return [...refs.before, ...refs.after];
+}
+
+/** One key for a page's chrome ("" without parts): a part replaced, moved or gone changes it. */
+export function chromeKeyOf(refs: ContentFeedChromeRefs): string {
+  if (refs.before.length === 0 && refs.after.length === 0) return "";
+  return feedHash(`${refs.before.join(",")}|${refs.after.join(",")}`);
 }
 
 /** What one plugin received of one page, as `content_feed.record` stores it. */
@@ -130,22 +169,32 @@ export function itemHashOf(sourceHash: string, settingsHash: string, stepsKey: s
 }
 
 /**
- * The hash of what the plugin received: the facts with its page settings
- * and steps, and the audit facts when it subscribes to them (`auditHash`,
- * else ""): a JSON-LD block the output facts do not carry changes them.
+ * The hash of what the plugin received: the page's own facts with its page
+ * settings and steps, and its own audit facts when it subscribes to them
+ * (`auditHash`, else ""): a JSON-LD block the output facts do not carry
+ * changes them. Then, after a dot, its chrome's key (`chromeKey`, else
+ * nothing), so a change of the chrome alone is told apart
+ * ({@link ownReceived}).
  */
 export function receivedHashOf(
   factsHash: string,
   settingsHash: string,
   stepsKey: string,
   auditHash = "",
+  chromeKey = "",
 ): string {
   let h = settingsHash ? feedHash(`${factsHash}\n${settingsHash}`) : factsHash;
   if (auditHash) h = feedHash(`${h}\naudit:${auditHash}`);
   // The modules' steps: a block whose step moved with the site's size comes
   // again although the page's facts are the same.
   if (stepsKey) h = feedHash(`${h}\nsteps:${stepsKey}`);
-  return h;
+  return chromeKey ? `${h}.${chromeKey}` : h;
+}
+
+/** The part of a received hash that its own facts, settings and steps make (before the chrome's key). */
+export function ownReceived(received: string): string {
+  const dot = received.indexOf(".");
+  return dot === -1 ? received : received.slice(0, dot);
 }
 
 /** One target's part of a chunk. */
@@ -209,42 +258,130 @@ export function feedBatches(
   pages: readonly ContentFeedPage[],
   run: ContentFeedRunInputs | number,
   together: ReadonlyMap<string, string> = new Map(),
+  partBytes: ReadonlyMap<string, number> = new Map(),
 ): ContentFeedPage[][] {
+  // Units in the order of their first page: a group, or a page alone.
+  const units = new Map<string, ContentFeedPage[]>();
+  for (const p of pages) {
+    const key = together.get(p.pageId) ?? `page:${p.pageId}`;
+    const unit = units.get(key) ?? [];
+    unit.push(p);
+    units.set(key, unit);
+  }
+  return packCalls([...units.values()], run, partBytes, (p) => p.chrome);
+}
+
+/**
+ * Splits entries into calls of at most {@link FEED_CALL_PAGES} and the bytes
+ * left beside the run inputs, each unit whole: an entry's own bytes, and
+ * each chrome part it names once per call (`partBytes`, a part's facts as
+ * the call carries them; a part not in it counts nothing).
+ */
+function packCalls<T>(
+  units: readonly (readonly T[])[],
+  run: ContentFeedRunInputs | number,
+  partBytes: ReadonlyMap<string, number>,
+  chromeOf: (entry: T) => ContentFeedChromeRefs | undefined,
+): T[][] {
   // The run inputs' bytes that travel with the call (`runInputCallBytes`).
   const runBytes = typeof run === "number" ? run : Buffer.byteLength(JSON.stringify(run));
   const room = Math.max(64 * 1024, FEED_CALL_BYTES - runBytes);
-  // Units in the order of their first page: a group, or a page alone.
-  const units = new Map<string, { pages: ContentFeedPage[]; bytes: number }>();
-  for (const p of pages) {
-    const key = together.get(p.pageId) ?? `page:${p.pageId}`;
-    const unit = units.get(key) ?? { pages: [], bytes: 0 };
-    unit.pages.push(p);
-    unit.bytes += Buffer.byteLength(JSON.stringify(p));
-    units.set(key, unit);
-  }
-  const out: ContentFeedPage[][] = [];
-  let batch: ContentFeedPage[] = [];
+  const out: T[][] = [];
+  let batch: T[] = [];
   let bytes = 0;
-  for (const unit of units.values()) {
+  let carried = new Set<string>();
+  for (const unit of units) {
+    const named = new Set(
+      unit.flatMap((e) => {
+        const refs = chromeOf(e);
+        return refs ? partsOf(refs) : [];
+      }),
+    );
+    const own = unit.reduce((n, e) => n + Buffer.byteLength(JSON.stringify(e)), 0);
+    const partsFor = (have: ReadonlySet<string>) =>
+      [...named].reduce((n, h) => n + (have.has(h) ? 0 : (partBytes.get(h) ?? 0)), 0);
     if (
       batch.length > 0 &&
-      (batch.length + unit.pages.length > FEED_CALL_PAGES || bytes + unit.bytes > room)
+      (batch.length + unit.length > FEED_CALL_PAGES || bytes + own + partsFor(carried) > room)
     ) {
       out.push(batch);
       batch = [];
       bytes = 0;
+      carried = new Set();
     }
-    batch.push(...unit.pages);
-    bytes += unit.bytes;
+    bytes += own + partsFor(carried);
+    for (const h of named) carried.add(h);
+    batch.push(...unit);
   }
   if (batch.length > 0) out.push(batch);
   return out;
 }
 
-/** The pages a call's pages link to, as their output facts name them. */
-function linkTargetsOf(pages: readonly ChunkPage[]): string[] {
+/** The chrome parts a call carries for a subscriber: those its entries name, with the details it reads. */
+function callChrome(
+  target: FeedTarget,
+  parts: ChunkParts,
+  refs: readonly (ContentFeedChromeRefs | undefined)[],
+): Record<string, ContentFeedChromePart> {
+  const details = new Set(target.sub.subscription.details ?? []);
+  const out: Record<string, ContentFeedChromePart> = {};
+  for (const r of refs) {
+    if (!r) continue;
+    for (const hash of partsOf(r)) {
+      if (out[hash]) continue;
+      const part = parts.get(hash);
+      if (!part)
+        throw new Error(
+          `content feed: a page names chrome part ${hash}, which neither the build nor the staged page store holds — a fault in the store's commit, report it with bug_report`,
+        );
+      out[hash] = {
+        hash,
+        ...(details.has("output") ? { output: part.output } : {}),
+        ...(details.has("audit") ? { audit: part.audit } : {}),
+      };
+    }
+  }
+  return out;
+}
+
+/** Whether a subscriber reads a page's facts, and so its chrome parts. */
+function readsChrome(t: FeedTarget): boolean {
+  const details = t.sub.subscription.details ?? [];
+  return details.includes("output") || details.includes("audit");
+}
+
+/** A subscriber's chrome mode ({@link ContentFeedChromeMode}; absent: "pages"). */
+function chromeMode(t: FeedTarget): "pages" | "items" {
+  return t.sub.subscription.chrome ?? "pages";
+}
+
+/** The bytes each part takes in a call of this subscriber (its details only). */
+function partBytesOf(target: FeedTarget, parts: ChunkParts): Map<string, number> {
+  const details = new Set(target.sub.subscription.details ?? []);
+  const out = new Map<string, number>();
+  for (const [hash, p] of parts)
+    out.set(
+      hash,
+      Buffer.byteLength(
+        JSON.stringify({
+          hash,
+          ...(details.has("output") ? { output: p.output } : {}),
+          ...(details.has("audit") ? { audit: p.audit } : {}),
+        }),
+      ),
+    );
+  return out;
+}
+
+/** The pages a call's pages link to, as their output facts name them, their chrome's included. */
+function linkTargetsOf(pages: readonly ChunkPage[], parts: ChunkParts): string[] {
   const ids = new Set<string>();
-  for (const p of pages) for (const l of p.facts.links) if (l.targetPageId) ids.add(l.targetPageId);
+  for (const p of pages) {
+    for (const l of p.facts.links) if (l.targetPageId) ids.add(l.targetPageId);
+    for (const hash of partsOf(p.chrome))
+      for (const l of parts.get(hash)?.output.links ?? [])
+        if (l.targetPageId) ids.add(l.targetPageId);
+  }
   return [...ids];
 }
 
@@ -261,6 +398,7 @@ function feedPage(
     ...(details.has("output") ? { output: page.facts } : {}),
     ...(details.has("settings") && settings ? { settings } : {}),
     ...(details.has("audit") ? { audit: page.audit } : {}),
+    ...(readsChrome(target) ? { chrome: page.chrome } : {}),
     ownRows,
   };
 }
@@ -283,9 +421,10 @@ const READ_PAGES = 1000;
 export async function storePages(
   pageIds: readonly string[],
   runId: string | null = null,
-): Promise<ChunkPage[]> {
+): Promise<StoredPages> {
   const infra = hostInfra();
-  const out: ChunkPage[] = [];
+  const pages: ChunkPage[] = [];
+  const parts = new Map<string, ChunkChromePart>();
   for (let i = 0; i < pageIds.length; i += READ_PAGES) {
     const r = await execute(infra.registry, infra.adapter, systemCtx(), "content_feed.read", {
       pageIds: pageIds.slice(i, i + READ_PAGES),
@@ -296,17 +435,30 @@ export async function storePages(
       throw new Error(
         `content_feed.read: ${"message" in r.error ? String(r.error.message) : r.error.kind}`,
       );
-    for (const p of (r.value as { pages: ChunkPage[] }).pages)
-      out.push({
-        pageId: p.pageId,
-        sourceHash: p.sourceHash,
-        facts: p.facts,
-        audit: p.audit,
-        auditHash: p.auditHash,
-        placements: p.placements,
-      });
+    const read = r.value as { pages: ChunkPage[]; parts: ChunkChromePart[] };
+    for (const p of read.pages) pages.push(chunkPageOf(p));
+    for (const part of read.parts) parts.set(part.hash, part);
   }
-  return out;
+  return { pages, parts };
+}
+
+/** Pages read from the staged page store, with the chrome parts they name. */
+export interface StoredPages {
+  readonly pages: ChunkPage[];
+  readonly parts: Map<string, ChunkChromePart>;
+}
+
+/** A store row as a chunk page (only the fields a chunk carries). */
+export function chunkPageOf(p: ChunkPage): ChunkPage {
+  return {
+    pageId: p.pageId,
+    sourceHash: p.sourceHash,
+    facts: p.facts,
+    audit: p.audit,
+    auditHash: p.auditHash,
+    chrome: p.chrome,
+    placements: p.placements,
+  };
 }
 
 /** The args of one call, the rest filled in. */
@@ -320,7 +472,14 @@ function argsOf(
   part: Partial<
     Pick<
       ContentFeedArgs,
-      "pages" | "linkedRows" | "more" | "final" | "removed" | "placementChanges"
+      | "pages"
+      | "linkedRows"
+      | "more"
+      | "final"
+      | "removed"
+      | "placementChanges"
+      | "chrome"
+      | "chromeChanges"
     >
   >,
 ): ContentFeedArgs {
@@ -337,6 +496,8 @@ function argsOf(
     publishedPageCount: base.publishedPageCount,
     run: target.run,
     more: part.more ?? null,
+    chrome: part.chrome ?? {},
+    chromeChanges: part.chromeChanges ?? [],
   };
 }
 
@@ -350,6 +511,8 @@ export async function deliverChunk(input: {
   readonly pass: ReadonlyMap<string, ContentFeedPassProgress> | null;
   readonly publishedPageCount: number;
   readonly pages: ReadonlyMap<string, ChunkPage>;
+  /** The chrome parts the chunk's pages name. */
+  readonly parts: ChunkParts;
   readonly targets: readonly TargetChunk[];
   /**
    * Whether the build ships a page, where that is known (the end of a
@@ -479,11 +642,16 @@ export async function deliverChunk(input: {
     return true;
   };
 
+  /** The parts the chunk's pages name, and those read from the store with siblings and needs. */
+  const parts = new Map<string, ChunkChromePart>(input.parts);
   for (const chunk of input.targets) {
     const t = chunk.target;
     const stepsOf = (p: ChunkPage) => stepsKeyOf(t.steps, p.placements, input.publishedPageCount);
+    const chromeKey = (p: ChunkPage) => (readsChrome(t) ? chromeKeyOf(p.chrome) : "");
     const hashes = new Map<string, { itemHash: string; receivedHash: string }>();
     const toCall: ChunkPage[] = [];
+    /** `chrome: "items"`: pages whose only change is their chrome. */
+    const changed: ChunkPage[] = [];
     for (const { pageId, receivedBefore } of chunk.pages) {
       const page = input.pages.get(pageId);
       if (!page) continue;
@@ -494,12 +662,20 @@ export async function deliverChunk(input: {
         settingsHash,
         steps,
         auditHashFor(t, page),
+        chromeKey(page),
       );
       hashes.set(pageId, {
         itemHash: itemHashOf(page.sourceHash, settingsHash, steps),
         receivedHash,
       });
-      if (receivedBefore !== receivedHash) toCall.push(page);
+      if (receivedBefore === receivedHash) continue;
+      if (
+        chromeMode(t) === "items" &&
+        receivedBefore !== null &&
+        ownReceived(receivedBefore) === ownReceived(receivedHash)
+      )
+        changed.push(page);
+      else toCall.push(page);
     }
     /** The pages of this target's calls: the chunk's, and the group siblings read from the store. */
     const known = new Map<string, ChunkPage>(input.pages);
@@ -522,7 +698,9 @@ export async function deliverChunk(input: {
         );
       if (siblingIds.length > 0) {
         const missing = siblingIds.filter((id) => !known.has(id));
-        for (const p of await storePages(missing, input.runId)) known.set(p.pageId, p);
+        const stored = await storePages(missing, input.runId);
+        for (const p of stored.pages) known.set(p.pageId, p);
+        for (const [hash, part] of stored.parts) parts.set(hash, part);
         const siblings = siblingIds
           .map((id) => known.get(id))
           .filter((p): p is ChunkPage => p !== undefined);
@@ -542,6 +720,7 @@ export async function deliverChunk(input: {
               settingsHash,
               steps,
               auditHashFor(t, p),
+              chromeKey(p),
             ),
           });
           toCall.push(p);
@@ -549,9 +728,14 @@ export async function deliverChunk(input: {
       }
       // The pages given to the plugin in this chunk: their findings are replaced.
       for (const p of toCall) findingsOf(t).given.add(p.pageId);
-      const linked = await readLinkedRows(t.sub, t.query, linkTargetsOf(toCall));
+      const linked = await readLinkedRows(t.sub, t.query, linkTargetsOf(toCall, parts));
       const linkedFor = (batch: readonly ContentFeedPage[]) => {
-        const targets = new Set(linkTargetsOf(batch.map((p) => known.get(p.pageId) as ChunkPage)));
+        const targets = new Set(
+          linkTargetsOf(
+            batch.map((p) => known.get(p.pageId) as ChunkPage),
+            parts,
+          ),
+        );
         return Object.fromEntries(
           (t.sub.subscription.ownRows ?? [])
             .filter((o) => o.linked)
@@ -566,20 +750,70 @@ export async function deliverChunk(input: {
       const pages = toCall.map((p) =>
         feedPage(t, p, settings.get(p.pageId), own.rows.get(p.pageId) ?? {}),
       );
-      for (const batch of feedBatches(pages, runInputCallBytes(t.sub, t.run), own.together)) {
+      const runBytes = runInputCallBytes(t.sub, t.run);
+      const partBytes = readsChrome(t) ? partBytesOf(t, parts) : new Map<string, number>();
+      for (const batch of feedBatches(pages, runBytes, own.together, partBytes)) {
         calls++;
+        const chrome = readsChrome(t)
+          ? callChrome(
+              t,
+              parts,
+              batch.map((p) => p.chrome),
+            )
+          : {};
         if (
           !(await settle(
             chunk,
             await callHandler(
               t,
-              argsOf(t, base(t), { pages: batch, linkedRows: linkedFor(batch) }),
+              argsOf(t, base(t), { pages: batch, linkedRows: linkedFor(batch), chrome }),
               input.runId,
             ),
             1,
           ))
         )
           break;
+      }
+      // A page whose only change is its chrome, to `chrome: "items"`: a
+      // reference change with its parts, never its own facts; its findings
+      // stay as they are (it is not given).
+      if (!failed.has(t.sub.plugin.pluginId) && changed.length > 0) {
+        const details = new Set(t.sub.subscription.details ?? []);
+        const entries: ContentFeedChromeChange[] = changed.map((p) => {
+          const s = settings.get(p.pageId);
+          return {
+            pageId: p.pageId,
+            lang: p.facts.lang,
+            chrome: p.chrome,
+            modules: p.facts.modules.filter((m) => m.zone === "layout"),
+            ...(details.has("settings") && s ? { settings: s } : {}),
+          };
+        });
+        for (const batch of packCalls(
+          entries.map((e) => [e]),
+          runBytes,
+          partBytes,
+          (e) => e.chrome,
+        )) {
+          calls++;
+          const chrome = callChrome(
+            t,
+            parts,
+            batch.map((e) => e.chrome),
+          );
+          if (
+            !(await settle(
+              chunk,
+              await callHandler(
+                t,
+                argsOf(t, base(t), { chromeChanges: batch, chrome }),
+                input.runId,
+              ),
+              1,
+            ))
+          )
+            break;
+        }
       }
     } catch (e) {
       fail(t, e instanceof Error ? e.message : String(e));
@@ -603,7 +837,9 @@ export async function deliverChunk(input: {
     const wanted = [...new Set([...asked.values()].flatMap((a) => a.needs.pages))];
     let fetched: Map<string, ChunkPage>;
     try {
-      fetched = new Map((await storePages(wanted, input.runId)).map((p) => [p.pageId, p] as const));
+      const read = await storePages(wanted, input.runId);
+      fetched = new Map(read.pages.map((p) => [p.pageId, p] as const));
+      for (const [hash, part] of read.parts) parts.set(hash, part);
     } catch (e) {
       for (const { chunk } of asked.values())
         fail(chunk.target, e instanceof Error ? e.message : String(e));
@@ -630,10 +866,22 @@ export async function deliverChunk(input: {
           pages.map((p) => feedPage(t, p, settings.get(p.pageId), own.get(p.pageId) ?? {})),
           await readOwnRowsByValues(t.query, needs.ownRows),
           runInputCallBytes(t.sub, t.run),
+          readsChrome(t) ? partBytesOf(t, parts) : new Map(),
         );
         for (const more of answer) {
           calls++;
-          await settle(chunk, await callHandler(t, argsOf(t, base(t), { more }), input.runId), 2);
+          const chrome = readsChrome(t)
+            ? callChrome(
+                t,
+                parts,
+                more.pages.map((p) => p.chrome),
+              )
+            : {};
+          await settle(
+            chunk,
+            await callHandler(t, argsOf(t, base(t), { more, chrome }), input.runId),
+            2,
+          );
           if (failed.has(t.sub.plugin.pluginId)) break;
         }
       } catch (e) {
@@ -794,14 +1042,17 @@ export function stageMoreCalls(
   pages: readonly ContentFeedPage[],
   ownRows: Readonly<Record<string, readonly ContentFeedRow[]>>,
   runBytes: number,
+  partBytes: ReadonlyMap<string, number> = new Map(),
 ): ContentFeedMore[] {
   const room = Math.max(64 * 1024, FEED_CALL_BYTES - runBytes);
   const calls: ContentFeedMore[] = [
     ...ownRowParts(ownRows, room).map((part) => ({ pages: [], ownRows: part })),
-    ...(pages.length > 0 ? feedBatches(pages, runBytes) : []).map((batch) => ({
-      pages: batch,
-      ownRows: {},
-    })),
+    ...(pages.length > 0 ? feedBatches(pages, runBytes, new Map(), partBytes) : []).map(
+      (batch) => ({
+        pages: batch,
+        ownRows: {},
+      }),
+    ),
   ];
   return calls.length > 0 ? calls : [{ pages: [], ownRows: {} }];
 }

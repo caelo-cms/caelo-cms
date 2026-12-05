@@ -64,6 +64,12 @@ export interface PageFactCollectors {
   /** A close tag; `depth` as at its open tag. */
   close(name: string, depth: number): void;
   result(): CollectedFacts;
+  /**
+   * Where each heading and image was taken (the parser offset of its open
+   * tag), in list order: the content feed cuts the lists at the page's
+   * part boundaries (staged-page-facts.ts).
+   */
+  offsets(): { readonly headings: readonly number[]; readonly images: readonly number[] };
 }
 
 const { textLength } = AUDIT_FACT_LIMITS;
@@ -155,9 +161,12 @@ type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 export function createPageFactCollectors(
   resolveUrl: (raw: string) => PluginAuditUrl,
   cutFact: (fact: PluginAuditFactName) => void,
+  position: () => number = () => 0,
 ): PageFactCollectors {
   const headings: Mutable<PluginAuditHeading>[] = [];
+  const headingAt: number[] = [];
   const images: PluginAuditImage[] = [];
+  const imageAt: number[] = [];
   const jsonLd: PluginAuditJsonLd[] = [];
   const socialMeta: PluginAuditSocialMeta[] = [];
   const openHeadings: { entry: Mutable<PluginAuditHeading>; raw: string; depth: number }[] = [];
@@ -182,6 +191,7 @@ export function createPageFactCollectors(
     // In the list at its open tag, so nested headings keep document order.
     const entry: Mutable<PluginAuditHeading> = { level, text: "", ...placeOf(scope) };
     headings.push(entry);
+    headingAt.push(position());
     openHeadings.push({ entry, raw: "", depth });
   };
 
@@ -205,6 +215,7 @@ export function createPageFactCollectors(
       decorative: alt === "" || DECORATIVE_ROLES.has(role) || scope.ariaHidden,
       ...placeOf(scope),
     });
+    imageAt.push(position());
   };
 
   const addSocialMeta = (attrs: Readonly<Record<string, string>>) => {
@@ -279,6 +290,9 @@ export function createPageFactCollectors(
     },
     result() {
       return { headings, images, jsonLd, socialMeta };
+    },
+    offsets() {
+      return { headings: headingAt, images: imageAt };
     },
   };
 }
