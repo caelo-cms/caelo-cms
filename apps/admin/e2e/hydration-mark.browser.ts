@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * #1950 (PR #1951 review): a component whose mount effect throws must not
- * keep the whole admin disabled. An error in a mount effect aborts Svelte's
- * effect flush, so a root `onMount` after it never ran and `untilHydrated()`
- * stayed true for every control. `markHydratedAfterHydration()` queues a
- * microtask instead, which runs once the synchronous hydration is done.
+ * #1950 (PR #1951 reviews): a root component whose mount effect throws must
+ * not break the page.
+ * - The gate must lift. An error in a mount effect aborts Svelte's effect
+ *   flush, so a root `onMount` after it never ran and `untilHydrated()`
+ *   stayed true for every control; `markHydratedAfterHydration()` queues a
+ *   microtask instead, which runs once the synchronous hydration is done.
+ * - The page's own mount effects must run. The aborted flush also skipped
+ *   them, so a `use:confirmSubmit` form posted without asking. The root
+ *   layout puts its components in `<svelte:boundary onerror>`, which keeps
+ *   their errors from aborting the flush.
  *
- * The fixture (`fixtures/hydration-mark/`) is compiled here with the real
- * `lib/hydration.svelte.ts`, rendered on the server, then hydrated in the
- * browser.
+ * The fixture (`fixtures/hydration-mark/`) mirrors the root layout and is
+ * compiled here with the real `lib/hydration.svelte.ts` and
+ * `lib/confirm.svelte.ts`, rendered on the server, then hydrated in the
+ * browser. `hydration-gate.test.ts` checks that the root layout keeps the
+ * boundaries.
  */
 
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -77,7 +84,9 @@ async function serverRender(): Promise<string> {
   }
 }
 
-test("a root component whose mount throws does not keep the admin disabled", async ({ page }) => {
+test("a root component whose mount throws neither keeps the admin disabled nor skips the page's effects", async ({
+  page,
+}) => {
   const body = await serverRender();
   const client = await bundle(
     "client",
@@ -86,6 +95,9 @@ test("a root component whose mount throws does not keep the admin disabled", asy
   );
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (m) => {
+    if (m.type() === "error") errors.push(m.text());
+  });
   await page.setContent(`<!doctype html><html><body><div id="app">${body}</div></body></html>`);
   const button = page.getByRole("button", { name: "Go" });
   // As rendered on the server: waiting.
@@ -98,6 +110,11 @@ test("a root component whose mount throws does not keep the admin disabled", asy
   await expect(button).toBeEnabled();
   await button.click();
   await expect(page.getByTestId("clicked")).toHaveText("true");
-  // The throw did happen, during the same hydration.
-  expect(errors).toContain("mount failed on purpose");
+
+  // The form asks before it posts: its action was attached.
+  await page.getByRole("button", { name: "Discard" }).click();
+  await expect(page.getByTestId("asked")).toHaveText("Discard only?");
+
+  // The throw did happen, during the same hydration, and the boundary caught it.
+  expect(errors.some((e) => e.includes("[root layout] a component failed to mount"))).toBe(true);
 });

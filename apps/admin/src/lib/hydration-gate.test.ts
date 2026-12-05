@@ -27,7 +27,7 @@
  *   `defaultChecked` / `defaultValue`, or `bind:checked` / `bind:group` /
  *   `bind:value`, which keep what was entered;
  * - a named `<select>` with `value=` / `bind:value`: use the `Select`
- *   wrapper, which holds it until then and still posts the option it shows.
+ *   wrapper, which takes over an option picked before hydration.
  *
  * Also wrong: bits-ui used directly instead of through `lib/components/ui`.
  *
@@ -438,6 +438,21 @@ describe("hydration gate (#1950)", () => {
         /markHydratedAfterHydration\(\)/.test(readFileSync(join(SRC, rel), "utf8")),
     );
     expect(callers).toEqual(["routes/+layout.svelte"]);
+  });
+
+  it("the root layout keeps each of its own components in an error boundary", () => {
+    // An error in a root component's mount effect would abort Svelte's
+    // effect flush and skip the page's own mount effects, such as the
+    // `use:confirmSubmit` action (hydration-mark.browser.ts).
+    const body = markup(readFileSync(join(SRC, "routes/+layout.svelte"), "utf8"));
+    const unguarded = [...openingTags(body)]
+      .filter((t) => /^[A-Z]/.test(t.name))
+      .filter((t) => {
+        const open = body.lastIndexOf("<svelte:boundary onerror=", t.start);
+        return open < 0 || body.lastIndexOf("</svelte:boundary>", t.start) > open;
+      })
+      .map((t) => t.name);
+    expect(unguarded).toEqual([]);
   });
 
   it("finds the controls that need the gate", () => {

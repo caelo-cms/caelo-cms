@@ -7,14 +7,12 @@
  * `type="button"`, a select or checkbox that no form posts, a field whose
  * `oninput` feeds the component's state, a tab, a popover trigger) does
  * nothing in that window: the click is lost, and a value typed there stays on
- * screen but never reaches the state, so a later save drops it. Two more
- * cases: a select whose value Svelte sets is selected again at hydration,
- * which undoes an option picked before; and a form that asks first
- * (`use:confirmSubmit`) would post without asking.
+ * screen but never reaches the state, so a later save drops it. And a form
+ * that asks first (`use:confirmSubmit`) would post without asking.
  *
- * Such controls render disabled until the root layout has mounted. The UI
+ * Such controls render disabled until the page is hydrated. The UI
  * wrappers do it themselves (`Button` with `type="button"`; `Select` without
- * a `name` or with a `value`; `Input` / `Textarea` driven by a handler,
+ * a `name`; `Input` / `Textarea` driven by a handler,
  * without a `name`; `Toggle`, `TabsTrigger`, the popover, menu and dialog
  * triggers, `Combobox`); a raw control puts `untilHydrated()` in its
  * `disabled` (or `aria-disabled`). `hydration-gate.test.ts` fails when a raw
@@ -23,7 +21,8 @@
  * actions. Such a named field never sets its state one way (`checked={…}`,
  * `value={…}`): Svelte writes that state back when it hydrates and undoes
  * what was entered before, so it uses `defaultChecked` / `defaultValue` or
- * a `bind:`. See docs/dev/hydration-gate.md.
+ * a `bind:`; a named `Select` takes over an option picked before hydration
+ * (`isHydrating()`). See docs/dev/hydration-gate.md.
  *
  * `ready` is false in every server render: only `markHydratedAfterHydration()`
  * sets it, which the root layout's script calls and which does nothing on
@@ -40,6 +39,16 @@ let ready = $state(false);
  */
 export function untilHydrated(disabled?: boolean | null): boolean {
   return !ready || disabled === true;
+}
+
+/**
+ * Whether the browser is hydrating the server-rendered page right now: the
+ * first render, before `markHydratedAfterHydration()` has run. A component
+ * can then read the server-rendered DOM, which may hold a choice made before
+ * hydration (the `Select` wrapper takes it over).
+ */
+export function isHydrating(): boolean {
+  return typeof document !== "undefined" && !ready;
 }
 
 /**

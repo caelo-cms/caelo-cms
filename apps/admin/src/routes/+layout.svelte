@@ -37,9 +37,17 @@
       fetchFreshCsrfToken(fetch, () => invalidate(CSRF_DEPENDENCY, true)),
     );
   });
+
+  // The root's own components each sit in a boundary (#1950). An error in one
+  // of their mount effects would otherwise abort Svelte's effect flush, and
+  // the page's own effects in it would never run: a `use:confirmSubmit`
+  // action would not be attached, and its form would post without asking.
+  function reportRootError(error: unknown): void {
+    console.error("[root layout] a component failed to mount", error);
+  }
 </script>
 
-<NavigationProgress />
+<svelte:boundary onerror={reportRootError}><NavigationProgress /></svelte:boundary>
 {@render children()}
-<Toaster />
-<SubmitLoadingObserver />
+<svelte:boundary onerror={reportRootError}><Toaster /></svelte:boundary>
+<svelte:boundary onerror={reportRootError}><SubmitLoadingObserver /></svelte:boundary>

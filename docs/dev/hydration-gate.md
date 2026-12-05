@@ -21,6 +21,9 @@ The shared state is `apps/admin/src/lib/hydration.svelte.ts`:
   - It runs even when a component's mount effect throws. A root `onMount` would not: that error aborts the effect flush and skips it, leaving every gated control of the admin disabled.
   - A client-side navigation keeps the state flipped.
 - It also sets `data-hydrated` on `<html>`. Drags have no control to disable, so tests that drag wait for that attribute.
+- `isHydrating()` is true in the browser during that first render. A component can then read the server-rendered DOM, which may hold input made before hydration.
+
+The root layout's own components (`NavigationProgress`, `Toaster`, `SubmitLoadingObserver`) each sit in a `<svelte:boundary onerror>`. Without it, an error in one of their mount effects aborts Svelte's effect flush. The page's own mount effects in that flush never run: a `use:confirmSubmit` action is not attached, and its form posts without asking. A new component in the root layout gets a boundary too; the guard test checks this.
 
 ## Who applies it
 
@@ -29,13 +32,18 @@ The UI wrappers in `lib/components/ui/` apply it themselves:
 | Wrapper | Waits when |
 |---|---|
 | `Button` | `type="button"` (the default). A submit button posts its form and keeps its own `disabled`. |
-| `Select` | it has no `name` (disabled); or it has a `name` and a `value` (see below) |
+| `Select` | it has no `name` (disabled). A named one never waits (see below). |
 | `Input`, `Textarea` | it has no `name` and an `oninput` / `onchange` handler drives it |
 | `Toggle`, `TabsTrigger`, `PopoverTrigger`, `DropdownMenuTrigger`, `DialogTrigger` / `SheetTrigger`, `Combobox` | always |
 
-**A named `Select` with a value** would be set back at hydration, but it belongs to a form that must still post the saved choice. A disabled field is left out of its form, so the wrapper does not disable it. Until hydration it is `inert` (nobody can change it) and `aria-disabled` (it looks disabled, and tests wait for it). It still posts the option it shows, exactly as the browser would.
+**A named `Select` with a value** would be set back at hydration: Svelte selects the value again and undoes an option picked before. So while the page hydrates (`isHydrating()`), the wrapper reads its server-rendered select. When the option shown is not the one the server marked, someone picked it, and the wrapper takes it over as its value; Svelte does the same for a typed field.
+- Such a select never waits. It stays usable and in the accessibility tree, and without JavaScript it posts the option it shows like any select.
+- That holds for a required select with nothing chosen too: a pick made before hydration is kept, and while nothing is picked, the browser's required check stops a submit.
+- Accepting imported pages (Settings → Import) works without JavaScript this way.
 
-Exception: a **required** select with nothing chosen (`value=""`) does not wait. There is no saved choice to keep, and the browser's required check stops a submit until something is picked. Without JavaScript such a form works as a plain form action; accepting imported pages (Settings → Import) is one.
+Two earlier designs were dropped (PR #1951 reviews):
+- Disabling the select left it out of its form.
+- An `inert` select removed it from the accessibility tree, so screen readers announced the label with no control behind it.
 
 A raw control in a route or component uses `untilHydrated()` itself:
 
@@ -50,12 +58,10 @@ For a form that asks first (`use:confirmSubmit`) or that only its `onsubmit` han
 
 **What works without JavaScript:**
 - links;
-- fields set with `defaultValue` / `defaultChecked` or bound with `bind:`, and the submit buttons of forms that post as plain SvelteKit form actions (with or without `use:enhance`);
-- required selects with nothing chosen.
+- fields set with `defaultValue` / `defaultChecked` or bound with `bind:`, named selects, and the submit buttons of forms that post as plain SvelteKit form actions (with or without `use:enhance`).
 
 **What needs JavaScript:**
 - a form that asks for confirmation first;
-- a named select with a saved value: it stays `inert` without JavaScript, but its form still posts the shown option;
 - every control that only a handler drives.
 
 ## The guard
@@ -73,9 +79,9 @@ It fails when one of these lacks `untilHydrated(`:
 It also fails, gate or not, on:
 
 - a named field with a one-way `checked={…}` or `value={…}` (use `defaultChecked` / `defaultValue` or `bind:`);
-- a raw named select with `value=` / `bind:value` (use the `Select` wrapper);
+- a raw named select with `value=` / `bind:value` (use the `Select` wrapper, which keeps an option picked before hydration);
 - bits-ui used directly instead of through the wrappers;
-- `markHydratedAfterHydration()` called anywhere but the root layout.
+- `markHydratedAfterHydration()` called anywhere but the root layout, and a component of the root layout outside a `<svelte:boundary onerror>`.
 
 The guard asks for the gate by the kind of control, not by where it renders. A control inside a menu or dialog renders in the browser only, so the gate is a no-op there. A component that renders in the browser only today can be server-rendered tomorrow, so the guard asks for it anyway. Drags (pointer handlers, `use:dndzone`) are not checked: without JavaScript there is no drag at all.
 
@@ -87,9 +93,11 @@ The guard asks for the gate by the kind of control, not by where it renders. A c
 - the app shell;
 - Live Edit;
 - the menu editor and the list structure editor;
-- MCP and email settings, and a required select with nothing chosen;
+- MCP and email settings (named selects bound to the page: usable, and present in Chromium's accessibility tree), and a required select with nothing chosen;
 - the theme editor.
 
-It then loads pages with JavaScript and checks that the gate lifts. It also holds a page's script, ticks a role checkbox before hydration, and checks that Save stores the ticked role.
+It then loads pages with JavaScript and checks that the gate lifts. With the page's script held, it also:
+- ticks a role checkbox before hydration, and checks that Save stores the ticked role;
+- picks an email transport before hydration, and checks that the pick is kept and the page's state follows it.
 
-`apps/admin/e2e/hydration-mark.browser.ts` compiles a small root with a component whose mount effect throws. It renders the root on the server, hydrates it, and checks that the gate still lifts.
+`apps/admin/e2e/hydration-mark.browser.ts` compiles a small root like the root layout: a component whose mount effect throws, inside a boundary, and a `use:confirmSubmit` form. It renders the root on the server, hydrates it, and checks two things: the gate still lifts, and the form still asks before it posts.

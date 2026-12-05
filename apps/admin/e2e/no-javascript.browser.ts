@@ -94,15 +94,24 @@ async function useSession(page: Page): Promise<void> {
 }
 
 /**
- * A named select whose value the page sets waits for hydration, which would
- * undo a choice made before: it is inert and aria-disabled, but not
- * disabled, so a submit before hydration still posts the option it shows.
+ * A named select whose value the page sets never waits: the `Select` wrapper
+ * takes over an option picked before hydration. It stays usable, posts the
+ * option it shows, and stays in the accessibility tree (an `inert` select
+ * dropped out of it, PR #1951 review). Checked in Chromium's own tree, not
+ * Playwright's aria snapshot.
  */
-async function expectHeldSelect(page: Page, name: string): Promise<void> {
+async function expectUsableSelect(page: Page, name: string): Promise<void> {
   const select = page.locator(`select[name="${name}"]`);
-  await expect(select).toBeDisabled();
-  await expect(select).toHaveAttribute("inert", "");
-  await expect(select).not.toHaveAttribute("disabled");
+  await expect(select).toBeEnabled();
+  await expect(select).not.toHaveAttribute("inert");
+  const cdp = await page.context().newCDPSession(page);
+  const { nodes } = (await cdp.send("Accessibility.getFullAXTree")) as {
+    nodes: { role?: { value?: string }; ignored?: boolean }[];
+  };
+  const comboboxes = nodes.filter((n) => n.role?.value === "combobox");
+  expect(comboboxes.length).toBeGreaterThan(0);
+  expect(comboboxes.filter((n) => n.ignored)).toEqual([]);
+  await cdp.detach();
 }
 
 test.describe("without JavaScript", () => {
@@ -152,14 +161,12 @@ test.describe("without JavaScript", () => {
     await expect(editor.locator("#type-name")).toBeDisabled();
   });
 
-  test("MCP settings: the token form posts; a select bound to the page waits", async ({ page }) => {
+  test("MCP settings: the token form and its select bound to the page work", async ({ page }) => {
     await useSession(page);
     await page.goto("/settings/mcp");
     await expect(page.locator("#displayName")).toBeEnabled();
     await expect(page.getByRole("button", { name: "Create token" })).toBeEnabled();
-    // Bound to the page's state: hydration would select its value again
-    // and undo a choice made before.
-    await expectHeldSelect(page, "scope");
+    await expectUsableSelect(page, "scope");
   });
 
   test("a required select with nothing chosen keeps the browser's required check", async ({
@@ -167,18 +174,15 @@ test.describe("without JavaScript", () => {
   }) => {
     await useSession(page);
     await page.goto("/content/templates");
-    // Nothing saved to keep, so it does not wait: a submit without a choice
-    // is stopped by the browser, as without the gate.
     const pageType = page.locator('select[name="pageType"]');
     await expect(pageType).toBeEnabled();
     await expect(pageType).toHaveAttribute("required", "");
-    await expect(pageType).not.toHaveAttribute("inert");
   });
 
-  test("email settings: the transport select, bound to the page, waits", async ({ page }) => {
+  test("email settings: the transport select, bound to the page, is usable", async ({ page }) => {
     await useSession(page);
     await page.goto("/settings/email");
-    await expectHeldSelect(page, "transport");
+    await expectUsableSelect(page, "transport");
   });
 
   test("theme editor: reached by links; its tabs wait for the script", async ({ page }) => {
@@ -208,11 +212,41 @@ test("with JavaScript the same controls work once the page is hydrated", async (
   await page.goto("/design/themes");
   await page.locator('a[href^="/design/themes/"]').first().click();
   await expect(page.getByRole("tab", { name: "Colors" })).toBeEnabled();
+});
 
-  // Hydrated, the held select is released.
-  await page.goto("/settings/email");
-  await expect(page.locator('select[name="transport"]')).toBeEnabled();
-  await expect(page.locator('select[name="transport"]')).not.toHaveAttribute("inert");
+/** Holds the page's script until `release()`, so an action lands before hydration. */
+async function holdScripts(page: Page): Promise<() => void> {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(/\/_app\/immutable\/.+\.js$/, async (route) => {
+    await held;
+    await route.continue();
+  });
+  return release;
+}
+
+test("an option picked before the script runs is kept when the page hydrates (#1950)", async ({
+  page,
+}) => {
+  // Svelte selects a bound select's value again when it hydrates; the
+  // Select wrapper takes the picked option over first.
+  await useSession(page);
+  const release = await holdScripts(page);
+  await page.goto("/settings/email", { waitUntil: "commit" });
+  const transport = page.locator('select[name="transport"]');
+  const target = (await transport.inputValue()) === "resend" ? "smtp" : "resend";
+  await transport.selectOption(target);
+  await expect(page.locator("html")).not.toHaveAttribute("data-hydrated");
+
+  release();
+  await expect(page.locator("html")).toHaveAttribute("data-hydrated", "");
+  await expect(transport).toHaveValue(target);
+  // The page's state took it too: the fields for that transport show.
+  await expect(
+    page.locator(target === "smtp" ? 'input[name="smtpHost"]' : 'input[name="apiKey"]'),
+  ).toBeVisible();
 });
 
 test("a box ticked before the script runs is the one that is saved (#1950)", async ({ page }) => {
@@ -229,14 +263,7 @@ test("a box ticked before the script runs is the one that is saved (#1950)", asy
   try {
     await useSession(page);
     // Hold the page's script, so the tick lands before hydration.
-    let release = () => {};
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await page.route(/\/_app\/immutable\/.+\.js$/, async (route) => {
-      await held;
-      await route.continue();
-    });
+    const release = await holdScripts(page);
     await page.goto("/settings/users", { waitUntil: "commit" });
     const form = page
       .locator('form[action="?/setRoles"]')
