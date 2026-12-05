@@ -183,6 +183,24 @@ export const ALLOWED: readonly AllowedRule[] = [
     op: "withAdminTransaction",
     reason: FIXTURE("p12-plugins.integration.test.ts reads a campaign's send runs"),
   },
+  // #1882 (migration 1110); since #1853 planned as a Bitmap Heap Scan over
+  // the partial shared-first index (migration 1145) with no Index Cond: the
+  // same whole read, the same filter (analyze.ts reads both shapes).
+  {
+    table: "public.content_instances",
+    op: "themes.rebuild_content_font_texts",
+    filter: '(deleted_at IS NULL) AND (("values")~* ?)',
+    reason:
+      "The repair path of the derived content_font_texts (#1882, migration 1110): a maintenance op that re-derives every instance's font text from the whole table by purpose, run by hand when the triggers drifted, never on a request.",
+  },
+  {
+    table: "public.content_instances",
+    op: "withAdminTransaction",
+    filter: '(deleted_at IS NULL) AND (("values")~* ?)',
+    reason: FIXTURE(
+      "content-font-texts.integration.test.ts compares the derived content_font_texts with its rebuild (contentFontTextsDrift)",
+    ),
+  },
   {
     table: "plugin_ix*.*",
     op: "withPublicTransaction",
