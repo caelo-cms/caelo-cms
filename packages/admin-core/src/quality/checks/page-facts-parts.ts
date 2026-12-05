@@ -9,7 +9,8 @@
  * once per page (about 20 KB of JSON a page, 83 % of it the chrome's links).
  * So a check names the array fields of its facts whose items carry the
  * module they sit in (`PageFactsExtractor.shared`), and each such array is
- * cut into runs of items of one module, in document order. A run is a part:
+ * cut into runs of items of one module (and one list, where an item names
+ * the list entry it sits in), in document order. A run is a part:
  * stored once per staging target under the SHA-256 of its JSON
  * (`quality_fact_parts`), and held once in the audit's memory, every page
  * that carries it pointing at the same items.
@@ -39,9 +40,17 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
-/** The module an item sits in: its run's boundary. */
-function moduleOf(item: unknown): string {
-  return isRecord(item) && typeof item.moduleId === "string" ? item.moduleId : "";
+/**
+ * Where an item sits: its module, and the list its entry comes from (a
+ * shared list's stamp `<listId>/<itemId>`, a local list's `local/…`). A
+ * header that renders the shared menu and the page's own breadcrumbs is
+ * then two runs: the menu's, the same on every page, and the trail's.
+ */
+function runOf(item: unknown): string {
+  if (!isRecord(item)) return "";
+  const module = typeof item.moduleId === "string" ? item.moduleId : "";
+  const entry = typeof item.listItem === "string" ? (item.listItem.split("/")[0] ?? "") : "";
+  return `${module}\u0000${entry}`;
 }
 
 /** The digest of a run: SHA-256 of its JSON, hex. */
@@ -70,7 +79,7 @@ export function splitFacts(
       const digests: string[] = [];
       let start = 0;
       for (let i = 1; i <= items.length; i += 1) {
-        if (i < items.length && moduleOf(items[i]) === moduleOf(items[start])) continue;
+        if (i < items.length && runOf(items[i]) === runOf(items[start])) continue;
         const run = items.slice(start, i);
         const part = { digest: partDigest(run), items: run };
         parts.push(part);

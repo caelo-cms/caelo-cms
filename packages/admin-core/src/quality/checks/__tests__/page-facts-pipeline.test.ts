@@ -476,6 +476,17 @@ describe("#1885 — facts kept as parts, each once", () => {
     expect(joinFacts(record, new Map())).toBeNull();
   });
 
+  it("cuts a module's items at the list they come from: a shared menu is one run on every page", () => {
+    const menu = (n: number) => ({ moduleId: "h", listItem: `L/${n}`, raw: `/m${n}` });
+    const crumb = (page: number) => ({ moduleId: "h", listItem: null, raw: `/p${page}` });
+    const shared = new Map([["links", ["links"]]]);
+    const one = splitFacts({ links: { links: [menu(1), menu(2), crumb(1)] } }, shared);
+    const two = splitFacts({ links: { links: [menu(1), menu(2), crumb(2)] } }, shared);
+    expect(one.parts.map((p) => p.items.length)).toEqual([2, 1]);
+    expect(one.parts[0]?.digest).toBe(two.parts[0]?.digest);
+    expect(one.parts[1]?.digest).not.toBe(two.parts[1]?.digest);
+  });
+
   it("keeps a part every page carries once, and the pages share its items", async () => {
     const s = site(20, page);
     const store = new MemoryStore();
