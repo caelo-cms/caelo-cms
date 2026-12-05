@@ -30,7 +30,9 @@ import { isLoopbackHost, type SmtpConfig } from "./smtp-config.js";
 
 /** The domain of a from-address (`Name <a@b.c>` and `a@b.c` both give `b.c`). */
 export function senderDomainOf(fromAddress: string): string {
-  const bare = fromAddress.match(/<([^>]+)>/)?.[1] ?? fromAddress;
+  // `[^<>]`, not `[^>]`: a class that also takes `<` reads on to the end of
+  // the text from every `<` no `>` follows, which is quadratic in its length.
+  const bare = fromAddress.match(/<([^<>]+)>/)?.[1] ?? fromAddress;
   return bare
     .slice(bare.lastIndexOf("@") + 1)
     .trim()

@@ -28,7 +28,7 @@ import {
 } from "@caelo-cms/plugin-host";
 import { validateManifest } from "@caelo-cms/plugin-sandbox";
 import { definePlugin, manifestFromDefinition } from "@caelo-cms/plugin-sdk";
-import { composeSiteHeaders, DEFAULT_SITE_SECURITY_POLICY } from "@caelo-cms/shared";
+import { composeSiteHeaders, DEFAULT_SITE_SECURITY_POLICY, PAGE_BODY_END } from "@caelo-cms/shared";
 import { CspScanner } from "@caelo-cms/static-generator";
 
 /** The open probe: reports what its two requests did, and what its data block held. */
@@ -157,13 +157,15 @@ const assets: PluginClientAsset[] = [
 ];
 
 const page = injectPluginAssets(
+  // The composer marks the layout's own body end (shared PAGE_BODY_END).
   `<!doctype html><html lang="en"><head><title>Client assets</title></head><body>
 <main><h1>Client assets</h1></main>
 <div data-consent-banner><p>Cookies?</p><button type="button" data-consent-accept-all>Accept all</button></div>
-</body></html>`,
+${PAGE_BODY_END}</body></html>`,
   assets,
   "linked",
-);
+  { mark: PAGE_BODY_END, inContent: true },
+).html;
 
 const scanner = new CspScanner("http://127.0.0.1");
 scanner.scanPage(page, "/");

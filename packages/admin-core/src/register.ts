@@ -129,6 +129,7 @@ import {
   releaseChatTurnLeaseOp,
   renewChatTurnLeaseOp,
 } from "./ops/chat/turn-leases.js";
+import { rebuildCheckVerdictsOp } from "./ops/check-verdicts.js";
 import { buildPageOp } from "./ops/content/build-page.js";
 import {
   listModulePeersOp,
@@ -851,6 +852,12 @@ import {
   startPluginDataOp,
 } from "./plugin-data/build.js";
 import { drainPageDataOp } from "./plugin-data/page-data-marks.js";
+import {
+  discardStageRunRecordOp,
+  drainAllStageChangesOp,
+  drainStageChangesOp,
+} from "./stage/build-record.js";
+import { laterChangesReachOp } from "./stage/later-changes.js";
 
 export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(importFontOp);
@@ -1662,6 +1669,11 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // by the WHERE clause; doesn't grant cross-actor cancel rights.
   registry.register(cancelProposalOp);
   registry.register(collectJournalGarbageOp);
+  // #1878 — the Stage's change consumer (the build record's input).
+  registry.register(drainStageChangesOp);
+  registry.register(laterChangesReachOp);
+  registry.register(drainAllStageChangesOp);
+  registry.register(discardStageRunRecordOp);
   registry.register(listBranchEditedModulesOp);
   registry.register(countBranchChangesOp);
   // v0.5.8 — per-page chat gate companion: list pages with an open chat.
@@ -1698,6 +1710,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(listDigestTargetsOp);
   registry.register(storeDigestsOp);
   registry.register(rebuildMediaDigestsOp);
+  registry.register(rebuildCheckVerdictsOp);
   registry.register(mediaListMissingFilesOp);
   // P7 optimizations — focal-point/crops, processing status, alt proposals.
   registry.register(setFocalPointOp);

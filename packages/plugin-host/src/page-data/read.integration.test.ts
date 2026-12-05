@@ -26,6 +26,11 @@ import { SQL } from "bun";
 import { bootstrap, loadedPlugins, resetPluginHost } from "../index.js";
 import { declaredSourceBindings, declaredSourceUse } from "./declarations.js";
 import { type PageDataView, readDeclaredSources } from "./read.js";
+import {
+  type DeclaredSourceChange,
+  declaredSourceChangeKeys,
+  pageDataReadKeys,
+} from "./stage-keys.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -414,5 +419,133 @@ describe("readDeclaredSources", () => {
     // Four table sources: four reads (plus nothing per page).
     expect(one.reads).toBe(4);
     expect(all.reads).toBe(4);
+  });
+});
+
+/**
+ * #1878 with epic #1893 — how an incremental Stage follows page data: what
+ * a page read and what a changed row names are the same keys
+ * (stage-keys.ts), so a changed row reaches the pages that show it.
+ */
+describe("Stage keys of declared sources", () => {
+  const source = (name: string) => `pluginSource:${pluginId}/${name}`;
+  const key = (name: string, kind: "page" | "group", value: string) =>
+    `pluginSourceKey:${pluginId}/${name}/${kind}:${value}`;
+
+  it("names, per page, the sources it shows, the keys their rows were read by, its settings and its links", async () => {
+    const r = await read([P[1] as string, P[3] as string], { kind: "live" });
+    const byName = new Map(uses().map((u) => [u.source.name, u]));
+    expect(
+      pageDataReadKeys(P[3] as string, ["t1893_languages", "t1893_switch"], byName, r),
+    ).toEqual(
+      [
+        source("t1893_languages"),
+        key("t1893_languages", "page", P[3] as string),
+        key("t1893_languages", "group", GROUP),
+        source("t1893_switch"),
+        `pluginTable:${pluginId}/caelo_config`,
+        // The group's pages it links, the one not shipped too.
+        `target:${P[2]}`,
+        `target:${P[3]}`,
+        `target:${P[5]}`,
+      ].sort(),
+    );
+    expect(
+      pageDataReadKeys(P[1] as string, ["t1893_comments", "t1893_popular"], byName, r),
+    ).toEqual(
+      [
+        source("t1893_comments"),
+        key("t1893_comments", "page", P[1] as string),
+        source("t1893_popular"),
+        // Of the popular rows shown (max 2), only "pricing" links a page.
+        `target:${P[1]}`,
+      ].sort(),
+    );
+  });
+
+  async function changeKeysOf(changes: DeclaredSourceChange[]): Promise<string[]> {
+    return adapter.withAdminTransaction(SYSTEM, (tx) => declaredSourceChangeKeys(tx, changes));
+  }
+
+  async function rowId(table: string, where: string): Promise<string> {
+    const rows = (await asPlugin((tx) =>
+      tx.unsafe(`SELECT id::text AS id FROM "${SCHEMA}"."${table}" WHERE ${where} LIMIT 1`),
+    )) as { id: string }[];
+    return rows[0]?.id as string;
+  }
+
+  const t = (table: string) => `${SCHEMA}.${table}`;
+
+  it("a changed row names the keys it holds, so it reaches only the pages that show it", async () => {
+    const fay = await rowId("comments", `author = 'Fay'`);
+    const deutsch = await rowId("variants", `label = 'Deutsch'`);
+    expect(
+      await changeKeysOf([
+        { table: t("comments"), pluginId, rowId: fay, op: "update", changedColumns: ["status"] },
+        { table: t("variants"), pluginId, rowId: deutsch, op: "insert", changedColumns: null },
+      ]),
+    ).toEqual(
+      [
+        key("t1893_comments", "page", P[1] as string),
+        key("t1893_languages", "page", P[3] as string),
+        key("t1893_languages", "group", GROUP),
+      ].sort(),
+    );
+  });
+
+  it("names every reader when the row's earlier key is unknown, or the source is keyed by site", async () => {
+    const fay = await rowId("comments", `author = 'Fay'`);
+    const pricing = await rowId("popular", `query = 'pricing'`);
+    expect(
+      await changeKeysOf([
+        { table: t("comments"), pluginId, rowId: fay, op: "update", changedColumns: ["page_id"] },
+      ]),
+    ).toEqual([source("t1893_comments")]);
+    expect(
+      await changeKeysOf([
+        { table: t("comments"), pluginId, rowId: fay, op: "delete", changedColumns: null },
+      ]),
+    ).toEqual([source("t1893_comments")]);
+    // A row deleted for good: no key to read.
+    expect(
+      await changeKeysOf([
+        {
+          table: t("comments"),
+          pluginId,
+          rowId: "18930b00-0000-4000-8000-00000000dead",
+          op: "insert",
+          changedColumns: null,
+        },
+      ]),
+    ).toEqual([source("t1893_comments")]);
+    expect(
+      await changeKeysOf([
+        { table: t("popular"), pluginId, rowId: pricing, op: "update", changedColumns: ["hits"] },
+      ]),
+    ).toEqual([source("t1893_popular")]);
+  });
+
+  it("names a full build for a plugin this process has not loaded", async () => {
+    const keys = await changeKeysOf([
+      {
+        table: "plugin_gone.rows",
+        pluginId: "18930b00-0000-4000-8000-00000000beef",
+        rowId: "18930b00-0000-4000-8000-00000000dead",
+        op: "insert",
+        changedColumns: null,
+      },
+    ]);
+    expect(keys).toHaveLength(1);
+    expect(keys[0]).toStartWith("full:");
+  });
+
+  it("names nothing for a staging row or a table no source reads", async () => {
+    const eve = await rowId("comments", `author = 'Eve'`);
+    expect(
+      await changeKeysOf([
+        { table: t("comments"), pluginId, rowId: eve, op: "insert", changedColumns: null },
+        { table: `${SCHEMA}.unrelated`, pluginId, rowId: eve, op: "insert", changedColumns: null },
+      ]),
+    ).toEqual([]);
   });
 });

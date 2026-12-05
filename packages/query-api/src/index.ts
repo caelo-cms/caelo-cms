@@ -56,6 +56,7 @@ export {
   consumerCursorContinuous,
   consumerRebuildCursor,
   consumerRebuildPending,
+  consumerRebuildState,
   currentJournalCursor,
   dropConsumers,
   executeWithCustomPlan,

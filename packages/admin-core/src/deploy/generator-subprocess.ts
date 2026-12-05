@@ -27,6 +27,7 @@ import {
   decodeBuildPayload,
   encodeBuildPayload,
   localBuildPluginServicesFor,
+  type PluginRenderReads,
   serveBuildPluginCall,
 } from "@caelo-cms/plugin-host";
 import {
@@ -46,10 +47,11 @@ import {
   robotsRulesSchema,
   siteHeaderSetSchema,
 } from "@caelo-cms/shared";
-import type { DeployTarget } from "@caelo-cms/static-generator";
+import type { DeployTarget, MissingMetaDescriptions } from "@caelo-cms/static-generator";
 import { z } from "zod";
 import { SYSTEM_ACTOR_ID } from "../audit.js";
 import { crossVariantLinkSchema } from "../links/link-notice.js";
+import { buildRecordSummarySchema } from "../stage/build-record.js";
 import { takeBuildFile } from "./build-upload-intake.js";
 import { ProgressThrottle } from "./progress-throttle.js";
 import { type RenderFailure, renderFailureSchema } from "./render-failures.js";
@@ -121,6 +123,38 @@ interface SubprocessProgress {
  * The generator's final event. Parsed (not cast) — it crosses a process
  * boundary, and its link report feeds the Stage warning (#724).
  */
+/** #1881 — one sampled page that did not build as its record says. */
+const sampleMismatchSchema = z
+  .object({
+    pageId: z.string(),
+    path: z.string(),
+    differs: z.array(z.enum(["files", "entries"])).min(1),
+  })
+  .strict();
+
+/** Review of #1927 — a kept page whose record entries this Caelo cannot read. */
+const recordUnreadableSchema = z.object({ pageId: z.string() }).strict();
+
+/** #1882 — the pages a Stage would build without a meta description. */
+const missingSeoSchema = z
+  .object({
+    count: z.number().int().positive(),
+    pages: z.array(
+      z
+        .object({
+          id: z.string(),
+          title: z.string(),
+          path: z.string(),
+          alreadyAutofilled: z.boolean(),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
+
+/** #1881 — a page the sample check found different from its build record. */
+export type SampleMismatch = z.infer<typeof sampleMismatchSchema>;
+
 const subprocessDoneSchema = z.object({
   kind: z.literal("done"),
   pageCount: z.number().int(),
@@ -156,6 +190,16 @@ const subprocessDoneSchema = z.object({
     .nullable(),
   /** What the build changes live per page, its feed and IndexNow key (docs/dev/search-engine-feed.md). */
   searchFeed: buildSearchFeedSchema,
+  /**
+   * #1875 D2 — whether the build's check verdicts were stored after it. A
+   * failure there never fails the build, which committed; it is logged.
+   */
+  verdicts: z.union([
+    z.object({ stored: z.literal(true) }),
+    z.object({ stored: z.literal(false), error: z.string() }),
+  ]),
+  /** #1878 — a Stage's build record: how it was planned; null for other builds. */
+  record: buildRecordSummarySchema.nullable().default(null),
 });
 
 /** What a finished generator run reports. */
@@ -168,6 +212,12 @@ interface SubprocessError {
   renderFailures?: unknown;
   /** #1484 — the generator refused the site's content, it did not fail. */
   refusal?: true;
+  /** #1881 — the sample check found kept pages that differ from their record. */
+  sampleMismatch?: unknown;
+  /** Review of #1927 — a kept page's record entries could not be read. */
+  recordUnreadable?: unknown;
+  /** #1882 — pages the Stage builds have no meta description. */
+  missingSeo?: unknown;
 }
 /** #1271 — one served file the generator streams to the upload. */
 interface SubprocessFile {
@@ -178,6 +228,12 @@ interface SubprocessFile {
   body: string;
   contentType?: string;
   alwaysUpload?: true;
+}
+/** #1881 — a file the generator keeps from the build staging serves (no bytes). */
+interface SubprocessKeep {
+  kind: "keep";
+  id: number;
+  relPath: string;
 }
 /**
  * #1271 — a streamed file as the upload takes it: its bytes, decoded from
@@ -216,7 +272,8 @@ type SubprocessEvent =
   | GeneratorDone
   | SubprocessError
   | SubprocessPluginCall
-  | SubprocessFile;
+  | SubprocessFile
+  | SubprocessKeep;
 
 /** Everything one generator run is told on stdin. */
 export interface GeneratorRunArgs {
@@ -257,6 +314,18 @@ export interface GeneratorRunArgs {
    * on the build is being published and runs to its end.
    */
   readonly signal?: AbortSignal;
+  /**
+   * Epic #1872 (#1878) — a Stage of a target with a build record: the
+   * generator plans from the record (see generateSite's `record`), and what
+   * the plugins' per-page calls read is noted in `pluginReads` for it.
+   */
+  readonly record?: {
+    readonly targetId: string;
+    readonly force: string | null;
+    readonly pluginReads: PluginRenderReads;
+    /** The highest changed key the Stage's own drain noted (null: it builds every page). */
+    readonly keysThrough: string | null;
+  };
 }
 
 /** Answers a build's plugin calls (see {@link pluginCallChannel}). */
@@ -302,6 +371,18 @@ export type GeneratorOutcome =
        * `message` names what to fix. Absent on every other failure.
        */
       readonly refusal?: true;
+      /**
+       * #1881 — the sample check found kept pages that did not build as
+       * their record says. The build stopped before it kept a file.
+       */
+      readonly sampleMismatch?: readonly SampleMismatch[];
+      /**
+       * Review of #1927 — a kept page's record entries are not what this
+       * Caelo writes. The build stopped before it kept a file.
+       */
+      readonly recordUnreadable?: { readonly pageId: string };
+      /** #1882 — pages the Stage builds have no meta description (a refusal). */
+      readonly missingSeo?: MissingMetaDescriptions;
     };
 
 /**
@@ -394,6 +475,17 @@ async function runGeneratorProcess(
         ...(args.retainBuilds !== undefined ? { retainBuilds: args.retainBuilds } : {}),
         mediaDelivery: args.mediaDelivery,
         ...(args.upload ? { outputMode: "stream" } : {}),
+        ...(args.record
+          ? {
+              record: {
+                targetId: args.record.targetId,
+                force: args.record.force,
+                keysThrough: args.record.keysThrough,
+                // #1881 — the run the upload can keep files from.
+                keepFrom: args.upload?.keep ? (args.upload.keepsFrom ?? null) : null,
+              },
+            }
+          : {}),
       })}\n`,
     );
     // Answer one plugin call with THIS process's plugin host — the same
@@ -401,8 +493,8 @@ async function runGeneratorProcess(
     // generator, which fails the build with it.
     // #1843 — every render point of this build under one pass id (the
     // run's): plugins share what they read across the build's points and
-    // page batches.
-    const services = localBuildPluginServicesFor(args.runId);
+    // page batches. #1878 — a Stage notes what the per-page calls read.
+    const services = localBuildPluginServicesFor(args.runId, args.record?.pluginReads);
     const answerPluginCall = async (call: SubprocessPluginCall): Promise<void> => {
       let reply: Record<string, unknown>;
       try {
@@ -472,12 +564,30 @@ async function runGeneratorProcess(
           return;
         }
         void takeFile(ev.id, file);
+      } else if (ev.kind === "keep") {
+        // #1881 — a file of the build staging serves, taken over unread.
+        void (async () => {
+          try {
+            if (!args.upload?.keep) {
+              throw new Error("the generator kept a file but the upload cannot keep files");
+            }
+            await args.upload.keep(ev.relPath);
+            ackFile(ev.id, null);
+          } catch (e) {
+            ackFile(ev.id, e);
+          }
+        })();
       } else if (ev.kind === "serving") {
         serving = true;
       } else if (ev.kind === "progress") {
         progress.offer({ pagesDone: ev.pagesDone, pagesTotal: ev.pagesTotal });
       } else if (ev.kind === "done") {
         const done = subprocessDoneSchema.safeParse(ev);
+        if (done.success && !done.data.verdicts.stored) {
+          console.warn(
+            `[deploy] the build's check verdicts were not stored (the build stands; the next one checks again): ${done.data.verdicts.error}`,
+          );
+        }
         finalEvent = done.success
           ? done.data
           : {
@@ -503,12 +613,18 @@ async function runGeneratorProcess(
         finish({ ok: true, result: finalEvent });
       } else if (finalEvent && finalEvent.kind === "error") {
         const failures = z.array(renderFailureSchema).safeParse(finalEvent.renderFailures);
+        const sample = z.array(sampleMismatchSchema).min(1).safeParse(finalEvent.sampleMismatch);
+        const seo = missingSeoSchema.safeParse(finalEvent.missingSeo);
+        const unreadable = recordUnreadableSchema.safeParse(finalEvent.recordUnreadable);
         finish({
           ok: false,
           message: finalEvent.message,
           stderr,
           ...(failures.success ? { renderFailures: failures.data } : {}),
           ...(finalEvent.refusal === true ? { refusal: true as const } : {}),
+          ...(sample.success ? { sampleMismatch: sample.data } : {}),
+          ...(unreadable.success ? { recordUnreadable: unreadable.data } : {}),
+          ...(seo.success ? { missingSeo: seo.data } : {}),
         });
       } else {
         finish({

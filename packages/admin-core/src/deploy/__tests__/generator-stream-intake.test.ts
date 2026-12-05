@@ -179,6 +179,7 @@ const ENV = {
     pageOutput: null,
     robotsRules: [],
     searchFeed: { base: null, changes: [], feedUrl: null, indexNowKey: null },
+    verdicts: { stored: true },
   }),
 };
 const saved: Record<string, string | undefined> = {};

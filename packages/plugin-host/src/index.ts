@@ -91,8 +91,10 @@ export {
 export {
   collectBuildAssets,
   dataBlockJson,
+  type InjectedPluginAssets,
   injectPluginAssets,
   PLUGIN_ASSET_DIR,
+  PLUGIN_ASSETS_LEFT_OUT,
   PLUGIN_DATA_FILE,
   type PluginClientAsset,
   withAssetContent,
@@ -437,6 +439,8 @@ export {
   pluginRenderFailedSlug,
   reportPluginRenderFailure,
 } from "./render-failures.js";
+// #1878 — what a build's per-page plugin calls read (the Stage's build record).
+export { PluginRenderReads } from "./render-reads.js";
 // #1361 — the plugin host's part of every admin request's start.
 export { pluginHostRequestStart } from "./request-start.js";
 export {

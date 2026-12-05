@@ -56,7 +56,7 @@
 
 import { describe, expect, it } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import * as yaml from "js-yaml";
 
 const REPO_ROOT = join(import.meta.dir, "..");
@@ -256,14 +256,22 @@ describe("S13: deferred-scope keys stay absent", () => {
 });
 
 describe("docker block covers the right paths", () => {
-  it("covers every app's Dockerfile plus the root compose file", () => {
+  it("covers every app's Dockerfile, every published image's and the root compose file", () => {
     // Derived from the tree, so a new service image cannot be missed (the
-    // MCP-Auth-Proxy was, and its base fell behind the gateway's).
+    // MCP-Auth-Proxy was, and its base fell behind the gateway's). The
+    // release-images.yml matrix adds the ops image, whose Dockerfile lives
+    // in packages/provisioning and whose runtime base is pinned by digest.
     const appDirs = readdirSync(join(REPO_ROOT, "apps"))
       .filter((app) => existsSync(join(REPO_ROOT, "apps", app, "Dockerfile")))
       .map((app) => `/apps/${app}`);
+    const releaseImages = yaml.load(
+      readFileSync(join(REPO_ROOT, ".github", "workflows", "release-images.yml"), "utf8"),
+    ) as { jobs: { build: { strategy: { matrix: { include: Array<{ dockerfile: string }> } } } } };
+    const publishedDirs = releaseImages.jobs.build.strategy.matrix.include.map(
+      (entry) => `/${dirname(entry.dockerfile)}`,
+    );
     const dirs = new Set(dockerEntry?.directories ?? []);
-    expect(dirs).toEqual(new Set([...appDirs, "/"]));
+    expect(dirs).toEqual(new Set([...appDirs, ...publishedDirs, "/"]));
   });
 
   it("bumps the distroless base of every service image in one PR, before minor-and-patch", () => {

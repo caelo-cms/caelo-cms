@@ -48,6 +48,7 @@ import {
   renewStagingSlotPin,
 } from "../deploy/staging-slot-pin.js";
 import { jsonbParam } from "../sql-helpers.js";
+import { dropPendingRecord } from "../stage/build-record.js";
 import { discardContentFeedRun, discardOrphanedFeedState } from "./content_feed_commit.js";
 
 /** What a run that died mid-build says, and what to do about it. */
@@ -398,6 +399,9 @@ export const failDeployRunOp = defineOperation({
     `);
     await releaseStagingPublication(tx, input.runId);
     await releaseLiveRelease(tx, input.runId);
+    // #1878 — a failed Stage's build is not what staging serves: its record
+    // rows never become the record.
+    await dropPendingRecord(tx, input.runId);
     await releaseStagingSlotPin(tx, input.runId);
     return ok({});
   },

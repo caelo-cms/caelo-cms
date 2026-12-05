@@ -49,6 +49,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
   freezeRelease,
@@ -56,7 +57,7 @@ import {
   pointStagingRelease,
   ReleaseFreezeError,
 } from "@caelo-cms/migrations/public-projection";
-import { forgetFeedStageRun } from "@caelo-cms/plugin-host";
+import { forgetFeedStageRun, PluginRenderReads } from "@caelo-cms/plugin-host";
 import {
   defineOperation,
   defineStepwiseOperation,
@@ -160,6 +161,11 @@ import { applyLiveChanges, recordStagedChanges } from "../search-feed/live-versi
 import { queueSearchNotifications } from "../search-feed/notifications.js";
 import { sendSearchNotificationsAfterPublish } from "../search-feed/notify.js";
 import { jsonbParam } from "../sql-helpers.js";
+import {
+  applyBuildRecord,
+  buildRecordSummarySchema,
+  hasBuildRecord,
+} from "../stage/build-record.js";
 import { stagePhasesOfThisBuild } from "../stage/stage-phases-of-build.js";
 import { deployRunStartedAt, stampFirstPublished } from "./content/first-published.js";
 import { buildReferenceGate, type RecordedReferenceCheck } from "./content/link-integrity.js";
@@ -224,6 +230,16 @@ const triggerInput = z.strictObject({
    * Only for staging targets.
    */
   qualityAudit: stagingAuditRequestSchema.optional(),
+  /**
+   * Epic #1872 (#1881) — "Build everything again": a Stage normally builds
+   * only the pages its changes reach and keeps every other page's files;
+   * this builds every page and writes the build record anew, for the
+   * reason a person or the AI gives. Only for staging targets.
+   */
+  rebuildAll: z
+    .object({ reason: z.string().trim().min(3).max(500) })
+    .strict()
+    .optional(),
 });
 
 /** The audit request a staging build without an explicit one records. */
@@ -292,6 +308,12 @@ const triggerOutput = z.object({
    * planned: they stay Staged for the next Publish live, and this says why.
    */
   redirectsNote: z.string().optional(),
+  /**
+   * Epic #1872 (#1881) — how a Stage was planned: the pages its changes
+   * reached (built) and the pages it kept, or why it built every page.
+   * Null for every build that is no Stage.
+   */
+  buildPlan: buildRecordSummarySchema.shape.plan.nullable(),
 });
 
 /** What deploy.start_trigger hands the rest of the run. */
@@ -394,6 +416,13 @@ export const startTriggerOp = defineOperation({
           : "no default target configured",
       });
     }
+    if (input.rebuildAll !== undefined && target.env !== "staging") {
+      return err({
+        kind: "HandlerError",
+        operation: "deploy.trigger",
+        message: `target "${target.name}" is a ${target.env} target — only a Stage keeps pages from its last build, so rebuildAll applies to the staging target only (every other build builds every page). Drop it.`,
+      });
+    }
     if (input.qualityAudit !== undefined && target.env !== "staging") {
       return err({
         kind: "HandlerError",
@@ -436,8 +465,14 @@ export const startTriggerOp = defineOperation({
     // the quality gate: a publish-anyway override is about a failed
     // Lighthouse run, never about missing SEO. Recorded as a failed run so
     // Ops and the bell show it. Dev builds stay unchecked — they are local
-    // previews, never served to visitors.
-    if (target.env === "staging" || target.env === "production") {
+    // previews, never served to visitors. #1882 — a Stage of a target with a
+    // build record checks the pages it builds, in the generator once it
+    // planned (its refusal below): a page it keeps had a description when a
+    // Stage last built it.
+    if (
+      target.env === "production" ||
+      (target.env === "staging" && !(await hasBuildRecord(tx, target.id)))
+    ) {
       const missingSeo = describeMissingMetaDescriptions(await pagesMissingMetaDescription(tx));
       if (missingSeo) {
         await recordBlockedRun(tx, ctx, {
@@ -689,6 +724,22 @@ export const finishTriggerOp = defineOperation({
        * live, a production build makes it the live record.
        */
       searchFeed: buildSearchFeedSchema,
+      /**
+       * #1878 — a Stage's build record (how it was planned) and what the
+       * plugins' per-page calls read: applied with the Stage. Null for
+       * every other build.
+       */
+      record: buildRecordSummarySchema.nullable().default(null),
+      pluginReads: z
+        .record(
+          z.string(),
+          z.object({
+            slug: z.string(),
+            tables: z.array(z.string()),
+            coreOps: z.array(z.string()),
+          }),
+        )
+        .default({}),
     })
     .strict(),
   output: z.object({
@@ -819,6 +870,14 @@ export const finishTriggerOp = defineOperation({
         targetId: input.targetId,
         feed: input.searchFeed,
       });
+      // #1878 — the record now describes what staging serves.
+      if (input.record !== null) {
+        await applyBuildRecord(tx, {
+          runId: input.runId,
+          summary: input.record,
+          pluginReads: input.pluginReads,
+        });
+      }
     }
     if (input.env === "production") {
       const { announced } = await applyLiveChanges(tx, {
@@ -926,6 +985,72 @@ async function reportRenderFault(
   if (!r.ok) console.error("[deploy] could not file the render fault", { error: r.error });
 }
 
+/**
+ * Review of #1927 — the sampled pages a change since the Stage's drain may
+ * explain (`stage_build.later_changes_reach`): the build read that change,
+ * the plan did not know it. Unknown (the drain was busy or failed, or the
+ * Stage had no mark) counts as every page: the Stage files no bug it cannot
+ * stand behind.
+ */
+async function explainedByLaterChanges(
+  steps: OperationSteps,
+  sys: ExecutionContext,
+  targetId: string,
+  mark: string | null,
+  pageIds: readonly string[],
+): Promise<ReadonlySet<string>> {
+  if (mark === null) return new Set(pageIds);
+  const r = await execute(steps.registry, steps.adapter, sys, "stage_build.later_changes_reach", {
+    targetId,
+    mark,
+    pageIds: [...new Set(pageIds)],
+  });
+  if (!r.ok) return new Set(pageIds);
+  const v = r.value as { known: boolean; reached: string[] };
+  return v.known ? new Set(v.reached) : new Set(pageIds);
+}
+
+/** How often a Stage tries to drain its change consumer while another instance holds it. */
+const DRAIN_ATTEMPTS = 20;
+const DRAIN_RETRY_MS = 500;
+
+/**
+ * #1878 — drain the target's Stage consumer before the build plans. Returns
+ * null when everything that changed is in the changed keys, else why the
+ * Stage builds every page instead (the consumer stayed busy, or its drain
+ * failed): a plan from an incomplete change record could keep a page that
+ * changed.
+ */
+async function drainForStage(
+  steps: OperationSteps,
+  sys: ExecutionContext,
+  targetId: string,
+): Promise<{ readonly force: string | null; readonly mark: string | null }> {
+  for (let attempt = 0; attempt < DRAIN_ATTEMPTS; attempt += 1) {
+    const r = await execute(steps.registry, steps.adapter, sys, "stage_build.drain_changes", {
+      targetId,
+    });
+    if (!r.ok) {
+      console.error("[deploy] the Stage's change record could not be read", {
+        targetId,
+        error: describeError(r.error),
+      });
+      return {
+        force: `the record of what changed since the last Stage could not be read (${describeError(r.error)})`,
+        mark: null,
+      };
+    }
+    const v = r.value as { status: "drained" | "busy" | "more"; mark: string | null };
+    if (v.status === "drained") return { force: null, mark: v.mark };
+    if (v.status === "busy") await new Promise((done) => setTimeout(done, DRAIN_RETRY_MS));
+  }
+  return {
+    force:
+      "the record of what changed since the last Stage was still being read by another instance",
+    mark: null,
+  };
+}
+
 /** The body of deploy.trigger (see the module comment). */
 async function runTrigger(
   ctx: ExecutionContext,
@@ -1020,6 +1145,10 @@ async function runTrigger(
     // the same slot at once would mix their files. The served location is
     // read with the lease held; nobody changes it until this run releases it.
     let servedStagingLocation: string | null = null;
+    /** #1878 — why a Stage builds every page although nobody asked (null: it plans). */
+    let recordForce: string | null = null;
+    /** Review of #1927 — the Stage plans from changed keys up to its own drain. */
+    let keysThrough: string | null = null;
     /** #1877 — the Stage holds the lease of the slot it fills (gcp). */
     let slotPinned = false;
     if (plan.target.env === "staging") {
@@ -1041,6 +1170,10 @@ async function runTrigger(
       if (!slot.ok) return await fail(slot.message);
       heartbeat.expectPublication(true);
       servedStagingLocation = slot.value.servedLocation;
+      // #1878 — with the staging publication held, everything that changed
+      // up to now goes into the Stage's changed keys before the build plans.
+      ({ force: recordForce, mark: keysThrough } = await drainForStage(steps, sys, plan.target.id));
+      timer.lap("record-drain");
     }
     // The active theme's raster favicon ships as its 64 px rendition
     // (ops/media_favicon.ts). One bound before that rule has none: create
@@ -1107,20 +1240,111 @@ async function runTrigger(
     }
     timer.lap("prepare");
 
-    const subprocess = await runGenerator(registry, adapter, ctx, {
-      cliPath: resolveGeneratorCli(),
-      runId,
-      target,
-      repoRoot,
-      publishAt: plan.publishAt,
-      syncCurrent: mirrorsIntoCurrent(publisher, target),
-      retainBuilds: retainedBuildsFor(publisher),
-      mediaDelivery: mediaDeliveryFor(publisher),
-      ...(upload ? { upload } : {}),
-      signal: stop,
-    });
+    // #1878 — a Stage plans from its build record and writes it anew.
+    let pluginReads = new PluginRenderReads();
+    const builder = publisher;
+    const generate = (force: string | null) =>
+      runGenerator(registry, adapter, ctx, {
+        cliPath: resolveGeneratorCli(),
+        runId,
+        target,
+        repoRoot,
+        publishAt: plan.publishAt,
+        syncCurrent: mirrorsIntoCurrent(builder, target),
+        retainBuilds: retainedBuildsFor(builder),
+        mediaDelivery: mediaDeliveryFor(builder),
+        ...(upload ? { upload } : {}),
+        signal: stop,
+        ...(plan.target.env === "staging"
+          ? { record: { targetId: plan.target.id, force, pluginReads, keysThrough } }
+          : {}),
+      });
+    let subprocess = await generate(
+      input.rebuildAll ? `it was asked for: ${input.rebuildAll.reason}` : recordForce,
+    );
+    // #1881 — the sample check found kept pages that do not build as their
+    // record says: the planner missed a read. Filed as a Caelo bug, and the
+    // same Stage builds every page (the build stopped before it kept a file).
+    // Review of #1927 — a record this Caelo cannot read takes the same path
+    // under a cause of its own.
+    if (!subprocess.ok && (subprocess.sampleMismatch || subprocess.recordUnreadable)) {
+      const mismatch = subprocess.sampleMismatch ?? [];
+      const unreadable = subprocess.recordUnreadable ?? null;
+      timer.lap("generator");
+      let cause: string;
+      if (unreadable !== null) {
+        cause = `the build record of page ${unreadable.pageId} could not be read; a Caelo bug, filed`;
+        await reportRenderFault(
+          steps,
+          sys,
+          {
+            title: "A Stage could not read the build record it planned from",
+            expected:
+              "A kept page's record entries are what this Caelo writes: the site key names the release and its render code, so a record another Caelo wrote is never kept from.",
+          },
+          subprocess.message,
+        );
+      } else {
+        // Review of #1927 — a change that landed while the Stage built (a
+        // chat merged in the meantime) also makes a kept page differ: the
+        // build read it, the record did not. A bug is filed only for the
+        // pages none of whose own reads changed since the Stage's drain.
+        const explained = await explainedByLaterChanges(
+          steps,
+          sys,
+          plan.target.id,
+          keysThrough,
+          mismatch.map((m) => m.pageId),
+        );
+        const missed = mismatch.filter((m) => !explained.has(m.pageId));
+        if (missed.length > 0)
+          await reportRenderFault(
+            steps,
+            sys,
+            {
+              title: "A Stage's sample check found kept pages that differ from the build record",
+              expected:
+                "A page the Stage planner keeps builds to exactly the files and site-file entries its build record holds.",
+            },
+            `${subprocess.message}\n${missed.map((m) => `${m.path} (page ${m.pageId}): ${m.differs.join(", ")}`).join("\n")}${
+              missed.length < mismatch.length
+                ? `\n(${mismatch.length - missed.length} more differed after a change since the Stage's drain reached them)`
+                : ""
+            }`,
+          );
+        cause =
+          missed.length === 0
+            ? `a change landed while the Stage built, and ${mismatch.length} kept page(s) built differently from the build record`
+            : `the sample check built ${missed.length} kept page(s) differently from the build record (${missed
+                .slice(0, 3)
+                .map((m) => m.path || m.pageId)
+                .join(", ")}); a Caelo bug, filed`;
+      }
+      await upload?.abort();
+      upload = null;
+      await afterFailedStage({ adapter, registry }, sys, runId);
+      forgetFeedStageRun(runId);
+      const discarded = await execute(registry, adapter, sys, "stage_build.discard_run", { runId });
+      if (!discarded.ok)
+        return await fail(`the build record could not be reset: ${describeError(discarded.error)}`);
+      await rm(resolve(repoRoot, target.outDir, "builds", runId), { recursive: true, force: true });
+      try {
+        upload = publisher.openBuildUpload
+          ? await publisher.openBuildUpload({ runId, target, servedStagingLocation })
+          : null;
+      } catch (e) {
+        return await fail(`publish failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      pluginReads = new PluginRenderReads();
+      subprocess = await generate(cause);
+    }
     if (subprocess.ok) timer.include("generator", subprocess.result.phases);
     timer.lap("generator");
+    if (!subprocess.ok && subprocess.missingSeo) {
+      // #1882 — the Stage's SEO fill-once gate, by reach: as the start gate words it.
+      const missingSeo = describeMissingMetaDescriptions(subprocess.missingSeo) as string;
+      return await fail(`Blocked, missing SEO: ${missingSeo}`, missingSeo, true);
+    }
     if (!subprocess.ok) {
       // #1240 — a render failure carries its structure: it reaches a person
       // in their words, and a link among them is a Caelo fault.
@@ -1302,6 +1526,8 @@ async function runTrigger(
       redirectChanges,
       redirectLiveFingerprint: redirectFingerprint,
       searchFeed: built.searchFeed,
+      record: built.record,
+      pluginReads: pluginReads.toJSON(),
     });
     if (!finished.ok) return await fail(describeError(finished.error));
     const heldBack = (finished.value as { redirectsHeldBack: string | null }).redirectsHeldBack;
@@ -1361,6 +1587,7 @@ async function runTrigger(
       renderReport,
       pluginProblems: plan.pluginProblems,
       ...(redirectNote !== null ? { redirectsNote: redirectNote } : {}),
+      buildPlan: built.record?.plan ?? null,
     });
   } catch (e) {
     // A throw past the steps above is a bug; the run still ends failed and

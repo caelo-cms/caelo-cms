@@ -43,6 +43,7 @@ import type { AffectedChat } from "../draft.js";
 import type { LinkNotice } from "../links/link-notice.js";
 import { STAGE_CHANGED_PREFIX } from "../ops/chat/publish.js";
 import type { StagedBy } from "../quality/chat-feedback.js";
+import type { BuildPlanSummary } from "./build-record.js";
 import { mergeWithReferencesLeftToBuild } from "./references-checked-by-build.js";
 import { buildWithStagePhases } from "./stage-phases-of-build.js";
 
@@ -109,6 +110,11 @@ export interface StagedChats {
    * staging site lacks their output and Publish live refuses this Stage.
    */
   readonly pluginProblems: readonly DeployPluginProblem[];
+  /**
+   * Epic #1872 (#1881) — how the Stage was built: the pages its changes
+   * reached (the rest kept from the last Stage), or why it built every page.
+   */
+  readonly buildPlan: BuildPlanSummary | null;
 }
 
 /** One merge of a Stage: the shared draft's chats, or one isolated chat. */
@@ -230,6 +236,11 @@ export async function stageChatSessions(
      * again at once. Nothing merged is finalized: the chats stay pending.
      */
     readonly abortSignal?: AbortSignal;
+    /**
+     * #1881 — "Build everything again", with the reason a person or the AI
+     * gave: every page is built and the build record written anew.
+     */
+    readonly rebuildAll?: { readonly reason: string };
   } = {},
 ): Promise<{ ok: true; value: StagedChats } | { ok: false; error: StageFailure }> {
   const { adapter, registry } = deps;
@@ -390,6 +401,7 @@ export async function stageChatSessions(
       {
         targetName: "staging",
         ...(options.deployRunId ? { runId: options.deployRunId } : {}),
+        ...(options.rebuildAll ? { rebuildAll: options.rebuildAll } : {}),
         qualityAudit:
           feedbackChat === null
             ? { chatSessionId: null, branch: null }
@@ -479,6 +491,7 @@ export async function stageChatSessions(
     truncatedLists: TruncatedListReport[];
     renderReport: RenderReport | null;
     pluginProblems: DeployPluginProblem[];
+    buildPlan: BuildPlanSummary | null;
   };
   // The whole wait behind the Stage button, step by step; the deploy.*
   // breakdown is also stored on the run (deploy_runs.phase_timings).
@@ -516,6 +529,7 @@ export async function stageChatSessions(
       unpublishedLinks: summary.unpublishedLinkTargets,
       truncatedLists: summary.truncatedLists,
       pluginProblems: summary.pluginProblems,
+      buildPlan: summary.buildPlan,
     },
   };
 }

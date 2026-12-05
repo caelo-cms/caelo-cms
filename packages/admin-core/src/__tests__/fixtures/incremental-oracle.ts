@@ -1,0 +1,568 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Epic #1872 (#1878, #1881) — the oracle of an incremental Stage: a site with
+ * layout chrome (a shared menu and breadcrumbs), a children overview, a cut
+ * "latest" query, links between pages and per-page content; real Stages
+ * through `deploy.trigger` (generator subprocess, self-hosted publisher);
+ * and, after each, a build of every page from the same state and the same
+ * run start, compared byte for byte and record for record.
+ */
+
+import { expect } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, relative } from "node:path";
+import { PluginRenderReads, resetCollectionStores } from "@caelo-cms/plugin-host";
+import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
+import type { ExecutionContext } from "@caelo-cms/shared";
+import type { DeployTarget } from "@caelo-cms/static-generator";
+import { SQL } from "bun";
+import { resolveGeneratorCli, runGenerator } from "../../deploy/generator-subprocess.js";
+import { LocalVolumeAdapter, setMediaStorage } from "../../media/storage.js";
+import { setDeployBridge } from "../../ops/deploy.js";
+import { registerAdminOps } from "../../register.js";
+import { TEST_MEDIA_DIGEST } from "./media-digest.js";
+import { pinSiteBaseUrl } from "./site-base-url.js";
+import { pinSiteLanguage } from "./site-language.js";
+
+const ADMIN_URL = process.env.ADMIN_DATABASE_URL as string;
+const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL as string;
+
+export const ORACLE_SYS: ExecutionContext = {
+  actorId: "00000000-0000-0000-0000-00000000ffff",
+  actorKind: "system",
+  requestId: "t1881-incremental",
+};
+export const ORACLE_HUMAN: ExecutionContext = { ...ORACLE_SYS, actorKind: "human" };
+const HUMAN = ORACLE_HUMAN;
+const BASE = "https://www.example.com";
+const ORACLE_TARGET_ID = "00000000-0000-4000-8000-000000001881";
+
+/** How a Stage was planned, as deploy.trigger answers it. */
+export type OracleStagePlan =
+  | { readonly kind: "full"; readonly cause: string }
+  | {
+      readonly kind: "incremental";
+      readonly rendered: number;
+      readonly sampled: number;
+      readonly kept: number;
+      readonly removed: number;
+      /** Why the built pages are built, per reason. */
+      readonly reasons: Readonly<Record<string, number>>;
+    };
+
+/** One Stage through deploy.trigger. */
+export interface OracleStage {
+  readonly runId: string;
+  readonly plan: OracleStagePlan;
+  readonly buildDir: string;
+  readonly publishAt: string;
+}
+
+/** The oracle site and its harness. */
+export class OracleSite {
+  readonly ids: Record<string, string> = {};
+  menuListId = "";
+  headerModuleId = "";
+  templateId = "";
+  layoutId = "";
+  root = "";
+  stagingTargetId = "";
+  /** The staging target's address, which the oracle's own target takes. */
+  oracleBaseUrl = "";
+  readonly #restore: (() => Promise<void>)[] = [];
+
+  private constructor(
+    readonly prefix: string,
+    readonly adapter: DatabaseAdapter,
+    readonly registry: OperationRegistry,
+  ) {}
+
+  /** A fresh harness (adapter, registry, deploy bridge, pinned base URL and language). */
+  static async open(prefix: string): Promise<OracleSite> {
+    const adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
+    const registry = new OperationRegistry();
+    registerAdminOps(registry);
+    setDeployBridge({ registry, adapter });
+    const site = new OracleSite(prefix, adapter, registry);
+    site.root = await mkdtemp(join(tmpdir(), `${prefix}-`));
+    // The library's files, where the build reads them (MEDIA_ROOT_DIR below).
+    setMediaStorage(new LocalVolumeAdapter(join(site.root, "media")));
+    site.#restore.push(await pinSiteBaseUrl(ADMIN_URL, BASE));
+    site.#restore.push(await pinSiteLanguage(ADMIN_URL, "en"));
+    for (const [name, value] of [
+      ["CAELO_SKIP_STAGING_SERVE_CHECK", "1"],
+      ["MEDIA_ROOT_DIR", join(site.root, "media")],
+      // A page-output observer records what it received only when its
+      // collection store works, as on an install; otherwise every Stage
+      // would build its pages again for it.
+      ["CAELO_COLLECTIONS_STAGING_STORE", `file://${join(site.root, "collections-staging")}`],
+      ["CAELO_COLLECTIONS_LIVE_STORE", `file://${join(site.root, "collections-live")}`],
+    ] as const) {
+      const prev = process.env[name];
+      process.env[name] = value;
+      site.#restore.push(async () => {
+        if (prev === undefined) delete process.env[name];
+        else process.env[name] = prev;
+      });
+    }
+    resetCollectionStores();
+    site.#restore.push(async () => resetCollectionStores());
+    const [staging] = (await site.sql(
+      (tx) =>
+        tx`SELECT id::text AS id, base_url FROM deploy_targets WHERE name = 'staging'`,
+    )) as { id: string; base_url: string }[];
+    site.stagingTargetId = staging?.id as string;
+    // The oracle builds for the staging target's address: the content feed
+    // hashes every page with the hosts the build serves (#1845).
+    site.oracleBaseUrl = staging?.base_url as string;
+    await site.sql(
+      (tx) => tx`
+        INSERT INTO deploy_targets (id, name, env, out_dir, base_url, robots_default)
+        VALUES (${ORACLE_TARGET_ID}::uuid, ${`${prefix}-oracle`}, 'staging', 'output/oracle',
+                ${site.oracleBaseUrl}, 'noindex')
+        ON CONFLICT (id) DO UPDATE SET base_url = EXCLUDED.base_url`,
+    );
+    return site;
+  }
+
+  async close(): Promise<void> {
+    for (const undo of this.#restore.reverse()) await undo();
+    // The oracle's target is no staging target of the site: other files
+    // must not find it.
+    await this.sql(async (tx) => {
+      await tx`DELETE FROM deploy_runs WHERE target_id = ${ORACLE_TARGET_ID}::uuid`;
+      await tx`DELETE FROM deploy_targets WHERE id = ${ORACLE_TARGET_ID}::uuid`;
+    });
+    await rm(this.root, { recursive: true, force: true });
+    await this.adapter.close();
+  }
+
+  /** An image in the media library, its file where the build reads it. */
+  async media(name: string): Promise<string> {
+    const sha256 = createHash("sha256").update(`${this.prefix}${name}`).digest("hex");
+    const storageKey = `${this.prefix}/${sha256}.webp`;
+    const file = join(this.root, "media", storageKey);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, `bytes of ${name}`);
+    const { assetId } = await this.run<{ assetId: string }>("media.upload", {
+      sha256,
+      originalName: `${this.prefix}-${name}.png`,
+      mime: "image/png",
+      sizeBytes: 10,
+      width: 1280,
+      height: 720,
+      alt: name,
+      storageKey,
+      variants: [
+        {
+          variant: "webp-1200",
+          format: "webp",
+          width: 1200,
+          height: 675,
+          sizeBytes: 10,
+          storageKey,
+          digest: TEST_MEDIA_DIGEST,
+        },
+      ],
+    });
+    return assetId;
+  }
+
+  /** Now, as the change journal dates its rows. */
+  async journalMark(): Promise<string> {
+    const [row] = (await this.sql((tx) => tx`SELECT clock_timestamp()::text AS at`)) as {
+      at: string;
+    }[];
+    return row?.at as string;
+  }
+
+  /** The kinds of the main line's live rows the journal recorded after `mark`. */
+  async kindsSince(mark: string): Promise<string[]> {
+    const rows = (await this.sql(
+      (tx) => tx`
+        SELECT DISTINCT kind FROM entity_changes
+        WHERE created_at > ${mark}::timestamptz AND chat_branch_id IS NULL
+          AND table_name NOT LIKE '%snapshots' ORDER BY kind`,
+    )) as { kind: string }[];
+    return rows.map((r) => r.kind);
+  }
+
+  async run<T>(op: string, input: unknown, ctx: ExecutionContext = ORACLE_SYS): Promise<T> {
+    const r = await execute(this.registry, this.adapter, ctx, op, input);
+    if (!r.ok) throw new Error(`${op}: ${JSON.stringify(r.error)}`);
+    return r.value as T;
+  }
+
+  async sql<T>(fn: (tx: SQL) => Promise<T>): Promise<T> {
+    const db = new SQL(ADMIN_URL);
+    try {
+      return await db.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+        return fn(tx as unknown as SQL);
+      });
+    } finally {
+      await db.end();
+    }
+  }
+
+  /** The shared header menu with `entries` (label, page). */
+  menu(entries: [string, string][]) {
+    return {
+      slug: `${this.prefix}-menu`,
+      name: "Main menu",
+      purpose: "The header's navigation",
+      type: "links",
+      items: entries.map(([label, pageId]) => ({
+        node: "link",
+        values: { label, link: { href: `caelo:page/${pageId}` } },
+      })),
+    };
+  }
+
+  /** A published page under the oracle template. */
+  async page(name: string, extra: Record<string, unknown> = {}): Promise<string> {
+    const { pageId } = await this.run<{ pageId: string }>("pages.create", {
+      slug: `${this.prefix}-${name}`,
+      title: `Page ${name}`,
+      shortTitle: name,
+      templateId: this.templateId,
+      status: "published",
+      ...extra,
+    });
+    await this.run("pages_seo.autofill_many", {
+      items: [{ pageId, metaDescription: `About ${name}.` }],
+    });
+    return pageId;
+  }
+
+  /** The page's body: a heading and, optionally, a link to another page. */
+  async body(pageId: string, heading: string, linkTo: string | null): Promise<void> {
+    await this.run("pages.build_page", {
+      page: { pageId },
+      modules: [
+        {
+          blockName: "content",
+          displayName: `${this.prefix} body ${heading}`,
+          description: "The page's text.",
+          kind: "content",
+          html: '<h1>{{heading}}</h1>{{#more}}<a href="{{more.href}}">more</a>{{/more}}',
+          fields: [
+            { name: "heading", kind: "text", label: "Heading" },
+            { name: "more", kind: "link", label: "More" },
+          ],
+          content: {
+            source: "inline",
+            values: { heading, ...(linkTo ? { more: { href: `caelo:page/${linkTo}` } } : {}) },
+          },
+        },
+      ],
+    });
+  }
+
+  /**
+   * The site: a layout whose header shows the shared menu and the trail; a
+   * home, an about page with a child, a news overview listing its children,
+   * four news pages, and a home that also shows the two latest news.
+   */
+  async seed(): Promise<void> {
+    const P = this.prefix;
+    // Layouts outlive the per-file reset: a fixed prefix finds its own.
+    await this.sql(async (tx) => {
+      await tx`DELETE FROM templates WHERE layout_id IN (SELECT id FROM layouts WHERE slug = ${`${P}-layout`})`;
+      await tx`DELETE FROM layouts WHERE slug = ${`${P}-layout`}`;
+    });
+    const { layoutId } = await this.run<{ layoutId: string }>("layouts.create", {
+      slug: `${P}-layout`,
+      displayName: `${P} layout`,
+      html: '<body><caelo-slot name="header"></caelo-slot><caelo-slot name="content"></caelo-slot></body>',
+      css: "",
+      blocks: [
+        { name: "header", displayName: "Header", position: 0 },
+        { name: "content", displayName: "Content", position: 1 },
+      ],
+    });
+    this.layoutId = layoutId;
+    const lists = await this.run<{ lists: { id: string }[] }>("lists.upsert_many", {
+      lists: [this.menu([])],
+    });
+    this.menuListId = lists.lists[0]?.id as string;
+    const header = await this.run<{ moduleId: string }>("modules.create", {
+      slug: `${P}-header`,
+      displayName: `${P} header`,
+      description: "The site header: menu and breadcrumbs.",
+      kind: "chrome",
+      html: '<nav class="menu">{{#menu}}<a href="{{link}}">{{label}}</a>{{/menu}}</nav><ol class="crumbs">{{#crumbs}}<li>{{short_title}}</li>{{/crumbs}}</ol>',
+      fields: [
+        {
+          name: "menu",
+          kind: "list",
+          label: "Menu",
+          listType: "links",
+          bind: "shared",
+          list: `caelo:list/${this.menuListId}`,
+        },
+        {
+          name: "crumbs",
+          kind: "list",
+          label: "Breadcrumbs",
+          listType: "links",
+          bind: "source",
+          source: { kind: "system", name: "breadcrumbs" },
+        },
+      ],
+    });
+    this.headerModuleId = header.moduleId;
+    await this.run("layout_modules.set", {
+      layoutId,
+      blockName: "header",
+      moduleIds: [this.headerModuleId],
+    });
+    ({ templateId: this.templateId } = await this.run<{ templateId: string }>("templates.create", {
+      pageType: "home",
+      slug: `${P}-tpl`,
+      displayName: `${P} template`,
+      html: '<!doctype html><html><head><title>T</title></head><body><caelo-slot name="content">_</caelo-slot></body></html>',
+      css: "",
+      layoutId,
+    }));
+    await this.run("template_blocks.set", {
+      templateId: this.templateId,
+      blocks: [{ name: "content", displayName: "Content", position: 0 }],
+    });
+    const ids = this.ids;
+    ids.home = await this.page("home");
+    await this.run("pages.set_home_page", { pageId: ids.home });
+    ids.about = await this.page("about");
+    ids.news = await this.page("news");
+    for (const n of [1, 2, 3, 4]) ids[`n${n}`] = await this.page(`n${n}`, { parentPageId: ids.news });
+    ids.team = await this.page("team", { parentPageId: ids.about });
+    await this.body(ids.about, "About us", ids.team);
+    await this.body(ids.team, "The team", null);
+    for (const n of [1, 2, 3, 4]) await this.body(ids[`n${n}`] as string, `News ${n}`, ids.n1 ?? null);
+    await this.listing(ids.news, "kids", { kind: "system", name: "children" });
+    // The home page: the two latest pages below the news overview.
+    await this.listing(ids.home, "latest", {
+      kind: "query",
+      editable: [],
+      defaults: { parent: `caelo:page/${ids.news}`, order: "published_desc", limit: 2 },
+    });
+    await this.run("lists.upsert_many", {
+      lists: [
+        this.menu([
+          ["Home", ids.home],
+          ["News", ids.news as string],
+        ]),
+      ],
+    });
+    // Live before the record began, one minute apart: no page shows the
+    // run's start time, and the latest news have an order.
+    await this.sql(
+      (tx) => tx`
+        UPDATE pages SET first_published_at = now() - interval '1 day'
+          - (substring(slug from '[0-9]+$')::int * interval '1 minute')
+        WHERE slug ~ ${`^${P}-n[0-9]+$`}`,
+    );
+    await this.sql(
+      (tx) => tx`
+        UPDATE pages SET first_published_at = now() - interval '2 days'
+        WHERE slug LIKE ${`${P}-%`} AND first_published_at IS NULL`,
+    );
+  }
+
+  /** A page whose body lists pages from `source`. */
+  async listing(pageId: string, field: string, source: Record<string, unknown>): Promise<void> {
+    await this.run("pages.build_page", {
+      page: { pageId },
+      modules: [
+        {
+          blockName: "content",
+          displayName: `${this.prefix} ${field}`,
+          description: "A list of pages.",
+          kind: "content",
+          html: `<ul>{{#${field}}}<li><a href="{{link}}">{{title}}</a></li>{{/${field}}}</ul>`,
+          fields: [{ name: field, kind: "list", label: "Pages", listType: "links", bind: "source", source }],
+          content: { source: "inline", values: {} },
+        },
+      ],
+    });
+  }
+
+  /** A Stage through deploy.trigger. */
+  async stage(input: Record<string, unknown> = {}): Promise<OracleStage> {
+    const r = await this.run<{ runId: string; buildPlan: OracleStagePlan }>(
+      "deploy.trigger",
+      { targetName: "staging", repoRoot: this.root, ...input },
+      HUMAN,
+    );
+    const started = await this.sql(
+      (tx) => tx`SELECT started_at::text AS at FROM deploy_runs WHERE id = ${r.runId}::uuid`,
+    );
+    return {
+      runId: r.runId,
+      plan: r.buildPlan,
+      buildDir: join(this.root, "output/staging/builds", r.runId),
+      publishAt: new Date((started[0] as { at: string }).at).toISOString(),
+    };
+  }
+
+  /**
+   * The oracle: a build of every page from the state now, at the Stage's
+   * `publishAt`, into its own directory and record rows (pending under a run
+   * of a target of its own). Its files and record must equal the Stage's.
+   */
+  async expectOracleEquals(staged: OracleStage): Promise<void> {
+    const runId = crypto.randomUUID();
+    await this.sql(
+      (tx) => tx`
+        INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at)
+        VALUES (${runId}::uuid, ${ORACLE_TARGET_ID}::uuid, ${ORACLE_SYS.actorId}::uuid, 'running', now())`,
+    );
+    const target: DeployTarget = {
+      id: ORACLE_TARGET_ID,
+      name: "oracle",
+      env: "staging",
+      outDir: "output/oracle",
+      baseUrl: this.oracleBaseUrl,
+      robotsDefault: "noindex",
+    };
+    // As a Stage runs it: the generator in its own process, its plugin calls
+    // answered by this process's plugin host.
+    const pluginReads = new PluginRenderReads();
+    const built = await runGenerator(this.registry, this.adapter, ORACLE_SYS, {
+      cliPath: resolveGeneratorCli(),
+      runId,
+      target,
+      repoRoot: this.root,
+      publishAt: staged.publishAt,
+      syncCurrent: false,
+      retainBuilds: 0,
+      mediaDelivery: "link",
+      record: {
+        targetId: ORACLE_TARGET_ID,
+        force: "the oracle builds every page",
+        keysThrough: null,
+        pluginReads,
+      },
+    });
+    if (!built.ok) throw new Error(`the oracle build failed: ${built.message} ${built.stderr}`);
+    const oracleDir = join(this.root, "output/oracle/builds", runId);
+    const stageFiles = await filesOf(staged.buildDir);
+    expect(stageFiles).toEqual(await filesOf(oracleDir));
+    for (const f of stageFiles) {
+      expect({ file: f, bytes: await comparable(staged.buildDir, f) }).toEqual({
+        file: f,
+        bytes: await comparable(oracleDir, f),
+      });
+    }
+    const record = await this.#record(
+      `stage_page_records x LEFT JOIN stage_page_deps d
+         ON d.target_id = x.target_id AND d.page_id = x.page_id`,
+      "coalesce(d.deps, '{}')",
+      "x.target_id",
+      this.stagingTargetId,
+    );
+    const oracle = await this.#record(
+      "stage_page_records_pending x",
+      "x.deps",
+      "x.run_id",
+      runId,
+    );
+    expect(record).toEqual(oracle);
+    // Review of #1927 — the record's facts too: the site key, the facts by
+    // read key, the sitemap parts' hashes; what plugins read covers the
+    // oracle's (a Stage keeps its base's reads besides its own).
+    const [state] = (await this.sql(
+      (tx) => tx`SELECT site_key_parts, build_facts, plugin_reads FROM stage_build_state
+                 WHERE target_id = ${this.stagingTargetId}::uuid`,
+    )) as {
+      site_key_parts: Record<string, string>;
+      build_facts: { keyFacts: unknown; siteFiles: unknown };
+      plugin_reads: Record<string, { tables: string[]; coreOps: string[] }>;
+    }[];
+    const summary = built.result.record;
+    // The target part names the target (the oracle builds for one of its own).
+    const { target: _stage, ...stagedParts } = state?.site_key_parts ?? {};
+    const { target: _oracle, ...oracleParts } = summary?.siteKey.parts ?? {};
+    expect({
+      siteKeyParts: stagedParts,
+      keyFacts: state?.build_facts.keyFacts,
+      siteFiles: state?.build_facts.siteFiles,
+    }).toEqual({
+      siteKeyParts: oracleParts,
+      keyFacts: summary?.keyFacts,
+      siteFiles: summary?.siteFiles,
+    });
+    // Epic #1893 — the page-data regions the run hands to Publish live and
+    // the plugin-data build: the ones it rendered and, for the pages it
+    // kept, its base build's, exactly as a build of every page stores them.
+    expect(await this.#regions(staged.runId)).toEqual(await this.#regions(runId));
+    for (const [plugin, reads] of Object.entries(pluginReads.toJSON())) {
+      const stored = state?.plugin_reads[plugin];
+      for (const t of reads.tables) expect({ plugin, t, kept: stored?.tables.includes(t) }).toEqual({ plugin, t, kept: true });
+      for (const o of reads.coreOps) expect({ plugin, o, kept: stored?.coreOps.includes(o) }).toEqual({ plugin, o, kept: true });
+    }
+    await this.sql(async (tx) => {
+      await tx`DELETE FROM stage_page_records_pending WHERE run_id = ${runId}::uuid`;
+      await tx`DELETE FROM deploy_runs WHERE id = ${runId}::uuid`;
+    });
+    await rm(join(this.root, "output/oracle"), { recursive: true, force: true });
+  }
+
+  /** A run's page-data regions with their templates, in one order. */
+  async #regions(runId: string): Promise<Record<string, unknown>[]> {
+    return (await this.sql(
+      (tx) => tx`
+        SELECT r.plugin_id::text AS plugin_id, r.source, r.page_id::text AS page_id, r.tpl_hash,
+               r.key_value, t.source_digest, t.site_language, t.template
+        FROM deploy_runs d
+        JOIN deploy_source_regions r ON r.run_id = d.source_template_run_id
+        JOIN deploy_source_templates t ON t.run_id = r.run_id AND t.tpl_hash = r.tpl_hash
+        WHERE d.id = ${runId}::uuid
+        ORDER BY r.page_id, r.plugin_id, r.source, r.tpl_hash`,
+    )) as Record<string, unknown>[];
+  }
+
+  async #record(
+    from: string,
+    deps: string,
+    column: string,
+    value: string,
+  ): Promise<Record<string, unknown>[]> {
+    return (await this.sql((tx) =>
+      tx.unsafe(
+        `SELECT x.page_id::text AS page_id, x.face_digest, x.link_digest, x.set_face, x.built,
+                x.files, ${deps} AS deps, x.page_sets, x.clock, x.entries
+         FROM ${from} WHERE ${column} = $1::uuid ORDER BY x.page_id`,
+        [value],
+      ),
+    )) as Record<string, unknown>[];
+  }
+}
+
+/** Every file under `dir`, relative, sorted. */
+async function filesOf(dir: string): Promise<string[]> {
+  const out: string[] = [];
+  const walk = async (d: string): Promise<void> => {
+    for (const e of await readdir(d, { withFileTypes: true })) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) await walk(p);
+      else out.push(relative(dir, p));
+    }
+  };
+  await walk(dir);
+  return out.sort();
+}
+
+/** A file's bytes as compared: the routing manifest without what names the run. */
+async function comparable(dir: string, rel: string): Promise<string> {
+  const text = await readFile(join(dir, rel), "utf8");
+  if (rel !== "routing-manifest.json") return text;
+  const { runId: _r, builtAt: _b, target: _t, ...rest } = JSON.parse(text) as Record<
+    string,
+    unknown
+  >;
+  return JSON.stringify(rest, null, 2);
+}

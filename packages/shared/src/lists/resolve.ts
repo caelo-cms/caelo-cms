@@ -18,6 +18,14 @@
  * raw.
  */
 
+import {
+  type PageSetPredicate,
+  type PageSetWindow,
+  type PageSortKey,
+  pageSetMatches,
+} from "../build-record/page-set.js";
+import { NO_READS, type RenderReadSink, readKey } from "../build-record/reads.js";
+import { recordingListData } from "../build-record/recording-data.js";
 import type { LinkResolver } from "../link-refs.js";
 import { parseLinkRef } from "../link-refs.js";
 import { onSourceMarkup } from "../markup-segments.js";
@@ -169,6 +177,12 @@ export interface ListPageOptions {
    * for every other name, and in the editor preview.
    */
   readonly sourceRegions?: (name: string) => SourceRegionRecorder | null;
+  /**
+   * Epic #1872 (#1878) — where a build's render reports what it read: every
+   * list, type, page and media lookup, and the filter of every scan over the
+   * pages (`build-record/reads.ts`). The editor preview passes none.
+   */
+  readonly reads?: RenderReadSink;
 }
 
 /**
@@ -700,9 +714,58 @@ function createPageContext(
   opts: ListPageOptions,
   renderIssues: readonly ListOverlayIssue[],
 ): ListPageContext {
-  const { data } = s;
-  const current = pageId === null ? null : (data.pages.get(pageId) ?? null);
-  const variant = pageId === null ? null : (data.pageVariants?.get(pageId)?.variant ?? null);
+  // #1878 — every lookup through `data` lands in the page's build record;
+  // `raw` is for the scans below, which record what they filter by instead.
+  const raw = s.data;
+  const reads = opts.reads ?? NO_READS;
+  const data = opts.reads ? recordingListData(raw, opts.reads) : raw;
+  const current = pageId === null ? null : (raw.pages.get(pageId) ?? null);
+  const variant = pageId === null ? null : (raw.pageVariants?.get(pageId)?.variant ?? null);
+  /** The variant of a page as a scan's filter reads it. */
+  const variantOfPage = (id: string): string | null => raw.pageVariants?.get(id)?.variant ?? null;
+  /**
+   * A page and its other language versions, recorded as a read of the
+   * group's members (a page joining or leaving the group reaches the
+   * reader), or of the page itself while it has no group.
+   */
+  const versionsOf = (id: string): readonly string[] => {
+    const group = raw.pageVariants?.get(id)?.group ?? null;
+    reads.key(group === null ? readKey.entry(id) : readKey.group(group));
+    return s.versionsOf(id);
+  };
+  /** The filter each scan's hits came from, recorded once the reader knows what it shows. */
+  const scanned = new WeakMap<readonly ListPageRecord[], PageSetPredicate>();
+  /** The pages of `candidates` in the set `predicate` (see {@link recordScan}). */
+  const scan = (
+    candidates: readonly ListPageRecord[],
+    predicate: PageSetPredicate,
+  ): ListPageRecord[] => {
+    const hits = candidates.filter((p) =>
+      pageSetMatches(predicate, p.id, {
+        inBuild: p.inBuild,
+        variant: variantOfPage(p.id),
+        pageTypeSlug: p.pageTypeSlug,
+        parentId: p.parentId,
+        terms: p.terms,
+        refs: () => pageRefsOfProperties(p.properties),
+      }),
+    );
+    scanned.set(hits, predicate);
+    return hits;
+  };
+  /**
+   * #1878 — record a scan as a page-set read, with how much of it the reader
+   * shows (`window`); the pages it shows are recorded as entries.
+   */
+  const recordScan = (hits: readonly ListPageRecord[], window: PageSetWindow | null): void => {
+    const predicate = scanned.get(hits);
+    if (predicate) reads.pageSet(window === null ? predicate : { ...predicate, window });
+  };
+  /** A scan the reader shows whole (children, siblings), recorded. */
+  const shownWhole = (hits: ListPageRecord[]): ListPageRecord[] => {
+    recordScan(hits, null);
+    return hits;
+  };
   const overlay = variant === null ? undefined : s.overlays.get(variant);
   const resolver = opts.linkResolver;
   const pageIssues: ListOverlayIssue[] = [];
@@ -968,9 +1031,10 @@ function createPageContext(
         Object.fromEntries(selects.map((d) => [d.name, stored(d.name)])),
         key,
       );
-      return (
-        flag ?? s.pageProps.absent(key) ?? { kind: "failed", marker: pagePropUnknownMarker(key) }
-      );
+      if (flag) return flag;
+      // What other page types declare under this name: every page type.
+      reads.key(readKey.pageTypes());
+      return s.pageProps.absent(key) ?? { kind: "failed", marker: pagePropUnknownMarker(key) };
     };
     return {
       kind: "record",
@@ -993,7 +1057,10 @@ function createPageContext(
     text: null,
     present: p.terms.length > 0,
     get(slug) {
-      const lists = [...data.lists.values()].filter((l) => l.slug === slug);
+      // #1878 — a lookup by slug: a list taking this slug later reaches the page.
+      reads.key(readKey.listSlug(slug));
+      const lists = [...raw.lists.values()].filter((l) => l.slug === slug);
+      for (const l of lists) reads.key(readKey.list(l.id));
       if (lists.length === 0) return undefined;
       const ids = new Set(lists.map((l) => l.id));
       return termEntries(
@@ -1060,6 +1127,7 @@ function createPageContext(
   const propertyTypeOf = (p: ListPageRecord, name: string): string | null => {
     const own = data.pageTypes.get(p.pageTypeSlug)?.def.properties.find((d) => d.name === name);
     if (own) return own.type;
+    reads.key(readKey.pageTypes());
     const elsewhere = s.pageProps.types(name);
     return elsewhere.length > 0 ? elsewhere.join("|") : null;
   };
@@ -1074,6 +1142,8 @@ function createPageContext(
     ancestor?: (p: ListPageRecord, index: number) => boolean,
   ): ScopeEntry[] =>
     pages.map((p, index) => {
+      // #1878 — a page shown is a page read: its face is in the record.
+      reads.key(readKey.entry(p.id));
       const get = pageValue(p);
       const pos = { index, count: pages.length, depth: 1 };
       const isAncestor = ancestor ? bool(ancestor(p, index)) : undefined;
@@ -1101,7 +1171,8 @@ function createPageContext(
     const hv = data.pageVariants?.get(home.id);
     if (hv === undefined || hv.variant === variant) return home;
     if (hv.group === null) return null;
-    for (const [id, v] of data.pageVariants ?? []) {
+    reads.key(readKey.group(hv.group));
+    for (const [id, v] of raw.pageVariants ?? []) {
       if (v.group === hv.group && v.variant === variant) return data.pages.get(id) ?? null;
     }
     return null;
@@ -1118,7 +1189,7 @@ function createPageContext(
    */
   const inVariant = (p: ListPageRecord): ListPageRecord => {
     if (sameVariant(p)) return p;
-    for (const id of s.versionsOf(p.id)) {
+    for (const id of versionsOf(p.id)) {
       const version = data.pages.get(id);
       if (version && sameVariant(version)) return version;
     }
@@ -1152,7 +1223,9 @@ function createPageContext(
    */
   const refersToProblem = (q: PageQuery, field: string): ScopeValue | null => {
     const property = q.refers_to?.property;
-    if (property === undefined || s.pageProps.types(property).includes("page")) return null;
+    if (property === undefined) return null;
+    reads.key(readKey.pageTypes());
+    if (s.pageProps.types(property).includes("page")) return null;
     return {
       kind: "failed",
       marker: `list-malformed:${field}[query.refers_to.property]`,
@@ -1190,30 +1263,41 @@ function createPageContext(
         ? null
         : {
             property: ref.property,
-            pages: target === null ? [] : [...s.versionsOf(target)].sort(),
+            pages: target === null ? [] : [...versionsOf(target)].sort(),
           };
     const excludeCurrent = q.exclude_current ?? true;
     const mode = q.terms_mode ?? "any";
     const candidates =
       refersTo === null ? s.pageList : referrersOf(refersTo.property, refersTo.pages);
-    const hits = candidates.filter(
-      (p) =>
-        p.inBuild &&
-        sameVariant(p) &&
-        (q.page_type === undefined || p.pageTypeSlug === q.page_type) &&
-        (parent === null || p.parentId === parent) &&
-        (!excludeCurrent || p.id !== pageId) &&
-        (terms.length === 0 ||
-          (mode === "all"
-            ? terms.every((t) => p.terms.includes(t))
-            : terms.some((t) => p.terms.includes(t)))),
-    );
+    // #1878 — the filter is a page set: the record keeps it, and the
+    // planner evaluates the same filter against a changed page.
+    const hits = scan(candidates, {
+      variant,
+      ...(q.page_type !== undefined ? { pageType: q.page_type } : {}),
+      ...(parent !== null ? { parent } : {}),
+      ...(excludeCurrent && pageId !== null ? { exclude: pageId } : {}),
+      ...(terms.length > 0 ? { terms: { ids: terms, mode } } : {}),
+      ...(refersTo !== null
+        ? { refersTo: { property: refersTo.property, targets: refersTo.pages } }
+        : {}),
+    });
     hits.sort(pageOrder(q.order, s.collator));
+    orderOf.set(hits, q.order);
     return hits;
   };
 
+  /** The order each sorted scan's hits are in. */
+  const orderOf = new WeakMap<readonly ListPageRecord[], PageQuery["order"]>();
   /** The first `limit` hits; a cut is recorded, never silent (#1257). */
   const cutAt = (hits: readonly ListPageRecord[], limit: number, field: string): ScopeValue => {
+    const last = hits[limit - 1];
+    const order = orderOf.get(hits);
+    recordScan(
+      hits,
+      hits.length > limit && last !== undefined && order !== undefined
+        ? { order, last: pageSortKeyOf(order, last) }
+        : null,
+    );
     if (hits.length > limit) {
       const key = `${field}:${limit}:${hits.length}`;
       if (!truncated.has(key))
@@ -1248,6 +1332,7 @@ function createPageContext(
       pageCount: pageCountOf(hits.length, eff.perPage),
       followUps: eff.followUps,
     };
+    recordScan(hits, "paged");
     const from = (requestedPage - 1) * eff.perPage;
     pagedListed = hits.slice(from, from + eff.perPage).map((h) => h.id);
     return listValue(pageEntries(hits.slice(from, from + eff.perPage)));
@@ -1256,12 +1341,13 @@ function createPageContext(
   /** Hits of the term_pages source for `terms`. */
   const termPageHits = (terms: readonly string[]): ListPageRecord[] => {
     if (terms.length === 0) return [];
-    return s.pageList
-      .filter(
-        (p) =>
-          p.inBuild && sameVariant(p) && p.id !== pageId && terms.some((t) => p.terms.includes(t)),
-      )
-      .sort(byTitle);
+    const hits = scan(s.pageList, {
+      variant,
+      terms: { ids: terms, mode: "any" },
+      ...(pageId !== null ? { exclude: pageId } : {}),
+    }).sort(byTitle);
+    orderOf.set(hits, "title_asc");
+    return hits;
   };
 
   /**
@@ -1413,7 +1499,7 @@ function createPageContext(
         if (!current) return EMPTY_LIST;
         return listValue(
           pageEntries(
-            s.pageList.filter((p) => p.inBuild && p.parentId === current.id).sort(byTitle),
+            shownWhole(scan(s.pageList, { variant: null, parent: current.id }).sort(byTitle)),
           ),
         );
       }
@@ -1421,7 +1507,7 @@ function createPageContext(
         if (!current) return EMPTY_LIST;
         return listValue(
           pageEntries(
-            s.pageList.filter((p) => p.inBuild && p.parentId === current.parentId).sort(byTitle),
+            shownWhole(scan(s.pageList, { variant: null, parent: current.parentId }).sort(byTitle)),
           ),
         );
       }
@@ -1508,10 +1594,12 @@ function createPageContext(
           return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
         });
         const vocabSlugs = termFields.map((f) => (f.type === "term" ? f.list : ""));
+        for (const slug of vocabSlugs) reads.key(readKey.listSlug(slug));
         const vocabIds =
           vocabSlugs.length === 0
             ? null
-            : [...data.lists.values()].filter((l) => vocabSlugs.includes(l.slug)).map((l) => l.id);
+            : [...raw.lists.values()].filter((l) => vocabSlugs.includes(l.slug)).map((l) => l.id);
+        for (const id of vocabIds ?? []) reads.key(readKey.list(id));
         return systemSource(source.name, terms, vocabIds, field);
       }
       case "plugin":
@@ -1700,8 +1788,11 @@ function createPageContext(
   const siteTextScope = (): ScopeValue => {
     if (siteTextMemo !== undefined) return siteTextMemo;
     const byKey = new Map<string, { list: LoadedList; item: ListItem }[]>();
-    for (const list of data.lists.values()) {
+    // #1878 — every site-texts list: a list of that type added later reaches the page.
+    reads.key(readKey.listsOfType(SITE_TEXTS_LIST_TYPE));
+    for (const list of raw.lists.values()) {
       if (list.typeSlug !== SITE_TEXTS_LIST_TYPE) continue;
+      reads.key(readKey.list(list.id));
       for (const item of list.items) {
         if (overlay?.listHidden.has(`${list.id}/${item.id}`)) continue;
         const key = item.values.key;
@@ -1794,6 +1885,42 @@ function normaliseUrl(url: string): string {
 
 function compareIds(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * #1878 — what of `p` the order `order` sorts by (the build record keeps the
+ * last page a cut list showed, to tell whether a changed page moves in).
+ */
+export function pageSortKeyOf(order: PageQuery["order"], p: ListPageRecord): PageSortKey {
+  const prop = order.startsWith("prop_") ? order.slice(order.indexOf(":") + 1) : null;
+  return {
+    id: p.id,
+    f: p.firstPublishedAt,
+    u: p.updatedAt,
+    t: p.title,
+    ...(prop !== null ? { p: p.properties[prop] ?? null } : {}),
+  };
+}
+
+/**
+ * #1878 — whether `p` sorts before the page with sort key `last` under
+ * `order` (the resolver's own order, so the planner and the render agree).
+ */
+export function sortsBefore(
+  order: PageQuery["order"],
+  last: PageSortKey,
+  p: ListPageRecord,
+  collator: Intl.Collator,
+): boolean {
+  const prop = order.startsWith("prop_") ? order.slice(order.indexOf(":") + 1) : null;
+  const lastRecord = {
+    id: last.id,
+    firstPublishedAt: last.f,
+    updatedAt: last.u,
+    title: last.t,
+    properties: prop !== null ? { [prop]: last.p } : {},
+  } as unknown as ListPageRecord;
+  return pageOrder(order, collator)(p, lastRecord) < 0;
 }
 
 /** Sort order of a query. Pages without the sort key sort last; ties break by id (deterministic). */

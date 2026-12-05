@@ -270,7 +270,19 @@ describe("what international-site renders, before and after the content feed (#1
         await readFile(join(dir, pageOutputPath(p.path)), "utf8"),
       );
     }
-    await take(docs, "stage: sitemap.xml", await readFile(join(dir, "sitemap.xml"), "utf8"));
+    // #1879 — the sitemap is an index over parts: its URLs are the parts'
+    // `<urlset>` documents, one after the other (one part at this size).
+    const sitemap = await readFile(join(dir, "sitemap.xml"), "utf8");
+    const parts = [...sitemap.matchAll(/<loc>[^<]*\/(sitemap-pages[^<]*\.xml)<\/loc>/g)].map(
+      (m) => m[1] as string,
+    );
+    await take(
+      docs,
+      "stage: sitemap.xml",
+      sitemap.includes("<sitemapindex")
+        ? (await Promise.all(parts.map((f) => readFile(join(dir, f), "utf8")))).join("\n")
+        : sitemap,
+    );
 
     if (WRITE) await Bun.write(GOLDEN, `${JSON.stringify(docs, null, 2)}\n`);
     const golden = JSON.parse(await readFile(GOLDEN, "utf8")) as Record<string, string>;

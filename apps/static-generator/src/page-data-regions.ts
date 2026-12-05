@@ -24,6 +24,12 @@
  * so the plugin-data build, which publishes no file, renders the files
  * this build published: the image tag a re-render writes is the one the
  * build shipped, and an image no row showed yet is published all the same.
+ *
+ * Kept pages (#1878): an incremental Stage takes the files of the pages it
+ * does not build from its base build, unread. Their regions are the base
+ * build's, so the run stores them too, copied from the base run's template
+ * run ({@link PageDataRegions.store} `keep`): Publish live hands the run's
+ * regions to the plugin-data build, which re-renders only regions it finds.
  */
 
 import { randomUUID } from "node:crypto";
@@ -33,8 +39,9 @@ import {
   regionEntryKeys,
   sourceTemplateHash,
 } from "@caelo-cms/plugin-host";
-import type { TransactionRunner } from "@caelo-cms/query-api";
+import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import {
+  type MediaRef,
   neutraliseSourceMarkers,
   type PluginSourceEntry,
   renderSourceRegion,
@@ -80,6 +87,10 @@ export class PageDataRegions {
   /** Templates the media pass has not rewritten yet, with the page that recorded each first. */
   readonly #unrewritten = new Map<string, string>();
   readonly #regions = new Map<string, StoredRegion>();
+  /** Per page, the templates of its regions. */
+  readonly #pageTemplates = new Map<string, Set<string>>();
+  /** Per template, the media refs it named before its rewrite (#1879). */
+  readonly #templateMedia = new Map<string, readonly MediaRef[]>();
   readonly #secret = randomUUID();
   #next = 0;
 
@@ -133,6 +144,9 @@ export class PageDataRegions {
             });
             this.#unrewritten.set(tplHash, pageId);
           }
+          const ofPage = this.#pageTemplates.get(pageId) ?? new Set<string>();
+          ofPage.add(tplHash);
+          this.#pageTemplates.set(pageId, ofPage);
           this.#regions.set(`${use.pluginId}/${name}/${pageId}/${tplHash}`, {
             pluginId: use.pluginId,
             source: name,
@@ -178,24 +192,46 @@ export class PageDataRegions {
         throw new Error(
           `static-generator: the region template ${tplHash} of page ${pageId} was recorded outside the chunk that rewrites it`,
         );
-      return { tplHash, stored, fragment: { ...page, html: stored.template } };
+      // The template's own refs, not the page's (the media pass notes them).
+      const fragment: P & { html: string; mediaRefs?: MediaRef[] } = {
+        ...page,
+        html: stored.template,
+        mediaRefs: [],
+      };
+      return { tplHash, stored, fragment };
     });
     this.#unrewritten.clear();
     const unresolved = await media.rewriteTemplates(templates.map((t) => t.fragment));
-    for (const t of templates)
+    for (const t of templates) {
       this.#templates.set(t.tplHash, { ...t.stored, template: t.fragment.html });
+      this.#templateMedia.set(t.tplHash, t.fragment.mediaRefs ?? []);
+    }
     return unresolved;
   }
 
   /**
+   * #1879 — the media the templates of `pageId`'s regions name, as its
+   * HTML names its own: the page's record keeps them, so a Stage that keeps
+   * the page publishes the files a later re-render of a region may show
+   * (an image no row showed yet).
+   */
+  mediaOf(pageId: string): MediaRef[] {
+    return [...(this.#pageTemplates.get(pageId) ?? [])].flatMap(
+      (tplHash) => this.#templateMedia.get(tplHash) ?? [],
+    );
+  }
+
+  /**
    * Store the build's regions with run `runId`, and name the run as its
-   * own template run. A build renders every page of its target (#1812), so
-   * the run holds every region its files carry.
+   * own template run, so the run holds every region its files carry: the
+   * ones it rendered, and with `keep` (an incremental Stage) the regions of
+   * the pages whose files it took from its base build `baseRunId`.
    */
   async store(
     tx: TransactionRunner,
     args: {
       readonly runId: string;
+      readonly keep?: { readonly baseRunId: string; readonly pageIds: readonly string[] };
     },
   ): Promise<void> {
     const templates = [...this.#templates];
@@ -238,6 +274,49 @@ export class PageDataRegions {
     }
     await tx.execute(sql`
       UPDATE deploy_runs SET source_template_run_id = id WHERE id = ${args.runId}::uuid
+    `);
+    if (args.keep !== undefined && args.keep.pageIds.length > 0) {
+      await carryKeptRegions(tx, args.runId, args.keep.baseRunId, args.keep.pageIds);
+    }
+  }
+}
+
+/**
+ * The regions of kept pages, copied from the base build's template run
+ * into run `runId`: their templates first (the regions name them), then
+ * the regions. A base without regions carries none.
+ */
+async function carryKeptRegions(
+  tx: TransactionRunner,
+  runId: string,
+  baseRunId: string,
+  pageIds: readonly string[],
+): Promise<void> {
+  const base = (await tx.execute(sql`
+    SELECT source_template_run_id::text AS run FROM deploy_runs WHERE id = ${baseRunId}::uuid
+  `)) as unknown as { run: string | null }[];
+  const from = base[0]?.run ?? null;
+  if (from === null) return;
+  for (let at = 0; at < pageIds.length; at += STORE_CHUNK * 10) {
+    const kept = uuidArray(pageIds.slice(at, at + STORE_CHUNK * 10));
+    await tx.execute(sql`
+      INSERT INTO deploy_source_templates
+        (run_id, tpl_hash, plugin_id, source, source_digest, site_language, template)
+      SELECT ${runId}::uuid, t.tpl_hash, t.plugin_id, t.source, t.source_digest, t.site_language,
+             t.template
+      FROM deploy_source_templates t
+      WHERE t.run_id = ${from}::uuid
+        AND EXISTS (SELECT 1 FROM deploy_source_regions r
+                    WHERE r.run_id = t.run_id AND r.tpl_hash = t.tpl_hash
+                      AND r.page_id = ANY(${kept}))
+      ON CONFLICT DO NOTHING
+    `);
+    await tx.execute(sql`
+      INSERT INTO deploy_source_regions (run_id, plugin_id, source, page_id, tpl_hash, key_value)
+      SELECT ${runId}::uuid, r.plugin_id, r.source, r.page_id, r.tpl_hash, r.key_value
+      FROM deploy_source_regions r
+      WHERE r.run_id = ${from}::uuid AND r.page_id = ANY(${kept})
+      ON CONFLICT DO NOTHING
     `);
   }
 }

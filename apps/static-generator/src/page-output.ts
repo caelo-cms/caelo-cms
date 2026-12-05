@@ -41,7 +41,7 @@ import {
 } from "@caelo-cms/plugin-host";
 import type { PageOutputFacts, PageOutputModule } from "@caelo-cms/plugin-sdk";
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import { stripContentInstances } from "@caelo-cms/shared";
+import { readKey, stripContentInstances } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 
 /** One page of a chunk, as the collector reads it. */
@@ -161,11 +161,16 @@ export function stagedPageHash(
   );
 }
 
+/**
+ * The meta the feed is told of these pages, and the lists each page's terms
+ * come from: the meta names a term's vocabulary by its slug, so a page
+ * reads those lists (review of #1927) — renaming one offers the page again.
+ */
 async function loadPageMeta(
   tx: TransactionRunner,
   pageIds: readonly string[],
-): Promise<Map<string, PageMeta>> {
-  if (pageIds.length === 0) return new Map();
+): Promise<{ meta: Map<string, PageMeta>; lists: Map<string, Set<string>> }> {
+  if (pageIds.length === 0) return { meta: new Map(), lists: new Map() };
   const pages = (await tx.execute(sql`
     SELECT p.id::text AS id, p.short_title, p.properties, pt.slug AS page_type
     FROM pages p LEFT JOIN page_types pt ON pt.id = p.page_type_id
@@ -177,11 +182,18 @@ async function loadPageMeta(
     page_type: string | null;
   }[];
   const terms = (await tx.execute(sql`
-    SELECT t.page_id::text AS page_id, l.slug AS list_slug, t.item_id::text AS item_id
+    SELECT t.page_id::text AS page_id, t.list_id::text AS list_id, l.slug AS list_slug,
+           t.item_id::text AS item_id
     FROM page_terms t JOIN lists l ON l.id = t.list_id
     WHERE t.page_id IN ${jsonIds(pageIds)}
-  `)) as unknown as { page_id: string; list_slug: string; item_id: string }[];
+  `)) as unknown as { page_id: string; list_id: string; list_slug: string; item_id: string }[];
   const termsByPage = new Map<string, Record<string, string[]>>();
+  const listsByPage = new Map<string, Set<string>>();
+  for (const t of terms) {
+    const lists = listsByPage.get(t.page_id) ?? new Set<string>();
+    lists.add(t.list_id);
+    listsByPage.set(t.page_id, lists);
+  }
   for (const t of terms) {
     const m = termsByPage.get(t.page_id) ?? termsByPage.set(t.page_id, {}).get(t.page_id);
     if (!m) continue;
@@ -195,7 +207,7 @@ async function loadPageMeta(
     typeof v === "string"
       ? (JSON.parse(v) as Record<string, unknown>)
       : ((v ?? {}) as Record<string, unknown>);
-  return new Map(
+  const meta = new Map(
     pages.map((p) => [
       p.id,
       {
@@ -206,11 +218,24 @@ async function loadPageMeta(
       },
     ]),
   );
+  return { meta, lists: listsByPage };
+}
+
+/**
+ * #1881 — what the feed was offered of a page: the hash it is read by and
+ * its modules with their placement counts. The build record keeps it, so a
+ * Stage that keeps the page offers it again without building it.
+ */
+export interface ObservedOffer {
+  readonly hash: string;
+  readonly modules: readonly (readonly [key: string, count: number])[];
 }
 
 /** Collects one Stage's page output for the content feed. */
 export class PageOutputCollector {
   private readonly built: string[] = [];
+  private readonly offers = new Map<string, ObservedOffer>();
+  private readonly termLists = new Map<string, ReadonlySet<string>>();
   /** The sitemap's alternates, read once on the first page that needs them. */
   private sitemap: SitemapAlternates | null = null;
 
@@ -277,15 +302,76 @@ export class PageOutputCollector {
     );
   }
 
+  /**
+   * Epic #1872 (#1878) — the placement counts the feed is told (a module's
+   * over the published pages, a shared instance's): the build record keeps
+   * them, so a page that shows a module whose count moved is offered again
+   * even when nothing of the page itself changed.
+   */
+  counts(): { modules: Map<string, number>; instances: Map<string, number> } {
+    return {
+      modules: new Map(
+        [...this.modules].filter(([, m]) => m.count > 0).map(([id, m]) => [id, m.count]),
+      ),
+      instances: new Map(this.instances),
+    };
+  }
+
+  /**
+   * Review of #1927 — the site's hosts the feed reads every page's facts
+   * with: part of every page's hash ({@link stagedPageHash}), so the site
+   * key carries them and a change builds every page (a kept page's recorded
+   * offer was hashed with the hosts of its build).
+   */
+  hostsKey(): string {
+    return [...this.hosts].sort().join(",");
+  }
+
+  /** #1881 — pages a Stage keeps: still built, so no subscriber forgets them. */
+  keep(pageIds: readonly string[]): void {
+    this.built.push(...pageIds);
+  }
+
+  /**
+   * The read keys of what the feed was told of a page beyond its own row:
+   * the lists its terms come from (the meta names them by slug).
+   */
+  readsOf(pageId: string): string[] {
+    return [...(this.termLists.get(pageId) ?? [])].map((id) => readKey.list(id));
+  }
+
+  /** #1881 — what the feed was offered of a page this build built. */
+  offerOf(pageId: string): ObservedOffer | undefined {
+    return this.offers.get(pageId);
+  }
+
+  /**
+   * #1881 — the kept pages the feed needs although their output did not
+   * change: the staged page store lacks them in that form, or a subscriber
+   * whose rules or settings changed, that failed, or that never received
+   * them needs them. A Stage builds those pages too, so the feed reads them.
+   */
+  async keptNeeds(
+    offers: readonly (readonly [pageId: string, offer: ObservedOffer])[],
+  ): Promise<string[]> {
+    if (offers.length === 0) return [];
+    return this.plugins.feedStageNeeds(
+      this.runId,
+      offers.map(([pageId, o]) => ({ pageId, htmlHash: o.hash, modules: o.modules })),
+      this.publishedPageCount,
+    );
+  }
+
   /** Offers one chunk's pages and hands over the facts the feed needs. */
   async chunk(pages: readonly OutputPage[]): Promise<void> {
     const firsts = pages.filter((p) => !p.followUp);
     for (const p of firsts) this.built.push(p.pageId);
     if (firsts.length === 0) return;
-    const meta = await loadPageMeta(
+    const { meta, lists } = await loadPageMeta(
       this.tx,
       firsts.map((p) => p.pageId),
     );
+    for (const [pageId, ids] of lists) this.termLists.set(pageId, ids);
     // Keyed by what a page's facts are read from (stagedPageHash).
     this.sitemap ??= this.sitemapOf(this.hosts);
     const sitemap = this.sitemap;
@@ -308,16 +394,14 @@ export class PageOutputCollector {
         }),
       ),
     ];
+    const offered = firsts.map((p) => ({
+      pageId: p.pageId,
+      htmlHash: hashes.get(p.pageId) as string,
+      modules: placementsOf(p),
+    }));
+    for (const o of offered) this.offers.set(o.pageId, { hash: o.htmlHash, modules: o.modules });
     const needed = new Set(
-      await this.plugins.feedStageNeeds(
-        this.runId,
-        firsts.map((p) => ({
-          pageId: p.pageId,
-          htmlHash: hashes.get(p.pageId) as string,
-          modules: placementsOf(p),
-        })),
-        this.publishedPageCount,
-      ),
+      await this.plugins.feedStageNeeds(this.runId, offered, this.publishedPageCount),
     );
     const wanted = firsts.filter((p) => needed.has(p.pageId));
     if (wanted.length === 0) return;

@@ -143,8 +143,9 @@ regions of the pages whose rows changed (a newly approved comment) into the
 live files on the scheduler tick. It follows the same rule: it takes the plugin
 fingerprint of each re-rendered page from its live file, appends a `changed`
 row dated when the content went live for every page that moved, brings that
-page's `<lastmod>` and feed entry up to date in the live `sitemap.xml` and
-`feed.xml` (and, on an article page, its `article:modified_time`,
+page's `<lastmod>` and feed entry up to date in the live sitemap (the part
+that holds the page and that part's date in the index `sitemap.xml`, #1879)
+and `feed.xml` (and, on an article page, its `article:modified_time`,
 docs/dev/seo-head.md), and announces it like a Publish live, inside the
 tick's request.
 The entry's title and summary are the published ones the record holds,

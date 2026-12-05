@@ -24,7 +24,18 @@
 
 import type { TransactionRunner } from "@caelo-cms/query-api";
 import { sql } from "drizzle-orm";
-import type { SeoPass } from "./seo-pass.js";
+/**
+ * One page of the build's indexing state: indexable (in the sitemap) and
+ * canonical to itself, with the URL, title and meta description it ships
+ * (#1879: every built page's entry carries it, `build-record/site-files.ts`).
+ */
+export interface IndexedPage {
+  readonly pageId: string;
+  /** Its absolute public URL. */
+  readonly url: string;
+  readonly title: string;
+  readonly metaDescription: string;
+}
 
 /** Where the file is served. */
 export const LLMS_TXT_FILE = "llms.txt";
@@ -124,16 +135,15 @@ export function renderLlmsTxt(args: {
 }
 
 /**
- * The file of a build: its indexing state ({@link SeoPass.indexedPages}),
+ * The file of a build: its indexing state ({@link IndexedPage}, in path order),
  * the page types' names, the site's name (else its host) and the home
  * page's meta description as the summary.
  */
 export async function buildLlmsTxt(
   tx: TransactionRunner,
-  seo: Pick<SeoPass, "indexedPages">,
+  indexed: readonly IndexedPage[],
   site: { readonly siteBaseUrl: string; readonly sitemap: boolean },
 ): Promise<string> {
-  const indexed = await seo.indexedPages();
   const { pageTypes, siteName } = await loadLlmsTxtContext(
     tx,
     indexed.map((p) => p.pageId),

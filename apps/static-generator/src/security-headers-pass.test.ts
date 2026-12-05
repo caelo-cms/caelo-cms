@@ -65,6 +65,41 @@ describe("CspScanner", () => {
     expect(facts.origins.img).toEqual(["https://img.vendor.com", "https://img2.vendor.com"]);
   });
 
+  it("tells font faces from the CSS around them: any case, any spacing, never closed", () => {
+    const facts = scan(`
+      <style>
+        .a { background: url(https://img-a.vendor.com/a.png); }
+        @FONT-FACE{src:url(https://fonts-a.vendor.com/a.woff2)}
+        .b { background: url(https://img-b.vendor.com/b.png); }
+        @font-face
+        { src: url("https://fonts-b.vendor.com/b.woff2") }
+        .c { background: url(https://img-c.vendor.com/c.png); }
+        @font-face { src: url(https://never-closed.vendor.com/c.woff2);
+      </style>`);
+    expect(facts.origins.font).toEqual([
+      "https://fonts-a.vendor.com",
+      "https://fonts-b.vendor.com",
+    ]);
+    // A block with no `}` is no font face, so its URL counts with the rest.
+    expect(facts.origins.img).toEqual([
+      "https://img-a.vendor.com",
+      "https://img-b.vendor.com",
+      "https://img-c.vendor.com",
+      "https://never-closed.vendor.com",
+    ]);
+  });
+
+  it("reads a sheet of font faces that are never closed in linear time", () => {
+    // A pattern over the whole block reads on to the end of the sheet from
+    // each of these 50,000: several seconds, against a few milliseconds.
+    const sheet = `${"@font-face{".repeat(50_000)}url(https://img.vendor.com/a.png)`;
+    const t0 = performance.now();
+    const facts = scan(`<style>${sheet}</style>`);
+    expect(performance.now() - t0).toBeLessThan(2_000);
+    expect(facts.origins.img).toEqual(["https://img.vendor.com"]);
+    expect(facts.origins.font).toBeUndefined();
+  });
+
   it("hashes executable inline scripts over their exact text, and no data block", () => {
     const body = "console.log('a < b && \"c\"');\n";
     const facts = scan(

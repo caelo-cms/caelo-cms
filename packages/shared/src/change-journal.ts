@@ -305,10 +305,23 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "build output like deploy_runs: the frozen region templates a run's files carry, written by its build",
   deploy_source_regions:
     "build output like deploy_runs: where a run's files carry page data regions, written by its build",
+  check_verdicts:
+    "#1875 D2: clean verdicts of two pure build checks, keyed by the fingerprint of their input; no entity state, read and written only by the build",
   collection_changes:
     "plugin collection writes waiting for an index (#1648): the indexing job consumes them, nothing reads them as state",
   stage_output_commits:
     "build state of a Stage (#1647): which Stages' page output counts, in build order",
+  stage_build_state:
+    "derived build record of a Stage (#1878): rebuilt by every full build; the journal is its source",
+  stage_page_records:
+    "derived build record of a Stage (#1878): rebuilt by every full build; the journal is its source",
+  stage_page_records_pending:
+    "a running Stage's rows of the build record (#1878), applied when it finishes",
+  stage_page_deps:
+    "derived build record of a Stage (#1878): each built page's read keys; rebuilt by every full build",
+  stage_changed_keys:
+    "the Stage's change consumer's output (#1878): what changed since the record, drained from the journal",
+  stage_run_pages: "build state of a Stage (#1878): which pages a run built or removed",
   collection_release_changes:
     "build state of a Stage (#1648): which changes each collection release is built from",
   collection_releases:

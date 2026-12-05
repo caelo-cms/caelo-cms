@@ -17,6 +17,7 @@ import {
   type DeclaredSourcesRead,
   type DeclaredSourceUse,
   type PageDataView,
+  pageDataReadKeys,
   readDeclaredSources,
 } from "@caelo-cms/plugin-host";
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
@@ -43,6 +44,16 @@ export interface BuildPageData {
   readonly publicUrls: (pageIds: readonly string[]) => Promise<ReadonlyMap<string, string>>;
   /** Sources a shared list type generates entries from: shown wherever its lists are. */
   readonly everywhere: ReadonlySet<string>;
+}
+
+/** What a batch's pages read of declared sources. */
+export interface BatchPageData extends DeclaredSourcesRead {
+  /**
+   * #1878 — per page, the read keys of the declared sources it shows (its
+   * build record: plugin-host `pageDataReadKeys`). Every page of the read
+   * is here, an empty list for a page that shows none.
+   */
+  readonly reads: ReadonlyMap<string, readonly string[]>;
 }
 
 /** The markup and fields one page of a batch renders. */
@@ -102,7 +113,7 @@ export async function readBatchPageData(
   data: BuildPageData,
   pages: readonly PageDataPage[],
   shared: ReadonlyArray<{ readonly html: string }>,
-): Promise<DeclaredSourcesRead> {
+): Promise<BatchPageData> {
   const names = new Set(data.uses.map((u) => u.source.name));
   const forAll = new Set([...data.everywhere].filter((n) => names.has(n)));
   for (const m of shared) for (const n of sectionNamesIn(m.html, names)) forAll.add(n);
@@ -131,9 +142,19 @@ export async function readBatchPageData(
     const own = shown.get(pageId);
     for (const name of Object.keys(bySource)) if (!own?.has(name)) delete bySource[name];
   }
+  const byName = new Map(data.uses.map((u) => [u.source.name, u]));
+  const reads = new Map<string, readonly string[]>();
+  for (const page of pages) {
+    reads.set(
+      page.pageId,
+      pageDataReadKeys(page.pageId, shown.get(page.pageId) ?? [], byName, read),
+    );
+  }
   return {
     entries: read.entries,
     keys: read.keys,
+    linked: read.linked,
+    reads,
     cut: read.cut.flatMap((c) => {
       if (!c.siteWide) return shown.get(c.pageId)?.has(c.source) === true ? [c] : [];
       // A site source's cut names the first page that shows it.

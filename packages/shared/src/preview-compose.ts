@@ -26,10 +26,12 @@
  */
 
 import { BASE_TECHNICAL_CSS } from "./base-css.js";
+import type { RenderReads } from "./build-record/reads.js";
 import type { ChromeRender, ChromeRenderInputs, ChromeRenders } from "./chrome-renders.js";
 import type { ModuleFieldKind } from "./content.js";
 import { findInteractionIds, interactionAssets } from "./interactions.js";
 import { type LinkResolver, resolveLinkRefsInHtml } from "./link-refs.js";
+import { PLUGIN_VALUE_REFUSED } from "./lists/plugin-values.js";
 import type { ListPageContext } from "./lists/resolve.js";
 import {
   MODULE_ID_ATTRIBUTE,
@@ -46,16 +48,24 @@ import {
 import {
   anyPartEndsOutsideContent,
   type MarkupLeftOpen,
+  type OpenRefusal,
+  type OpenUnits,
   type PageFrame,
+  type PagePosition,
   pageFrame,
   partsLeftOpen,
   type RenderedPart,
+  readOpenUnits,
   readRenderedParts,
+  refusesMore,
+  templateEndsInContent,
 } from "./page-reading.js";
 import {
   applySlotReplacements,
   extractInnerOfTopLevelContentSlot,
+  frameCloses,
   listSlotNames,
+  templateBodyRegion,
 } from "./preview-scanner.js";
 import { escapeStyleText, scriptNeedsEncoding, utf8ToBase64 } from "./raw-text-escape.js";
 import { stripCdataGuards } from "./strip-cdata.js";
@@ -79,6 +89,22 @@ export interface ComposeModule {
    * module out of the page's placement reading, which reads templates.
    */
   readonly rendered?: boolean;
+  /**
+   * #1875 D1 — for a module its caller rendered (`rendered`): what the
+   * open-markup rule reads of the placement (`page-reading.ts` `PageUnit`):
+   * its own part with its render (`end`), the modules nested in it
+   * (`within`), whether a plugin's value renders in it, and whether one was
+   * refused there. With it the composer reads
+   * the placement in the page's order and says where the caller must refuse
+   * (`ComposeWithLayoutOutput.openRefusal`); without it the caller places
+   * the module itself and it is left out of the reading.
+   */
+  readonly callerReading?: {
+    readonly end: readonly RenderedPart[];
+    readonly within: readonly RenderedPart[];
+    readonly pluginValues: boolean;
+    readonly refusedValues: boolean;
+  };
   readonly css: string;
   readonly js: string;
   /**
@@ -117,6 +143,12 @@ export interface ComposeModule {
    * variants, which are no stored instance.
    */
   readonly contentInstanceId?: string;
+  /**
+   * Review of #1927 — the stored instance a content variant replaced: no
+   * value of it renders, but the Stage's build record keeps it as a read
+   * (`instance:<id>`), so the variant's page follows its source.
+   */
+  readonly sourceInstanceId?: string;
   /**
    * #1752 — the page keeps this placement's content out of search snippets
    * (`pages_seo.nosnippet_content`): its root carries `data-nosnippet`
@@ -292,20 +324,12 @@ function injectBefore(source: string, marker: RegExp, fragment: string): string 
 }
 
 /**
- * #1875 — `fragments` injected before `marker` one after the other, with one
- * copy of `source`: each lands right after the one before it, unless a
- * fragment itself holds the marker (an injection then lands inside it), in
- * which case they go in one at a time, exactly as before.
+ * `fragment` inserted at `at` (the layout's own end tag), or appended when
+ * the layout has none, as the regex insertion did when it found none.
  */
-function injectAllBefore(source: string, marker: RegExp, fragments: readonly string[]): string {
-  if (fragments.length === 0) return source;
-  const intact = fragments.slice(0, -1).every((f) => !marker.test(f));
-  if (!intact) {
-    let out = source;
-    for (const f of fragments) out = injectBefore(out, marker, f);
-    return out;
-  }
-  return injectBefore(source, marker, fragments.join(""));
+function insertAt(source: string, at: number | null, fragment: string): string {
+  if (fragment.length === 0) return source;
+  return at === null ? source + fragment : source.slice(0, at) + fragment + source.slice(at);
 }
 
 /** The head fragments every page of a theme and font set carries, per theme and fonts object. */
@@ -652,7 +676,14 @@ function renderModuleFields(
  * (`nestedModuleIds`, resolved through the same resolver).
  */
 class RenderedTemplates {
-  private readonly parts: RenderedPart[] = [];
+  /** #1875 D1 — the page's placements, each with its parts, in render order. */
+  private readonly units: {
+    readonly position: PagePosition | null;
+    readonly end: RenderedPart[];
+    readonly within: RenderedPart[];
+    readonly pluginValues: boolean;
+    readonly refusedValues: boolean;
+  }[] = [];
   /** #1822 — the parts with their renders read ({@link readRenderedParts}), once all are added. */
   private read: RenderedPart[] | null = null;
   /** #1822 — a plugin's value renders somewhere on the page. */
@@ -671,11 +702,24 @@ class RenderedTemplates {
     this.pluginValues = pluginValues;
   }
 
-  add(m: ComposeModule, rendered: RenderedModuleFields): void {
+  /**
+   * One placement: its own module's part (unless its caller rendered it:
+   * then the parts the caller read of it, `callerReading`, when it passed
+   * them), the parts of every module the render embedded, at `position`.
+   */
+  add(
+    m: ComposeModule,
+    rendered: RenderedModuleFields,
+    position: PagePosition | null = null,
+  ): void {
     this.read = null;
-    if (rendered.pluginValues) this.pluginValues = true;
+    const caller = m.rendered === true ? m.callerReading : undefined;
+    const pluginValues = rendered.pluginValues || caller?.pluginValues === true;
+    if (pluginValues) this.pluginValues = true;
+    const end: RenderedPart[] = [];
+    const within: RenderedPart[] = [];
     if (m.rendered !== true) {
-      this.parts.push({
+      end.push({
         part: "module",
         html: m.html,
         moduleId: m.moduleId,
@@ -685,11 +729,14 @@ class RenderedTemplates {
         // #1822 — what the verification of its plugin values read of its end.
         ...(rendered.endsInContent !== undefined ? { renderedOpen: !rendered.endsInContent } : {}),
       });
+    } else if (caller !== undefined) {
+      end.push(...caller.end);
+      within.push(...caller.within);
     }
     for (const id of rendered.nestedModuleIds) {
       const nested = this.resolver?.getModule(id);
       if (!nested) continue;
-      this.parts.push({
+      within.push({
         part: "module",
         html: nested.html,
         moduleId: id,
@@ -697,18 +744,27 @@ class RenderedTemplates {
         nestedIn: id === m.moduleId ? null : m.slug,
       });
     }
+    this.units.push({
+      position,
+      end,
+      within,
+      pluginValues,
+      refusedValues:
+        caller?.refusedValues === true ||
+        rendered.failures.some((f) => f.reason.startsWith(`${PLUGIN_VALUE_REFUSED}:`)),
+    });
   }
 
   /**
    * Markup the composer puts on the page as it is: a withheld module's
    * placeholder (the site module the plugin names, rendered by the plugin
-   * host, or the plugin's own) and an editor notice, for module `m`. The
-   * same for every page that shows it, so reading it costs one analysis
-   * per placeholder.
+   * host, or the plugin's own) and an editor notice, for module `m`, the
+   * placement added last. The same for every page that shows it, so
+   * reading it costs one analysis per placeholder.
    */
   addInserted(html: string, m: ComposeModule): void {
     this.read = null;
-    this.parts.push({
+    this.units[this.units.length - 1]?.within.push({
       part: "placeholder",
       html,
       moduleId: m.moduleId,
@@ -731,9 +787,27 @@ class RenderedTemplates {
     return partsLeftOpen([...first, ...this.readParts()]);
   }
 
+  /** #1875 D1 — the open-markup rule in document order ({@link readOpenUnits}). */
+  openUnits(): OpenUnits {
+    return readOpenUnits(this.units);
+  }
+
+  /** #1929 review — every part's end, its render read, in plain content. */
+  everyPartEndsInContent(): boolean {
+    return !anyPartEndsOutsideContent(
+      readRenderedParts(
+        this.units.flatMap((u) => [...u.end, ...u.within]),
+        true,
+      ),
+    );
+  }
+
   /** The parts, their renders read where the page carries plugin values or refuses them. */
   private readParts(): RenderedPart[] {
-    this.read ??= readRenderedParts(this.parts, this.readRenders || this.pluginValues);
+    this.read ??= readRenderedParts(
+      this.units.flatMap((u) => [...u.end, ...u.within]),
+      this.readRenders || this.pluginValues,
+    );
     return this.read;
   }
 }
@@ -905,16 +979,18 @@ export interface ComposeWithLayoutInput extends ComposeInput {
   /** Optional layout slug carried into ComposeError messages. */
   readonly layoutSlug?: string;
   /**
-   * #1729 — the caller found part of the page ending outside plain content
-   * (its pre-rendered modules): refuse every plugin value the composer renders.
+   * #1929 review — mark where the layout's own body ends (after the module
+   * script) with {@link PAGE_BODY_END}, for the plugin-asset pass that runs
+   * after the page's other passes and removes the mark (plugin-host
+   * `injectPluginAssets`). The build and the editor preview set it.
    */
-  readonly refusePluginValues?: boolean;
+  readonly markBodyEnd?: boolean;
   /**
-   * #1822 — the caller's pre-rendered modules carry plugin values: the page
-   * does, so the composer reads the end of every part it renders from the
-   * render (`readRenderedParts`).
+   * #1729 / #1875 D1 — the refusal an earlier compose of this page said
+   * (`ComposeWithLayoutOutput.openRefusal`), which the caller applied to
+   * the modules it rendered itself: the composer applies it to its own.
    */
-  readonly pluginValues?: boolean;
+  readonly refuseOpen?: OpenRefusal;
   /**
    * #1875 — the layout modules' renders the caller keeps for its pages
    * (`chrome-renders.ts`), and the page's variant (its language, as the
@@ -923,6 +999,12 @@ export interface ComposeWithLayoutInput extends ComposeInput {
    * Absent: every layout module renders for this page (the editor preview).
    */
   readonly chrome?: { readonly renders: ChromeRenders; readonly variant: string };
+  /**
+   * Epic #1872 (#1878) — the page's build record. The page's list view and
+   * resolvers write into it; a layout module render kept across pages
+   * (`chrome`) hands its captured reads to every page that reuses it.
+   */
+  readonly reads?: RenderReads;
 }
 
 /**
@@ -948,36 +1030,39 @@ export class ComposeError extends Error {
   }
 }
 
-const BODY_OPEN_RE = /<body\b[^>]*>/i;
-
 /**
- * Extract the inner body HTML from a fully rendered template document.
- * If the template HTML has no <body> (legacy fragment templates), the
- * whole composed string is returned as-is — the layout's
- * `<caelo-slot name="content">` becomes a generic mount point and the
- * layout owns <html><head><body>.
+ * The page's own body: the template's body region (`templateBodyRegion`,
+ * read from the template itself) with its slots filled, and a redundant
+ * top-level `<caelo-slot name="content">` peeled off (legacy templates wrap
+ * their slot in it; the peel uses the same htmlparser2 Parser as
+ * `applySlotReplacements`, so quoting and attribute order never matter).
  *
- * Legacy templates often wrap their slot in `<body><caelo-slot
- * name="content">…</caelo-slot></body>` — peel off the redundant
- * `<caelo-slot>` so we don't end up with the layout's own slot
- * containing yet another `<caelo-slot>`. The peel uses the same
- * htmlparser2 Parser as `applySlotReplacements` so quoting / attribute
- * ordering / whitespace variations are handled uniformly (the previous
- * regex silently fell through on `name='content'`, attr reordering,
- * etc., producing nested-slot output).
+ * #1875 review — before, the body was cut out of the rendered template at
+ * the first `</body>` a regex found, which could be inside a module's
+ * `<script>` string: the rest of the page fell off, and a later part's
+ * plugin value landed in the script's text while every reading said the
+ * page ended in content.
  */
-function extractBodyInner(composedHtml: string): string {
-  const open = BODY_OPEN_RE.exec(composedHtml);
-  const close = BODY_CLOSE_RE.exec(composedHtml);
-  let inner: string;
-  if (!open || !close || close.index < open.index) {
-    inner = composedHtml;
-  } else {
-    const start = open.index + open[0].length;
-    inner = composedHtml.slice(start, close.index);
-  }
-  const peeled = extractInnerOfTopLevelContentSlot(inner);
-  return peeled ?? inner;
+function bodyInner(
+  templateHtml: string,
+  contentByName: ReadonlyMap<string, string>,
+): ReturnType<typeof applySlotReplacements> & { readonly inner: string } {
+  const region = templateBodyRegion(templateHtml);
+  // Every slot, for the accounting, and the template's own errors (an
+  // unterminated or nested slot) wherever they stand.
+  const whole = applySlotReplacements(templateHtml, { contentByName: new Map() });
+  const body = applySlotReplacements(
+    region === null ? templateHtml : templateHtml.slice(region.start, region.end),
+    { contentByName },
+  );
+  const names = whole.missingSlots;
+  return {
+    html: body.html,
+    anchorsAt: [],
+    replacedSlots: names.filter((n) => contentByName.has(n)),
+    missingSlots: names.filter((n) => !contentByName.has(n)),
+    inner: extractInnerOfTopLevelContentSlot(body.html) ?? body.html,
+  };
 }
 
 /** {@link composePageWithLayout}'s result. */
@@ -991,14 +1076,56 @@ export interface ComposeWithLayoutOutput extends ComposeOutput {
   readonly contentHtml: string;
   /**
    * #1729 — part of the page ends outside plain content (the template in
-   * the layout, a module, a module it embeds, or the caller's
-   * `refusePluginValues`), so every plugin value on it was refused with
-   * `context-open-markup`. A caller that rendered modules itself renders
-   * them again refusing theirs.
+   * the layout, a module, a module it embeds), so plugin values on it were
+   * refused with `context-open-markup` ({@link openRefusal} says which).
    */
   readonly openMarkup: boolean;
+  /**
+   * #1875 D1 — which plugin values this compose refused for open markup:
+   * none, every one, or those from a placement on (`page-reading.ts`). A
+   * caller that rendered modules itself (`ComposeModule.callerReading`)
+   * renders them again under it and passes it back as `refuseOpen`.
+   */
+  readonly openRefusal: OpenRefusal;
   /** #1822 — a plugin's value renders in a part this composer rendered, or the caller said its own do. */
   readonly pluginValues: boolean;
+  /**
+   * #1929 review — whether the page reads as plain HTML content where the
+   * layout's own body ends (where `markBodyEnd` marks it): the template in
+   * its layout, every part of the page (each module's render read, nested
+   * modules and placeholders too) and the layout's own text up to its
+   * `</body>` end in content. Where it does not, markup put there (the
+   * plugin scripts and data) would land in what a part left open: raw text,
+   * a script, a comment. Worked out when asked: every part's end is read.
+   */
+  readonly bodyEndInContent: () => boolean;
+}
+
+/**
+ * #1929 review — the mark the composer puts where the layout's own body
+ * ends (`markBodyEnd`). It holds U+0000, which no stored text can hold, and
+ * a token drawn when this process started, which no plugin can know: no
+ * content can forge it.
+ */
+export const PAGE_BODY_END = `\u0000caelo:body-end:${globalThis.crypto.randomUUID()}\u0000`;
+
+/** Whether `frame`'s layout and every part `used` rendered leave plain content where the body ends. */
+function bodyEndInContent(
+  input: ComposeWithLayoutInput,
+  frame: PageFrame,
+  used: RenderedTemplates,
+): () => boolean {
+  let answer: boolean | null = null;
+  return () => {
+    if (answer !== null) return answer;
+    const layoutHtml = input.layoutHtml;
+    const body = frameCloses(layoutHtml).body;
+    answer =
+      !frame.open &&
+      templateEndsInContent(body === null ? layoutHtml : layoutHtml.slice(0, body)) &&
+      used.everyPartEndsInContent();
+    return answer;
+  };
 }
 
 export function composePageWithLayout(input: ComposeWithLayoutInput): ComposeWithLayoutOutput {
@@ -1006,18 +1133,69 @@ export function composePageWithLayout(input: ComposeWithLayoutInput): ComposeWit
   // slot outside plain content, or a part of the page that ends outside
   // it, refuses them (page-reading.ts). A module the render embeds is known
   // only once it rendered: when one ends outside content, the page renders
-  // again refusing them all (rare: no real module does).
+  // again refusing them (rare: no real module does).
   const frame = pageFrame({ templateHtml: input.templateHtml, layoutHtml: input.layoutHtml });
-  const open = input.refusePluginValues === true || frame.open;
-  const first = composePageWithLayoutOnce(input, frame, open);
-  return first.openMarkup && !open ? composePageWithLayoutOnce(input, frame, true) : first;
+  const given = input.refuseOpen ?? null;
+  if (given === "all" || frame.open || !frame.ordered) {
+    // The order is not known, or the template leaves content in its layout:
+    // a part that ends outside content refuses every value on the page.
+    const open = given === "all" || frame.open;
+    const first = composePageWithLayoutOnce(input, frame, open ? "all" : null);
+    const out =
+      !open && first.used.anyEndsOutsideContent()
+        ? composePageWithLayoutOnce(input, frame, "all")
+        : first;
+    const refused = open || out !== first;
+    return {
+      ...out.output,
+      bodyEndInContent: bodyEndInContent(input, frame, out.used),
+      openMarkup: refused || out.used.anyEndsOutsideContent(),
+      openRefusal: refused || out.used.anyEndsOutsideContent() ? "all" : null,
+      markupLeftOpen:
+        frame.open || out.used.anyEndsOutsideContent()
+          ? out.used.leftOpen(
+              frame.open
+                ? [
+                    {
+                      part: "template",
+                      html: input.templateHtml,
+                      moduleId: null,
+                      moduleSlug: null,
+                      nestedIn: null,
+                    },
+                  ]
+                : [],
+            )
+          : [],
+    };
+  }
+  // #1875 D1 — the order is known: a part that ends outside content refuses
+  // the values after it, and only the parts before the last value are read.
+  const first = composePageWithLayoutOnce(input, frame, given);
+  const reading = first.used.openUnits();
+  const refuse: OpenRefusal = refusesMore(reading.openFrom, given) ? reading.openFrom : given;
+  const out = refuse === given ? first : composePageWithLayoutOnce(input, frame, refuse);
+  return {
+    ...out.output,
+    bodyEndInContent: bodyEndInContent(input, frame, out.used),
+    openMarkup: refuse !== null,
+    openRefusal: refuse,
+    markupLeftOpen: (out === first ? reading : out.used.openUnits()).leftOpen,
+  };
 }
 
+/** One compose under `refuse`, with the parts it rendered for the open-markup rule. */
 function composePageWithLayoutOnce(
   input: ComposeWithLayoutInput,
   frame: PageFrame,
-  open: boolean,
-): ComposeWithLayoutOutput {
+  refuse: OpenRefusal,
+): {
+  readonly output: Omit<
+    ComposeWithLayoutOutput,
+    "openMarkup" | "openRefusal" | "markupLeftOpen" | "bodyEndInContent"
+  >;
+  readonly used: RenderedTemplates;
+} {
   // No-fallbacks (CLAUDE.md §2): validate the layout declares a
   // `content` slot up-front, before rendering. The htmlparser2-based
   // walk handles attribute quoting / ordering uniformly; a layout
@@ -1053,23 +1231,32 @@ function composePageWithLayoutOnce(
   if (input.layoutCss.trim().length > 0) cssParts.push(input.layoutCss);
   if (input.templateCss.trim().length > 0) cssParts.push(input.templateCss);
 
-  const used = new RenderedTemplates(input.nestedModules, open, input.pluginValues === true);
+  const used = new RenderedTemplates(input.nestedModules, refuse === "all");
 
   // 1. Render the page modules into the template (slot replacement only;
   //    no head/body manipulation here — that belongs to the layout).
   const templateContentByName = new Map<string, string>();
-  const renderPlaced = (blockName: string, m: ComposeModule, inLayout: boolean): string => {
+  const renderPlaced = (
+    blockName: string,
+    m: ComposeModule,
+    inLayout: boolean,
+    index: number,
+  ): string => {
     const deferral = input.deferredModules?.[m.moduleId];
     // Nested modules rendered inside THIS placement when it is withheld.
     const gatedNestedIds = new Set<string>();
-    const refusal = frame.refusalFor(blockName, inLayout, open);
+    const refusal = frame.refusalAt(blockName, inLayout, index, refuse);
     const chrome = inLayout ? input.chrome : undefined;
     const rendered =
       chrome === undefined
         ? renderModuleFields(m, input, refusal)
         : chrome.renders.render(
             chromeKey(chrome.renders, blockName, m, refusal, chrome.variant),
-            { lists: input.lists, linkResolver: input.linkResolver },
+            {
+              lists: input.lists,
+              linkResolver: input.linkResolver,
+              ...(input.reads ? { reads: input.reads } : {}),
+            },
             (reads: ChromeRenderInputs) =>
               renderModuleFields(
                 m,
@@ -1077,7 +1264,7 @@ function composePageWithLayoutOnce(
                 refusal,
               ),
           );
-    used.add(m, rendered);
+    used.add(m, rendered, frame.ordered ? frame.positionOf(blockName, inLayout, index) : null);
     const baseHtml = rendered.html;
     recordFailures(moduleFailures, blockName, m, rendered.failures);
     for (const id of rendered.nestedModuleIds) {
@@ -1142,15 +1329,15 @@ function composePageWithLayoutOnce(
     }
   };
   for (const block of input.blocks) {
-    const renderedModuleHtml = block.modules.map((m) => renderPlaced(block.blockName, m, false));
+    const renderedModuleHtml = block.modules.map((m, i) =>
+      renderPlaced(block.blockName, m, false, i),
+    );
     templateContentByName.set(block.blockName, renderedModuleHtml.join("\n"));
     for (const m of block.modules) collectAssets(m);
     flushNestedAssets();
   }
-  const renderedTemplate = applySlotReplacements(input.templateHtml, {
-    contentByName: templateContentByName,
-  });
-  const innerBody = extractBodyInner(renderedTemplate.html);
+  const renderedTemplate = bodyInner(input.templateHtml, templateContentByName);
+  const innerBody = renderedTemplate.inner;
 
   // 2. Build per-layout-block contents (header / footer / etc.) +
   //    aggregate their CSS/JS at module specificity (already higher
@@ -1160,7 +1347,9 @@ function composePageWithLayoutOnce(
   layoutContentByName.set("content", innerBody);
   for (const block of input.layoutBlocks) {
     if (block.blockName === "content") continue; // reserved for the page body
-    const renderedModuleHtml = block.modules.map((m) => renderPlaced(block.blockName, m, true));
+    const renderedModuleHtml = block.modules.map((m, i) =>
+      renderPlaced(block.blockName, m, true, i),
+    );
     layoutContentByName.set(block.blockName, renderedModuleHtml.join("\n"));
     for (const m of block.modules) collectAssets(m);
     flushNestedAssets();
@@ -1179,10 +1368,20 @@ function composePageWithLayoutOnce(
   //    preview's missing-content surface; the static build refuses it).
   const layoutLinkMarkers: string[] = [];
   const layoutHtml = resolveLinkRefsInHtml(input.layoutHtml, input.linkResolver, layoutLinkMarkers);
+  // #1929 review — the layout's own `</head>` and `</body>`, read from its
+  // structure and followed through the slot replacement: the head
+  // fragments and the module script go there, never before the first
+  // `</head>` or `</body>` a regex finds in the page, which may be inside a
+  // module's `<script>` string (the rest of the page then ran as, or showed
+  // as, that script's text).
+  const closes = frameCloses(layoutHtml);
   const replaced = applySlotReplacements(layoutHtml, {
     contentByName: layoutContentByName,
+    anchors: [closes.head ?? -1, closes.body ?? -1],
   });
   let html = replaced.html;
+  const headAt = closes.head === null ? null : (replaced.anchorsAt[0] as number);
+  let bodyAt = closes.body === null ? null : (replaced.anchorsAt[1] as number);
 
   // issue #160 — every vetted interaction the page's markup asks for
   // (`data-caelo-ui="…"`, from modules, the layout or the template,
@@ -1199,19 +1398,25 @@ function composePageWithLayoutOnce(
   // CSS, which overrides it trivially. #1875 — the site-wide fragments are
   // built once per theme and fonts, and all go in with one insertion.
   const site = siteHeadFragments(input.theme, input.fonts);
-  html = injectAllBefore(html, HEAD_CLOSE_RE, [
+  const head = [
     ...site,
     ...(cssParts.length > 0
       ? [`<style data-source="modules">\n${escapeStyleText(cssParts.join("\n"))}\n</style>`]
       : []),
-  ]);
+  ].join("");
+  html = insertAt(html, headAt, head);
+  if (bodyAt !== null && headAt !== null && headAt <= bodyAt) bodyAt += head.length;
+  let scriptTag = "";
   if (jsParts.length > 0) {
     const joinedJs = jsParts.join("\n");
-    const scriptTag = scriptNeedsEncoding(joinedJs)
+    scriptTag = scriptNeedsEncoding(joinedJs)
       ? `<script defer data-source="modules" src="data:text/javascript;base64,${utf8ToBase64(joinedJs)}"></script>`
       : `<script defer data-source="modules">\n${joinedJs}\n</script>`;
-    html = injectBefore(html, BODY_CLOSE_RE, scriptTag);
   }
+  // The module script, then (#1929 review) the mark of the place the
+  // plugin assets go, for the pass that adds them after the page's other
+  // passes (`PAGE_BODY_END`): one insertion.
+  html = insertAt(html, bodyAt, `${scriptTag}${input.markBodyEnd === true ? PAGE_BODY_END : ""}`);
 
   // De-duplicate slot accounting across both passes — the template's
   // `content` slot and the layout's `content` slot are conceptually the
@@ -1224,31 +1429,14 @@ function composePageWithLayoutOnce(
   for (const name of replacedSet) missingSet.delete(name);
   for (const marker of layoutLinkMarkers) missingSet.add(marker);
   return {
-    html,
-    replacedSlots: [...replacedSet],
-    missingSlots: [...missingSet],
-    moduleFailures,
-    contentHtml: innerBody,
-    openMarkup: open || used.anyEndsOutsideContent(),
-    pluginValues: used.carriesPluginValues(),
-    // Read only when a part is open: most pages have none, and each part
-    // costs a lookup. The template ends outside content in the layout
-    // when `frame.open`.
-    markupLeftOpen:
-      frame.open || used.anyEndsOutsideContent()
-        ? used.leftOpen(
-            frame.open
-              ? [
-                  {
-                    part: "template",
-                    html: input.templateHtml,
-                    moduleId: null,
-                    moduleSlug: null,
-                    nestedIn: null,
-                  },
-                ]
-              : [],
-          )
-        : [],
+    output: {
+      html,
+      replacedSlots: [...replacedSet],
+      missingSlots: [...missingSet],
+      moduleFailures,
+      contentHtml: innerBody,
+      pluginValues: used.carriesPluginValues(),
+    },
+    used,
   };
 }

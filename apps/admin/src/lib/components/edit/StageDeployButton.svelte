@@ -508,6 +508,20 @@
     >
       {staging ? "Staging…" : "Stage again"}
     </Button>
+    <!-- #1881 — a Stage builds the pages its changes reach and keeps the
+         rest; this builds every page and writes the build record anew. -->
+    <Button
+      type="submit"
+      name="rebuildAll"
+      value="1"
+      size="sm"
+      variant="ghost"
+      disabled={staging || publishing}
+      title="Build every page of staging again, not only the pages the changes reach"
+      data-testid="rebuild-all-btn"
+    >
+      Build everything again
+    </Button>
   </form>
 {/snippet}
 

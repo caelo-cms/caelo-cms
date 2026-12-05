@@ -124,12 +124,16 @@ const MODULES = [
   `${SHARED}/preview-compose.ts`,
   // #1875 — a layout module's render kept for the pages that render it alike.
   `${SHARED}/chrome-renders.ts`,
+  // #1878 — what a render read, which the list resolver and the composer report.
+  `${SHARED}/build-record/*.ts`,
   // #1729 — where the page puts each module, for its plugins' values.
   `${SHARED}/page-reading.ts`,
   // #1822 — a module's rendered HTML read as a browser reads it, for the verification.
   `${SHARED}/rendered-reading.ts`,
   // #1748 — the structure rule for core values, its texts and write walks.
   `${SHARED}/core-value-*.ts`,
+  // #1875 D2 — the stored verdicts the checks above consult in a build.
+  `${SHARED}/verdict-store.ts`,
 ] as const;
 
 /**
@@ -511,6 +515,9 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${A}/ops/snapshot_pending.ts`,
   `${A}/ops/cancel_proposal.ts`,
   `${A}/*-gc-worker.ts`,
+  // The rebuild of the build's stored check verdicts (#1875 D2): a
+  // system-only repair op no chat reaches.
+  `${A}/ops/check-verdicts.ts`,
   // The scheduler tick (#1140): a system-only endpoint the chat never
   // reaches; it runs the background work above on its cadences.
   `${A}/scheduler/**`,

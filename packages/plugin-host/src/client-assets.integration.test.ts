@@ -16,6 +16,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { registerAdminOps } from "@caelo-cms/admin-core";
 import { definePlugin } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
+import { PAGE_BODY_END } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import {
   bootstrap,
@@ -140,7 +141,12 @@ describe("collectBuildAssets", () => {
       origins: { connect: ["https://api.example.com"] },
     });
     expect(csp?.relPath).toBe("");
-    const html = injectPluginAssets("<head></head><body></body>", assets, "linked");
+    const html = injectPluginAssets(
+      `<head></head><body>${PAGE_BODY_END}</body>`,
+      assets,
+      "linked",
+      { mark: PAGE_BODY_END, inContent: true },
+    ).html;
     expect(html).not.toContain("api.example.com");
   });
 
@@ -148,7 +154,12 @@ describe("collectBuildAssets", () => {
     await load(fixture({ "runtime.js": "x" }, { data: () => ({ data: { greeting: "hi" } }) }));
     const assets = await collectBuildAssets(MAIN_RENDER);
     expect(assets.map((a) => a.kind)).toEqual(["js", "data"]);
-    const html = injectPluginAssets("<head></head><body></body>", assets, "linked");
+    const html = injectPluginAssets(
+      `<head></head><body>${PAGE_BODY_END}</body>`,
+      assets,
+      "linked",
+      { mark: PAGE_BODY_END, inContent: true },
+    ).html;
     const block = `<script type="application/json" data-caelo-plugin-data="${SLUG}">{"greeting":"hi"}</script>`;
     expect(html).toContain(block);
     expect(html.indexOf(block)).toBeLessThan(html.indexOf("<script defer src="));
@@ -163,10 +174,11 @@ describe("collectBuildAssets", () => {
       ),
     );
     const html = injectPluginAssets(
-      "<head></head><body></body>",
+      `<head></head><body>${PAGE_BODY_END}</body>`,
       await collectBuildAssets(MAIN_RENDER),
       "linked",
-    );
+      { mark: PAGE_BODY_END, inContent: true },
+    ).html;
     expect(html).not.toContain("</script><script>steal()");
     expect(html).not.toContain("<!--");
     const block = /data-caelo-plugin-data="[^"]+">([^<]*)<\/script>/.exec(html)?.[1] ?? "";

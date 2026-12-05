@@ -82,6 +82,8 @@ export type ComposeBlock = {
     fields?: ComposeField[];
     contentValues?: Record<string, unknown>;
     contentInstanceId?: string;
+    /** Review of #1927 — the instance a content variant replaced (a read, see preview-compose). */
+    sourceInstanceId?: string;
     nosnippet?: boolean;
   }[];
 };
@@ -143,7 +145,9 @@ export function groupModulesByBlock(rows: readonly ModuleRow[]): ComposeBlock[] 
       js: r.js,
       fields: parseModuleFields(r.fields),
       contentValues: parseContentValues(r.content_values),
-      ...(r.variant ? {} : { contentInstanceId: r.content_instance_id }),
+      ...(r.variant
+        ? { sourceInstanceId: r.content_instance_id }
+        : { contentInstanceId: r.content_instance_id }),
       ...(r.nosnippet ? { nosnippet: true } : {}),
     });
     grouped.set(r.block_name, arr);
@@ -231,6 +235,8 @@ export interface LoadedBatch {
   readonly pageDataCut: readonly PageDataCut[];
   /** Epic #1893 — per page and declared source: the key its rows were read by (regions). */
   readonly pageDataKeys: ReadonlyMap<string, Readonly<Record<string, string | null>>>;
+  /** #1878 — per page, the read keys of the declared sources it shows (a Stage's record). */
+  readonly pageDataReads: ReadonlyMap<string, readonly string[]>;
 }
 
 /**
@@ -366,6 +372,7 @@ export async function loadBatch(args: {
       sources: answered,
       pageDataCut: [],
       pageDataKeys: new Map(),
+      pageDataReads: new Map(),
     };
   }
   // Epic #1893 — declared sources: read here, in the build's transaction.
@@ -388,5 +395,6 @@ export async function loadBatch(args: {
     sources,
     pageDataCut: declared.cut,
     pageDataKeys: declared.keys,
+    pageDataReads: declared.reads,
   };
 }

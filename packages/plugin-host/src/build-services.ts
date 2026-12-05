@@ -71,6 +71,7 @@ import { pluginListSourcesRegistry } from "./list-sources.js";
 import type { DeclaredSourceUse } from "./page-data/declarations.js";
 import { pageDataUses } from "./page-data/registry.js";
 import { type PublicUrlContext, type PublicUrlPage, resolvePublicPageUrls } from "./public-urls.js";
+import type { PluginRenderReads } from "./render-reads.js";
 import { type ResolvedShareImages, resolveShareImages } from "./share-images.js";
 import {
   type CollectedSitemapEntries,
@@ -179,14 +180,16 @@ export interface BuildPluginServices {
 /**
  * The plugin host of this process as a build's services, its render
  * points under `base`: main, and for one build its pass id
- * ({@link localBuildPluginServicesFor}).
+ * ({@link localBuildPluginServicesFor}). With `reads`, the per-page render
+ * points note what they read (render-reads.ts).
  */
-function localServices(base: RenderScope): BuildPluginServices {
+function localServices(base: RenderScope, reads?: PluginRenderReads): BuildPluginServices {
+  const main: RenderScope = reads ? { ...base, reads } : base;
   return {
     resolveListSources: (pageIds, urlContext) =>
       resolveListSources(
         pageIds,
-        { ...base, siteBaseUrl: urlContext.siteBaseUrl },
+        { ...main, siteBaseUrl: urlContext.siteBaseUrl },
         urlContext.pageUrlStyle,
         // The build reads declared sources itself (page-batch.ts).
         "skip",
@@ -199,24 +202,24 @@ function localServices(base: RenderScope): BuildPluginServices {
     // render with one has the preview's time budget. Build-scoped services
     // carry the build's own id; the plain ones take the caller's.
     resolveListOverlays: (variants, scope, passId) =>
-      resolveListOverlays(variants, { ...base, buildPassId: base.buildPassId ?? passId }, scope),
+      resolveListOverlays(variants, { ...main, buildPassId: base.buildPassId ?? passId }, scope),
     reportListOverlayIssues: (resolved, issues) => reportListOverlayIssues(resolved, issues),
     hasDeferralContributors: async () => hasDeferralContributors(),
     resolveModuleDeferrals: (modules) => resolveModuleDeferrals(modules, base),
     hasContentVariantContributors: async () => hasContentVariantContributors(),
-    resolveContentVariants: (pages) => resolveContentVariants(pages, base),
+    resolveContentVariants: (pages) => resolveContentVariants(pages, main),
     hasLinkResolveContributors: async () => hasLinkResolveContributors(),
     resolveLinkVariants: (pageIds) => resolveLinkVariants(pageIds, base),
     collectContributions: (pageIds, urlContext) =>
-      collectContributions(pageIds, { ...base, ...urlContext }),
-    resolveShareImages: (pageIds) => resolveShareImages(pageIds, base),
+      collectContributions(pageIds, { ...main, ...urlContext }),
+    resolveShareImages: (pageIds) => resolveShareImages(pageIds, main),
     hasStructuredDataContributors: async () => hasStructuredDataContributors(),
     collectStructuredData: (input, urlContext) =>
-      collectStructuredData(input, { ...base, ...urlContext }),
+      collectStructuredData(input, { ...main, ...urlContext }),
     hasSitemapEntriesContributors: async () => hasSitemapEntriesContributors(),
     collectSitemapEntries: (input, urlContext) =>
-      collectSitemapEntries(input, { ...base, ...urlContext }),
-    resolvePublicPageUrls: (pages, urlContext) => resolvePublicPageUrls(pages, urlContext, base),
+      collectSitemapEntries(input, { ...main, ...urlContext }),
+    resolvePublicPageUrls: (pages, urlContext) => resolvePublicPageUrls(pages, urlContext, main),
     collectBuildAssets: () => collectBuildAssets(base),
     resolveAgentFiles: () => resolveAgentFiles(),
     hasFeedSubscribers: async () => hasStageFeedSubscribers(),
@@ -252,12 +255,19 @@ export function buildRenderScope(runId: string): RenderScope {
  * The admin answers a generator subprocess with these
  * (generator-subprocess.ts).
  *
+ * Epic #1872 (#1878): with `reads`, every per-page render call (the answers
+ * that become part of single pages) notes what the plugin read
+ * (render-reads.ts); a Stage passes one and keeps it with its build record.
+ *
  * A function beside the services, not a method on them: services are
  * passed around as copies with single methods replaced (tests, wrappers),
  * and a method that returned fresh services would drop the replacements.
  */
-export function localBuildPluginServicesFor(runId: string): BuildPluginServices {
-  return localServices(buildRenderScope(runId));
+export function localBuildPluginServicesFor(
+  runId: string,
+  reads?: PluginRenderReads,
+): BuildPluginServices {
+  return localServices(buildRenderScope(runId), reads);
 }
 
 /** The method names a build may call — the RPC's whole surface. */

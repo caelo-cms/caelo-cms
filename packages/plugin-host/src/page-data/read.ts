@@ -75,6 +75,13 @@ export interface DeclaredSourcesRead {
    * to the regions that show it).
    */
   readonly keys: Map<string, Record<string, string | null>>;
+  /**
+   * page id → the pages its entries link (`pageLink` fields), shown or
+   * dropped because the render does not ship them: what a build's record
+   * names, so a linked page whose address or status changes reaches the
+   * page (docs/dev/build-record.md).
+   */
+  readonly linked: Map<string, Set<string>>;
 }
 
 /** What one read needs. */
@@ -177,12 +184,27 @@ export async function readDeclaredSources(
 ): Promise<DeclaredSourcesRead> {
   const entries = new Map<string, Record<string, PluginSourceEntry[]>>();
   const keys = new Map<string, Record<string, string | null>>();
+  const linkedBy = new Map<string, Set<string>>();
   const cut: PageDataCut[] = [];
   for (const pageId of input.pageIds) {
     entries.set(pageId, {});
     keys.set(pageId, {});
   }
-  if (input.pageIds.length === 0 || input.uses.length === 0) return { entries, cut, keys };
+  if (input.pageIds.length === 0 || input.uses.length === 0)
+    return { entries, cut, keys, linked: linkedBy };
+  /** Note the page links `row` holds for `pageId`. */
+  const noteLinks = (
+    use: DeclaredSourceUse,
+    pageId: string,
+    row: Readonly<Record<string, unknown>>,
+  ): void => {
+    for (const f of Object.values(use.source.fields)) {
+      if (!("pageLink" in f)) continue;
+      const into = linkedBy.get(pageId) ?? new Set<string>();
+      pushUuid(into, row[f.pageLink]);
+      if (into.size > 0) linkedBy.set(pageId, into);
+    }
+  };
 
   const rowsBySource = new Map<string, ReadRow[]>();
   const tableUses = input.uses.filter((u) => u.enabled && "table" in u.source.from);
@@ -235,6 +257,7 @@ export async function readDeclaredSources(
     if (!("table" in from)) {
       const row = use.configRow ?? {};
       for (const pageId of input.pageIds) {
+        noteLinks(use, pageId, row);
         const entry = entryOf(use, "config", row, pageId, links);
         (entries.get(pageId) as Record<string, PluginSourceEntry[]>)[name] =
           entry === null ? [] : [entry];
@@ -277,6 +300,7 @@ export async function readDeclaredSources(
       // shows none, as no other member links it.
       const unlisted = linksItsGroup && !links.urls.has(pageId);
       for (const r of unlisted ? [] : pageRows.slice(0, from.max)) {
+        noteLinks(use, pageId, r.row);
         const entry = entryOf(use, String(r.row.id), r.row, pageId, links);
         if (entry !== null) out.push(entry);
       }
@@ -289,7 +313,7 @@ export async function readDeclaredSources(
             : pageId;
     }
   }
-  return { entries, cut, keys };
+  return { entries, cut, keys, linked: linkedBy };
 }
 
 function pushUuid(into: Set<string>, value: unknown): void {

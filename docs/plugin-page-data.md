@@ -105,10 +105,22 @@ plugin_id, source, source_digest, site_language, template)`,
 `deploy_source_regions(run_id, plugin_id, source, page_id, tpl_hash,
 key_value)` and `deploy_runs.source_template_run_id` (migration 1050).
 `tplHash` is the first 16 hex digits of sha256 over source, declaration
-digest, site language and template. A build renders every page of its
-target (#1812), so its run stores every region its files carry. Publish
-live copies the staged run's
+digest, site language and template. A run stores every region its files
+carry: the ones it rendered and, on an incremental Stage that keeps a
+page's files from its base build (#1878, [dev/build-record.md](./dev/build-record.md)),
+the base run's regions of that page, with their templates. A kept page's
+build record names the media its regions' templates name, so the Stage
+keeps publishing them. Publish live copies the staged run's
 `source_template_run_id` onto the production run (`deploy-promote.ts`).
+
+**Incremental Stages** follow page data by its keys: a page records, per
+source it shows, `pluginSource:<plugin>/<source>` and the key its rows were
+read by; the Stage's drain reads the key columns of the changed rows of a
+source's table and names the same keys, so an approved comment builds its
+page and no other (`plugin-host/src/page-data/stage-keys.ts`). A change
+whose earlier key the row cannot show (a row deleted for good, a changed
+key column), a site-keyed source and an import the Stage stamps name the
+whole source.
 
 **Fingerprint.** A region counts in the page's plugin fingerprint, never in
 its body digest (`content-fingerprint.ts`): a refreshed region moves the
@@ -296,6 +308,7 @@ reaches the live page with the next plugin-data tick.
 | Piece | Where |
 |---|---|
 | Reader, uses, digests | `packages/plugin-host/src/page-data/{read,declarations,registry}.ts` |
+| Stage keys (incremental Stage) | `packages/plugin-host/src/page-data/stage-keys.ts`, `admin-core/src/stage/build-record.ts` |
 | Preview | `plugin-host/src/page-data/preview.ts`, `list-source-resolution.ts` |
 | Region recorder and freezing | `packages/shared/src/template-sections.ts`, `lists/resolve.ts` |
 | Region renderer | `packages/shared/src/page-data-regions.ts` |

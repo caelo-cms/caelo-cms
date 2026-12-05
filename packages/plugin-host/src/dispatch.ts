@@ -52,6 +52,7 @@ import {
   unpublishedRegistryError,
 } from "./published-state.js";
 import type { PluginRenderFailure } from "./render-failures.js";
+import { invocationReads, type PluginRenderReads, trackInvocationReads } from "./render-reads.js";
 import { recordPluginError } from "./runtime-health.js";
 import {
   SANDBOX_ANSWER_BYTES,
@@ -591,6 +592,11 @@ export interface RenderScope {
    * plugin-data build calls no plugin.
    */
   readonly importView?: RenderImportView;
+  /**
+   * Epic #1872 (#1878) — a build's per-page render call: what the plugin's
+   * code reads under it is noted here (render-reads.ts). Unset elsewhere.
+   */
+  readonly reads?: PluginRenderReads;
 }
 
 /** A render of the deployed site / live state: no branch. */
@@ -611,7 +617,7 @@ export function ownPass(scope: RenderScope): RenderScope {
 
 /** The invocation a render-time plugin call runs under. */
 export function renderInvocation(scope: RenderScope): PluginInvocation {
-  return {
+  const invocation: PluginInvocation = {
     origin: "render",
     actorId: hostSystemActorId(),
     ...(scope.chatBranchId ? { chatBranchId: scope.chatBranchId } : {}),
@@ -620,6 +626,8 @@ export function renderInvocation(scope: RenderScope): PluginInvocation {
     ...(scope.siteBaseUrl ? { siteBaseUrl: scope.siteBaseUrl } : {}),
     ...(scope.importView ? { importView: scope.importView } : {}),
   };
+  if (scope.reads) trackInvocationReads(invocation, scope.reads);
+  return invocation;
 }
 
 /**
@@ -699,6 +707,8 @@ async function runPluginOperationNow(
       },
     };
   }
+  // #1878 — a build's per-page call: the plugin's answer is part of pages.
+  invocationReads(opts.invocation)?.answered(plugin.pluginId, plugin.slug);
   // #1254 — a sandboxed (Tier-2) plugin answers over a subprocess round
   // trip; run at render time inside a held transaction, it would keep the
   // holder idle in transaction for as long as the sandbox takes. Its render
