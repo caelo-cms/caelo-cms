@@ -13,6 +13,7 @@
     CardTitle,
   } from "#lib/components/ui/card/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
+  import { Select } from "#lib/components/ui/select/index.js";
 
   type Environment = "live" | "staging";
   interface GatewayMail {
@@ -138,10 +139,10 @@
           </div>
           <label class="grid gap-1 text-sm">
             <span>Encryption</span>
-            <select name="smtpEncryption" class="rounded border px-3 py-2 text-sm" value={s.smtp?.secure ? "tls" : "starttls"}>
+            <Select name="smtpEncryption" value={s.smtp?.secure ? "tls" : "starttls"}>
               <option value="tls">TLS from the start (usually port 465)</option>
               <option value="starttls">STARTTLS (usually port 587)</option>
-            </select>
+            </Select>
           </label>
           <div class="grid grid-cols-3 gap-2">
             <label class="grid gap-1 text-sm">
@@ -167,10 +168,10 @@
           <input type="hidden" name="environment" value={env} />
           <label class="grid gap-1 text-sm">
             <span>New key</span>
-            <select name="transport" bind:value={keyTransport[env]} class="rounded border px-3 py-2 text-sm">
+            <Select name="transport" bind:value={keyTransport[env]}>
               <option value="resend">Resend API key (sending access only)</option>
               <option value="smtp">SMTP login (save the SMTP server first)</option>
-            </select>
+            </Select>
           </label>
           {#if keyTransport[env] === "resend"}
             <Input name="apiKey" type="password" autocomplete="off" placeholder="re_…" aria-label="{label[env]} Resend API key" />
