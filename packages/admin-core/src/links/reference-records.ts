@@ -102,7 +102,7 @@ function digestOf(value: unknown): string {
  * this is the computed value.
  */
 export const REFERENCE_CHECK_CODE =
-  "2b7b97507a77c18b6c9d8a87db902dfceb6b70b0da5090eddd067c60f2399664";
+  "c2b85eee6c0cc629d2d18f3736a88d7c63aea600a03d693d66bb977848f0b7c1";
 
 /**
  * What wrote a check's records: Caelo's release, the check's code and the
@@ -279,11 +279,15 @@ async function readersOfInstances(
   const out = new Map(ids.map((id) => [id, new Set<string>()]));
   if (ids.length === 0) return out;
   const keys = ids.map((id) => `instance:${id}`);
+  // By the keys' index alone (materialised; see reachOf's readers).
   const rows = (await tx.execute(sql`
+    WITH hit AS MATERIALIZED (
+      SELECT page_id, target_id, keys FROM stage_reference_pages
+      WHERE keys && ${textArray(keys)}
+    )
     SELECT page_id::text AS page_id,
            ARRAY(SELECT k FROM unnest(keys) AS k WHERE k = ANY(${textArray(keys)})) AS hit
-    FROM stage_reference_pages
-    WHERE target_id = ${targetId}::uuid AND keys && ${textArray(keys)}
+    FROM hit WHERE target_id = ${targetId}::uuid
   `)) as unknown as { page_id: string; hit: string[] }[];
   for (const r of rows) {
     if (overrides.has(r.page_id)) continue;
@@ -560,13 +564,18 @@ async function reachOf(
   }
   if (state.paths !== scope.lookup.digests.paths) reached.add("lookup:path");
   if (state.hosts !== scope.lookup.digests.hosts) reached.add("lookup:host");
-  // Two index reads, not one OR (which reads every row of the target): the
-  // readers of the reached keys by the keys' index, the pages of an import
-  // by its partial index (third review of #1926, the flow budget's link
-  // check on the draft).
+  // Two index reads, not one OR: the readers of the reached keys by the
+  // keys' index alone (materialised, so the target, which every row of a
+  // one-target site shares, never picks the primary key and reads every
+  // record and its keys: 11,000 of the draft link check's 18,600 buffers at
+  // 3,620 pages, third review of #1926), the pages of an import by its
+  // partial index.
   const readers = (await tx.execute(sql`
-    SELECT page_id::text AS page_id FROM stage_reference_pages
-    WHERE target_id = ${targetId}::uuid AND keys && ${textArray([...reached])}
+    WITH hit AS MATERIALIZED (
+      SELECT page_id, target_id FROM stage_reference_pages
+      WHERE keys && ${textArray([...reached])}
+    )
+    SELECT page_id::text AS page_id FROM hit WHERE target_id = ${targetId}::uuid
     UNION
     SELECT page_id::text AS page_id FROM stage_reference_pages
     WHERE target_id = ${targetId}::uuid AND pending_import

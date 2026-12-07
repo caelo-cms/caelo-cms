@@ -283,9 +283,15 @@ export function recordReader(tx: TransactionRunner, targetId: string): RecordRea
       return out;
     },
     async readersOf(keys: readonly ReadKey[]) {
+      // By the keys' index alone (materialised): the target, which every row
+      // of a one-target site shares, would pick the primary key and read
+      // every record's keys (11,000 buffers of a one-page Stage at 3,620
+      // pages, the flow budget).
       const rows = (await tx.execute(sql`
-        SELECT page_id::text AS page_id FROM stage_page_deps
-        WHERE deps && ${textArray(keys)} AND target_id = ${targetId}::uuid
+        WITH hit AS MATERIALIZED (
+          SELECT page_id, target_id FROM stage_page_deps WHERE deps && ${textArray(keys)}
+        )
+        SELECT page_id::text AS page_id FROM hit WHERE target_id = ${targetId}::uuid
       `)) as unknown as { page_id: string }[];
       return new Set(rows.map((r) => r.page_id));
     },
