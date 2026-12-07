@@ -330,7 +330,7 @@ export async function countPagesTaggedWithLists(
     }
   }
   // Per vocabulary, its tagged pages in page order off the (list_id,
-  // page_id) index (1146), stopping one past the cap: a page with two
+  // page_id) index (1173), stopping one past the cap: a page with two
   // terms of one vocabulary counts once, and a vocabulary on every page
   // costs the cap, not the site.
   const live = (await tx.execute(sql`

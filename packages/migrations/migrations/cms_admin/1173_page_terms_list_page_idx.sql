@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: MPL-2.0
 -- caelo:no-transaction
 --
--- 1146 — a vocabulary's tagged pages in page order (#1853).
+-- 1173 — a vocabulary's tagged pages in page order (#1853).
 --
 -- `lists.list` and `lists.get` report how many pages carry a vocabulary's
 -- terms. A plugin's list check reads it after every content write, and

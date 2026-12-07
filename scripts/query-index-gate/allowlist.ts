@@ -208,7 +208,7 @@ export const ALLOWED: readonly AllowedRule[] = [
     reason: FIXTURE("a LIKE over the snapshot state"),
   },
   // #1882 (migration 1110); since #1853 planned as a Bitmap Heap Scan over
-  // the partial shared-first index (migration 1145) with no Index Cond: the
+  // the partial shared-first index (migration 1172) with no Index Cond: the
   // same whole read, the same filter (analyze.ts reads both shapes).
   {
     table: "public.content_instances",

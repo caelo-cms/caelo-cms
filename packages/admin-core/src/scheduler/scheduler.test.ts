@@ -59,6 +59,7 @@ describe("coreScheduledTasks", () => {
       "core:chat-image-gc": 86_400,
       "core:collections-gc": 86_400,
       "core:reporting-jobs-gc": 86_400,
+      "core:quality-fact-parts-gc": 86_400,
     });
     for (const t of tasks) expect(SCHEDULED_TASK_KEY.test(t.key)).toBe(true);
   });

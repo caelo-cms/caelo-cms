@@ -534,6 +534,39 @@ describe("#1330 staging storage: a directory", () => {
     await expect(storage.readText("../x")).rejects.toThrow(/refused key/);
     expect(await storage.readText("builds/missing")).toBeNull();
   });
+
+  it("#1885 — serves a build file whose realpath names its other hard link, refuses every escape", async () => {
+    const { mkdtemp, mkdir, writeFile, symlink, link, realpath } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join, sep } = await import("node:path");
+    const root = await mkdtemp(join(tmpdir(), "caelo-staging-"));
+    await mkdir(join(root, "builds", "r1", "about"), { recursive: true });
+    await mkdir(join(root, "builds", "r10"), { recursive: true });
+    await mkdir(join(root, "current", "about"), { recursive: true });
+    await mkdir(join(root, "elsewhere"), { recursive: true });
+    await writeFile(join(root, "builds", "r1", "about", "index.html"), "about");
+    await link(
+      join(root, "builds", "r1", "about", "index.html"),
+      join(root, "current", "about", "index.html"),
+    );
+    await writeFile(join(root, "builds", "r10", "index.html"), "another build");
+    await writeFile(join(root, "elsewhere", "index.html"), "secret");
+    await symlink(join(root, "elsewhere"), join(root, "builds", "r1", "away"));
+    await symlink(join(root, "builds", "r10"), join(root, "builds", "r1", "next"));
+    // macOS's answer: a file of the build named by its `current/` link.
+    const asMacOs = async (p: string) => {
+      const real = await realpath(p);
+      return real.includes(`${sep}builds${sep}r1${sep}`) && real.endsWith(".html")
+        ? real.replace(`${sep}builds${sep}r1${sep}`, `${sep}current${sep}`)
+        : real;
+    };
+    const storage = directoryStagingStorage(join(root, "builds", "r1"), asMacOs);
+    expect(await storage.readText("about/index.html")).toBe("about");
+    // A symlinked directory leading out of the build, and one into the
+    // sibling build whose name starts with this one's (r1 against r10).
+    expect(await storage.readText("away/index.html")).toBeNull();
+    expect(await storage.readText("next/index.html")).toBeNull();
+  });
 });
 
 describe("#1330 staging gateway: review hardening", () => {

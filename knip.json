@@ -57,6 +57,7 @@
         "src/quality/lighthouse-child.ts",
         "src/reporting-jobs/job-entry.ts",
         "scripts/lighthouse-smoke.ts",
+        "scripts/facts-code-smoke.ts",
         "src/__tests__/*.bench.ts",
         "src/__tests__/fixtures/change-journal-instance.ts"
       ]
