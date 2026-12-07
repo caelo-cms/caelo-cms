@@ -564,6 +564,14 @@ import {
 } from "./ops/quality/gate.js";
 import { claimAuditOp, enqueueAuditOp, sweepUnstartedAuditsOp } from "./ops/quality/lifecycle.js";
 import {
+  deleteUnusedFactPartsOp,
+  findUnusedFactPartsOp,
+  readFactPartsOp,
+  readPageFactsOp,
+  rebuildPageFactsOp,
+  writePageFactsOp,
+} from "./ops/quality/page-facts.js";
+import {
   beginExecuteQualityProposalOp,
   endExecuteQualityProposalOp,
   executeQualityProposalOp,
@@ -1052,6 +1060,12 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(sweepUnstartedAuditsOp);
   registry.register(setAuditFeedWaitOp);
   registry.register(recordAuditResultOp);
+  registry.register(readPageFactsOp);
+  registry.register(writePageFactsOp);
+  registry.register(rebuildPageFactsOp);
+  registry.register(readFactPartsOp);
+  registry.register(findUnusedFactPartsOp);
+  registry.register(deleteUnusedFactPartsOp);
   registry.register(listAuditsOp);
   registry.register(getAuditOp);
   registry.register(listAcceptancesOp);

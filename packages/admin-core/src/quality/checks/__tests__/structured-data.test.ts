@@ -4,6 +4,7 @@ import { describe, expect, it } from "bun:test";
 import { buildPageGraph, renderJsonLdScript } from "@caelo-cms/shared";
 import type { StagedBuild, StagedPage } from "../check.js";
 import { evaluateCheckFindings } from "../evaluate.js";
+import { auditPagesOf } from "../page-facts-pipeline.js";
 import { createStructuredDataCheck } from "../structured-data.js";
 
 const BASE = "https://blog.example";
@@ -45,7 +46,8 @@ function page(head: string, body = ""): StagedPage {
   };
 }
 
-const run = (p: StagedPage) => createStructuredDataCheck().run({ pages: [p], build });
+const check = createStructuredDataCheck();
+const run = async (p: StagedPage) => check.run({ pages: await auditPagesOf([check], [p]), build });
 
 describe("the core structured-data check (#1753)", () => {
   it("finds nothing wrong with core's graph", async () => {
@@ -86,11 +88,6 @@ describe("the core structured-data check (#1753)", () => {
   });
 
   it("skips a page staging answered with another document", async () => {
-    expect(
-      await createStructuredDataCheck().run({
-        pages: [{ ...page("<title>x</title>"), redirectedTo: "/b" }],
-        build,
-      }),
-    ).toEqual([]);
+    expect(await run({ ...page("<title>x</title>"), redirectedTo: "/b" })).toEqual([]);
   });
 });

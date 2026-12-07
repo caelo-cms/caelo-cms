@@ -18,8 +18,8 @@
  * reader additionally refuses a key that resolves outside its root.
  */
 
-import { realpath, stat } from "node:fs/promises";
-import { join, sep } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import { basename, dirname, join, sep } from "node:path";
 import { isSafeStagedPath } from "@caelo-cms/shared";
 
 /** One object opened for streaming. */
@@ -119,22 +119,34 @@ export function gcsStagingStorage(
 
 // ─── a directory (self-hosted) ─────────────────────────────────────────
 
-/** Staging storage in a local directory (mounted read-only). */
-export function directoryStagingStorage(root: string): StagingStorage {
+/**
+ * Staging storage in a local directory (mounted read-only).
+ *
+ * @param resolve - `realpath`; a test passes one that names a file by
+ *   another of its links, as macOS may.
+ */
+export function directoryStagingStorage(
+  root: string,
+  resolve: (path: string) => Promise<string> = realpath,
+): StagingStorage {
+  // #1885 — the directory is resolved, the file's own name is not: on macOS
+  // `realpath` of a file with several hard links (the `current/` mirror
+  // links every file of a build, #1877) may name another of its links, and
+  // the file read as outside the root. A symlink is never served; a build
+  // holds files and hard links only. (The audit's origin does the same:
+  // admin-core quality/staged-origin.ts `fileInsideBuild`.)
   const resolveInside = async (key: string): Promise<string | null> => {
     assertKey(key);
-    let base: string;
-    let file: string;
     try {
-      base = await realpath(root);
-      file = await realpath(join(base, key));
+      const base = await resolve(root);
+      const path = join(base, key);
+      const dir = await resolve(dirname(path));
+      if (dir !== base && !dir.startsWith(base + sep)) return null;
+      const file = join(dir, basename(path));
+      return (await lstat(file)).isFile() ? file : null;
     } catch {
       return null;
     }
-    // A symlink (or anything else) that leaves the root is refused.
-    if (!file.startsWith(base + sep)) return null;
-    const info = await stat(file).catch(() => null);
-    return info?.isFile() ? file : null;
   };
   return {
     describe: root,

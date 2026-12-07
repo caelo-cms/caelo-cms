@@ -15,32 +15,4 @@
 # entry in the PR that bumps the base digest to a build with the fix. A Debian
 # fix for the admin and ops images needs no entry: move their DEBIAN_SNAPSHOT.
 
-vulnerabilities:
-  # The libssl3t64 of gcr.io/distroless/cc-debian13:nonroot
-  # @sha256:29ee7076… (gateway, mcp-auth-proxy, bug-intake). Debian fixed both
-  # CVEs in 3.5.10-1~deb13u1 (DSA-6682-1, first in debian-security snapshot
-  # 20261204T051318Z). Distroless takes the newest snapshot that is not from
-  # the current UTC day, so its first build with the fix is expected around
-  # 2026-12-05 21:00 UTC.
-  - id: CVE-2026-107494
-    purls:
-      - "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1"
-    statement: >-
-      Denial of service in OpenSSL's QUIC stack, fixed in 3.5.10-1~deb13u1
-      (DSA-6682-1); no distroless build carries the fix yet (expected around
-      2026-12-05 21:00 UTC). Not reachable: the images run only
-      /usr/local/bin/bun, which does not load the system libssl (ELF NEEDED:
-      libc, ld-linux, libpthread, libdl, libm; TLS is its bundled BoringSSL).
-      Remove with the distroless digest bump that ships 3.5.10-1~deb13u1.
-    expired_at: 2026-12-08
-  - id: CVE-2026-124709
-    purls:
-      - "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1"
-    statement: >-
-      Denial of service in OpenSSL's QUIC stack, fixed in 3.5.10-1~deb13u1
-      (DSA-6682-1); no distroless build carries the fix yet (expected around
-      2026-12-05 21:00 UTC). Not reachable: the images run only
-      /usr/local/bin/bun, which does not load the system libssl (ELF NEEDED:
-      libc, ld-linux, libpthread, libdl, libm; TLS is its bundled BoringSSL).
-      Remove with the distroless digest bump that ships 3.5.10-1~deb13u1.
-    expired_at: 2026-12-08
+vulnerabilities: []

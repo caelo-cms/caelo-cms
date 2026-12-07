@@ -35,6 +35,9 @@ import {
 import {
   type AuditSourceRequest,
   type AuditStart,
+  auditFactsPartsReadSchema,
+  auditFactsReadSchema,
+  auditFactsWriteSchema,
   auditFeedFindingsSchema,
   auditPluginCallSchema,
   auditPluginRecordedSchema,
@@ -203,6 +206,39 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
       input: auditSourceRequestSchema,
       async handle(deps, subjectId, input: AuditSourceRequest) {
         return { value: await readSource(deps, subjectId, input) };
+      },
+    },
+    // #1885 — the facts the job keeps of the staged pages.
+    "facts-read": {
+      input: auditFactsReadSchema,
+      async handle(deps, subjectId, input: z.infer<typeof auditFactsReadSchema>) {
+        const r = await op<{ facts: unknown[] }>(deps, "quality_audits.read_page_facts", {
+          auditRunId: subjectId,
+          pages: input.pages,
+        });
+        return { value: r.facts };
+      },
+    },
+    "facts-parts-read": {
+      input: auditFactsPartsReadSchema,
+      async handle(deps, subjectId, input: z.infer<typeof auditFactsPartsReadSchema>) {
+        const r = await op<{ parts: unknown[] }>(deps, "quality_audits.read_fact_parts", {
+          auditRunId: subjectId,
+          digests: input.digests,
+        });
+        return { value: r.parts };
+      },
+    },
+    "facts-write": {
+      input: auditFactsWriteSchema,
+      async handle(deps, subjectId, input: z.infer<typeof auditFactsWriteSchema>) {
+        return {
+          value: await op(deps, "quality_audits.write_page_facts", {
+            auditRunId: subjectId,
+            pages: input.pages,
+            parts: input.parts,
+          }),
+        };
       },
     },
     // #1843 — a plugin's one whole-site call (`siteAuditOperation`). Its

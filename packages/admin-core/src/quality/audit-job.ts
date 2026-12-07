@@ -21,6 +21,7 @@
  * chat's card, the gate of Publish live) reads that record.
  */
 
+import { gunzipSync, gzipSync } from "node:zlib";
 import type { JobReporter } from "../reporting-jobs/job-reporter.js";
 import {
   deferAttempt,
@@ -30,10 +31,15 @@ import {
 } from "../reporting-jobs/job-reporter.js";
 import {
   type AuditStart,
+  FACTS_WRITE_MAX_CHARS,
+  FACTS_WRITE_MAX_PAGES,
+  FACTS_WRITE_MAX_PARTS,
   type PageIndexWire,
   pageIndexFromWire,
   pluginCallDigest,
   type SiteAuditCallArgs,
+  type WireFactsPart,
+  type WireKeptFacts,
 } from "./audit-job-wire.js";
 import {
   type AuditReport,
@@ -42,6 +48,8 @@ import {
   type OriginEnv,
 } from "./audit-run.js";
 import type { LinkSources } from "./checks/links.js";
+import type { FactsPart } from "./checks/page-facts-parts.js";
+import type { FactsStore, KeptFacts } from "./checks/page-facts-pipeline.js";
 import {
   type FeedAuditContributor,
   type FeedAuditSource,
@@ -122,6 +130,106 @@ export function reportedCheckSources(reporter: JobReporter): {
       copies: () => source({ name: "moduleContract" }),
     },
   };
+}
+
+/**
+ * #1885 — the pages' facts kept by the admin (`quality_page_facts`,
+ * `quality_fact_parts`): read and written through the job's reports. Records
+ * and parts travel as the gzip of their JSON: the admin keeps them without
+ * reading them. Counts the bytes it was answered (the audit's log).
+ */
+export function reportedFactsStore(reporter: JobReporter): FactsStore {
+  let bytes = 0;
+  return {
+    async read(pages) {
+      const wire = await reporter.call<WireKeptFacts[]>("facts-read", { pages });
+      return wire.map((w): KeptFacts => {
+        bytes += w.facts.length;
+        return {
+          pageId: w.pageId,
+          key: w.key,
+          deps: w.deps,
+          facts: parseFacts(w.facts, `page ${w.pageId}`) as Record<string, unknown>,
+          parts: w.parts,
+        };
+      });
+    },
+    async readParts(digests) {
+      const wire = await reporter.call<WireFactsPart[]>("facts-parts-read", { digests });
+      return wire.map((w): FactsPart => {
+        bytes += w.items.length;
+        const items = parseFacts(w.items, `part ${w.digest}`);
+        if (!Array.isArray(items))
+          throw new Error(`the kept part ${w.digest} is no list: a Caelo bug`);
+        return { digest: w.digest, items };
+      });
+    },
+    async write(records, parts) {
+      const wireParts = parts.map(
+        (p): WireFactsPart => ({
+          digest: p.digest,
+          items: gzipSync(JSON.stringify(p.items)).toString("base64"),
+        }),
+      );
+      const wirePages = records.map(
+        (f): WireKeptFacts => ({
+          pageId: f.pageId,
+          key: f.key,
+          deps: { ...f.deps },
+          facts: gzipSync(JSON.stringify(f.facts)).toString("base64"),
+          parts: [...f.parts],
+        }),
+      );
+      // #1885 review — what a batch of pages carries is bounded neither in
+      // parts (a page of many modules has many runs) nor in size: reports
+      // are packed under the report's caps, parts first and the records
+      // that name them after (one report in the usual case).
+      let report: { pages: WireKeptFacts[]; parts: WireFactsPart[]; chars: number } = {
+        pages: [],
+        parts: [],
+        chars: 0,
+      };
+      const send = async () => {
+        if (report.pages.length + report.parts.length === 0) return;
+        const { pages, parts } = report;
+        report = { pages: [], parts: [], chars: 0 };
+        await reporter.call("facts-write", { pages, parts });
+      };
+      for (const p of wireParts) {
+        const chars = p.items.length + p.digest.length;
+        if (
+          report.parts.length >= FACTS_WRITE_MAX_PARTS ||
+          report.chars + chars > FACTS_WRITE_MAX_CHARS
+        ) {
+          await send();
+        }
+        report.parts.push(p);
+        report.chars += chars;
+      }
+      for (const r of wirePages) {
+        const chars = r.facts.length + r.parts.length * 24 + JSON.stringify(r.deps).length;
+        if (
+          report.pages.length >= FACTS_WRITE_MAX_PAGES ||
+          report.chars + chars > FACTS_WRITE_MAX_CHARS
+        ) {
+          await send();
+        }
+        report.pages.push(r);
+        report.chars += chars;
+      }
+      await send();
+    },
+    bytesRead: () => bytes,
+  };
+}
+
+/** Kept facts or a part back from their wire form; a record must be an object, a part a list. */
+function parseFacts(wire: string, what: string): unknown {
+  const value: unknown = JSON.parse(gunzipSync(Buffer.from(wire, "base64")).toString("utf8"));
+  if (value === null || typeof value !== "object") {
+    throw new Error(`the kept facts of ${what} are not an object: a Caelo bug`);
+  }
+  return value;
 }
 
 /**
@@ -416,6 +524,7 @@ export async function runQualityAuditJob(
     report = await auditClaimedRun(start.run, {
       checks,
       startedAt,
+      factsStore: reportedFactsStore(watched.reporter),
       // #1886 — names for the measured text findings; the structure check
       // read the same modules already, so this is answered from its memo.
       moduleNames: async () =>

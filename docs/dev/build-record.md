@@ -65,7 +65,10 @@ it planned with) and the faces it saw change as it began
 of the run. `stage_build_state.base_run_id` stays the last Stage that ended,
 so a reader of the record that must know what is built (the audit,
 `stage_run_pages`) reads the progress row too: while one exists, the record
-holds pages of runs that did not end.
+holds pages of runs that did not end. The quality audit (#1885) takes a
+page's file, and keeps its facts, only from a row a Stage that ended wrote
+(`deploy_runs.status = 'succeeded'`); a page a building or stopped Stage
+recorded is read again from the audited build.
 
 What the plugins' per-page calls of a run read is stored as it grows
 (`stage_run_plugin_reads`, written by the admin before it answers the call
@@ -458,7 +461,13 @@ shows it.
   until then a change to data a plugin's page output read builds every page
   (international-site's head and link variants read the shared content).
   Declared page data is followed by its keys already (epic #1893).
-- The whole-site reads outside the page loop (#1882): the reference check, the
-  missing-description gate and the render fingerprint still read the site.
-- The resumable full build with a transaction per chunk (#1883) and the
-  quality checks on per-page facts (#1885).
+- The whole-site reads outside the page loop (#1882): the missing-description
+  gate and the render fingerprint still read the site; the reference check
+  keeps per-page records (#1926).
+- The readers of changed keys (`stage_page_deps.deps && …`, and the
+  reference check's `stage_reference_pages.keys && …`) read every record of
+  the target: `&&` on an array is not leakproof, so under row security the
+  GIN indexes cannot serve it (#1964). Keys stored as rows a btree serves would.
+- The quality audit follows the record since #1885: it reads the pages whose
+  file hash changed and keeps the facts of the rest
+  ([quality-checks.md](../quality-checks.md), "Per-page facts").

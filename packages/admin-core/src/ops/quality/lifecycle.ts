@@ -544,8 +544,11 @@ const claimedRunSchema = z.object({
   /** Lighthouse's pages (empty when this Stage needs no Lighthouse). */
   pages: z.array(claimedAuditPage),
   /** #727 — every published page of the staged build, homepage first:
-   *  what the findings checks read. */
-  checkPages: z.array(claimedAuditPage),
+   *  what the findings checks read. #1885: with the hash of the file the
+   *  audited Stage wrote for it, from its build record (null when the
+   *  record describes another Stage): a page whose kept facts were taken
+   *  from that file is not read again. */
+  checkPages: z.array(claimedAuditPage.extend({ outputHash: z.string().nullable() })),
   /** #1604 — the content the run's build could not render (the first of them). */
   renderFailures: z.array(renderFailureSchema),
   /** How many render failures the run recorded in all. */
@@ -597,6 +600,9 @@ async function loadClaimedRun(
 ): Promise<Result<z.infer<typeof claimedRunSchema>, QueryError>> {
   const runInfo = (await tx.execute(sql`
     SELECT t.page_url_style, r.publish_summary->>'stagingLocation' AS staging_location,
+           r.target_id::text AS target_id,
+           EXISTS (SELECT 1 FROM stage_build_state b
+                   WHERE b.target_id = r.target_id AND b.base_run_id = r.id) AS recorded,
            (SELECT 'https://' || s.staging_host FROM staging_access s
              WHERE s.id = 1 AND s.staging_host IS NOT NULL) AS staging_origin,
            t.env, t.out_dir, r.render_report
@@ -605,6 +611,8 @@ async function loadClaimedRun(
   `)) as unknown as {
     page_url_style: "directory" | "no-extension";
     staging_location: string | null;
+    target_id: string;
+    recorded: boolean;
     staging_origin: string | null;
     env: string;
     out_dir: string;
@@ -633,14 +641,26 @@ async function loadClaimedRun(
   // The staged build holds exactly the published pages of main
   // (deploy/draft-pages.ts); a page published or deleted since the build
   // shows up as a page staging does not serve / a dropped result.
+  // #1885 — each page's file as the audited Stage's build record names it,
+  // when the record is that Stage's (a newer Stage supersedes this audit;
+  // without a record of it, every page is read). #1883 — only a row a Stage
+  // that ended wrote (the build staging serves holds its file): a Stage
+  // that is building or stopped writes rows for files the audited build
+  // does not hold, and such a page is read.
   const checkPages = (await tx.execute(sql`
     SELECT p.id::text AS page_id, p.current_path,
-           (sd.not_found_page_id IS NOT NULL AND sd.not_found_page_id = p.id) AS is_not_found
+           (sd.not_found_page_id IS NOT NULL AND sd.not_found_page_id = p.id) AS is_not_found,
+           (SELECT f->>'hash' FROM jsonb_array_elements(rec.files) f
+            WHERE f->>'path' = rec.entries->>'outputPath' LIMIT 1) AS output_hash
     FROM pages p
     LEFT JOIN site_defaults sd ON sd.id = 1
+    LEFT JOIN stage_page_records rec
+      ON ${info.recorded} AND rec.target_id = ${info.target_id}::uuid
+         AND rec.page_id = p.id AND rec.built
+         AND EXISTS (SELECT 1 FROM deploy_runs d WHERE d.id = rec.run_id AND d.status = 'succeeded')
     WHERE p.status = 'published' AND p.deleted_at IS NULL AND p.chat_branch_id IS NULL
     ORDER BY (p.current_path = '/') DESC, p.current_path
-  `)) as unknown as AuditPageRow[];
+  `)) as unknown as (AuditPageRow & { output_hash: string | null })[];
   return ok({
     auditRunId: row.id,
     deployRunId: row.deploy_run_id,
@@ -651,7 +671,11 @@ async function loadClaimedRun(
     env: info.env,
     outDir: info.out_dir,
     pages: pages.map(toClaimedAuditPage),
-    checkPages: checkPages.map(toClaimedAuditPage),
+    checkPages: checkPages.map((r) => ({
+      ...toClaimedAuditPage(r),
+      // An empty hash is a file the record could not name.
+      outputHash: r.output_hash === "" ? null : r.output_hash,
+    })),
     ...renderOfRun(info.render_report),
   });
 }
