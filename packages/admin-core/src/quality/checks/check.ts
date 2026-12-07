@@ -18,6 +18,13 @@
  * sitemap.xml, robots.txt) for plugin-contributed checks. #849 adds
  * `build`, so a site check can ask whether the staged build serves a path
  * (the link check resolves every same-site URL against it).
+ *
+ * #1885 — a check never reads a page's HTML in `run`. What it needs of a
+ * page it takes in `facts`: a pure function of the page's bytes, its
+ * address and the dependencies it notes (a module's template), run once
+ * when the page is first read. The audit keeps those facts by the page's
+ * bytes, so a Stage that changed one page reads that page only, and every
+ * check still judges the whole site (checks/page-facts-pipeline.ts).
  */
 
 import type { PageLayout } from "../layout-measure.js";
@@ -80,13 +87,71 @@ export interface StagedBuild {
   text(path: string): Promise<string | null>;
 }
 
+/**
+ * #1885 — one page of the staged build as a check's `run` reads it: where
+ * it is and the facts each check took of it, never its HTML.
+ */
+export interface AuditPage {
+  readonly pageId: string;
+  /** The page's path on the site (`/`, `/about`). */
+  readonly path: string;
+  /** Its URL on the staged origin of this audit. */
+  readonly url: string;
+  /** The designated 404 page (see {@link StagedPage.notFoundPage}). */
+  readonly notFoundPage?: true;
+  /** See {@link StagedPage.redirectedTo}. */
+  readonly redirectedTo?: string;
+  /**
+   * Check id → what that check's {@link PageFactsExtractor} took of the
+   * page. Read it with `factsOf`: a check without its facts fails loudly.
+   */
+  readonly facts?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * #1885 — the facts a check takes of each page. `prepare` runs once per
+ * audit and reads what extracting needs (module templates); `extract` then
+ * runs once per page the audit reads.
+ */
+export interface PageFactsExtractor {
+  prepare(): Promise<PreparedFacts>;
+  /**
+   * Array fields of the facts whose items carry the module they sit in
+   * (`moduleId`): kept as runs of one module each, once per site by their
+   * content (page-facts-parts.ts), so the chrome's items are held once.
+   */
+  readonly shared?: readonly string[];
+}
+
+/** A {@link PageFactsExtractor} ready for one audit's pages. */
+export interface PreparedFacts {
+  /**
+   * The facts of one page, as JSON. A pure function of the page's HTML, its
+   * path and URL path, whether it is the 404 page, and the dependencies it
+   * passes to `note` (`module:<id>`): the audit keeps them by those, and a
+   * read of anything else would make a kept page's facts stale. `page.url`
+   * is on a fixed origin ({@link FACTS_ORIGIN}), never the audit's.
+   */
+  extract(page: StagedPage, note: (dependency: string) => void): unknown;
+  /** The dependency's digest now: kept facts that noted another are taken again. */
+  digest(dependency: string): string;
+}
+
+/**
+ * #1885 — the origin a page's URL has while its facts are taken. The
+ * audit's own origin differs per audit (a loopback port), so facts that
+ * resolve a link against it could not be kept; a check maps this origin
+ * to the audit's where it compares hosts.
+ */
+export const FACTS_ORIGIN = "https://staged.caelo.invalid";
+
 export interface PageCheckContext {
-  readonly page: StagedPage;
+  readonly page: AuditPage;
 }
 
 export interface SiteCheckContext {
   /** Every published page of the staged build, homepage first. */
-  readonly pages: readonly StagedPage[];
+  readonly pages: readonly AuditPage[];
   /** #849 — the staged build itself, for paths that are not pages. */
   readonly build: StagedBuild;
 }
@@ -103,6 +168,8 @@ interface CheckBase {
    * staged build needs more than a pure one.
    */
   readonly timeoutMs?: number;
+  /** #1885 — what the check takes of each page; absent: it reads no page. */
+  readonly facts?: PageFactsExtractor;
 }
 
 export interface PageCheck extends CheckBase {
@@ -146,4 +213,18 @@ export interface RenderedCheckContext {
 export interface RenderedCheck extends CheckBase {
   readonly scope: "rendered";
   run(ctx: RenderedCheckContext): readonly Finding[] | Promise<readonly Finding[]>;
+}
+
+/**
+ * #1885 — the facts check `checkId` took of `page`. Throws when there are
+ * none: a check that silently saw no page would read as "no findings".
+ */
+export function factsOf<T>(page: AuditPage, checkId: string): T {
+  const facts = page.facts?.[checkId];
+  if (facts === undefined) {
+    throw new Error(
+      `the audit holds no facts of check '${checkId}' for ${page.path}: a Caelo bug; report it with bug_report`,
+    );
+  }
+  return facts as T;
 }

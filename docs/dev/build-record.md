@@ -213,5 +213,7 @@ shows it.
   Declared page data is followed by its keys already (epic #1893).
 - The whole-site reads outside the page loop (#1882): the reference check, the
   missing-description gate and the render fingerprint still read the site.
-- The resumable full build with a transaction per chunk (#1883) and the
-  quality checks on per-page facts (#1885).
+- The resumable full build with a transaction per chunk (#1883). The
+  quality audit follows the record since #1885: it reads the pages whose
+  file hash changed and keeps the facts of the rest
+  ([quality-checks.md](../quality-checks.md), "Per-page facts").

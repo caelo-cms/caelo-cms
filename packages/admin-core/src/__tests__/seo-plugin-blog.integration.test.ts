@@ -38,6 +38,7 @@ import { SCHEMA_TYPES } from "../../../plugins/seo/src/schema/types.js";
 import { lockPluginRow } from "../locks.js";
 import { siteHostsOf } from "../quality/checks/links-analysis.js";
 import { extractPageFacts } from "../quality/checks/page-facts.js";
+import { auditPagesOf } from "../quality/checks/page-facts-pipeline.js";
 import { createStructuredDataCheck } from "../quality/checks/structured-data.js";
 import { registerAdminOps } from "../register.js";
 import { runSeoPass } from "./fixtures/seo-pass.js";
@@ -589,12 +590,16 @@ describe("#1756 the seo plugin on a blog", () => {
     // The Stage's integrity check finds nothing on these pages.
     const check = createStructuredDataCheck();
     const findings = await check.run({
-      pages: built.map((b) => ({
-        pageId: b.pageId,
-        path: `/${b.pageId}`,
-        url: `${BASE}/${b.pageId}`,
-        html: b.html,
-      })),
+      // #1885 — a check judges the facts it took of each page.
+      pages: await auditPagesOf(
+        [check],
+        built.map((b) => ({
+          pageId: b.pageId,
+          path: `/${b.pageId}`,
+          url: `${BASE}/${b.pageId}`,
+          html: b.html,
+        })),
+      ),
       build: {
         baseUrl: BASE,
         probe: async () => ({ found: true, status: 200 }),

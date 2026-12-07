@@ -107,6 +107,45 @@ describe("evaluateCheckFindings (the per-rule ratchet)", () => {
     expect([...next]).toEqual([]);
   });
 
+  describe("#1885 review — what a check that did not see every page measured", () => {
+    const Q = "00000000-0000-4000-8000-000000001885";
+    const ran = [
+      { id: "links", title: "Links", scope: "site" as const, source: { kind: "core" as const } },
+      { id: "jsonld", title: "JSON-LD", scope: "page" as const, source: { kind: "core" as const } },
+    ];
+
+    it("a check whose facts step threw measured nothing, on no page and not site-wide", () => {
+      const checks = {
+        ran,
+        pages: [
+          { pageId: P, url: "https://s.test/" },
+          { pageId: Q, url: "https://s.test/q/" },
+        ],
+        findings: [],
+        errors: [
+          // run-staged.ts: the error of a facts step names no page.
+          { checkId: "links", code: "check-failed", message: "check 'links' on /q/ failed: boom" },
+        ],
+      };
+      for (const at of [P, Q, null])
+        expect(measuredCheckIdsFor(checks, at).has("links")).toBe(false);
+      expect(measuredCheckIdsFor(checks, P).has("jsonld")).toBe(true);
+    });
+
+    it("a page not read leaves a check across pages unmeasured everywhere", () => {
+      const checks = {
+        ran,
+        pages: [{ pageId: P, url: "https://s.test/" }],
+        findings: [],
+        errors: [
+          { checkId: null, code: "page-fetch-deadline", message: "1 of 2 pages were not fetched" },
+        ],
+      };
+      expect([...measuredCheckIdsFor(checks, P)]).toEqual(["jsonld"]);
+      expect([...measuredCheckIdsFor(checks, null)]).toEqual([]);
+    });
+  });
+
   it("leaves a rule its check did not measure here alone (#1886: a browser-measured rule)", () => {
     const accepted = new Map([
       ["structure/rendered-text-differs", 2],
