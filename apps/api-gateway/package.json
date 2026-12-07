@@ -12,15 +12,15 @@
     "dev": "bun --env-file=../../.env src/dev.ts"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "^4.0.112",
-    "@ai-sdk/google": "^4.0.129",
-    "@ai-sdk/openai": "^4.0.126",
+    "@ai-sdk/anthropic": "^4.0.114",
+    "@ai-sdk/google": "^4.0.132",
+    "@ai-sdk/openai": "^4.0.129",
     "@caelo-cms/collection-index": "workspace:*",
     "@caelo-cms/models": "workspace:*",
     "@caelo-cms/plugin-host": "workspace:*",
     "@caelo-cms/query-api": "workspace:*",
     "@caelo-cms/shared": "workspace:*",
-    "ai": "^7.0.186",
+    "ai": "^7.1.0",
     "google-auth-library": "^11.3.4",
     "zod": "4.6.7"
   },
