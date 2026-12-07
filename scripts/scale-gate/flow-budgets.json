@@ -60,11 +60,7 @@
       "buffers": 46831,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.02,
-      "wholeReads": {
-        "small": ["draft_pending_entities"],
-        "large": ["draft_pending_entities"]
-      }
+      "bufferNoise": 0.02
     },
     "scheduler tick": {
       "statements": 1759,

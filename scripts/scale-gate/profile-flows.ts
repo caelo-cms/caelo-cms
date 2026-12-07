@@ -41,7 +41,7 @@ import { mintTickToken } from "../../packages/admin-core/src/scheduler/clock.ts"
 import { JOURNAL_CHANNEL } from "../../packages/shared/src/change-journal.ts";
 import type { ScaleGateFixture } from "./fixture.ts";
 import { CHANGE_CONSUMER_SLUGS } from "./plugins.ts";
-import { WHOLE_READ_MIN_ROWS, wholeReadsOf } from "./whole-reads.ts";
+import { WHOLE_READ_MIN_ROWS, type WholeIndexRead, wholeReadsOf } from "./whole-reads.ts";
 
 /** One statement of a flow, by its normalised text. */
 export interface FlowStatement {
@@ -111,6 +111,12 @@ export interface FlowCost {
    * names the ones each flow may read whole.
    */
   readonly wholeReads: readonly string[];
+  /**
+   * The indexes one scan of which read (nearly) every entry, the evidence
+   * for their tables in {@link wholeReads}: entries read, scans, and the
+   * index's entries counted before the flows (`whole-reads.ts`).
+   */
+  readonly wholeReadIndexes?: readonly WholeIndexRead[];
   /**
    * Per table read whole, the statements that name it, the most rows
    * first (five): which one read it is in their plans (`plan-scans.ts`),
@@ -249,6 +255,36 @@ async function main(): Promise<void> {
       n: string;
     }[];
     tableRows.set(t.t, Number(n[0]?.n ?? 0));
+  }
+  // Entries per index of those tables, counted once the same way: what an
+  // index "read whole" is measured against. Not `pg_class.reltuples`:
+  // VACUUM leaves that at ANALYZE's sample estimate when it skips vacuuming
+  // an index (few dead rows), and at 3,620 pages the estimate sat above the
+  // live count. A partial index holds the rows that meet its predicate.
+  const indexEntries = new Map<string, number>();
+  for (const i of (await pg`
+    SELECT n.nspname || '.' || t.relname AS t, n.nspname || '.' || c.relname AS i,
+           pg_get_expr(x.indpred, x.indrelid) AS pred
+      FROM pg_index x
+      JOIN pg_class c ON c.oid = x.indexrelid
+      JOIN pg_class t ON t.oid = x.indrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+     WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')`) as {
+    t: string;
+    i: string;
+    pred: string | null;
+  }[]) {
+    const rows = tableRows.get(i.t) ?? 0;
+    if (rows < WHOLE_READ_MIN_ROWS) continue;
+    if (i.pred === null) {
+      indexEntries.set(i.i, rows);
+      continue;
+    }
+    const [schema, name] = i.t.split(".") as [string, string];
+    const n = (await pg.unsafe(
+      `SELECT count(*)::bigint AS n FROM "${schema}"."${name}" WHERE ${i.pred}`,
+    )) as { n: string }[];
+    indexEntries.set(i.i, Number(n[0]?.n ?? 0));
   }
 
   const editor = fixture.editors[0];
@@ -523,19 +559,24 @@ async function main(): Promise<void> {
     }[];
     const seq = seqAll.slice(0, 5);
     const indexReads = (await pg`
-      SELECT s.schemaname || '.' || s.relname AS t, s.indexrelname AS i,
-             s.idx_tup_read::bigint AS n, c.reltuples::bigint AS entries
-        FROM pg_stat_user_indexes s JOIN pg_class c ON c.oid = s.indexrelid
-       WHERE s.idx_tup_read > 0`) as { t: string; i: string; n: string; entries: string }[];
-    const wholeReads = wholeReadsOf(
+      SELECT schemaname || '.' || relname AS t, schemaname || '.' || indexrelname AS i,
+             idx_tup_read::bigint AS n, idx_scan::bigint AS scans
+        FROM pg_stat_user_indexes WHERE idx_tup_read > 0`) as {
+      t: string;
+      i: string;
+      n: string;
+      scans: string;
+    }[];
+    const { tables: wholeReads, indexes: wholeReadIndexes } = wholeReadsOf(
       seqAll.map((r) => ({ table: r.t, rows: Number(r.n) })),
       tableRows,
       indexReads.map((r) => ({
         table: r.t,
         index: r.i,
         entriesRead: Number(r.n),
-        entries: Number(r.entries),
+        scans: Number(r.scans),
       })),
+      indexEntries,
     );
     const wholeReadStatements: Record<
       string,
@@ -621,6 +662,7 @@ async function main(): Promise<void> {
       execMs: Math.round(Number(t.ms ?? 0)),
       seqRows: Object.fromEntries(seq.map((s) => [s.t.replace(/^public\./, ""), Number(s.n)])),
       wholeReads,
+      ...(wholeReadIndexes.length > 0 ? { wholeReadIndexes } : {}),
       ...(wholeReads.length > 0 ? { wholeReadStatements } : {}),
       top: top.map((s) => ({
         calls: Number(s.calls),

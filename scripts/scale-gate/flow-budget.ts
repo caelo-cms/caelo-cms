@@ -351,6 +351,11 @@ function noiseOf(measured: number, floor: number): number {
  * With one pair the noise is kept from `previous`. What a flow may grow
  * with (`growth`), its `notFlat` reason and its `wholeReadsWhy` are decisions, kept from
  * `previous`; a flow new to the file starts flat.
+ *
+ * A whole read is a decision too: a table a run read whole at a size where
+ * `previous` did not list it is recorded only when the flow's
+ * `wholeReadsWhy` names it. Otherwise this throws, so a recording never
+ * lets a new whole read in silently.
  */
 export function recordFlowBudgets(
   previous: FlowBudgets | null,
@@ -401,6 +406,19 @@ export function recordFlowBudgets(
       : was?.bufferNoise;
     const wholeSmall = [...new Set(runs.flatMap((r) => r.s.wholeReads ?? []))].sort();
     const wholeLarge = [...new Set(runs.flatMap((r) => r.l.wholeReads ?? []))].sort();
+    for (const [size, tables, listed] of [
+      [pages[0], wholeSmall, was?.wholeReads?.small ?? []],
+      [pages[1], wholeLarge, was?.wholeReads?.large ?? []],
+    ] as const) {
+      const fresh = tables.filter((t) => !listed.includes(t) && !was?.wholeReadsWhy?.[t]);
+      if (fresh.length > 0) {
+        throw new Error(
+          `${name}: reads ${fresh.join(", ")} whole at ${size} pages, which the budget did not list. ` +
+            `Remove the read, or add to the flow's wholeReadsWhy in the budgets file why it may read ` +
+            `the table whole and what ends that, then record again.`,
+        );
+      }
+    }
     flows[name] = {
       statements: Math.max(...runs.map((r) => r.s.statements)),
       buffers: Math.max(...runs.map((r) => r.s.buffers)),
