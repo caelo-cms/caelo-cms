@@ -33,6 +33,7 @@ import {
   bootstrap,
   clearLinkResolveCache,
   collectContributions,
+  collectUrlAnnotations,
   MAIN_RENDER,
   type RenderScope,
   renderInvocation,
@@ -224,13 +225,9 @@ async function preview(
   previewsRunning += 1;
   return previewCalls
     .run(calls, async () => {
-      const annotated = await runPluginOperation({
-        invocation: renderInvocation(scope),
-        pluginSlug: "international-site",
-        operationName: "url_annotations",
-        args: { pageIds: [pageId] },
-      });
-      if (!annotated.ok) throw new Error(annotated.error.message);
+      // The preview composes its page's address through the URL
+      // annotations point, as compose-paths.ts does (#1880: a declared call).
+      await collectUrlAnnotations([pageId], scope);
       // The editor preview reads the declared switcher source (epic #1893).
       const sources = await resolveListSources([pageId], scope, "directory", "read");
       await resolveContentVariants([{ pageId, placements: [] }], scope);
@@ -341,12 +338,14 @@ describe("#1213 — international-site render hooks at scale", () => {
     // builds the URLs of the pages hreflang names: its lookup of them
     // (`pages.public_url_pages`) and their URL annotations in the pass (the
     // switcher's URLs are read inside the plugin's own core call, under an
-    // id of their own): 19. #1880 — the host reads each declared point's
-    // rows once per pass (the versions by page and group, the locales, the
-    // prefix setting; counted with every storage read, not only lists) and
-    // a declared call's site-wide core read once per pass: 19 again. A warm
-    // pass asks the plugin nothing. A new read in a render hook shows up here.
-    expect(smallPreview.calls.length).toBeLessThanOrEqual(19);
+    // id of their own): 19. #1880 — every point declares what it reads: the
+    // host reads a point's rows once per pass (the versions by page and
+    // group, the locales, the prefix setting; counted with every storage
+    // read, not only lists) and a declared call's site-wide core read once
+    // per pass, and the page's own address is composed through the same
+    // declared point (compose-paths.ts): 15. A warm pass asks the plugin
+    // nothing. A new read in a render hook shows up here.
+    expect(smallPreview.calls.length).toBeLessThanOrEqual(15);
     expect(smallPreview.calls).toContain("system:pages.public_url_pages");
     expect(smallPreview.calls).toContain("system:plugin_changes.check_mark");
     expect(smallPreview.calls).not.toContain("plugin:pages.list");
