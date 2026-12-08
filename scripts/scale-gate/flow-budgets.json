@@ -63,7 +63,7 @@
       "bufferNoise": 0.02
     },
     "scheduler tick": {
-      "statements": 1759,
+      "statements": 1774,
       "buffers": 6112,
       "growth": "pages",
       "perPage": {
