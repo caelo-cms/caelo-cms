@@ -134,6 +134,28 @@ describe("#1880 — render point declarations", () => {
     ).not.toThrow();
   });
 
+  it("refuses a key column that does not compare as text (a timestamp has many spellings)", () => {
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        tables: {
+          ...tables,
+          events: {
+            description: "Events by time.",
+            columns: { at: "timestamp", name: "string" },
+            direction: { adminOnly: { draft: true } },
+            indexes: [["at"]],
+          },
+        },
+        renderOwnRows: {
+          contributions: {
+            byValue: [{ table: "events", column: "at", equals: ["2026-12-08T12:00:00Z"] }],
+          },
+        },
+      }),
+    ).toThrow("a timestamp column: a render reads by text");
+  });
+
   it("refuses a byKey column in no index of its table", () => {
     expect(() =>
       manifestFromDefinition({

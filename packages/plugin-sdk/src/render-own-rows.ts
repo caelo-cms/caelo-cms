@@ -316,6 +316,25 @@ function compareTimestamps(a: unknown, b: unknown): number {
 /** An ISO timestamp with its zone, as a timestamptz column holds one. */
 const TIMESTAMP_TEXT = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}(:?\d{2})?)$/;
 
+/**
+ * Column kinds whose PostgreSQL text is the text a read names a value in
+ * (a uuid or reference once lowercased): the only kinds a render may read
+ * or follow by key (a timestamp or jsonb key has many spellings).
+ */
+export const RENDER_KEY_KINDS = /^(string|text|email|int|bool|uuid|ref:.+|enum:.+)$/;
+
+/**
+ * #1880 — a key value as a read, a recorded key and a changed row all
+ * spell it: a uuid or reference lowercase (as PostgreSQL writes it), any
+ * other key kind as its text.
+ *
+ * @param kind the column's declared kind (`tables.<table>.columns.<column>`)
+ */
+export function renderKeyText(kind: unknown, value: unknown): string {
+  const uuid = kind === "uuid" || (typeof kind === "string" && kind.startsWith("ref:"));
+  return uuid ? String(value).toLowerCase() : String(value);
+}
+
 /** A uuid's text, in either case. */
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -584,6 +603,25 @@ export function checkRenderOwnRows(
           `renderOwnRows names "${table}.${col}", which tables.${table} does not declare`,
         );
     };
+    // A column read or followed by key compares as text (the keys a page
+    // records and a changed row names are text).
+    const keyKind = (table: string, col: string, path: (string | number)[]) => {
+      const kind = col === "id" ? "uuid" : own[table]?.[col];
+      if (kind !== undefined && (typeof kind !== "string" || !RENDER_KEY_KINDS.test(kind)))
+        issueAt(
+          path,
+          `renderOwnRows reads "${table}" by ${col}, a ${typeof kind === "string" ? kind : "list"} column: a render reads by text, number, boolean, uuid, reference or enum columns only — key the rows by one of those`,
+        );
+    };
+    for (const [j, b] of (spec.byItem ?? []).entries()) {
+      keyKind(b.table, b.key, at("byItem", j));
+      if (b.group !== undefined) keyKind(b.table, b.group, at("byItem", j));
+    }
+    for (const [j, b] of (spec.byLanguage ?? []).entries())
+      keyKind(b.table, b.column, at("byLanguage", j));
+    for (const [j, b] of (spec.byValue ?? []).entries())
+      keyKind(b.table, b.column, at("byValue", j));
+    for (const [j, b] of (spec.byKey ?? []).entries()) keyKind(b.table, b.column, at("byKey", j));
     const pagePoint = RENDER_OWN_ROWS_POINTS[point] === "pages";
     // A read by key runs on every render: its column leads an index, as the
     // storage handle requires (docs/plugin-indexes.md).

@@ -33,6 +33,7 @@ import {
   type RenderRowsCover,
   renderCorePages,
   renderDistinctKey,
+  renderKeyText,
 } from "@caelo-cms/plugin-sdk";
 import { joinHeldTransaction } from "@caelo-cms/query-api";
 import { pluginTableKey, RENDER_CORE_READS, type ReadKey, readKey } from "@caelo-cms/shared";
@@ -146,10 +147,9 @@ export async function renderOwnRowsFor(
     column: string,
     values: readonly string[],
   ): Promise<ContentFeedRow[]> => {
-    // A uuid key as PostgreSQL writes it (lowercase): the rows come back so.
+    // A key as PostgreSQL writes it (a uuid lowercase): the rows come back so.
     const kind = plugin.definition.tables?.[table]?.columns?.[column];
-    const uuid = kind === "uuid" || (typeof kind === "string" && kind.startsWith("ref:"));
-    const wanted = [...new Set(uuid ? values.map((v) => v.toLowerCase()) : values)];
+    const wanted = [...new Set(values.map((v) => renderKeyText(kind, v)))];
     // A table this call or its pass read whole answers by key without a
     // read. Past one read's worth of keys (a preview composes the URL of
     // every page of the site), the table read whole costs a read per 1000
@@ -317,8 +317,7 @@ export async function renderOwnRowsFor(
   for (const v of spec.byValue ?? []) {
     if (v.equals !== undefined) {
       const kind = plugin.definition.tables?.[v.table]?.columns?.[v.column];
-      const uuid = kind === "uuid" || (typeof kind === "string" && kind.startsWith("ref:"));
-      const values = v.equals.map((e) => (uuid ? String(e).toLowerCase() : String(e)));
+      const values = v.equals.map((e) => renderKeyText(kind, e));
       const fromScan = scanned.get(v.table);
       const rows =
         fromScan !== undefined
@@ -588,8 +587,9 @@ export function listOverlayUnitReads(plugin: LoadedPlugin): ListOverlayUnitReads
   for (const v of spec.byValue ?? []) {
     keys.add(readKey.pluginReaders(pid, v.table));
     if (v.prefix !== undefined) keys.add(readKey.pluginRowPrefix(pid, v.table, v.column, v.prefix));
+    const kind = plugin.definition.tables?.[v.table]?.columns?.[v.column];
     for (const value of v.equals ?? [])
-      keys.add(readKey.pluginRow(pid, v.table, v.column, String(value)));
+      keys.add(readKey.pluginRow(pid, v.table, v.column, renderKeyText(kind, value)));
   }
   for (const c of spec.core ?? []) {
     const reach = RENDER_CORE_READS[c.operation];

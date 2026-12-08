@@ -28,7 +28,7 @@
  * and rows are core's to read.
  */
 
-import type { RenderOwnRowsSpec } from "@caelo-cms/plugin-sdk";
+import { type RenderOwnRowsSpec, renderKeyText } from "@caelo-cms/plugin-sdk";
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import {
   listAddressUnit,
@@ -108,8 +108,7 @@ function declaredTableReads(): Map<string, TableReads> {
           // A uuid or reference key as PostgreSQL writes it (lowercase), as
           // the render read and recorded it.
           const kind = plugin.definition.tables?.[v.table]?.columns?.[v.column];
-          const uuid = kind === "uuid" || (typeof kind === "string" && kind.startsWith("ref:"));
-          const values = (v.equals ?? []).map((e) => (uuid ? String(e).toLowerCase() : String(e)));
+          const values = (v.equals ?? []).map((e) => renderKeyText(kind, e));
           keyed(v.table, { column: v.column, kind: "value", values });
         }
       }
@@ -223,14 +222,8 @@ export async function renderReadChangeKeys(
     // A row gone since its change (deleted in a later transaction) names
     // the key it held then, which it no longer shows: every reader.
     if (rows.length < ids.length) out.add(readKey.pluginReaders(pid, t.table));
-    // A key column whose text is not the text a read names its values in
-    // (a timestamp, jsonb): its readers, whatever the value.
-    const decl = t.plugin.definition.tables?.[t.table]?.columns ?? {};
-    for (const k of t.keys) {
-      const kind = decl[k.column];
-      if (typeof kind === "string" && !TEXT_EQUAL_KINDS.test(kind))
-        out.add(readKey.pluginReaders(pid, t.table));
-    }
+    // Key columns compare as text (the manifest check, RENDER_KEY_KINDS):
+    // a changed row's key text is the text a read recorded.
     for (const row of rows) {
       for (const k of t.keys) {
         // A null key is the value a read named as null (the gate notes
@@ -243,12 +236,6 @@ export async function renderReadChangeKeys(
   }
   return [...out].sort();
 }
-
-/**
- * Column kinds whose PostgreSQL text is the text a read names a value in
- * (uuids and references lowercase, which the gate notes them as).
- */
-const TEXT_EQUAL_KINDS = /^(string|text|email|int|bool|uuid|ref:.*|enum:.*)$/;
 
 /** The host columns that decide whether a row is seen at all (private-storage.ts). */
 const HOST_VISIBILITY_COLUMNS: ReadonlySet<string> = new Set([
