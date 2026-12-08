@@ -295,27 +295,34 @@ export async function feedStageNeeds(
 const STORE_WRITE_ROWS = 500;
 /** A row with facts against one without: at most 100 pages' facts per write. */
 const FACTS_ROW_WEIGHT = 5;
+/**
+ * New chrome parts per store write (the op's cap). A page names at most 400
+ * parts (`chrome` before and after its body, 200 each), so one page always
+ * fits a write (Codex on #1952: 200 pages with six parts each passed it).
+ */
+export const STORE_WRITE_PARTS = 1000;
 /** Bytes of facts per store write: one statement's parameter stays small. */
 const STORE_WRITE_BYTES = 8 * 1024 * 1024;
 
 /** One page's row of a store write: its own facts, or none when the store holds them unchanged. */
-interface StoreWrite {
+export interface StoreWrite {
   readonly page: DeliveredPage;
   /** False: the store holds the page's own facts as they are; only its chrome, source and placements are written. */
   readonly facts: boolean;
 }
 
 /** One store write: the pages' rows and the parts they name that the store lacks. */
-interface StoreBatch {
+export interface StoreBatch {
   readonly rows: StoreWrite[];
   readonly parts: DeliveredChromePart[];
 }
 
 /**
  * The pages and new parts in writes of at most {@link STORE_WRITE_ROWS}
- * weighted rows and {@link STORE_WRITE_BYTES} of facts.
+ * weighted rows, {@link STORE_WRITE_PARTS} parts and {@link STORE_WRITE_BYTES}
+ * of facts. Each new part goes with the first page that names it.
  */
-function storeWrites(
+export function storeWrites(
   rows: readonly StoreWrite[],
   parts: ReadonlyMap<string, DeliveredChromePart>,
 ): StoreBatch[] {
@@ -326,7 +333,7 @@ function storeWrites(
   const placed = new Set<string>();
   for (const row of rows) {
     const p = row.page;
-    const fresh = [...p.chrome.before, ...p.chrome.after].filter(
+    const fresh = [...new Set([...p.chrome.before, ...p.chrome.after])].filter(
       (h) => parts.has(h) && !placed.has(h),
     );
     const size =
@@ -344,7 +351,9 @@ function storeWrites(
     const w = row.facts ? FACTS_ROW_WEIGHT : 1;
     if (
       batch.rows.length > 0 &&
-      (weight + w > STORE_WRITE_ROWS || bytes + size > STORE_WRITE_BYTES)
+      (weight + w > STORE_WRITE_ROWS ||
+        bytes + size > STORE_WRITE_BYTES ||
+        batch.parts.length + fresh.length > STORE_WRITE_PARTS)
     ) {
       out.push(batch);
       batch = { rows: [], parts: [] };
