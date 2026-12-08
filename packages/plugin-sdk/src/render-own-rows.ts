@@ -304,11 +304,17 @@ function canonicalJson(value: unknown): string {
 
 /**
  * Whether a filter value equals a column value as the storage query
- * compares them: objects and arrays as JSON values (jsonb equality), the
- * rest by value or by their text (a uuid, a number given as text).
+ * compares them: null as `IS NULL`, objects and arrays as JSON values
+ * (jsonb equality), the rest by value or by their text (a uuid, a number
+ * given as text).
  */
 function sameValue(filterValue: unknown, columnValue: unknown): boolean {
   if (filterValue === columnValue) return true;
+  // A null filter is `IS NULL`; a null column equals nothing else (the text
+  // "null" included).
+  const filterNull = filterValue === null || filterValue === undefined;
+  const columnNull = columnValue === null || columnValue === undefined;
+  if (filterNull || columnNull) return filterNull && columnNull;
   if (
     (filterValue !== null && typeof filterValue === "object") ||
     (columnValue !== null && typeof columnValue === "object")

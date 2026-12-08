@@ -86,9 +86,10 @@ export const RENDER_CORE_READS: Readonly<
   "lists.list": { scope: [] },
   "modules.list": { scope: [] },
   "content_instances.list": { scope: [] },
-  // Paths and pages a list entry names: each one's face (`path:` keys come
-  // with the paths the call read, from the host).
-  "pages.list": { scope: [] },
+  // Paths and pages a list entry names (whether its link has a version in a
+  // language): any page's link face. A list-resolve call answers a batch,
+  // not a page, so the paths one call read cannot be told apart per page.
+  "pages.list": { scope: [CATCH_ALL.targets] },
   // Which pages a content is placed on, and in which language: any page's
   // placements.
   "pages.list_shared_content": { scope: [CATCH_ALL.placements] },

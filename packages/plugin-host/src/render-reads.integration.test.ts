@@ -313,6 +313,51 @@ describe("#1880 — a declared render point", () => {
     }
   });
 
+  it("leaves item rows too large for one call's message to the plugin's own reads, by the call's keys", async () => {
+    // 4,100 items with a row each: about 1 MB of rows, more than a call
+    // carries (call-wire-budget.ts).
+    const items = Array.from({ length: 4100 }, () => crypto.randomUUID());
+    await asPlugin((tx) =>
+      tx.unsafe(
+        `INSERT INTO ${SCHEMA}.versions (page_id, group_id, lang, note)
+         SELECT p, gen_random_uuid(), 'xx', 'bulk' FROM unnest($1::uuid[]) AS p`,
+        [items],
+      ),
+    );
+    try {
+      const plugin = loadedPlugins.bySlug(SLUG) as LoadedPlugin;
+      const call = await renderOwnRowsFor(
+        plugin,
+        "contributions",
+        items,
+        renderInvocation(MAIN_RENDER),
+      );
+      if (!call) throw new Error("the point declares its reads");
+      expect(call.args.ownRows.versions).toBeUndefined();
+      expect(call.args.ownRows.langs).toBeDefined();
+      expect(() =>
+        call.gate.storageRead("plugin_storage.read_by_keys", {
+          table: "versions",
+          column: "page_id",
+          values: [items[0]],
+        }),
+      ).not.toThrow();
+      expect(() =>
+        call.gate.storageRead("plugin_storage.read_by_keys", {
+          table: "versions",
+          column: "page_id",
+          values: [crypto.randomUUID()],
+        }),
+      ).toThrow("by the call's keys only");
+      // Each item still records its own row and its group's.
+      expect(call.keysOf(items[1] as string)).toContain(
+        readKey.pluginRow(plugin.pluginId, "versions", "page_id", items[1] as string),
+      );
+    } finally {
+      await asPlugin((tx) => tx.unsafe(`DELETE FROM ${SCHEMA}.versions WHERE note = 'bulk'`));
+    }
+  });
+
   it("names, for a changed row, the keys of the pages that read it", async () => {
     const pid = loadedPlugins.bySlug(SLUG)?.pluginId as string;
     const table = `${SCHEMA}.versions`;

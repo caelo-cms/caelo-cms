@@ -225,6 +225,21 @@ describe("#1880 — renderRowsQuery reads the rows that came with the call", () 
     );
   });
 
+  it('tells a null column from the text "null", as IS NULL does', async () => {
+    const q = renderRowsQuery(nothing, {
+      ownRows: {
+        locales: [
+          { id: "a", code: null },
+          { id: "b", code: "null" },
+        ],
+      },
+      distinct: {},
+      ownRowsCover: { locales: [{ all: true as const }] },
+    });
+    expect((await q.list("locales", { code: null })).map((r) => r.id)).toEqual(["a"]);
+    expect((await q.list("locales", { code: "null" })).map((r) => r.id)).toEqual(["b"]);
+  });
+
   it("reads after `since` strictly, as the storage query does", async () => {
     const q = renderRowsQuery(nothing, {
       ownRows: {

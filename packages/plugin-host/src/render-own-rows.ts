@@ -37,6 +37,7 @@ import {
 import { joinHeldTransaction } from "@caelo-cms/query-api";
 import { pluginTableKey, RENDER_CORE_READS, type ReadKey, readKey } from "@caelo-cms/shared";
 import { BULK_READ_PAGE } from "./bulk-storage.js";
+import { jsonWireBytes, PLUGIN_CALL_ARGS_BYTES } from "./call-wire-budget.js";
 import { hostAdminQueryFor } from "./capabilities.js";
 import { readAllWithin } from "./content-feed/reader.js";
 import { hostInfra, type LoadedPlugin, type RenderScope, renderInvocation } from "./dispatch.js";
@@ -49,15 +50,16 @@ export interface DeclaredRenderCall {
   readonly args: RenderOwnRows;
   /** The read keys an item's answer depends on (its own rows and declared core reads). */
   readonly keysOf: (itemId: string) => ReadKey[];
-  /**
-   * The keys of what the call read for all its items alike (whole tables,
-   * fixed keys, site reads, and what it found itself): list resolve's, which
-   * asks about a language and a scope rather than pages.
-   */
-  readonly callKeys: () => ReadKey[];
   /** The gate the call's invocation carries ({@link renderGate}). */
   readonly gate: RenderGate;
 }
+
+/**
+ * Bytes the declared rows may take in a call's arguments: half of what one
+ * call carries (`PLUGIN_CALL_ARGS_BYTES`), the rest left to the call's own
+ * arguments (its page ids, records).
+ */
+const OWN_ROWS_WIRE_BYTES = Math.floor(PLUGIN_CALL_ARGS_BYTES / 2);
 
 /** Bytes one page of a whole-table read takes before it goes on. */
 const WHOLE_PAGE_BYTES = 4 * 1024 * 1024;
@@ -110,9 +112,7 @@ export async function renderOwnRowsFor(
   const cover: Record<string, RenderRowsCover[]> = {};
   const distinct: Record<string, (string | number | boolean | null)[]> = {};
   const itemKeys = new Map<string, Set<ReadKey>>(itemIds.map((id) => [id, new Set<ReadKey>()]));
-  const everyKeys = new Set<ReadKey>();
   const forEvery = (key: ReadKey) => {
-    everyKeys.add(key);
     for (const set of itemKeys.values()) set.add(key);
   };
   const forItem = (id: string, key: ReadKey) => itemKeys.get(id)?.add(key);
@@ -324,18 +324,32 @@ export async function renderOwnRowsFor(
           for (const m of membersOf.get(g) ?? []) for (const k of reach.pages(m)) forItem(id, k);
   }
 
+  // The rows keyed to the items travel with the call while they fit one
+  // call's message (a sandboxed plugin receives a call as one message,
+  // call-wire-budget.ts): past that, the plugin reads them itself, through
+  // its handle, and the gate holds those reads to the same keys.
+  const brokered = new Map<string, RenderRowsCover[]>();
+  if (jsonWireBytes({ ownRows, ownRowsCover: cover, distinct }) > OWN_ROWS_WIRE_BYTES) {
+    for (const { table } of spec.byItem ?? []) {
+      const covers = cover[table];
+      if (covers === undefined) continue;
+      brokered.set(table, covers);
+      delete ownRows[table];
+      delete cover[table];
+    }
+  }
   const gate = renderGate({
     plugin,
     point,
     spec,
     itemPages: new Set(itemIds),
     groupPages,
+    brokered,
     ...(opts.scope ? { scope: opts.scope } : {}),
   });
   return {
     args: { ownRows, distinct, ownRowsCover: cover },
     keysOf: (id) => [...new Set([...(itemKeys.get(id) ?? []), ...gate.noted])].sort(),
-    callKeys: () => [...new Set([...everyKeys, ...gate.noted])].sort(),
     gate,
   };
 }
@@ -387,24 +401,17 @@ export async function prepareRenderCall(
     declared,
     done: () => {
       if (!scope.reads || RENDER_OWN_ROWS_POINTS[point] !== "pages") return;
-      // URL annotations compose addresses, and every page shows addresses
-      // of others (alternates, breadcrumbs, related pages) besides its own.
-      // What a page's address is composed from is its face (its language);
-      // what every address is composed from (whole tables, fixed keys) every
-      // built page records alike, so a page asked about as another page's
-      // target records nothing it does not record as itself.
+      // Each item records what its answer read: a page asked about as
+      // another page's target records what it records as itself (its own
+      // address, its host among it, is composed from the same rows). The
+      // pages that show another page's address take its reads where they
+      // show it (head-composition.ts: alternates).
       const shows =
         point === "listSources"
           ? (plugin.definition.listSources ?? []).flatMap((s) => ("from" in s ? [] : [s.name]))
           : undefined;
       for (const id of itemIds)
-        scope.reads.page(
-          plugin.pluginId,
-          point,
-          id,
-          point === "urlAnnotations" ? declared.callKeys() : declared.keysOf(id),
-          shows,
-        );
+        scope.reads.page(plugin.pluginId, point, id, declared.keysOf(id), shows);
     },
   };
 }

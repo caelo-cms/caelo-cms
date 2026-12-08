@@ -30,6 +30,7 @@ import {
   type RenderCorePages,
   type RenderOwnRowsPoint,
   type RenderOwnRowsSpec,
+  type RenderRowsCover,
   renderCorePages,
 } from "@caelo-cms/plugin-sdk";
 import { listAddressUnit, RENDER_CORE_READS, type ReadKey, readKey } from "@caelo-cms/shared";
@@ -100,6 +101,11 @@ export function renderGate(args: {
   readonly spec: RenderOwnRowsSpec;
   readonly itemPages: ReadonlySet<string>;
   readonly groupPages: ReadonlySet<string>;
+  /**
+   * Tables whose rows keyed to the items did not travel with the call (too
+   * large for one message): the plugin reads them itself, by these keys only.
+   */
+  readonly brokered?: ReadonlyMap<string, readonly RenderRowsCover[]>;
   readonly scope?: {
     readonly listIds: readonly string[];
     readonly contentInstanceIds: readonly string[];
@@ -138,6 +144,34 @@ export function renderGate(args: {
         throw new Error(
           `${where}: reads no visitor table ("${table}"): visitors write it where the Stage cannot follow it — show visitor data through a declared source over a collected table (docs/plugin-page-data.md)`,
         );
+      const sent = args.brokered?.get(table);
+      if (sent !== undefined) {
+        // A read of the item rows that stayed behind: by values of a key
+        // column, each one of the call's keys.
+        const keyed = [...new Set(sent.flatMap((c) => ("column" in c ? [c.column] : [])))].some(
+          (column) => {
+            const values = restricted(opName, input, column);
+            return (
+              values !== null &&
+              values.every((v) =>
+                sent.some(
+                  (c) =>
+                    "values" in c &&
+                    c.column === column &&
+                    c.values.some((x) => String(x) === String(v)),
+                ),
+              )
+            );
+          },
+        );
+        if (!keyed)
+          throw new Error(
+            `${where}: reads its ${table} rows by the call's keys only (${sent
+              .map((c) => ("column" in c ? c.column : "all"))
+              .join(", ")}) — the rows renderOwnRows.${point}.byItem declares`,
+          );
+        return;
+      }
       const declared = byKey.get(table);
       if (declared === undefined)
         throw new Error(
