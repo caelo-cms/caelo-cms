@@ -75,12 +75,15 @@ export {
 export { makePluginContext } from "./capabilities.js";
 // #1267 — plugins follow the change journal (since #1843 through the content feed's draft subscriptions).
 export {
+  CHANGE_CONSUMER_HOLD_MAX_MS,
   type ChangeConsumersHandle,
   drainChangeConsumers,
+  drainChangeConsumersNow,
   drainChangeConsumersOnTick,
   ensureChangeConsumers,
   resumeDueChangeConsumers,
   startChangeConsumers,
+  withChangeConsumersHeld,
 } from "./change-consumer-loop.js";
 export {
   changeConsumerName,

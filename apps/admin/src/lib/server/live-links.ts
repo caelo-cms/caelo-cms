@@ -17,9 +17,8 @@
 
 import { describeError } from "@caelo-cms/admin-core";
 import { MAIN_RENDER, resolvePublicPageUrls } from "@caelo-cms/plugin-host";
-import { execute } from "@caelo-cms/query-api";
-import type { PageUrlStyle } from "@caelo-cms/shared";
-import { getQueryContext } from "./query.js";
+import type { QueryError } from "@caelo-cms/query-api";
+import type { PageUrlStyle, Result } from "@caelo-cms/shared";
 
 /** What the Publish live menu shows. */
 export interface LiveLinks {
@@ -63,18 +62,22 @@ export function livePageAvailability(
   return { live: true };
 }
 
-/** Loads the live links for the shown page (`mainPage` as main has it). */
-export async function loadLiveLinks(
-  ctx: App.Locals["ctx"],
+/**
+ * "View live" for the shown page, from the reads `editor.read_parts` made
+ * (#1853: the site's SEO defaults and the deploy targets, read in the
+ * editor's one streamed transaction): the site's address, and the page's
+ * live address when live carries it.
+ */
+export async function liveLinksFrom(
+  siteSeoR: Result<unknown, QueryError>,
+  targetsR: Result<unknown, QueryError>,
   mainPage: MainPage | null,
   productionMatchesStaging: boolean | null,
 ): Promise<LiveLinks> {
-  const { adapter, registry } = getQueryContext();
-  const seoR = await execute(registry, adapter, ctx, "site_defaults.get_seo", {});
-  if (!seoR.ok) {
-    return { error: describeError(seoR.error), siteUrl: null, pageUrl: null, pageNote: null };
+  if (!siteSeoR.ok) {
+    return { error: describeError(siteSeoR.error), siteUrl: null, pageUrl: null, pageNote: null };
   }
-  const siteUrl = (seoR.value as { siteBaseUrl: string | null }).siteBaseUrl;
+  const siteUrl = (siteSeoR.value as { siteBaseUrl: string | null }).siteBaseUrl;
   if (siteUrl === null) return { error: null, siteUrl: null, pageUrl: null, pageNote: null };
 
   const availability = livePageAvailability(mainPage, productionMatchesStaging);
@@ -83,7 +86,6 @@ export async function loadLiveLinks(
     return { error: null, siteUrl, pageUrl: null, pageNote: note };
   }
 
-  const targetsR = await execute(registry, adapter, ctx, "deploy.list_targets", {});
   if (!targetsR.ok) {
     return { error: describeError(targetsR.error), siteUrl, pageUrl: null, pageNote: null };
   }
@@ -98,7 +100,6 @@ export async function loadLiveLinks(
       pageNote: null,
     };
   }
-  // The page's own address, not a canonical override pointing elsewhere.
   return settleLiveUrl(siteUrl, async () => {
     const urls = await resolvePublicPageUrls(
       [

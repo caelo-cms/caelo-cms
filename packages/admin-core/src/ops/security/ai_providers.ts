@@ -346,6 +346,7 @@ export async function isMcpOnly(tx: TransactionRunner): Promise<boolean> {
 
 export const getInstallAiModeOp = defineOperation({
   name: "ai_providers.get_mode",
+  readOnly: true,
   readScope: "request",
   // Open read: the first-run gate (+layout.server.ts) calls this on every
   // navigation, and Live Edit and Settings follow what it says.

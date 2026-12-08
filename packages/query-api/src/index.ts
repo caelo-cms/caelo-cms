@@ -82,6 +82,7 @@ export {
   uuidArray,
 } from "./change-journal.js";
 export { assertChatOpenForWrite } from "./chat-write-guard.js";
+export { callWithin } from "./composed-read.js";
 export {
   classifyDatabaseTrouble,
   type DatabaseTrouble,

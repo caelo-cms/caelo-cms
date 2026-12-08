@@ -12,9 +12,8 @@
  * from another field) with where it comes from.
  */
 
-import { execute } from "@caelo-cms/query-api";
-import type { ExecutionContext, SeoValueOrigin, ShareImageSource } from "@caelo-cms/shared";
-import { getQueryContext } from "./query.js";
+import type { QueryError } from "@caelo-cms/query-api";
+import type { Result, SeoValueOrigin, ShareImageSource } from "@caelo-cms/shared";
 
 /** A head value and where it comes from (`resolvePageSeoHead`). */
 export interface SeoInfoValue {
@@ -66,32 +65,27 @@ interface ResolvedHead {
 }
 
 /**
- * Load the SEO info of a page in the chat's view.
+ * The shown page's SEO in the chat's view, from the reads
+ * `editor.read_parts` made (#1853): `pages_seo.get` and
+ * `pages_seo.share_images` of the page.
  *
- * @param draft the page as the chat's draft has it (title included)
- * @param mainTitle the page's title on main; null when main has no such
- *   page (it was created in the draft)
+ * @param mainTitle main's title of the page; null when the draft created it.
  */
-export async function loadPageSeoInfo(
-  ctx: ExecutionContext,
+export function pageSeoInfoFrom(
+  seoR: Result<unknown, QueryError>,
+  images: Result<unknown, QueryError>,
   draft: { readonly id: string; readonly title: string },
   mainTitle: string | null,
-): Promise<PageSeoInfo | { readonly error: string }> {
-  const { adapter, registry } = getQueryContext();
-  const r = await execute(registry, adapter, ctx, "pages_seo.get", { pageId: draft.id });
-  if (!r.ok) {
-    // Loud, but never the whole editor: the info shows the failure instead.
-    console.error("[edit] page SEO read failed", { pageId: draft.id, error: r.error });
+): PageSeoInfo | { readonly error: string } {
+  if (!seoR.ok) {
+    console.error("[edit] page SEO read failed", { pageId: draft.id, error: seoR.error });
     return { error: "This page's SEO could not be read — reload the editor to try again." };
   }
-  const { seo, resolved } = r.value as { seo: SeoRow | null; resolved: ResolvedHead | null };
+  const { seo, resolved } = seoR.value as { seo: SeoRow | null; resolved: ResolvedHead | null };
   if (resolved === null) {
     console.error("[edit] page SEO has no resolved head", { pageId: draft.id });
     return { error: "This page's SEO could not be read — reload the editor to try again." };
   }
-  const images = await execute(registry, adapter, ctx, "pages_seo.share_images", {
-    pageIds: [draft.id],
-  });
   if (!images.ok) {
     console.error("[edit] page share image read failed", {
       pageId: draft.id,

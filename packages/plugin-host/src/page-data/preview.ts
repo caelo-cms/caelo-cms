@@ -69,6 +69,8 @@ export function registerPageDataOps(registry: OperationRegistry): void {
   registry.register(
     defineOperation({
       name: PAGE_DATA_PREVIEW_OP,
+      // #1853 — reads only (the declared sources, page paths, the branch's deletes).
+      readOnly: true,
       readScope: "request",
       // Why human-only: the plugin host's own read for a preview render
       // (system actor); people and the AI see page data through the preview.
