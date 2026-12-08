@@ -430,6 +430,9 @@ function addressKeysOf(id: string): ReadKey[] {
     for (const b of spec?.byItem ?? []) {
       out.push(readKey.pluginRow(lp.pluginId, b.table, b.key, id));
       out.push(readKey.pluginReaders(lp.pluginId, b.table));
+      // Read with the page's group: another row of it could hold its host,
+      // and which group it is is not known here: the whole table.
+      if (b.group !== undefined) out.push(pluginTableKey(lp.pluginId, b.table));
     }
     // What it finds itself or reads by language could hold any page's host:
     // the whole table. (Whole tables and fixed keys every page records as it

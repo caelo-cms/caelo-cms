@@ -104,8 +104,14 @@ function declaredTableReads(): Map<string, TableReads> {
       for (const v of spec.byValue ?? []) {
         if (v.prefix !== undefined)
           keyed(v.table, { column: v.column, kind: "prefix", prefix: v.prefix });
-        else
-          keyed(v.table, { column: v.column, kind: "value", values: (v.equals ?? []).map(String) });
+        else {
+          // A uuid or reference key as PostgreSQL writes it (lowercase), as
+          // the render read and recorded it.
+          const kind = plugin.definition.tables?.[v.table]?.columns?.[v.column];
+          const uuid = kind === "uuid" || (typeof kind === "string" && kind.startsWith("ref:"));
+          const values = (v.equals ?? []).map((e) => (uuid ? String(e).toLowerCase() : String(e)));
+          keyed(v.table, { column: v.column, kind: "value", values });
+        }
       }
       for (const b of spec.byKey ?? [])
         keyed(b.table, { column: b.column, kind: b.as === "address" ? "address" : "key" });
