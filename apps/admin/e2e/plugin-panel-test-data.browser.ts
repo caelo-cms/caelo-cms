@@ -176,12 +176,19 @@ test("staging rows read as test data, and the filter tells live from test", asyn
 });
 
 test.afterAll(async ({ browser }) => {
-  // Disabled again so later specs do not see its nav entry.
+  // Disabled again so later specs do not see its nav entry, and so the
+  // visitor sites, which release the plugin registry after `main`, do not
+  // publish it to their gateway. The confirm dialog closes before the form
+  // posts: wait for the answer, or closing the page cuts the request off
+  // and the plugin stays active.
   const page = await browser.newPage();
   await login(page);
   await page.goto("/settings/plugins");
   const row = page.getByRole("row").filter({ hasText: SLUG });
   await row.getByRole("button", { name: "Disable", exact: true }).click();
   await acceptConfirm(page);
+  await expect(
+    page.getByRole("main").getByText(`Disabled ${SLUG}.`, { exact: true }),
+  ).toBeVisible();
   await page.close();
 });
