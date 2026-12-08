@@ -70,6 +70,28 @@ describe("#1880 — render point declarations", () => {
     ).toThrow("renderOwnRows.shareImages names a render point the plugin does not answer");
   });
 
+  it("refuses a fixed key of a column no index leads, unless the table is read whole", () => {
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: {
+          contributions: { byValue: [{ table: "locales", column: "code", equals: ["en"] }] },
+        },
+      }),
+    ).toThrow("by code, which leads no index of it");
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: {
+          contributions: {
+            tables: ["locales"],
+            byValue: [{ table: "locales", column: "code", equals: ["en"] }],
+          },
+        },
+      }),
+    ).not.toThrow();
+  });
+
   it("refuses byLanguage on a point Caelo does not ask with the pages' languages", () => {
     expect(() =>
       manifestFromDefinition({

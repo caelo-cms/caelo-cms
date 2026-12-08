@@ -575,8 +575,17 @@ export function checkRenderOwnRows(
           `renderOwnRows.${point}: byLanguage is read for contentVariants only, the point Caelo asks with each page's language — key the rows to the page (byItem) or read the table whole (tables) here`,
         );
     }
-    for (const [j, b] of (spec.byValue ?? []).entries())
+    // A fixed key is read by its column's index, unless the table is read
+    // whole or scanned for a key prefix anyway (then it is answered from those rows).
+    const scannedTables = new Set([
+      ...(spec.tables ?? []),
+      ...(spec.byValue ?? []).flatMap((v) => (v.prefix !== undefined ? [v.table] : [])),
+    ]);
+    for (const [j, b] of (spec.byValue ?? []).entries()) {
       column(b.table, b.column, at("byValue", j));
+      if (b.equals !== undefined && !scannedTables.has(b.table))
+        leads(b.table, b.column, at("byValue", j));
+    }
     for (const [j, t] of (spec.tables ?? []).entries()) column(t, "id", at("tables", j));
     for (const [j, d] of (spec.distinct ?? []).entries()) {
       column(d.table, d.column, at("distinct", j));
