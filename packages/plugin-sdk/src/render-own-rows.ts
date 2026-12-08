@@ -340,14 +340,25 @@ export function renderColumnKind(
 
 /**
  * #1880 — a key value as a read, a recorded key and a changed row all
- * spell it: a uuid or reference lowercase (as PostgreSQL writes it), any
+ * spell it, as PostgreSQL writes the column's text: a uuid or reference
+ * lowercase, an integer without padding, a boolean `true`/`false`, any
  * other key kind as its text.
  *
  * @param kind the column's declared kind (`tables.<table>.columns.<column>`)
  */
 export function renderKeyText(kind: unknown, value: unknown): string {
-  const uuid = kind === "uuid" || (typeof kind === "string" && kind.startsWith("ref:"));
-  return uuid ? String(value).toLowerCase() : String(value);
+  const text = String(value);
+  if (kind === "uuid" || (typeof kind === "string" && kind.startsWith("ref:")))
+    return text.toLowerCase();
+  // An integer or a boolean as its column's text writes it ("01" is 1,
+  // "t" is true), whatever spelling the read used.
+  if (kind === "int" && /^\s*[+-]?\d+\s*$/.test(text)) return BigInt(text.trim()).toString();
+  if (kind === "bool") {
+    const b = text.trim().toLowerCase();
+    if (["t", "true", "y", "yes", "on", "1"].includes(b)) return "true";
+    if (["f", "false", "n", "no", "off", "0"].includes(b)) return "false";
+  }
+  return text;
 }
 
 /** A uuid's text, in either case. */

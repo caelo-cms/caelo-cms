@@ -175,6 +175,10 @@ describe("#1880 — render point declarations", () => {
   it("spells an id key as a uuid (lowercase), the host's own column", () => {
     expect(renderKeyText(renderColumnKind({}, "id"), "ABC-DEF")).toBe("abc-def");
     expect(renderColumnKind({}, "created_at")).toBe("timestamp");
+    // An integer or a boolean key as its column's text writes it.
+    expect(renderKeyText("int", "01")).toBe("1");
+    expect(renderKeyText("bool", "t")).toBe("true");
+    expect(renderKeyText("string", "01")).toBe("01");
   });
 
   it("refuses a byKey column in no index of its table", () => {

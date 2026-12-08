@@ -159,6 +159,7 @@ export function renderGate(args: {
         const keyed = [...new Set(sent.flatMap((c) => ("column" in c ? [c.column] : [])))].some(
           (column) => {
             const values = restricted(opName, input, column);
+            const kind = renderColumnKind(plugin.definition.tables?.[table]?.columns, column);
             return (
               values !== null &&
               values.every((v) =>
@@ -166,19 +167,20 @@ export function renderGate(args: {
                   (c) =>
                     "values" in c &&
                     c.column === column &&
-                    c.values.some((x) => String(x) === String(v)),
+                    c.values.some((x) => renderKeyText(kind, x) === renderKeyText(kind, v)),
                 ),
               )
             );
           },
         );
-        if (!keyed)
+        // Not by the call's keys: a read its byKey declaration allows still is.
+        if (!keyed && !byKey.has(table))
           throw new Error(
             `${where}: reads its ${table} rows by the call's keys only (${sent
               .map((c) => ("column" in c ? c.column : "all"))
               .join(", ")}) — the rows renderOwnRows.${point}.byItem declares`,
           );
-        return;
+        if (keyed) return;
       }
       const declared = byKey.get(table);
       if (declared === undefined)

@@ -144,4 +144,40 @@ describe("#1880 — list resolve's core reads stay inside its scope", () => {
       "pluginRow:p1/hosts/page_id=abcdef00-0000-4000-8000-000000000001",
     );
   });
+
+  it("lets a read its byKey declaration allows through when the item rows stayed behind", () => {
+    const g = renderGate({
+      plugin: { slug: "langs", pluginId: "p1", definition: {} } as unknown as LoadedPlugin,
+      point: "contributions",
+      spec: {
+        byItem: [{ table: "notes", key: "page_id" }],
+        byKey: [{ table: "notes", column: "id" }],
+      },
+      itemPages: new Set(["page-1"]),
+      groupPages: new Set(["page-1"]),
+      brokered: new Map([["notes", [{ column: "page_id", values: ["page-1"] }]]]),
+    });
+    expect(() =>
+      g.storageRead("plugin_storage.read_by_keys", {
+        table: "notes",
+        column: "page_id",
+        values: ["page-1"],
+      }),
+    ).not.toThrow();
+    expect(() =>
+      g.storageRead("plugin_storage.read_by_keys", {
+        table: "notes",
+        column: "id",
+        values: ["n-1"],
+      }),
+    ).not.toThrow();
+    expect([...g.noted]).toContain("pluginRow:p1/notes/id=n-1");
+    expect(() =>
+      g.storageRead("plugin_storage.read_by_keys", {
+        table: "notes",
+        column: "page_id",
+        values: ["page-2"],
+      }),
+    ).toThrow();
+  });
 });
