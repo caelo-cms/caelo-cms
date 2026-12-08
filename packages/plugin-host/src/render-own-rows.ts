@@ -31,6 +31,7 @@ import {
   type RenderOwnRows,
   type RenderOwnRowsPoint,
   type RenderRowsCover,
+  renderColumnKind,
   renderCorePages,
   renderDistinctKey,
   renderKeyText,
@@ -148,7 +149,7 @@ export async function renderOwnRowsFor(
     values: readonly string[],
   ): Promise<ContentFeedRow[]> => {
     // A key as PostgreSQL writes it (a uuid lowercase): the rows come back so.
-    const kind = plugin.definition.tables?.[table]?.columns?.[column];
+    const kind = renderColumnKind(plugin.definition.tables?.[table]?.columns, column);
     const wanted = [...new Set(values.map((v) => renderKeyText(kind, v)))];
     // A table this call or its pass read whole answers by key without a
     // read. Past one read's worth of keys (a preview composes the URL of
@@ -230,7 +231,7 @@ export async function renderOwnRowsFor(
       decls.some((v) => {
         const x = r[v.column];
         if (typeof x !== "string" && typeof x !== "number" && typeof x !== "boolean") return false;
-        const kind = plugin.definition.tables?.[table]?.columns?.[v.column];
+        const kind = renderColumnKind(plugin.definition.tables?.[table]?.columns, v.column);
         return v.prefix !== undefined
           ? String(x).startsWith(v.prefix)
           : (v.equals ?? []).some((e) => renderKeyText(kind, e) === renderKeyText(kind, x));
@@ -317,7 +318,7 @@ export async function renderOwnRowsFor(
   // Rows of fixed keys.
   for (const v of spec.byValue ?? []) {
     if (v.equals !== undefined) {
-      const kind = plugin.definition.tables?.[v.table]?.columns?.[v.column];
+      const kind = renderColumnKind(plugin.definition.tables?.[v.table]?.columns, v.column);
       const values = v.equals.map((e) => renderKeyText(kind, e));
       const fromScan = scanned.get(v.table);
       const rows =
@@ -588,7 +589,7 @@ export function listOverlayUnitReads(plugin: LoadedPlugin): ListOverlayUnitReads
   for (const v of spec.byValue ?? []) {
     keys.add(readKey.pluginReaders(pid, v.table));
     if (v.prefix !== undefined) keys.add(readKey.pluginRowPrefix(pid, v.table, v.column, v.prefix));
-    const kind = plugin.definition.tables?.[v.table]?.columns?.[v.column];
+    const kind = renderColumnKind(plugin.definition.tables?.[v.table]?.columns, v.column);
     for (const value of v.equals ?? [])
       keys.add(readKey.pluginRow(pid, v.table, v.column, renderKeyText(kind, value)));
   }

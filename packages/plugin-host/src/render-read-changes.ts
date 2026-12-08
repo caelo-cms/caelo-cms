@@ -28,7 +28,7 @@
  * and rows are core's to read.
  */
 
-import { type RenderOwnRowsSpec, renderKeyText } from "@caelo-cms/plugin-sdk";
+import { type RenderOwnRowsSpec, renderColumnKind, renderKeyText } from "@caelo-cms/plugin-sdk";
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import {
   listAddressUnit,
@@ -107,7 +107,7 @@ function declaredTableReads(): Map<string, TableReads> {
         else {
           // A uuid or reference key as PostgreSQL writes it (lowercase), as
           // the render read and recorded it.
-          const kind = plugin.definition.tables?.[v.table]?.columns?.[v.column];
+          const kind = renderColumnKind(plugin.definition.tables?.[v.table]?.columns, v.column);
           const values = (v.equals ?? []).map((e) => renderKeyText(kind, e));
           keyed(v.table, { column: v.column, kind: "value", values });
         }

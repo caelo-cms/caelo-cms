@@ -7,7 +7,12 @@
 
 import { describe, expect, it } from "bun:test";
 import { manifestFromDefinition, type PluginAdminQuery, type PluginTables } from "./index.js";
-import { renderDistinctKey, renderRowsQuery } from "./render-own-rows.js";
+import {
+  renderColumnKind,
+  renderDistinctKey,
+  renderKeyText,
+  renderRowsQuery,
+} from "./render-own-rows.js";
 
 const tables = {
   page_variants: {
@@ -154,6 +159,22 @@ describe("#1880 — render point declarations", () => {
         },
       }),
     ).toThrow("a timestamp column: a render reads by text");
+  });
+
+  it("refuses a distinct read of a jsonb column, which has no values to list", () => {
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: {
+          contributions: { distinct: [{ table: "settings", column: "value" }] },
+        },
+      }),
+    ).toThrow("a jsonb column, which has none to list");
+  });
+
+  it("spells an id key as a uuid (lowercase), the host's own column", () => {
+    expect(renderKeyText(renderColumnKind({}, "id"), "ABC-DEF")).toBe("abc-def");
+    expect(renderColumnKind({}, "created_at")).toBe("timestamp");
   });
 
   it("refuses a byKey column in no index of its table", () => {

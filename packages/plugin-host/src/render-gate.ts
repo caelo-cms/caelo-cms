@@ -31,6 +31,7 @@ import {
   type RenderOwnRowsPoint,
   type RenderOwnRowsSpec,
   type RenderRowsCover,
+  renderColumnKind,
   renderCorePages,
   renderKeyText,
 } from "@caelo-cms/plugin-sdk";
@@ -190,7 +191,7 @@ export function renderGate(args: {
         noted.add(readKey.pluginReaders(pid, table));
         // A uuid compares as PostgreSQL writes it (lowercase), whatever case
         // the read named it in: the key a changed row names is its text.
-        const kind = plugin.definition.tables?.[table]?.columns?.[d.column];
+        const kind = renderColumnKind(plugin.definition.tables?.[table]?.columns, d.column);
         for (const v of values) {
           const value = renderKeyText(kind, v);
           const unit = d.address ? listAddressUnit(value) : null;

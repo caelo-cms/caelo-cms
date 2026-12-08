@@ -370,6 +370,17 @@ export async function prepareStructuredDataPass(args: {
         const outcome = await args.media.publishOgImage(id);
         mediaUrls.set(id, outcome.kind === "published" ? `${base}/${outcome.path}` : null);
       }
+      // #1880 — the pages a plugin's answer names beyond what the page's own
+      // record named: their entry and address keys count for the page too.
+      const answerNamed = collected?.named ?? new Map<string, string[]>();
+      const answerAddress = await args.plugins.addressKeysOf([
+        ...new Set([...answerNamed.values()].flat()),
+      ]);
+      for (const [pageId, named] of answerNamed) {
+        const reads = readsOf.get(pageId);
+        if (reads === undefined) continue;
+        for (const id of named) reads.push(readKey.entry(id), ...(answerAddress[id] ?? []));
+      }
       const refused = new Map<string, string[]>();
       for (const source of [collected?.refused, sitemap?.refused]) {
         for (const [pageId, markers] of source ?? []) {

@@ -324,6 +324,21 @@ const TIMESTAMP_TEXT = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-
 export const RENDER_KEY_KINDS = /^(string|text|email|int|bool|uuid|ref:.+|enum:.+)$/;
 
 /**
+ * #1880 — a column's kind as the host stores it: the host's own `id` is a
+ * uuid and `created_at` a timestamp on every table; the rest as declared.
+ *
+ * @param columns the table's declared columns (`tables.<table>.columns`)
+ */
+export function renderColumnKind(
+  columns: Readonly<Record<string, unknown>> | undefined,
+  column: string,
+): unknown {
+  if (column === "id") return "uuid";
+  if (column === "created_at") return "timestamp";
+  return columns?.[column];
+}
+
+/**
  * #1880 — a key value as a read, a recorded key and a changed row all
  * spell it: a uuid or reference lowercase (as PostgreSQL writes it), any
  * other key kind as its text.
@@ -606,7 +621,7 @@ export function checkRenderOwnRows(
     // A column read or followed by key compares as text (the keys a page
     // records and a changed row names are text).
     const keyKind = (table: string, col: string, path: (string | number)[]) => {
-      const kind = col === "id" ? "uuid" : own[table]?.[col];
+      const kind = renderColumnKind(own[table], col);
       if (kind !== undefined && (typeof kind !== "string" || !RENDER_KEY_KINDS.test(kind)))
         issueAt(
           path,
@@ -670,6 +685,16 @@ export function checkRenderOwnRows(
     for (const [j, t] of (spec.tables ?? []).entries()) column(t, "id", at("tables", j));
     for (const [j, d] of (spec.distinct ?? []).entries()) {
       column(d.table, d.column, at("distinct", j));
+      // The storage handle lists distinct values of scalar columns only.
+      const distinctKind = renderColumnKind(own[d.table], d.column);
+      if (
+        distinctKind !== undefined &&
+        (typeof distinctKind !== "string" || distinctKind === "jsonb")
+      )
+        issueAt(
+          at("distinct", j),
+          `renderOwnRows reads the distinct values of "${d.table}.${d.column}", a ${typeof distinctKind === "string" ? distinctKind : "list"} column, which has none to list — read a scalar column`,
+        );
       const where = Object.keys(d.where ?? {});
       for (const c of where) column(d.table, c, at("distinct", j, "where"));
       // A filtered distinct read is driven by an index one of its filter
