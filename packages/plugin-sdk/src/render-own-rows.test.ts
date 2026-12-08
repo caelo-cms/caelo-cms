@@ -70,6 +70,17 @@ describe("#1880 — render point declarations", () => {
     ).toThrow("renderOwnRows.shareImages names a render point the plugin does not answer");
   });
 
+  it("refuses byLanguage on a point Caelo does not ask with the pages' languages", () => {
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: {
+          contributions: { byLanguage: [{ table: "page_variants", column: "locale_code" }] },
+        },
+      }),
+    ).toThrow("byLanguage is read for contentVariants only");
+  });
+
   it("refuses an undeclared table or column", () => {
     expect(() =>
       manifestFromDefinition({
@@ -159,6 +170,25 @@ describe("#1880 — renderRowsQuery reads the rows that came with the call", () 
     ).toEqual(["2", "1"]);
     expect(await q.list("locales", { limit: 500 })).toEqual(rows.locales);
     expect(await q.list("settings", { key: "share:de" })).toEqual(rows.settings);
+  });
+
+  it("orders as the database does: numbers by value, null last ascending and first descending", async () => {
+    const scored = {
+      ownRows: {
+        locales: [
+          { id: "a", code: "en", rank: 10 },
+          { id: "b", code: "de", rank: 2 },
+          { id: "c", code: "fr", rank: null },
+        ],
+      },
+      distinct: {},
+      ownRowsCover: { locales: [{ all: true as const }] },
+    };
+    const q = renderRowsQuery(nothing, scored);
+    const ids = async (orderDir: "asc" | "desc") =>
+      (await q.list("locales", { orderBy: "rank", orderDir })).map((r) => r.id);
+    expect(await ids("asc")).toEqual(["b", "a", "c"]);
+    expect(await ids("desc")).toEqual(["c", "a", "b"]);
   });
 
   it("refuses a read the rows cannot answer in full, never answering with fewer rows", async () => {

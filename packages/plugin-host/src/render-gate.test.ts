@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * #1880 — the render gate's core reads of list resolve stay inside the
+ * call's scope, each operation by the ids its input names.
+ */
+
+import { describe, expect, it } from "bun:test";
+import type { LoadedPlugin } from "./dispatch.js";
+import { renderGate } from "./render-gate.js";
+
+const gate = () =>
+  renderGate({
+    plugin: { slug: "langs", pluginId: "p1" } as LoadedPlugin,
+    point: "listResolve",
+    spec: {
+      core: [
+        { operation: "lists.list", pages: "scope" },
+        { operation: "content_instances.list", pages: "scope" },
+        { operation: "pages.list_shared_content", pages: "scope" },
+      ],
+    },
+    itemPages: new Set(),
+    groupPages: new Set(),
+    scope: { listIds: ["list-1"], contentInstanceIds: ["ci-1"], pageIds: ["page-1"] },
+  });
+
+describe("#1880 — list resolve's core reads stay inside its scope", () => {
+  it("takes the lists of the scope in lists.list and its contents in content_instances.list", () => {
+    const g = gate();
+    expect(() => g.coreRead("lists.list", { ids: ["list-1"] })).not.toThrow();
+    expect(() => g.coreRead("content_instances.list", { ids: ["ci-1"] })).not.toThrow();
+    expect(() => g.coreRead("lists.list", { ids: ["ci-1"] })).toThrow(
+      "the lists of the call's scope",
+    );
+    expect(() => g.coreRead("content_instances.list", { ids: ["list-1"] })).toThrow(
+      "the contents of the call's scope",
+    );
+  });
+
+  it("holds every page-naming input of pages.list_shared_content to the scope's pages", () => {
+    const g = gate();
+    expect(() =>
+      g.coreRead("pages.list_shared_content", { listInstanceIds: ["ci-1"] }),
+    ).not.toThrow();
+    for (const input of [{ listPageIds: ["page-2"] }, { onPageIds: ["page-2"] }])
+      expect(() => g.coreRead("pages.list_shared_content", input)).toThrow(
+        "the pages of the call's scope",
+      );
+  });
+});

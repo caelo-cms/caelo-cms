@@ -156,7 +156,7 @@ export function renderReadLines(value: unknown): string[] {
       byLanguage?: { table: string; column: string }[];
       byValue?: { table: string; column: string; equals?: unknown[]; prefix?: string }[];
       tables?: string[];
-      distinct?: { table: string; column: string }[];
+      distinct?: { table: string; column: string; where?: Record<string, unknown> }[];
       byKey?: { table: string; column: string; as?: string }[];
       columns?: Record<string, string[]>;
       core?: { operation: string; pages?: string }[];
@@ -177,8 +177,15 @@ export function renderReadLines(value: unknown): string[] {
         `${name}: its ${v.table} rows whose ${v.column} ${v.prefix !== undefined ? `starts with "${v.prefix}"` : `is ${(v.equals ?? []).map((e) => JSON.stringify(e)).join(" or ")}`}${cols(v.table)}`,
       );
     for (const t of spec.tables ?? []) lines.push(`${name}: its whole ${t} table${cols(t)}`);
-    for (const d of spec.distinct ?? [])
-      lines.push(`${name}: the values of ${d.table}.${d.column} in use`);
+    // The predicate is part of what is read: a release that drops it reads more.
+    for (const d of spec.distinct ?? []) {
+      const where = Object.entries(d.where ?? {})
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k} = ${JSON.stringify(v)}`);
+      lines.push(
+        `${name}: the values of ${d.table}.${d.column} in use${where.length > 0 ? ` where ${where.join(" and ")}` : ""}`,
+      );
+    }
     for (const b of spec.byKey ?? [])
       lines.push(
         `${name}: its ${b.table} rows it finds by ${b.column}${b.as === "address" ? " (list addresses)" : ""}${cols(b.table)}`,

@@ -147,7 +147,7 @@ const renderRowsSpec = z
     /**
      * Rows whose `column` holds the page's language (its language as
      * Caelo's link resolution knows it): the same rows on every page of one
-     * language. Page points only.
+     * language. `contentVariants` only, the point asked with the languages.
      */
     byLanguage: z
       .array(z.object({ table: ident, column: ident }).strict())
@@ -307,15 +307,29 @@ function matches(row: RenderRow, filter: Readonly<Record<string, unknown>>): boo
   return true;
 }
 
+/**
+ * Two column values as PostgreSQL orders them: numbers and booleans by
+ * value, text and timestamps (ISO strings) by their text, null after every
+ * value (so first when descending, as `ORDER BY … DESC` puts it).
+ */
+function compareColumn(x: unknown, y: unknown): number {
+  const xNull = x === null || x === undefined;
+  const yNull = y === null || y === undefined;
+  if (xNull || yNull) return xNull === yNull ? 0 : xNull ? 1 : -1;
+  if (typeof x === "number" && typeof y === "number") return x - y;
+  if (typeof x === "boolean" && typeof y === "boolean") return Number(x) - Number(y);
+  const a = String(x);
+  const b = String(y);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /** `rows` ordered and paged as `list` orders and pages a filter. */
 function ordered(rows: RenderRow[], filter: Readonly<Record<string, unknown>>): RenderRow[] {
   const by = typeof filter.orderBy === "string" ? filter.orderBy : "id";
   const dir = filter.orderDir === "desc" ? -1 : 1;
-  const out = [...rows].sort((a, b) => {
-    const x = String(a[by] ?? "");
-    const y = String(b[by] ?? "");
-    return (x < y ? -1 : x > y ? 1 : 0) * dir || (String(a.id) < String(b.id) ? -1 : 1);
-  });
+  const out = [...rows].sort(
+    (a, b) => compareColumn(a[by], b[by]) * dir || (String(a.id) < String(b.id) ? -1 : 1),
+  );
   const after = typeof filter.afterId === "string" ? filter.afterId : null;
   const from = after === null ? 0 : out.findIndex((r) => String(r.id) === after) + 1;
   const limit = typeof filter.limit === "number" ? filter.limit : out.length;
@@ -492,10 +506,13 @@ export function checkRenderOwnRows(
     for (const [j, b] of (spec.byLanguage ?? []).entries()) {
       column(b.table, b.column, at("byLanguage", j));
       leads(b.table, b.column, at("byLanguage", j));
-      if (!pagePoint)
+      // Only content variants are asked with the pages' languages at hand
+      // (core resolves them for its links first); any other point could not
+      // be answered, so it is refused here rather than at every render.
+      if (point !== "contentVariants")
         issueAt(
           at("byLanguage", j),
-          `renderOwnRows.${point} is asked about no page: byLanguage needs a page point`,
+          `renderOwnRows.${point}: byLanguage is read for contentVariants only, the point Caelo asks with each page's language — key the rows to the page (byItem) or read the table whole (tables) here`,
         );
     }
     for (const [j, b] of (spec.byValue ?? []).entries())

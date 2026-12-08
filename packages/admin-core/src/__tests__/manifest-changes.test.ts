@@ -58,6 +58,24 @@ describe("#1420 — what a plugin release changes", () => {
     expect(describeManifestChanges(after, before)[0]?.removed).toHaveLength(2);
   });
 
+  it("#1880 — a distinct read whose predicate goes reads more, and shows as a changed read", () => {
+    const filtered = {
+      renderOwnRows: {
+        listSources: {
+          distinct: [{ table: "tags", column: "category", where: { visible: true } }],
+        },
+      },
+    };
+    const unfiltered = {
+      renderOwnRows: { listSources: { distinct: [{ table: "tags", column: "category" }] } },
+    };
+    const [change] = describeManifestChanges(filtered, unfiltered);
+    expect(change?.added).toEqual([expect.stringMatching(/tags\.category in use$/)]);
+    expect(change?.removed).toEqual([
+      expect.stringMatching(/tags\.category in use where visible = true$/),
+    ]);
+  });
+
   it("compares maps by key and treats a field that appears as added entries", () => {
     expect(describeManifestChanges({}, { mails: { notify: { description: "x" } } })).toEqual([
       { area: "Mails it sends, and to whom", added: ["notify"], removed: [], changed: [] },

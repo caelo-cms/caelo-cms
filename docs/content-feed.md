@@ -238,7 +238,7 @@ head_contributions: async (ctx, args) => {
 | Field | Rows | A page records |
 |---|---|---|
 | `byItem` | whose `key` column holds one of the chunk's ids; with `group`, also every row whose `group` column holds what an item's own row holds there | `pluginRow:<plugin>/<table>/<key>=<page>` and `…/<group>=<group>` |
-| `byLanguage` | whose `column` holds the page's language | `pluginRow:…/<column>=<language>` |
+| `byLanguage` | whose `column` holds the page's language (`contentVariants` only: the point Caelo asks with each page's language) | `pluginRow:…/<column>=<language>` |
 | `byValue` | whose `column` equals one of `equals`, or starts with `prefix` | `pluginRow:…/<column>=<value>`, `…/<column>^<prefix>` |
 | `tables`, `distinct` | the whole table (at most 256 KB with the value reads, `RENDER_OWN_ROWS_BYTES`) | `pluginTable:<plugin>/<table>` |
 | `byKey` | rows the call finds itself, each read naming values of `column` (list resolve: the translations of the lists a batch shows; `as: "address"` for list addresses) | per list, content or plugin source the page shows |

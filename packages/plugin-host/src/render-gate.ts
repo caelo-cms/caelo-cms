@@ -113,6 +113,7 @@ export function renderGate(args: {
     const pages = renderCorePages(c);
     if (pages !== undefined) core.set(c.operation, pages);
   }
+  const scopeLists = new Set(args.scope?.listIds ?? []);
   const scopeInstances = new Set(args.scope?.contentInstanceIds ?? []);
   const scopePages = new Set(args.scope?.pageIds ?? []);
 
@@ -178,9 +179,16 @@ export function renderGate(args: {
         // A call without a scope (a list's source preview) is about the
         // whole site: nothing to stay inside.
         if (args.scope !== undefined) {
-          outside(i.ids, scopeInstances, "the contents of the call's scope");
+          // `ids` names lists in `lists.list` and contents in
+          // `content_instances.list`; `modules.list` names modules, which a
+          // scope does not list (a module's change reaches its pages anyway).
+          if (opName === "lists.list") outside(i.ids, scopeLists, "the lists of the call's scope");
+          if (opName === "content_instances.list")
+            outside(i.ids, scopeInstances, "the contents of the call's scope");
           outside(i.listInstanceIds, scopeInstances, "the contents of the call's scope");
           outside(i.pageIds, scopePages, "the pages of the call's scope");
+          outside(i.listPageIds, scopePages, "the pages of the call's scope");
+          outside(i.onPageIds, scopePages, "the pages of the call's scope");
         }
         for (const k of reach?.scope ?? []) noted.add(k);
         if (Array.isArray(i.paths)) for (const p of i.paths) noted.add(readKey.path(String(p)));
