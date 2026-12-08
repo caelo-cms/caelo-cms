@@ -249,17 +249,18 @@ export function renderGate(args: {
           outside(i.listInstanceIds, scopeInstances, "the contents of the call's scope");
           outside(i.pageIds, scopePages, "the pages of the call's scope");
           outside(i.listPageIds, scopePages, "the pages of the call's scope");
-          outside(i.onPageIds, scopePages, "the pages of the call's scope");
-          // Without one of those, pages.list_shared_content answers for the
-          // whole site (or its layout chrome): no scope's read.
+          // pages.list_shared_content reads the scope's contents by their
+          // ids or pages (`listInstanceIds`, `listPageIds`); without them, or
+          // with `onPageIds` / `layoutOnly`, it answers with every layout's
+          // placements and their modules: the whole site, no scope's read.
           if (
             opName === "pages.list_shared_content" &&
-            !Array.isArray(i.listInstanceIds) &&
-            !Array.isArray(i.listPageIds) &&
-            !Array.isArray(i.onPageIds)
+            ((!Array.isArray(i.listInstanceIds) && !Array.isArray(i.listPageIds)) ||
+              i.onPageIds !== undefined ||
+              i.layoutOnly !== undefined)
           )
             throw new Error(
-              `ctx.cms.call("pages.list_shared_content"): ${where} reads the shared content of its scope only — pass listInstanceIds (the scope's contentInstanceIds), listPageIds or onPageIds (its pageIds)`,
+              `ctx.cms.call("pages.list_shared_content"): ${where} reads the shared content of its scope only — pass listInstanceIds (the scope's contentInstanceIds) or listPageIds (its pageIds)`,
             );
           // A content's local list is shaped by its own module, which every
           // page showing the content renders: a scoped call reads those

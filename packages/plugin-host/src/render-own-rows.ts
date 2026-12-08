@@ -365,17 +365,21 @@ export async function renderOwnRowsFor(
           for (const m of membersOf.get(g) ?? []) for (const k of reach.pages(m)) forItem(id, k);
   }
 
-  // The rows keyed to the items travel with the call while they fit one
-  // call's message (a sandboxed plugin receives a call as one message,
-  // call-wire-budget.ts): past that, a sandboxed plugin reads them itself,
-  // through its handle (renderRowsQuery does), and the gate holds those
-  // reads to the same keys. A plugin in process has no message to fit.
+  // The rows keyed to the items or their languages travel with the call
+  // while they fit one call's message (a sandboxed plugin receives a call as
+  // one message, call-wire-budget.ts): past that, a sandboxed plugin reads
+  // them itself, through its handle (renderRowsQuery does), and the gate
+  // holds those reads to the same keys. A plugin in process has no message
+  // to fit.
   const brokered = new Map<string, RenderRowsCover[]>();
   if (
     plugin.tier === 2 &&
     jsonWireBytes({ ownRows, ownRowsCover: cover, distinct }) > OWN_ROWS_WIRE_BYTES
   ) {
-    for (const { table } of spec.byItem ?? []) {
+    for (const table of new Set([
+      ...(spec.byItem ?? []).map((b) => b.table),
+      ...(spec.byLanguage ?? []).map((b) => b.table),
+    ])) {
       const covers = cover[table];
       if (covers === undefined) continue;
       brokered.set(table, covers);

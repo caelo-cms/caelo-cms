@@ -76,6 +76,10 @@ describe("#1880 — list resolve's core reads stay inside its scope", () => {
     expect(() => g.coreRead("pages.list_shared_content", {})).toThrow(
       "the shared content of its scope only",
     );
+    // Every layout's placements come with onPageIds: refused as well.
+    expect(() => g.coreRead("pages.list_shared_content", { onPageIds: ["page-1"] })).toThrow(
+      "the shared content of its scope only",
+    );
   });
 
   it("holds every page-naming input of pages.list_shared_content to the scope's pages", () => {
@@ -83,7 +87,7 @@ describe("#1880 — list resolve's core reads stay inside its scope", () => {
     expect(() =>
       g.coreRead("pages.list_shared_content", { listInstanceIds: ["ci-1"] }),
     ).not.toThrow();
-    for (const input of [{ listPageIds: ["page-2"] }, { onPageIds: ["page-2"] }])
+    for (const input of [{ listPageIds: ["page-2"] }])
       expect(() => g.coreRead("pages.list_shared_content", input)).toThrow(
         "the pages of the call's scope",
       );
