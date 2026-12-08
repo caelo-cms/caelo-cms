@@ -25,6 +25,7 @@ import { inProcessJobLauncher } from "../reporting-jobs/in-process.js";
 import { setInProcessJobLauncher } from "../reporting-jobs/launcher.js";
 import { rawSystemSql } from "./_raw-system-sql.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
+import { pinSiteLanguage } from "./fixtures/site-language.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -115,6 +116,7 @@ beforeAll(async () => {
   registerAdminOps(registry);
   await wipe();
   restore.push(await pinSiteBaseUrl(ADMIN_URL, "https://example.com"));
+  restore.push(await pinSiteLanguage(ADMIN_URL, "en"));
   root = await mkdtemp(join(tmpdir(), "caelo-t1952-part-mark-"));
   for (const [k, v] of Object.entries({
     CAELO_SKIP_STAGING_SERVE_CHECK: "1",
