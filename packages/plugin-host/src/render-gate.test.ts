@@ -92,4 +92,38 @@ describe("#1880 — list resolve's core reads stay inside its scope", () => {
         "the pages of the call's scope",
       );
   });
+
+  it("refuses counts in a render's core read (no key follows how many pages a type has)", () => {
+    const g = renderGate({
+      plugin: { slug: "langs", pluginId: "p1" } as LoadedPlugin,
+      point: "contentVariants",
+      spec: { core: [{ operation: "list_types.list", pages: "site" }] },
+      itemPages: new Set(),
+      groupPages: new Set(),
+    });
+    expect(() => g.coreRead("list_types.list", { counts: false })).not.toThrow();
+    expect(() => g.coreRead("list_types.list", { counts: true })).toThrow("without counts");
+  });
+
+  it("notes a uuid key as PostgreSQL writes it, lowercase", () => {
+    const g = renderGate({
+      plugin: {
+        slug: "langs",
+        pluginId: "p1",
+        definition: { tables: { hosts: { columns: { page_id: "uuid" } } } },
+      } as unknown as LoadedPlugin,
+      point: "listResolve",
+      spec: { byKey: [{ table: "hosts", column: "page_id" }] },
+      itemPages: new Set(),
+      groupPages: new Set(),
+    });
+    g.storageRead("plugin_storage.read_by_keys", {
+      table: "hosts",
+      column: "page_id",
+      values: ["ABCDEF00-0000-4000-8000-000000000001"],
+    });
+    expect([...g.noted]).toContain(
+      "pluginRow:p1/hosts/page_id=abcdef00-0000-4000-8000-000000000001",
+    );
+  });
 });

@@ -217,6 +217,14 @@ export async function renderReadChangeKeys(
     // A row gone since its change (deleted in a later transaction) names
     // the key it held then, which it no longer shows: every reader.
     if (rows.length < ids.length) out.add(readKey.pluginReaders(pid, t.table));
+    // A key column whose text is not the text a read names its values in
+    // (a timestamp, jsonb): its readers, whatever the value.
+    const decl = t.plugin.definition.tables?.[t.table]?.columns ?? {};
+    for (const k of t.keys) {
+      const kind = decl[k.column];
+      if (typeof kind === "string" && !TEXT_EQUAL_KINDS.test(kind))
+        out.add(readKey.pluginReaders(pid, t.table));
+    }
     for (const row of rows) {
       for (const k of t.keys) {
         // A null key is the value a read named as null (the gate notes
@@ -229,6 +237,12 @@ export async function renderReadChangeKeys(
   }
   return [...out].sort();
 }
+
+/**
+ * Column kinds whose PostgreSQL text is the text a read names a value in
+ * (uuids and references lowercase, which the gate notes them as).
+ */
+const TEXT_EQUAL_KINDS = /^(string|text|email|int|bool|uuid|ref:.*|enum:.*)$/;
 
 /** The host columns that decide whether a row is seen at all (private-storage.ts). */
 const HOST_VISIBILITY_COLUMNS: ReadonlySet<string> = new Set([

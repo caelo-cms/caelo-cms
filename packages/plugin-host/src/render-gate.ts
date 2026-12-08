@@ -186,8 +186,12 @@ export function renderGate(args: {
         const values = restricted(opName, input, d.column);
         if (values === null) continue;
         noted.add(readKey.pluginReaders(pid, table));
+        // A uuid compares as PostgreSQL writes it (lowercase), whatever case
+        // the read named it in: the key a changed row names is its text.
+        const kind = plugin.definition.tables?.[table]?.columns?.[d.column];
+        const uuid = kind === "uuid" || (typeof kind === "string" && kind.startsWith("ref:"));
         for (const v of values) {
-          const value = String(v);
+          const value = uuid ? String(v).toLowerCase() : String(v);
           const unit = d.address ? listAddressUnit(value) : null;
           if (d.address && unit === null)
             throw new Error(
@@ -212,6 +216,12 @@ export function renderGate(args: {
           `ctx.cms.call("${opName}"): ${where} asks core only what renderOwnRows.${point}.core declares — add { operation: "${opName}" } there, with the pages its input names`,
         );
       const i = (input ?? {}) as Record<string, unknown>;
+      // Counts of pages or lists per type are no part of what the read's
+      // keys follow (a page created elsewhere changes them): not in a render.
+      if (i.counts === true)
+        throw new Error(
+          `ctx.cms.call("${opName}"): ${where} reads it without counts ({ counts: false }) — a render's answer may not depend on how many pages or lists a type has`,
+        );
       const outside = (ids: unknown, allowed: ReadonlySet<string>, what: string): void => {
         if (!Array.isArray(ids)) return;
         const bad = ids.filter((id) => !allowed.has(String(id)));

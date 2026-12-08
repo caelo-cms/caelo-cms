@@ -82,7 +82,8 @@ export const RENDER_CORE_READS: Readonly<
   "pages.resolve_public_urls": { pages: (id) => [readKey.entry(id)] },
   "site_defaults.get": { site: [CATCH_ALL.siteDefaults] },
   "list_types.list": { site: [CATCH_ALL.listTypes], scope: [CATCH_ALL.listTypes] },
-  "page_types.list": { site: [CATCH_ALL.pageTypes] },
+  // Its vocabularies name shared lists by slug.
+  "page_types.list": { site: [CATCH_ALL.pageTypes, CATCH_ALL.lists] },
   "lists.list": { scope: [] },
   "modules.list": { scope: [] },
   "content_instances.list": { scope: [] },

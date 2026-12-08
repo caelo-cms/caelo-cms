@@ -37,7 +37,7 @@ import {
 import { joinHeldTransaction } from "@caelo-cms/query-api";
 import { pluginTableKey, RENDER_CORE_READS, type ReadKey, readKey } from "@caelo-cms/shared";
 import { BULK_READ_PAGE } from "./bulk-storage.js";
-import { jsonWireBytes, PLUGIN_CALL_ARGS_BYTES } from "./call-wire-budget.js";
+import { DECLARED_ROWS_WIRE_BYTES, jsonWireBytes } from "./call-wire-budget.js";
 import { hostAdminQueryFor } from "./capabilities.js";
 import { readAllWithin } from "./content-feed/reader.js";
 import {
@@ -59,13 +59,6 @@ export interface DeclaredRenderCall {
   /** The gate the call's invocation carries ({@link renderGate}). */
   readonly gate: RenderGate;
 }
-
-/**
- * Bytes the declared rows may take in a call's arguments: half of what one
- * call carries (`PLUGIN_CALL_ARGS_BYTES`), the rest left to the call's own
- * arguments (its page ids, records).
- */
-const OWN_ROWS_WIRE_BYTES = Math.floor(PLUGIN_CALL_ARGS_BYTES / 2);
 
 /** Bytes one page of a whole-table read takes before it goes on. */
 const WHOLE_PAGE_BYTES = 4 * 1024 * 1024;
@@ -386,7 +379,7 @@ export async function renderOwnRowsFor(
   const brokered = new Map<string, RenderRowsCover[]>();
   if (
     plugin.tier === 2 &&
-    jsonWireBytes({ ownRows, ownRowsCover: cover, distinct }) > OWN_ROWS_WIRE_BYTES
+    jsonWireBytes({ ownRows, ownRowsCover: cover, distinct }) > DECLARED_ROWS_WIRE_BYTES
   ) {
     for (const table of new Set([
       ...(spec.byItem ?? []).map((b) => b.table),
