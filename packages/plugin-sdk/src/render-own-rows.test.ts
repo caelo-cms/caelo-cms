@@ -359,6 +359,73 @@ describe("#1880 — renderRowsQuery reads the rows that came with the call", () 
     expect(await q.list("locales", { created_at: "2026-12-08T12:00:00.001Z" })).toHaveLength(0);
   });
 
+  it("answers anyOf and covers exactly as it answers one equality, pair by pair", async () => {
+    // The lookups behind anyOf and covers must agree with plain equality
+    // for every pair of values a filter and a column can hold.
+    const samples: unknown[] = [
+      null,
+      0,
+      1,
+      -1,
+      1.5,
+      "0",
+      "01",
+      "1",
+      "+1",
+      " 1 ",
+      "1.5",
+      true,
+      false,
+      "t",
+      "true",
+      "yes",
+      "no",
+      "f",
+      "on",
+      "abc",
+      "ABC",
+      "7b3c0a52-1d2e-4f5a-9b8c-0d1e2f3a4b5c",
+      "7B3C0A52-1D2E-4F5A-9B8C-0D1E2F3A4B5C",
+      "2026-01-01T10:00:00Z",
+      "2026-01-01T11:00:00+01:00",
+      "2026-01-01T10:00:00.000001Z",
+      "2026-13-45T00:00Z",
+      { a: 1, b: 2 },
+      { b: 2, a: 1 },
+      [1, 2],
+      ["1", 2],
+    ];
+    for (const column of samples) {
+      const rows = { t: [{ id: "r", v: column }] };
+      const all = renderRowsQuery(nothing, {
+        ownRows: rows,
+        distinct: {},
+        ownRowsCover: { t: [{ all: true as const }] },
+      });
+      const keyed = renderRowsQuery(nothing, {
+        ownRows: rows,
+        distinct: {},
+        ownRowsCover: { t: [{ column: "v", values: [column] }] },
+      });
+      for (const filter of samples) {
+        const equal = (await all.list("t", { v: filter })).length === 1;
+        const label = `${JSON.stringify(filter)} against ${JSON.stringify(column)}`;
+        expect({
+          label,
+          anyOf: (await all.list("t", { anyOf: { v: [filter] } })).length === 1,
+        }).toEqual({
+          label,
+          anyOf: equal,
+        });
+        const covered = await keyed.list("t", { v: filter }).then(
+          () => true,
+          () => false,
+        );
+        expect({ label, covered }).toEqual({ label, covered: equal });
+      }
+    }
+  });
+
   it("compares an integer or boolean column by value, as PostgreSQL casts a filter", async () => {
     const q = renderRowsQuery(nothing, {
       ownRows: { locales: [{ id: "a", code: "en", rank: 1, active: true }] },

@@ -279,12 +279,21 @@ export interface RenderOwnRows {
   readonly ownRowsCover?: Readonly<Record<string, readonly RenderRowsCover[]>>;
 }
 
-/** Whether `value` is one a cover's rows answer for. */
-function covers(cover: RenderRowsCover, column: string, value: unknown): boolean {
-  if ("all" in cover) return true;
-  if (cover.column !== column) return false;
-  if ("prefix" in cover) return typeof value === "string" && value.startsWith(cover.prefix);
-  return cover.values.some((v) => sameValue(value, v));
+/**
+ * Whether each value a read names of `column` is one the call's covers of
+ * that column answer for (a fixed value, or a prefix it starts with).
+ */
+function coveredValues(
+  covering: readonly RenderRowsCover[],
+  column: string,
+  values: readonly unknown[],
+): boolean {
+  const own = covering.filter((c) => !("all" in c) && c.column === column);
+  const keyed = anyColumnValue(own.flatMap((c) => ("values" in c ? c.values : [])));
+  const prefixes = own.flatMap((c) => ("prefix" in c ? [c.prefix] : []));
+  return values.every(
+    (v) => keyed(v) || (typeof v === "string" && prefixes.some((p) => v.startsWith(p))),
+  );
 }
 
 /** The values a filter restricts `column` to, or null when it does not restrict it. */
@@ -420,21 +429,105 @@ function sameValue(filterValue: unknown, columnValue: unknown): boolean {
   return String(filterValue) === String(columnValue);
 }
 
-/** Whether `row` matches a storage filter (equality, `anyOf`, `since`/`before`). */
-function matches(row: RenderRow, filter: Readonly<Record<string, unknown>>): boolean {
-  for (const [k, v] of Object.entries(filter)) {
-    if (k === "anyOf") {
-      for (const [col, values] of Object.entries((v ?? {}) as Record<string, unknown[]>)) {
-        if (!values.some((x) => sameValue(x, row[col]))) return false;
-      }
-    } else if (k === "since") {
-      // Strictly after, as the storage query reads it (`created_at > since`).
-      if (compareTimestamps(row.created_at, v) <= 0) return false;
-    } else if (k === "before") {
-      if (compareTimestamps(row.created_at, v) >= 0) return false;
-    } else if (!RESERVED.has(k) && !sameValue(v, row[k])) return false;
+/** A timestamp's instant to the microsecond (equal keys: `compareTimestamps` 0). */
+function instantKey(text: string): string {
+  const ms = Date.parse(text);
+  // An unparsable one equals only itself, as `sameValue` compares it.
+  if (Number.isNaN(ms)) return `text:${text}`;
+  return `${ms}.${(/\.(\d+)/.exec(text)?.[1] ?? "").padEnd(6, "0").slice(3, 6)}`;
+}
+
+/**
+ * `columnValue => filterValues.some((f) => sameValue(f, columnValue))` with
+ * one lookup per call: a read names hundreds of keys of thousands of rows
+ * (a preview composes every page's address), so comparing every pair grew
+ * with the site twice over.
+ */
+function anyFilterValue(filterValues: readonly unknown[]): (columnValue: unknown) => boolean {
+  let nulls = false;
+  const ints = new Set<string>();
+  const bools = new Set<string>();
+  const jsons = new Set<string>();
+  const stamps = new Set<string>();
+  const uuids = new Set<string>();
+  const texts = new Set<string>();
+  for (const f of filterValues) {
+    if (f === null || f === undefined) {
+      nulls = true;
+      continue;
+    }
+    if (typeof f === "object") {
+      jsons.add(canonicalJson(f));
+      continue;
+    }
+    ints.add(renderKeyText("int", f));
+    bools.add(renderKeyText("bool", f));
+    texts.add(String(f));
+    if (typeof f !== "string") continue;
+    if (TIMESTAMP_TEXT.test(f)) stamps.add(instantKey(f));
+    else if (UUID_TEXT.test(f)) uuids.add(f.toLowerCase());
   }
-  return true;
+  return (c) => {
+    if (c === null || c === undefined) return nulls;
+    if (typeof c === "number") return ints.has(renderKeyText("int", c));
+    if (typeof c === "boolean") return bools.has(renderKeyText("bool", c));
+    if (typeof c === "object") return jsons.has(canonicalJson(c));
+    if (typeof c !== "string") return texts.has(String(c));
+    if (TIMESTAMP_TEXT.test(c)) return stamps.has(instantKey(c));
+    if (UUID_TEXT.test(c)) return uuids.has(c.toLowerCase());
+    return texts.has(c);
+  };
+}
+
+/**
+ * `filterValue => columnValues.some((c) => sameValue(filterValue, c))` with
+ * one lookup per call (a cover's keys asked about a read's keys).
+ */
+function anyColumnValue(columnValues: readonly unknown[]): (filterValue: unknown) => boolean {
+  let nulls = false;
+  const ints = new Set<string>();
+  const bools = new Set<string>();
+  const jsons = new Set<string>();
+  const stamps = new Set<string>();
+  const uuids = new Set<string>();
+  const texts = new Set<string>();
+  for (const c of columnValues) {
+    if (c === null || c === undefined) nulls = true;
+    else if (typeof c === "number") ints.add(renderKeyText("int", c));
+    else if (typeof c === "boolean") bools.add(renderKeyText("bool", c));
+    else if (typeof c === "object") jsons.add(canonicalJson(c));
+    else if (typeof c !== "string") texts.add(String(c));
+    else if (TIMESTAMP_TEXT.test(c)) stamps.add(instantKey(c));
+    else if (UUID_TEXT.test(c)) uuids.add(c.toLowerCase());
+    else texts.add(c);
+  }
+  return (f) => {
+    if (f === null || f === undefined) return nulls;
+    if (ints.size > 0 && ints.has(renderKeyText("int", f))) return true;
+    if (bools.size > 0 && bools.has(renderKeyText("bool", f))) return true;
+    if (typeof f === "object") return jsons.has(canonicalJson(f));
+    if (typeof f === "string" && TIMESTAMP_TEXT.test(f)) return stamps.has(instantKey(f));
+    if (typeof f === "string" && UUID_TEXT.test(f)) return uuids.has(f.toLowerCase());
+    return texts.has(String(f));
+  };
+}
+
+/** A predicate for the rows a storage filter matches (equality, `anyOf`, `since`/`before`). */
+function matcher(filter: Readonly<Record<string, unknown>>): (row: RenderRow) => boolean {
+  const anyOf = Object.entries((filter.anyOf ?? {}) as Record<string, unknown[]>).map(
+    ([col, values]) => [col, anyFilterValue(values)] as const,
+  );
+  const equal = Object.entries(filter).filter(([k]) => !RESERVED.has(k));
+  return (row) => {
+    for (const [col, has] of anyOf) if (!has(row[col])) return false;
+    // Strictly after, as the storage query reads it (`created_at > since`).
+    if (Object.hasOwn(filter, "since") && compareTimestamps(row.created_at, filter.since) <= 0)
+      return false;
+    if (Object.hasOwn(filter, "before") && compareTimestamps(row.created_at, filter.before) >= 0)
+      return false;
+    for (const [k, v] of equal) if (!sameValue(v, row[k])) return false;
+    return true;
+  };
 }
 
 /**
@@ -508,7 +601,7 @@ export function renderRowsQuery(q: PluginAdminQuery, args: unknown): PluginAdmin
       covering.some((c) => "all" in c) ||
       [...new Set(covering.flatMap((c) => ("all" in c ? [] : [c.column])))].some((column) => {
         const values = restrictedValues(filter, column);
-        return values?.every((v) => covering.some((c) => covers(c, column, v))) ?? false;
+        return values !== null && coveredValues(covering, column, values);
       });
     if (!answered) {
       throw new Error(
@@ -525,7 +618,7 @@ export function renderRowsQuery(q: PluginAdminQuery, args: unknown): PluginAdmin
           )}) — read by those keys, or declare the rows this read needs in renderOwnRows (docs/content-feed.md "Own rows with a render chunk")`,
       );
     }
-    return rows.filter((r) => matches(r, filter));
+    return rows.filter(matcher(filter));
   };
   return new Proxy(q, {
     get(target, prop, receiver) {
