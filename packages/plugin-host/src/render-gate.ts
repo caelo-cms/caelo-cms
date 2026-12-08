@@ -261,6 +261,10 @@ export function renderGate(args: {
           }
           outside(i.listInstanceIds, scopeInstances, "the contents of the call's scope");
           outside(i.pageIds, scopePages, "the pages of the call's scope");
+          // A single page filter (content_instances.list's `pageId`: the
+          // contents placed on that page) names a page of the scope too.
+          if (i.pageId !== undefined)
+            outside([i.pageId], scopePages, "the pages of the call's scope");
           outside(i.listPageIds, scopePages, "the pages of the call's scope");
           // pages.list_shared_content reads the scope's contents by their
           // ids or pages (`listInstanceIds`, `listPageIds`); without them, or

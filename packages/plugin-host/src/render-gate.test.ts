@@ -37,6 +37,13 @@ describe("#1880 — list resolve's core reads stay inside its scope", () => {
     expect(() => g.coreRead("content_instances.list", { ids: ["list-1"] })).toThrow(
       "the contents of the call's scope",
     );
+    // Filtered by another page's placements: that page is outside the scope.
+    expect(() => g.coreRead("content_instances.list", { ids: ["ci-1"], pageId: "page-2" })).toThrow(
+      "the pages of the call's scope",
+    );
+    expect(() =>
+      g.coreRead("content_instances.list", { ids: ["ci-1"], pageId: "page-1" }),
+    ).not.toThrow();
   });
 
   it("refuses a scoped lists.list or content_instances.list that names no ids (the whole site)", () => {
