@@ -291,6 +291,19 @@ function restrictedValues(
 
 const RESERVED = new Set(["limit", "orderBy", "orderDir", "since", "before", "anyOf", "afterId"]);
 
+/**
+ * Two timestamps compared to the microsecond, as PostgreSQL holds them:
+ * `Date.parse` keeps milliseconds only, so the digits past them are compared
+ * on their own (they do not depend on the time zone).
+ */
+function compareTimestamps(a: unknown, b: unknown): number {
+  const ms = Date.parse(String(a)) - Date.parse(String(b));
+  if (ms !== 0) return ms;
+  const micro = (t: unknown) =>
+    Number((/\.(\d+)/.exec(String(t))?.[1] ?? "").padEnd(6, "0").slice(3, 6));
+  return micro(a) - micro(b);
+}
+
 /** A JSON value with its object keys sorted: equal JSON values give equal text. */
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -332,9 +345,9 @@ function matches(row: RenderRow, filter: Readonly<Record<string, unknown>>): boo
       }
     } else if (k === "since") {
       // Strictly after, as the storage query reads it (`created_at > since`).
-      if (Date.parse(String(row.created_at)) <= Date.parse(String(v))) return false;
+      if (compareTimestamps(row.created_at, v) <= 0) return false;
     } else if (k === "before") {
-      if (Date.parse(String(row.created_at)) >= Date.parse(String(v))) return false;
+      if (compareTimestamps(row.created_at, v) >= 0) return false;
     } else if (!RESERVED.has(k) && !sameValue(v, row[k])) return false;
   }
   return true;

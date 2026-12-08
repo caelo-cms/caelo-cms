@@ -254,6 +254,14 @@ describe("#1880 — renderRowsQuery reads the rows that came with the call", () 
     expect(
       (await q.list("locales", { since: "2026-12-01T00:00:00.000Z" })).map((r) => r.id),
     ).toEqual(["b"]);
+    // To the microsecond, within one millisecond.
+    const fine = renderRowsQuery(nothing, {
+      ownRows: { locales: [{ id: "c", code: "fr", created_at: "2026-12-08T12:00:00.000200Z" }] },
+      distinct: {},
+      ownRowsCover: { locales: [{ all: true as const }] },
+    });
+    expect(await fine.list("locales", { since: "2026-12-08T12:00:00.000100Z" })).toHaveLength(1);
+    expect(await fine.list("locales", { before: "2026-12-08T12:00:00.000100Z" })).toHaveLength(0);
   });
 
   it("answers a read of two fixed keys that two declarations cover", async () => {

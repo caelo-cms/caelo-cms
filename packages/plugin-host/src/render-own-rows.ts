@@ -326,10 +326,14 @@ export async function renderOwnRowsFor(
 
   // The rows keyed to the items travel with the call while they fit one
   // call's message (a sandboxed plugin receives a call as one message,
-  // call-wire-budget.ts): past that, the plugin reads them itself, through
-  // its handle, and the gate holds those reads to the same keys.
+  // call-wire-budget.ts): past that, a sandboxed plugin reads them itself,
+  // through its handle (renderRowsQuery does), and the gate holds those
+  // reads to the same keys. A plugin in process has no message to fit.
   const brokered = new Map<string, RenderRowsCover[]>();
-  if (jsonWireBytes({ ownRows, ownRowsCover: cover, distinct }) > OWN_ROWS_WIRE_BYTES) {
+  if (
+    plugin.tier === 2 &&
+    jsonWireBytes({ ownRows, ownRowsCover: cover, distinct }) > OWN_ROWS_WIRE_BYTES
+  ) {
     for (const { table } of spec.byItem ?? []) {
       const covers = cover[table];
       if (covers === undefined) continue;

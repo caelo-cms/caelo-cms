@@ -313,7 +313,7 @@ describe("#1880 — a declared render point", () => {
     }
   });
 
-  it("leaves item rows too large for one call's message to the plugin's own reads, by the call's keys", async () => {
+  it("leaves a sandboxed plugin's item rows too large for one message to its own reads, by the call's keys", async () => {
     // 4,100 items with a row each: about 1 MB of rows, more than a call
     // carries (call-wire-budget.ts).
     const items = Array.from({ length: 4100 }, () => crypto.randomUUID());
@@ -326,8 +326,17 @@ describe("#1880 — a declared render point", () => {
     );
     try {
       const plugin = loadedPlugins.bySlug(SLUG) as LoadedPlugin;
-      const call = await renderOwnRowsFor(
+      // In process, the rows travel with the call whatever their size.
+      const inProcess = await renderOwnRowsFor(
         plugin,
+        "contributions",
+        items,
+        renderInvocation(MAIN_RENDER),
+      );
+      expect(inProcess?.args.ownRows.versions).toHaveLength(items.length);
+      // Sandboxed, a call is one message: past half of it they stay behind.
+      const call = await renderOwnRowsFor(
+        { ...plugin, tier: 2 },
         "contributions",
         items,
         renderInvocation(MAIN_RENDER),
