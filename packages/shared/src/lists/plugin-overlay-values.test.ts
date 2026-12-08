@@ -355,11 +355,9 @@ describe("#1819 — a translated overlay on the core value's markup (§4.5)", ()
         p.id === PAGE.newsA ? { ...p, properties: { ...p.properties, grafik: DE } } : p,
       ),
     });
-    (data.pageTypes.get("news")?.def.properties as FieldDef[]).push({
-      name: "grafik",
-      label: "Grafik",
-      type: "text",
-    });
+    const news = data.pageTypes.get("news");
+    if (!news) throw new Error("the fixture has no news page type");
+    (news.def.properties as FieldDef[]).push({ name: "grafik", label: "Grafik", type: "text" });
     const keys: string[] = [];
     renderTemplate({
       html: "<figure>{{page.props.grafik}}</figure>",
