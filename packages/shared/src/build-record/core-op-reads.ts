@@ -88,7 +88,9 @@ export const RENDER_CORE_READS: Readonly<
   "content_instances.list": { scope: [] },
   // Paths and pages a list entry names (whether its link has a version in a
   // language): any page's link face. A list-resolve call answers a batch,
-  // not a page, so the paths one call read cannot be told apart per page.
+  // not a page, so the paths one call read cannot be told apart per page;
+  // the host hands it the pages' link faces only (id, path, status:
+  // plugin-host render-gate.ts `coreAnswer`), so nothing else of them counts.
   "pages.list": { scope: [CATCH_ALL.targets] },
   // Which pages a content is placed on, and in which language: any page's
   // placements.

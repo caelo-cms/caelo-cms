@@ -58,6 +58,16 @@ describe("#1880 — list resolve's core reads stay inside its scope", () => {
     );
   });
 
+  it("hands a scoped pages.list answer over as the pages' link faces only", () => {
+    const g = gate();
+    const answer = g.coreAnswer("pages.list", {
+      pages: [
+        { id: "p", currentPath: "/p", status: "published", title: "T", properties: { a: 1 } },
+      ],
+    });
+    expect(answer).toEqual({ pages: [{ id: "p", currentPath: "/p", status: "published" }] });
+  });
+
   it("holds every page-naming input of pages.list_shared_content to the scope's pages", () => {
     const g = gate();
     expect(() =>

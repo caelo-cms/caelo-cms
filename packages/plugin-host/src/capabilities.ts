@@ -1609,11 +1609,7 @@ function makePluginCms(
       };
       // #1880 — a declared render call's site-wide core read is read once per pass.
       if (!gate) return run();
-      const answer = async (): Promise<Output> => {
-        const value = await run();
-        gate.coreAnswer(opName, value);
-        return value;
-      };
+      const answer = async (): Promise<Output> => gate.coreAnswer(opName, await run());
       const siteWide = RENDER_CORE_READS[opName]?.site !== undefined;
       return passCoreRead(invocation, plugin.pluginId, siteWide, opName, input, answer);
     },

@@ -367,6 +367,44 @@ describe("#1880 — a declared render point", () => {
     }
   });
 
+  it("keeps only a key prefix's rows of a large table, and counts only them", async () => {
+    // 400 KB of other settings, past what a call may take whole.
+    await asPlugin((tx) =>
+      tx.unsafe(`INSERT INTO ${SCHEMA}.settings (key, value)
+                 SELECT 'junk-' || g, repeat('x', 1000) FROM generate_series(1, 400) g
+                 UNION ALL SELECT 'share:de', 'img'`),
+    );
+    try {
+      const base = loadedPlugins.bySlug(SLUG) as LoadedPlugin;
+      const plugin = {
+        ...base,
+        definition: {
+          ...base.definition,
+          renderOwnRows: {
+            contributions: {
+              byValue: [
+                { table: "settings", column: "key", prefix: "share:" },
+                { table: "settings", column: "key", equals: ["mode"] },
+              ],
+            },
+          },
+        },
+      } as LoadedPlugin;
+      const call = await renderOwnRowsFor(
+        plugin,
+        "contributions",
+        [page.a],
+        renderInvocation(MAIN_RENDER),
+      );
+      const keys = ((call?.args.ownRows.settings ?? []) as { key: string }[]).map((r) => r.key);
+      expect(keys.sort()).toEqual(["mode", "share:de"]);
+    } finally {
+      await asPlugin((tx) =>
+        tx.unsafe(`DELETE FROM ${SCHEMA}.settings WHERE key LIKE 'junk-%' OR key = 'share:de'`),
+      );
+    }
+  });
+
   it("names, for a changed row, the keys of the pages that read it", async () => {
     const pid = loadedPlugins.bySlug(SLUG)?.pluginId as string;
     const table = `${SCHEMA}.versions`;

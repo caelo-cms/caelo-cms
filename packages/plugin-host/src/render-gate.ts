@@ -47,8 +47,13 @@ export interface RenderGate {
   storageRead(opName: string, input: unknown): void;
   /** Refuse a core read outside the declaration, or note what it reads. */
   coreRead(opName: string, input: unknown): void;
-  /** Learn from a core read's answer what the call may read next (its contents' modules). */
-  coreAnswer(opName: string, output: unknown): void;
+  /**
+   * A core read's answer as the call may see it: what it names of the
+   * scope is learnt (its contents' modules), and a `pages.list` answer is
+   * cut to the pages' link faces (id, path, status), all the call's pages
+   * record of the pages it names.
+   */
+  coreAnswer<T>(opName: string, output: T): T;
 }
 
 const gates = new WeakMap<PluginInvocation, RenderGate>();
@@ -261,10 +266,23 @@ export function renderGate(args: {
       }
     },
     coreAnswer(opName, output) {
-      if (opName !== "content_instances.list") return;
-      const instances = (output as { instances?: { moduleId?: unknown }[] } | null)?.instances;
-      for (const ci of instances ?? [])
-        if (typeof ci.moduleId === "string") scopeModules.add(ci.moduleId);
+      if (opName === "content_instances.list") {
+        const instances = (output as { instances?: { moduleId?: unknown }[] } | null)?.instances;
+        for (const ci of instances ?? [])
+          if (typeof ci.moduleId === "string") scopeModules.add(ci.moduleId);
+      }
+      if (opName === "pages.list" && args.scope !== undefined) {
+        const answer = output as { pages?: Record<string, unknown>[] };
+        return {
+          ...answer,
+          pages: (answer.pages ?? []).map((p) => ({
+            id: p.id,
+            currentPath: p.currentPath,
+            status: p.status,
+          })),
+        } as typeof output;
+      }
+      return output;
     },
   };
 }

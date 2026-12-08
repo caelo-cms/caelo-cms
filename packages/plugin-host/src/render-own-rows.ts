@@ -210,13 +210,48 @@ export async function renderOwnRowsFor(
     pass?.whole.set(table, read.rows);
     return read.rows;
   };
-  // The tables read whole (small tables, key prefixes) first: a fixed key
-  // of one of them is then answered from it, not read again.
-  for (const table of new Set([
-    ...(spec.tables ?? []),
-    ...(spec.byValue ?? []).flatMap((v) => (v.prefix !== undefined ? [v.table] : [])),
-  ]))
-    await whole(table);
+  // The small tables read whole first: a fixed key of one of them is then
+  // answered from it, not read again.
+  for (const table of new Set(spec.tables ?? [])) await whole(table);
+  // A table read by a key prefix is scanned once for every value the
+  // declaration names of it (its prefixes and its fixed keys), page by
+  // page: only the matching rows are kept, and only they count against
+  // what the call may take, however large the rest of the table is.
+  const scanned = new Map<string, ContentFeedRow[]>();
+  for (const table of new Set(
+    (spec.byValue ?? []).flatMap((v) => (v.prefix !== undefined ? [v.table] : [])),
+  )) {
+    const decls = (spec.byValue ?? []).filter((v) => v.table === table);
+    const matches = (r: ContentFeedRow) =>
+      decls.some((v) => {
+        const x = r[v.column];
+        if (typeof x !== "string" && typeof x !== "number" && typeof x !== "boolean") return false;
+        return v.prefix !== undefined
+          ? String(x).startsWith(v.prefix)
+          : (v.equals ?? []).some((e) => String(e) === String(x));
+      });
+    const cacheKey = `scan:${table}:${JSON.stringify(decls)}`;
+    let rows = pass?.whole.get(cacheKey);
+    if (rows === undefined) {
+      rows = [];
+      let kept = 0;
+      let after: string | null = null;
+      for (;;) {
+        const page: { rows: ContentFeedRow[]; next: string | null } =
+          await q.readAllPage<ContentFeedRow>(table, undefined, after, WHOLE_PAGE_BYTES);
+        for (const r of page.rows) {
+          if (!matches(r)) continue;
+          rows.push(r);
+          kept += Buffer.byteLength(JSON.stringify(r));
+          if (kept > RENDER_OWN_ROWS_BYTES - wholeBytes) throw tooLarge();
+        }
+        if (page.next === null) break;
+        after = page.next;
+      }
+      pass?.whole.set(cacheKey, rows);
+    }
+    scanned.set(table, rows);
+  }
 
   // The plugin's settings reach every answer (`ctx.config`).
   forEvery(pluginTableKey(pid, "caelo_config"));
@@ -278,13 +313,17 @@ export async function renderOwnRowsFor(
   for (const v of spec.byValue ?? []) {
     if (v.equals !== undefined) {
       const values = v.equals.map(String);
-      const rows = await keyed(v.table, v.column, values);
+      const fromScan = scanned.get(v.table);
+      const rows =
+        fromScan !== undefined
+          ? fromScan.filter((r) => values.includes(String(r[v.column])))
+          : await keyed(v.table, v.column, values);
       weigh(rows);
       add(v.table, rows, { column: v.column, values });
       for (const value of values) forEvery(readKey.pluginRow(pid, v.table, v.column, value));
     } else if (v.prefix !== undefined) {
       const prefix = v.prefix;
-      const rows = (await whole(v.table)).filter(
+      const rows = (scanned.get(v.table) ?? []).filter(
         (r) => typeof r[v.column] === "string" && (r[v.column] as string).startsWith(prefix),
       );
       weigh(rows);
