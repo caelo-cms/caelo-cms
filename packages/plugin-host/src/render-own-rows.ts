@@ -121,6 +121,8 @@ export async function renderOwnRowsFor(
     cover[table] = [...(cover[table] ?? []), c];
   };
 
+  /** Tables this call read whole: a later read of one by key reads nothing. */
+  const readWhole = new Map<string, ContentFeedRow[]>();
   /** The rows of `table` whose `column` holds one of `values`, through the pass's cache. */
   const keyed = async (
     table: string,
@@ -128,16 +130,18 @@ export async function renderOwnRowsFor(
     values: readonly string[],
   ): Promise<ContentFeedRow[]> => {
     const wanted = [...new Set(values)];
-    // Past one read's worth of keys (a preview composes the URL of every
-    // page of the site), the table read whole costs a read per 1000 of its
-    // rows, not one per 1000 asked items that mostly have none: variant rows
-    // exist for the translated pages only (#1212 cost test). That is how
-    // international-site read them before it declared its reads.
-    const known = pass?.complete.get(table);
+    // A table this call or its pass read whole answers by key without a
+    // read. Past one read's worth of keys (a preview composes the URL of
+    // every page of the site), the table read whole costs a read per 1000
+    // of its rows, not one per 1000 asked items that mostly have none:
+    // variant rows exist for the translated pages only (#1212 cost test).
+    // That is how international-site read them before it declared its reads.
+    const known = readWhole.get(table) ?? pass?.whole.get(table) ?? pass?.complete.get(table);
     if (known !== undefined || wanted.length > BULK_READ_PAGE) {
       let all = known;
       if (all === undefined) {
         all = await q.readAll<string, ContentFeedRow>(table);
+        readWhole.set(table, all);
         if (pass) {
           pass.complete.set(table, all);
           pass.size += all.length;
@@ -177,13 +181,21 @@ export async function renderOwnRowsFor(
   };
   /** A table read whole (only up to what the call may take), through the pass's cache. */
   const whole = async (table: string): Promise<ContentFeedRow[]> => {
-    const cached = pass?.whole.get(table);
+    const cached = readWhole.get(table) ?? pass?.whole.get(table);
     if (cached) return cached;
     const read = await readAllWithin(q, table, RENDER_OWN_ROWS_BYTES - wholeBytes);
     if (read.over) throw tooLarge();
+    readWhole.set(table, read.rows);
     pass?.whole.set(table, read.rows);
     return read.rows;
   };
+  // The tables read whole (small tables, key prefixes) first: a fixed key
+  // of one of them is then answered from it, not read again.
+  for (const table of new Set([
+    ...(spec.tables ?? []),
+    ...(spec.byValue ?? []).flatMap((v) => (v.prefix !== undefined ? [v.table] : [])),
+  ]))
+    await whole(table);
 
   // The plugin's settings reach every answer (`ctx.config`).
   forEvery(pluginTableKey(pid, "caelo_config"));
