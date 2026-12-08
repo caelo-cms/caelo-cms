@@ -217,12 +217,14 @@ export function renderGate(args: {
           `ctx.cms.call("${opName}"): ${where} asks core only what renderOwnRows.${point}.core declares — add { operation: "${opName}" } there, with the pages its input names`,
         );
       const i = (input ?? {}) as Record<string, unknown>;
-      // Counts of pages or lists per type are no part of what the read's
+      // Counts of pages or lists per type, and where content is used (its
+      // reach over other modules and pages), are no part of what the read's
       // keys follow (a page created elsewhere changes them): not in a render.
-      if (i.counts === true)
-        throw new Error(
-          `ctx.cms.call("${opName}"): ${where} reads it without counts ({ counts: false }) — a render's answer may not depend on how many pages or lists a type has`,
-        );
+      for (const flag of ["counts", "usage"] as const)
+        if (i[flag] === true)
+          throw new Error(
+            `ctx.cms.call("${opName}"): ${where} reads it without ${flag} ({ ${flag}: false }) — a render's answer may not depend on how many pages or lists a type has or where content is used elsewhere`,
+          );
       const outside = (ids: unknown, allowed: ReadonlySet<string>, what: string): void => {
         if (!Array.isArray(ids)) return;
         const bad = ids.filter((id) => !allowed.has(String(id)));

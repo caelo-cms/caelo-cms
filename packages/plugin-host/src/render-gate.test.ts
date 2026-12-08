@@ -111,6 +111,9 @@ describe("#1880 — list resolve's core reads stay inside its scope", () => {
     });
     expect(() => g.coreRead("list_types.list", { counts: false })).not.toThrow();
     expect(() => g.coreRead("list_types.list", { counts: true })).toThrow("without counts");
+    expect(() => gate().coreRead("content_instances.list", { ids: ["ci-1"], usage: true })).toThrow(
+      "without usage",
+    );
   });
 
   it("notes a uuid key as PostgreSQL writes it, lowercase", () => {
