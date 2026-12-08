@@ -358,6 +358,31 @@ describe("#1880 — a declared render point", () => {
           values: [crypto.randomUUID()],
         }),
       ).toThrow("by the call's keys only");
+      // A table the call also reads whole stays, with its whole cover.
+      const withWhole = await renderOwnRowsFor(
+        {
+          ...plugin,
+          tier: 2,
+          definition: {
+            ...plugin.definition,
+            renderOwnRows: {
+              contributions: {
+                byItem: [
+                  { table: "versions", key: "page_id", group: "group_id" },
+                  { table: "settings", key: "key" },
+                ],
+                tables: ["langs", "settings"],
+              },
+            },
+          },
+        } as LoadedPlugin,
+        "contributions",
+        items,
+        renderInvocation(MAIN_RENDER),
+      );
+      expect(withWhole?.args.ownRows.versions).toBeUndefined();
+      expect(withWhole?.args.ownRows.settings).toBeDefined();
+      expect(withWhole?.args.ownRowsCover?.settings).toContainEqual({ all: true });
       // Each item still records its own row and its group's.
       expect(call.keysOf(items[1] as string)).toContain(
         readKey.pluginRow(plugin.pluginId, "versions", "page_id", items[1] as string),

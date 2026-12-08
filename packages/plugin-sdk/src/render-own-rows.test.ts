@@ -302,6 +302,16 @@ describe("#1880 — renderRowsQuery reads the rows that came with the call", () 
     );
   });
 
+  it("matches a timestamp in any spelling of its zone, as a timestamptz column compares it", async () => {
+    const q = renderRowsQuery(nothing, {
+      ownRows: { locales: [{ id: "a", code: "en", created_at: "2026-12-08T12:00:00+00:00" }] },
+      distinct: {},
+      ownRowsCover: { locales: [{ all: true as const }] },
+    });
+    expect(await q.list("locales", { created_at: "2026-12-08T12:00:00Z" })).toHaveLength(1);
+    expect(await q.list("locales", { created_at: "2026-12-08T12:00:00.001Z" })).toHaveLength(0);
+  });
+
   it("matches a uuid in any case, as a uuid column compares it", async () => {
     const id = "abcdef01-2345-4678-9abc-def012345678";
     const q = renderRowsQuery(nothing, {

@@ -82,7 +82,9 @@ function byColumn(rows: readonly ContentFeedRow[], column: string): ByValue {
     const v = r[column];
     if (v === null || v === undefined) continue;
     const k = String(v);
-    out.set(k, [...(out.get(k) ?? []), r]);
+    const group = out.get(k);
+    if (group) group.push(r);
+    else out.set(k, [r]);
   }
   return out;
 }
@@ -144,7 +146,10 @@ export async function renderOwnRowsFor(
     column: string,
     values: readonly string[],
   ): Promise<ContentFeedRow[]> => {
-    const wanted = [...new Set(values)];
+    // A uuid key as PostgreSQL writes it (lowercase): the rows come back so.
+    const kind = plugin.definition.tables?.[table]?.columns?.[column];
+    const uuid = kind === "uuid" || (typeof kind === "string" && kind.startsWith("ref:"));
+    const wanted = [...new Set(uuid ? values.map((v) => v.toLowerCase()) : values)];
     // A table this call or its pass read whole answers by key without a
     // read. Past one read's worth of keys (a preview composes the URL of
     // every page of the site), the table read whole costs a read per 1000
@@ -311,7 +316,9 @@ export async function renderOwnRowsFor(
   // Rows of fixed keys.
   for (const v of spec.byValue ?? []) {
     if (v.equals !== undefined) {
-      const values = v.equals.map(String);
+      const kind = plugin.definition.tables?.[v.table]?.columns?.[v.column];
+      const uuid = kind === "uuid" || (typeof kind === "string" && kind.startsWith("ref:"));
+      const values = v.equals.map((e) => (uuid ? String(e).toLowerCase() : String(e)));
       const fromScan = scanned.get(v.table);
       const rows =
         fromScan !== undefined
@@ -386,7 +393,9 @@ export async function renderOwnRowsFor(
       ...(spec.byLanguage ?? []).map((b) => b.table),
     ])) {
       const covers = cover[table];
-      if (covers === undefined) continue;
+      // A table the call also reads whole stays: its rows are bounded by
+      // what whole reads may take, and its whole cover answers any read.
+      if (covers === undefined || covers.some((c) => "all" in c)) continue;
       brokered.set(table, covers);
       delete ownRows[table];
       delete cover[table];

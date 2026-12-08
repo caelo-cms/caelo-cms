@@ -313,6 +313,9 @@ function compareTimestamps(a: unknown, b: unknown): number {
   return micro(a) - micro(b);
 }
 
+/** An ISO timestamp with its zone, as a timestamptz column holds one. */
+const TIMESTAMP_TEXT = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}(:?\d{2})?)$/;
+
 /** A uuid's text, in either case. */
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -340,6 +343,15 @@ function sameValue(filterValue: unknown, columnValue: unknown): boolean {
   const filterNull = filterValue === null || filterValue === undefined;
   const columnNull = columnValue === null || columnValue === undefined;
   if (filterNull || columnNull) return filterNull && columnNull;
+  // A timestamp equals itself in any spelling of its zone, as a
+  // timestamptz column compares it (to the microsecond).
+  if (
+    typeof filterValue === "string" &&
+    typeof columnValue === "string" &&
+    TIMESTAMP_TEXT.test(filterValue) &&
+    TIMESTAMP_TEXT.test(columnValue)
+  )
+    return compareTimestamps(filterValue, columnValue) === 0;
   // A uuid equals itself in any case, as a uuid column compares it.
   if (
     typeof filterValue === "string" &&
