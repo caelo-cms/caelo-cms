@@ -127,6 +127,8 @@ const ADMIN_TABLES = [
   "plugin_feed_delivery_pending",
   "stage_page_facts",
   "stage_page_store",
+  "stage_pages",
+  "stage_page_sets",
   "stage_chrome_parts",
   "stage_chrome_part_sets",
   "plugin_feed_findings",

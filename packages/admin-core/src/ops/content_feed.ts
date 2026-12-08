@@ -20,7 +20,8 @@
  *   content_feed.audit_findings a plugin's stored findings of the staged
  *                               pages, and whether every one reached it
  *
- * The full pass's operations are in content_feed_pass.ts.
+ * The full pass's operations are in content_feed_pass.ts; the store's
+ * recount and rebuild (check_store, rebuild_store) in content_feed_store.ts.
  *
  * A succeeded Stage's deliveries count through `commitContentFeedRun`
  * (content_feed_commit.ts), inside `collections.finish_stage`, which orders
@@ -29,7 +30,7 @@
  */
 
 import { defineOperation, uuidArray } from "@caelo-cms/query-api";
-import { ok } from "@caelo-cms/shared";
+import { MAX_CHROME_PARTS_PER_SIDE, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { jsonbParam } from "../sql-helpers.js";
@@ -55,13 +56,17 @@ import {
   storedPageIds,
   uuid,
 } from "./content_feed_shared.js";
+import { contentFeedCheckStoreOp, contentFeedRebuildStoreOp } from "./content_feed_store.js";
 
 /** A page's placements with their content counts, as the build counted them. */
 const placementsSchema = z.array(z.tuple([z.string().max(80), z.number().int().min(0)])).max(5000);
 
 /** A page's chrome parts by hash, in document order around its body (S3, #1876). */
 const chromeRefs = z
-  .object({ before: z.array(hash).max(200), after: z.array(hash).max(200) })
+  .object({
+    before: z.array(hash).max(MAX_CHROME_PARTS_PER_SIDE),
+    after: z.array(hash).max(MAX_CHROME_PARTS_PER_SIDE),
+  })
   .strict();
 
 /** One chrome part's facts as the store keeps them. */
@@ -130,7 +135,7 @@ export const contentFeedStageOfferOp = defineOperation({
     const stored = (await tx.execute(sql`
       SELECT page_id::text AS page_id, source_hash, placements, facts_hash, audit_hash,
              chrome_before, chrome_after
-      FROM stage_page_facts
+      FROM stage_pages
       WHERE page_id = ANY(${uuidArray(pageIds)})
     `)) as unknown as {
       page_id: string;
@@ -161,7 +166,7 @@ export const contentFeedStageOfferOp = defineOperation({
     // commit keeps them and takes the row's placements.
     if (recounted.length > 0)
       await tx.execute(sql`
-        INSERT INTO stage_page_fact_sets
+        INSERT INTO stage_page_sets
           (run_id, page_id, source_hash, facts_hash, audit_hash, chrome_before, chrome_after, placements)
         SELECT ${input.runId}::uuid, x.page_id, x.source_hash, x.facts_hash, x.audit_hash,
                ARRAY(SELECT jsonb_array_elements_text(x.chrome_before)),
@@ -182,7 +187,7 @@ export const contentFeedStageOfferOp = defineOperation({
         )}) AS x(page_id uuid, source_hash text, facts_hash text, audit_hash text,
                  chrome_before jsonb, chrome_after jsonb, placements jsonb)
         ON CONFLICT (run_id, page_id) DO UPDATE SET placements = EXCLUDED.placements
-          WHERE stage_page_fact_sets.facts IS NULL
+          WHERE stage_page_sets.facts IS NULL
       `);
     const states = new Map(
       (
@@ -289,7 +294,7 @@ export const contentFeedStoreFactsOp = defineOperation({
         WHERE NOT EXISTS (SELECT 1 FROM stage_chrome_parts p WHERE p.hash = x.hash)
         ON CONFLICT (run_id, hash) DO NOTHING
       )
-      INSERT INTO stage_page_fact_sets
+      INSERT INTO stage_page_sets
         (run_id, page_id, source_hash, facts_hash, facts, audit_hash, audit_facts, chrome_before, chrome_after, placements)
       SELECT ${input.runId}::uuid, x.page_id, x.source_hash, x.facts_hash, x.facts, x.audit_hash, x.audit_facts,
              ARRAY(SELECT jsonb_array_elements_text(x.chrome_before)),
@@ -667,7 +672,7 @@ export const contentFeedAuditFindingsOp = defineOperation({
     // committed Stage built: a newer Stage that runs or failed meanwhile
     // keeps its facts pending, and changes nothing here.
     const store = (await tx.execute(
-      sql`SELECT page_id::text AS page_id, source_hash FROM stage_page_facts`,
+      sql`SELECT page_id::text AS page_id, source_hash FROM stage_pages`,
     )) as unknown as { page_id: string; source_hash: string }[];
     const received = (await tx.execute(sql`
       SELECT item_id::text AS item_id, source_hash FROM plugin_feed_deliveries
@@ -721,4 +726,6 @@ export const CONTENT_FEED_OPS = [
   contentFeedStoreOp,
   contentFeedStatusOp,
   contentFeedRequestPassOp,
+  contentFeedCheckStoreOp,
+  contentFeedRebuildStoreOp,
 ] as const;

@@ -1,26 +1,26 @@
 {
   "slug": "site-search",
   "version": "2.0.0",
-  "declarationsDigest": "79427637f53708f576126226485b436625e2266e4df4f2600cd078465b206b98",
+  "declarationsDigest": "580d1352693b3bc8faceb845ee727379116d0ba289b4f0d42807c9613e153e92",
   "handlers": [
     {
       "handler": "observe (pages)",
       "small": {
         "pages": 50,
-        "calls": 7,
-        "rows": 6,
+        "calls": 13,
+        "rows": 8,
         "largest": {
           "call": "list module_counting",
-          "rows": 5
+          "rows": 6
         }
       },
       "large": {
         "pages": 5000,
-        "calls": 79,
-        "rows": 5001,
+        "calls": 133,
+        "rows": 5042,
         "largest": {
           "call": "list module_counting",
-          "rows": 200
+          "rows": 202
         }
       },
       "grew": null

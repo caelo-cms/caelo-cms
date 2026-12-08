@@ -827,7 +827,8 @@ export interface ContentFeedArgs {
  * A page's facts as a whole: its own with its chrome's parts put back in
  * document order (the parts before the body, the body's, the parts after).
  * The facts a whole-page read gives, but that a chrome text has no section
- * anchor.
+ * anchor, and that `output.outputHash` is the own facts' digest joined
+ * with the parts' hashes in document order (`<part>.<own>.<part>`).
  *
  * @throws when the call lacks a part the page names (a host fault).
  * @example
@@ -866,6 +867,10 @@ export function wholePageFacts(
     ...page.output,
     texts: around(page.output.texts, (p) => p.output?.texts ?? []),
     links: around(page.output.links, (p) => p.output?.links ?? []),
+    // The own facts' digest covers the body alone: the whole page's is it
+    // with its parts' hashes in document order (each part is keyed by the
+    // hash of its facts), so equal digests still mean equal facts.
+    outputHash: [...refs.before, page.output.outputHash, ...refs.after].join("."),
   };
   const audit = page.audit && {
     ...page.audit,

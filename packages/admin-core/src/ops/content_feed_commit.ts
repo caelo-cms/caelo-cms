@@ -237,12 +237,10 @@ async function commitStore(tx: TransactionRunner, runId: string): Promise<void> 
   await commitChromeParts(tx, runId, end.leaving);
   if (end.leaving.length > 0) {
     await tx.execute(sql`
-      DELETE FROM stage_page_fact_sets s USING stage_page_facts f
+      DELETE FROM stage_page_sets s USING stage_pages f
       WHERE f.page_id = ANY(${uuidArray(end.leaving)}) AND s.run_id = f.run_id AND s.page_id = f.page_id
     `);
-    await tx.execute(
-      sql`DELETE FROM stage_page_facts WHERE page_id = ANY(${uuidArray(end.leaving)})`,
-    );
+    await tx.execute(sql`DELETE FROM stage_pages WHERE page_id = ANY(${uuidArray(end.leaving)})`);
   }
   // The store rows name the Stage's sets; the sets they named before go.
   // One statement, so the run's sets are read once, and the delete reads
@@ -250,13 +248,13 @@ async function commitStore(tx: TransactionRunner, runId: string): Promise<void> 
   await tx.execute(sql`
     WITH n AS (
       SELECT page_id, run_id, source_hash, facts_hash, audit_hash, chrome_before, chrome_after, placements
-      FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid AND facts IS NOT NULL
+      FROM stage_page_sets WHERE run_id = ${runId}::uuid AND facts IS NOT NULL
     ), replaced AS (
-      DELETE FROM stage_page_fact_sets s USING n, stage_page_facts f
+      DELETE FROM stage_page_sets s USING n, stage_pages f
       WHERE f.page_id = n.page_id AND f.run_id <> n.run_id
         AND s.run_id = f.run_id AND s.page_id = f.page_id
     )
-    INSERT INTO stage_page_facts
+    INSERT INTO stage_pages
       (page_id, run_id, source_hash, facts_hash, audit_hash, chrome_before, chrome_after, placements, updated_at)
     SELECT page_id, run_id, source_hash, facts_hash, audit_hash, chrome_before, chrome_after, placements, now()
     FROM n
@@ -270,9 +268,9 @@ async function commitStore(tx: TransactionRunner, runId: string): Promise<void> 
   const [kept] = (await tx.execute(sql`
     WITH k AS (
       SELECT page_id, source_hash, facts_hash, audit_hash, chrome_before, chrome_after, placements
-      FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid AND facts IS NULL
+      FROM stage_page_sets WHERE run_id = ${runId}::uuid AND facts IS NULL
     ), updated AS (
-      UPDATE stage_page_facts f SET source_hash = k.source_hash, chrome_before = k.chrome_before,
+      UPDATE stage_pages f SET source_hash = k.source_hash, chrome_before = k.chrome_before,
         chrome_after = k.chrome_after, placements = k.placements, updated_at = now()
       FROM k
       WHERE f.page_id = k.page_id AND f.facts_hash = k.facts_hash AND f.audit_hash = k.audit_hash
@@ -291,12 +289,13 @@ async function commitStore(tx: TransactionRunner, runId: string): Promise<void> 
       DELETE FROM stage_chrome_part_sets s WHERE s.run_id = ${runId}::uuid
         AND (SELECT 1 FROM stage_chrome_parts p WHERE p.hash = s.hash AND p.run_id = s.run_id LIMIT 1) IS NULL
     )
-    DELETE FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid AND facts IS NULL
+    DELETE FROM stage_page_sets WHERE run_id = ${runId}::uuid AND facts IS NULL
   `);
   await tx.execute(sql`
-    INSERT INTO stage_page_store (id, filled_run_id, page_count, module_counts, updated_at)
-    VALUES (true, ${runId}::uuid, ${end.page_count}, ${jsonbParam(end.module_counts)}, now())
-    ON CONFLICT (id) DO UPDATE SET filled_run_id = EXCLUDED.filled_run_id, page_count = EXCLUDED.page_count,
+    INSERT INTO stage_page_store (id, filled_run_id, parts_filled_run_id, page_count, module_counts, updated_at)
+    VALUES (true, ${runId}::uuid, ${runId}::uuid, ${end.page_count}, ${jsonbParam(end.module_counts)}, now())
+    ON CONFLICT (id) DO UPDATE SET filled_run_id = EXCLUDED.filled_run_id,
+      parts_filled_run_id = EXCLUDED.parts_filled_run_id, page_count = EXCLUDED.page_count,
       module_counts = EXCLUDED.module_counts, updated_at = now()
   `);
 }
@@ -321,13 +320,13 @@ async function commitChromeParts(
   const [check] = (await tx.execute(sql`
     WITH n AS (
       SELECT page_id, chrome_before || chrome_after AS chrome
-      FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid
+      FROM stage_page_sets WHERE run_id = ${runId}::uuid
     ), o AS (
       SELECT f.chrome_before || f.chrome_after AS chrome
-      FROM stage_page_facts f JOIN n ON n.page_id = f.page_id
+      FROM stage_pages f JOIN n ON n.page_id = f.page_id
       UNION ALL
       SELECT f.chrome_before || f.chrome_after
-      FROM stage_page_facts f WHERE f.page_id = ANY(${uuidArray(leaving)})
+      FROM stage_pages f WHERE f.page_id = ANY(${uuidArray(leaving)})
     ), d AS (
       SELECT h, sum(k)::int AS k FROM (
         SELECT unnest(n.chrome) AS h, 1 AS k FROM n
@@ -460,8 +459,8 @@ async function applyPendingRows(
  */
 async function discardFactSets(tx: TransactionRunner, runId: string): Promise<void> {
   await tx.execute(sql`
-    DELETE FROM stage_page_fact_sets s WHERE s.run_id = ${runId}::uuid
-      AND NOT EXISTS (SELECT 1 FROM stage_page_facts f WHERE f.page_id = s.page_id AND f.run_id = s.run_id)
+    DELETE FROM stage_page_sets s WHERE s.run_id = ${runId}::uuid
+      AND NOT EXISTS (SELECT 1 FROM stage_pages f WHERE f.page_id = s.page_id AND f.run_id = s.run_id)
   `);
 }
 
@@ -486,7 +485,7 @@ async function stillCatchingUp(tx: TransactionRunner, pluginId: string): Promise
   if (!s || s.digest === null || s.pass_digest !== null || s.pass_requested_at !== null)
     return true;
   const store = (await tx.execute(
-    sql`SELECT page_id::text AS page_id, source_hash FROM stage_page_facts`,
+    sql`SELECT page_id::text AS page_id, source_hash FROM stage_pages`,
   )) as unknown as { page_id: string; source_hash: string }[];
   const received = (await tx.execute(sql`
     SELECT item_id::text AS item_id, source_hash, digest FROM plugin_feed_deliveries
@@ -550,7 +549,7 @@ function runsOf(table: string) {
 export function orphanedRunsStatement() {
   return sql`
     WITH candidates AS (
-      SELECT run_id FROM ${runsOf("stage_page_fact_sets")} s
+      SELECT run_id FROM ${runsOf("stage_page_sets")} s
       UNION SELECT run_id FROM ${runsOf("stage_chrome_part_sets")} c
       UNION SELECT run_id FROM ${runsOf("plugin_feed_rows_pending")} r
       UNION SELECT run_id FROM ${runsOf("plugin_feed_delivery_pending")} d
@@ -563,9 +562,9 @@ export function orphanedRunsStatement() {
     WHERE coalesce((SELECT d.status FROM deploy_runs d WHERE d.id = c.run_id LIMIT 1), 'gone')
             IN ('failed', 'gone')
       AND (SELECT 1 FROM stage_output_commits o WHERE o.run_id = c.run_id LIMIT 1) IS NULL
-      AND (SELECT 1 FROM stage_page_facts f
+      AND (SELECT 1 FROM stage_pages f
            WHERE f.run_id = c.run_id
-             AND f.page_id = (SELECT s.page_id FROM stage_page_fact_sets s
+             AND f.page_id = (SELECT s.page_id FROM stage_page_sets s
                               WHERE s.run_id = c.run_id ORDER BY s.page_id LIMIT 1)
            LIMIT 1) IS NULL
       AND (SELECT 1 FROM stage_chrome_parts p

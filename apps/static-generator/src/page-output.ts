@@ -54,7 +54,7 @@ import {
 } from "@caelo-cms/plugin-host";
 import type { PageOutputFacts, PageOutputLink, PageOutputModule } from "@caelo-cms/plugin-sdk";
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import { readKey, stripPageParts } from "@caelo-cms/shared";
+import { readKey, splitPageParts } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 
 /** One page of a chunk, as the collector reads it. */
@@ -162,16 +162,21 @@ function pageOutputHash(html: string, meta: PageMeta | undefined): string {
  * decide which links are the site's own) and the sitemap's alternates for
  * the page. Codex on #1845: keyed by the HTML alone, a Stage that changed
  * only a public domain or the sitemap setting kept every page's old facts.
+ * S3 (#1876): and where its parts are cut (`PageParts.marks`, Codex on
+ * #1952): an edit that moves markup across a part's boundary without
+ * changing the HTML must read the page again, or its facts keep the old
+ * partition.
  */
 export function stagedPageHash(
   html: string,
   meta: PageMeta | undefined,
   hosts: SiteHosts,
   alternates: ReturnType<typeof pageSitemapAlternates>,
+  marks = "",
 ): string {
   const hostsKey = [...hosts].sort().join(",");
   return pageHtmlHash(
-    `${pageOutputHash(html, meta)}\u0000${hostsKey}\u0000${stableJson(alternates)}`,
+    `${pageOutputHash(html, meta)}\u0000${hostsKey}\u0000${stableJson(alternates)}\u0000${marks}`,
   );
 }
 
@@ -393,11 +398,13 @@ export class PageOutputCollector {
       firsts.map((p) => {
         const url = new URL(p.path, this.siteBaseUrl).toString();
         const alternates = pageSitemapAlternates({ path: p.path, url }, this.hosts, sitemap);
+        // As it ships, but for the placement stamps: the part marks hold a
+        // token of this process, which no hash may depend on; their kinds
+        // and offsets (where the parts are cut) count.
+        const split = splitPageParts(p.html);
         return [
           p.pageId,
-          // As it ships, but for the placement stamps: the part marks hold
-          // a token of this process, which no hash may depend on.
-          stagedPageHash(stripPageParts(p.html), meta.get(p.pageId), this.hosts, alternates),
+          stagedPageHash(split.html, meta.get(p.pageId), this.hosts, alternates, split.marks),
         ] as const;
       }),
     );

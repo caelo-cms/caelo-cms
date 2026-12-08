@@ -60,6 +60,7 @@ import {
 } from "@caelo-cms/plugin-host";
 import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
 import {
+  assertNoPageParts,
   type BuildSearchFeed,
   buildMediaUrl,
   ChromeRenders,
@@ -1839,6 +1840,8 @@ async function buildSite(
       for (const p of pages) {
         // The feed's placement stamps and part marks never reach a published file.
         const content = pageOutput ? stripPageParts(stripContentInstances(p.html)) : p.html;
+        // Review of #1952 (N5): a mark left over stops the build, loudly.
+        if (pageOutput) assertNoPageParts(content, p.relPath);
         // #1878 — the record names each file by its bytes.
         if (recording !== null) hashOf.set(p, fileHash(content));
         await writeBuildFile(p.relPath, content, contentTypeOverrides[p.relPath]);

@@ -14,7 +14,12 @@ import type { PageOutputFacts } from "./page-output.js";
 const text = (t: string) => ({ text: t }) as unknown as PageOutputFacts["texts"][number];
 const link = (t: string) => ({ text: t }) as unknown as PageOutputFacts["links"][number];
 const output = (texts: string[]) =>
-  ({ pageId: "p", texts: texts.map(text), links: texts.map(link) }) as unknown as PageOutputFacts;
+  ({
+    pageId: "p",
+    texts: texts.map(text),
+    links: texts.map(link),
+    outputHash: "own",
+  }) as unknown as PageOutputFacts;
 const audit = (texts: string[]) =>
   ({
     pageId: "p",
@@ -51,6 +56,12 @@ describe("wholePageFacts (S3, #1876)", () => {
     expect(whole.audit?.headings.map((h) => h.text)).toEqual(["Header", "Body", "Footer"]);
     // Page-wide facts are the page's own.
     expect(whole.audit?.title).toBe("T");
+  });
+
+  it("gives the whole page a digest of its own facts and its parts (review of #1952, N2)", () => {
+    expect(wholePageFacts(page, chrome).output?.outputHash).toBe("h.own.f");
+    const otherFooter = { ...page, chrome: { before: ["h"], after: ["h"] } };
+    expect(wholePageFacts(otherFooter, chrome).output?.outputHash).toBe("h.own.h");
   });
 
   it("leaves a page without parts as it is", () => {

@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from "bun:test";
 import {
+  assertNoPageParts,
   PAGE_BODY_START,
   PAGE_BODY_STOP,
   PAGE_PART_CUT,
@@ -16,22 +17,55 @@ describe("splitPageParts", () => {
     const parts = splitPageParts(html);
     expect(parts.html).toBe("<body><nav>…</nav><main>…</main></body>");
     expect(parts.boundaries).toEqual([6, 18, 18, 32]);
-    expect(parts.body).toEqual({ start: 18, stop: 32 });
+    expect(parts.marks).toBe("c6,c18,s18,e32");
+    expect(parts.body).toEqual({ start: 18, stop: 32, index: 2 });
     expect(stripPageParts(html)).toBe(parts.html);
   });
 
   it("leaves a page without marks as it is", () => {
-    expect(splitPageParts("<p>x</p>")).toEqual({ html: "<p>x</p>", boundaries: [], body: null });
+    expect(splitPageParts("<p>x</p>")).toEqual({
+      html: "<p>x</p>",
+      boundaries: [],
+      marks: "",
+      body: null,
+    });
   });
 
   it("tells no body apart when a layout shows its content twice", () => {
     const html = `${PAGE_BODY_START}a${PAGE_BODY_STOP}${PAGE_BODY_START}b${PAGE_BODY_STOP}`;
-    expect(splitPageParts(html)).toEqual({ html: "ab", boundaries: [0, 1, 1, 2], body: null });
+    expect(splitPageParts(html)).toEqual({
+      html: "ab",
+      boundaries: [0, 1, 1, 2],
+      marks: "s0,e1,s1,e2",
+      body: null,
+    });
   });
 
   it("keeps text that only looks like a mark", () => {
     const fake = "\u0000caelo:part:not-this-process:cut\u0000";
     expect(splitPageParts(`a${fake}b`).html).toBe(`a${fake}b`);
+  });
+
+  it("names the body by its start mark when the body is empty (review of #1952, N3)", () => {
+    const html = `${PAGE_PART_CUT}h${PAGE_PART_CUT}${PAGE_BODY_START}${PAGE_BODY_STOP}${PAGE_PART_CUT}f${PAGE_PART_CUT}`;
+    const parts = splitPageParts(html);
+    expect(parts.boundaries).toEqual([0, 1, 1, 1, 1, 2]);
+    expect(parts.body).toEqual({ start: 1, stop: 1, index: 2 });
+  });
+});
+
+describe("assertNoPageParts (review of #1952, N5)", () => {
+  it("passes a page whose marks are gone", () => {
+    expect(() =>
+      assertNoPageParts(stripPageParts(`a${PAGE_PART_CUT}b`), "/index.html"),
+    ).not.toThrow();
+  });
+
+  it("fails loudly on a mark that survived", () => {
+    const fake = "\u0000caelo:part:not-this-process:cut\u0000";
+    expect(() => assertNoPageParts(stripPageParts(`a${fake}b`), "/index.html")).toThrow(
+      /\/index\.html: the page still holds a content-feed part mark/,
+    );
   });
 });
 

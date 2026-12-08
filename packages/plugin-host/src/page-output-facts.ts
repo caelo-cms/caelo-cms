@@ -257,8 +257,15 @@ export function pageHtmlFactsSink(
   const links: PageHtmlLink[] = [];
   const linkAt: number[] = [];
   const stack: Scope[] = [];
-  const open: { href: string; label: string | null; scope: Scope; text: string; depth: number }[] =
-    [];
+  const open: {
+    href: string;
+    label: string | null;
+    scope: Scope;
+    text: string;
+    depth: number;
+    /** Where its open tag starts: a link belongs to the part it opens in. */
+    at: number;
+  }[] = [];
   const top = (): Scope => stack[stack.length - 1] ?? ROOT;
   const regionAt = sourceRegionLookup(input.html);
   let textChars = 0;
@@ -373,6 +380,7 @@ export function pageHtmlFactsSink(
           scope,
           text: "",
           depth: stack.length,
+          at,
         });
       }
     },
@@ -402,7 +410,9 @@ export function pageHtmlFactsSink(
           pluginSlug: last.scope.region?.slug ?? null,
           pluginSource: last.scope.region?.source ?? null,
         });
-        linkAt.push(cursor().startIndex);
+        // At its open tag (review of #1952, N4): a link the parser closes
+        // past the body's end, implied by a later close tag, stays the body's.
+        linkAt.push(last.at);
       }
       stack.pop();
     },

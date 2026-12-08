@@ -18,7 +18,8 @@
  * | excluded pages                                   |                                      |
  *
  * An explicit mode on the content instance, then on the module, wins over
- * the automatic rule. The thresholds are placement steps the host knows
+ * the automatic rule, except in the layout: its chrome never counts as a
+ * page's text (the settings' texts say so). The thresholds are placement steps the host knows
  * (`contentFeed` subscription `placementSteps`), so a module crossing one
  * makes the same Stage deliver every page it is on again.
  */

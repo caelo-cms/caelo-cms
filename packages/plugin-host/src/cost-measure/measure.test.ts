@@ -45,6 +45,7 @@ function feedPlugin(
   slug: string,
   feed: (ctx: Ctx, args: ContentFeedArgs) => Promise<unknown>,
   extra: readonly ("cms_admin" | "ai_provider")[] = [],
+  chrome: "pages" | "items" = "pages",
 ) {
   return definePlugin({
     slug,
@@ -69,6 +70,7 @@ function feedPlugin(
           items: "pages",
           details: ["output"],
           ownRows: [{ table: "page_index", key: "page_id" }],
+          chrome,
         },
       ],
     },
@@ -129,6 +131,35 @@ describe("#1843 — the measurement before activation", () => {
     expect(m.refusal).toContain("readAll page_index");
     expect(m.refusal).toContain("read rows by the keys of the call's pages");
     expect(describeCost(m)[0]).toContain("cannot be activated");
+  });
+
+  it("measures chrome changes too (review of #1952): a handler that reads its whole table on one is refused", async () => {
+    const seen = { changes: 0, parts: 0 };
+    const handler = async (ctx: Ctx, args: ContentFeedArgs) => {
+      seen.changes += args.chromeChanges.length;
+      seen.parts = Math.max(seen.parts, Object.keys(args.chrome).length);
+      if (args.chromeChanges.length > 0) await ctx.adminQuery.readAll("page_index");
+      else if (args.pages.length > 0)
+        await ctx.adminQuery.readByKeys(
+          "page_index",
+          "page_id",
+          args.pages.map((p) => p.pageId),
+        );
+      return indexRows(args);
+    };
+    const items = feedPlugin("cost-chrome", handler, [], "items");
+    const m = await measureFeedCost(manifestFromDefinition(items), inProcess(items));
+    expect(m.refusal).toContain(
+      "cost-chrome: the cost per page of feed (pages) grows with the site",
+    );
+    // Every page of both sites came as a chrome change, each call with the
+    // parts its pages name only: its pages' breadcrumbs and the footer.
+    expect(seen.changes).toBe(5_050);
+    expect(seen.parts).toBeLessThanOrEqual(201);
+    // With whole pages (`chrome: "pages"`) a chrome change is a page change.
+    const pages = feedPlugin("cost-chrome-pages", handler);
+    const p = await measureFeedCost(manifestFromDefinition(pages), inProcess(pages));
+    expect(p.refusal).toBeNull();
   });
 
   it("refuses a handler that asks for everything", async () => {

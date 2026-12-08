@@ -19,6 +19,9 @@ import {
 import {
   type ComposeModule,
   composePageWithLayout,
+  PAGE_BODY_START,
+  PAGE_BODY_STOP,
+  PAGE_PART_CUT,
   splitPageParts,
   stripContentInstances,
 } from "@caelo-cms/shared";
@@ -205,7 +208,10 @@ function expectWhole(seed: number, longBody = false) {
     ),
     links: oldOutput.links.map((l) => ({ ...l, targetPageId: null })),
   };
-  expect(now.output).toEqual(expected as unknown as PageOutputFacts);
+  // The digest is the generator's to set (over the own facts) and
+  // wholePageFacts' to extend with the parts' hashes: not compared here.
+  const { outputHash: _whole, ...nowOutput } = now.output;
+  expect(nowOutput).toEqual(expected as unknown as typeof nowOutput);
   return now;
 }
 
@@ -263,5 +269,89 @@ describe("extractStagedPageFacts", () => {
     });
     expect(read.chrome).toEqual({ before: [], after: [] });
     expect(read.output.texts.map((t) => t.text)).toEqual(["Start", "Text"]);
+  });
+});
+
+describe("extractStagedPageFacts at the body's edges (review of #1952)", () => {
+  const layout = (around: string) =>
+    `<html lang="de"><head><title>Preise</title></head><body>${around}</body></html>`;
+  const read = (html: string) =>
+    extractStagedPageFacts({
+      pageId: "p",
+      path: "/de/preise/",
+      url: URL,
+      html,
+      composed: [],
+      siteOrigins: ORIGINS,
+      hosts: HOSTS,
+      sitemap: "no-sitemap",
+    });
+  const linkTexts = (parts: readonly { output: { links: readonly { text: string }[] } }[]) =>
+    parts.flatMap((p) => p.output.links.map((l) => l.text));
+
+  it("keeps the footer after an empty body (N3: a template that renders nothing)", () => {
+    // As the build ships it: the slots unwrapped, the empty body's marks at
+    // one offset with the footer's first cut.
+    const html = layout(
+      `${PAGE_PART_CUT}<nav><a href="/de/">Start</a></nav>${PAGE_PART_CUT}${PAGE_BODY_START}${PAGE_BODY_STOP}${PAGE_PART_CUT}<div><a href="/de/impressum/">Impressum</a></div>${PAGE_PART_CUT}`,
+    );
+    const split = splitPageParts(html);
+    expect(split.body?.start).toBe(split.body?.stop as number);
+    const facts = read(html);
+    expect(facts.output.links).toEqual([]);
+    expect(linkTexts(facts.chrome.before)).toEqual(["Start"]);
+    expect(linkTexts(facts.chrome.after)).toEqual(["Impressum"]);
+    const old = before(html, []);
+    const now = after(html, []);
+    expect(now.audit).toEqual(old.audit);
+  });
+
+  it("keeps a link the layout closes in the body it opens in (N4)", () => {
+    // The body's last link left open: the layout's `</main>` closes it.
+    const html = layout(
+      `${PAGE_PART_CUT}<nav><a href="/de/">Start</a></nav>${PAGE_PART_CUT}<main>${PAGE_BODY_START}<p>Text <a href="/de/x/">Offen${PAGE_BODY_STOP}</main>${PAGE_PART_CUT}<div><a href="/de/impressum/">Impressum</a></div>${PAGE_PART_CUT}`,
+    );
+    const facts = read(html);
+    expect(facts.output.links.map((l) => l.text)).toEqual(["Offen"]);
+    expect(facts.audit.links.map((l) => l.text)).toEqual(["Offen"]);
+    expect(linkTexts(facts.chrome.after)).toEqual(["Impressum"]);
+    const old = before(html, []);
+    const now = after(html, []);
+    expect(now.audit).toEqual(old.audit);
+  });
+});
+
+describe("extractStagedPageFacts caps (Codex on #1952)", () => {
+  it("joins the parts past the feed's cap per side into the side's last part", () => {
+    const placements = Array.from(
+      { length: 205 },
+      (_, i) => `${PAGE_PART_CUT}<p>Teil ${i}</p>${PAGE_PART_CUT}`,
+    ).join("");
+    const html = `<html><body>${placements}${PAGE_BODY_START}<p>Text</p>${PAGE_BODY_STOP}</body></html>`;
+    const read = extractStagedPageFacts({
+      pageId: "p",
+      path: "/de/preise/",
+      url: URL,
+      html,
+      composed: [],
+      siteOrigins: ORIGINS,
+      hosts: HOSTS,
+      sitemap: "no-sitemap",
+    });
+    expect(read.chrome.before).toHaveLength(200);
+    expect(read.chrome.before[198]?.output.texts.map((t) => t.text)).toEqual(["Teil 198"]);
+    expect(read.chrome.before[199]?.output.texts.map((t) => t.text)).toEqual([
+      "Teil 199",
+      "Teil 200",
+      "Teil 201",
+      "Teil 202",
+      "Teil 203",
+      "Teil 204",
+    ]);
+    // Put back together, the page is whole as before.
+    const old = before(html, []);
+    const now = after(html, []);
+    expect(now.audit).toEqual(old.audit);
+    expect(now.output.texts.map((t) => t.text)).toEqual(old.output.texts.map((t) => t.text));
   });
 });

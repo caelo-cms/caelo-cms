@@ -101,6 +101,8 @@ interface OpenLink {
   /** The `alt` of the images inside it: an image link's name (a linked logo). */
   imageAlt: string;
   readonly depth: number;
+  /** Where its open tag starts: a link belongs to the part it opens in. */
+  readonly at: number;
 }
 
 function collapse(s: string): string {
@@ -354,6 +356,7 @@ export function auditPageFactsSink(
           text: "",
           imageAlt: "",
           depth: stack.length,
+          at,
         });
       }
     },
@@ -387,7 +390,8 @@ export function auditPageFactsSink(
             pluginSlug: last.scope.pluginSlug,
             pluginSource: last.scope.pluginSource,
           });
-          linkAt.push(cursor().startIndex);
+          // At its open tag (review of #1952, N4), as the output facts do.
+          linkAt.push(last.at);
         }
       }
       collectors.close(name, stack.length);

@@ -37,7 +37,7 @@
  */
 
 import type { PluginAuditPageFacts } from "@caelo-cms/plugin-sdk";
-import { splitPageParts } from "@caelo-cms/shared";
+import { MAX_CHROME_PARTS_PER_SIDE, splitPageParts } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
 import {
   type AuditFactOffsets,
@@ -181,7 +181,9 @@ export function extractStagedPageFacts(input: StagedPageInput): StagedPageFacts 
     images: stretchesOf(cutAt, audAt.images),
   };
   if (Object.values(s).some((x) => x === null)) return whole;
-  const body = stretchesOf(cutAt, [split.body.start])?.[0] as number;
+  // The stretch after the body-start mark (review of #1952, N3): counting
+  // the marks at its offset would take the stop mark of an empty body too.
+  const body = split.body.index + 1;
   const outTexts = cut(outputFacts.texts, s.outTexts as number[], body);
   const outLinks = cut(outputFacts.links, s.outLinks as number[], body);
   const audTexts = cut(auditFacts.texts, s.audTexts as number[], body);
@@ -198,19 +200,35 @@ export function extractStagedPageFacts(input: StagedPageInput): StagedPageFacts 
       ...images.parts.keys(),
     ]),
   ].sort((a, b) => a - b);
-  const partOf = (k: number): StagedChromePartFacts => ({
+  // Each part one stretch; past the feed's cap per side (a layout with more
+  // placements than it keeps, Codex on #1952), the stretches beyond it
+  // come together in the side's last part, in their order.
+  const grouped = (list: readonly number[]): number[][] =>
+    list.length <= MAX_CHROME_PARTS_PER_SIDE
+      ? list.map((k) => [k])
+      : [
+          ...list.slice(0, MAX_CHROME_PARTS_PER_SIDE - 1).map((k) => [k]),
+          list.slice(MAX_CHROME_PARTS_PER_SIDE - 1),
+        ];
+  const of = <T>(parts: Map<number, T[]>, ks: readonly number[]): T[] =>
+    ks.flatMap((k) => parts.get(k) ?? []);
+  const partOf = (ks: readonly number[]): StagedChromePartFacts => ({
     output: {
       // Decided (S3): a chrome text has no section anchor of its own.
-      texts: (outTexts.parts.get(k) ?? []).map((t) => ({ ...t, anchor: null })),
-      links: outLinks.parts.get(k) ?? [],
+      texts: of(outTexts.parts, ks).map((t) => ({ ...t, anchor: null })),
+      links: of(outLinks.parts, ks),
     },
     audit: {
-      texts: audTexts.parts.get(k) ?? [],
-      links: audLinks.parts.get(k) ?? [],
-      headings: headings.parts.get(k) ?? [],
-      images: images.parts.get(k) ?? [],
+      texts: of(audTexts.parts, ks),
+      links: of(audLinks.parts, ks),
+      headings: of(headings.parts, ks),
+      images: of(images.parts, ks),
     },
   });
+  const sides = {
+    before: grouped(stretches.filter((k) => k < body)),
+    after: grouped(stretches.filter((k) => k > body)),
+  };
   return {
     output: { ...outputFacts, texts: outTexts.own, links: outLinks.own },
     audit: {
@@ -220,9 +238,6 @@ export function extractStagedPageFacts(input: StagedPageInput): StagedPageFacts 
       headings: headings.own,
       images: images.own,
     },
-    chrome: {
-      before: stretches.filter((k) => k < body).map(partOf),
-      after: stretches.filter((k) => k > body).map(partOf),
-    },
+    chrome: { before: sides.before.map(partOf), after: sides.after.map(partOf) },
   };
 }

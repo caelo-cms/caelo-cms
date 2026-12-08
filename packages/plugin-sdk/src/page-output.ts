@@ -173,7 +173,12 @@ export interface PageOutputFacts {
   readonly modules: readonly PageOutputModule[];
   readonly texts: readonly PageOutputText[];
   readonly links: readonly PageOutputLink[];
-  /** A digest of everything above; equal digests, equal facts. */
+  /**
+   * A digest of everything above; equal digests, equal facts. A content-feed
+   * page's own facts digest its body's facts; put together with its chrome
+   * parts (`wholePageFacts`) it is that digest and the parts' hashes in
+   * document order, joined by `.`.
+   */
   readonly outputHash: string;
 }
 

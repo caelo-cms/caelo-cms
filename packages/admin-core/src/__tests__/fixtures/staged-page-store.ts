@@ -3,8 +3,8 @@
 /**
  * #1843 — the staged page store as a committed Stage leaves it, for tests
  * that fill it by SQL instead of building pages: a Stage of the staging
- * target, the facts set it read of each page (`stage_page_fact_sets`) and
- * the store row that names the set (`stage_page_facts`). One place for the
+ * target, the facts set it read of each page (`stage_page_sets`) and
+ * the store row that names the set (`stage_pages`). One place for the
  * store's shape, so a test seeds what the commit would have written.
  */
 
@@ -57,12 +57,12 @@ export async function seedStoredPages(
     })),
   );
   await tx`
-    INSERT INTO stage_page_fact_sets (run_id, page_id, source_hash, facts_hash, facts, audit_hash, audit_facts, placements)
+    INSERT INTO stage_page_sets (run_id, page_id, source_hash, facts_hash, facts, audit_hash, audit_facts, placements)
     SELECT ${runId}::uuid, x.page_id, x.source_hash, x.facts_hash, x.facts, x.audit_hash, x.audit_facts, x.placements
     FROM jsonb_to_recordset(${rows}::text::jsonb)
       AS x(page_id uuid, source_hash text, facts_hash text, facts jsonb, audit_hash text, audit_facts jsonb, placements jsonb)`;
   await tx`
-    INSERT INTO stage_page_facts (page_id, run_id, source_hash, facts_hash, audit_hash, placements)
+    INSERT INTO stage_pages (page_id, run_id, source_hash, facts_hash, audit_hash, placements)
     SELECT x.page_id, ${runId}::uuid, x.source_hash, x.facts_hash, x.audit_hash, x.placements
     FROM jsonb_to_recordset(${rows}::text::jsonb)
       AS x(page_id uuid, source_hash text, facts_hash text, audit_hash text, placements jsonb)`;
@@ -70,8 +70,8 @@ export async function seedStoredPages(
 
 /** Empties the store: its rows, every Stage's facts sets and its chrome parts. */
 export async function clearStagedPageStore(tx: Tx): Promise<void> {
-  await tx`DELETE FROM stage_page_facts`;
-  await tx`DELETE FROM stage_page_fact_sets`;
+  await tx`DELETE FROM stage_pages`;
+  await tx`DELETE FROM stage_page_sets`;
   await tx`DELETE FROM stage_chrome_parts`;
   await tx`DELETE FROM stage_chrome_part_sets`;
 }

@@ -99,6 +99,19 @@ async function ok<T>(op: string, input: unknown): Promise<T> {
   return r.value as T;
 }
 
+/** Review of #1952 — the store's maintained counts equal a recount. */
+async function expectStoreAddsUp(): Promise<void> {
+  const r = await execute(
+    registry,
+    adapter,
+    { ...HUMAN, actorKind: "system" },
+    "content_feed.check_store",
+    {},
+  );
+  if (!r.ok) throw new Error(`content_feed.check_store failed: ${JSON.stringify(r.error)}`);
+  expect(r.value).toMatchObject({ ok: true });
+}
+
 async function wipe(): Promise<void> {
   resetPluginHost();
   resetPluginHostSync();
@@ -146,6 +159,7 @@ async function stage(): Promise<string> {
     repoRoot: root,
   });
   await markAudited(staged.runId);
+  await expectStoreAddsUp();
   return staged.runId;
 }
 
@@ -154,6 +168,7 @@ async function catchUp(): Promise<void> {
   itemCalls.length = 0;
   const slice = await runContentFeedPasses({ deadline: Date.now() + 120_000 });
   expect(slice.failed).toEqual({});
+  await expectStoreAddsUp();
 }
 
 /** The built file of a page in the Stage `runId` wrote, and the page's path. */
@@ -181,7 +196,7 @@ async function storedParts(): Promise<Map<string, number>> {
 /** Per store row, the Stage whose facts set holds its own facts. */
 async function factsRuns(): Promise<Map<string, string>> {
   const rows = (await sqlSystem(
-    (tx) => tx`SELECT page_id::text AS page_id, run_id::text AS run_id FROM stage_page_facts`,
+    (tx) => tx`SELECT page_id::text AS page_id, run_id::text AS run_id FROM stage_pages`,
   )) as { page_id: string; run_id: string }[];
   return new Map(rows.map((r) => [r.page_id, r.run_id]));
 }

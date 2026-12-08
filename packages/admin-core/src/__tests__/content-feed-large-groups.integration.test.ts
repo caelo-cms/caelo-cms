@@ -186,7 +186,7 @@ beforeAll(async () => {
   });
   await sqlSystem(async (tx) => {
     await seedStoredPages(tx, await seedStageRun(tx, SYSTEM_ACTOR_ID), pages);
-    await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${ids.length}, '{}'::jsonb)`;
+    await tx`INSERT INTO stage_page_store (id, parts_filled_run_id, page_count, module_counts) VALUES (true, gen_random_uuid(), ${ids.length}, '{}'::jsonb)`;
   });
   const report = await bootstrap({
     infra: { adapter, registry },

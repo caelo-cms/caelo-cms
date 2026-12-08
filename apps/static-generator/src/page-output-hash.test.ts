@@ -8,6 +8,13 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import {
+  composePageWithLayout,
+  PAGE_BODY_START,
+  PAGE_BODY_STOP,
+  PAGE_PART_CUT,
+  splitPageParts,
+} from "@caelo-cms/shared";
 import { stagedPageHash } from "./page-output.js";
 
 const html = "<html><body><a href='https://example.org/x'>x</a></body></html>";
@@ -47,5 +54,52 @@ describe("stagedPageHash", () => {
         null,
       ),
     ).not.toBe(base);
+  });
+
+  describe("where the page's parts are cut (Codex on #1952)", () => {
+    const hashOf = (marked: string) => {
+      const split = splitPageParts(marked);
+      return stagedPageHash(split.html, undefined, hosts, null, split.marks);
+    };
+
+    it("changes when markup moves across a boundary and the HTML stays the same", () => {
+      const inChrome = `<body>${PAGE_PART_CUT}<a href="/target/">Target</a>${PAGE_PART_CUT}${PAGE_BODY_START}<p>Body</p>${PAGE_BODY_STOP}</body>`;
+      const inBody = `<body>${PAGE_PART_CUT}${PAGE_PART_CUT}${PAGE_BODY_START}<a href="/target/">Target</a><p>Body</p>${PAGE_BODY_STOP}</body>`;
+      expect(splitPageParts(inChrome).html).toBe(splitPageParts(inBody).html);
+      expect(hashOf(inChrome)).not.toBe(hashOf(inBody));
+    });
+
+    it("changes when a link moves from before the layout's content slot to the template's start", () => {
+      const compose = (layoutHtml: string, templateHtml: string) =>
+        composePageWithLayout({
+          templateHtml,
+          templateCss: "",
+          blocks: [],
+          layoutHtml,
+          layoutCss: "",
+          layoutBlocks: [],
+          stampContentInstances: true,
+          markParts: true,
+        } as unknown as Parameters<typeof composePageWithLayout>[0]).html;
+      const head = "<html><head><title>T</title></head><body>";
+      const inLayout = compose(
+        `${head}<a href="/target/">Target</a><caelo-slot name="content"></caelo-slot></body></html>`,
+        "<p>Body</p>",
+      );
+      const inTemplate = compose(
+        `${head}<caelo-slot name="content"></caelo-slot></body></html>`,
+        `<a href="/target/">Target</a><p>Body</p>`,
+      );
+      expect(hashOf(inLayout)).not.toBe(hashOf(inTemplate));
+    });
+
+    it("does not depend on the process's mark token", () => {
+      const marked = `<body>${PAGE_PART_CUT}<nav></nav>${PAGE_PART_CUT}${PAGE_BODY_START}<p>B</p>${PAGE_BODY_STOP}</body>`;
+      const split = splitPageParts(marked);
+      expect(split.marks).toBe("c6,c17,s17,e25");
+      expect(hashOf(marked)).toBe(
+        stagedPageHash(split.html, undefined, hosts, null, "c6,c17,s17,e25"),
+      );
+    });
   });
 });

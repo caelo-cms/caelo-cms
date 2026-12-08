@@ -286,7 +286,7 @@ async function seedStore(n: number): Promise<string[]> {
         };
       }),
     );
-    await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${n}, '{}'::jsonb)
+    await tx`INSERT INTO stage_page_store (id, parts_filled_run_id, page_count, module_counts) VALUES (true, gen_random_uuid(), ${n}, '{}'::jsonb)
              ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
   });
   return ids;
@@ -506,12 +506,12 @@ describe("the full pass (#1843)", () => {
     const gone = ids[1] as string;
     await sqlSystem(async (tx) => {
       const f = factsOf(changed, "p0-new");
-      await tx`UPDATE stage_page_facts SET source_hash = ${hex("changed")}, facts_hash = ${f.outputHash}
+      await tx`UPDATE stage_pages SET source_hash = ${hex("changed")}, facts_hash = ${f.outputHash}
                WHERE page_id = ${changed}::uuid`;
-      await tx`UPDATE stage_page_fact_sets s SET source_hash = ${hex("changed")}, facts_hash = ${f.outputHash},
-               facts = ${JSON.stringify(f)}::text::jsonb FROM stage_page_facts f
+      await tx`UPDATE stage_page_sets s SET source_hash = ${hex("changed")}, facts_hash = ${f.outputHash},
+               facts = ${JSON.stringify(f)}::text::jsonb FROM stage_pages f
                WHERE f.page_id = ${changed}::uuid AND s.run_id = f.run_id AND s.page_id = f.page_id`;
-      await tx`DELETE FROM stage_page_facts WHERE page_id = ${gone}::uuid`;
+      await tx`DELETE FROM stage_pages WHERE page_id = ${gone}::uuid`;
     });
     ownCalls.length = 0;
     const slice = await pass();
@@ -536,12 +536,12 @@ describe("the full pass (#1843)", () => {
     // A Stage takes away a page the walk has not reached.
     const remaining = await sqlSystem(
       async (tx) =>
-        (await tx`SELECT page_id::text AS id FROM stage_page_facts ORDER BY page_id DESC LIMIT 1`) as {
+        (await tx`SELECT page_id::text AS id FROM stage_pages ORDER BY page_id DESC LIMIT 1`) as {
           id: string;
         }[],
     );
     const gone = remaining[0]?.id as string;
-    await sqlSystem((tx) => tx`DELETE FROM stage_page_facts WHERE page_id = ${gone}::uuid`);
+    await sqlSystem((tx) => tx`DELETE FROM stage_pages WHERE page_id = ${gone}::uuid`);
     ownCalls.length = 0;
     const slice = await pass();
     expect(slice.finished).toEqual([OWN]);
@@ -555,7 +555,7 @@ describe("the content feed at a Stage (#1843)", () => {
     const services = localBuildPluginServices;
     const store = await sqlSystem(
       async (tx) =>
-        (await tx`SELECT page_id::text AS id, source_hash FROM stage_page_facts ORDER BY page_id`) as {
+        (await tx`SELECT page_id::text AS id, source_hash FROM stage_pages ORDER BY page_id`) as {
           id: string;
           source_hash: string;
         }[],
@@ -634,7 +634,7 @@ describe("the content feed at a Stage (#1843)", () => {
     await boot([ownPlugin, outPlugin(OUT(1))]);
     const store = await sqlSystem(
       async (tx) =>
-        (await tx`SELECT page_id::text AS id, source_hash FROM stage_page_facts ORDER BY page_id`) as {
+        (await tx`SELECT page_id::text AS id, source_hash FROM stage_pages ORDER BY page_id`) as {
           id: string;
           source_hash: string;
         }[],

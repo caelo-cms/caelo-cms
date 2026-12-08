@@ -167,7 +167,7 @@ async function stagePages(pages: readonly PageOutputFacts[]): Promise<void> {
         };
       }),
     );
-    await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${pages.length}, '{}'::jsonb)
+    await tx`INSERT INTO stage_page_store (id, parts_filled_run_id, page_count, module_counts) VALUES (true, gen_random_uuid(), ${pages.length}, '{}'::jsonb)
              ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
   });
 }

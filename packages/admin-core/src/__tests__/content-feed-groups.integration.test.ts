@@ -228,7 +228,7 @@ async function seed(
         };
       }),
     );
-    await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${ids.length}, '{}'::jsonb)
+    await tx`INSERT INTO stage_page_store (id, parts_filled_run_id, page_count, module_counts) VALUES (true, gen_random_uuid(), ${ids.length}, '{}'::jsonb)
              ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
     const [plugin] = (await tx`SELECT id::text AS id FROM plugins WHERE slug = ${SLUG}`) as {
       id: string;
@@ -272,7 +272,7 @@ async function stage(
   });
   const store = await sqlSystem(
     async (tx) =>
-      (await tx`SELECT page_id::text AS id, source_hash FROM stage_page_facts`) as {
+      (await tx`SELECT page_id::text AS id, source_hash FROM stage_pages`) as {
         id: string;
         source_hash: string;
       }[],

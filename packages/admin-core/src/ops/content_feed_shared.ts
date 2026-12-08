@@ -114,7 +114,7 @@ export function moduleCountChanges(
 /** Every page id in the staged page store (its keys only). */
 export async function storedPageIds(tx: TransactionRunner): Promise<string[]> {
   const rows = (await tx.execute(
-    sql`SELECT page_id::text AS page_id FROM stage_page_facts`,
+    sql`SELECT page_id::text AS page_id FROM stage_pages`,
   )) as unknown as { page_id: string }[];
   return rows.map((r) => r.page_id);
 }
