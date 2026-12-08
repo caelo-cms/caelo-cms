@@ -33,7 +33,7 @@
  */
 
 import { runBatched, truncateKeepingIds } from "@caelo-cms/shared";
-import type { StagedBuild, StagedPage } from "./check.js";
+import type { StagedBuild } from "./check.js";
 import type { Finding } from "./findings.js";
 import { analyseModuleJs } from "./module-js-analysis.js";
 import { foreignHooks, hookOwners, templateHooks } from "./module-js-hooks.js";
@@ -43,10 +43,35 @@ import type { StructureAnalysis, StructureModule } from "./structure-analysis.js
 /** Most hooks / items a message names before "…". */
 const MAX_LISTED = 6;
 
+/**
+ * #1885 — what the module-JS rules take of a page: the modules whose
+ * scripts it defers, and its module script (a file of the build, read once
+ * per audit by path, or inline as the composer emitted it).
+ */
+export interface ModuleJsPageFacts {
+  readonly deferred: readonly string[];
+  readonly bundle: { readonly file: string } | { readonly inline: string } | null;
+}
+
+/** A page's module-JS facts with its id. */
+export interface ModuleJsPage {
+  readonly pageId: string;
+  readonly js: ModuleJsPageFacts;
+}
+
+/** The module-JS facts of one page (pure in its HTML). */
+export function moduleJsPageFacts(html: string): ModuleJsPageFacts {
+  const deferred = [...html.matchAll(DEFERRED_RE)].map((m) => (m[1] as string).toLowerCase());
+  const file = html.match(BUNDLE_FILE_RE)?.[1];
+  if (file) return { deferred, bundle: { file } };
+  const inline = inlineBundle(html);
+  return { deferred, bundle: inline === null ? null : { inline } };
+}
+
 /** The module-JS findings of one staged build. Pure. */
 export function moduleJsFindings(
   analysis: StructureAnalysis,
-  stagedPages: readonly StagedPage[],
+  stagedPages: readonly ModuleJsPage[],
   modules: readonly StructureModule[],
   layouts: readonly StructureLayout[],
   bundleFiles: ReadonlyMap<string, string> = new Map(),
@@ -148,7 +173,7 @@ const DEFERRED_RE = /data-caelo-deferred-script="([0-9a-f-]{36})"/gi;
  */
 function shippedOn(
   analysis: StructureAnalysis,
-  pages: readonly StagedPage[],
+  pages: readonly ModuleJsPage[],
   modules: readonly StructureModule[],
   bundleFiles: ReadonlyMap<string, string>,
 ): Map<string, Set<string>> {
@@ -161,9 +186,8 @@ function shippedOn(
   for (const [id, onPages] of analysis.placements) for (const p of onPages) on(id, p);
   const bundles = new Map<string, string[]>();
   for (const page of pages) {
-    for (const m of page.html.matchAll(DEFERRED_RE))
-      on((m[1] as string).toLowerCase(), page.pageId);
-    const bundle = moduleBundle(page.html, bundleFiles);
+    for (const id of page.js.deferred) on(id, page.pageId);
+    const bundle = moduleBundle(page.js, bundleFiles);
     if (bundle !== null) bundles.set(bundle, [...(bundles.get(bundle) ?? []), page.pageId]);
   }
   const residuals = [...bundles].map(([bundle, pageIds]) => {
@@ -185,18 +209,17 @@ function shippedOn(
 }
 
 /**
- * The module script files of `pages`, each read once from the staged build,
- * by path. A script the build does not serve reads as no script: the links
- * check reports the missing file.
+ * The module script files the pages name (their facts' `bundle.file`), each
+ * read once from the staged build, by path. A script the build does not
+ * serve reads as no script: the links check reports the missing file.
  */
 export async function readBundleFiles(
-  pages: readonly StagedPage[],
+  pages: readonly ModuleJsPage[],
   build: StagedBuild,
 ): Promise<Map<string, string>> {
   const paths = new Set<string>();
   for (const page of pages) {
-    const path = page.html.match(BUNDLE_FILE_RE)?.[1];
-    if (path) paths.add(path);
+    if (page.js.bundle !== null && "file" in page.js.bundle) paths.add(page.js.bundle.file);
   }
   const files = new Map<string, string>();
   await runBatched([...paths], 16, async (path) => {
@@ -207,9 +230,16 @@ export async function readBundleFiles(
 }
 
 /** The page's module script as the composer emitted it, or null. */
-function moduleBundle(html: string, bundleFiles: ReadonlyMap<string, string>): string | null {
-  const file = html.match(BUNDLE_FILE_RE)?.[1];
-  if (file) return bundleFiles.get(file) ?? null;
+function moduleBundle(
+  js: ModuleJsPageFacts,
+  bundleFiles: ReadonlyMap<string, string>,
+): string | null {
+  if (js.bundle === null) return null;
+  return "file" in js.bundle ? (bundleFiles.get(js.bundle.file) ?? null) : js.bundle.inline;
+}
+
+/** A module script written into the page itself (no file of the build), or null. */
+function inlineBundle(html: string): string | null {
   const at = html.indexOf(BUNDLE_OPEN);
   if (at === -1) return null;
   const rest = at + BUNDLE_OPEN.length;

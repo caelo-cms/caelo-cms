@@ -52,7 +52,12 @@ function onPlugin(databases: string, body: string, env: Record<string, string> =
     `
     import { SQL } from "bun";
     const admin = new SQL(process.env.ADMIN_DATABASE_URL);
-    const [row] = await admin\`SELECT id::text AS id FROM plugins WHERE slug = 'site-assistant'\`;
+    // RLS shows the plugin rows to an actor only.
+    const row = await admin.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      const [found] = await tx\`SELECT id::text AS id FROM plugins WHERE slug = 'site-assistant'\`;
+      return found;
+    });
     await admin.end();
     if (!row) throw new Error("the site assistant has no row");
     for (const url of ${databases}) {

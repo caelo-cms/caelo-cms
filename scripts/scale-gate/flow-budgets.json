@@ -2,11 +2,11 @@
   "pages": [362, 3620],
   "flows": {
     "editor page load (3 pages)": {
-      "statements": 1085,
-      "buffers": 7877,
+      "statements": 1118,
+      "buffers": 4294,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.09
+      "bufferNoise": 0.2
     },
     "notifications and open changes (the editor's side panels)": {
       "statements": 42,
@@ -16,15 +16,15 @@
       "bufferNoise": 0.44
     },
     "preview on the draft (3 pages, first render)": {
-      "statements": 1191,
-      "buffers": 1884,
+      "statements": 1106,
+      "buffers": 1766,
       "growth": "flat",
       "perPage": {
         "statements": 0.01,
-        "buffers": 0.9
+        "buffers": 0.5
       },
       "noise": 0.01,
-      "bufferNoise": 0.19,
+      "bufferNoise": 0.16,
       "notFlat": "FIXME(#1269) the first render of a site view reads every page of the site",
       "wholeReads": {
         "small": [],
@@ -35,18 +35,18 @@
       }
     },
     "preview on the draft (the same 3 pages again)": {
-      "statements": 1144,
-      "buffers": 1720,
+      "statements": 1057,
+      "buffers": 1427,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.23
+      "bufferNoise": 0.24
     },
     "agent reads (context, page list, one page)": {
-      "statements": 613,
-      "buffers": 1921,
+      "statements": 584,
+      "buffers": 1967,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.19,
+      "bufferNoise": 0.15,
       "wholeReads": {
         "small": [],
         "large": ["page_terms", "pages"]
@@ -75,32 +75,32 @@
       }
     },
     "scheduler tick": {
-      "statements": 1026,
-      "buffers": 2080,
+      "statements": 1789,
+      "buffers": 4471,
       "growth": "pages",
       "perPage": {
-        "statements": 0.28,
-        "buffers": 0.4
+        "statements": 0,
+        "buffers": 6.8
       },
       "noise": 0.01,
-      "bufferNoise": 0.08
+      "bufferNoise": 0.02
     },
     "scheduler tick with nothing due": {
-      "statements": 224,
-      "buffers": 144,
+      "statements": 187,
+      "buffers": 138,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "Stage (the first after seeding: merge, staging build, finish)": {
-      "statements": 2472,
-      "buffers": 82791,
+      "statements": 2444,
+      "buffers": 84518,
       "growth": "pages",
       "perPage": {
-        "statements": 0.98,
-        "buffers": 303.2
+        "statements": 0.9,
+        "buffers": 302.3
       },
-      "noise": 0.02,
+      "noise": 0.01,
       "bufferNoise": 0.02,
       "wholeReads": {
         "small": [

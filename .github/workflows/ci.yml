@@ -553,23 +553,30 @@ jobs:
             flow-budget/admin-*.log
           retention-days: 14
 
-  query-index-gate:
-    name: Query index gate (unindexed filters)
+  query-index-gate-shard:
+    name: Query index gate shard ${{ matrix.shard }}/4
     needs: lockfile
     # Least-privilege GITHUB_TOKEN: read the repo + upload an artifact.
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 52
+    timeout-minutes: 40
     # Issue #1293 (docs/dev/query-index-gate.md) — the integration tier runs
     # against a Postgres with `enable_seqscan=off` and auto_explain logging
-    # every plan; the job fails on a filtered full scan from a Query API
-    # transaction that scripts/query-index-gate/allowlist.ts does not
-    # explain, and on a stale list entry. Its own database: auto_explain
-    # must be preloaded (a services container cannot take server flags),
-    # and its plan log stays out of the main check's timings. The server's
-    # log goes through a FIFO into the stream filter — the raw log of a run
-    # is about a gigabyte and never touches disk or `docker logs`.
+    # every plan; `query-index-gate` below judges the plans of all shards
+    # together. Four shards, because one job running the whole tier file by
+    # file passed its 40-minute bound on 2026-12-04: the tier takes about
+    # 31 min serially even without the plan log (the test job's shards,
+    # summed), the plan log adds about 13 %, and GitHub's runners differ by
+    # up to 1.5x in speed (one unchanged tier took 26 min, then 38.5 min,
+    # on 2026-12-04). Each shard runs the files `shard-files.ts` gives it
+    # (the test job's split by file size) on its own database. The server's
+    # log goes through a FIFO into the stream filter — the raw log of a
+    # shard is about a gigabyte and never touches disk or `docker logs`.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     env:
       POSTGRES_USER: caelo
       POSTGRES_PASSWORD: caelo_ci
@@ -653,21 +660,28 @@ jobs:
       - name: Install Playwright chromium
         # The layout check's integration test renders the staged homepage in
         # the bundled Chromium (#1906); the gate checks the audit's reads.
+        # Every shard: the split by file size may move that file.
         uses: ./.github/actions/playwright-chromium
 
-      - name: Integration tier under the plan log
+      - name: This shard's integration files
+        run: |
+          git ls-files '*.integration.test.ts' \
+            | bun scripts/query-index-gate/shard-files.ts "${{ matrix.shard }}/4" > "$GATE_DIR/files.txt"
+          wc -l < "$GATE_DIR/files.txt"
+
+      - name: Integration tier under the plan log (this shard's files)
         # Bounded so a stalled run still reaches the steps below, which print
-        # what stalled it. The bound sits well above a healthy run: the tier
-        # took 16–18 min early in November and 26–27 min on 2026-11-23 after
-        # epic #1644's tests, so 28 min cut runs that were still passing.
-        timeout-minutes: 40
+        # what stalled it. A shard took 8–12 min on 2026-12-04's runs (the
+        # slowest runner, the whole tier then 40 min in one job), so 25 min
+        # sits well above a healthy shard.
+        timeout-minutes: 25
         run: |
           # Every 20 s, the server's sessions busy for more than 5 s and what
           # they wait on (activity.sql), printed below when the run fails.
           nohup sh -c 'while sleep 20; do
             docker exec gate-pg psql -U "$POSTGRES_USER" -d postgres -At -f /gate/activity.sql
           done' > "$GATE_DIR/activity.log" 2>&1 &
-          bun run test $(git ls-files '*.integration.test.ts')
+          bun run test $(cat "$GATE_DIR/files.txt")
 
       - name: Sessions busy for more than 5 s during the run
         if: failure()
@@ -694,21 +708,88 @@ jobs:
             wc -l "$GATE_DIR/$dump.tsv"
           done
 
-      - name: Analyze plans
+      - name: Upload this shard's plan log and catalog dumps
+        # `if: always()`: a failed shard's plans still reach the analysis,
+        # which prints them; `query-index-gate` fails on the shard anyway.
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: query-index-gate-shard-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/query-index-gate/files.txt
+            ${{ runner.temp }}/query-index-gate/seq.log
+            ${{ runner.temp }}/query-index-gate/filter-stats.txt
+            ${{ runner.temp }}/query-index-gate/policies.tsv
+            ${{ runner.temp }}/query-index-gate/indexes.tsv
+          if-no-files-found: error
+
+  query-index-gate:
+    name: Query index gate (unindexed filters)
+    needs: query-index-gate-shard
+    # Always runs, so the plans of a failed shard are still judged and
+    # printed; it fails unless every shard passed. The verdict is one run's:
+    # a finding must be allowlisted whichever shard logged it, and an entry
+    # is stale only when no shard's plans matched it.
+    if: always()
+    # Least-privilege GITHUB_TOKEN: read the repo + download / upload artifacts.
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Download the shards' plan logs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: query-index-gate-shard-*
+          path: ${{ runner.temp }}/query-index-gate
+
+      - name: Every integration file ran in exactly one shard
+        run: |
+          # A shard missing from the download, a file in no shard or in two:
+          # the analysis below would not have seen the whole tier once.
+          git ls-files '*.integration.test.ts' | sort > "$RUNNER_TEMP/tier.txt"
+          cat "$RUNNER_TEMP"/query-index-gate/query-index-gate-shard-*/files.txt | sort > "$RUNNER_TEMP/ran.txt"
+          if ! diff "$RUNNER_TEMP/tier.txt" "$RUNNER_TEMP/ran.txt"; then
+            echo "::error::The shards' file lists are not the integration tier with each file once (< in no shard, > extra or repeated)."
+            exit 1
+          fi
+          wc -l < "$RUNNER_TEMP/ran.txt"
+
+      - name: Analyze plans (all shards as one run)
         if: always()
         run: |
-          bun scripts/query-index-gate/analyze.ts "$GATE_DIR/seq.log" \
-            --policies "$GATE_DIR/policies.tsv" --indexes "$GATE_DIR/indexes.tsv" \
-            --stats "$GATE_DIR/filter-stats.txt" --json "$GATE_DIR/findings.json"
+          args=()
+          for shard in "$RUNNER_TEMP"/query-index-gate/query-index-gate-shard-*; do
+            args+=("$shard/seq.log" --stats "$shard/filter-stats.txt"
+              --policies "$shard/policies.tsv" --indexes "$shard/indexes.tsv")
+          done
+          bun scripts/query-index-gate/analyze.ts "${args[@]}" \
+            --json "$RUNNER_TEMP/query-index-gate/findings.json"
 
-      - name: Upload plan log + findings
+      - name: Every shard passed
+        if: always()
+        env:
+          SHARDS: ${{ needs.query-index-gate-shard.result }}
+        run: |
+          echo "shards: $SHARDS"
+          if [ "$SHARDS" != success ]; then
+            echo "::error::A shard failed or timed out. Its tests failed, or it ran only part of its files, so a stale entry in the analysis above may be one its unrun files would have matched."
+            exit 1
+          fi
+
+      - name: Upload findings
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: query-index-gate
-          path: |
-            ${{ runner.temp }}/query-index-gate/seq.log
-            ${{ runner.temp }}/query-index-gate/findings.json
+          path: ${{ runner.temp }}/query-index-gate/findings.json
           if-no-files-found: warn
 
   e2e:
@@ -967,6 +1048,16 @@ jobs:
           # a chunk (apps/admin/vite.config.ts ssr.external).
           if ! docker exec smoke bun /app/packages/models/scripts/bundle-self-check.ts /app/apps/admin/build/server/chunks; then
             echo "::error::The embedding runtimes cannot load from the admin's built server"
+            docker rm -f smoke || true
+            exit 1
+          fi
+          # #1885 — every audit's key holds the digest of the facts code,
+          # walked from where the process loaded it; a walk that throws in
+          # the image would fail every audit of an install. Taken both ways
+          # the image audits: from source (the reporting job's entry) and
+          # from the built server's chunks (self-hosted, in the admin).
+          if ! docker exec smoke bun --bun /app/packages/admin-core/scripts/facts-code-smoke.ts /app/apps/admin/build/server/chunks; then
+            echo "::error::The digest of the facts code cannot be taken in the admin image"
             docker rm -f smoke || true
             exit 1
           fi

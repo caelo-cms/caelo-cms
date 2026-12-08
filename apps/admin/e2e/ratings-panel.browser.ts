@@ -15,7 +15,7 @@
  */
 
 import { expect, type Page, test } from "@playwright/test";
-import { clearLoginRateBucket, runBunInline } from "./helpers.js";
+import { clearLoginRateBucket, openActivatedPluginPage, runBunInline } from "./helpers.js";
 
 test.describe.configure({ mode: "serial" });
 
@@ -125,9 +125,12 @@ test("test votes are marked and never counted; Refresh now recounts the live one
   page,
 }) => {
   await login(page);
-  // The first request after the activation loads the plugins (and their tables).
-  await page.goto("/plugins/ratings/ratings");
-  await expect(page.getByRole("heading", { name: "Ratings" })).toBeVisible();
+  // The admin loads the plugin (and its tables) once it sees the activation.
+  await openActivatedPluginPage(
+    page,
+    "/plugins/ratings/ratings",
+    page.getByRole("heading", { name: "Ratings", exact: true }),
+  );
 
   visitorVotes("live", 4);
   visitorVotes("staging", 1);
@@ -145,7 +148,10 @@ test("test votes are marked and never counted; Refresh now recounts the live one
   await ratings.getByRole("button", { name: "Refresh now" }).click();
   await expect(page.getByRole("status").filter({ hasText: "Recounted the ratings" })).toBeVisible();
   // The live vote counts (4.00 from one vote); the staging vote does not.
-  const row = ratings.getByTestId("panel-row").filter({ hasText: PAGE_ID });
+  // A page value shows as its editor link, not as the id.
+  const row = ratings
+    .getByTestId("panel-row")
+    .filter({ has: page.locator(`a[href="/edit?page=${PAGE_ID}"]`) });
   await expect(row).toHaveCount(1);
   await expect(row).toContainText("4.00");
 });

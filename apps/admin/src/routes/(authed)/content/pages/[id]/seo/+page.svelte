@@ -291,7 +291,7 @@
               { name: "noimageindex", label: "Do not index this page's images (noimageindex)", checked: seo.noimageindex },
             ] as d (d.name)}
               <div class="flex items-start gap-2">
-                <input type="checkbox" id={d.name} name={d.name} checked={d.checked} class="mt-1" />
+                <input type="checkbox" id={d.name} name={d.name} defaultChecked={d.checked} class="mt-1" />
                 <Label for={d.name} class="font-normal">{d.label}</Label>
               </div>
             {/each}

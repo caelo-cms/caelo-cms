@@ -33,7 +33,7 @@
  */
 
 import { truncateKeepingIds } from "@caelo-cms/shared";
-import type { StagedPage } from "./check.js";
+import { type AuditPage, FACTS_ORIGIN } from "./check.js";
 import type { Finding } from "./findings.js";
 import { pathKey } from "./links-analysis.js";
 import type { StructureModule } from "./structure-analysis.js";
@@ -106,13 +106,15 @@ interface Listing {
 /** The manual-page-listing findings of one staged build. Pure. */
 export function manualListingFindings(
   groups: readonly ListingLinkGroup[],
-  pages: readonly StagedPage[],
+  pages: readonly Pick<AuditPage, "pageId" | "path" | "url" | "notFoundPage">[],
   index: StructurePageIndex,
   byId: ReadonlyMap<string, StructureModule>,
 ): Finding[] {
   if (groups.length === 0) return [];
   const live = pages.filter((p) => !p.notFoundPage);
-  const hosts = new Set(index.siteHosts);
+  // #1885 — a page's facts resolve its links on the facts' fixed origin,
+  // which stands for the staged origin.
+  const hosts = new Set([...index.siteHosts, new URL(FACTS_ORIGIN).host]);
   const pageByKey = new Map<string, string>();
   for (const p of live) {
     try {
@@ -178,7 +180,7 @@ export function manualListingFindings(
 
 function listingFinding(
   l: Listing,
-  pages: readonly StagedPage[],
+  pages: readonly Pick<AuditPage, "pageId" | "path" | "url" | "notFoundPage">[],
   index: StructurePageIndex,
   byId: ReadonlyMap<string, StructureModule>,
 ): Finding {

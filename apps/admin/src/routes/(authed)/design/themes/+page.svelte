@@ -25,6 +25,7 @@
   import { Label } from "#lib/components/ui/label/index.js";
   import { parseColor } from "#lib/color/oklch.js";
   import { Palette, Plus } from "lucide-svelte";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
   let createOpen = $state(false);
@@ -164,7 +165,7 @@
               <form method="post" action="?/delete" use:confirmSubmit={{ title: `Delete theme ${theme.displayName}?`, confirmLabel: "Delete theme" }}>
                 <input type="hidden" name="_csrf" value={data.csrfToken} />
                 <input type="hidden" name="themeId" value={theme.id} />
-                <Button type="submit" variant="ghost" size="sm">Delete</Button>
+                <Button type="submit" disabled={untilHydrated()} variant="ghost" size="sm">Delete</Button>
               </form>
             {/if}
           </CardFooter>

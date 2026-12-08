@@ -13,6 +13,7 @@
     CardHeader,
     CardTitle,
   } from "#lib/components/ui/card/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 </script>
@@ -116,7 +117,7 @@
       <CardContent>
         <form method="post" action="?/cleanup" use:enhance use:confirmSubmit={{ title: "Clean up this import run?", description: "Imported pages you have not accepted are dropped. Accepted pages stay.", confirmLabel: "Clean up" }}>
           <input type="hidden" name="runId" value={data.run.id} />
-          <Button type="submit" variant="destructive" class="gap-2">
+          <Button type="submit" disabled={untilHydrated()} variant="destructive" class="gap-2">
             <Trash2 class="size-4" /> Mark complete + clean up
           </Button>
         </form>

@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1160 — slim delivery of page facts to plugins (epic #1872, S3 #1876;
+-- 1174 — slim delivery of page facts to plugins (epic #1872, S3 #1876;
 -- docs/content-feed.md "Chrome parts"). A staged page's facts come in
 -- parts: its own (its body's texts and links, everything of the page as a
 -- whole) and one per stretch of its layout's chrome (each layout placement,

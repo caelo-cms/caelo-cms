@@ -15,6 +15,7 @@
   } from "#lib/components/ui/card/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 
@@ -205,7 +206,7 @@
     <CardContent>
       <form method="post" action="?/delete" use:confirmSubmit={{ title: `Delete layout ${data.layout.displayName}?`, confirmLabel: "Delete layout" }}>
         <input type="hidden" name="_csrf" value={data.csrfToken} />
-        <Button type="submit" variant="destructive">Delete layout</Button>
+        <Button type="submit" disabled={untilHydrated()} variant="destructive">Delete layout</Button>
         <p class="mt-2 text-xs text-muted-foreground">
           Refused if any non-deleted template still references this layout — re-point them first.
         </p>

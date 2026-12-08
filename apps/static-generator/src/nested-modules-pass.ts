@@ -29,9 +29,9 @@ import {
   OPEN_MARKUP_RULE,
   PLUGIN_VALUE_REFUSED,
   type TemplateField,
-  templateFieldsFromJson,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
+import { type ModuleDefinitions, nestedResourceOf } from "./module-definitions.js";
 
 /**
  * The renderer stops at depth 8, so 8 rounds of reference-following is
@@ -56,16 +56,13 @@ function effectiveValues(m: ComposeModuleValues): Record<string, unknown> {
   return { ...out, ...(m.contentValues ?? {}) };
 }
 
-/** `fields` is selected as `fields::text`; a NULL column has no fields. */
-function parseFields(raw: string | null): NestedModuleResource["fields"] {
-  return templateFieldsFromJson(raw === null ? null : JSON.parse(raw));
-}
-
 /**
  * Batch-load every module and content instance reachable through nested
  * refs from `placed` (the composer-ready modules of every page in the
  * build, after content variants), following refs transitively.
  *
+ * @param definitions the build's module definitions (#1876 S3): a nested
+ *   module's code is read once while it stays the same, not once per batch.
  * @param listRefs modules embedded in shared list entries
  *   (`collectListModuleRefs`), which no placement's values carry.
  * @returns a resolver for `ComposeInput.nestedModules`. Refs that point
@@ -74,6 +71,7 @@ function parseFields(raw: string | null): NestedModuleResource["fields"] {
  */
 export async function loadNestedModules(
   tx: TransactionRunner,
+  definitions: ModuleDefinitions,
   placed: Iterable<ComposeModuleValues>,
   listRefs: readonly NestedRefValue[] = [],
 ): Promise<LoadedNestedModules> {
@@ -101,29 +99,10 @@ export async function loadNestedModules(
     pendingInstances = new Set();
 
     if (moduleIds.length > 0) {
-      const rows = (await tx.execute(sql`
-        SELECT id::text AS id, slug, html, css, js, fields::text AS fields
-        FROM modules
-        WHERE id = ANY(${uuidArray(moduleIds)})
-          AND deleted_at IS NULL
-          AND chat_branch_id IS NULL
-      `)) as unknown as {
-        id: string;
-        slug: string;
-        html: string;
-        css: string;
-        js: string;
-        fields: string | null;
-      }[];
-      for (const r of rows) {
-        modules.set(r.id, {
-          moduleId: r.id,
-          slug: r.slug,
-          html: r.html,
-          css: r.css,
-          js: r.js,
-          fields: parseFields(r.fields),
-        });
+      // #1876 S3 — the build's definitions at the modules' current
+      // versions: the code is read only where the cache does not hold it.
+      for (const [id, def] of await definitions.current(tx, moduleIds)) {
+        modules.set(id, nestedResourceOf(def));
       }
     }
     if (instanceIds.length > 0) {

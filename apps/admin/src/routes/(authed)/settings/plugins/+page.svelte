@@ -36,6 +36,7 @@
     TableHeader,
     TableRow,
   } from "#lib/components/ui/table/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   // #388 — the granted capability set is the stored manifest's
   // requestedCapabilities (grants == requests for a loaded plugin; the
@@ -220,7 +221,7 @@
                     <form method="post" action="?/disable" use:enhance use:confirmSubmit={{ title: `Disable ${p.slug}?`, description: "Everything this plugin adds to the site stops working until you re-enable it.", confirmLabel: "Disable plugin" }}>
                       <input type="hidden" name="slug" value={p.slug} />
                     <input type="hidden" name="artifactDigest" value={p.artifactDigest ?? ""} />
-                      <Button type="submit" size="sm" variant="outline" data-testid="disable-{p.slug}">
+                      <Button type="submit" disabled={untilHydrated()} size="sm" variant="outline" data-testid="disable-{p.slug}">
                         Disable
                       </Button>
                     </form>
@@ -360,7 +361,7 @@
                   <form method="post" action="?/disable" use:enhance use:confirmSubmit={{ title: `Disable ${p.slug}?`, description: "Everything this plugin adds to the site stops working until you re-enable it.", confirmLabel: "Disable plugin" }}>
                     <input type="hidden" name="slug" value={p.slug} />
                     <input type="hidden" name="artifactDigest" value={p.artifactDigest ?? ""} />
-                    <Button type="submit" size="sm" variant="outline" data-testid="disable-{p.slug}">
+                    <Button type="submit" disabled={untilHydrated()} size="sm" variant="outline" data-testid="disable-{p.slug}">
                       Disable
                     </Button>
                   </form>

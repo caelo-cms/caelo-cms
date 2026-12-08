@@ -3,6 +3,7 @@
   import { describeFeedWait, withoutSiteDataMarkers } from "@caelo-cms/shared";
   import { Gauge } from "lucide-svelte";
   import EmptyStatePlaceholder from "#lib/components/EmptyStatePlaceholder.svelte";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { acceptedValue, groupLiveAcceptances } from "#lib/quality-acceptance-groups.js";
   import { Alert, AlertDescription } from "#lib/components/ui/alert/index.js";
   import { Badge, type BadgeVariant } from "#lib/components/ui/badge/index.js";
@@ -343,6 +344,7 @@
               {#if data.canRevoke}
                 <input
                   type="checkbox"
+                  disabled={untilHydrated()}
                   checked={allSelected}
                   aria-label={`Select every page of ${g.label}`}
                   onchange={(e) => toggleIds(ids, e.currentTarget.checked)}
@@ -398,6 +400,7 @@
                         <TableCell>
                           <input
                             type="checkbox"
+                            disabled={untilHydrated()}
                             checked={selectedIds.includes(a.id)}
                             aria-label={`Select ${a.pagePath}`}
                             onchange={(e) => toggleIds([a.id], e.currentTarget.checked)}

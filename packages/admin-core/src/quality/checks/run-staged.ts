@@ -1,56 +1,99 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Issue #727 — the findings-check half of an audit: read every page of the
- * staged build, run every registered findings check, and shape the result
- * for `quality_audits.record_result`. The audit worker calls it with the
- * staged origin it resolved for Lighthouse.
+ * Issue #727 — the findings-check half of an audit: take every page's
+ * facts (#1885: kept ones where they hold, the rest read from the staged
+ * build, page-facts-pipeline.ts), run every registered findings check over
+ * them, and shape the result for `quality_audits.record_result`. The audit
+ * worker calls it with the staged origin it resolved for Lighthouse.
  */
 
-import { type FetchedPages, fetchStagedPages, type PageToFetch } from "./fetch-pages.js";
 import type { ChecksOutcome } from "./outcome.js";
+import { collectPageFacts, type FactsStore, type PageToCheck } from "./page-facts-pipeline.js";
 import type { RegisteredCheck } from "./registry.js";
 import { type CheckDeadline, runFindingChecks } from "./runner.js";
 import { stagedBuildAt } from "./staged-build.js";
 
 type FindingsEntry = Extract<RegisteredCheck, { kind: "findings" }>;
 
+/** What the findings checks of one audit read, besides its checks. */
+export interface StagedCheckInput {
+  /** Every published page with its URL on the staged origin and its file's hash. */
+  readonly pages: readonly PageToCheck[];
+  /** The staged origin the pages live on (and the one shown to operators). */
+  readonly origin: { readonly baseUrl: string; readonly displayBaseUrl?: string };
+  /** Where facts are kept; null: every page is read (see page-facts-pipeline.ts). */
+  readonly store: FactsStore | null;
+  readonly fetcher?: typeof fetch;
+  /** When the checks must have ended (quality/audit-time.ts). */
+  readonly deadline?: CheckDeadline;
+}
+
+/** What one run did besides its outcome (the audit's own log). */
+export interface StagedCheckStats {
+  /** Pages read from the staged origin, and pages whose facts were kept. */
+  readonly read: number;
+  readonly kept: number;
+  /** Bytes of HTML read, and of kept facts read (records and parts). */
+  readonly htmlBytes: number;
+  readonly keptBytes: number;
+  /** Distinct facts parts the pages share. */
+  readonly parts: number;
+}
+
 /**
  * Run the findings checks over the staged build.
  *
  * @param checks - the registry's findings entries. None: nothing is read.
- * @param pages - every published page with its URL on the staged origin.
- * @param origin - the staged origin the pages live on (and the one shown
- *   to operators); site checks probe other paths of the build there.
- * @param fetcher - injectable for tests.
- * @param deadline - when the checks must have ended (quality/audit-time.ts).
  */
 export async function runChecksOnStagedBuild(
   checks: readonly FindingsEntry[],
-  pages: readonly PageToFetch[],
-  origin: { readonly baseUrl: string; readonly displayBaseUrl?: string },
-  fetcher: typeof fetch = fetch,
-  deadline?: CheckDeadline,
-): Promise<ChecksOutcome> {
+  input: StagedCheckInput,
+): Promise<ChecksOutcome & { readonly stats: StagedCheckStats }> {
   const ran = checks.map((c) => ({ id: c.id, title: c.title, scope: c.scope, source: c.source }));
-  if (checks.length === 0) return { ran, pages: [], findings: [], errors: [] };
-  const fetched: FetchedPages = await fetchStagedPages(pages, fetcher, deadline);
+  if (checks.length === 0) {
+    return {
+      ran,
+      pages: [],
+      findings: [],
+      errors: [],
+      stats: { read: 0, kept: 0, htmlBytes: 0, keptBytes: 0, parts: 0 },
+    };
+  }
+  const fetcher = input.fetcher ?? fetch;
+  const collected = await collectPageFacts(
+    checks.map((c) => c.check),
+    input.pages,
+    {
+      store: input.store,
+      fetcher,
+      ...(input.deadline ? { deadline: input.deadline } : {}),
+    },
+  );
+  // A check whose facts step threw has failed already: it does not run on
+  // facts it lacks, and its error names no page, so it measured nothing
+  // anywhere (none of its acceptances move, record-checks.ts).
+  const broken = new Set(collected.checkErrors.map((e) => e.checkId));
   const result = await runFindingChecks(
-    checks,
-    fetched.pages,
-    stagedBuildAt(origin, fetcher),
-    deadline,
+    checks.filter((c) => !broken.has(c.id)),
+    collected.pages,
+    stagedBuildAt(input.origin, fetcher),
+    input.deadline,
   );
   return {
     ran,
-    pages: fetched.pages.map((p) => ({ pageId: p.pageId, url: p.url })),
+    pages: collected.pages.map((p) => ({ pageId: p.pageId, url: p.url })),
     findings: [...result.findings],
     errors: [
-      ...fetched.errors.map((e) => ({
+      ...collected.errors.map((e) => ({
         checkId: null,
-        pageId: e.pageId,
-        url: e.url,
+        ...("pageId" in e ? { pageId: e.pageId, url: e.url } : {}),
         code: e.code,
+        message: e.message,
+      })),
+      ...collected.checkErrors.map((e) => ({
+        checkId: e.checkId,
+        code: "check-failed",
         message: e.message,
       })),
       ...result.errors.map((e) => ({
@@ -60,5 +103,12 @@ export async function runChecksOnStagedBuild(
         message: e.message,
       })),
     ],
+    stats: {
+      read: collected.read,
+      kept: collected.kept,
+      htmlBytes: collected.htmlBytes,
+      keptBytes: collected.keptBytes,
+      parts: collected.parts,
+    },
   };
 }
