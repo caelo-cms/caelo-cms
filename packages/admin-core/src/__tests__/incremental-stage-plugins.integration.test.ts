@@ -483,7 +483,9 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
       });
     });
     expect(plan.kind).toBe("incremental");
-    if (plan.kind === "incremental") expect(plan.kept).toBeGreaterThan(0);
+    // The pages the plan keeps: the sample check rebuilds a random part of
+    // them (`sampled`), which may be all of them on a site this small.
+    if (plan.kind === "incremental") expect(plan.kept + plan.sampled).toBeGreaterThan(0);
   }, 300_000);
 
   preciseRead(
@@ -505,7 +507,8 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
         }),
       );
       expect(plan.kind).toBe("incremental");
-      if (plan.kind === "incremental") expect(plan.kept).toBeGreaterThan(0);
+      // Kept or sampled: the plan did not build the site (see above).
+      if (plan.kind === "incremental") expect(plan.kept + plan.sampled).toBeGreaterThan(0);
     },
   );
 

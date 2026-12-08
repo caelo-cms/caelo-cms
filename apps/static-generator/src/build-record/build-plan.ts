@@ -34,7 +34,7 @@ export async function loadFaces(
       `)) as unknown as { page_id: string; canonical_url: string }[]
     ).map((r) => [r.page_id, r.canonical_url]),
   );
-  // #1880 — the few noindex pages, by their partial index (migration 1180).
+  // #1880 — the few noindex pages, by their partial index (pages_seo_noindex_idx, migration 0027).
   const noindex = new Set(
     (
       (await tx.execute(sql`
