@@ -424,10 +424,16 @@ export async function renderOwnRowsFor(
 function addressKeysOf(id: string): ReadKey[] {
   const out: ReadKey[] = [];
   for (const lp of loadedPlugins.all()) {
-    for (const b of lp.definition.renderOwnRows?.urlAnnotations?.byItem ?? []) {
+    const spec = lp.definition.renderOwnRows?.urlAnnotations;
+    for (const b of spec?.byItem ?? []) {
       out.push(readKey.pluginRow(lp.pluginId, b.table, b.key, id));
       out.push(readKey.pluginReaders(lp.pluginId, b.table));
     }
+    // What it finds itself or reads by language could hold any page's host:
+    // the whole table. (Whole tables and fixed keys every page records as it
+    // composes its own address.)
+    for (const b of [...(spec?.byKey ?? []), ...(spec?.byLanguage ?? [])])
+      out.push(pluginTableKey(lp.pluginId, b.table));
   }
   return out;
 }

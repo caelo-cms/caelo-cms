@@ -616,7 +616,12 @@ export function checkRenderOwnRows(
       if (
         where.length > 0 &&
         own[d.table] !== undefined &&
-        !where.some((c) => c === "id" || (indexes[d.table] ?? []).some((cols) => cols[0] === c))
+        !where.some((c) => {
+          // A `ref:` column is indexed by the host itself.
+          const kind = own[d.table]?.[c];
+          if (c === "id" || (typeof kind === "string" && kind.startsWith("ref:"))) return true;
+          return (indexes[d.table] ?? []).some((cols) => cols[0] === c);
+        })
       )
         issueAt(
           at("distinct", j, "where"),

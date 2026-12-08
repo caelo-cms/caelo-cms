@@ -1020,8 +1020,9 @@ function createPageContext(
     const defs = data.pageTypes.get(p.pageTypeSlug)?.def.properties ?? [];
     const propOverlay = overlay?.pageProps.get(p.id);
     // #1880 — a page's properties in a language a list-resolve plugin
-    // answers for: what it reads of their translations counts for the page.
-    if (propOverlay !== undefined) reads.key(readKey.overlayUnit(`page/${p.id}`));
+    // answers for: what it reads of their translations counts for the page,
+    // whether or not one is translated yet (the first one changes it).
+    if (overlay) reads.key(readKey.overlayUnit(`page/${p.id}`));
     const stored = (name: string): unknown =>
       propOverlay?.has(name) ? propOverlay.get(name) : p.properties[name];
     const memo = new Map<string, ScopeValue>();

@@ -113,6 +113,25 @@ describe("#1880 — render point declarations", () => {
         },
       }),
     ).not.toThrow();
+    // A reference column is indexed by the host.
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        tables: {
+          ...tables,
+          notes: {
+            description: "Notes per page.",
+            columns: { page_id: "ref:pages:cascade", kind: "string" },
+            direction: { adminOnly: { draft: true } },
+          },
+        },
+        renderOwnRows: {
+          contributions: {
+            distinct: [{ table: "notes", column: "kind", where: { page_id: "p" } }],
+          },
+        },
+      }),
+    ).not.toThrow();
   });
 
   it("refuses a byKey column in no index of its table", () => {
