@@ -195,6 +195,58 @@ describe("#1880 — renderRowsQuery reads the rows that came with the call", () 
     ]);
   });
 
+  it("returns at most 100 rows of a list without a limit, as the storage handle does", async () => {
+    const many = Array.from({ length: 150 }, (_, i) => ({
+      id: String(i).padStart(3, "0"),
+      code: `l${i}`,
+    }));
+    const q = renderRowsQuery(nothing, {
+      ownRows: { locales: many },
+      distinct: {},
+      ownRowsCover: { locales: [{ all: true as const }] },
+    });
+    expect(await q.list("locales", {})).toHaveLength(100);
+    expect(await q.readAll("locales")).toHaveLength(150);
+  });
+
+  it("reads after `since` strictly, as the storage query does", async () => {
+    const q = renderRowsQuery(nothing, {
+      ownRows: {
+        locales: [
+          { id: "a", code: "en", created_at: "2026-12-01T00:00:00.000Z" },
+          { id: "b", code: "de", created_at: "2026-12-02T00:00:00.000Z" },
+        ],
+      },
+      distinct: {},
+      ownRowsCover: { locales: [{ all: true as const }] },
+    });
+    expect(
+      (await q.list("locales", { since: "2026-12-01T00:00:00.000Z" })).map((r) => r.id),
+    ).toEqual(["b"]);
+  });
+
+  it("answers a read of two fixed keys that two declarations cover", async () => {
+    const q = renderRowsQuery(nothing, {
+      ownRows: {
+        settings: [
+          { id: "s1", key: "a", value: 1 },
+          { id: "s2", key: "b", value: 2 },
+        ],
+      },
+      distinct: {},
+      ownRowsCover: {
+        settings: [
+          { column: "key", values: ["a"] },
+          { column: "key", values: ["b"] },
+        ],
+      },
+    });
+    expect(
+      ((await q.readByKeys("settings", "key", ["a", "b"])) as { id: string }[]).map((r) => r.id),
+    ).toEqual(["s1", "s2"]);
+    await expect(q.readByKeys("settings", "key", ["a", "c"])).rejects.toThrow("received only");
+  });
+
   it("pages after a cursor by id, whether or not the cursor's row is still there", async () => {
     const q = renderRowsQuery(nothing, args);
     const after = async (afterId: string) =>

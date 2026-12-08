@@ -25,10 +25,13 @@ import { SQL } from "bun";
 import {
   bootstrap,
   collectContributions,
+  type LoadedPlugin,
   loadedPlugins,
   MAIN_RENDER,
   type PluginHostInfra,
   PluginRenderReads,
+  renderInvocation,
+  renderOwnRowsFor,
   renderReadChangeKeys,
   resetPluginHost,
 } from "./index.js";
@@ -275,6 +278,40 @@ describe("#1880 — a declared render point", () => {
       }
     });
   }
+
+  it("reads by key when asked about many items of a much larger table, never the whole table", async () => {
+    // 1,001 items (past one read's worth of keys) of a table of 4,100 rows,
+    // more than twice that: reading by key costs less, and a table past the
+    // bulk read ceiling could not be read whole at all.
+    await asPlugin((tx) =>
+      tx.unsafe(`INSERT INTO ${SCHEMA}.versions (page_id, group_id, lang, note)
+                 SELECT gen_random_uuid(), gen_random_uuid(), 'xx', 'bulk' FROM generate_series(1, 4100)`),
+    );
+    const ops: string[] = [];
+    const run = adapter.runOperation.bind(adapter);
+    adapter.runOperation = ((op, ctx, input) => {
+      const table = (input as { table?: string } | null)?.table;
+      if (table === "versions") ops.push(op.name);
+      return run(op, ctx, input);
+    }) as typeof adapter.runOperation;
+    try {
+      const plugin = loadedPlugins.bySlug(SLUG) as LoadedPlugin;
+      const items = [page.a, ...Array.from({ length: 1000 }, () => crypto.randomUUID())];
+      const call = await renderOwnRowsFor(
+        plugin,
+        "contributions",
+        items,
+        renderInvocation(MAIN_RENDER),
+      );
+      const versions = (call?.args.ownRows.versions ?? []) as { page_id: string }[];
+      expect(versions.map((r) => r.page_id)).toEqual(expect.arrayContaining([page.a, page.b]));
+      expect(versions.length).toBe(2);
+      expect(ops).toContain("plugin_storage.read_by_keys");
+    } finally {
+      adapter.runOperation = run;
+      await asPlugin((tx) => tx.unsafe(`DELETE FROM ${SCHEMA}.versions WHERE note = 'bulk'`));
+    }
+  });
 
   it("names, for a changed row, the keys of the pages that read it", async () => {
     const pid = loadedPlugins.bySlug(SLUG)?.pluginId as string;

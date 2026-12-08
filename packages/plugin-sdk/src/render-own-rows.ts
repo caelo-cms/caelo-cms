@@ -299,7 +299,8 @@ function matches(row: RenderRow, filter: Readonly<Record<string, unknown>>): boo
         if (!values.some((x) => x === row[col] || String(x) === String(row[col]))) return false;
       }
     } else if (k === "since") {
-      if (Date.parse(String(row.created_at)) < Date.parse(String(v))) return false;
+      // Strictly after, as the storage query reads it (`created_at > since`).
+      if (Date.parse(String(row.created_at)) <= Date.parse(String(v))) return false;
     } else if (k === "before") {
       if (Date.parse(String(row.created_at)) >= Date.parse(String(v))) return false;
     } else if (!RESERVED.has(k) && !(v === row[k] || String(v) === String(row[k]))) return false;
@@ -323,6 +324,9 @@ function compareColumn(x: unknown, y: unknown): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/** Rows one `list` returns without a `limit` (storage-ops.ts `parseListFilter`). */
+const LIST_DEFAULT_LIMIT = 100;
+
 /**
  * `rows` ordered and paged as `list` orders and pages a filter: `orderBy`
  * descending unless `orderDir` says `asc` (the storage default), and
@@ -337,7 +341,9 @@ function ordered(rows: RenderRow[], filter: Readonly<Record<string, unknown>>): 
   const out = rows
     .filter((r) => after === null || String(r.id).toLowerCase() > after)
     .sort((a, b) => compareColumn(a[by], b[by]) * dir || (String(a.id) < String(b.id) ? -1 : 1));
-  const limit = typeof filter.limit === "number" ? filter.limit : out.length;
+  // 100 rows unless `limit` says otherwise, the storage default (`readAll`
+  // reads every row).
+  const limit = typeof filter.limit === "number" ? filter.limit : LIST_DEFAULT_LIMIT;
   return out.slice(0, limit);
 }
 
@@ -361,11 +367,15 @@ export function renderRowsQuery(q: PluginAdminQuery, args: unknown): PluginAdmin
     const rows = own[table];
     if (rows === undefined) return null;
     const covering = cover[table] ?? [{ all: true }];
-    const answered = covering.some((c) => {
-      if ("all" in c) return true;
-      const values = restrictedValues(filter, c.column);
-      return values?.every((v) => covers(c, c.column, v)) ?? false;
-    });
+    // Answered when the rows cover the whole table, or when the read names
+    // values of a column and each of them is covered by one of the call's
+    // covers of that column (two fixed keys of one column are two covers).
+    const answered =
+      covering.some((c) => "all" in c) ||
+      [...new Set(covering.flatMap((c) => ("all" in c ? [] : [c.column])))].some((column) => {
+        const values = restrictedValues(filter, column);
+        return values?.every((v) => covering.some((c) => covers(c, column, v))) ?? false;
+      });
     if (!answered) {
       throw new Error(
         `${method}("${table}"): this render call received only the ${table} rows its renderOwnRows declaration names (${covering

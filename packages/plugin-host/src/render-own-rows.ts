@@ -59,6 +59,9 @@ export interface DeclaredRenderCall {
   readonly gate: RenderGate;
 }
 
+/** Bytes one page of a whole-table read takes before it goes on. */
+const WHOLE_PAGE_BYTES = 4 * 1024 * 1024;
+
 /** What {@link renderOwnRowsFor} needs beyond the declaration. */
 export interface DeclaredRenderOptions {
   /** Each page's language (its link-resolve variant), when the point reads `byLanguage`. */
@@ -123,6 +126,19 @@ export async function renderOwnRowsFor(
 
   /** Tables this call read whole: a later read of one by key reads nothing. */
   const readWhole = new Map<string, ContentFeedRow[]>();
+  /** Every row of `table`, or null as soon as it holds more than `cap` rows. */
+  const readWholeUpTo = async (table: string, cap: number): Promise<ContentFeedRow[] | null> => {
+    const rows: ContentFeedRow[] = [];
+    let after: string | null = null;
+    for (;;) {
+      const page: { rows: ContentFeedRow[]; next: string | null } =
+        await q.readAllPage<ContentFeedRow>(table, undefined, after, WHOLE_PAGE_BYTES);
+      rows.push(...page.rows);
+      if (rows.length > cap) return null;
+      if (page.next === null) return rows;
+      after = page.next;
+    }
+  };
   /** The rows of `table` whose `column` holds one of `values`, through the pass's cache. */
   const keyed = async (
     table: string,
@@ -136,17 +152,22 @@ export async function renderOwnRowsFor(
     // of its rows, not one per 1000 asked items that mostly have none:
     // variant rows exist for the translated pages only (#1212 cost test).
     // That is how international-site read them before it declared its reads.
-    const known = readWhole.get(table) ?? pass?.whole.get(table) ?? pass?.complete.get(table);
-    if (known !== undefined || wanted.length > BULK_READ_PAGE) {
-      let all = known;
-      if (all === undefined) {
-        all = await q.readAll<string, ContentFeedRow>(table);
-        readWhole.set(table, all);
+    let all = readWhole.get(table) ?? pass?.whole.get(table) ?? pass?.complete.get(table);
+    if (all === undefined && wanted.length > BULK_READ_PAGE) {
+      // Whole only while the table is not much larger than the keys asked:
+      // past that, reading by key costs less (and a table past the bulk
+      // read ceiling could not be read whole at all).
+      const whole = await readWholeUpTo(table, Math.max(2 * wanted.length, BULK_READ_PAGE));
+      if (whole !== null) {
+        all = whole;
+        readWhole.set(table, whole);
         if (pass) {
-          pass.complete.set(table, all);
-          pass.size += all.length;
+          pass.complete.set(table, whole);
+          pass.size += whole.length;
         }
       }
+    }
+    if (all !== undefined) {
       const asked = new Set(wanted);
       return all.filter((r) => {
         const v = r[column];
