@@ -26,6 +26,8 @@ import {
   bootstrap,
   extractPageFacts,
   extractPageHtmlFacts,
+  feedFindingsForAudit,
+  feedStatuses,
   resetCollectionStores,
   resetPluginHost,
   resetPluginHostSync,
@@ -459,6 +461,64 @@ describe("slim delivery of page facts (S3, #1876)", () => {
       expect(r).toBe(pageId === pageIds.get(PAGES[0] as string) ? run : runsBefore.get(pageId));
     expect(await storedParts()).toEqual(parts);
   }, 120_000);
+});
+
+describe("a store no Stage of this release filled (review of #1952)", () => {
+  const deliveries = async () =>
+    (
+      (await sqlSystem((tx) => tx`SELECT count(*)::int AS n FROM plugin_feed_deliveries`)) as {
+        n: number;
+      }[]
+    )[0]?.n;
+  const states = async () =>
+    Object.fromEntries((await feedStatuses()).map((s) => [s.slug, s.state]));
+
+  it("holds the audit and every pass until a Stage of this release fills it again", async () => {
+    const [{ run }] = (await sqlSystem(
+      (tx) => tx`SELECT parts_filled_run_id::text AS run FROM stage_page_store`,
+    )) as { run: string }[];
+    expect(await states()).toEqual({ [WHOLE]: "caught_up", [ITEMS]: "caught_up" });
+    const delivered = await deliveries();
+
+    // After the upgrade, before this release's first Stage.
+    await sqlSystem((tx) => tx`UPDATE stage_page_store SET parts_filled_run_id = NULL`);
+    expect(await states()).toEqual({ [WHOLE]: "waiting_for_stage", [ITEMS]: "waiting_for_stage" });
+    const audit = await feedFindingsForAudit(WHOLE, run, 100);
+    expect(audit.state).toBe("missing");
+    expect(JSON.stringify(audit)).toContain("Stage again");
+
+    // After a rollback whose v0.12.28 Stage committed (only filled_run_id moves).
+    const rollback = (
+      (await sqlSystem(
+        (tx) => tx`
+          INSERT INTO deploy_runs (target_id, actor_id, status, started_at, finished_at)
+          SELECT id, ${SYSTEM_ACTOR_ID}::uuid, 'succeeded', now(), now() FROM deploy_targets
+          WHERE name = 'staging' RETURNING id::text AS id`,
+      )) as { id: string }[]
+    )[0]?.id as string;
+    await sqlSystem(
+      (tx) =>
+        tx`UPDATE stage_page_store SET parts_filled_run_id = ${run}::uuid, filled_run_id = ${rollback}::uuid`,
+    );
+    expect(await states()).toEqual({ [WHOLE]: "waiting_for_stage", [ITEMS]: "waiting_for_stage" });
+    expect((await feedFindingsForAudit(WHOLE, run, 100)).state).toBe("missing");
+    // A pass that comes due waits for the Stage: it sweeps no page as removed.
+    await sqlSystem(
+      (tx) =>
+        tx`UPDATE plugin_feed_states SET pass_requested_at = now()
+           WHERE plugin_id = (SELECT id FROM plugins WHERE slug = ${WHOLE})`,
+    );
+    wholeCalls.length = 0;
+    const slice = await runContentFeedPasses({ deadline: Date.now() + 60_000 });
+    expect(slice.waitingForStage).toBe(true);
+    expect(wholeCalls).toEqual([]);
+    expect(await deliveries()).toBe(delivered);
+
+    // This release's next Stage fills the store; the pass catches up.
+    await stage();
+    await catchUp();
+    expect(await states()).toEqual({ [WHOLE]: "caught_up", [ITEMS]: "caught_up" });
+  }, 180_000);
 });
 
 /** Each page a subscriber was given in `calls`, put back whole. */

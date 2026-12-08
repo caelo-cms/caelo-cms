@@ -345,6 +345,37 @@ describe("the staged page store's chrome parts (S3, #1876)", () => {
       (tx) =>
         tx`UPDATE deploy_runs SET status = 'failed', finished_at = now(), lease_expires_at = NULL WHERE id = ${running}::uuid`,
     );
+    // Refused at once, never waiting, while another transaction holds the
+    // store (a Stage's commit): waiting could deadlock with it.
+    const holder = new SQL(ADMIN_URL as string);
+    try {
+      let release = () => {};
+      const held = new Promise<void>((r) => {
+        release = r;
+      });
+      let locked = () => {};
+      const isLocked = new Promise<void>((r) => {
+        locked = r;
+      });
+      const holding = holder.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+        await tx`UPDATE stage_pages SET updated_at = updated_at WHERE false`;
+        locked();
+        await held;
+      });
+      await isLocked;
+      const started = performance.now();
+      const busy = await execute(registry, adapter, SYS, "content_feed.rebuild_store", {});
+      expect(busy.ok).toBe(false);
+      expect(JSON.stringify(busy)).toContain(
+        "the staged page store is in use (a Stage or a pass holds it)",
+      );
+      expect(performance.now() - started).toBeLessThan(5_000);
+      release();
+      await holding;
+    } finally {
+      await holder.end();
+    }
     expect(await run<{ pages: number }>("content_feed.rebuild_store", {})).toMatchObject({
       pages: 2,
     });
@@ -490,7 +521,24 @@ describe("v0.12.28 on this schema (migration 1174 is expand-only)", () => {
         tx`SELECT filled_run_id::text AS f, parts_filled_run_id::text AS p FROM stage_page_store`,
     )) as { f: string; p: string }[];
     expect(store).toEqual({ f: again, p: now });
-    // And upgraded again: this release reads its store as it left it.
+    // And upgraded again: v0.12.28 committed since this release's store was
+    // filled, so the store is older than the last Stage. It is not read
+    // (no pass sweeps pages created meanwhile as removed, no audit reads
+    // it) until a Stage of this release commits (review of #1952).
+    expect(await run<{ filled: boolean }>("content_feed.store", {})).toMatchObject({
+      filled: false,
+    });
+    const status = await run<{ plugins: { state: string }[] }>("content_feed.status", {
+      plugins: [{ pluginId: crypto.randomUUID(), slug: "any" }],
+    });
+    expect(status.plugins[0]?.state).toBe("waiting_for_stage");
+    await expectAddsUp();
+    // This release's next Stage reads what changed and fills its store again.
+    await stage({
+      pages: [1, 2].map((n) => read(n, `own-${n}-after-rollback`, { before: [HDR], after: [FTR] })),
+      parts: [],
+      built: [1, 2],
+    });
     expect(await run<{ filled: boolean }>("content_feed.store", {})).toMatchObject({
       filled: true,
     });

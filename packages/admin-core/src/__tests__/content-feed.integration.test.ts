@@ -286,7 +286,7 @@ async function seedStore(n: number): Promise<string[]> {
         };
       }),
     );
-    await tx`INSERT INTO stage_page_store (id, parts_filled_run_id, page_count, module_counts) VALUES (true, gen_random_uuid(), ${n}, '{}'::jsonb)
+    await tx`INSERT INTO stage_page_store (id, filled_run_id, parts_filled_run_id, page_count, module_counts) VALUES (true, (SELECT run_id FROM stage_pages ORDER BY page_id LIMIT 1), (SELECT run_id FROM stage_pages ORDER BY page_id LIMIT 1), ${n}, '{}'::jsonb)
              ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
   });
   return ids;

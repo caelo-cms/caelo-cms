@@ -43,6 +43,7 @@ import {
   stateFingerprint,
   stateRow,
   storedModuleCounts,
+  storeFilledSql,
   uuid,
 } from "./content_feed_shared.js";
 
@@ -211,7 +212,7 @@ export const contentFeedPassesIdleOp = defineOperation({
     const [now] = (await tx.execute(sql`
       SELECT pg_current_snapshot()::text AS at, ${journalHeadSql} AS head,
              ${journalHorizonSql} AS horizon,
-             EXISTS (SELECT 1 FROM stage_page_store WHERE id = true AND parts_filled_run_id IS NOT NULL) AS filled
+             EXISTS (SELECT 1 FROM stage_page_store s WHERE s.id = true AND ${storeFilledSql}) AS filled
     `)) as unknown as {
       at: string;
       head: string | null;
@@ -746,16 +747,16 @@ export const contentFeedStoreOp = defineOperation({
   }),
   handler: async (_ctx, _input, tx) => {
     const [row] = (await tx.execute(sql`
-      SELECT parts_filled_run_id::text AS filled_run_id, page_count, module_counts FROM stage_page_store WHERE id = true
+      SELECT ${storeFilledSql} AS filled, page_count, module_counts FROM stage_page_store s WHERE s.id = true
     `)) as unknown as {
-      filled_run_id: string | null;
+      filled: boolean;
       page_count: number;
       module_counts: Record<string, number>;
     }[];
-    // S3 (#1876): filled by a Stage of this release's store (stage_pages);
-    // one filled by an earlier release's store alone does not count.
+    // S3 (#1876): filled by a Stage of this release's store (stage_pages),
+    // and no Stage of an earlier release committed since (storeFilledSql).
     return ok({
-      filled: row?.filled_run_id != null,
+      filled: row?.filled === true,
       pageCount: row?.page_count ?? 0,
       moduleCounts: Object.entries(row?.module_counts ?? {}),
     });
@@ -798,8 +799,13 @@ export const contentFeedStatusOp = defineOperation({
       ).map((s) => [s.pluginId, s] as const),
     );
     const [store] = (await tx.execute(
-      sql`SELECT parts_filled_run_id AS filled_run_id, page_count FROM stage_page_store WHERE id = true`,
-    )) as unknown as { filled_run_id: string | null; page_count: number }[];
+      sql`SELECT ${storeFilledSql} AS filled, page_count FROM stage_page_store s WHERE s.id = true`,
+    )) as unknown as { filled: boolean; page_count: number }[];
+    // S3 (#1876), review of #1952: until a Stage of this release filled the
+    // store (after an upgrade, a rollback's commits, a rebuild) no plugin
+    // has read what it holds, caught up or not: the audit names it instead
+    // of reading findings of an empty or older store.
+    const filled = store?.filled === true;
     return ok({
       plugins: input.plugins.map((p) => {
         const s = states.get(p.pluginId);
@@ -813,13 +819,14 @@ export const contentFeedStatusOp = defineOperation({
         return {
           pluginId: p.pluginId,
           slug: p.slug,
-          state: !passing
-            ? ("caught_up" as const)
-            : s?.passError
+          state:
+            passing && s?.passError
               ? ("failed" as const)
-              : store === undefined
+              : !filled
                 ? ("waiting_for_stage" as const)
-                : ("catching_up" as const),
+                : passing
+                  ? ("catching_up" as const)
+                  : ("caught_up" as const),
           reason:
             s?.passReason ??
             (s === undefined ? "new" : s.passRequestedAt !== null ? "request" : null),

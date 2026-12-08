@@ -17,9 +17,11 @@
  * The rebuild never runs under a Stage or a full pass: a Stage that read
  * the store before it would commit what it kept from a store that is gone,
  * and a pass that walked it would sweep every page as removed. It refuses
- * while a site build runs or a pass is due, and holds the lock every site
- * build's start takes shared ({@link holdFeedStoreStartLock}), so a build
- * that starts meanwhile waits for the empty store.
+ * while a site build runs or a pass is due, then takes, without waiting
+ * for any, the lock every site build's start takes shared
+ * ({@link holdFeedStoreStartLock}), the plugins' feed states and the
+ * store's tables, and checks again: a build that starts meanwhile waits
+ * for the empty store. It empties the tables with TRUNCATE.
  */
 
 import { defineOperation, OperationAbortError, type TransactionRunner } from "@caelo-cms/query-api";
@@ -124,31 +126,69 @@ export const contentFeedRebuildStoreOp = defineOperation({
   input: z.object({}).strict(),
   output: z.object({ pages: z.number().int(), parts: z.number().int() }),
   handler: async (_ctx, _input, tx) => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(${FEED_STORE_LOCK_CLASS}::int, 0)`);
-    // The plugins' rows locked: no pass becomes due before this commits.
-    const [busy] = (await tx.execute(sql`
-      WITH states AS (SELECT pass_digest FROM plugin_feed_states FOR UPDATE)
-      SELECT
-        (SELECT count(*) FROM states WHERE pass_digest IS NOT NULL)::int AS passes,
-        (SELECT count(*) FROM deploy_runs
-          WHERE status = 'running' AND build_kind = 'site'
-            AND (lease_expires_at IS NULL OR lease_expires_at > clock_timestamp()))::int AS builds
-    `)) as unknown as { passes: number; builds: number }[];
-    if ((busy?.builds ?? 0) > 0 || (busy?.passes ?? 0) > 0)
+    const refuse = (why: string): never => {
       throw new OperationAbortError({
         kind: "HandlerError",
         operation: "content_feed.rebuild_store",
-        message: `the staged page store is in use (${busy?.builds ?? 0} site builds running, ${busy?.passes ?? 0} full passes due): rebuild it once they ended (get_stage_status, content_feed.status)`,
+        message: `the staged page store is in use (${why}): rebuild it once that ended (get_stage_status, content_feed.status)`,
         refusal: true,
       });
+    };
+    // What would read the store meanwhile: a site build (its commit) or a
+    // full pass (its sweep would take every page for removed).
+    const inUse = async (): Promise<string | null> => {
+      const [busy] = (await tx.execute(sql`
+        SELECT
+          (SELECT count(*) FROM plugin_feed_states WHERE pass_digest IS NOT NULL)::int AS passes,
+          (SELECT count(*) FROM deploy_runs
+            WHERE status = 'running' AND build_kind = 'site'
+              AND (lease_expires_at IS NULL OR lease_expires_at > clock_timestamp()))::int AS builds
+      `)) as unknown as { passes: number; builds: number }[];
+      const builds = busy?.builds ?? 0;
+      const passes = busy?.passes ?? 0;
+      return builds > 0 || passes > 0
+        ? `${builds} site builds running, ${passes} full passes due`
+        : null;
+    };
+    const first = await inUse();
+    if (first !== null) refuse(first);
+    // Then the locks, none waited for (review of #1952: a lock taken while
+    // a Stage commits could deadlock with it): the build starts' lock, the
+    // plugins' feed states (no pass becomes due before this commits) and
+    // the store's tables. One taken elsewhere refuses, to be tried again.
+    await tx.execute(sql`SAVEPOINT caelo_rebuild_store`);
+    try {
+      const [lock] = (await tx.execute(
+        sql`SELECT pg_try_advisory_xact_lock(${FEED_STORE_LOCK_CLASS}::int, 0) AS got`,
+      )) as unknown as { got: boolean }[];
+      if (lock?.got !== true) throw new Error("a site build is starting");
+      await tx.execute(sql`LOCK TABLE plugin_feed_states IN SHARE MODE NOWAIT`);
+      await tx.execute(
+        sql`LOCK TABLE stage_pages, stage_page_sets, stage_chrome_parts, stage_chrome_part_sets IN ACCESS EXCLUSIVE MODE NOWAIT`,
+      );
+    } catch (e) {
+      await tx.execute(sql`ROLLBACK TO SAVEPOINT caelo_rebuild_store`);
+      refuse(
+        e instanceof Error && e.message === "a site build is starting"
+          ? e.message
+          : "a Stage or a pass holds it",
+      );
+    }
+    await tx.execute(sql`RELEASE SAVEPOINT caelo_rebuild_store`);
+    // Under the locks: a build that started or a pass that came due before them.
+    const again = await inUse();
+    if (again !== null) refuse(again);
     const [counts] = (await tx.execute(sql`
       SELECT (SELECT count(*) FROM stage_pages)::int AS pages,
              (SELECT count(*) FROM stage_chrome_parts)::int AS parts
     `)) as unknown as { pages: number; parts: number }[];
-    await tx.execute(sql`DELETE FROM stage_chrome_part_sets`);
-    await tx.execute(sql`DELETE FROM stage_chrome_parts`);
-    await tx.execute(sql`DELETE FROM stage_page_sets`);
-    await tx.execute(sql`DELETE FROM stage_pages`);
+    // TRUNCATE (the tables' owner runs the admin, as it runs the
+    // migrations): constant time and next to no WAL at 50,000 pages, where
+    // a DELETE wrote every row's dead version (about 1.3 GB). Row-level
+    // security does not apply to it; nothing but these system tables goes.
+    await tx.execute(
+      sql`TRUNCATE stage_pages, stage_page_sets, stage_chrome_parts, stage_chrome_part_sets`,
+    );
     await tx.execute(sql`UPDATE stage_page_store SET parts_filled_run_id = NULL WHERE id = true`);
     return ok({ pages: counts?.pages ?? 0, parts: counts?.parts ?? 0 });
   },

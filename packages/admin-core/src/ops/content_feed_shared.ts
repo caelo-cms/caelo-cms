@@ -14,6 +14,17 @@ import { jsonbParam } from "../sql-helpers.js";
 
 /** A uuid input. */
 export const uuid = z.string().uuid();
+
+/**
+ * S3 (#1876), review of #1952 — whether a Stage of this release filled the
+ * staged page store (`stage_page_store`'s row, as `s`): its last commit
+ * names itself in both columns. Before the first Stage after the upgrade
+ * `parts_filled_run_id` is null; after a rollback v0.12.28's commits move
+ * only `filled_run_id`, so a mismatch means this release's store
+ * (`stage_pages`) is older than the last committed Stage and is not read
+ * until a Stage of this release commits again.
+ */
+export const storeFilledSql = sql`(s.parts_filled_run_id IS NOT NULL AND s.parts_filled_run_id = s.filled_run_id)`;
 /** A SHA-256 hex input. */
 export const hash = z.string().regex(/^[0-9a-f]{64}$/);
 /**

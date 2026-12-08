@@ -36,10 +36,11 @@ export const PAGE_BODY_STOP = `${MARK_HEAD}${TOKEN}:body-stop\u0000`;
 export const PAGE_PART_CUT = `${MARK_HEAD}${TOKEN}:cut\u0000`;
 
 /**
- * The most chrome parts a page may have on either side of its body (each
+ * The most chrome parts a page has on either side of its body (each
  * layout placement is one or two, the layout's own markup between them
- * one more): what the content feed stores per page. A layout past it is
- * refused loudly by the read that cuts the parts.
+ * one more): what the content feed stores per page. Past it, the read that
+ * cuts the parts joins the stretches beyond the last but one into the
+ * side's last part, in their order (plugin-host `staged-page-facts.ts`).
  */
 export const MAX_CHROME_PARTS_PER_SIDE = 200;
 

@@ -290,6 +290,13 @@ describe("#1819 — a translated overlay on the core value's markup (§4.5)", ()
     },
   );
 
+  it("a text holding U+0000 is refused whole, never rebuilt on the source (review of #1952)", () => {
+    const forged = EN.replace("Revenue</title>", "Rev\u0000caelo:part:x:cut\u0000enue</title>");
+    const r = render("<ul>{{#pics}}<li>{{caption}}</li>{{/pics}}</ul>", forged);
+    expect(r.missingSlots).toEqual([`plugin-value-refused:probe.list-resolve.${at}:nul-character`]);
+    expect(r.html).not.toContain("\u0000");
+  });
+
   it("another number of texts is refused", () => {
     const value = EN.replace("</svg>", "<text>More</text></svg>");
     const r = render("<ul>{{#pics}}<li>{{caption}}</li>{{/pics}}</ul>", value);
