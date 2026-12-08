@@ -323,17 +323,22 @@ function compareColumn(x: unknown, y: unknown): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** `rows` ordered and paged as `list` orders and pages a filter. */
+/**
+ * `rows` ordered and paged as `list` orders and pages a filter: `orderBy`
+ * descending unless `orderDir` says `asc` (the storage default), and
+ * `afterId` as a boundary (`id > afterId`, whether or not that row is still
+ * there). Without `orderBy` the database promises no order; by id here.
+ */
 function ordered(rows: RenderRow[], filter: Readonly<Record<string, unknown>>): RenderRow[] {
-  const by = typeof filter.orderBy === "string" ? filter.orderBy : "id";
-  const dir = filter.orderDir === "desc" ? -1 : 1;
-  const out = [...rows].sort(
-    (a, b) => compareColumn(a[by], b[by]) * dir || (String(a.id) < String(b.id) ? -1 : 1),
-  );
-  const after = typeof filter.afterId === "string" ? filter.afterId : null;
-  const from = after === null ? 0 : out.findIndex((r) => String(r.id) === after) + 1;
+  const ordering = typeof filter.orderBy === "string";
+  const by = ordering ? (filter.orderBy as string) : "id";
+  const dir = ordering && filter.orderDir !== "asc" ? -1 : 1;
+  const after = typeof filter.afterId === "string" ? filter.afterId.toLowerCase() : null;
+  const out = rows
+    .filter((r) => after === null || String(r.id).toLowerCase() > after)
+    .sort((a, b) => compareColumn(a[by], b[by]) * dir || (String(a.id) < String(b.id) ? -1 : 1));
   const limit = typeof filter.limit === "number" ? filter.limit : out.length;
-  return out.slice(after !== null && from === 0 ? out.length : from, from + limit);
+  return out.slice(0, limit);
 }
 
 /**

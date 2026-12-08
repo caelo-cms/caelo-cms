@@ -38,6 +38,12 @@ describe("#1880 — list resolve's core reads stay inside its scope", () => {
     );
   });
 
+  it("refuses a scoped lists.list or content_instances.list that names no ids (the whole site)", () => {
+    const g = gate();
+    expect(() => g.coreRead("lists.list", { includeItems: true })).toThrow("pass ids");
+    expect(() => g.coreRead("content_instances.list", { moduleIds: ["m"] })).toThrow("pass ids");
+  });
+
   it("holds every page-naming input of pages.list_shared_content to the scope's pages", () => {
     const g = gate();
     expect(() =>

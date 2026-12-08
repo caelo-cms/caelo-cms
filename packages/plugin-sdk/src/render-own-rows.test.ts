@@ -189,6 +189,21 @@ describe("#1880 — renderRowsQuery reads the rows that came with the call", () 
       (await q.list("locales", { orderBy: "rank", orderDir })).map((r) => r.id);
     expect(await ids("asc")).toEqual(["b", "a", "c"]);
     expect(await ids("desc")).toEqual(["c", "a", "b"]);
+    // The storage default: descending when no orderDir is given.
+    expect((await q.list("locales", { orderBy: "rank", limit: 1 })).map((r) => r.id)).toEqual([
+      "c",
+    ]);
+  });
+
+  it("pages after a cursor by id, whether or not the cursor's row is still there", async () => {
+    const q = renderRowsQuery(nothing, args);
+    const after = async (afterId: string) =>
+      (
+        await q.list("page_variants", { group_id: "g", orderBy: "id", orderDir: "asc", afterId })
+      ).map((r) => r.id);
+    expect(await after("1")).toEqual(["2"]);
+    // "15" is no row's id: the rows past it still come.
+    expect(await after("15")).toEqual(["2"]);
   });
 
   it("refuses a read the rows cannot answer in full, never answering with fewer rows", async () => {

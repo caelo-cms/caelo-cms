@@ -77,6 +77,12 @@ function restricted(opName: string, input: unknown, column: string): readonly un
   return null;
 }
 
+/** Scoped core reads whose `ids` name what the scope lists. */
+const SCOPE_IDS: Readonly<Record<string, "lists" | "contents">> = {
+  "lists.list": "lists",
+  "content_instances.list": "contents",
+};
+
 const DECLARE =
   'declare it in renderOwnRows (byItem, byLanguage, byValue, tables or byKey; docs/content-feed.md "Own rows with a render chunk")';
 
@@ -180,11 +186,23 @@ export function renderGate(args: {
         // whole site: nothing to stay inside.
         if (args.scope !== undefined) {
           // `ids` names lists in `lists.list` and contents in
-          // `content_instances.list`; `modules.list` names modules, which a
-          // scope does not list (a module's change reaches its pages anyway).
-          if (opName === "lists.list") outside(i.ids, scopeLists, "the lists of the call's scope");
-          if (opName === "content_instances.list")
-            outside(i.ids, scopeInstances, "the contents of the call's scope");
+          // `content_instances.list`, and a scoped call names them: without
+          // ids either reads the whole site, whose other lists and contents
+          // the call's pages record nothing of. `modules.list` names modules,
+          // which a scope does not list (a module's change reaches its pages
+          // anyway).
+          const named = SCOPE_IDS[opName];
+          if (named !== undefined) {
+            if (!Array.isArray(i.ids))
+              throw new Error(
+                `ctx.cms.call("${opName}"): ${where} reads ${named} of its scope only — pass ids (the scope's ${named === "lists" ? "listIds" : "contentInstanceIds"})`,
+              );
+            outside(
+              i.ids,
+              named === "lists" ? scopeLists : scopeInstances,
+              `the ${named} of the call's scope`,
+            );
+          }
           outside(i.listInstanceIds, scopeInstances, "the contents of the call's scope");
           outside(i.pageIds, scopePages, "the pages of the call's scope");
           outside(i.listPageIds, scopePages, "the pages of the call's scope");

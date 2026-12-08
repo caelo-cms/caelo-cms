@@ -144,13 +144,18 @@ async function loadScopedListState(
   memo: RenderMemo,
 ): Promise<ScopedListState> {
   const { cms, q } = deps;
-  // Scope-independent: once per pass, however many batches it asks for.
-  const allLists = () =>
-    onceIn(memo, "listResolve.lists", () =>
-      cms.call<{
-        lists: { id: string; slug: string; name: string; type: string; items?: ListItem[] }[];
-      }>("lists.list", { includeItems: true }),
-    );
+  const listIds = new Set(scope.listIds);
+  // The scope's lists only (#1880: a declared call reads what its scope
+  // names), once per pass and scope however many batches ask for them.
+  const scopeLists = () =>
+    onceIn(memo, `listResolve.lists:${[...listIds].sort().join(",")}`, async () => ({
+      lists: await perChunk([...listIds], async (slice) => {
+        const r = await cms.call<{
+          lists: { id: string; slug: string; name: string; type: string; items?: ListItem[] }[];
+        }>("lists.list", { ids: slice, includeItems: true });
+        return r.lists;
+      }),
+    }));
   const allModules = () =>
     onceIn(memo, "listResolve.modules", () =>
       cms.call<{ modules: ModuleInfo[] }>("modules.list", {}),
@@ -160,12 +165,11 @@ async function loadScopedListState(
   // A variant row of a language the registry no longer has is no variant.
   const known = (v: PageVariantRow | undefined): PageVariantRow | undefined =>
     v && deps.locales.has(v.locale_code) ? v : undefined;
-  const listIds = new Set(scope.listIds);
 
   // 1. The shared lists, and which of the instances hold local lists on
   //    which pages.
   const [lists, placed] = await Promise.all([
-    listIds.size > 0 ? allLists() : { lists: [] },
+    listIds.size > 0 ? scopeLists() : { lists: [] },
     perChunk(scope.contentInstanceIds, async (slice) => {
       const r = await cms.call<{
         listInstances: { contentInstanceId: string; pageIds: string[] }[];

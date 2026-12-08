@@ -171,15 +171,18 @@ export class BuildListOverlays {
       this.#take(variant, answer, new Set(), new Map());
       this.#listsAsked.add(variant);
     }
+    // Null-prototype records: a plugin slug or a variant token is data,
+    // even one named like an object property ("__proto__", "constructor").
+    const record = <V>(): Record<string, V> => Object.create(null) as Record<string, V>;
     const perList = new Map<string, Record<string, Record<string, VariantOverlay>>>();
     const of = (address: string, slug: string, variant: string): VariantOverlay | null => {
       const id = LIST_ADDRESS_RE.exec(address)?.[1];
       if (id === undefined) return null;
-      const byPlugin = perList.get(id) ?? {};
+      const byPlugin = perList.get(id) ?? record<Record<string, VariantOverlay>>();
       perList.set(id, byPlugin);
-      const byVariant = byPlugin[slug] ?? {};
+      const byVariant = byPlugin[slug] ?? record<VariantOverlay>();
       byPlugin[slug] = byVariant;
-      const o = byVariant[variant] ?? { values: {}, hidden: [] };
+      const o = byVariant[variant] ?? { values: record<unknown>(), hidden: [] };
       byVariant[variant] = o;
       return o;
     };

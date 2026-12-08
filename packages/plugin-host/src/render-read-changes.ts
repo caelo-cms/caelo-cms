@@ -23,11 +23,12 @@
  *
  * A whole table read (`tables`, `distinct`) is followed by the table's own
  * key (`pluginTable:`), which every change names (`changeKeys`). A row of
- * the staging environment names nothing: a build reads live rows only. No
- * plugin code runs: declarations and rows are core's to read.
+ * any environment names its keys: a declared read takes the rows of every
+ * environment a collected table holds. No plugin code runs: declarations
+ * and rows are core's to read.
  */
 
-import { type RenderOwnRowsSpec, tableHasEnvironment } from "@caelo-cms/plugin-sdk";
+import type { RenderOwnRowsSpec } from "@caelo-cms/plugin-sdk";
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import {
   listAddressUnit,
@@ -195,17 +196,17 @@ export async function renderReadChangeKeys(
     }
     const ids = [...new Set(known)];
     if (ids.length === 0) continue;
-    const decl = t.plugin.definition.tables?.[t.table];
-    const env = decl !== undefined && tableHasEnvironment(decl);
     const columns = [...keyColumns].map((c) => `${ident(c)}::text AS ${ident(c)}`).join(", ");
     const fq = sql.raw(`"${pluginTableSchema(t.plugin.slug)}".${ident(t.table)}`);
+    // Every environment's rows: a declared read hands the render the rows
+    // of every environment a collected table holds (renderOwnRowsFor reads
+    // by key alone), so a change of any of them reaches its readers.
     const rows = await withPluginScope(
       tx,
       pid,
       async () =>
         (await tx.execute(sql`
-          SELECT id::text AS id, ${sql.raw(env ? `"environment"` : `'live'`)} AS caelo_env,
-                 ${sql.raw(columns)}
+          SELECT id::text AS id, ${sql.raw(columns)}
           FROM ${fq}
           WHERE id = ANY(${uuidArray(ids)})
         `)) as unknown as Array<Record<string, string | null>>,
@@ -214,7 +215,6 @@ export async function renderReadChangeKeys(
     // the key it held then, which it no longer shows: every reader.
     if (rows.length < ids.length) out.add(readKey.pluginReaders(pid, t.table));
     for (const row of rows) {
-      if (row.caelo_env !== "live") continue;
       for (const k of t.keys) {
         const value = row[k.column];
         if (typeof value !== "string") continue;
