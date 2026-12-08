@@ -646,6 +646,8 @@ function declared(
 export function makeConfigOps(deps: Deps): OperationDefinition<unknown, unknown>[] {
   const get = defineOperation({
     name: CONFIG_OPS.get,
+    // #1853 — reads only (the plugin scope is a transaction setting).
+    readOnly: true,
     pluginAccess: "handle",
     readScope: "request",
     actorScope: ["human", "ai", "system", "plugin"],

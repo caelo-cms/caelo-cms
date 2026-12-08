@@ -182,6 +182,7 @@ export const contentFeedEnsurePassesOp = defineOperation({
  */
 export const contentFeedPassesIdleOp = defineOperation({
   name: "content_feed.passes_idle",
+  readOnly: true,
   readScope: "request",
   // Why system-only: the tick's own bookkeeping.
   actorScope: ["system"],

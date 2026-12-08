@@ -47,6 +47,20 @@ export const ALLOWED: readonly AllowedRule[] = [
     filter: "(is_active)",
     reason: FIXED_SIZE("One row per supported AI provider, four today."),
   },
+  // #1853 — the same read of `ai_providers.get_mode`, inside the editor's
+  // composed reads (they run its handler in their own transaction).
+  {
+    table: "public.ai_providers",
+    op: "admin_shell.read",
+    filter: "(is_active)",
+    reason: FIXED_SIZE("One row per supported AI provider, four today."),
+  },
+  {
+    table: "public.ai_providers",
+    op: "editor.read_open",
+    filter: "(is_active)",
+    reason: FIXED_SIZE("One row per supported AI provider, four today."),
+  },
   {
     table: "public.deploy_targets",
     reason: FIXED_SIZE("One row per environment (dev / staging / production)."),
@@ -173,6 +187,16 @@ export const ALLOWED: readonly AllowedRule[] = [
     op: "rollback.count_mine",
     reason: FIXTURE("rollback.integration.test.ts's own test operation counts audit rows"),
   },
+  // #1853 — `list_content_instances`' filter matches the module by a
+  // substring of its slug; the matching modules are looked up first, then
+  // their instances are read off the module index in the list's order.
+  {
+    table: "public.modules",
+    op: "content_instances.list",
+    reason: FIXED_SIZE(
+      "A site's module catalogue (tens to a few hundred rows; html, css and js are stored out of line), matched by a substring of the slug, which no btree serves.",
+    ),
+  },
   {
     table: "public.modules",
     op: "withAdminTransaction",
@@ -183,6 +207,9 @@ export const ALLOWED: readonly AllowedRule[] = [
     op: "withAdminTransaction",
     reason: FIXTURE("a LIKE over the snapshot state"),
   },
+  // #1882 (migration 1110); since #1853 planned as a Bitmap Heap Scan over
+  // the partial shared-first index (migration 1172) with no Index Cond: the
+  // same whole read, the same filter (analyze.ts reads both shapes).
   {
     table: "public.content_instances",
     op: "themes.rebuild_content_font_texts",

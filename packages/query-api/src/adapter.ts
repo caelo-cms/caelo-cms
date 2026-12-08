@@ -870,12 +870,46 @@ export class DatabaseAdapter {
     this.#projectionPublisher = publish;
   }
 
-  /** Whether this transaction changed published state (see {@link setProjectionPublisher}). */
-  async #projectionDirty(tx: TransactionRunner): Promise<boolean> {
+  /**
+   * #1853 — subscribe to operations whose transaction wrote nothing and
+   * that are not declared `readOnly`: each could open read-only and skip
+   * the dirty check below. The flow budget's profile collects them
+   * (docs/dev/scale-gate.md). Known only where the dirty check runs (an
+   * admin with the projection publisher). The listener runs synchronously
+   * and must not throw.
+   *
+   * @returns a function that unsubscribes.
+   */
+  onUndeclaredRead(listener: (operation: string) => void): () => void {
+    this.#undeclaredReadListeners.add(listener);
+    return () => {
+      this.#undeclaredReadListeners.delete(listener);
+    };
+  }
+
+  readonly #undeclaredReadListeners = new Set<(operation: string) => void>();
+
+  /**
+   * Whether this transaction changed published state (see
+   * {@link setProjectionPublisher}). The same statement says whether the
+   * transaction wrote at all (it has a transaction id once it did), for
+   * {@link onUndeclaredRead}: no statement more.
+   */
+  async #projectionDirty(tx: TransactionRunner, operation?: string): Promise<boolean> {
     if (this.#projectionPublisher === null) return false;
     const found = (await tx.execute(
-      sql`SELECT current_setting('caelo.projection_dirty', true) AS v`,
-    )) as unknown as { v: string | null }[];
+      sql`SELECT current_setting('caelo.projection_dirty', true) AS v,
+                 pg_current_xact_id_if_assigned() IS NULL AS wrote_nothing`,
+    )) as unknown as { v: string | null; wrote_nothing: boolean }[];
+    if (operation !== undefined && found[0]?.wrote_nothing === true) {
+      for (const listener of this.#undeclaredReadListeners) {
+        try {
+          listener(operation);
+        } catch (e) {
+          console.error("[query-api] an undeclared-read listener failed", e);
+        }
+      }
+    }
     return found[0]?.v === "on";
   }
 
@@ -1048,6 +1082,7 @@ export class DatabaseAdapter {
     // Filled by handlers via `afterCommit(tx, …)`; only read once the
     // transaction below committed (a throw skips it along with the tx).
     let postCommit: PostCommitEffect[] = [];
+    const readOnly = op.readOnly === true;
 
     let result: Result<O, QueryError>;
     // The handler's own error Result, kept for the COMMIT_ROLLED_BACK case below.
@@ -1059,7 +1094,9 @@ export class DatabaseAdapter {
       result = await this.#transaction(pool, op.name, async (tx, joined) => {
         joinedHolder = joined;
         if (!joined) postCommit = collectPostCommitEffects(tx);
-        await this.#setIdentity(tx, ctx, op.name);
+        // #1853 — a joined call is a savepoint of the holder's
+        // transaction: setting read-only there would outlive the savepoint.
+        await this.#setIdentity(tx, ctx, op.name, readOnly && !joined);
 
         // Issue #569 — a branch the caller may not see is answered as
         // "not found" before the handler runs, so no op can read or write
@@ -1072,8 +1109,10 @@ export class DatabaseAdapter {
 
         const out = await op.handler(ctx, validatedInput, tx);
         if (!out.ok) handlerError = out;
-        if (out.ok && op.database === "cms_admin") {
-          if (!joined) publishAfterCommit = await this.#projectionDirty(tx);
+        // A read-only operation changed nothing: no projection to publish,
+        // no change to announce.
+        if (out.ok && op.database === "cms_admin" && !readOnly) {
+          if (!joined) publishAfterCommit = await this.#projectionDirty(tx, op.name);
           // #1267 — other instances hear the op's live topics when (and
           // only if) this transaction commits. A joined call's NOTIFY
           // waits for the holder's commit; a rolled-back savepoint drops it.
@@ -1127,7 +1166,7 @@ export class DatabaseAdapter {
     // #1215 — change hints (the editor's live refresh) hear a handler that
     // answered ok: its change is committed even when a follow-up below
     // failed. A handler's own error left nothing a reader should re-read.
-    if (result.ok && !joinedHolder) notifyOperationCommitted(op.name);
+    if (result.ok && !joinedHolder && !readOnly) notifyOperationCommitted(op.name);
     if (effectFailures.length > 0) {
       const effects = postCommitFailureMessage(effectFailures);
       return err({
@@ -1191,6 +1230,7 @@ export class DatabaseAdapter {
     tx: TransactionRunner,
     ctx: ExecutionContext,
     opName: string | null = null,
+    readOnly = false,
   ): Promise<void> {
     // P5: the chat-branch / chat-task identity is optional. Snapshot
     // writes read these via ctx.chatBranchId / ctx.chatTaskId; the
@@ -1205,7 +1245,12 @@ export class DatabaseAdapter {
       set_config('caelo.chat_branch_id', ${ctx.chatBranchId ?? ""}, true),
       set_config('caelo.chat_task_id', ${ctx.chatTaskId ?? ""}, true),
       set_config('caelo.op_name', ${opName ?? ""}, true),
-      set_config('application_name', ${this.#tagOf(tx)}, true)`);
+      set_config('application_name', ${this.#tagOf(tx)}, true)${
+        // #1853 — `SET TRANSACTION READ ONLY` in the same statement: going
+        // read-only is allowed at any point of a transaction, and it ends
+        // with the transaction.
+        readOnly ? sql`, set_config('transaction_read_only', 'on', true)` : sql``
+      }`);
     this.#recordIdentity(tx, ctx, opName);
   }
 

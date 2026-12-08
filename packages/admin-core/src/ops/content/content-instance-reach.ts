@@ -151,8 +151,12 @@ export async function listPlacementsInView(
         table: "page_layout_snapshots",
         branchId,
         ids: pageIds,
+        columns: sql`es.state, d.entity_id AS page_uuid`,
       })}) h
-      JOIN pages p ON p.id = h.entity_id::uuid
+      -- #1853 — joined on the uuid, not on a cast of the text id: a cast is
+      -- not leakproof, so under pages' row-level security Postgres could
+      -- not use it as an index condition and read pages whole.
+      JOIN pages p ON p.id = h.page_uuid
   `)) as unknown as {
           page_id: string;
           path: string;

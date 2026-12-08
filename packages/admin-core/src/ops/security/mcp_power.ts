@@ -56,6 +56,7 @@ import { buildSkillsContext } from "../../ai/chat-runner/context/skills.js";
 import { buildStatusLine } from "../../ai/chat-runner/context-blocks.js";
 import { loadMemory } from "../../ai/chat-runner/persistence.js";
 import { isWriteTool } from "../../ai/chat-runner/write-tools.js";
+import { runToolCallHeld } from "../../ai/consumer-hold.js";
 import { delegatedProvider } from "../../ai/delegated-provider.js";
 import { chatPluginInvocation } from "../../ai/plugin-invocation.js";
 import { queuePluginToolApproval } from "../../ai/queued-tool-approval.js";
@@ -826,8 +827,18 @@ export async function powerExecuteTool(
     }).catch(() => undefined);
   }, POWER_MCP_PRESENCE_RENEW_MS);
   let raw: ToolResult;
+  // #1853 — the drain the call's end starts, if it starts one.
+  let endDrain: Promise<void> = Promise.resolve();
   try {
-    raw = await withToolCallVersion({ callId: requestId, snapshot }, dispatch);
+    // #1853 — the call's writes wake the change consumers once, after it
+    // (not for a Stage: ai/consumer-hold.ts).
+    raw = await runToolCallHeld(
+      input.toolName,
+      () => withToolCallVersion({ callId: requestId, snapshot }, dispatch),
+      (drained) => {
+        endDrain = drained;
+      },
+    );
   } catch (e) {
     // Recorded like any failed result, so the reserved key holds the
     // outcome and a repeat does not run the tool again.
@@ -866,6 +877,11 @@ export async function powerExecuteTool(
       ...(raw.queuedProposalId ? { queuedProposalId: raw.queuedProposalId } : {}),
     },
   });
+  // #1853 — the call's drain ran alongside the bookkeeping above; the
+  // response waits for it, so its work runs inside this request (CLAUDE.md
+  // §11.B: a request-billed instance has no CPU after the response). It
+  // never fails: a failed round is the consumer loop's to retry.
+  await endDrain;
   if (!finished.ok) {
     const detail = "message" in finished.error ? finished.error.message : finished.error.kind;
     // The tool ran; only its bookkeeping failed. Say so instead of

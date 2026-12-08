@@ -168,6 +168,7 @@ export async function loadLayoutPlacements(tx: Tx, branchId: string | null) {
 
 export const listSharedContentOp = defineOperation({
   name: "pages.list_shared_content",
+  readOnly: true,
   pluginAccess: "read",
   readScope: "request",
   // Why system-only: the planning read behind plugin chrome variants

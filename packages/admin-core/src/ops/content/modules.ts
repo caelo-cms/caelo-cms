@@ -230,6 +230,7 @@ export const listModulesUsageOp = defineOperation({
 export const listModulesOp = withHumanisedLinks(
   defineOperation({
     name: "modules.list",
+    readOnly: true,
     pluginAccess: "read",
     readScope: "request",
     // CLAUDE.md §11: read surfaces are open to AI. The AI uses this

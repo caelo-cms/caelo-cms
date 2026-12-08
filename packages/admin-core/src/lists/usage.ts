@@ -35,8 +35,15 @@ export interface ListUsage {
   }[];
   /** Page types that use the list as a vocabulary. */
   readonly pageTypes: readonly string[];
-  /** Pages that carry at least one of its entries as a term. */
-  readonly taggedPageCount: number;
+  /**
+   * Pages that carry at least one of its entries as a term, counted up to
+   * `TAGGED_PAGE_COUNT_CAP` (local.ts, #1853); null when not counted (a
+   * `termProbe: "vocabularies"` read of a list no page type uses as a
+   * vocabulary: `lists.get` counts it).
+   */
+  readonly taggedPageCount: number | null;
+  /** More pages than the cap carry its terms: `taggedPageCount` is the cap. */
+  readonly taggedPageCountCapped: boolean;
 }
 
 /** True when anything still renders or references the list. */
@@ -45,17 +52,31 @@ export function isBound(u: ListUsage): boolean {
     u.modules.length > 0 ||
     u.contentInstanceIds.length > 0 ||
     u.pageTypes.length > 0 ||
-    u.taggedPageCount > 0
+    (u.taggedPageCount ?? 0) > 0
   );
 }
 
 const SAMPLE_PAGES = 3;
 
-/** Usage of each of `listIds`, keyed by list id. */
+/**
+ * Usage of each of `listIds`, keyed by list id.
+ *
+ * @param options.termProbe which lists' tagged pages are counted:
+ *   `"every"` (the default) asks for each list; `"vocabularies"` only for
+ *   the lists a page type uses as a vocabulary (#1853), and leaves the
+ *   others' count null (not counted); `"none"` counts no list (a read of
+ *   every list's entries, which a plugin runs after every content write). A page's terms are checked against
+ *   its type's vocabularies on every write, so a menu or a footer list
+ *   carries none; a list that stopped being a vocabulary may still be on
+ *   pages, so its count is not reported as 0: `lists.list`, which asks for
+ *   every list of the site, probes the vocabularies only and says it did
+ *   not count the rest.
+ */
 export async function loadListUsage(
   tx: TransactionRunner,
   branchId: string | null,
   listIds: readonly string[],
+  options: { readonly termProbe?: "every" | "vocabularies" | "none" } = {},
 ): Promise<Map<string, ListUsage>> {
   const out = new Map<string, ListUsage>();
   if (listIds.length === 0) return out;
@@ -133,7 +154,17 @@ export async function loadListUsage(
       ]);
     }
   }
-  const tagged = await countPagesTaggedWithLists(tx, branchId, listIds);
+  const vocabularies = new Set(
+    pageTypes.flatMap((pt) => pt.state.definition.vocabularies.map((v) => v.list)),
+  );
+  const probed = new Set(
+    options.termProbe === "none"
+      ? []
+      : options.termProbe === "vocabularies"
+        ? listIds.filter((id) => vocabularies.has(id))
+        : listIds,
+  );
+  const tagged = await countPagesTaggedWithLists(tx, branchId, [...probed]);
 
   for (const listId of listIds) {
     const modules = modulesByList.get(listId) ?? [];
@@ -152,7 +183,8 @@ export async function loadListUsage(
       pageTypes: pageTypes
         .filter((pt) => pt.state.definition.vocabularies.some((v) => v.list === listId))
         .map((pt) => pt.state.slug),
-      taggedPageCount: tagged.get(listId.toLowerCase()) ?? 0,
+      taggedPageCount: probed.has(listId) ? (tagged.get(listId.toLowerCase())?.count ?? 0) : null,
+      taggedPageCountCapped: tagged.get(listId.toLowerCase())?.capped ?? false,
     });
   }
   return out;
