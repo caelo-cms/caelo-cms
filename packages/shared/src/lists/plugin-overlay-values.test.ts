@@ -344,6 +344,36 @@ describe("#1819 — a translated overlay on the core value's markup (§4.5)", ()
     );
   });
 
+  it("#1880: a page property shown from an overlay records the page's overlay unit", () => {
+    const pageVariants = new Map<string, LinkPageVariant>([
+      [PAGE.newsA, { variant: "de", group: null }],
+    ]);
+    const data = fixtureData({
+      pageVariants,
+      overlays: overlay([[`page/${PAGE.newsA}/props/grafik`, EN]]),
+      pages: PAGES.map((p) =>
+        p.id === PAGE.newsA ? { ...p, properties: { ...p.properties, grafik: DE } } : p,
+      ),
+    });
+    (data.pageTypes.get("news")?.def.properties as FieldDef[]).push({
+      name: "grafik",
+      label: "Grafik",
+      type: "text",
+    });
+    const keys: string[] = [];
+    renderTemplate({
+      html: "<figure>{{page.props.grafik}}</figure>",
+      fields: [],
+      contentValues: {},
+      lists: createListRenderContext(data).forPage(PAGE.newsA, {
+        linkResolver: fixtureLinkIndex(pageVariants).forPage(PAGE.newsA),
+        reads: { key: (k) => keys.push(k), pageSet: () => {}, clock: () => {} },
+      }),
+      linkResolver: fixtureLinkIndex(pageVariants).forPage(PAGE.newsA),
+    });
+    expect(keys).toContain(`overlayUnit:page/${PAGE.newsA}`);
+  });
+
   it("a page property's overlay keeps the page's own markup the same way", () => {
     const pageVariants = new Map<string, LinkPageVariant>([
       [PAGE.newsA, { variant: "de", group: null }],
