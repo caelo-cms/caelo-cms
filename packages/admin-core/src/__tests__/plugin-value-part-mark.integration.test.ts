@@ -197,7 +197,8 @@ it("a plugin value forging a part mark is the plugin's refusal: the Stage runs o
   );
   const all = await readdir(root, { recursive: true });
   const files = all.filter((f) => f.includes(staged.runId) && f.endsWith(".html"));
-  if (files.length === 0) throw new Error(`no built page of ${staged.runId}: ${all.slice(0, 40).join(", ")}`);
+  if (files.length === 0)
+    throw new Error(`no built page of ${staged.runId}: ${all.slice(0, 40).join(", ")}`);
   let page = "";
   for (const f of files) {
     const html = await readFile(join(root, f), "utf8");

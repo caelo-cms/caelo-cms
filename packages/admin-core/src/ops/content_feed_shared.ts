@@ -22,7 +22,9 @@ export const uuid = z.string().uuid();
  * `parts_filled_run_id` is null; after a rollback v0.12.28's commits move
  * only `filled_run_id`, so a mismatch means this release's store
  * (`stage_pages`) is older than the last committed Stage and is not read
- * until a Stage of this release commits again.
+ * until a Stage of this release commits again. A filling Stage whose
+ * record is gone (its foreign key clears `filled_run_id`) counts the same:
+ * the store is never read on a guess, the next Stage fills it.
  */
 export const storeFilledSql = sql`(s.parts_filled_run_id IS NOT NULL AND s.parts_filled_run_id = s.filled_run_id)`;
 /** A SHA-256 hex input. */

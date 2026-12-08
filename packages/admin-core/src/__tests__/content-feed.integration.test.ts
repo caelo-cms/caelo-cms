@@ -626,7 +626,13 @@ describe("the content feed at a Stage (#1843)", () => {
       resetFeedStageRuns();
       await sqlSystem(async (tx) => tx`DELETE FROM deploy_runs WHERE id = ${next}::uuid`);
     } finally {
-      await sqlSystem(async (tx) => tx`DELETE FROM deploy_runs WHERE id = ${runId}::uuid`);
+      // Ended, not deleted: the store names this Stage as the one that
+      // filled it (stage_page_store.filled_run_id, whose foreign key would
+      // clear it), and a store whose filling Stage is unknown is not read.
+      await sqlSystem(
+        async (tx) =>
+          tx`UPDATE deploy_runs SET status = 'succeeded', finished_at = now() WHERE id = ${runId}::uuid`,
+      );
     }
   });
 
