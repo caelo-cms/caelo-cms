@@ -221,7 +221,7 @@ async function fireEveryTrigger(tx: Tx, role: string, schemas: readonly string[]
  */
 const IF_RAISED: Record<keyof typeof BACKEND_MEMORY_MB, string> = {
   adminPool:
-    "Raising adminPool lowers what a db-f1-micro holds, for every install on the default tier at its next update: at 37 MB still six gateway instances, at 38 to 40 five, at 41 four, at 43 three, and at 51 MB the tier no longer holds the smallest install and its updates are refused.",
+    "Raising adminPool lowers what a db-f1-micro holds, for every install on the default tier at its next update: at 38 to 40 MB five gateway instances instead of six, at 41 to 42 four, at 43 to 45 three, at 46 to 48 two, at 49 to 50 one, and at 51 MB the tier no longer holds the smallest install and its updates are refused.",
   schemaWork:
     "schemaWork is part of the reserves (migrations and builds): each MB more takes 4 MB from what a db-f1-micro has for the admin's pool and its gateway instances.",
   small:

@@ -69,14 +69,14 @@ describe("budgetRefusal", () => {
   });
 
   it("a shared_buffers flag that takes the connections' memory: the flag is the cause", () => {
-    // 184 MB is the most shared_buffers a db-f1-micro has room for.
+    // 180 MB is the most shared_buffers a db-f1-micro has room for.
     expect(
-      refusalFor(database("db-f1-micro", { max_connections: "100", shared_buffers: "184MB" })),
+      refusalFor(database("db-f1-micro", { max_connections: "100", shared_buffers: "180MB" })),
     ).toBeNull();
     const refusal =
-      refusalFor(database("db-f1-micro", { max_connections: "100", shared_buffers: "185MB" })) ??
+      refusalFor(database("db-f1-micro", { max_connections: "100", shared_buffers: "181MB" })) ??
       "";
-    expect(refusal).toContain(`(db-f1-micro, 614 MB) sets its shared_buffers flag to 185 MB.`);
+    expect(refusal).toContain(`(db-f1-micro, 614 MB) sets its shared_buffers flag to 181 MB.`);
     expect(refusal).toContain(
       "With the value Cloud SQL picks for this machine type by itself the install fits: remove the shared_buffers flag.",
     );
@@ -95,7 +95,7 @@ describe("budgetRefusal", () => {
     };
     const refusal = refusalFor(tiny) ?? "";
     expect(refusal).toBe(
-      `the Cloud SQL instance ${INSTANCE} (db-custom-1-512) has 512 MB of memory. After shared_buffers (171 MB) and the headroom for the server itself (128 MB), 213 MB are left for connections, and those of the smallest Caelo install, one admin instance next to one visitor gateway instance, hold 276 MB (36 MB for each of the admin's 4 pooled connections). Move the instance to a machine type with at least 663 MB of memory: Google Cloud console → SQL → ${INSTANCE} → Edit → Machine configuration. Saving restarts the database, so the admin and the site's forms do not answer until it is back. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859). Then start the update again.`,
+      `the Cloud SQL instance ${INSTANCE} (db-custom-1-512) has 512 MB of memory. After shared_buffers (171 MB) and the headroom for the server itself (128 MB), 213 MB are left for connections, and those of the smallest Caelo install, one admin instance next to one visitor gateway instance, hold 280 MB (37 MB for each of the admin's 4 pooled connections). Move the instance to a machine type with at least 672 MB of memory: Google Cloud console → SQL → ${INSTANCE} → Edit → Machine configuration. Saving restarts the database, so the admin and the site's forms do not answer until it is back. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859). Then start the update again.`,
     );
     expect(refusal).not.toMatch(STACK_KNOBS);
     // The same tier with a flag that is not the cause still names the machine type.

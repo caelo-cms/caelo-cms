@@ -21,6 +21,17 @@ const STAGING_RUN_SPECS = [
   "**/quality-page-checks.browser.ts",
 ];
 
+/**
+ * Specs that turn on the install's mail transport for a plugin that needs
+ * one (the `mail-transport` project). Next to `main` they took it away from
+ * the specs that assert an install without email (password reset, the
+ * automatic-updates line), so they run after the others, one at a time.
+ */
+const MAIL_TRANSPORT_SPECS = [
+  "**/auth-accounts-panel.browser.ts",
+  "**/newsletter-subscribers-panel.browser.ts",
+];
+
 /** Specs that assert which plugin workflow chips a new chat shows (the `workflow-chips` project). */
 const WORKFLOW_CHIP_SPECS = [
   "**/live-edit-workflow-chips.browser.ts",
@@ -57,6 +68,7 @@ export default defineConfig({
         "**/forms-visitor.browser.ts",
         "**/comments-ratings-visitor.browser.ts",
         "**/consent-visitor-cookie.browser.ts",
+        ...MAIL_TRANSPORT_SPECS,
         ...WORKFLOW_CHIP_SPECS,
       ],
     },
@@ -118,9 +130,16 @@ export default defineConfig({
       dependencies: ["comments-ratings-visitor"],
     },
     {
+      name: "mail-transport",
+      testMatch: MAIL_TRANSPORT_SPECS,
+      dependencies: ["consent-visitor"],
+      workers: 1,
+    },
+    {
       name: "workflow-chips",
       testMatch: WORKFLOW_CHIP_SPECS,
-      dependencies: ["consent-visitor"],
+      // After the mail-transport specs too: they activate plugins.
+      dependencies: ["mail-transport"],
       workers: 1,
     },
     // #1460 — takes the AI providers away from the whole install, so it

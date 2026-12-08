@@ -39,7 +39,7 @@ The Compose file runs a `caelo-scheduler` container (the admin image, no databas
 
 ## Connection budget
 
-The generated Compose file starts Postgres with `max_connections=100` and sizes every pool from it (#1254, docs/dev/connection-budget.md): the admin gets a cms_admin pool of 72 and a cms_public pool of 4, the gateway a pool of 2, and static builds 2 per pool. The budget bounds connections only here, because Postgres runs on a machine you size: a `cms_admin` connection in use holds about 36 MB of its memory (up to 64 MB), so the full pool needs about 2.6 GB.
+The generated Compose file starts Postgres with `max_connections=100` and sizes every pool from it (#1254, docs/dev/connection-budget.md): the admin gets a cms_admin pool of 72 and a cms_public pool of 4, the gateway a pool of 2, and static builds 2 per pool. The budget bounds connections only here, because Postgres runs on a machine you size: a `cms_admin` connection in use holds about 37 MB of its memory (up to 65 MB), so the full pool needs about 2.7 GB.
 
 ## Destroy
 

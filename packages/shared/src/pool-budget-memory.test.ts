@@ -161,34 +161,34 @@ describe("computePoolBudget — the memory half", () => {
       "pool budget: a database server with 614 MB of memory cannot hold 4 admin instances with the minimum of 4 cms_admin connections each. " +
         "After shared_buffers (128 MB) and the headroom for the server itself (154 MB), 332 MB are left for connections; " +
         "the reserved ones hold 260 MB (maintenance 10, migrations 26, jobs 16, generator 34, gateway 48, listen 8, gateway-listen 12, admin-public 64, staging-gateway 10, admin-public-staging 32), " +
-        "and 4 × 4 cms_admin connections hold 576 MB (36 MB each): 836 MB in all. " +
-        "Lower adminMaxInstances to 1, or choose a database tier with at least 2007 MB of memory.",
+        "and 4 × 4 cms_admin connections hold 592 MB (37 MB each): 852 MB in all. " +
+        "Lower adminMaxInstances to 1, or choose a database tier with at least 2046 MB of memory.",
     );
   });
 
   it("names fewer gateway instances when not even one admin instance fits", () => {
-    // The default tier next to all ten gateway instances: 366 MB of its 332.
+    // The default tier next to all ten gateway instances: 370 MB of its 332.
     // The step names the count the server holds, not a knob to lower: a
     // stack lowers a gateway count that is not set by itself, so telling
     // its operator to lower it would name a knob they never touched.
     expect(() => computePoolBudget(onF1Micro(1, 10))).toThrow(
-      /: 366 MB in all\. One admin instance fits next to at most 6 gateway instances \(gatewayMaxInstances; a count that is not set comes down by itself\)\. Or choose a database tier with at least 879 MB of memory\.$/,
+      /: 370 MB in all\. One admin instance fits next to at most 6 gateway instances \(gatewayMaxInstances; a count that is not set comes down by itself\)\. Or choose a database tier with at least 888 MB of memory\.$/,
     );
     expect(() => computePoolBudget(onF1Micro(4, 10))).toThrow(
       /Lower adminMaxInstances to 1; the server then holds at most 6 gateway instances \(gatewayMaxInstances; a count that is not set comes down by itself\) next to it\. Or choose a database tier/,
     );
-    // 542 MB leave 278 MB for connections: one admin instance next to one
-    // gateway instance (276 MB), not next to two.
-    const small = { memoryMb: 542, sharedBuffersMb: 128 } as const;
+    // 548 MB leave 283 MB for connections: one admin instance next to one
+    // gateway instance (280 MB), not next to two (290 MB).
+    const small = { memoryMb: 548, sharedBuffersMb: 128 } as const;
     expect(() => computePoolBudget({ ...onF1Micro(1), database: small })).toThrow(
-      /: 326 MB in all\. One admin instance fits next to at most 1 gateway instance \(gatewayMaxInstances; .*\)\. Or choose a database tier/,
+      /: 330 MB in all\. One admin instance fits next to at most 1 gateway instance \(gatewayMaxInstances; .*\)\. Or choose a database tier/,
     );
   });
 
   it("names only a larger tier when nothing smaller fits", () => {
     expect(() =>
       computePoolBudget({ ...onF1Micro(1, 1), database: { memoryMb: 300, sharedBuffersMb: 64 } }),
-    ).toThrow(/: 276 MB in all\. Choose a database tier with at least 663 MB of memory\.$/);
+    ).toThrow(/: 280 MB in all\. Choose a database tier with at least 672 MB of memory\.$/);
   });
 
   it("names the connections first when both halves refuse", () => {
@@ -248,7 +248,7 @@ describe("fitPoolBudget", () => {
     // its minimum pool: all ten would leave it three connections.
     expect(fitted.gatewayMaxInstances).toBe(6);
     expect(fitted.budget).toEqual(computePoolBudget(onF1Micro(1, 6)));
-    expect(fitted.budget.memory?.unassignedMb).toBe(6);
+    expect(fitted.budget.memory?.unassignedMb).toBe(2);
   });
 
   it("a server with room keeps the ceilings", () => {
@@ -277,10 +277,10 @@ describe("fitPoolBudget", () => {
   });
 
   it("lowers the gateways before it gives up on the first admin instance", () => {
-    // 278 MB for connections: one admin instance fits next to one gateway
-    // instance (276 MB), not next to two.
+    // 283 MB for connections: one admin instance fits next to one gateway
+    // instance (280 MB), not next to two (290 MB).
     const fitted = fit(
-      { ...base, database: { memoryMb: 542, sharedBuffersMb: 128 } },
+      { ...base, database: { memoryMb: 548, sharedBuffersMb: 128 } },
       { adminMaxInstances: 4, gatewayMaxInstances: 10 },
     );
     expect(fitted.adminMaxInstances).toBe(1);
@@ -327,7 +327,7 @@ describe("fitPoolBudget", () => {
       // The smallest scale-out, one admin instance next to one gateway
       // instance: what the server must offer at least, not what the ten
       // gateway instances of the default would need.
-      /cannot hold 1 admin instance .*gateway 8,.*: 276 MB in all\. Choose a database tier with at least 663 MB of memory\.$/,
+      /cannot hold 1 admin instance .*gateway 8,.*: 280 MB in all\. Choose a database tier with at least 672 MB of memory\.$/,
     );
     expect(() =>
       fit(
@@ -366,7 +366,7 @@ describe("fitPoolBudget", () => {
     }
     expect(memory).toBeInstanceOf(PoolBudgetRefusal);
     expect((memory as PoolBudgetRefusal).half).toBe("memory");
-    expect((memory as PoolBudgetRefusal).neededBackendsMb).toBe(276);
+    expect((memory as PoolBudgetRefusal).neededBackendsMb).toBe(280);
     expect((memory as PoolBudgetRefusal).memory?.backendsMb).toBe(161);
   });
 
@@ -393,7 +393,7 @@ describe("fitPoolBudget", () => {
       // holds (41 by its connections).
       expect(
         computePoolBudget({ ...roomy, adminMaxInstances: 1, gatewayMaxInstances: 10 }).adminPoolMax,
-      ).toBe(38);
+      ).toBe(37);
       const fitted = fit(roomy, {
         adminMaxInstances: 1,
         gatewayMaxInstances: 10,
@@ -431,9 +431,9 @@ describe("fitPoolBudget", () => {
     });
 
     it("a server that does not hold the defaults' smallest scale-out gives the minimum pool", () => {
-      // 267 MB for connections: an install without a gateway fits (266 MB),
-      // one gateway instance does not (276 MB).
-      const tiny = { ...base, database: { memoryMb: 527, sharedBuffersMb: 128 } } as const;
+      // 273 MB for connections: an install without a gateway fits (270 MB),
+      // one gateway instance does not (280 MB).
+      const tiny = { ...base, database: { memoryMb: 535, sharedBuffersMb: 128 } } as const;
       expect(tierScaleOut(tiny, TIER)).toBeNull();
       const fitted = fit(tiny, { adminMaxInstances: 1, gatewayMaxInstances: 0 });
       expect(fitted.tier).toBeNull();

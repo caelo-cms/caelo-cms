@@ -13,7 +13,7 @@
 
 import { readFileSync } from "node:fs";
 import { expect, type Page, test } from "@playwright/test";
-import { clearLoginRateBucket, runBunInline } from "./helpers.js";
+import { clearLoginRateBucket, openActivatedPluginPage, runBunInline } from "./helpers.js";
 
 test.describe.configure({ mode: "serial" });
 
@@ -47,7 +47,11 @@ const SEED = `
   const report = await bootstrap({ infra: { adapter, registry, stagingAdapter: staging }, pluginsRoot: "/dev/null/unused",
     systemActorId: "00000000-0000-0000-0000-00000000ffff", testPlugins: [{ definition: consentPlugin }] });
   if (report.failed.length > 0) throw new Error(JSON.stringify(report.failed));
-  const [{ id: pluginId }] = await admin\`SELECT id::text AS id FROM plugins WHERE slug = 'consent-manager'\`;
+  const pluginId = await admin.begin(async (tx) => {
+    await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+    const [row] = await tx\`SELECT id::text AS id FROM plugins WHERE slug = 'consent-manager'\`;
+    return row.id;
+  });
   for (const [url, consentId, granted] of [
     [env.PUBLIC_DATABASE_URL, env.LIVE_ID, ["necessary", "analytics"]],
     [env.PUBLIC_STAGING_DATABASE_URL, env.STAGING_ID, ["necessary", "marketing"]],
@@ -106,8 +110,12 @@ test("a staging decision is test data in the consent log, the filter and the exp
   page,
 }) => {
   await login(page);
-  await page.goto(PANEL_URL);
-  await expect(page.getByRole("heading", { name: "Consent", exact: true })).toBeVisible();
+  // The admin loads the plugin once it sees the activation.
+  await openActivatedPluginPage(
+    page,
+    PANEL_URL,
+    page.getByRole("heading", { name: "Consent", exact: true }),
+  );
 
   const log = page.getByTestId("panel-section-log");
   const rows = log.getByTestId("panel-row");
@@ -143,6 +151,9 @@ test("a staging decision is test data in the consent log, the filter and the exp
   expect(liveCsv.some((l) => l.includes(STAGING_ID))).toBe(false);
 
   await filter.getByRole("link", { name: "Live and test" }).click();
+  // The export link carries the filter of the page it is on: wait for both rows.
+  await expect(rows.filter({ hasText: STAGING_ID })).toHaveCount(1);
+  await expect(rows.filter({ hasText: LIVE_ID })).toHaveCount(1);
   const allCsv = await csvOf();
   expect(allCsv.find((l) => l.includes(STAGING_ID))).toContain('"staging"');
 });

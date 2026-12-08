@@ -14,6 +14,7 @@ import { findingSchema } from "../findings.js";
 import {
   createLinksCheck,
   LINKS_CHECK_ID,
+  LinkWalk,
   linkFindings,
   MAX_PROBES,
   type ReportedDraftLink,
@@ -30,6 +31,7 @@ import {
   srcsetUrls,
 } from "../links-analysis.js";
 import type { LinkLayout, LinkModule } from "../links-fix.js";
+import { auditPagesOf } from "../page-facts-pipeline.js";
 import { MAX_FINDINGS_PER_CALL, runFindingChecks } from "../runner.js";
 import { stagedBuildAt } from "../staged-build.js";
 
@@ -154,6 +156,40 @@ const rules = (fs: { ruleId: string; pageId?: string }[], pageId?: string) =>
   fs.filter((f) => pageId === undefined || f.pageId === pageId).map((f) => f.ruleId);
 
 describe("links/broken-internal", () => {
+  it("#1885 review — `http:foo` is relative to each page: the first page's resolution never stands for another's", async () => {
+    // On the homepage it is /team (served); on /about/ it is /about/team.
+    const home = page(1, "/", mod(TEXT, '<a href="http:team">Team</a>'));
+    const about = page(2, "/about", mod(TEXT, '<a href="http:team">Team</a>'));
+    const { findings } = await findingsOf([home, about, TEAM]);
+    const broken = findings.filter((f) => f.ruleId === "links/broken-internal");
+    expect(broken.map((f) => f.pageId)).toEqual([about.pageId]);
+    expect(broken[0]?.message).toContain("nothing is served at /about/team");
+  });
+
+  it("#1885 review — only links rooted at `/` or absolute are kept resolved across pages", async () => {
+    const toc = Array.from({ length: 20 }, (_, i) => `<a href="#s${i}">${i}</a>`).join("");
+    const pages = Array.from({ length: 30 }, (_, i) =>
+      page(10 + i, `/p${i}`, mod(TEXT, `${toc}<a href="sibling">s</a><a href="/team">t</a>`)),
+    );
+    const check = createLinksCheck({
+      modules: async () => INPUT.modules,
+      layouts: async () => INPUT.layouts,
+      redirects: async () => [],
+      siteUrls: async () => INPUT.siteUrls,
+      reportedDraftLinks: async () => [],
+      neverLivePageIds: async () => new Set<string>(),
+    });
+    const walk = new LinkWalk(await auditPagesOf([check], pages), new Set(["127.0.0.1:4100"]));
+    let visits = 0;
+    walk.each(() => {
+      visits += 1;
+    });
+    // Per page: the menu's two links, "sibling" and "/team"; no anchor.
+    expect(visits).toBe(30 * 4);
+    // "/", "/about/" and "/team" once each; neither the anchors nor "sibling".
+    expect(walk.cached).toBe(3);
+  });
+
   it("a link to a path nothing serves is an error naming the page, the href and the fix", async () => {
     const about = page(2, "/about", mod(TEXT, '<p>See <a href="/pricng">pricing</a>.</p>'));
     const { findings } = await findingsOf([HOME, about, TEAM]);
@@ -697,7 +733,11 @@ describe("createLinksCheck", () => {
     });
     expect(check.id).toBe(LINKS_CHECK_ID);
     const about = page(2, "/about", mod(TEXT, '<a href="/nope">x</a>'));
-    const result = await runFindingChecks(entry(check), [HOME, about, TEAM], buildWith([]));
+    const result = await runFindingChecks(
+      entry(check),
+      await auditPagesOf([check], [HOME, about, TEAM]),
+      buildWith([]),
+    );
     expect(result.errors).toEqual([]);
     expect(result.findings.map((f) => f.ruleId)).toEqual(["links/broken-internal"]);
   });
@@ -721,7 +761,11 @@ describe("createLinksCheck", () => {
       },
     };
     const about = page(2, "/about", '<img src="/media/x.webp" alt="">');
-    const result = await runFindingChecks(entry(check), [HOME, about, TEAM], failing);
+    const result = await runFindingChecks(
+      entry(check),
+      await auditPagesOf([check], [HOME, about, TEAM]),
+      failing,
+    );
     expect(result.findings).toEqual([]);
     expect(result.errors[0]?.message).toContain("502");
   });
@@ -986,7 +1030,7 @@ describe("links/redirect-taken-over (#1517)", () => {
           check,
         },
       ],
-      [home, about],
+      await auditPagesOf([check], [home, about]),
       buildWith([]),
     );
     expect(asked).toEqual([[id(2)]]);

@@ -20,6 +20,7 @@
   import { Input } from "#lib/components/ui/input/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
   import { parseColor } from "#lib/color/oklch.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import type { ThemeDocument } from "@caelo-cms/shared";
   import ContrastWarning from "./ContrastWarning.svelte";
 
@@ -175,6 +176,7 @@
             <input
               id={`color-${slot}-picker`}
               type="color"
+              disabled={untilHydrated()}
               value={readHex(slot)}
               onchange={(e) => setColorLocal(slot, (e.target as HTMLInputElement).value)}
               class="h-9 w-9 shrink-0 rounded border bg-background"

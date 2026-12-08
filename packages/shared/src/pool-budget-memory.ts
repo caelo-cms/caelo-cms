@@ -43,10 +43,12 @@ export const BACKEND_MEMORY_MB = {
    * A pooled cms_admin connection of the admin: one that has read every
    * table and fired every trigger of the largest schema a release has, the
    * core schema with every shipped plugin active as the plugin-host loader
-   * provisions it (35.5–35.6 MB: 286 tables, 571 triggers; the core schema
-   * alone 26.5 MB). Not its ceiling: the driver's cache of prepared
-   * statements (Bun.SQL keeps up to 1,024 per connection) adds up to
-   * 28.6 MB for a connection that has run everything, about 64 MB in all.
+   * provisions it (36.27 MB in PR CI: 293 tables, 571 triggers, with the
+   * incremental Stage's record tables of #1927; 35.5–35.6 MB at 286
+   * tables before them; the core schema alone 26.5 MB). Not its ceiling:
+   * the driver's cache of prepared statements (Bun.SQL keeps up to 1,024
+   * per connection) adds up to 28.6 MB for a connection that has run
+   * everything, about 65 MB in all.
    * A connection holds part of each. Before format 2, production put the
    * average of a pooled connection at 30–33 MB (searchVIU, 2026-12-01: swap
    * against backend count), and a load run measured 37.5–39.7 MB in each of
@@ -54,18 +56,20 @@ export const BACKEND_MEMORY_MB = {
    * editor and Stages in a row (docs/dev/connection-budget.md, "What the
    * default install's pools carry").
    *
-   * 36 is the measured 35.5–35.6 MB rounded up to the next whole MB
-   * (maintainer decision 2026-12-04: format 2 puts every active plugin's
-   * visitor tables in cms_admin). It was 32 by the decision of 2026-12-01,
-   * when the plugins' tables brought the schema's share to 30.3 MB. The
-   * headroom (`SERVER_MEMORY_HEADROOM_SHARE`) carries the difference to
-   * what a pooled connection holds: on the default db-f1-micro's pool of 4
-   * that is 15 MB at the load run's 39.7 MB and 112 MB at the ceiling, of
+   * 37 is the measured 36.27 MB rounded up to the next whole MB (the
+   * maintainer's rule of 2026-12-04, "adminPool = the measured value,
+   * rounded up": format 2 puts every active plugin's visitor tables in
+   * cms_admin, and #1927 added the Stage's build record). It was 36 at
+   * 286 tables, and 32 by the decision of 2026-12-01, when the plugins'
+   * tables brought the schema's share to 30.3 MB. The headroom
+   * (`SERVER_MEMORY_HEADROOM_SHARE`) carries the difference to what a
+   * pooled connection holds: on the default db-f1-micro's pool of 4 that
+   * is 11 MB at the load run's 39.7 MB and 112 MB at the ceiling, of
    * 154 MB. In that run the database never reached its memory limit and
-   * never swapped. On that tier 36 leaves room for six gateway instances
-   * next to the one admin instance, where 32 left room for eight.
+   * never swapped. On that tier 37 still leaves room for six gateway
+   * instances next to the one admin instance, as 36 did (32 left eight).
    */
-  adminPool: 36,
+  adminPool: 37,
   /**
    * A short-lived cms_admin connection that walks the schema once and
    * closes: a migration run, a static-generator build. Reading every table

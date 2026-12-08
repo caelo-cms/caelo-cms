@@ -144,6 +144,14 @@ const before = await asSystem(ADMIN_URL, async (tx) => {
 
 let pluginId = "";
 
+/**
+ * The build's run. The generator records the page-data region templates of
+ * every page it builds under its run (a whole-site build includes the pages
+ * other specs left), so the build needs a real `deploy_runs` row, as every
+ * build has; deleting the run deletes what it recorded.
+ */
+const build = { targetId: "", runId: "" };
+
 async function restore(): Promise<void> {
   if (pluginId) {
     await asSystem(
@@ -155,6 +163,8 @@ async function restore(): Promise<void> {
     );
   }
   await asSystem(ADMIN_URL, async (tx) => {
+    if (build.runId) await tx`DELETE FROM deploy_runs WHERE id = ${build.runId}::uuid`;
+    if (build.targetId) await tx`DELETE FROM deploy_targets WHERE id = ${build.targetId}::uuid`;
     await tx`DELETE FROM page_modules WHERE page_id IN (SELECT id FROM pages WHERE slug LIKE ${`${PFX}%`})`;
     await tx`DELETE FROM pages_seo WHERE page_id IN (SELECT id FROM pages WHERE slug LIKE ${`${PFX}%`})`;
     await tx`DELETE FROM pages WHERE slug LIKE ${`${PFX}%`}`;
@@ -252,6 +262,19 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
   if (!page.ok) throw new Error(`page: ${JSON.stringify(page.error)}`);
 
   // The build on a pool of its own, as in production (consent-site.ts).
+  Object.assign(
+    build,
+    await asSystem(ADMIN_URL, async (tx) => {
+      const [t] = (await tx`
+        INSERT INTO deploy_targets (env, name, out_dir) VALUES ('staging', ${`${PFX}-target`}, '/tmp/e2e-1829')
+        RETURNING id::text AS id`) as { id: string }[];
+      const [r] = (await tx`
+        INSERT INTO deploy_runs (target_id, actor_id, status, started_at)
+        VALUES (${t?.id}::uuid, ${SYSTEM.actorId}::uuid, 'running', now())
+        RETURNING id::text AS id`) as { id: string }[];
+      return { targetId: t?.id ?? "", runId: r?.id ?? "" };
+    }),
+  );
   const buildAdapter = new DatabaseAdapter({
     adminDatabaseUrl: ADMIN_URL,
     publicDatabaseUrl: PUBLIC_ADMIN_URL,
@@ -272,7 +295,7 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
             baseUrl: "http://localhost",
             robotsDefault: "noindex",
           },
-          runId: `${PFX}-run`,
+          runId: build.runId,
           repoRoot: root,
           syncCurrent: false,
         }),

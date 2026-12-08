@@ -38,6 +38,7 @@
   } from "#lib/lists/tree.js";
   import { usageSummary } from "#lib/lists/usage.js";
   import { untrack } from "svelte";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 
@@ -292,7 +293,7 @@
             }}
           >
             <input type="hidden" name="_csrf" value={data.csrfToken} />
-            <Button type="submit" variant="destructive" data-testid="delete-list">Delete list</Button>
+            <Button type="submit" disabled={untilHydrated()} variant="destructive" data-testid="delete-list">Delete list</Button>
           </form>
         </CardContent>
       </Card>

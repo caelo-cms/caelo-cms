@@ -6,6 +6,7 @@
   import TypeEditor from "#lib/components/lists/TypeEditor.svelte";
   import { Button } from "#lib/components/ui/button/index.js";
   import type { FieldEditorContext } from "#lib/lists/field-context.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
   const sharedNote = $derived(
@@ -39,7 +40,7 @@
       use:confirmSubmit={{ title: `Delete the list type "${data.listType.name}"?`, description: "Only possible while no list uses it.", confirmLabel: "Delete type" }}
     >
       <input type="hidden" name="_csrf" value={data.csrfToken} />
-      <Button type="submit" variant="destructive">Delete list type</Button>
+      <Button type="submit" disabled={untilHydrated()} variant="destructive">Delete list type</Button>
     </form>
   {/if}
 </div>

@@ -3,6 +3,7 @@
   import { onMount } from "svelte";
   import { pluginPreviewDocumentSchema, type PluginPreviewSelection } from "@caelo-cms/shared";
   import { localPluginPreview } from "./plugin-preview.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   // chatSessionId: the preview shows that chat's branch — what the plugin
   // wrote in this chat lives there until publish.
   let { url, chatSessionId, onSelection, onContext, onDocument }: { url: string; chatSessionId: string; onSelection: (selection: PluginPreviewSelection | null) => void; onContext: (selection: PluginPreviewSelection | null) => void; onDocument: (url: string) => void } = $props();
@@ -104,16 +105,16 @@
   <div class="flex flex-wrap items-center gap-2 border-b bg-background p-2 text-sm">
     <strong>{metadata?.title ?? "Plugin preview"}</strong>
     {#if metadata?.documents.length}
-      <select aria-label="Preview document" value={metadata.documentId} onchange={event => switchDocument(event.currentTarget.value)} class="max-w-64 rounded border bg-background px-2 py-1">
+      <select disabled={untilHydrated()} aria-label="Preview document" value={metadata.documentId} onchange={event => switchDocument(event.currentTarget.value)} class="max-w-64 rounded border bg-background px-2 py-1">
         {#each metadata.documents as item}<option value={item.id}>{item.label}</option>{/each}
       </select>
     {/if}
     {#if metadata?.views.length}
-      <button type="button" aria-label="Previous preview page" disabled={metadata.views.findIndex(v => v.id === view) <= 0} onclick={() => { const i = metadata!.views.findIndex(v => v.id === view); const next = metadata?.views[i - 1]; if (next) view = next.id; }}>←</button>
-      <select aria-label="Preview page" bind:value={view} class="max-w-64 rounded border bg-background px-2 py-1">
+      <button type="button" aria-label="Previous preview page" disabled={untilHydrated(metadata.views.findIndex(v => v.id === view) <= 0)} onclick={() => { const i = metadata!.views.findIndex(v => v.id === view); const next = metadata?.views[i - 1]; if (next) view = next.id; }}>←</button>
+      <select disabled={untilHydrated()} aria-label="Preview page" bind:value={view} class="max-w-64 rounded border bg-background px-2 py-1">
         {#each metadata.views as item}<option value={item.id}>{item.label}</option>{/each}
       </select>
-      <button type="button" aria-label="Next preview page" disabled={metadata.views.findIndex(v => v.id === view) >= metadata.views.length - 1} onclick={() => { const i = metadata!.views.findIndex(v => v.id === view); const next = metadata?.views[i + 1]; if (next) view = next.id; }}>→</button>
+      <button type="button" aria-label="Next preview page" disabled={untilHydrated(metadata.views.findIndex(v => v.id === view) >= metadata.views.length - 1)} onclick={() => { const i = metadata!.views.findIndex(v => v.id === view); const next = metadata?.views[i + 1]; if (next) view = next.id; }}>→</button>
     {/if}
     <a class="ml-auto underline" href={url} target="_blank" rel="noopener noreferrer">Open full preview</a>
   </div>

@@ -74,9 +74,11 @@ const defaultScaleOut = (provider: Exclude<BudgetProvider, "self-hosted">) =>
  * [admin instances, gateway instances, cms_admin pool per admin instance,
  * which half sized it]. #1772 — the default database tier's memory decides:
  * a db-f1-micro (614 MB) holds one admin instance next to six gateway
- * instances, where its 100 connections alone allowed four and ten; Azure's
- * Standard_B2s (4 GiB) six admin-side replicas, where its 429 connections
- * allowed thirty.
+ * instances, where its 100 connections alone allowed four and ten; AWS's
+ * db.t4g.small (2 GiB) four admin instances with a pool of 4, where its
+ * connections allowed 5 (since adminPool is 37 MB); Azure's Standard_B2s
+ * (4 GiB) six admin-side replicas, where its 429 connections allowed
+ * thirty.
  */
 const EXPECTED: Record<
   Exclude<BudgetProvider, "self-hosted">,
@@ -84,7 +86,7 @@ const EXPECTED: Record<
 > = {
   gcp: [1, 6, 4, "memory"],
   "gcp-firebase": [1, 6, 4, "memory"],
-  aws: [4, 10, 5, "connections"],
+  aws: [4, 10, 4, "memory"],
   azure: [6, 10, 6, "memory"],
 };
 
@@ -116,7 +118,7 @@ describe("stack budgets at the default config", () => {
     });
   }
 
-  it("the default GCP install is the budget's tightest case: db-f1-micro, pool 4, 6 MB to spare", () => {
+  it("the default GCP install is the budget's tightest case: db-f1-micro, pool 4, 2 MB to spare", () => {
     // A release that grows what a connection holds (pool-budget-memory.ts
     // BACKEND_MEMORY_MB) moves this; the fit then lowers the gateways'
     // ceiling before it refuses the tier.
@@ -126,8 +128,8 @@ describe("stack budgets at the default config", () => {
       headroomMb: 154,
       backendsMb: 332,
       reservedMb: 182,
-      adminPoolsMb: 144,
-      unassignedMb: 6,
+      adminPoolsMb: 148,
+      unassignedMb: 2,
     });
   });
 
@@ -163,7 +165,7 @@ describe("stack budgets at the default config", () => {
         stagingGatewayMaxInstances: 1,
       }),
     ).toThrow(
-      /cannot hold 4 admin instances .* Lower adminMaxInstances to 1; the server then holds at most 6 gateway instances \(gatewayMaxInstances; a count that is not set comes down by itself\) next to it\. Or choose a database tier with at least 2103 MB of memory\.$/,
+      /cannot hold 4 admin instances .* Lower adminMaxInstances to 1; the server then holds at most 6 gateway instances \(gatewayMaxInstances; a count that is not set comes down by itself\) next to it\. Or choose a database tier with at least 2142 MB of memory\.$/,
     );
     const set = stackScaleOut("gcp", {
       maxConnections: 100,
@@ -426,7 +428,7 @@ describe("#1772 — the stack programs deploy the tier's budget (under Pulumi mo
       // Only adminMaxInstances was set: the step does not tell the operator
       // to lower a gateway count they never touched.
       expect(stack.stderr).toContain(
-        "Lower adminMaxInstances to 1; the server then holds at most 6 gateway instances (gatewayMaxInstances; a count that is not set comes down by itself) next to it. Or choose a database tier with at least 2103 MB of memory.",
+        "Lower adminMaxInstances to 1; the server then holds at most 6 gateway instances (gatewayMaxInstances; a count that is not set comes down by itself) next to it. Or choose a database tier with at least 2142 MB of memory.",
       );
       expect(stack.stderr).not.toContain("and gatewayMaxInstances to");
       // Two instances kept warm where the tier holds one: Cloud Run would
@@ -793,6 +795,6 @@ describe("#1772 — what an upgrade brings a running install to", () => {
     expect(connections.neededConnections).toBe(36);
     const memory = refusalOf(running({ memoryMb: 300, sharedBuffersMb: 64 }));
     expect(memory.half).toBe("memory");
-    expect(memory.neededBackendsMb).toBe(276);
+    expect(memory.neededBackendsMb).toBe(280);
   });
 });

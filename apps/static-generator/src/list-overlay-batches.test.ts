@@ -133,8 +133,9 @@ describe("BuildListOverlays (#1307)", () => {
     const calls: Call[] = [];
     const overlays = new BuildListOverlays(recordingPlugins(calls), site(4), "pass-1");
 
-    const first = await overlays.forBatch([batchPage(5, [menu]), batchPage(6, [menu])]);
-    const second = await overlays.forBatch([batchPage(7, [menu]), batchPage(8, [plain])]);
+    const first = (await overlays.forBatch([batchPage(5, [menu]), batchPage(6, [menu])])).overlays;
+    const second = (await overlays.forBatch([batchPage(7, [menu]), batchPage(8, [plain])]))
+      .overlays;
 
     expect(calls).toEqual([
       {
@@ -162,7 +163,7 @@ describe("BuildListOverlays (#1307)", () => {
   it("asks nothing for a batch that shows no list", async () => {
     const calls: Call[] = [];
     const overlays = new BuildListOverlays(recordingPlugins(calls), site(2), "pass-2");
-    expect(await overlays.forBatch([batchPage(3, [plain])])).toBeUndefined();
+    expect((await overlays.forBatch([batchPage(3, [plain])])).overlays).toBeUndefined();
     expect(calls).toEqual([]);
   });
 
@@ -172,7 +173,7 @@ describe("BuildListOverlays (#1307)", () => {
     const overlays = new BuildListOverlays(recordingPlugins(calls), site(n), "pass-3");
 
     // A German overview with a page query: every German page with properties.
-    const first = await overlays.forBatch([batchPage(n + 1, [news])]);
+    const first = (await overlays.forBatch([batchPage(n + 1, [news])])).overlays;
     // The overview itself plus the first slice of the others, then the rest.
     expect(calls.map((c) => c.scope.pageIds.length)).toEqual([KEPT_PAGES_PER_CALL + 1, 4]);
     expect(calls.every((c) => c.variants[0] === "de" && c.passId === "pass-3")).toBe(true);
@@ -182,7 +183,7 @@ describe("BuildListOverlays (#1307)", () => {
     // A later overview of the same variant asks no kept page again — only
     // the first overview, whose own props were its batch's, not kept.
     calls.length = 0;
-    const later = await overlays.forBatch([batchPage(n + 2, [news])]);
+    const later = (await overlays.forBatch([batchPage(n + 2, [news])])).overlays;
     expect(calls).toEqual([
       {
         variants: ["de"],
@@ -211,12 +212,30 @@ describe("BuildListOverlays (#1307)", () => {
   it("attributes refused entries to the plugin that sent them", async () => {
     const calls: Call[] = [];
     const overlays = new BuildListOverlays(recordingPlugins(calls), site(2), "pass-5");
-    await overlays.forBatch([batchPage(3, [menu])]);
+    const batch = await overlays.forBatch([batchPage(3, [menu])]);
     const issue = { variant: "de", address: "list/l1/item/e1/label", reason: "no such entry" };
-    overlays.noteIssues([issue, issue]);
+    batch.noteIssues([issue, issue]);
     const report = overlays.issueReport();
     expect(report.issues).toEqual([issue]);
     expect(report.sources).toEqual({
+      plugins: [{ slug: "intl", overlays: { de: { values: {}, hidden: [issue.address] } } }],
+    });
+  });
+
+  it("#1876 S3: attributes a batch's refused entries to its own answers after the next batch was asked", async () => {
+    const calls: Call[] = [];
+    const overlays = new BuildListOverlays(recordingPlugins(calls), site(4), "pass-6");
+    // Batch 0 renders while batch 1 is read ahead: batch 1's answers do not
+    // carry batch 0's instance, so only batch 0's answers can own the entry.
+    const first = await overlays.forBatch([batchPage(5, [menu])]);
+    await overlays.forBatch([batchPage(6, [menu])]);
+    const issue = {
+      variant: "de",
+      address: `instance/${CI(5)}/f/item/i1/t`,
+      reason: "no such list entry",
+    };
+    first.noteIssues([issue]);
+    expect(overlays.issueReport().sources).toEqual({
       plugins: [{ slug: "intl", overlays: { de: { values: {}, hidden: [issue.address] } } }],
     });
   });
