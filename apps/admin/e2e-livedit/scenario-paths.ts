@@ -122,6 +122,8 @@ const MODULES = [
   `${SHARED}/html-tokens.ts`,
   `${SHARED}/nested-module-render.ts`,
   `${SHARED}/preview-compose.ts`,
+  // #1876 S3 — the marks the composer puts around the page's own body and its layout parts.
+  `${SHARED}/page-parts.ts`,
   // #1875 — a layout module's render kept for the pages that render it alike.
   `${SHARED}/chrome-renders.ts`,
   // #1878 — what a render read, which the list resolver and the composer report.
