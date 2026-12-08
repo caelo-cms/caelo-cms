@@ -49,9 +49,10 @@ export interface RenderGate {
   coreRead(opName: string, input: unknown): void;
   /**
    * A core read's answer as the call may see it: what it names of the
-   * scope is learnt (its contents' modules), and a `pages.list` answer is
-   * cut to the pages' link faces (id, path, status), all the call's pages
-   * record of the pages it names.
+   * scope is learnt (its contents' modules), a `pages.list` answer is cut
+   * to the pages' link faces (id, path, status), all the call's pages
+   * record of the pages it names, and a `lists.list` answer loses the
+   * lists' usage (other pages and modules).
    */
   coreAnswer<T>(opName: string, output: T): T;
 }
@@ -292,6 +293,15 @@ export function renderGate(args: {
         const instances = (output as { instances?: { moduleId?: unknown }[] } | null)?.instances;
         for (const ci of instances ?? [])
           if (typeof ci.moduleId === "string") scopeModules.add(ci.moduleId);
+      }
+      if (opName === "lists.list" && args.scope !== undefined) {
+        // The lists themselves: their usage (modules, placement counts,
+        // sample pages) is other pages' data no key of the scope follows.
+        const answer = output as { lists?: Record<string, unknown>[] };
+        return {
+          ...answer,
+          lists: (answer.lists ?? []).map(({ usage: _usage, ...list }) => list),
+        } as typeof output;
       }
       if (opName === "pages.list" && args.scope !== undefined) {
         const answer = output as { pages?: Record<string, unknown>[] };

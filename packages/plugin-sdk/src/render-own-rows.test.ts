@@ -302,6 +302,16 @@ describe("#1880 — renderRowsQuery reads the rows that came with the call", () 
     );
   });
 
+  it("matches a uuid in any case, as a uuid column compares it", async () => {
+    const id = "abcdef01-2345-4678-9abc-def012345678";
+    const q = renderRowsQuery(nothing, {
+      ownRows: { page_variants: [{ id: "1", page_id: id, group_id: "g", locale_code: "en" }] },
+      distinct: {},
+      ownRowsCover: { page_variants: [{ column: "page_id", values: [id] }] },
+    });
+    expect(await q.readByKeys("page_variants", "page_id", [id.toUpperCase()])).toHaveLength(1);
+  });
+
   it('tells a null column from the text "null", as IS NULL does', async () => {
     const q = renderRowsQuery(nothing, {
       ownRows: {

@@ -58,6 +58,14 @@ describe("#1880 — list resolve's core reads stay inside its scope", () => {
     );
   });
 
+  it("hands a scoped lists.list answer over without the lists' usage", () => {
+    const g = gate();
+    const answer = g.coreAnswer("lists.list", {
+      lists: [{ id: "list-1", slug: "menu", usage: { modules: [{ id: "m" }], samplePages: [] } }],
+    });
+    expect(answer).toEqual({ lists: [{ id: "list-1", slug: "menu" }] });
+  });
+
   it("hands a scoped pages.list answer over as the pages' link faces only", () => {
     const g = gate();
     const answer = g.coreAnswer("pages.list", {

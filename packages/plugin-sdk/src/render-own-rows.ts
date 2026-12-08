@@ -284,7 +284,7 @@ function covers(cover: RenderRowsCover, column: string, value: unknown): boolean
   if ("all" in cover) return true;
   if (cover.column !== column) return false;
   if ("prefix" in cover) return typeof value === "string" && value.startsWith(cover.prefix);
-  return cover.values.some((v) => v === value || String(v) === String(value));
+  return cover.values.some((v) => sameValue(value, v));
 }
 
 /** The values a filter restricts `column` to, or null when it does not restrict it. */
@@ -313,6 +313,9 @@ function compareTimestamps(a: unknown, b: unknown): number {
   return micro(a) - micro(b);
 }
 
+/** A uuid's text, in either case. */
+const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /** A JSON value with its object keys sorted: equal JSON values give equal text. */
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -337,6 +340,14 @@ function sameValue(filterValue: unknown, columnValue: unknown): boolean {
   const filterNull = filterValue === null || filterValue === undefined;
   const columnNull = columnValue === null || columnValue === undefined;
   if (filterNull || columnNull) return filterNull && columnNull;
+  // A uuid equals itself in any case, as a uuid column compares it.
+  if (
+    typeof filterValue === "string" &&
+    typeof columnValue === "string" &&
+    UUID_TEXT.test(filterValue) &&
+    UUID_TEXT.test(columnValue)
+  )
+    return filterValue.toLowerCase() === columnValue.toLowerCase();
   if (
     (filterValue !== null && typeof filterValue === "object") ||
     (columnValue !== null && typeof columnValue === "object")
