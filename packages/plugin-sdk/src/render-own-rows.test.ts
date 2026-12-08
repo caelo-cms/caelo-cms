@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from "bun:test";
 import { manifestFromDefinition, type PluginAdminQuery, type PluginTables } from "./index.js";
-import { renderRowsQuery } from "./render-own-rows.js";
+import { renderDistinctKey, renderRowsQuery } from "./render-own-rows.js";
 
 const tables = {
   page_variants: {
@@ -90,6 +90,19 @@ describe("#1880 — render point declarations", () => {
         },
       }),
     ).not.toThrow();
+  });
+
+  it("refuses a byKey column in no index of its table", () => {
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        contributionsOperation: undefined,
+        contributes: undefined,
+        operations: { resolve: async () => ({}) },
+        listResolveOperation: "resolve",
+        renderOwnRows: { listResolve: { byKey: [{ table: "locales", column: "code" }] } },
+      } as never),
+    ).toThrow("by code, which is in no index of it");
   });
 
   it("refuses byLanguage on a point Caelo does not ask with the pages' languages", () => {
@@ -306,6 +319,34 @@ describe("#1880 — renderRowsQuery reads the rows that came with the call", () 
       ((await q.readByKeys("settings", "key", ["a", "b"])) as { id: string }[]).map((r) => r.id),
     ).toEqual(["s1", "s2"]);
     await expect(q.readByKeys("settings", "key", ["a", "c"])).rejects.toThrow("received only");
+  });
+
+  it("answers no table whose cover did not come, rather than passing part of it for the whole", async () => {
+    const q = renderRowsQuery(nothing, {
+      ownRows: { locales: [{ id: "a", code: "en" }] },
+      distinct: {},
+    });
+    await expect(q.list("locales", {})).rejects.toThrow("received only");
+  });
+
+  it("answers a declared distinct read from the call, its predicate part of the key", async () => {
+    const q = renderRowsQuery(nothing, {
+      ownRows: {},
+      ownRowsCover: {},
+      distinct: {
+        [renderDistinctKey({ table: "tags", column: "kind", where: { visible: true } })]: ["a"],
+      },
+    });
+    expect(await q.distinct("tags", "kind", { visible: true })).toEqual(["a"]);
+    // Another predicate is another read: the real handle (here: none).
+    await expect(q.distinct("tags", "kind", {})).rejects.toThrow();
+  });
+
+  it("refuses afterId without orderBy id ascending, as the storage handle does", async () => {
+    const q = renderRowsQuery(nothing, args);
+    await expect(q.list("page_variants", { group_id: "g", afterId: "1" })).rejects.toThrow(
+      "afterId pages by id",
+    );
   });
 
   it("pages after a cursor by id, whether or not the cursor's row is still there", async () => {

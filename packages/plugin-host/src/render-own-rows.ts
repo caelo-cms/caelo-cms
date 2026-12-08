@@ -357,6 +357,8 @@ export async function renderOwnRowsFor(
     const pages = renderCorePages(c);
     if (reach === undefined || pages === undefined) continue;
     if (pages === "site") for (const k of reach.site ?? []) forEvery(k);
+    if (pages === "item" && reach.pages)
+      for (const id of itemIds) for (const k of reach.pages(id)) forItem(id, k);
     if (pages === "group" && reach.pages)
       for (const id of itemIds)
         for (const g of groupsOf.get(id) ?? [])

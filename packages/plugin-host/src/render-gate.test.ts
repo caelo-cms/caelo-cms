@@ -68,6 +68,16 @@ describe("#1880 — list resolve's core reads stay inside its scope", () => {
     expect(answer).toEqual({ pages: [{ id: "p", currentPath: "/p", status: "published" }] });
   });
 
+  it("refuses a scoped pages.list_shared_content that names nothing of the scope (the whole site, the layouts)", () => {
+    const g = gate();
+    expect(() => g.coreRead("pages.list_shared_content", { layoutOnly: true })).toThrow(
+      "the shared content of its scope only",
+    );
+    expect(() => g.coreRead("pages.list_shared_content", {})).toThrow(
+      "the shared content of its scope only",
+    );
+  });
+
   it("holds every page-naming input of pages.list_shared_content to the scope's pages", () => {
     const g = gate();
     expect(() =>

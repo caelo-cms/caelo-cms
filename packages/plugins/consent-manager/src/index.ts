@@ -190,7 +190,11 @@ const deferralsArgs = z.object({
 const listSourcesArgs = z.object({ pageIds: z.array(z.string()), ...ownRowsArgs });
 
 /** The key of the gated categories in a list-sources call's `distinct`. */
-const GATED = renderDistinctKey({ table: "module_guards", column: "category_key" });
+const GATED = renderDistinctKey({
+  table: "module_guards",
+  column: "category_key",
+  where: { status: "gated" },
+});
 
 /**
  * The one settings row and the categories in display order, from a render

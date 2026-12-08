@@ -243,9 +243,18 @@ export const renderOwnRowsManifest = z
 export type RenderOwnRowsManifest = Partial<Record<RenderOwnRowsPoint, RenderOwnRowsSpec>>;
 export type RenderOwnRowsSpec = z.infer<typeof renderRowsSpec>;
 
-/** The key of one declared distinct read in {@link RenderOwnRows.distinct}: `<table>.<column>`. */
-export function renderDistinctKey(d: { readonly table: string; readonly column: string }): string {
-  return `${d.table}.${d.column}`;
+/**
+ * The key of one declared distinct read in {@link RenderOwnRows.distinct}:
+ * `<table>.<column>`, and its `where` (keys sorted) when it has one, so a
+ * read with another filter is never answered with these values.
+ */
+export function renderDistinctKey(d: {
+  readonly table: string;
+  readonly column: string;
+  readonly where?: Readonly<Record<string, unknown>>;
+}): string {
+  const where = d.where && Object.keys(d.where).length > 0 ? `?${canonicalJson(d.where)}` : "";
+  return `${d.table}.${d.column}${where}`;
 }
 
 /**
@@ -380,6 +389,8 @@ const LIST_DEFAULT_LIMIT = 100;
  */
 function ordered(rows: RenderRow[], filter: Readonly<Record<string, unknown>>): RenderRow[] {
   const ordering = typeof filter.orderBy === "string";
+  if (typeof filter.afterId === "string" && (filter.orderBy !== "id" || filter.orderDir !== "asc"))
+    throw new Error('list: afterId pages by id — pass orderBy: "id" and orderDir: "asc" with it');
   const by = ordering ? (filter.orderBy as string) : "id";
   const dir = ordering && filter.orderDir !== "asc" ? -1 : 1;
   const after = typeof filter.afterId === "string" ? filter.afterId.toLowerCase() : null;
@@ -408,10 +419,13 @@ export function renderRowsQuery(q: PluginAdminQuery, args: unknown): PluginAdmin
   const own = (args as Partial<RenderOwnRows> | null)?.ownRows;
   if (own === undefined) return q;
   const cover = (args as Partial<RenderOwnRows>).ownRowsCover ?? {};
+  const distinctOf = (args as Partial<RenderOwnRows>).distinct;
   const answer = (method: string, table: string, filter: Readonly<Record<string, unknown>>) => {
     const rows = own[table];
     if (rows === undefined) return null;
-    const covering = cover[table] ?? [{ all: true }];
+    // Rows without what they cover answer nothing: a partial table must
+    // never pass for the whole one (the host sends a cover with every table).
+    const covering = cover[table] ?? [];
     // Answered when the rows cover the whole table, or when the read names
     // values of a column and each of them is covered by one of the call's
     // covers of that column (two fixed keys of one column are two covers).
@@ -460,6 +474,12 @@ export function renderRowsQuery(q: PluginAdminQuery, args: unknown): PluginAdmin
           target.readByKeys(table, column, values);
       if (prop === "distinct")
         return async (table: string, column: string, filter: PluginQueryFilter = {}) => {
+          // A declared distinct read came with the call (`args.distinct`).
+          const declared =
+            distinctOf?.[
+              renderDistinctKey({ table, column, where: filter as Record<string, unknown> })
+            ];
+          if (declared !== undefined) return [...declared];
           const rows = answer("distinct", table, filter as Record<string, unknown>);
           if (rows === null) return target.distinct(table, column, filter as never);
           return [...new Set(rows.map((r) => r[column] as string | number | boolean | null))];
@@ -591,7 +611,24 @@ export function checkRenderOwnRows(
       column(d.table, d.column, at("distinct", j));
       for (const c of Object.keys(d.where ?? {})) column(d.table, c, at("distinct", j, "where"));
     }
-    for (const [j, b] of (spec.byKey ?? []).entries()) column(b.table, b.column, at("byKey", j));
+    for (const [j, b] of (spec.byKey ?? []).entries()) {
+      column(b.table, b.column, at("byKey", j));
+      // The call reads these rows itself, by the column and whatever else
+      // it filters on (the storage handle holds each read to an index then);
+      // a column in no index at all could never be read that way.
+      const spec = own[b.table]?.[b.column];
+      const refColumn = typeof spec === "string" && spec.startsWith("ref:");
+      if (
+        b.column !== "id" &&
+        own[b.table] !== undefined &&
+        !refColumn &&
+        !(indexes[b.table] ?? []).some((cols) => cols.includes(b.column))
+      )
+        issueAt(
+          at("byKey", j),
+          `renderOwnRows reads "${b.table}" by ${b.column}, which is in no index of it — add it to tables.${b.table}.indexes`,
+        );
+    }
     const read = new Set([
       ...(spec.byItem ?? []).map((b) => b.table),
       ...(spec.byLanguage ?? []).map((b) => b.table),
