@@ -109,6 +109,28 @@ async function growTo(total: number): Promise<void> {
   pages = total;
 }
 
+/**
+ * Fresh planner statistics for every table, taken right before a
+ * measurement. The rows a statement reads follow its plan, and its plan
+ * follows the statistics: the test shards run with autovacuum on, and a
+ * table the per-file reset only deletes from keeps the previous files'
+ * statistics until autovacuum gets to it. A refresh that lands between the
+ * two measurements flips a plan on a table the page count never touches:
+ * CI measured 40 pages 236 and 400 pages 196 in one run, 224 and 268 in
+ * another, on the same code. Analysed first, both measurements plan from
+ * the data alone.
+ */
+async function analyzeTables(): Promise<void> {
+  await withSql(async (tx) => {
+    const tables = (await tx`
+      SELECT format('%I.%I', schemaname, tablename) AS name
+        FROM pg_tables WHERE tableowner = current_user`) as { name: string }[];
+    // An empty list would analyse the whole database, catalogs included.
+    if (tables.length === 0) throw new Error("analyzeTables: the test role owns no table");
+    await tx.unsafe(`ANALYZE ${tables.map((t) => t.name).join(", ")}`);
+  });
+}
+
 /** Rows the transaction has read so far, per table. */
 async function rowsRead(tx: TransactionRunner): Promise<Map<string, number>> {
   const rows = (await tx.execute(sql`
@@ -265,12 +287,14 @@ describe("#1873 — the checks before a Stage's build", () => {
         },
       ],
     });
-    const mergeReads = () =>
-      measured(async (tx) => {
+    const mergeReads = async () => {
+      await analyzeTables();
+      return measured(async (tx) => {
         const r0 = await rowsRead(tx);
         await stageMerge(tx, chat.id, true);
         return readSince(r0, await rowsRead(tx));
       });
+    };
     const small = await mergeReads();
     await growTo(400);
     const large = await mergeReads();

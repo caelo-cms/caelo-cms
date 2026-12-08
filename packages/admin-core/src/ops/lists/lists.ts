@@ -71,7 +71,14 @@ const usageSchema = z.object({
   placementCount: z.number().int().nonnegative(),
   samplePages: z.array(z.object({ pageId: z.string(), path: z.string(), title: z.string() })),
   pageTypes: z.array(z.string()),
-  taggedPageCount: z.number().int().nonnegative(),
+  /**
+   * Pages carrying its terms, counted up to a cap (#1853); null in
+   * `lists.list` for a list no page type uses as a vocabulary (not counted:
+   * `lists.get` counts it).
+   */
+  taggedPageCount: z.number().int().nonnegative().nullable(),
+  /** More pages than the cap carry its terms. */
+  taggedPageCountCapped: z.boolean(),
 });
 
 const listSummarySchema = z.object({
@@ -103,6 +110,7 @@ function textOf(items: readonly ListItem[]): string {
 export const listListsOp = withHumanisedLinks(
   defineOperation({
     name: "lists.list",
+    readOnly: true,
     pluginAccess: "read",
     readScope: "request",
     // Why plugin: the `lists` read grant (docs/lists.md §9) — a plugin
@@ -124,7 +132,10 @@ export const listListsOp = withHumanisedLinks(
         /**
          * Return every list's entries too. For a translation plugin that
          * resolves every list of a render in one read (docs/lists.md §9);
-         * the AI reads one list's entries with lists.get.
+         * the AI reads one list's entries with lists.get. #1853 — such a
+         * read counts no list's tagged pages (`taggedPageCount` null): the
+         * plugins that read every list's entries run it after every content
+         * write and read only the entries; `lists.get` counts one list.
          */
         includeItems: z.boolean().optional(),
         /**
@@ -158,10 +169,13 @@ export const listListsOp = withHumanisedLinks(
         }
         return true;
       });
+      // Every list of the site: count tagged pages for the vocabularies
+      // only, and for none in a read of every list's entries.
       const usage = await loadListUsage(
         tx,
         branchId,
         lists.map((l) => l.id),
+        { termProbe: input.includeItems ? "none" : "vocabularies" },
       );
       return ok({
         lists: lists.map((l) => {
@@ -182,7 +196,8 @@ export const listListsOp = withHumanisedLinks(
               placementCount: u?.placementCount ?? 0,
               samplePages: [...(u?.samplePages ?? [])],
               pageTypes: [...(u?.pageTypes ?? [])],
-              taggedPageCount: u?.taggedPageCount ?? 0,
+              taggedPageCount: u === undefined ? 0 : u.taggedPageCount,
+              taggedPageCountCapped: u?.taggedPageCountCapped ?? false,
             },
             ...(input.includeItems ? { items: [...l.state.items] } : {}),
           };
@@ -245,7 +260,8 @@ export const getListOp = withHumanisedLinks(
             placementCount: u?.placementCount ?? 0,
             samplePages: [...(u?.samplePages ?? [])],
             pageTypes: [...(u?.pageTypes ?? [])],
-            taggedPageCount: u?.taggedPageCount ?? 0,
+            taggedPageCount: u === undefined ? 0 : u.taggedPageCount,
+            taggedPageCountCapped: u?.taggedPageCountCapped ?? false,
           },
           items: structuredClone(l.state.items) as z.infer<typeof listItemInputSchema>[],
         },
@@ -768,7 +784,9 @@ export const deleteListsManyOp = defineOperation({
           usage.pageTypes.length > 0
             ? `page types using it as a vocabulary: ${usage.pageTypes.join(", ")}`
             : "",
-          usage.taggedPageCount > 0 ? `${usage.taggedPageCount} page(s) carry its terms` : "",
+          (usage.taggedPageCount ?? 0) > 0
+            ? `${usage.taggedPageCountCapped ? "at least " : ""}${usage.taggedPageCount} page(s) carry its terms`
+            : "",
         ].filter(Boolean);
         await recordAudit(tx, {
           actorId: ctx.actorId,

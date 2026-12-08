@@ -25,8 +25,10 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
   bootstrap,
+  CHANGE_CONSUMER_HOLD_MAX_MS,
   draftConsumerName,
   drainChangeConsumers,
+  drainChangeConsumersNow,
   drainChangeConsumersOnTick,
   ensureChangeConsumers,
   loadedPlugins,
@@ -34,6 +36,7 @@ import {
   resetPluginHost,
   resumeDueChangeConsumers,
   startChangeConsumers,
+  withChangeConsumersHeld,
 } from "@caelo-cms/plugin-host";
 import { type ContentFeedCall, definePlugin } from "@caelo-cms/plugin-sdk";
 import {
@@ -71,6 +74,8 @@ let infra: PluginHostInfra;
 /** What each subscriber received (module ids of batch calls), its full passes and failures. */
 const seen = { [LISTENER]: new Set<string>(), [NEIGHBOUR]: new Set<string>() };
 const passes = { [LISTENER]: 0, [NEIGHBOUR]: 0 };
+/** Batch calls each subscriber received (#1853: one drain per held call). */
+const batchCalls = { [LISTENER]: 0, [NEIGHBOUR]: 0 };
 /** Times the listener's handler threw (#1390). */
 const failedAt: number[] = [];
 let failNext = false;
@@ -108,6 +113,7 @@ function subscriber(slug: typeof LISTENER | typeof NEIGHBOUR) {
           duringCall = null;
           if (hook) await hook();
         }
+        batchCalls[slug] += 1;
         for (const m of args.modules) seen[slug].add(m.id);
         return undefined;
       },
@@ -210,10 +216,12 @@ describe("the draft feed's journal consumer (#1843, the machinery of #1267 / #13
     const loop = await startChangeConsumers(infra, { batchSize: 2, maxBatches: 1 });
     try {
       await loop.drain();
+      // #1853 — drain() returns only once the backlog is delivered, not
+      // after its first round (a Stage, the tick and an MCP call wait on it).
+      for (const id of ids) expect(seen[LISTENER].has(id)).toBe(true);
     } finally {
       await loop.stop();
     }
-    for (const id of ids) expect(seen[LISTENER].has(id)).toBe(true);
     const budgeted = await drainChangeConsumers(infra, LISTENER, { batchSize: 2, maxBatches: 1 });
     expect(budgeted[0]?.more).toBe(false);
   });
@@ -396,6 +404,103 @@ describe("the draft feed's journal consumer (#1843, the machinery of #1267 / #13
       expect(await drainChangeConsumersOnTick(infra)).toContain(LISTENER);
     } finally {
       await (await ensureChangeConsumers(infra)).stop();
+    }
+  }, 30_000);
+
+  /** A tool call that holds the wake-ups until `release` (withChangeConsumersHeld). */
+  function holdOpen(): { release: () => void; ended: Promise<void> } {
+    let release = () => {};
+    const ended = withChangeConsumersHeld(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    return { release: () => release(), ended };
+  }
+
+  it("#1853: a wake-up a hold deferred stays due through a round that read before it, and runs at the request start after its due time", async () => {
+    await drain();
+    const loop = await startChangeConsumers(infra);
+    const call = holdOpen();
+    try {
+      await loop.drain();
+      // A round reads the first change; during its call the held call
+      // commits a second one, whose wake-up the hold defers.
+      let second = "";
+      duringCall = async () => {
+        second = await writeModule();
+        await Bun.sleep(300);
+      };
+      const first = await writeModule();
+      await loop.drain();
+      expect(seen[LISTENER].has(first)).toBe(true);
+      expect(second).not.toBe("");
+      // That round read before the second commit: it is not delivered, and
+      // it stays due although the round ended.
+      expect(seen[LISTENER].has(second)).toBe(false);
+      expect(loop.resumeIfDue(Date.now())).toBe(false);
+      expect(loop.resumeIfDue(Date.now() + CHANGE_CONSUMER_HOLD_MAX_MS + 1)).toBe(true);
+      await until(() => seen[LISTENER].has(second));
+    } finally {
+      duringCall = null;
+      call.release();
+      await call.ended;
+      await loop.stop();
+    }
+  }, 30_000);
+
+  it("#1853: a drain after a main-line write, and the tick, run whatever holds are open", async () => {
+    await drain();
+    const loop = await startChangeConsumers(infra);
+    const call = holdOpen();
+    try {
+      await loop.drain();
+      const staged = await writeModule();
+      // The held call keeps the NOTIFY's wake-up waiting.
+      await Bun.sleep(300);
+      expect(seen[LISTENER].has(staged)).toBe(false);
+      // A Stage after its merge drains anyway, and waits for it.
+      await drainChangeConsumersNow();
+      expect(seen[LISTENER].has(staged)).toBe(true);
+      const ticked = await writeModule();
+      await Bun.sleep(300);
+      expect(seen[LISTENER].has(ticked)).toBe(false);
+      expect(await drainChangeConsumersOnTick(infra)).toBeUndefined();
+      expect(seen[LISTENER].has(ticked)).toBe(true);
+    } finally {
+      call.release();
+      await call.ended;
+      await loop.stop();
+    }
+  }, 30_000);
+
+  it("#1853: the end of the last held call drains its changes once, at once", async () => {
+    await drain();
+    const loop = await startChangeConsumers(infra);
+    try {
+      await loop.drain();
+      const before = batchCalls[LISTENER];
+      let drained: Promise<void> | null = null;
+      let written = "";
+      await withChangeConsumersHeld(
+        async () => {
+          written = await writeModule();
+          await writeModule();
+          await Bun.sleep(200);
+          expect(seen[LISTENER].has(written)).toBe(false);
+        },
+        (d) => {
+          drained = d;
+        },
+      );
+      expect(drained).not.toBeNull();
+      await drained;
+      expect(seen[LISTENER].has(written)).toBe(true);
+      // Both writes in one batch call: one drain after the call.
+      expect(batchCalls[LISTENER] - before).toBe(1);
+    } finally {
+      await loop.stop();
     }
   }, 30_000);
 

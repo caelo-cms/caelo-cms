@@ -31,6 +31,7 @@ import {
   handlerErrorFromDetails,
   OperationAbortError,
   type QueryError,
+  type TransactionRunner,
   uuidArray,
 } from "@caelo-cms/query-api";
 import {
@@ -50,7 +51,7 @@ import {
   parseLinkRef,
   setPlacementContentSchema,
 } from "@caelo-cms/shared";
-import { sql } from "drizzle-orm";
+import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAudit } from "../../audit.js";
 import { branchVisibilityFilter } from "../../branch.js";
@@ -134,6 +135,11 @@ const contentInstanceRowSchema = z.object({
   renderedPageCount: z.number().int().nonnegative().optional(),
   /** #627 — it renders in layout chrome or a shared list: site-wide reach. */
   rendersSiteWide: z.boolean().optional(),
+  /**
+   * #1853 — present with `usagePageCap`: true when it renders on (or is
+   * placed on) more pages than the cap, so the two counts are the cap.
+   */
+  renderedPagesCapped: z.boolean().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   deletedAt: z.string().nullable(),
@@ -534,10 +540,16 @@ async function normaliseInstanceListValues(
   return normaliseListFieldValues(tx, ctx, branchId, owner.fields, values, previousValues);
 }
 
+/**
+ * @param pageCap the list's `usagePageCap`: the reach was read up to it
+ *   (`placementsPerSource`), so the counts stop there and say so.
+ */
 function rowToContentInstance(
   r: ContentInstanceRowSql,
   reach: ContentInstanceReach | null,
+  pageCap?: number,
 ): z.infer<typeof contentInstanceRowSchema> {
+  const cap = pageCap ?? Number.POSITIVE_INFINITY;
   const moduleKindRaw =
     r.module_kind === "chrome" ||
     r.module_kind === "hero" ||
@@ -559,11 +571,19 @@ function rowToContentInstance(
     version: typeof r.version === "string" ? Number.parseInt(r.version, 10) : r.version,
     ...(reach
       ? {
-          placementCount: reach.placements.length,
+          placementCount: Math.min(reach.placements.length, cap),
           nestedParentCount: reach.parentInstances.length,
           parentCount: parentCountOf(reach),
-          renderedPageCount: reach.pages.length,
+          renderedPageCount: Math.min(reach.pages.length, cap),
           rendersSiteWide: reach.chromeLayouts.length > 0 || reach.viaLists.length > 0,
+          ...(pageCap === undefined
+            ? {}
+            : {
+                renderedPagesCapped:
+                  reach.morePages ||
+                  reach.pages.length > pageCap ||
+                  reach.placements.length > pageCap,
+              }),
         }
       : {}),
     createdAt: iso(r.created_at) ?? "",
@@ -584,12 +604,97 @@ function reachOf(
 
 // ─── content_instances.list ──────────────────────────────────────────
 
+/** A row of `content_instances.list`'s read, with its keyset key. */
+type ContentInstanceListRow = ContentInstanceRowSql & { created_key: string; private_key: boolean };
+
+/** The row a page continues after (`decodeKeysetCursor`'s answer). */
+type KeysetAfter = { readonly createdAt: string; readonly id: string; readonly group?: boolean };
+
+/**
+ * #820 — the caller's draft view of `rows`, as `content_instances.get`
+ * gives it: a branched set_values lands only in content_instance_snapshots,
+ * so a list without it showed pre-edit values. Rows the draft deleted drop
+ * out unless `includeDeleted`.
+ */
+async function withBranchOverlay(
+  tx: TransactionRunner,
+  rows: ContentInstanceListRow[],
+  chatBranchId: string | null | undefined,
+  input: { readonly includeDeleted: boolean },
+): Promise<ContentInstanceListRow[]> {
+  if (chatBranchId && rows.length > 0) {
+    const states = await loadContentInstanceBranchStates(
+      tx,
+      rows.map((r) => r.id),
+      chatBranchId,
+    );
+    for (const r of rows) {
+      const overlay = states.get(r.id);
+      if (!overlay) continue;
+      r.values = overlay.values;
+      r.slug = overlay.slug;
+      r.display_name = overlay.displayName;
+      r.version = overlay.version;
+      r.deleted_at = overlay.deletedAt;
+    }
+  }
+  return input.includeDeleted ? rows : rows.filter((r) => r.deleted_at === null);
+}
+
+/** The fewest hex digits of an id a search matches as the id's start. */
+const ID_PREFIX_MIN = 8;
+
+/**
+ * The first and last id starting with the hex digits of `search` (dashes
+ * ignored), or null when it is not at least {@link ID_PREFIX_MIN} of them.
+ */
+function idPrefixRange(search: string): { lo: string; hi: string } | null {
+  const hex = search.replaceAll("-", "").toLowerCase();
+  if (!/^[0-9a-f]+$/.test(hex) || hex.length < ID_PREFIX_MIN || hex.length > 32) return null;
+  const uuid = (h: string) =>
+    `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  return { lo: uuid(hex.padEnd(32, "0")), hi: uuid(hex.padEnd(32, "f")) };
+}
+
+/**
+ * #1853 — the arms of a `content_instances.list` search, each served by
+ * an index: a named instance's slug, display name or purpose (the named
+ * group of the shared-first index), the instance's module by a substring
+ * of its slug (the module index), and the instance id by its start (the
+ * primary key). The matching modules are looked up first: a site's module
+ * catalogue is small, and no index serves a substring.
+ */
+async function contentInstanceSearchArms(
+  tx: TransactionRunner,
+  search: string,
+  privateKey: SQL,
+  chatBranchId: string | null,
+): Promise<SQL[]> {
+  const like = `%${search}%`;
+  const arms = [
+    sql`AND NOT ${privateKey}
+        AND (ci.display_name ILIKE ${like} OR ci.slug ILIKE ${like} OR ci.purpose ILIKE ${like})`,
+  ];
+  const modules = (await tx.execute(sql`
+    SELECT id::text AS id FROM modules
+     WHERE slug ILIKE ${like}
+       AND ${chatBranchId ? sql`(chat_branch_id IS NULL OR chat_branch_id = ${chatBranchId}::uuid)` : sql`chat_branch_id IS NULL`}
+  `)) as unknown as { id: string }[];
+  if (modules.length > 0) {
+    arms.push(sql`AND ci.module_id = ANY(${uuidArray(modules.map((m) => m.id))})`);
+  }
+  const range = idPrefixRange(search);
+  if (range) arms.push(sql`AND ci.id BETWEEN ${range.lo}::uuid AND ${range.hi}::uuid`);
+  return arms;
+}
+
 /** The largest page `content_instances.list` returns at once. */
 export const CONTENT_INSTANCE_LIST_MAX_LIMIT = 1000;
 
 export const listContentInstancesOp = withHumanisedLinks(
   defineOperation({
     name: "content_instances.list",
+    readOnly: true,
     pluginAccess: "read",
     readScope: "request",
     // #453 — plugin actors read too. The vendor URL an embed points at
@@ -609,7 +714,7 @@ export const listContentInstancesOp = withHumanisedLinks(
          *  page renders instead of every instance of the site). */
         ids: z.array(z.string().uuid()).min(1).max(1000).optional(),
         slug: z.string().min(1).max(64).optional(),
-        search: z.string().min(1).max(128).optional(),
+        search: z.string().min(1).max(200).optional(),
         pageId: z.string().uuid().optional(),
         includeDeleted: z.boolean().default(false),
         /**
@@ -619,12 +724,27 @@ export const listContentInstancesOp = withHumanisedLinks(
          */
         usage: z.boolean().default(false),
         /**
-         * #1269 — at most this many instances, oldest first; `nextCursor`
+         * #1269 — at most this many instances, in `order`; `nextCursor`
          * of the answer continues after the last one.
          */
         limit: z.number().int().min(1).max(CONTENT_INSTANCE_LIST_MAX_LIMIT).optional(),
         /** #1269 — `nextCursor` of the previous page (requires `limit`). */
         cursor: z.string().min(1).max(200).optional(),
+        /**
+         * #1853 — `created` (the default): oldest first. `shared-first`
+         * (requires `limit`): the named instances (a slug, a display name or
+         * a purpose: minted to be shared) before the private ones a
+         * placement mints, oldest first in each. Both orders come off an
+         * index, so a page reads the rows it returns, however large the site.
+         */
+        order: z.enum(["created", "shared-first"]).default("created"),
+        /**
+         * #1853 — with `usage`: count each instance's rendered pages up to
+         * this many; past it the row says `renderedPagesCapped` and its
+         * `renderedPageCount` is that cap. Without it the count reads every
+         * page (the delete guard's and the blast radius's need).
+         */
+        usagePageCap: z.number().int().min(1).max(1000).optional(),
       })
       .strict(),
     output: z.object({
@@ -640,21 +760,37 @@ export const listContentInstancesOp = withHumanisedLinks(
           message: "cursor needs limit: send the same limit as the call that returned it.",
         });
       }
-      const after =
-        input.cursor === undefined
-          ? null
-          : decodeKeysetCursor("content_instances.list", input.cursor);
+      const sharedFirst = input.order === "shared-first";
+      if (sharedFirst && input.limit === undefined) {
+        return err({
+          kind: "HandlerError",
+          operation: "content_instances.list",
+          message: 'order "shared-first" pages: send limit (and the nextCursor of each answer).',
+        });
+      }
+      const cursorOp = sharedFirst
+        ? "content_instances.list/shared-first"
+        : "content_instances.list";
+      const after = input.cursor === undefined ? null : decodeKeysetCursor(cursorOp, input.cursor);
       if (input.cursor !== undefined && after === null) {
         return err({
           kind: "HandlerError",
           operation: "content_instances.list",
-          message:
-            "cursor is not a content_instances.list cursor: pass nextCursor exactly as a previous call returned it, or omit it to start at the first page.",
+          message: `cursor is not a content_instances.list cursor of order "${input.order}": pass nextCursor exactly as a previous call with the same order returned it, or omit it to start at the first page.`,
         });
       }
-      const afterFilter = after
-        ? sql`AND (ci.created_at, ci.id) > ((${after.createdAt}::timestamp AT TIME ZONE 'UTC'), ${after.id}::uuid)`
-        : sql``;
+      // The group key of `shared-first`, exactly the expression of the
+      // index that serves it (migration 1172): false = named, sorted first.
+      const privateKey = sql`(ci.slug IS NULL AND ci.display_name IS NULL AND ci.purpose IS NULL)`;
+      const afterFilter = (key: KeysetAfter | null) =>
+        !key
+          ? sql``
+          : sharedFirst
+            ? sql`AND (${privateKey}, ci.created_at, ci.id) > (${key.group === true}::boolean, (${key.createdAt}::timestamp AT TIME ZONE 'UTC'), ${key.id}::uuid)`
+            : sql`AND (ci.created_at, ci.id) > ((${key.createdAt}::timestamp AT TIME ZONE 'UTC'), ${key.id}::uuid)`;
+      const orderBy = sharedFirst
+        ? sql`ORDER BY ${privateKey} ASC, ci.created_at ASC, ci.id ASC`
+        : sql`ORDER BY ci.created_at ASC, ci.id ASC`;
       // v0.12.2 — `chat_branch_id` exists on BOTH content_instances and
       // modules; this query joins both so the helper's unqualified
       // `chat_branch_id` filter is ambiguous to the planner. Inline the
@@ -669,9 +805,6 @@ export const listContentInstancesOp = withHumanisedLinks(
         : sql``;
       const idsFilter = input.ids ? sql`AND ci.id = ANY(${uuidArray(input.ids)})` : sql``;
       const slugFilter = input.slug ? sql`AND ci.slug = ${input.slug}` : sql``;
-      const searchFilter = input.search
-        ? sql`AND (ci.display_name ILIKE ${`%${input.search}%`} OR ci.slug ILIKE ${`%${input.search}%`})`
-        : sql``;
       // #1045 — "instances used on this page" as the caller's branch sees
       // the page (the live `page_modules` join listed main's placements).
       let pageFilter = sql``;
@@ -690,46 +823,75 @@ export const listContentInstancesOp = withHumanisedLinks(
         pageFilter = sql`AND ci.id = ANY(${uuidArray(onPage)})`;
       }
       const deletedFilter = input.includeDeleted ? sql`` : sql`AND ci.deleted_at IS NULL`;
+      const base = sql`${branchFilter} ${deletedFilter} ${moduleFilter} ${moduleIdsFilter}
+        ${idsFilter} ${slugFilter} ${pageFilter}`;
+      // #1853 — a search matches a named instance's slug, display name or
+      // purpose (only a named one has them, so it walks the named group of
+      // the shared-first index), the module's slug, and the instance id
+      // (all of it, or its first eight hex digits or more). Each is an arm
+      // with an index of its own, read in the list's order up to the page,
+      // and the arms are merged in that order.
+      const searchArms = input.search
+        ? await contentInstanceSearchArms(tx, input.search, privateKey, ctx.chatBranchId ?? null)
+        : null;
+      const selectRows = (where: SQL) => sql`
+        SELECT
+          ci.id::text AS id,
+          ci.module_id::text AS module_id,
+          m.slug AS module_slug,
+          m.display_name AS module_display_name,
+          m.kind AS module_kind,
+          ci.slug,
+          ci.display_name,
+          ci.purpose,
+          ci."values" AS values,
+          ci.version,
+          ci.created_at,
+          ci.updated_at,
+          ci.deleted_at,
+          to_char(ci.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') AS created_key,
+          ${privateKey} AS private_key
+        FROM content_instances ci
+        JOIN modules m ON m.id = ci.module_id
+        WHERE 1=1 ${where}`;
+      /** Up to `n` rows after `key` in the list's order (every row without a limit). */
+      const fetchRows = async (key: KeysetAfter | null, n: number | undefined) => {
+        const limit = n === undefined ? sql`` : sql`${orderBy} LIMIT ${n}`;
+        const arms = searchArms ?? [sql``];
+        const query =
+          arms.length === 1
+            ? sql`${selectRows(sql`${base} ${arms[0]} ${afterFilter(key)}`)} ${limit}`
+            : sql`${selectRows(
+                // caelo:bounded-list at most three search arms (subqueries), no values
+                sql`AND ci.id IN (${sql.join(
+                  arms.map(
+                    (arm) =>
+                      sql`(SELECT ci.id FROM content_instances ci
+                          WHERE 1=1 ${base} ${arm} ${afterFilter(key)} ${limit})`,
+                  ),
+                  sql` UNION `,
+                )})`,
+              )} ${limit}`;
+        return (await tx.execute(query)) as unknown as ContentInstanceListRow[];
+      };
 
-      const fetched = (await tx.execute(sql`
-      SELECT
-        ci.id::text AS id,
-        ci.module_id::text AS module_id,
-        m.slug AS module_slug,
-        m.display_name AS module_display_name,
-        m.kind AS module_kind,
-        ci.slug,
-        ci.display_name,
-        ci.purpose,
-        ci."values" AS values,
-        ci.version,
-        ci.created_at,
-        ci.updated_at,
-        ci.deleted_at,
-        to_char(ci.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') AS created_key
-      FROM content_instances ci
-      JOIN modules m ON m.id = ci.module_id
-      WHERE 1=1
-        ${branchFilter}
-        ${deletedFilter}
-        ${moduleFilter}
-        ${moduleIdsFilter}
-        ${idsFilter}
-        ${slugFilter}
-        ${searchFilter}
-        ${pageFilter}
-        ${afterFilter}
-      ${input.limit === undefined ? sql`` : sql`ORDER BY ci.created_at ASC, ci.id ASC LIMIT ${input.limit + 1}`}
-    `)) as unknown as (ContentInstanceRowSql & { created_key: string })[];
-      // A read without a limit is put in order here, not by Postgres. A
-      // page of the list comes off the (created_at, id) index in order;
-      // every instance of the site does not: Postgres sorted the rows with
-      // their values, 7 MB on searchVIU against 4 MB of work_mem, so each
-      // call wrote the sort to a temp file and started a parallel worker
-      // (2,558 temp files, 11 GB, in eight weeks). The keys are compared as
-      // Postgres compares them: `created_key` has the column's microseconds,
-      // and a uuid's text sorts like its bytes.
+      // #1853 — with a limit, a page holds `limit` visible rows whenever
+      // that many follow: rows this chat deleted in its draft drop out only
+      // after the overlay below, so the read goes on past them (in growing
+      // steps) until the page is full or the rows run out. A page is never
+      // empty while rows follow (the AI tool reads an empty page as the end).
+      const visible: ContentInstanceListRow[] = [];
+      let more = false;
       if (input.limit === undefined) {
+        const fetched = await fetchRows(null, undefined);
+        // A read without a limit is put in order here, not by Postgres. A
+        // page of the list comes off the (created_at, id) index in order;
+        // every instance of the site does not: Postgres sorted the rows with
+        // their values, 7 MB on searchVIU against 4 MB of work_mem, so each
+        // call wrote the sort to a temp file and started a parallel worker
+        // (2,558 temp files, 11 GB, in eight weeks). The keys are compared as
+        // Postgres compares them: `created_key` has the column's microseconds,
+        // and a uuid's text sorts like its bytes.
         fetched.sort((a, b) =>
           a.created_key < b.created_key
             ? -1
@@ -741,43 +903,52 @@ export const listContentInstancesOp = withHumanisedLinks(
                   ? 1
                   : 0,
         );
+        visible.push(...(await withBranchOverlay(tx, fetched, ctx.chatBranchId, input)));
+      } else {
+        let key = after;
+        let step = input.limit + 1;
+        for (;;) {
+          const fetched = await fetchRows(key, step);
+          visible.push(...(await withBranchOverlay(tx, fetched, ctx.chatBranchId, input)));
+          if (visible.length > input.limit) {
+            more = true;
+            break;
+          }
+          const last = fetched.at(-1);
+          if (fetched.length < step || !last) break;
+          key = {
+            createdAt: last.created_key,
+            id: last.id,
+            ...(sharedFirst ? { group: last.private_key } : {}),
+          };
+          step = Math.min(step * 2, CONTENT_INSTANCE_LIST_MAX_LIMIT + 1);
+        }
       }
-      const more = input.limit !== undefined && fetched.length > input.limit;
-      const rows = more ? fetched.slice(0, input.limit) : fetched;
+      const rows = input.limit === undefined ? visible : visible.slice(0, input.limit);
       const lastRow = rows.at(-1);
       const nextCursor =
         more && lastRow
-          ? encodeKeysetCursor("content_instances.list", lastRow.created_key, lastRow.id)
+          ? encodeKeysetCursor(
+              cursorOp,
+              lastRow.created_key,
+              lastRow.id,
+              sharedFirst ? lastRow.private_key : undefined,
+            )
           : null;
-
-      // #820 — same caller-branch overlay as content_instances.get: a
-      // branched set_values lands only in content_instance_snapshots, so a
-      // list without it showed pre-edit values (and the markup guard could
-      // not see copies the same chat had just written).
-      if (ctx.chatBranchId) {
-        const states = await loadContentInstanceBranchStates(
-          tx,
-          rows.map((r) => r.id),
-          ctx.chatBranchId,
-        );
-        for (const r of rows) {
-          const overlay = states.get(r.id);
-          if (!overlay) continue;
-          r.values = overlay.values;
-          r.slug = overlay.slug;
-          r.display_name = overlay.displayName;
-          r.version = overlay.version;
-          r.deleted_at = overlay.deletedAt;
-        }
-      }
-      const visible = input.includeDeleted ? rows : rows.filter((r) => r.deleted_at === null);
-      const ids = visible.map((r) => r.id);
+      const ids = rows.map((r) => r.id);
       if (!input.usage) {
-        return ok({ instances: visible.map((r) => rowToContentInstance(r, null)), nextCursor });
+        return ok({ instances: rows.map((r) => rowToContentInstance(r, null)), nextCursor });
       }
-      const reach = await loadContentInstanceReach(tx, ctx.chatBranchId ?? null, ids);
+      const reach = await loadContentInstanceReach(
+        tx,
+        ctx.chatBranchId ?? null,
+        ids,
+        input.usagePageCap === undefined ? {} : { placementsPerSource: input.usagePageCap },
+      );
       return ok({
-        instances: visible.map((r) => rowToContentInstance(r, reachOf(reach, r.id))),
+        instances: rows.map((r) =>
+          rowToContentInstance(r, reachOf(reach, r.id), input.usagePageCap),
+        ),
         nextCursor,
       });
     },

@@ -36,6 +36,7 @@ export async function loadPublishPageUrlStyle(tx: TransactionRunner): Promise<Pa
 
 export const resolvePublicUrlsOp = defineOperation({
   name: "pages.resolve_public_urls",
+  readOnly: true,
   pluginAccess: "read",
   readScope: "request",
   // Why system-only: a render-time building block, not an editing action.
@@ -135,6 +136,7 @@ async function loadPublicUrlPages(
  */
 export const publicUrlPagesOp = defineOperation({
   name: "pages.public_url_pages",
+  readOnly: true,
   readScope: "request",
   // Why system-only: the plugin host's lookup at render time (preview on
   // the chat's branch, build on main). A plugin asks

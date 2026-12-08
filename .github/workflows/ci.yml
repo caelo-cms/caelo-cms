@@ -504,6 +504,7 @@ jobs:
                 CAELO_COLLECTIONS_LIVE_STORE="file://$GITHUB_WORKSPACE/flow-budget/collections-live-$pages" \
                 CAELO_RELEASE_CHECK=off CAELO_UPDATE_SCHEDULER=off CAELO_SCHEDULER_CLOCK=off \
                 CAELO_SEARCH_NOTIFY=off \
+                CAELO_UNDECLARED_READS_FILE="$GITHUB_WORKSPACE/flow-budget/undeclared-reads.txt" \
                 bun run build/index.js > "$GITHUB_WORKSPACE/flow-budget/admin-$pages.log" 2>&1 &
               echo $! > "$GITHUB_WORKSPACE/flow-budget/admin.pid"
             )
@@ -515,7 +516,8 @@ jobs:
             # The process that answers is the one just started.
             kill -0 "$(cat flow-budget/admin.pid)"
             bun scripts/scale-gate/profile-flows.ts --fixture flow-budget/fixture-$pages.json \
-              --base-url "$ORIGIN" --out flow-budget/flows-$pages.json
+              --base-url "$ORIGIN" --out flow-budget/flows-$pages.json \
+              --undeclared-reads flow-budget/undeclared-reads.txt
             kill "$(cat flow-budget/admin.pid)"
             for i in $(seq 1 60); do
               kill -0 "$(cat flow-budget/admin.pid)" 2>/dev/null || break

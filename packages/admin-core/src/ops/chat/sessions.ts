@@ -100,6 +100,7 @@ function parsePinnedElements(raw: unknown): PinnedElement[] {
 
 export const listChatSessionsOp = defineOperation({
   name: "chat.list_sessions",
+  readOnly: true,
   readScope: "request",
   // CLAUDE.md §11: read surface open to AI. The AI uses this in
   // long-running sessions to find prior conversations on the same
@@ -432,6 +433,7 @@ async function readOwnSessionRow(
  */
 export const resolveChatSessionOp = defineOperation({
   name: "chat.resolve_session",
+  readOnly: true,
   readScope: "request",
   // Same scope + owner filter as chat.get_session (read surface, §11).
   actorScope: ["human", "ai", "system"],
@@ -457,6 +459,7 @@ export const CHAT_HISTORY_PAGE_MAX = 500;
 
 export const getChatSessionOp = defineOperation({
   name: "chat.get_session",
+  readOnly: true,
   readScope: "request",
   // CLAUDE.md §11: read surface open to AI. The chat-runner already
   // executes as AI; without this scope it would have to use the human
@@ -802,6 +805,7 @@ export const archiveChatSessionOp = defineOperation({
  */
 export const listBranchEditedModulesOp = defineOperation({
   name: "chat.branch_edited_modules",
+  readOnly: true,
   readScope: "request",
   actorScope: ["human", "ai", "system"],
   database: "cms_admin",
@@ -836,6 +840,7 @@ export const listBranchEditedModulesOp = defineOperation({
  */
 export const countBranchChangesOp = defineOperation({
   name: "chat.branch_change_count",
+  readOnly: true,
   readScope: "request",
   actorScope: ["human", "ai", "system"],
   database: "cms_admin",
@@ -925,6 +930,7 @@ export const countBranchChangesOp = defineOperation({
  */
 export const listActivePagesOp = defineOperation({
   name: "chat.list_active_pages",
+  readOnly: true,
   readScope: "request",
   actorScope: ["human", "ai", "system"],
   database: "cms_admin",
