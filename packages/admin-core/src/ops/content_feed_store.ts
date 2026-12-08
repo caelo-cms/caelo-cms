@@ -137,15 +137,17 @@ export const contentFeedRebuildStoreOp = defineOperation({
     // What would read the store meanwhile: a site build (its commit) or a
     // full pass (its sweep would take every page for removed).
     const inUse = async (): Promise<string | null> => {
+      // One row per subscribing plugin: read whole and counted here (a
+      // filter on it would be an unindexed scan of a table this small).
       const [busy] = (await tx.execute(sql`
         SELECT
-          (SELECT count(*) FROM plugin_feed_states WHERE pass_digest IS NOT NULL)::int AS passes,
+          (SELECT coalesce(array_agg(pass_digest), '{}') FROM plugin_feed_states) AS passes,
           (SELECT count(*) FROM deploy_runs
             WHERE status = 'running' AND build_kind = 'site'
               AND (lease_expires_at IS NULL OR lease_expires_at > clock_timestamp()))::int AS builds
-      `)) as unknown as { passes: number; builds: number }[];
+      `)) as unknown as { passes: (string | null)[]; builds: number }[];
       const builds = busy?.builds ?? 0;
-      const passes = busy?.passes ?? 0;
+      const passes = (busy?.passes ?? []).filter((d) => d !== null).length;
       return builds > 0 || passes > 0
         ? `${builds} site builds running, ${passes} full passes due`
         : null;
