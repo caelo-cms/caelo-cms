@@ -291,19 +291,45 @@ function restrictedValues(
 
 const RESERVED = new Set(["limit", "orderBy", "orderDir", "since", "before", "anyOf", "afterId"]);
 
+/** A JSON value with its object keys sorted: equal JSON values give equal text. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value !== null && typeof value === "object")
+    return `{${Object.keys(value)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonicalJson((value as Record<string, unknown>)[k])}`)
+      .join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
+
+/**
+ * Whether a filter value equals a column value as the storage query
+ * compares them: objects and arrays as JSON values (jsonb equality), the
+ * rest by value or by their text (a uuid, a number given as text).
+ */
+function sameValue(filterValue: unknown, columnValue: unknown): boolean {
+  if (filterValue === columnValue) return true;
+  if (
+    (filterValue !== null && typeof filterValue === "object") ||
+    (columnValue !== null && typeof columnValue === "object")
+  )
+    return canonicalJson(filterValue) === canonicalJson(columnValue);
+  return String(filterValue) === String(columnValue);
+}
+
 /** Whether `row` matches a storage filter (equality, `anyOf`, `since`/`before`). */
 function matches(row: RenderRow, filter: Readonly<Record<string, unknown>>): boolean {
   for (const [k, v] of Object.entries(filter)) {
     if (k === "anyOf") {
       for (const [col, values] of Object.entries((v ?? {}) as Record<string, unknown[]>)) {
-        if (!values.some((x) => x === row[col] || String(x) === String(row[col]))) return false;
+        if (!values.some((x) => sameValue(x, row[col]))) return false;
       }
     } else if (k === "since") {
       // Strictly after, as the storage query reads it (`created_at > since`).
       if (Date.parse(String(row.created_at)) <= Date.parse(String(v))) return false;
     } else if (k === "before") {
       if (Date.parse(String(row.created_at)) >= Date.parse(String(v))) return false;
-    } else if (!RESERVED.has(k) && !(v === row[k] || String(v) === String(row[k]))) return false;
+    } else if (!RESERVED.has(k) && !sameValue(v, row[k])) return false;
   }
   return true;
 }

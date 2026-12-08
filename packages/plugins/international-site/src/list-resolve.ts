@@ -156,10 +156,6 @@ async function loadScopedListState(
         return r.lists;
       }),
     }));
-  const allModules = () =>
-    onceIn(memo, "listResolve.modules", () =>
-      cms.call<{ modules: ModuleInfo[] }>("modules.list", {}),
-    );
   const defaultCode = [...deps.locales.values()].find((l) => l.is_default)?.code ?? null;
   const nonDefault = [...deps.locales.values()].filter((l) => !l.is_default).map((l) => l.code);
   // A variant row of a language the registry no longer has is no variant.
@@ -178,18 +174,25 @@ async function loadScopedListState(
     }),
   ]);
   const pagesOfInstance = new Map(placed.map((r) => [r.contentInstanceId, r.pageIds]));
-  const [instances, modules] =
+  const instances =
     pagesOfInstance.size > 0
-      ? await Promise.all([
-          perChunk([...pagesOfInstance.keys()], async (slice) => {
-            const r = await cms.call<{ instances: InstanceInfo[] }>("content_instances.list", {
-              ids: slice,
-            });
-            return r.instances;
-          }),
-          allModules(),
-        ])
-      : [[] as InstanceInfo[], { modules: [] as ModuleInfo[] }];
+      ? await perChunk([...pagesOfInstance.keys()], async (slice) => {
+          const r = await cms.call<{ instances: InstanceInfo[] }>("content_instances.list", {
+            ids: slice,
+          });
+          return r.instances;
+        })
+      : [];
+  // The modules of those contents only (#1880: what shapes a content's local
+  // list is its own module, which every page showing the content renders).
+  const moduleIds = [...new Set(instances.map((i) => i.moduleId))].sort();
+  const modules = await onceIn(memo, `listResolve.modules:${moduleIds.join(",")}`, async () => ({
+    modules: await perChunk(
+      moduleIds,
+      async (slice) =>
+        (await cms.call<{ modules: ModuleInfo[] }>("modules.list", { moduleIds: slice })).modules,
+    ),
+  }));
 
   // 2. The variants of the pages those instances sit on (shared with the
   //    render pass's link_resolve).

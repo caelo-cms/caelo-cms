@@ -344,6 +344,13 @@ describe("#1880 — a declared render point", () => {
     );
     // A column no point reads: nothing.
     expect(await keys({ op: "update", changedColumns: ["note"] })).toEqual([]);
+    // A soft delete (the host's visibility columns alone): the row's keys.
+    expect(
+      await keys({
+        op: "update",
+        changedColumns: ["caelo_deleted_at", "caelo_version", "caelo_updated_at"],
+      }),
+    ).toContain(readKey.pluginRow(pid, "versions", "group_id", GROUP));
     // A read column, keys unchanged: the row's keys as they are.
     expect(await keys({ op: "update", changedColumns: ["lang"] })).toContain(
       readKey.pluginRow(pid, "versions", "group_id", GROUP),

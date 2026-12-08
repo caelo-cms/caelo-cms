@@ -46,6 +46,8 @@ export interface RenderGate {
   storageRead(opName: string, input: unknown): void;
   /** Refuse a core read outside the declaration, or note what it reads. */
   coreRead(opName: string, input: unknown): void;
+  /** Learn from a core read's answer what the call may read next (its contents' modules). */
+  coreAnswer(opName: string, output: unknown): void;
 }
 
 const gates = new WeakMap<PluginInvocation, RenderGate>();
@@ -122,6 +124,8 @@ export function renderGate(args: {
   const scopeLists = new Set(args.scope?.listIds ?? []);
   const scopeInstances = new Set(args.scope?.contentInstanceIds ?? []);
   const scopePages = new Set(args.scope?.pageIds ?? []);
+  /** The modules of the scope's contents, as the call's content_instances.list answered them. */
+  const scopeModules = new Set<string>();
 
   return {
     pluginSlug: plugin.slug,
@@ -207,10 +211,26 @@ export function renderGate(args: {
           outside(i.pageIds, scopePages, "the pages of the call's scope");
           outside(i.listPageIds, scopePages, "the pages of the call's scope");
           outside(i.onPageIds, scopePages, "the pages of the call's scope");
+          // A content's local list is shaped by its own module, which every
+          // page showing the content renders: a scoped call reads those
+          // modules only, named after its content_instances.list answered.
+          if (opName === "modules.list") {
+            if (!Array.isArray(i.moduleIds))
+              throw new Error(
+                `ctx.cms.call("modules.list"): ${where} reads the modules of its scope's contents only — read the contents first (content_instances.list) and pass their moduleIds`,
+              );
+            outside(i.moduleIds, scopeModules, "the modules of the scope's contents");
+          }
         }
         for (const k of reach?.scope ?? []) noted.add(k);
         if (Array.isArray(i.paths)) for (const p of i.paths) noted.add(readKey.path(String(p)));
       }
+    },
+    coreAnswer(opName, output) {
+      if (opName !== "content_instances.list") return;
+      const instances = (output as { instances?: { moduleId?: unknown }[] } | null)?.instances;
+      for (const ci of instances ?? [])
+        if (typeof ci.moduleId === "string") scopeModules.add(ci.moduleId);
     },
   };
 }

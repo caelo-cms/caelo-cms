@@ -209,6 +209,22 @@ describe("#1880 — renderRowsQuery reads the rows that came with the call", () 
     expect(await q.readAll("locales")).toHaveLength(150);
   });
 
+  it("compares a JSON filter value as JSON, as jsonb equality does", async () => {
+    const q = renderRowsQuery(nothing, {
+      ownRows: {
+        settings: [
+          { id: "s1", key: "k", value: { enabled: true, n: 1 } },
+          { id: "s2", key: "k", value: { enabled: false, n: 1 } },
+        ],
+      },
+      distinct: {},
+      ownRowsCover: { settings: [{ all: true as const }] },
+    });
+    expect((await q.list("settings", { value: { n: 1, enabled: true } })).map((r) => r.id)).toEqual(
+      ["s1"],
+    );
+  });
+
   it("reads after `since` strictly, as the storage query does", async () => {
     const q = renderRowsQuery(nothing, {
       ownRows: {

@@ -17,6 +17,7 @@ const gate = () =>
       core: [
         { operation: "lists.list", pages: "scope" },
         { operation: "content_instances.list", pages: "scope" },
+        { operation: "modules.list", pages: "scope" },
         { operation: "pages.list_shared_content", pages: "scope" },
       ],
     },
@@ -42,6 +43,19 @@ describe("#1880 — list resolve's core reads stay inside its scope", () => {
     const g = gate();
     expect(() => g.coreRead("lists.list", { includeItems: true })).toThrow("pass ids");
     expect(() => g.coreRead("content_instances.list", { moduleIds: ["m"] })).toThrow("pass ids");
+  });
+
+  it("reads only the modules of the contents its content_instances.list answered", () => {
+    const g = gate();
+    expect(() => g.coreRead("modules.list", {})).toThrow("pass their moduleIds");
+    expect(() => g.coreRead("modules.list", { moduleIds: ["m1"] })).toThrow(
+      "the modules of the scope's contents",
+    );
+    g.coreAnswer("content_instances.list", { instances: [{ id: "ci-1", moduleId: "m1" }] });
+    expect(() => g.coreRead("modules.list", { moduleIds: ["m1"] })).not.toThrow();
+    expect(() => g.coreRead("modules.list", { moduleIds: ["m1", "m2"] })).toThrow(
+      "the modules of the scope's contents",
+    );
   });
 
   it("holds every page-naming input of pages.list_shared_content to the scope's pages", () => {

@@ -183,8 +183,11 @@ export async function renderReadChangeKeys(
         continue;
       }
       if (c.op === "update" && c.changedColumns !== null && read !== null) {
-        // Only columns no point reads: no page shows the change.
-        if (!c.changedColumns.some((col) => read.has(col))) continue;
+        // Only columns no point reads: no page shows the change. The host's
+        // own visibility columns always count: a soft delete or a move
+        // between branches is an update of them alone.
+        if (!c.changedColumns.some((col) => read.has(col) || HOST_VISIBILITY_COLUMNS.has(col)))
+          continue;
       }
       const keyKnown =
         c.op === "insert" ||
@@ -224,6 +227,13 @@ export async function renderReadChangeKeys(
   }
   return [...out].sort();
 }
+
+/** The host columns that decide whether a row is seen at all (private-storage.ts). */
+const HOST_VISIBILITY_COLUMNS: ReadonlySet<string> = new Set([
+  "caelo_deleted_at",
+  "caelo_chat_branch_id",
+  "caelo_import_id",
+]);
 
 /**
  * Run `read` with the plugin's row security scope set (the plugin tables'
