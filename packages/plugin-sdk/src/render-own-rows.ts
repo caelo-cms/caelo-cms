@@ -388,6 +388,13 @@ function sameValue(filterValue: unknown, columnValue: unknown): boolean {
   const filterNull = filterValue === null || filterValue === undefined;
   const columnNull = columnValue === null || columnValue === undefined;
   if (filterNull || columnNull) return filterNull && columnNull;
+  // An integer or boolean column (its row value a number or a boolean)
+  // compares a filter by value, as PostgreSQL casts it ("01" is 1, "yes"
+  // is true).
+  if (typeof columnValue === "number")
+    return renderKeyText("int", filterValue) === renderKeyText("int", columnValue);
+  if (typeof columnValue === "boolean")
+    return renderKeyText("bool", filterValue) === renderKeyText("bool", columnValue);
   // A timestamp equals itself in any spelling of its zone, as a
   // timestamptz column compares it (to the microsecond).
   if (

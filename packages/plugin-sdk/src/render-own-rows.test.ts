@@ -359,6 +359,17 @@ describe("#1880 — renderRowsQuery reads the rows that came with the call", () 
     expect(await q.list("locales", { created_at: "2026-12-08T12:00:00.001Z" })).toHaveLength(0);
   });
 
+  it("compares an integer or boolean column by value, as PostgreSQL casts a filter", async () => {
+    const q = renderRowsQuery(nothing, {
+      ownRows: { locales: [{ id: "a", code: "en", rank: 1, active: true }] },
+      distinct: {},
+      ownRowsCover: { locales: [{ all: true as const }] },
+    });
+    expect(await q.list("locales", { rank: "01" })).toHaveLength(1);
+    expect(await q.list("locales", { active: "yes" })).toHaveLength(1);
+    expect(await q.list("locales", { active: false })).toHaveLength(0);
+  });
+
   it("matches a uuid in any case, as a uuid column compares it", async () => {
     const id = "abcdef01-2345-4678-9abc-def012345678";
     const q = renderRowsQuery(nothing, {
