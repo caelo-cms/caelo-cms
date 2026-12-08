@@ -84,6 +84,7 @@ interface PeerRow {
 
 export const listModulePeersOp = defineOperation({
   name: "content_instances.list_module_peers",
+  readOnly: true,
   readScope: "request",
   actorScope: ["human", "ai", "system"],
   database: "cms_admin",

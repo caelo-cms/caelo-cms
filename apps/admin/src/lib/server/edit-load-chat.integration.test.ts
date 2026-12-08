@@ -169,7 +169,8 @@ describe("#1201 — /edit opens a usable chat for the page", () => {
     const first = await data.firstPages;
     expect(first.ok).toBe(true);
     expect(first.value?.pages.length).toBeLessThanOrEqual(50);
-    expect(headers["server-timing"]).toMatch(/page-main;dur=.*chats;dur=/);
+    // #1853 — first paint is one composed read.
+    expect(headers["server-timing"]).toMatch(/open;dur=/);
     for (const key of STREAMED) await data[key];
   });
 

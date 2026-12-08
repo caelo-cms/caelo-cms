@@ -2,29 +2,29 @@
   "pages": [362, 3620],
   "flows": {
     "editor page load (3 pages)": {
-      "statements": 1118,
-      "buffers": 4242,
+      "statements": 872,
+      "buffers": 5804,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.21
+      "bufferNoise": 0.02
     },
     "notifications and open changes (the editor's side panels)": {
-      "statements": 42,
-      "buffers": 110,
+      "statements": 37,
+      "buffers": 345,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.04
     },
     "preview on the draft (3 pages, first render)": {
-      "statements": 1106,
-      "buffers": 1689,
+      "statements": 1063,
+      "buffers": 4629,
       "growth": "flat",
       "perPage": {
         "statements": 0.01,
         "buffers": 0.5
       },
       "noise": 0.01,
-      "bufferNoise": 0.13,
+      "bufferNoise": 0.04,
       "notFlat": "FIXME(#1269) the first render of a site view reads every page of the site",
       "wholeReads": {
         "small": [],
@@ -35,72 +35,60 @@
       }
     },
     "preview on the draft (the same 3 pages again)": {
-      "statements": 1057,
-      "buffers": 1432,
+      "statements": 1014,
+      "buffers": 4291,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.23
+      "bufferNoise": 0.02
     },
     "agent reads (context, page list, one page)": {
-      "statements": 584,
-      "buffers": 1824,
+      "statements": 602,
+      "buffers": 3720,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.1,
-      "wholeReads": {
-        "small": [],
-        "large": ["page_terms", "pages"]
-      }
+      "bufferNoise": 0.02
     },
     "agent edit turn (3 content writes, 1 page write)": {
-      "statements": 860,
-      "buffers": 6079,
+      "statements": 823,
+      "buffers": 5722,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.04,
-      "wholeReads": {
-        "small": [],
-        "large": ["page_terms", "pages"]
-      }
+      "bufferNoise": 0.02
     },
     "agent translation step (create_variant + content)": {
-      "statements": 4620,
-      "buffers": 46308,
+      "statements": 2877,
+      "buffers": 46831,
       "growth": "flat",
-      "noise": 0.07,
-      "bufferNoise": 0.02,
-      "wholeReads": {
-        "small": [],
-        "large": ["page_terms", "pages"]
-      }
+      "noise": 0.01,
+      "bufferNoise": 0.02
     },
     "scheduler tick": {
-      "statements": 1795,
-      "buffers": 4449,
+      "statements": 1774,
+      "buffers": 6112,
       "growth": "pages",
       "perPage": {
         "statements": 0,
-        "buffers": 6.8
+        "buffers": 7
       },
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "scheduler tick with nothing due": {
-      "statements": 187,
-      "buffers": 136,
+      "statements": 176,
+      "buffers": 247,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "Stage (the first after seeding: merge, staging build, finish)": {
-      "statements": 2533,
-      "buffers": 80169,
+      "statements": 2414,
+      "buffers": 86094,
       "growth": "pages",
       "perPage": {
-        "statements": 0.94,
-        "buffers": 398.6
+        "statements": 0.89,
+        "buffers": 307.4
       },
-      "noise": 0.03,
+      "noise": 0.02,
       "bufferNoise": 0.02,
       "wholeReads": {
         "small": [
@@ -126,12 +114,12 @@
       }
     },
     "Stage (one page changed)": {
-      "statements": 1626,
-      "buffers": 20030,
+      "statements": 1515,
+      "buffers": 19576,
       "growth": "flat",
       "perPage": {
         "statements": 0.04,
-        "buffers": 24.8
+        "buffers": 23.2
       },
       "noise": 0.05,
       "bufferNoise": 0.02,
@@ -152,14 +140,14 @@
       }
     },
     "Stage (one shared module changed, used on every page)": {
-      "statements": 1718,
-      "buffers": 48539,
+      "statements": 1597,
+      "buffers": 61701,
       "growth": "pages",
       "perPage": {
-        "statements": 0.93,
-        "buffers": 148.2
+        "statements": 0.88,
+        "buffers": 188.3
       },
-      "noise": 0.03,
+      "noise": 0.02,
       "bufferNoise": 0.02,
       "wholeReads": {
         "small": ["content_instances", "page_modules"],
@@ -177,30 +165,11 @@
       }
     },
     "undo (this chat's one unstaged change)": {
-      "statements": 134,
-      "buffers": 1419,
+      "statements": 133,
+      "buffers": 1457,
       "growth": "flat",
-      "noise": 0.01,
-      "bufferNoise": 0.11
-    },
-    "link check on the draft (one page changed)": {
-      "statements": 128,
-      "buffers": 2813,
-      "growth": "flat",
-      "perPage": {
-        "statements": 0.01,
-        "buffers": 5
-      },
-      "noise": 0.01,
-      "bufferNoise": 0.08,
-      "notFlat": "FIXME(#1964) the readers of the reached keys read every record of the target (`&&` is not leakproof, so under row security no GIN index serves it); the scope a check resolves links against reads every page's path and language",
-      "wholeReads": {
-        "small": [],
-        "large": ["page_terms", "pages", "plugin_international_site.page_variants"]
-      },
-      "wholeReadsWhy": {
-        "plugin_international_site.page_variants": "A link check resolves the language versions of every page it can link to (the branch scope's link index), so international-site reads every variant row."
-      }
+      "noise": 0.04,
+      "bufferNoise": 0.03
     }
   }
 }

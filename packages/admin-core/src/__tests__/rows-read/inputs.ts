@@ -174,6 +174,15 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
   { op: "modules.list_usage", ctx: "chat", input: (r) => ({ moduleIds: [r.moduleId] }) },
   { op: "snapshots.module_impact", ctx: "chat", input: (r) => ({ moduleId: r.moduleId }) },
   { op: "content_instances.list", ctx: "chat", input: () => ({}) },
+  // #1853 — what `list_content_instances` asks: one page, named rows
+  // first, usage counted up to the cap. It read every instance of the site
+  // before and failed at 3,620 pages; a page reads what it returns.
+  {
+    op: "content_instances.list",
+    label: "content_instances.list {tool page}",
+    ctx: "chat",
+    input: () => ({ order: "shared-first", limit: 50, usage: true, usagePageCap: 100 }),
+  },
   // The shapes read in the background after every write: the content
   // feed's draft feed reads the changed instances and modules once per
   // batch for every subscriber (#1843; before, the consent-manager's change

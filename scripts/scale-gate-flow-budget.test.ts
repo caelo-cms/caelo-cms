@@ -13,6 +13,7 @@ import {
   type MeasuredFlow,
   recordFlowBudgets,
 } from "./scale-gate/flow-budget.ts";
+import { WHOLE_INDEX_SHARE, wholeReadsOf } from "./scale-gate/whole-reads.ts";
 
 const budgets: FlowBudgets = {
   pages: [100, 1000],
@@ -43,17 +44,27 @@ const budgets: FlowBudgets = {
   },
 };
 const small: Record<string, MeasuredFlow> = {
-  "editor load": { statements: 300, buffers: 2000, wholeReads: [] },
+  "editor load": { statements: 300, buffers: 2000, wholeReads: [], undeclaredReads: [] },
   stage: { statements: 2000, buffers: 30_000 },
-  "agent reads": { statements: 700, buffers: 4000 },
+  "agent reads": { statements: 700, buffers: 4000, undeclaredReads: [] },
 };
 const large: Record<string, MeasuredFlow> = {
-  "editor load": { statements: 300, buffers: 2200, wholeReads: ["page_types"] },
+  "editor load": {
+    statements: 300,
+    buffers: 2200,
+    wholeReads: ["page_types"],
+    undeclaredReads: [],
+  },
   stage: { statements: 3800, buffers: 120_000 },
-  "agent reads": { statements: 720, buffers: 36_000 },
+  "agent reads": { statements: 720, buffers: 36_000, undeclaredReads: [] },
 };
+/** Every profile here recorded its undeclared reads (none), unless a case says otherwise. */
+const withReads = (flows: Record<string, MeasuredFlow>): Record<string, MeasuredFlow> =>
+  Object.fromEntries(
+    Object.entries(flows).map(([name, f]) => [name, { undeclaredReads: [], ...f }]),
+  );
 const check = (s: Record<string, MeasuredFlow> = {}, l: Record<string, MeasuredFlow> = {}) =>
-  checkFlowBudgets(budgets, { ...small, ...s }, { ...large, ...l }).failures;
+  checkFlowBudgets(budgets, withReads({ ...small, ...s }), withReads({ ...large, ...l })).failures;
 
 describe("flow budget (#1853)", () => {
   it("passes when every flow is within its budget and its growth bar", () => {
@@ -91,6 +102,126 @@ describe("flow budget (#1853)", () => {
     expect(check({}, { "editor load": { statements: 300, buffers: 2600 } })[0]).toContain(
       "buffers 2000 → 2600",
     );
+  });
+
+  it("#1853: fails a whole read through an index (a partial index read whole) at both sizes", () => {
+    // The regression: an uncapped `count(*) … WHERE deleted_at IS NULL` added
+    // to a page load. Each flow starts vacuumed, so the planner reads the
+    // partial index on live rows (index only, or as a bitmap) instead of
+    // the table: no sequential scan, every entry of the index.
+    const measured = (instances: number): string[] =>
+      wholeReadsOf(
+        [],
+        new Map([["public.content_instances", instances]]),
+        [
+          {
+            table: "public.content_instances",
+            index: "public.content_instances_shared_first_idx",
+            entriesRead: instances,
+            scans: 1,
+          },
+          // A lookup by key: one entry of the primary key.
+          { table: "public.pages", index: "public.pages_pkey", entriesRead: 1, scans: 1 },
+        ],
+        new Map([
+          ["public.content_instances_shared_first_idx", instances],
+          ["public.pages_pkey", instances / 10],
+        ]),
+      ).tables;
+    expect(measured(16_000)).toEqual(["content_instances"]);
+    expect(measured(168_000)).toEqual(["content_instances"]);
+    const at = (instances: number) => ({
+      statements: 300,
+      buffers: 2000,
+      wholeReads: measured(instances),
+    });
+    expect(check({ "editor load": at(16_000) })).toEqual([
+      "editor load: reads content_instances whole at 100 pages, which it did not before",
+    ]);
+    expect(check({}, { "editor load": { ...at(168_000), buffers: 2200 } })).toEqual([
+      "editor load: reads content_instances whole at 1000 pages, which it did not before",
+    ]);
+    // A small index is not named: the planner reads it by choice.
+    expect(
+      wholeReadsOf(
+        [],
+        new Map(),
+        [
+          {
+            table: "public.page_types",
+            index: "public.page_types_pkey",
+            entriesRead: 40,
+            scans: 1,
+          },
+        ],
+        new Map([["public.page_types_pkey", 40]]),
+      ).tables,
+    ).toEqual([]);
+  });
+
+  it("#1853 review: judges an index per scan, not by the flow's sum of lookups", () => {
+    const entries = new Map([["public.draft_pending_entities_branch_idx", 2000]]);
+    const reads = (entriesRead: number, scans: number) =>
+      wholeReadsOf(
+        [],
+        new Map(),
+        [
+          {
+            table: "public.draft_pending_entities",
+            index: "public.draft_pending_entities_branch_idx",
+            entriesRead,
+            scans,
+          },
+        ],
+        entries,
+      );
+    // The translation step's plugin overlay read: 72 lookups of a branch's
+    // pending rows, 1 + 2 + … as the branch grows, 2,418 entries in all.
+    // More than the index holds, and no scan read it whole.
+    expect(reads(2418, 72)).toEqual({ tables: [], indexes: [] });
+    // One scan over the whole index is a whole read, named with its index.
+    expect(reads(2000, 1)).toEqual({
+      tables: ["draft_pending_entities"],
+      indexes: [
+        {
+          table: "public.draft_pending_entities",
+          index: "public.draft_pending_entities_branch_idx",
+          entriesRead: 2000,
+          scans: 1,
+          entries: 2000,
+        },
+      ],
+    });
+    // So is each of several scans that read it whole.
+    expect(reads(6000, 3).tables).toEqual(["draft_pending_entities"]);
+    // Nearly whole: the flow removed a few rows before it read the index.
+    expect(reads(Math.ceil(2000 * WHOLE_INDEX_SHARE), 1).tables).toEqual([
+      "draft_pending_entities",
+    ]);
+  });
+
+  it("#1853 review: measures an index against its entries counted, not against the estimate", () => {
+    // `pg_class.reltuples` after a VACUUM that skipped the index is
+    // ANALYZE's sample estimate, here above the 3,000 live entries.
+    const whole = (entries: number) =>
+      wholeReadsOf(
+        [],
+        new Map(),
+        [{ table: "public.pages", index: "public.pages_live_idx", entriesRead: 3000, scans: 1 }],
+        new Map([["public.pages_live_idx", entries]]),
+      ).tables;
+    expect(whole(3000)).toEqual(["pages"]);
+    // Measured against the estimate, the same whole read would pass unseen.
+    expect(whole(4000)).toEqual([]);
+    // An index that was not counted (its table is under the minimum) is not judged.
+    expect(
+      wholeReadsOf(
+        [],
+        new Map(),
+        [{ table: "public.pages", index: "public.pages_live_idx", entriesRead: 3000, scans: 1 }],
+        new Map(),
+      ).tables,
+    ).toEqual([]);
   });
 
   it("fails a whole-table read the budget does not name, by table", () => {
@@ -186,7 +317,10 @@ describe("flow budget (#1853)", () => {
       { statements: 710, buffers: 4900 },
     ]) {
       expect(
-        checkFlowBudgets(withoutEntry, small, { ...large, "agent reads": l }).failures,
+        checkFlowBudgets(withoutEntry, small, {
+          ...large,
+          "agent reads": { ...l, undeclaredReads: [] },
+        }).failures,
       ).toEqual([]);
     }
   });
@@ -196,6 +330,52 @@ describe("flow budget (#1853)", () => {
     expect(check({ "editor load": lower }, { "editor load": lower })[0]).toContain(
       "editor load: 280 statements at 100 pages is well below the budget of 300",
     );
+  });
+
+  it("fails a flat flow that ran an operation which wrote nothing and is not declared readOnly", () => {
+    // An operation that writes on other calls passes; the flow keeps its numbers.
+    expect(
+      check({
+        "editor load": { ...small["editor load"], undeclaredReads: ["auth.resolve_session"] },
+      } as Record<string, MeasuredFlow>),
+    ).toEqual([]);
+    expect(
+      check(
+        {},
+        {
+          "editor load": {
+            statements: 300,
+            buffers: 2200,
+            wholeReads: ["page_types"],
+            undeclaredReads: ["pages.list", "auth.resolve_session"],
+          },
+        },
+      ),
+    ).toEqual([
+      "editor load: pages.list wrote nothing at 1000 pages and is not declared readOnly: declare it (query-api operation.ts `readOnly: true`) after checking that no call of it writes, or name it in WRITES_ON_OTHER_CALLS with why it writes",
+    ]);
+    // A flow listed as not flat yet is held to its growth instead.
+    expect(
+      check(
+        {},
+        { "agent reads": { statements: 720, buffers: 36_000, undeclaredReads: ["pages.list"] } },
+      ),
+    ).toEqual([]);
+    // A page-rebuilding flow writes by nature and is not held to it.
+    expect(
+      check({ stage: { statements: 2000, buffers: 30_000, undeclaredReads: ["pages.list"] } }),
+    ).toEqual([]);
+  });
+
+  it("fails a flat flow whose profile did not record the undeclared reads", () => {
+    const failures = checkFlowBudgets(
+      budgets,
+      { ...small, "editor load": { statements: 300, buffers: 2000, wholeReads: [] } },
+      large,
+    ).failures;
+    expect(failures).toEqual([
+      "editor load: the profile at 100 pages does not say which operations wrote nothing: start the admin with CAELO_UNDECLARED_READS_FILE and pass the same file to profile-flows.ts as --undeclared-reads",
+    ]);
   });
 
   it("fails a flow that was not measured, has no budget, or failed", () => {
@@ -224,7 +404,10 @@ describe("flow budget (#1853)", () => {
     expect(recorded.flows["agent reads"]?.notFlat).toContain("FIXME(#1853)");
     expect(recorded.flows["agent reads"]?.perPage).toEqual({ statements: 0.03, buffers: 35.6 });
     expect(recorded.flows["editor load"]?.wholeReads).toEqual({ small: [], large: ["page_types"] });
-    expect(recordFlowBudgets(null, [100, 1000], [{ small, large }]).flows.stage).toEqual({
+    const noWholeReads = { ...large, "editor load": { ...large["editor load"], wholeReads: [] } };
+    expect(
+      recordFlowBudgets(null, [100, 1000], [{ small, large: noWholeReads }]).flows.stage,
+    ).toEqual({
       statements: 2000,
       buffers: 30_000,
       growth: "flat",
@@ -238,7 +421,12 @@ describe("flow budget (#1853)", () => {
     const again = {
       small: {
         ...small,
-        "editor load": { statements: 300, buffers: 2300, wholeReads: ["modules"] },
+        "editor load": {
+          statements: 300,
+          buffers: 2300,
+          wholeReads: ["modules"],
+          undeclaredReads: [],
+        },
         stage: { statements: 2050, buffers: 30_300 },
       },
       large: {
@@ -246,7 +434,18 @@ describe("flow budget (#1853)", () => {
         stage: { statements: 3900, buffers: 121_000 },
       },
     };
-    const recorded = recordFlowBudgets(budgets, [100, 1000], [{ small, large }, again]);
+    // `modules` is a whole read new at the small size: recorded with its reason.
+    const withModulesWhy: FlowBudgets = {
+      ...budgets,
+      flows: {
+        ...budgets.flows,
+        "editor load": {
+          ...(budgets.flows["editor load"] as FlowBudgets["flows"][string]),
+          wholeReadsWhy: { modules: "FIXME(#1) the module picker" },
+        },
+      },
+    };
+    const recorded = recordFlowBudgets(withModulesWhy, [100, 1000], [{ small, large }, again]);
     // Statements repeat exactly: held exactly. Buffers spread 15 %.
     expect(recorded.flows["editor load"]).toEqual({
       statements: 300,
@@ -255,6 +454,7 @@ describe("flow budget (#1853)", () => {
       noise: 0.01,
       bufferNoise: 0.15,
       wholeReads: { small: ["modules"], large: ["page_types"] },
+      wholeReadsWhy: { modules: "FIXME(#1) the module picker" },
     });
     // 2,000 and 2,050 statements: 2.5 %, rounded up; growth per page the
     // larger of (3,800 - 2,000) / 900 and (3,900 - 2,050) / 900.
@@ -277,5 +477,31 @@ describe("flow budget (#1853)", () => {
     expect(
       recordFlowBudgets(budgets, [100, 1000], [failedRun, { small, large }]).flows.stage,
     ).toMatchObject({ statements: 2000, noise: 0.05 });
+  });
+
+  it("#1853 review: refuses to record a whole read the budget did not list and gives no reason for", () => {
+    const readsModules = {
+      small: { ...small, "editor load": { ...small["editor load"], wholeReads: ["modules"] } },
+      large,
+    };
+    expect(() => recordFlowBudgets(budgets, [100, 1000], [readsModules])).toThrow(
+      "editor load: reads modules whole at 100 pages, which the budget did not list",
+    );
+    // Listed at the large size only: still new at the small one.
+    const readsPageTypes = {
+      small: { ...small, "editor load": { ...small["editor load"], wholeReads: ["page_types"] } },
+      large,
+    };
+    expect(() => recordFlowBudgets(budgets, [100, 1000], [readsPageTypes])).toThrow(
+      "editor load: reads page_types whole at 100 pages",
+    );
+    // A flow new to the file has listed nothing.
+    expect(() => recordFlowBudgets(null, [100, 1000], [{ small, large }])).toThrow(
+      "editor load: reads page_types whole at 1000 pages",
+    );
+    // A table listed before at that size is recorded again without a reason.
+    expect(
+      recordFlowBudgets(budgets, [100, 1000], [{ small, large }]).flows["editor load"]?.wholeReads,
+    ).toEqual({ small: [], large: ["page_types"] });
   });
 });

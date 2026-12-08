@@ -28,7 +28,10 @@ export interface ListUsage {
   placementCount: number;
   samplePages: { pageId: string; path: string; title: string }[];
   pageTypes: string[];
-  taggedPageCount: number;
+  /** #1853 — null in `lists.list` for a list no page type uses as a vocabulary (not counted). */
+  taggedPageCount: number | null;
+  /** #1853 — more pages than the counted cap carry its terms. */
+  taggedPageCountCapped: boolean;
 }
 
 /** One shared list as `lists.list` returns it. */

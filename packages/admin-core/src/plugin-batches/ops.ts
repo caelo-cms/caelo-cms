@@ -373,6 +373,7 @@ export const pluginBatchesFinishOp = defineOperation({
 
 export const pluginBatchesUnstartedOp = defineOperation({
   name: "plugin_batches.unstarted",
+  readOnly: true,
   readScope: "request",
   // Why system-only: the scheduler tick's backstop.
   actorScope: ["system"],

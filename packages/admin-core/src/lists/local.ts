@@ -254,25 +254,41 @@ export async function findLocalLists(
   return out;
 }
 
+/** Tagged pages counted per vocabulary; past it the count says "at least" (#1853). */
+export const TAGGED_PAGE_COUNT_CAP = 100;
+
+/** How many pages carry a vocabulary's terms, up to {@link TAGGED_PAGE_COUNT_CAP}. */
+export interface TaggedPageCount {
+  /** Pages counted, at most the cap. */
+  readonly count: number;
+  /** More pages than the cap carry its terms: `count` is the cap. */
+  readonly capped: boolean;
+}
+
 /**
  * How many pages in the caller's view carry a term of each vocabulary in
- * `listIds`, keyed by list id (0 when none).
+ * `listIds`, keyed by list id (0 when none), counted up to
+ * {@link TAGGED_PAGE_COUNT_CAP} (`cap`, a parameter for tests).
  *
- * The cost is the tagged pages and the matching pending ones, never the
- * draft (#1269): on a branch, the pending pages that matter are the
- * tagged live pages a chat changed (their newest state may have dropped
- * the term) and the pending pages whose terms reference one of the lists
- * (the page snapshot reference table, 0594). Each of those is judged on
- * its newest state; every other tagged page counts as stored.
+ * The cost is the matching pending pages and at most the cap of the tagged
+ * ones per vocabulary, never the draft (#1269) and never the site (#1853):
+ * a vocabulary every page carries made each `lists.list` read `page_terms`
+ * and `pages` whole, on every content write a plugin's list check
+ * followed. On a branch, the pending pages that matter are the tagged live
+ * pages a chat changed (their newest state may have dropped the term) and
+ * the pending pages whose terms reference one of the lists (the page
+ * snapshot reference table, 0594). Each of those is judged on its newest
+ * state; every other tagged page counts as stored.
  */
 export async function countPagesTaggedWithLists(
   tx: TransactionRunner,
   branchId: string | null,
   listIds: readonly string[],
-): Promise<Map<string, number>> {
+  cap = TAGGED_PAGE_COUNT_CAP,
+): Promise<Map<string, TaggedPageCount>> {
   const ids = [...new Set(listIds.map((id) => id.toLowerCase()))];
-  const out = new Map(ids.map((id) => [id, 0]));
-  if (ids.length === 0) return out;
+  const pending = new Map(ids.map((id) => [id, 0]));
+  if (ids.length === 0) return new Map();
   const visibility = branchId
     ? sql`(p.chat_branch_id IS NULL OR p.chat_branch_id = ${branchId}::uuid)`
     : sql`p.chat_branch_id IS NULL`;
@@ -307,19 +323,31 @@ export async function countPagesTaggedWithLists(
         for (const t of h.state.terms) {
           if (typeof t !== "string") continue;
           const listId = /^caelo:term\/([^/]+)\//.exec(t.toLowerCase())?.[1];
-          if (listId !== undefined && out.has(listId)) tagged.add(listId);
+          if (listId !== undefined && pending.has(listId)) tagged.add(listId);
         }
-        for (const listId of tagged) out.set(listId, (out.get(listId) ?? 0) + 1);
+        for (const listId of tagged) pending.set(listId, (pending.get(listId) ?? 0) + 1);
       }
     }
   }
+  // Per vocabulary, its tagged pages in page order off the (list_id,
+  // page_id) index (1173), stopping one past the cap: a page with two
+  // terms of one vocabulary counts once, and a vocabulary on every page
+  // costs the cap, not the site.
   const live = (await tx.execute(sql`
-    SELECT pt.list_id::text AS list_id, count(DISTINCT pt.page_id)::int AS n
-      FROM page_terms pt JOIN pages p ON p.id = pt.page_id
-     WHERE pt.list_id = ANY(${uuidArray(ids)}) AND p.deleted_at IS NULL AND ${visibility}
-       AND pt.page_id <> ALL(${uuidArray(pendingIds)})
-     GROUP BY pt.list_id
+    SELECT l.id::text AS list_id,
+           (SELECT count(*)::int FROM (
+              SELECT DISTINCT pt.page_id
+                FROM page_terms pt JOIN pages p ON p.id = pt.page_id
+               WHERE pt.list_id = l.id AND p.deleted_at IS NULL AND ${visibility}
+                 AND pt.page_id <> ALL(${uuidArray(pendingIds)})
+               ORDER BY pt.page_id
+               LIMIT ${cap + 1}) tagged) AS n
+      FROM unnest(${uuidArray(ids)}) AS l(id)
   `)) as unknown as { list_id: string; n: number }[];
-  for (const r of live) out.set(r.list_id, (out.get(r.list_id) ?? 0) + r.n);
+  const out = new Map<string, TaggedPageCount>();
+  for (const r of live) {
+    const total = r.n + (pending.get(r.list_id) ?? 0);
+    out.set(r.list_id, { count: Math.min(total, cap), capped: total > cap });
+  }
   return out;
 }
