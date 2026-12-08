@@ -101,6 +101,7 @@ export const contentFeedCheckStoreOp = defineOperation({
   // Why system-only: the store is the host's bookkeeping (see stage_offer);
   // a person or the AI reads the feed's state through content_feed.status.
   actorScope: ["system"],
+  readOnly: true,
   database: "cms_admin",
   input: z.object({}).strict(),
   output: storeCheck.extend({ ok: z.boolean() }),
