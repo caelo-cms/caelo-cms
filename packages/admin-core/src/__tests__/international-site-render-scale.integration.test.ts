@@ -341,8 +341,11 @@ describe("#1213 — international-site render hooks at scale", () => {
     // builds the URLs of the pages hreflang names: its lookup of them
     // (`pages.public_url_pages`) and their URL annotations in the pass (the
     // switcher's URLs are read inside the plugin's own core call, under an
-    // id of their own): 19. A warm pass asks the plugin nothing. A new read
-    // in a render hook shows up here.
+    // id of their own): 19. #1880 — the host reads each declared point's
+    // rows once per pass (the versions by page and group, the locales, the
+    // prefix setting; counted with every storage read, not only lists) and
+    // a declared call's site-wide core read once per pass: 19 again. A warm
+    // pass asks the plugin nothing. A new read in a render hook shows up here.
     expect(smallPreview.calls.length).toBeLessThanOrEqual(19);
     expect(smallPreview.calls).toContain("system:pages.public_url_pages");
     expect(smallPreview.calls).toContain("system:plugin_changes.check_mark");

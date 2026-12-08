@@ -36,10 +36,12 @@ import {
 } from "@caelo-cms/plugin-sdk";
 import { joinHeldTransaction } from "@caelo-cms/query-api";
 import { pluginTableKey, RENDER_CORE_READS, type ReadKey, readKey } from "@caelo-cms/shared";
+import { BULK_READ_PAGE } from "./bulk-storage.js";
 import { hostAdminQueryFor } from "./capabilities.js";
 import { readAllWithin } from "./content-feed/reader.js";
 import { hostInfra, type LoadedPlugin, type RenderScope, renderInvocation } from "./dispatch.js";
 import { type RenderGate, renderGate, withRenderGate } from "./render-gate.js";
+import { type ByValue, passRows } from "./render-pass.js";
 
 /** A declared render call's arguments, what each item read, and its gate. */
 export interface DeclaredRenderCall {
@@ -67,45 +69,6 @@ export interface DeclaredRenderOptions {
     readonly contentInstanceIds: readonly string[];
     readonly pageIds: readonly string[];
   };
-}
-
-/** Rows of one table by the value of one column, kept for one render pass. */
-type ByValue = Map<string, ContentFeedRow[]>;
-
-interface PassRows {
-  readonly at: number;
-  readonly keyed: Map<string, ByValue>;
-  readonly whole: Map<string, ContentFeedRow[]>;
-  size: number;
-}
-
-/** Passes kept, and how long: a build's chunks share their reads across points. */
-const MAX_PASSES = 8;
-const PASS_TTL_MS = 120_000;
-/** Values one pass keeps before it starts over (a build of the whole site goes chunk by chunk). */
-const PASS_MAX_VALUES = 20_000;
-const passes = new Map<string, PassRows>();
-
-/**
- * The rows a render pass already read, by plugin: the points of one chunk
- * ask about the same pages, so the variant rows of a chunk are read once,
- * not once per point. No pass (a write composing an address, a tool): no
- * cache, every read is fresh.
- */
-function passRows(invocation: PluginInvocation, pluginId: string): PassRows | null {
-  const id = invocation.buildPassId ?? invocation.renderId;
-  if (id === undefined) return null;
-  const key = `${id}|${pluginId}|${invocation.chatBranchId ?? ""}`;
-  const now = Date.now();
-  for (const [k, p] of passes) if (now - p.at > PASS_TTL_MS) passes.delete(k);
-  let pass = passes.get(key);
-  if (pass === undefined || pass.size > PASS_MAX_VALUES) {
-    if (pass === undefined && passes.size >= MAX_PASSES)
-      passes.delete(passes.keys().next().value as string);
-    pass = { at: now, keyed: new Map(), whole: new Map(), size: 0 };
-    passes.set(key, pass);
-  }
-  return pass;
 }
 
 /** Rows by the string value of `column`. */
@@ -165,6 +128,27 @@ export async function renderOwnRowsFor(
     values: readonly string[],
   ): Promise<ContentFeedRow[]> => {
     const wanted = [...new Set(values)];
+    // Past one read's worth of keys (a preview composes the URL of every
+    // page of the site), the table read whole costs a read per 1000 of its
+    // rows, not one per 1000 asked items that mostly have none: variant rows
+    // exist for the translated pages only (#1212 cost test). That is how
+    // international-site read them before it declared its reads.
+    const known = pass?.complete.get(table);
+    if (known !== undefined || wanted.length > BULK_READ_PAGE) {
+      let all = known;
+      if (all === undefined) {
+        all = await q.readAll<string, ContentFeedRow>(table);
+        if (pass) {
+          pass.complete.set(table, all);
+          pass.size += all.length;
+        }
+      }
+      const asked = new Set(wanted);
+      return all.filter((r) => {
+        const v = r[column];
+        return v !== null && v !== undefined && asked.has(String(v));
+      });
+    }
     const cacheKey = `${table}|${column}`;
     const cached = pass?.keyed.get(cacheKey) ?? new Map<string, ContentFeedRow[]>();
     const missing = wanted.filter((v) => !cached.has(v));
