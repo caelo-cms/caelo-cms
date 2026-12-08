@@ -43,7 +43,7 @@ import {
   textArray,
   uuidArray,
 } from "@caelo-cms/query-api";
-import { CAELO_VERSION } from "@caelo-cms/shared";
+import { CAELO_VERSION, type LinkPageVariant } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { jsonbParam } from "../sql-helpers.js";
 import { REFERENCE_CHUNK_PAGES } from "./reference-chunks.js";
@@ -102,7 +102,7 @@ function digestOf(value: unknown): string {
  * this is the computed value.
  */
 export const REFERENCE_CHECK_CODE =
-  "d2b14245bd6295082a48123e0821fdf127f5d3e6f106582958c648c14a6250fb";
+  "69c3578083e2d7180bb5fe190b567f7fb21f5976509e870aa8a89a49a9216790";
 
 /**
  * What wrote a check's records: Caelo's release, the check's code and the
@@ -133,6 +133,20 @@ function pluginValuesDigestOf(scope: ReferenceScope): string {
       const y = `${b.pluginSlug}/${b.location}`;
       return x < y ? -1 : x > y ? 1 : 0;
     }),
+  );
+}
+
+/**
+ * Third review of #1926 — the languages and groups the link-resolve plugins
+ * give a scope's pages (the host's merge of their answers): what a plugin's
+ * data can move of a page's face. While it is the one the records were
+ * written with, a plugin's write moves no face, and no page's is compared.
+ */
+function variantsDigestOf(variants: ReadonlyMap<string, LinkPageVariant>): string {
+  return digestOf(
+    [...variants]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([id, v]) => [id, v.variant, v.group]),
   );
 }
 
@@ -295,6 +309,26 @@ async function readersOfInstances(
 }
 
 /**
+ * Third review of #1926 — the instances the content places of the target's
+ * stored issues name: the only ones whose readers a branch's findings may
+ * ask for besides those a checked page's own issues name.
+ */
+async function issueInstances(tx: TransactionRunner, targetId: string): Promise<Set<string>> {
+  const rows = (await tx.execute(sql`
+    SELECT page_id::text AS page_id, issues FROM stage_reference_pages
+    WHERE target_id = ${targetId}::uuid AND issues IS NOT NULL
+  `)) as unknown as { page_id: string; issues: unknown }[];
+  const out = new Set<string>();
+  for (const r of rows) {
+    const parsed = storedIssuesSchema.safeParse(r.issues);
+    if (!parsed.success) throw new RecordsUnreadable(r.page_id);
+    for (const view of Object.values(parsed.data.places))
+      if (view.place.kind === "content") out.add(view.place.contentInstanceId);
+  }
+  return out;
+}
+
+/**
  * The findings of the target's records: the issues of every page that has
  * any, with their places as the whole site shows them, and the plugin
  * values of no language.
@@ -432,6 +466,7 @@ interface ReferenceState {
   readonly paths: string;
   readonly hosts: string;
   readonly plugins: string;
+  readonly variants: string;
 }
 
 async function referenceState(
@@ -441,7 +476,7 @@ async function referenceState(
   const rows = (await tx.execute(sql`
     SELECT base_run_id::text AS base, updated_by_run_id::text AS updated,
            keys_through::text AS keys_through, check_fingerprint, path_digest, host_digest,
-           plugin_digest
+           plugin_digest, variants_digest
     FROM stage_reference_state WHERE target_id = ${targetId}::uuid
   `)) as unknown as {
     base: string | null;
@@ -451,6 +486,7 @@ async function referenceState(
     path_digest: string;
     host_digest: string;
     plugin_digest: string;
+    variants_digest: string;
   }[];
   const r = rows[0];
   return r
@@ -462,6 +498,7 @@ async function referenceState(
         paths: r.path_digest,
         hosts: r.host_digest,
         plugins: r.plugin_digest,
+        variants: r.variants_digest,
       }
     : null;
 }
@@ -519,12 +556,13 @@ async function reachOf(
   if (state.plugins !== pluginValuesDigestOf(scope))
     return { everyPage: "a plugin the link check reads changed the links it stores" };
   // A changed page reaches the links to it only when what a link reads of
-  // it moved: compared with the face its record keeps. When a plugin the
-  // check reads wrote, every page's face is compared (its language and
-  // group are the plugin's answer); otherwise the changed pages', and on a
-  // branch also the pages whose paths its pending moves, renames and URL
-  // plugin rows recompose (third review of #1926: the branch's drift, not
-  // every page).
+  // it moved: compared with the face its record keeps. When the languages
+  // and groups the link-resolve plugins give the pages moved since the
+  // records, every page's face is compared (third review of #1926: a
+  // plugin's write that leaves them alone, an international site's status
+  // change, compares none); otherwise the changed pages', and on a branch
+  // also the pages whose paths its pending moves, renames and URL plugin
+  // rows recompose (the branch's drift, not every page).
   const faceChanged = (id: string, before: TargetFace | null): void => {
     const after = targetFaceOf(scope, id);
     if (stableJson(before) === stableJson(after)) return;
@@ -532,19 +570,9 @@ async function reachOf(
     changedPages.add(id);
   };
   for (const id of scope.branch?.drift ?? []) changedPages.add(id);
-  if (pluginData) {
-    let after = "00000000-0000-0000-0000-000000000000";
-    for (;;) {
-      const rows = (await tx.execute(sql`
-        SELECT page_id::text AS page_id, target_face FROM stage_reference_pages
-        WHERE target_id = ${targetId}::uuid AND page_id > ${after}::uuid
-        ORDER BY page_id LIMIT 5000
-      `)) as unknown as { page_id: string; target_face: TargetFace }[];
-      for (const r of rows) faceChanged(r.page_id, r.target_face);
-      if (rows.length < 5000) break;
-      after = rows[rows.length - 1]?.page_id as string;
-    }
-  }
+  // The changed pages' faces, compared with their records; their languages
+  // and groups as the records saw them stand in for theirs in the digest.
+  const recorded = new Map<string, LinkPageVariant | null>();
   const changed = [...changedPages];
   for (let at = 0; at < changed.length; at += 5000) {
     const slice = changed.slice(at, at + 5000);
@@ -556,7 +584,31 @@ async function reachOf(
         `)) as unknown as { page_id: string; target_face: TargetFace }[]
       ).map((r) => [r.page_id, r.target_face]),
     );
-    for (const id of slice) faceChanged(id, stored.get(id) ?? null);
+    for (const id of slice) {
+      const face = stored.get(id) ?? null;
+      recorded.set(id, face?.variant != null ? { variant: face.variant, group: face.group } : null);
+      faceChanged(id, face);
+    }
+  }
+  if (pluginData) {
+    const seen = new Map(scope.variants);
+    for (const [id, v] of recorded) {
+      if (v === null) seen.delete(id);
+      else seen.set(id, v);
+    }
+    if (state.variants !== variantsDigestOf(seen)) {
+      let after = "00000000-0000-0000-0000-000000000000";
+      for (;;) {
+        const rows = (await tx.execute(sql`
+          SELECT page_id::text AS page_id, target_face FROM stage_reference_pages
+          WHERE target_id = ${targetId}::uuid AND page_id > ${after}::uuid
+          ORDER BY page_id LIMIT 5000
+        `)) as unknown as { page_id: string; target_face: TargetFace }[];
+        for (const r of rows) if (!recorded.has(r.page_id)) faceChanged(r.page_id, r.target_face);
+        if (rows.length < 5000) break;
+        after = rows[rows.length - 1]?.page_id as string;
+      }
+    }
   }
   if (state.paths !== scope.lookup.digests.paths) reached.add("lookup:path");
   if (state.hosts !== scope.lookup.digests.hosts) reached.add("lookup:host");
@@ -670,15 +722,16 @@ export async function updateReferenceRecords(
   await tx.execute(sql`
     INSERT INTO stage_reference_state
       (target_id, base_run_id, updated_by_run_id, keys_through, check_fingerprint,
-       path_digest, host_digest, plugin_digest, updated_at)
+       path_digest, host_digest, plugin_digest, variants_digest, updated_at)
     VALUES (${targetId}::uuid, ${base}::uuid, ${args.runId}::uuid,
             ${changes.through}::bigint, ${fingerprint}, ${scope.lookup.digests.paths},
-            ${scope.lookup.digests.hosts}, ${pluginValuesDigestOf(scope)}, clock_timestamp())
+            ${scope.lookup.digests.hosts}, ${pluginValuesDigestOf(scope)},
+            ${variantsDigestOf(scope.variants)}, clock_timestamp())
     ON CONFLICT (target_id) DO UPDATE SET base_run_id = EXCLUDED.base_run_id,
       updated_by_run_id = EXCLUDED.updated_by_run_id, keys_through = EXCLUDED.keys_through,
       check_fingerprint = EXCLUDED.check_fingerprint, path_digest = EXCLUDED.path_digest,
       host_digest = EXCLUDED.host_digest, plugin_digest = EXCLUDED.plugin_digest,
-      updated_at = EXCLUDED.updated_at
+      variants_digest = EXCLUDED.variants_digest, updated_at = EXCLUDED.updated_at
   `);
   let findings: ReferenceFinding[];
   try {
@@ -764,27 +817,52 @@ export async function findingsFromRecords(
   const reach = await reachOf(tx, targetId, scope, state, [...stored.keys, ...keys]);
   if ("everyPage" in reach) return null;
   const ids = [...reach.pages];
-  // A chunk of pages at a time, keeping their issues and, per instance they
-  // read, which of them read it (third review of #1926: asked again only
-  // for instances whose place may be shared, which took a second scan of
-  // every checked page). One page id per instance until a second reads it.
+  // A chunk of pages at a time, keeping their issues and, per instance a
+  // stored issue's content place names, which of them read it (third review
+  // of #1926): only those instances' places may be asked for their readers,
+  // so the map stays as small as the site's issues, whatever the checked
+  // pages read (a pending header module reaches every page). An instance
+  // only a checked page's own issue names is asked for by a second scan of
+  // the checked pages, for those instances alone.
+  let named: Set<string>;
+  try {
+    named = await issueInstances(tx, targetId);
+  } catch (e) {
+    if (e instanceof RecordsUnreadable) return null;
+    throw e;
+  }
   const overrides = new Map<string, CheckedPage | null>(ids.map((id) => [id, null]));
   const instanceReaders = new Map<string, string | Set<string>>();
+  const noteReaders = (
+    into: Map<string, string | Set<string>>,
+    wanted: ReadonlySet<string>,
+    r: { readonly pageId: string; readonly keys: readonly string[] },
+  ): void => {
+    for (const k of r.keys) {
+      if (!k.startsWith("instance:")) continue;
+      const id = k.slice("instance:".length);
+      if (!wanted.has(id)) continue;
+      const was = into.get(id);
+      if (was === undefined) into.set(id, r.pageId);
+      else if (typeof was === "string") {
+        if (was !== r.pageId) into.set(id, new Set([was, r.pageId]));
+      } else was.add(r.pageId);
+    }
+  };
   for (let at = 0; at < ids.length; at += REFERENCE_CHUNK_PAGES) {
     for (const r of await scanPages(tx, scope, ids.slice(at, at + REFERENCE_CHUNK_PAGES))) {
       overrides.set(r.pageId, { issues: r.issues });
-      for (const k of r.keys) {
-        if (!k.startsWith("instance:")) continue;
-        const id = k.slice("instance:".length);
-        const was = instanceReaders.get(id);
-        if (was === undefined) instanceReaders.set(id, r.pageId);
-        else if (typeof was === "string") {
-          if (was !== r.pageId) instanceReaders.set(id, new Set([was, r.pageId]));
-        } else was.add(r.pageId);
-      }
+      noteReaders(instanceReaders, named, r);
     }
   }
   const amongChecked: ReadersAmongChecked = async (wanted) => {
+    const late = new Set(wanted.filter((id) => !named.has(id)));
+    if (late.size > 0) {
+      for (let at = 0; at < ids.length; at += REFERENCE_CHUNK_PAGES) {
+        for (const r of await scanPages(tx, scope, ids.slice(at, at + REFERENCE_CHUNK_PAGES)))
+          noteReaders(instanceReaders, late, r);
+      }
+    }
     const out = new Map<string, Set<string>>();
     for (const id of wanted) {
       const readers = instanceReaders.get(id);

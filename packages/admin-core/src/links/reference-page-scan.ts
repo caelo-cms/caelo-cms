@@ -193,8 +193,9 @@ export interface ReferenceScope {
     /**
      * Third review of #1926 — the pages whose path the branch recomposes
      * (its pending page rows, what lies below a pending rename or move,
-     * what a pending URL plugin row names): with the changed pages, the
-     * only faces a branch's check compares with the records.
+     * what a pending URL plugin row names) and the pages its other pending
+     * plugin rows name: with the changed pages, the only faces a branch's
+     * check compares with the records.
      */
     readonly drift: ReadonlySet<string>;
   } | null;
@@ -263,6 +264,14 @@ export async function loadBranchReferenceScope(
 ): Promise<ReferenceScope> {
   const drift = new Set<string>();
   const lookup = await loadLinkTargetLookup(tx, branchId, [], opts.importTargets, { drift });
+  // Third review of #1926 — the pages a pending plugin row names (a
+  // language version's row, its status): their faces are compared, not
+  // every page's.
+  for (const r of (await tx.execute(sql`
+    SELECT DISTINCT page_id::text AS page_id FROM draft_pending_entities
+    WHERE chat_branch_id = ${branchId}::uuid AND entity_kind = 'pluginRow' AND page_id IS NOT NULL
+  `)) as unknown as { page_id: string }[])
+    drift.add(r.page_id);
   const pageVariants =
     lookup.targets.pages.length > 0 && hasLinkResolveContributors()
       ? await resolveLinkVariants(

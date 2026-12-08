@@ -14,10 +14,12 @@
  * Third review of #1926 — what the digest leaves out, and why:
  * - The other workspace packages (`query-api`, `plugin-host`,
  *   `plugin-sdk`, `plugin-sandbox`, …) are opaque: they carry the
- *   database plumbing and the plugin runtime, and what plugins contribute
- *   to the findings is in the fingerprint's `plugins` part (each active
- *   plugin's version and the digest of what it declares). Following them
- *   would make every change there a new fingerprint.
+ *   database plumbing and the plugin runtime. What plugins contribute to
+ *   the findings is held elsewhere: the fingerprint's `plugins` part (each
+ *   reference plugin's id, slug and version), the digest of the values
+ *   their link locations hold (`plugin_digest`) and of the languages and
+ *   groups the link-resolve answers give (`variants_digest`). Following
+ *   them would make every change there a new fingerprint.
  * - Workspace package versions and `CAELO_VERSION`: `scripts/release.ts`
  *   stamps them on the tag commit, where this test runs again (the
  *   release workflow's fallback `bun run test`). The release is its own

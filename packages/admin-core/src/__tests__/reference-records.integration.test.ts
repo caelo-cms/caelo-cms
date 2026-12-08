@@ -576,6 +576,36 @@ describe("#1926 — the reference check of a chat branch", () => {
     expect(issues.some((i) => i.pageIds.includes(ids.lonely as string))).toBe(true);
   }, 300_000);
 
+  // Third review of #1926 — a branch compares the faces of its changed
+  // pages and its drift only: a move recomposes the paths of the pages
+  // below the moved one, which the branch has no change of.
+  it("a parent moved on the branch: a literal link to the path the page below it takes resolves (third review of #1926)", async () => {
+    const parent = await site.page("moving-parent");
+    const child = await site.page("moving-child", { parentPageId: parent });
+    const [row] = (await site.sql(
+      (tx) => tx`SELECT current_path FROM pages WHERE id = ${child}::uuid`,
+    )) as { current_path: string }[];
+    if (row === undefined) throw new Error("the child page has no path");
+    const moved = row.current_path.replace(`${PFX}-moving-parent`, `${PFX}-moved-away`);
+    expect(moved).not.toBe(row.current_path);
+    // On the main line the path names no page: the literal link is broken.
+    const linker = await site.page("moving-linker");
+    await literalBody(linker, moved);
+    await check();
+    // The literal link's own issue (the site's menu has others on every page).
+    const broken = (issues: ReferenceIssue[]) =>
+      issues.some(
+        (i) =>
+          i.problem === "broken-literal" &&
+          i.pageIds.includes(linker) &&
+          (i.target ?? "").includes(moved),
+      );
+    expect(broken(await expectBranchEqualsWhole())).toBe(true);
+    // The branch moves the parent: the child answers the path now.
+    await site.run("pages.update", { pageId: parent, slug: `${PFX}-moved-away` }, ai);
+    expect(broken(await expectBranchEqualsWhole())).toBe(false);
+  }, 300_000);
+
   it("links.publish_notice on the branch names what the whole branch names", async () => {
     const r = await site.run<{ notice: unknown }>(
       "links.publish_notice",

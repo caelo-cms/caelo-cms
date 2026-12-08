@@ -68,6 +68,9 @@ CREATE TABLE IF NOT EXISTS stage_reference_state (
   path_digest       text NOT NULL CHECK (char_length(path_digest) BETWEEN 1 AND 100),
   host_digest       text NOT NULL CHECK (char_length(host_digest) BETWEEN 1 AND 100),
   plugin_digest     text NOT NULL CHECK (char_length(plugin_digest) BETWEEN 1 AND 100),
+  -- The languages and groups the link-resolve plugins gave the pages: when
+  -- they moved, every page's face is compared with its record.
+  variants_digest   text NOT NULL CHECK (char_length(variants_digest) BETWEEN 1 AND 100),
   updated_at        timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
