@@ -300,6 +300,29 @@ describe("the staged page store's chrome parts (S3, #1876)", () => {
     await expectAddsUp();
   });
 
+  it("a Stage reading its own page finds a part the store holds and it did not write", async () => {
+    // Page 1 gets a breadcrumb no other page shows.
+    const crumbed = { before: [HDR, CRUMB], after: [FTR2] };
+    await stage({ pages: [kept(1, "own-1-b", crumbed)], parts: [CRUMB], built: [1, 2] });
+    await expectAddsUp();
+    // A Stage gives page 2 the same breadcrumb (held: it writes no part)
+    // and reads page 2 by id, as a handler's `needs` or a group does.
+    const runId = await stage({
+      pages: [kept(2, "own-2-new", crumbed)],
+      parts: [],
+      built: [1, 2],
+      commit: false,
+    });
+    const got = await run<{ pages: { chrome: Refs }[]; parts: { hash: string }[] }>(
+      "content_feed.read",
+      { pageIds: [PAGE(2)], pluginIds: [], runId },
+    );
+    expect(got.pages[0]?.chrome).toEqual(crumbed);
+    expect(got.parts.map((p) => p.hash).sort()).toEqual([CRUMB, FTR2, HDR].sort());
+    await run("content_feed.discard_run", { runId });
+    await expectAddsUp();
+  });
+
   it("check_store finds a miscount, and rebuild_store empties the store for the next Stage", async () => {
     await sqlSystem((tx) => tx`UPDATE stage_chrome_parts SET refs = refs + 1 WHERE hash = ${HDR}`);
     expect(

@@ -449,11 +449,19 @@ async function readChromeParts(
   const found = new Set(rows.map((r) => r.hash));
   const rest = hashes.filter((h) => !found.has(h));
   if (rest.length > 0 && runId !== null) {
+    // The Stage's own rows name parts the committed rows read above did
+    // not: the store's (held, so the Stage did not write them), or its own.
     const own = (await tx.execute(sql`
+      SELECT s.hash, s.output, s.audit
+      FROM stage_chrome_parts p JOIN stage_chrome_part_sets s ON s.run_id = p.run_id AND s.hash = p.hash
+      WHERE p.hash = ANY(${textArray(rest)})
+      UNION ALL
       SELECT hash, output, audit FROM stage_chrome_part_sets
       WHERE run_id = ${runId}::uuid AND hash = ANY(${textArray(rest)})
+        AND (SELECT 1 FROM stage_chrome_parts p WHERE p.hash = stage_chrome_part_sets.hash LIMIT 1) IS NULL
     `)) as unknown as ChromePartRow[];
     for (const r of own) {
+      if (found.has(r.hash)) continue;
       rows.push(r);
       found.add(r.hash);
     }
