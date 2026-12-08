@@ -72,7 +72,11 @@ import { pluginListSourcesRegistry } from "./list-sources.js";
 import type { DeclaredSourceUse } from "./page-data/declarations.js";
 import { pageDataUses } from "./page-data/registry.js";
 import { type PublicUrlContext, type PublicUrlPage, resolvePublicPageUrls } from "./public-urls.js";
-import { type ListOverlayUnitReads, listOverlayUnitReads } from "./render-own-rows.js";
+import {
+  addressKeysOf,
+  type ListOverlayUnitReads,
+  listOverlayUnitReads,
+} from "./render-own-rows.js";
 import type { PluginPageRead, PluginRenderReads } from "./render-reads.js";
 import { type ResolvedShareImages, resolveShareImages } from "./share-images.js";
 import {
@@ -173,6 +177,12 @@ export interface BuildPluginServices {
    * (render-own-rows.ts `listOverlayUnitReads`).
    */
   listOverlayUnitReads(): Promise<ListOverlayUnitReads[]>;
+  /**
+   * #1880 — per page, what composing its address reads of the URL plugins'
+   * own rows (render-own-rows.ts `addressKeysOf`): a page that shows
+   * another page's public URL (structured data naming it) records them.
+   */
+  addressKeysOf(pageIds: string[]): Promise<Record<string, string[]>>;
   /** #1843 — whether any active plugin subscribes to the staged pages (else the build reads none). */
   hasFeedSubscribers(): Promise<boolean>;
   /** #1843 — which offered pages the build must read: the store lacks them, or a plugin needs them. */
@@ -237,6 +247,8 @@ function localServices(base: RenderScope, reads?: PluginRenderReads): BuildPlugi
     collectBuildAssets: () => collectBuildAssets(base),
     resolveAgentFiles: () => resolveAgentFiles(),
     pluginPageReads: async (pageIds) => reads?.takePages(pageIds) ?? {},
+    addressKeysOf: async (pageIds) =>
+      Object.fromEntries(pageIds.map((id) => [id, addressKeysOf(id)])),
     listOverlayUnitReads: async () =>
       listResolveContributors().flatMap((lp) => {
         const r = listOverlayUnitReads(lp);
@@ -316,6 +328,7 @@ export const BUILD_PLUGIN_METHODS = [
   "resolveAgentFiles",
   "pluginPageReads",
   "listOverlayUnitReads",
+  "addressKeysOf",
   "hasFeedSubscribers",
   "feedStageNeeds",
   "feedStageDeliver",

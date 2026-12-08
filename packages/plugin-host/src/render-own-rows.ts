@@ -230,9 +230,10 @@ export async function renderOwnRowsFor(
       decls.some((v) => {
         const x = r[v.column];
         if (typeof x !== "string" && typeof x !== "number" && typeof x !== "boolean") return false;
+        const kind = plugin.definition.tables?.[table]?.columns?.[v.column];
         return v.prefix !== undefined
           ? String(x).startsWith(v.prefix)
-          : (v.equals ?? []).some((e) => String(e) === String(x));
+          : (v.equals ?? []).some((e) => renderKeyText(kind, e) === renderKeyText(kind, x));
       });
     const cacheKey = `scan:${table}:${JSON.stringify(decls)}`;
     let rows = pass?.whole.get(cacheKey);
@@ -422,7 +423,7 @@ export async function renderOwnRowsFor(
  * it, and any of them deleted or moved (a page that shows another page's
  * public URL depends on them; its host is no part of that page's face).
  */
-function addressKeysOf(id: string): ReadKey[] {
+export function addressKeysOf(id: string): ReadKey[] {
   const out: ReadKey[] = [];
   for (const lp of loadedPlugins.all()) {
     const spec = lp.definition.renderOwnRows?.urlAnnotations;
