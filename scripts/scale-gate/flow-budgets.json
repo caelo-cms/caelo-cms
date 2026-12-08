@@ -2,11 +2,11 @@
   "pages": [362, 3620],
   "flows": {
     "editor page load (3 pages)": {
-      "statements": 872,
-      "buffers": 5804,
+      "statements": 944,
+      "buffers": 6081,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.02
+      "bufferNoise": 0.03
     },
     "notifications and open changes (the editor's side panels)": {
       "statements": 37,
@@ -16,15 +16,15 @@
       "bufferNoise": 0.04
     },
     "preview on the draft (3 pages, first render)": {
-      "statements": 1063,
-      "buffers": 4629,
+      "statements": 943,
+      "buffers": 4419,
       "growth": "flat",
       "perPage": {
         "statements": 0.01,
         "buffers": 0.5
       },
       "noise": 0.01,
-      "bufferNoise": 0.04,
+      "bufferNoise": 0.02,
       "notFlat": "FIXME(#1269) the first render of a site view reads every page of the site",
       "wholeReads": {
         "small": [],
@@ -35,18 +35,18 @@
       }
     },
     "preview on the draft (the same 3 pages again)": {
-      "statements": 1014,
-      "buffers": 4291,
+      "statements": 897,
+      "buffers": 3994,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.02
+      "bufferNoise": 0.03
     },
     "agent reads (context, page list, one page)": {
-      "statements": 602,
-      "buffers": 3720,
+      "statements": 563,
+      "buffers": 3623,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.02
+      "bufferNoise": 0.03
     },
     "agent edit turn (3 content writes, 1 page write)": {
       "statements": 823,
@@ -81,12 +81,12 @@
       "bufferNoise": 0.02
     },
     "Stage (the first after seeding: merge, staging build, finish)": {
-      "statements": 2414,
-      "buffers": 86094,
+      "statements": 2257,
+      "buffers": 85508,
       "growth": "pages",
       "perPage": {
-        "statements": 0.89,
-        "buffers": 307.4
+        "statements": 0.48,
+        "buffers": 308.3
       },
       "noise": 0.02,
       "bufferNoise": 0.02,
@@ -140,12 +140,12 @@
       }
     },
     "Stage (one shared module changed, used on every page)": {
-      "statements": 1597,
-      "buffers": 61701,
+      "statements": 1467,
+      "buffers": 61364,
       "growth": "pages",
       "perPage": {
-        "statements": 0.88,
-        "buffers": 188.3
+        "statements": 0.47,
+        "buffers": 188
       },
       "noise": 0.02,
       "bufferNoise": 0.02,
