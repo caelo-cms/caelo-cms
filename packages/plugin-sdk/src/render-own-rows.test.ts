@@ -92,6 +92,29 @@ describe("#1880 — render point declarations", () => {
     ).not.toThrow();
   });
 
+  it("refuses a distinct read whose filter no index can drive", () => {
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: {
+          contributions: {
+            distinct: [{ table: "page_variants", column: "locale_code", where: { status: "x" } }],
+          },
+        },
+      }),
+    ).toThrow("none of which leads an index of it");
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: {
+          contributions: {
+            distinct: [{ table: "page_variants", column: "locale_code", where: { group_id: "g" } }],
+          },
+        },
+      }),
+    ).not.toThrow();
+  });
+
   it("refuses a byKey column in no index of its table", () => {
     expect(() =>
       manifestFromDefinition({

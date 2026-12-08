@@ -219,7 +219,9 @@ export async function renderReadChangeKeys(
     if (rows.length < ids.length) out.add(readKey.pluginReaders(pid, t.table));
     for (const row of rows) {
       for (const k of t.keys) {
-        const value = row[k.column];
+        // A null key is the value a read named as null (the gate notes
+        // `String(null)`), so its readers follow the row too.
+        const value = row[k.column] ?? "null";
         if (typeof value !== "string") continue;
         for (const key of keysOfValue(pid, t.table, k, value)) out.add(key);
       }

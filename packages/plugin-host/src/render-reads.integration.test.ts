@@ -436,6 +436,21 @@ describe("#1880 — a declared render point", () => {
     );
     // A column no point reads: nothing.
     expect(await keys({ op: "update", changedColumns: ["note"] })).toEqual([]);
+    // A row whose key is null: the readers of that null (a read noted `=null`).
+    const [ungrouped] = await asPlugin(
+      (tx) => tx`INSERT INTO ${tx(SCHEMA)}.versions (page_id, group_id, lang, note)
+                 VALUES (${page.c}::uuid, NULL, 'it', '') RETURNING id::text AS id`,
+    );
+    try {
+      expect(await keys({ rowId: (ungrouped as { id: string }).id })).toContain(
+        readKey.pluginRow(pid, "versions", "group_id", "null"),
+      );
+    } finally {
+      await asPlugin(
+        (tx) =>
+          tx`DELETE FROM ${tx(SCHEMA)}.versions WHERE id = ${(ungrouped as { id: string }).id}::uuid`,
+      );
+    }
     // A soft delete (the host's visibility columns alone): the row's keys.
     expect(
       await keys({

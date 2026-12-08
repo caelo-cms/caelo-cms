@@ -609,7 +609,19 @@ export function checkRenderOwnRows(
     for (const [j, t] of (spec.tables ?? []).entries()) column(t, "id", at("tables", j));
     for (const [j, d] of (spec.distinct ?? []).entries()) {
       column(d.table, d.column, at("distinct", j));
-      for (const c of Object.keys(d.where ?? {})) column(d.table, c, at("distinct", j, "where"));
+      const where = Object.keys(d.where ?? {});
+      for (const c of where) column(d.table, c, at("distinct", j, "where"));
+      // A filtered distinct read is driven by an index one of its filter
+      // columns leads (the storage handle holds it to that).
+      if (
+        where.length > 0 &&
+        own[d.table] !== undefined &&
+        !where.some((c) => c === "id" || (indexes[d.table] ?? []).some((cols) => cols[0] === c))
+      )
+        issueAt(
+          at("distinct", j, "where"),
+          `renderOwnRows reads the values of "${d.table}.${d.column}" where ${where.join(", ")}, none of which leads an index of it — add tables.${d.table}.indexes: [["${where[0]}"]]`,
+        );
     }
     for (const [j, b] of (spec.byKey ?? []).entries()) {
       column(b.table, b.column, at("byKey", j));

@@ -40,7 +40,13 @@ import { BULK_READ_PAGE } from "./bulk-storage.js";
 import { jsonWireBytes, PLUGIN_CALL_ARGS_BYTES } from "./call-wire-budget.js";
 import { hostAdminQueryFor } from "./capabilities.js";
 import { readAllWithin } from "./content-feed/reader.js";
-import { hostInfra, type LoadedPlugin, type RenderScope, renderInvocation } from "./dispatch.js";
+import {
+  hostInfra,
+  type LoadedPlugin,
+  loadedPlugins,
+  type RenderScope,
+  renderInvocation,
+} from "./dispatch.js";
 import { type RenderGate, renderGate, withRenderGate } from "./render-gate.js";
 import { type ByValue, passRows } from "./render-pass.js";
 
@@ -357,12 +363,18 @@ export async function renderOwnRowsFor(
     const pages = renderCorePages(c);
     if (reach === undefined || pages === undefined) continue;
     if (pages === "site") for (const k of reach.site ?? []) forEvery(k);
-    if (pages === "item" && reach.pages)
-      for (const id of itemIds) for (const k of reach.pages(id)) forItem(id, k);
-    if (pages === "group" && reach.pages)
+    // A page another page's URL is read of: its face, and for public URLs
+    // what composing its address reads of the URL plugins' own rows (its host
+    // is no part of its face).
+    const pageKeys = (m: string) => [
+      ...(reach.pages?.(m) ?? []),
+      ...(c.operation === "pages.resolve_public_urls" ? addressKeysOf(m) : []),
+    ];
+    if (pages === "item") for (const id of itemIds) for (const k of pageKeys(id)) forItem(id, k);
+    if (pages === "group")
       for (const id of itemIds)
         for (const g of groupsOf.get(id) ?? [])
-          for (const m of membersOf.get(g) ?? []) for (const k of reach.pages(m)) forItem(id, k);
+          for (const m of membersOf.get(g) ?? []) for (const k of pageKeys(m)) forItem(id, k);
   }
 
   // The rows keyed to the items or their languages travel with the call
@@ -401,6 +413,23 @@ export async function renderOwnRowsFor(
     keysOf: (id) => [...new Set([...(itemKeys.get(id) ?? []), ...gate.noted])].sort(),
     gate,
   };
+}
+
+/**
+ * What composing page `id`'s address reads of the URL-annotating plugins'
+ * own rows: the rows their `renderOwnRows.urlAnnotations.byItem` keys to
+ * it, and any of them deleted or moved (a page that shows another page's
+ * public URL depends on them; its host is no part of that page's face).
+ */
+function addressKeysOf(id: string): ReadKey[] {
+  const out: ReadKey[] = [];
+  for (const lp of loadedPlugins.all()) {
+    for (const b of lp.definition.renderOwnRows?.urlAnnotations?.byItem ?? []) {
+      out.push(readKey.pluginRow(lp.pluginId, b.table, b.key, id));
+      out.push(readKey.pluginReaders(lp.pluginId, b.table));
+    }
+  }
+  return out;
 }
 
 /** One render call, prepared: its invocation, what it carries, and how its reads are kept. */
