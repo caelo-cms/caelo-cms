@@ -262,7 +262,7 @@ COPY --from=deno /deno /usr/local/bin/deno
 # packages/provisioning/Dockerfile.ops, scripts/admin-ops-images.test.ts).
 # The snapshot's Release files expire, hence Check-Valid-Until: no; the
 # archive signature is still checked.
-ARG DEBIAN_SNAPSHOT=20261204T081500Z
+ARG DEBIAN_SNAPSHOT=20261208T175404Z
 RUN printf '%s\n' \
       'Types: deb' \
       "URIs: http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}" \
