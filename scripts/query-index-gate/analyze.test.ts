@@ -313,6 +313,64 @@ describe("query index gate analyzer (#1293)", () => {
     expect(v.stale).toEqual([{ table: "public.gone", reason: "test" }]);
   });
 
+  it("#1966: one entry covers a query in both plan shapes, and stays in use in either", () => {
+    // media.list's search as two shard splits planned it: a walk of the
+    // recent index (its partial predicate leaves `deleted_at IS NULL` out of
+    // the Filter) and a bitmap read of a partial live-row index (whose
+    // Recheck Cond the finding keeps).
+    const plan = (shape: string[]) =>
+      [
+        "@@caelo/media.list@@ LOG:  plan:",
+        "\tQuery Text: SELECT id FROM media_assets WHERE deleted_at IS NULL AND (alt ILIKE $1 OR original_name ILIKE $2) ORDER BY created_at DESC, id LIMIT $3",
+        "\tLimit",
+        ...shape,
+        "@@END",
+        "",
+      ].join("\n");
+    const search =
+      "((media_assets.alt ~~* '%deadbeef%'::text) OR (media_assets.original_name ~~* '%deadbeef%'::text))";
+    const walk = plan([
+      "\t  ->  Index Scan using media_assets_recent_idx on public.media_assets",
+      `\t        Filter: ${search}`,
+    ]);
+    const bitmap = plan([
+      "\t  ->  Sort",
+      "\t        ->  Bitmap Heap Scan on public.media_assets",
+      "\t              Recheck Cond: (media_assets.deleted_at IS NULL)",
+      `\t              Filter: ${search}`,
+      "\t              ->  Bitmap Index Scan on media_assets_sha256_live_unique",
+    ]);
+    const catalog = {
+      policies: new Map(),
+      leadingColumns: new Map([["public.media_assets", ["created_at", "id", "sha256"]]]),
+    };
+    const walked = distinctFindings(parsePlanLog(walk), catalog);
+    const read = distinctFindings(parsePlanLog(bitmap), catalog);
+    expect(walked.map((f) => [f.scan, f.filter])).toEqual([
+      ["index", "((alt ~~* ?) OR (original_name ~~* ?))"],
+    ]);
+    expect(read.map((f) => [f.scan, f.filter])).toEqual([
+      ["bitmap", "(deleted_at IS NULL) AND ((alt ~~* ?) OR (original_name ~~* ?))"],
+    ]);
+    // Without an entry the bitmap read fails the gate and the walk is advisory.
+    expect(evaluate(read, []).violations).toHaveLength(1);
+    expect(evaluate(walked, []).advisory).toHaveLength(1);
+    const entry = ALLOWED.find((r) => r.table === "public.media_assets" && r.op === "media.list");
+    expect(entry).toBeDefined();
+    for (const findings of [walked, read, [...walked, ...read]]) {
+      const v = evaluate(findings, [entry as (typeof ALLOWED)[number]]);
+      expect({ violations: v.violations, advisory: v.advisory, stale: v.stale }).toEqual({
+        violations: [],
+        advisory: [],
+        stale: [],
+      });
+      expect(v.allowed).toBe(findings.length);
+    }
+    // Another filter of the same op is not covered.
+    const other = read.map((f) => ({ ...f, filter: "(deleted_at IS NULL) AND ((slug ~~* ?))" }));
+    expect(evaluate(other, [entry as (typeof ALLOWED)[number]]).violations).toHaveLength(1);
+  });
+
   it("drops the relation's RLS policy terms, also OR-ed permissive ones", () => {
     const quals = parseCatalogTsv(
       [

@@ -72,7 +72,13 @@ O(n) per call — and O(n²) per Stage when it runs once per page.
    (`indexes.sql`).
 5. **Verdict.** Every Seq Scan finding must match an `ALLOWED` entry of
    `allowlist.ts`, and every entry must match at least one finding —
-   a stale entry fails too. The job summary and the `query-index-gate`
+   a stale entry fails too. An entry's filter is compared without its
+   live-row and branch terms, and an advisory walk it matches keeps it in
+   use: the same query can plan as a walk of a partial live-row index
+   (whose predicate the Filter leaves out) in one shard split and as a
+   bitmap read of it (whose Recheck Cond the finding keeps) in another,
+   depending on the statistics the shard's earlier files left (#1966: the
+   media library's search). The job summary and the `query-index-gate`
    artifact (`findings.json`) carry the details, each shard's
    `query-index-gate-shard-<i>` artifact its `seq.log`.
 
