@@ -118,8 +118,9 @@ jobs:
     # The suite runs file by file against one database (the per-file reset
     # of scripts/test-preload.ts), so one job cannot run it in parallel: it
     # had grown to 23 min. Four jobs, each with its own Postgres, run a
-    # quarter of the files each (`coverage:check --shard`, split by file
-    # size); `check` unites their coverage and gates it.
+    # quarter of the files each (`coverage:check --shard`, split by the
+    # files' measured run time, scripts/test-timings.json); `check` unites
+    # their coverage and gates it.
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -572,7 +573,7 @@ jobs:
     # summed), the plan log adds about 13 %, and GitHub's runners differ by
     # up to 1.5x in speed (one unchanged tier took 26 min, then 38.5 min,
     # on 2026-12-04). Each shard runs the files `shard-files.ts` gives it
-    # (the test job's split by file size) on its own database. The server's
+    # (the test job's split by measured run time) on its own database. The server's
     # log goes through a FIFO into the stream filter — the raw log of a
     # shard is about a gigabyte and never touches disk or `docker logs`.
     strategy:
@@ -662,7 +663,7 @@ jobs:
       - name: Install Playwright chromium
         # The layout check's integration test renders the staged homepage in
         # the bundled Chromium (#1906); the gate checks the audit's reads.
-        # Every shard: the split by file size may move that file.
+        # Every shard: the split by measured run time may move that file.
         uses: ./.github/actions/playwright-chromium
 
       - name: This shard's integration files
