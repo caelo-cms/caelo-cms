@@ -263,6 +263,36 @@ describe("#1880 — render point declarations", () => {
     ).toThrow("byLanguage is read for contentVariants only");
   });
 
+  it("reads byLanguage by a column that can hold a language code only", () => {
+    const variants = {
+      ...base,
+      tables: {
+        ...tables,
+        chrome: {
+          description: "Header texts per language.",
+          columns: { locale_code: "string", locale_no: "int", locale_id: "uuid", text: "text" },
+          direction: { adminOnly: { draft: true } },
+          indexes: [["locale_code"], ["locale_no"], ["locale_id"]],
+        },
+      },
+      contributionsOperation: undefined,
+      contributes: undefined,
+      operations: { variants: async () => ({}) },
+      contentVariantsOperation: "variants",
+    };
+    const declare = (column: string) =>
+      manifestFromDefinition({
+        ...variants,
+        renderOwnRows: { contentVariants: { byLanguage: [{ table: "chrome", column }] } },
+      } as never);
+    expect(declare("locale_code").renderOwnRows?.contentVariants?.byLanguage).toHaveLength(1);
+    // "de" is no integer or uuid: the read would fail at every render.
+    expect(() => declare("locale_no")).toThrow(
+      "language in locale_no, a int column: a language is a code such as",
+    );
+    expect(() => declare("locale_id")).toThrow("a uuid column: a language is a code");
+  });
+
   it("refuses an undeclared table or column", () => {
     expect(() =>
       manifestFromDefinition({

@@ -984,6 +984,19 @@ export function checkRenderOwnRows(
           at("byLanguage", j),
           `renderOwnRows.${point}: byLanguage is read for contentVariants only, the point Caelo asks with each page's language — key the rows to the page (byItem) or read the table whole (tables) here`,
         );
+      // The rows are read by the pages' language codes ("de", "pt-BR"): a
+      // number, boolean or uuid column could not hold one (the read would
+      // fail at every render). A kind no key takes is refused above.
+      const langKind = renderColumnKind(own[b.table], b.column);
+      if (
+        typeof langKind === "string" &&
+        RENDER_KEY_KINDS.test(langKind) &&
+        !/^(string|text|enum:.+)$/.test(langKind)
+      )
+        issueAt(
+          at("byLanguage", j),
+          `renderOwnRows reads "${b.table}" by the page's language in ${b.column}, a ${langKind} column: a language is a code such as "de" — key the rows by a string, text or enum column`,
+        );
     }
     // A fixed key is read by its column's index, unless the table is read
     // whole or scanned for a key prefix anyway (then it is answered from those rows).

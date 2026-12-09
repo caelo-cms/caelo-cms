@@ -26,6 +26,7 @@ import {
   BULK_KEYS_MAX,
   type ContentFeedRow,
   type PluginInvocation,
+  type PluginTableDecl,
   RENDER_OWN_ROWS_BYTES,
   RENDER_OWN_ROWS_POINTS,
   type RenderOwnRows,
@@ -62,6 +63,23 @@ import {
   withRenderGate,
 } from "./render-gate.js";
 import { type ByValue, passRows } from "./render-pass.js";
+import { storageColumnType } from "./tables/definition.js";
+
+/**
+ * The kinds `renderRowsQuery` compares a table's columns by: as the table is
+ * stored (`storageColumnType`: a form's answers are jsonb, a list an array),
+ * the host's `id` a uuid and `created_at` a timestamp.
+ *
+ * @param decl the table's declaration (none: only the host's columns).
+ */
+export function renderColumnKinds(decl: PluginTableDecl | undefined): Record<string, string> {
+  const kinds: Record<string, string> = Object.create(null);
+  for (const [column, spec] of Object.entries(decl?.columns ?? {}))
+    kinds[column] = storageColumnType(spec);
+  kinds.id = "uuid";
+  kinds.created_at = "timestamp";
+  return kinds;
+}
 
 /** A declared render call's arguments, what each item read, and its gate. */
 export interface DeclaredRenderCall {
@@ -487,14 +505,8 @@ export async function renderOwnRowsFor(
   // The columns' kinds of the tables that travel: renderRowsQuery compares a
   // filter as the storage query does by the column's kind.
   const ownRowsKinds: Record<string, Record<string, string>> = Object.create(null);
-  for (const table of Object.keys(ownRows)) {
-    const kinds: Record<string, string> = Object.create(null);
-    for (const [column, spec] of Object.entries(plugin.definition.tables?.[table]?.columns ?? {}))
-      kinds[column] = typeof spec === "string" ? spec : "list";
-    kinds.id = "uuid";
-    kinds.created_at = "timestamp";
-    ownRowsKinds[table] = kinds;
-  }
+  for (const table of Object.keys(ownRows))
+    ownRowsKinds[table] = renderColumnKinds(plugin.definition.tables?.[table]);
   return {
     args: {
       ownRows,
