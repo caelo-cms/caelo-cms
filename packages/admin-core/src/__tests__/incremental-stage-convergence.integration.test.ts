@@ -185,7 +185,6 @@ describe("fourth review of #1883 — a stopped build of a large site converges",
     if (done === null) {
       const end = await hop(null);
       if (!("runId" in end)) throw new Error("the run that ends the build stopped");
-      done = end;
     }
     // Nothing changed since: no never-published page is a clock page. The
     // idle Stage keeps every page the build wrote, so its comparison with a

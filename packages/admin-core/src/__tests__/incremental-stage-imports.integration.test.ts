@@ -258,5 +258,15 @@ describe("#1959 — an import whose stamping run failed reaches its pages with t
     expect(await stampOf(importId)).toBe(next.runId);
     expect(next.plan.kind).toBe("incremental");
     expect(talk("talk1")).toContain("Imported Ivo");
+    // A failure reported for that run after it succeeded (its finish
+    // committed, its answer lost) changes neither the run nor the stamp it
+    // shipped the import with.
+    await site.run(
+      "deploy.fail_run",
+      { runId: next.runId, message: "the finish's answer was lost", phaseTimings: [] },
+      ORACLE_SYS,
+    );
+    expect((await lastRun()).status).toBe("succeeded");
+    expect(await stampOf(importId)).toBe(next.runId);
   }, 600_000);
 });
