@@ -1,5 +1,5 @@
 {
-  "version": "0.0.0",
+  "version": "0.12.29",
   "tools": [
     {
       "name": "read_content",
@@ -737,7 +737,7 @@
     },
     {
       "name": "list_content_instances",
-      "description": "List content_instances — values filling module placeholders (TOON rows: id, module, kind, slug, displayName, purpose, placements, parents, pages), widest reach first; counts as this chat's draft sees them.\n- `purpose` = why a shared row exists: read it BEFORE minting (`create_content_instances`); reuse a row whose purpose + module fit.\n- `placements` = its own placements; `parents` = instances, module defaults (layout chrome) and shared lists that show it inside them.\n- `pages` = blast radius: every page it renders on, its own placements plus everything its parents render on (`+site` = also layout chrome or a shared list) -> check BEFORE `set_content_instance_values_many`; `get_content_instance` names them.\n- ORPHAN (safe to delete) = placements 0 AND parents 0.\nNarrow by `moduleId` / `slug` / `pageId` (instances used on that page).",
+      "description": "List content_instances — values filling module placeholders (TOON rows: id, module, kind, slug, displayName, purpose, placements, parents, pages); counts as this chat's draft sees them.\n- Named rows (slug / displayName / purpose: minted to be shared) come first, then the private rows each placement mints; follow `next cursor` for more.\n- `purpose` = why a shared row exists: read it BEFORE minting (`create_content_instances`); reuse a row whose purpose + module fit.\n- `placements` = its own placements; `parents` = instances, module defaults (layout chrome) and shared lists that show it inside them.\n- `pages` = blast radius: every page it renders on, its own placements plus everything its parents render on (`+site` = also layout chrome or a shared list; `≥100` = at least that many) -> check BEFORE `set_content_instance_values_many`; `get_content_instance` names them.\n- ORPHAN (safe to delete) = placements 0 AND parents 0.\nNarrow by `moduleId` / `slug` / `pageId` (instances used on that page).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -755,7 +755,7 @@
             "format": "uuid"
           },
           "filter": {
-            "description": "Case-insensitive substring over all columns.",
+            "description": "Substring of slug / displayName / purpose / module, or an instance id (or its first 8+ digits). A rename pending in this chat matches and sorts by its live name until the Stage.",
             "type": "string",
             "maxLength": 200
           },
@@ -763,14 +763,15 @@
             "description": "Default 50.",
             "type": "integer",
             "minimum": 1,
-            "maximum": 500
+            "maximum": 200
           },
-          "offset": {
-            "type": "integer",
-            "minimum": 0
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
           },
           "full": {
-            "description": "true = all rows, no truncation.",
+            "description": "true = 200 rows, no size cap.",
             "type": "boolean"
           }
         },
@@ -9018,6 +9019,12 @@
               "this_chat",
               "all_my_chats"
             ]
+          },
+          "rebuildAll": {
+            "description": "Build every page again, with the reason. Only when the operator asks for it or a Stage's answer says to; a Stage otherwise builds the pages its changes reach and keeps the rest.",
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 500
           }
         },
         "additionalProperties": false
@@ -9414,7 +9421,7 @@
     },
     {
       "name": "list_lists",
-      "description": "The site's SHARED lists (TOON rows): slug, type, role, entry count, purpose, binding module fields (module.field), placements, sample pages, vocabulary use, last edit. Entries -> `get_list`.\nCall BEFORE creating a list: 'add Careers to the menu' -> the header's list is here (usedBy = header module) -> patch it, never mint a second menu.\nMenus, nav, footer links, categories, tags = SHARED LISTS of a fitting type (menu, links, categories, tags, custom e.g. mega menu); no menu-specific tools. Shown by ONE module -> LOCAL (its `list` field); >1 place, site nav or a page vocabulary -> SHARED (`promote_local_list` converts). Local lists are not listed here -> `list_modules`.",
+      "description": "The site's SHARED lists (TOON rows): slug, type, role, entry count, purpose, binding module fields (module.field), placements, sample pages, vocabulary use with its tagged pages, last edit. Entries, and the tagged pages of a list no page type uses as a vocabulary -> `get_list`.\nCall BEFORE creating a list: 'add Careers to the menu' -> the header's list is here (usedBy = header module) -> patch it, never mint a second menu.\nMenus, nav, footer links, categories, tags = SHARED LISTS of a fitting type (menu, links, categories, tags, custom e.g. mega menu); no menu-specific tools. Shown by ONE module -> LOCAL (its `list` field); >1 place, site nav or a page vocabulary -> SHARED (`promote_local_list` converts). Local lists are not listed here -> `list_modules`.",
       "inputSchema": {
         "type": "object",
         "properties": {

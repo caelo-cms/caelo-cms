@@ -1,0 +1,9 @@
+{
+  "version": "0.12.29",
+  "security": false,
+  "advisories": [],
+  "acknowledgeContractMigrations": true,
+  "acknowledgeInfraNeutral": false,
+  "lastContractVersion": "0.12.29",
+  "ownerAction": "Before you install, approve each listed plugin's changes on Settings → Updates (otherwise that plugin stops on the live site), and rebuild any runtime-installed plugin built for the old plugin format."
+}
