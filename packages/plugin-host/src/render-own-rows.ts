@@ -484,21 +484,23 @@ export async function renderOwnRowsFor(
     brokeredDistinct,
     ...(opts.scope ? { scope: opts.scope } : {}),
   });
-  // The jsonb columns of the tables that travel: an equality on one compares
-  // JSON values in renderRowsQuery, as the storage query does.
-  const ownRowsJson: Record<string, string[]> = Object.create(null);
+  // The columns' kinds of the tables that travel: renderRowsQuery compares a
+  // filter as the storage query does by the column's kind.
+  const ownRowsKinds: Record<string, Record<string, string>> = Object.create(null);
   for (const table of Object.keys(ownRows)) {
-    const columns = Object.entries(plugin.definition.tables?.[table]?.columns ?? {})
-      .filter(([, kind]) => kind === "jsonb")
-      .map(([c]) => c);
-    if (columns.length > 0) ownRowsJson[table] = columns;
+    const kinds: Record<string, string> = Object.create(null);
+    for (const [column, spec] of Object.entries(plugin.definition.tables?.[table]?.columns ?? {}))
+      kinds[column] = typeof spec === "string" ? spec : "list";
+    kinds.id = "uuid";
+    kinds.created_at = "timestamp";
+    ownRowsKinds[table] = kinds;
   }
   return {
     args: {
       ownRows,
       distinct,
       ownRowsCover: cover,
-      ...(Object.keys(ownRowsJson).length > 0 ? { ownRowsJson } : {}),
+      ownRowsKinds,
     },
     keysOf: (id) =>
       itemKeys.has(id) ? [...new Set([...common, ...(itemKeys.get(id) ?? [])])].sort() : [],

@@ -333,10 +333,12 @@ export interface RenderOwnRows {
   readonly distinct: Readonly<Record<string, readonly (string | number | boolean | null)[]>>;
   readonly ownRowsCover?: Readonly<Record<string, readonly RenderRowsCover[]>>;
   /**
-   * Per table, its jsonb columns: an equality on one compares JSON values,
-   * as the storage query does (a filter's text is read as JSON).
+   * Per table, its columns' kinds (`tables.<table>.columns`, the host's `id`
+   * a uuid and `created_at` a timestamp): a filter compares a column as the
+   * storage query does by its kind (a uuid in any case, a text exactly, a
+   * jsonb column as JSON).
    */
-  readonly ownRowsJson?: Readonly<Record<string, readonly string[]>>;
+  readonly ownRowsKinds?: Readonly<Record<string, Readonly<Record<string, string>>>>;
 }
 
 /**
@@ -347,9 +349,17 @@ function coveredValues(
   covering: readonly RenderRowsCover[],
   column: string,
   values: readonly unknown[],
+  kind: string | undefined,
 ): boolean {
   const own = covering.filter((c) => !("all" in c) && c.column === column);
-  const keyed = anyColumnValue(own.flatMap((c) => ("values" in c ? c.values : [])));
+  const coverValues = own.flatMap((c) => ("values" in c ? c.values : []));
+  const keyed =
+    kind === undefined
+      ? anyColumnValue(coverValues)
+      : (
+          (keys: Set<string | null>) => (v: unknown) =>
+            keys.has(kindKey(kind, column, v, true))
+        )(new Set(coverValues.map((c) => kindKey(kind, column, c, false))));
   const prefixes = own.flatMap((c) => ("prefix" in c ? [c.prefix] : []));
   return values.every(
     (v) => keyed(v) || (typeof v === "string" && prefixes.some((p) => v.startsWith(p))),
@@ -623,19 +633,65 @@ function anyColumnValue(columnValues: readonly unknown[]): (filterValue: unknown
   };
 }
 
-/** A predicate for the rows a storage filter matches (equality, `anyOf`, `since`/`before`). */
+/**
+ * #1880 — a value of a column of `kind` as the storage query compares it,
+ * or null for SQL NULL: a uuid or reference in any case, an integer or a
+ * boolean by value, a timestamp by its instant, a jsonb value as JSON (a
+ * filter's text read as JSON, as the query binds it), anything else by its
+ * text, exactly.
+ *
+ * @param filter whether `value` is a filter's (read as the query binds it) or a row's
+ */
+function kindKey(kind: string, column: string, value: unknown, filter: boolean): string | null {
+  if (value === null || value === undefined) return null;
+  if (kind === "jsonb") {
+    if (!filter || typeof value !== "string") return canonicalJson(value);
+    try {
+      return canonicalJson(JSON.parse(value));
+    } catch {
+      throw new Error(
+        `list: ${JSON.stringify(value)} is no JSON value for the jsonb column "${column}"`,
+      );
+    }
+  }
+  if (kind === "uuid" || kind.startsWith("ref:")) return String(value).toLowerCase();
+  if (kind === "int" || kind === "bool") return renderKeyText(kind, value);
+  if (kind === "timestamp" || kind === "timestamp_nullable") {
+    const text = String(value);
+    return TIMESTAMP_TEXT.test(text) ? instantKey(text) : text;
+  }
+  if (typeof value === "object") return canonicalJson(value);
+  return String(value);
+}
+
+/**
+ * A predicate for the rows a storage filter matches (equality, `anyOf`,
+ * `since`/`before`). With the columns' kinds a column compares as the
+ * storage query compares it ({@link kindKey}); without, by the shape of the
+ * values ({@link sameValue}).
+ */
 function matcher(
   filter: Readonly<Record<string, unknown>>,
-  json: ReadonlySet<string> = new Set(),
+  kinds: Readonly<Record<string, string>> = {},
 ): (row: RenderRow) => boolean {
+  const kindOf = (col: string): string | undefined =>
+    Object.hasOwn(kinds, col) ? kinds[col] : undefined;
   const anyOf = Object.entries(anyOfLists(filter) ?? {}).map(([col, values]) => {
-    if (json.has(col))
+    const kind = kindOf(col);
+    if (kind === "jsonb")
       throw new Error(`list: anyOf cannot match the jsonb column "${col}", as the storage query`);
-    return [col, anyFilterValue(values)] as const;
+    if (kind === undefined) return [col, anyFilterValue(values)] as const;
+    const keys = new Set(values.map((v) => kindKey(kind, col, v, true)));
+    return [col, (c: unknown) => keys.has(kindKey(kind, col, c, false))] as const;
   });
   const equal = Object.entries(filter)
     .filter(([k]) => !RESERVED.has(k))
-    .map(([k, v]): [string, unknown] => [k, json.has(k) ? jsonbFilterValue(k, v) : v]);
+    .map(([k, v]) => {
+      const kind = kindOf(k);
+      if (kind === undefined) return (row: RenderRow) => sameValue(v, row[k]);
+      const key = kindKey(kind, k, v, true);
+      return (row: RenderRow) => kindKey(kind, k, row[k], false) === key;
+    });
   return (row) => {
     for (const [col, has] of anyOf) if (!has(row[col])) return false;
     // Strictly after, as the storage query reads it (`created_at > since`).
@@ -643,39 +699,9 @@ function matcher(
       return false;
     if (Object.hasOwn(filter, "before") && compareTimestamps(row.created_at, filter.before) >= 0)
       return false;
-    for (const [k, v] of equal) {
-      if (json.has(k) ? !sameJson(v, row[k]) : !sameValue(v, row[k])) return false;
-    }
+    for (const same of equal) if (!same(row)) return false;
     return true;
   };
-}
-
-/** Marks a jsonb filter value that is SQL NULL (`IS NULL`), not a JSON value. */
-const SQL_NULL = Symbol("sql null");
-
-/**
- * A filter value of a jsonb column as the storage query binds it: its text
- * read as JSON (`"1"` is the number 1, `'"1"'` the string "1"), any other
- * value as itself; null is `IS NULL`.
- */
-function jsonbFilterValue(column: string, value: unknown): unknown {
-  if (value === null || value === undefined) return SQL_NULL;
-  if (typeof value !== "string") return value;
-  try {
-    return JSON.parse(value);
-  } catch {
-    throw new Error(
-      `list: ${JSON.stringify(value)} is no JSON value for the jsonb column "${column}"`,
-    );
-  }
-}
-
-/** A jsonb column's value equals a filter's as jsonb equality compares them. */
-function sameJson(filter: unknown, column: unknown): boolean {
-  const columnNull = column === null || column === undefined;
-  if (filter === SQL_NULL) return columnNull;
-  if (columnNull) return false;
-  return canonicalJson(filter) === canonicalJson(column);
 }
 
 /**
@@ -736,7 +762,7 @@ export function renderRowsQuery(q: PluginAdminQuery, args: unknown): PluginAdmin
   if (own === undefined) return q;
   const cover = (args as Partial<RenderOwnRows>).ownRowsCover ?? {};
   const distinctOf = (args as Partial<RenderOwnRows>).distinct;
-  const jsonOf = (args as Partial<RenderOwnRows>).ownRowsJson ?? {};
+  const kindsOf = (args as Partial<RenderOwnRows>).ownRowsKinds ?? {};
   // A table named like an Object property (`constructor`) is no row list.
   const ownOf = <V>(record: Readonly<Record<string, V>> | undefined, key: string): V | undefined =>
     record !== undefined && Object.hasOwn(record, key) ? record[key] : undefined;
@@ -753,7 +779,11 @@ export function renderRowsQuery(q: PluginAdminQuery, args: unknown): PluginAdmin
       covering.some((c) => "all" in c) ||
       [...new Set(covering.flatMap((c) => ("all" in c ? [] : [c.column])))].some((column) => {
         const values = restrictedValues(filter, column);
-        return values !== null && coveredValues(covering, column, values);
+        const kinds = ownOf(kindsOf, table);
+        return (
+          values !== null &&
+          coveredValues(covering, column, values, kinds ? ownOf(kinds, column) : undefined)
+        );
       });
     if (!answered) {
       throw new Error(
@@ -780,7 +810,7 @@ export function renderRowsQuery(q: PluginAdminQuery, args: unknown): PluginAdmin
           throw new Error(
             `${method}("${table}"): this render call sees no "${c}" of ${table} — its renderOwnRows declaration's columns leave it out; add it to columns.${table}, or filter by a column the point reads`,
           );
-    return rows.filter(matcher(filter, new Set(ownOf(jsonOf, table) ?? [])));
+    return rows.filter(matcher(filter, ownOf(kindsOf, table) ?? {}));
   };
   return new Proxy(q, {
     get(target, prop, receiver) {
@@ -904,6 +934,17 @@ export function checkRenderOwnRows(
     for (const [j, b] of (spec.byItem ?? []).entries()) {
       keyKind(b.table, b.key, at("byItem", j));
       if (b.group !== undefined) keyKind(b.table, b.group, at("byItem", j));
+      // The rows are read by the call's items, page and module ids: a
+      // column of another kind could not hold one (the read would fail).
+      const itemKind = renderColumnKind(own[b.table], b.key);
+      if (
+        itemKind !== undefined &&
+        !(typeof itemKind === "string" && /^(uuid|ref:.+|string|text)$/.test(itemKind))
+      )
+        issueAt(
+          at("byItem", j),
+          `renderOwnRows reads "${b.table}" by the item in ${b.key}, a ${typeof itemKind === "string" ? itemKind : "list"} column: an item is a page or module id — key the rows by a uuid, reference or text column`,
+        );
     }
     for (const [j, b] of (spec.byLanguage ?? []).entries())
       keyKind(b.table, b.column, at("byLanguage", j));
@@ -1104,5 +1145,5 @@ export const renderOwnRowsArgs = {
     .record(z.string(), z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])))
     .optional(),
   ownRowsCover: z.record(z.string(), z.array(z.record(z.string(), z.unknown()))).optional(),
-  ownRowsJson: z.record(z.string(), z.array(z.string())).optional(),
+  ownRowsKinds: z.record(z.string(), z.record(z.string(), z.string())).optional(),
 };

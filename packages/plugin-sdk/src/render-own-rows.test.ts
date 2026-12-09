@@ -165,6 +165,24 @@ describe("#1880 — render point declarations", () => {
     ).toThrow("a timestamp column: a render reads by text");
   });
 
+  it("refuses a byItem key that cannot hold a page or module id", () => {
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        tables: {
+          ...tables,
+          seq: {
+            description: "Rows by number.",
+            columns: { n: "int" },
+            direction: { adminOnly: { draft: true } },
+            indexes: [["n"]],
+          },
+        },
+        renderOwnRows: { contributions: { byItem: [{ table: "seq", key: "n" }] } },
+      }),
+    ).toThrow("an item is a page or module id");
+  });
+
   it("refuses a distinct read of the host's own columns", () => {
     for (const column of ["id", "created_at"])
       expect(() =>
@@ -683,7 +701,7 @@ describe("#1880 — renderRowsQuery compares a jsonb column as JSON, and names a
       },
       distinct: {},
       ownRowsCover: { settings: [{ all: true as const }] },
-      ownRowsJson: { settings: ["value"] },
+      ownRowsKinds: { settings: { key: "string", value: "jsonb" } },
     });
     const ids = async (filter: Record<string, unknown>) =>
       ((await q.list("settings", filter)) as { id: string }[]).map((r) => r.id);
@@ -696,6 +714,23 @@ describe("#1880 — renderRowsQuery compares a jsonb column as JSON, and names a
       "anyOf cannot match the jsonb column",
     );
   });
+  it("compares a text column exactly and a uuid column in any case, by the column's kind", async () => {
+    const uuid = "7b3c0a52-1d2e-4f5a-9b8c-0d1e2f3a4b5c";
+    const q = renderRowsQuery(nothing, {
+      ownRows: {
+        notes: [{ id: "a", key: uuid, ref: uuid, at: "2026-01-01T10:00:00Z" }],
+      },
+      distinct: {},
+      ownRowsCover: { notes: [{ all: true as const }] },
+      ownRowsKinds: { notes: { key: "string", ref: "uuid", at: "string", id: "uuid" } },
+    });
+    expect(await q.list("notes", { key: uuid.toUpperCase() })).toHaveLength(0);
+    expect(await q.list("notes", { ref: uuid.toUpperCase() })).toHaveLength(1);
+    // A timestamp-shaped text is text: another spelling of the instant is another text.
+    expect(await q.list("notes", { at: "2026-01-01T11:00:00+01:00" })).toHaveLength(0);
+    expect(await q.list("notes", { at: "2026-01-01T10:00:00Z" })).toHaveLength(1);
+  });
+
   it("answers a table named like an object property", async () => {
     const q = renderRowsQuery(nothing, {
       ownRows: Object.assign(Object.create(null), { constructor: [] }),
