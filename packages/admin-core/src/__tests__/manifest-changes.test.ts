@@ -48,6 +48,7 @@ describe("#1420 — what a plugin release changes", () => {
         area: "What each page it helps render reads: its own data and the site's",
         added: [
           "Content variants: its chrome_variants rows of the page's language (locale_code)",
+          "Content variants: reads nothing it does not declare here",
           "Page head and sitemap: site data through pages.list_statuses of the pages of the page's group",
         ],
         removed: [],
@@ -55,7 +56,19 @@ describe("#1420 — what a plugin release changes", () => {
       },
     ]);
     // A read taken away is a removed line.
-    expect(describeManifestChanges(after, before)[0]?.removed).toHaveLength(2);
+    expect(describeManifestChanges(after, before)[0]?.removed).toHaveLength(3);
+  });
+
+  it("#1880 — an empty declaration is shown too: dropping it lifts the point's gate", () => {
+    const gated = { renderOwnRows: { structuredData: {} } };
+    expect(describeManifestChanges(gated, {})).toEqual([
+      {
+        area: "What each page it helps render reads: its own data and the site's",
+        added: [],
+        removed: ["Structured data of your pages: reads nothing it does not declare here"],
+        changed: [],
+      },
+    ]);
   });
 
   it("#1880 — a distinct read whose predicate goes reads more, and shows as a changed read", () => {

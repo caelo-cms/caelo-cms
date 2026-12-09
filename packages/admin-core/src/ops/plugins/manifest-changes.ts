@@ -162,6 +162,9 @@ export function renderReadLines(value: unknown): string[] {
       core?: { operation: string; pages?: string }[];
     };
     const name = RENDER_POINT_NAMES[point] ?? point;
+    // The declaration itself, empty or not: with it the host refuses every
+    // read it does not name; without it the point reads as before (opaque).
+    lines.push(`${name}: reads nothing it does not declare here`);
     const cols = (table: string) =>
       spec.columns?.[table] ? ` (columns ${spec.columns[table].join(", ")})` : "";
     for (const b of spec.byItem ?? [])

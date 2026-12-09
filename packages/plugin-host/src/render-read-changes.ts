@@ -175,7 +175,9 @@ export async function renderReadChangeKeys(
   const byTable = new Map<string, DeclaredSourceChange[]>();
   for (const c of changes) {
     if (!reads.has(c.table)) continue;
-    byTable.set(c.table, [...(byTable.get(c.table) ?? []), c]);
+    const list = byTable.get(c.table);
+    if (list) list.push(c);
+    else byTable.set(c.table, [c]);
   }
   for (const [physical, list] of byTable) {
     const t = reads.get(physical) as TableReads;
