@@ -165,6 +165,16 @@ describe("#1880 — render point declarations", () => {
     ).toThrow("a timestamp column: a render reads by text");
   });
 
+  it("refuses a distinct read of the host's own columns", () => {
+    for (const column of ["id", "created_at"])
+      expect(() =>
+        manifestFromDefinition({
+          ...base,
+          renderOwnRows: { contributions: { distinct: [{ table: "locales", column }] } },
+        }),
+      ).toThrow("a column of the host's");
+  });
+
   it("refuses a key prefix of a column that is no text", () => {
     expect(() =>
       manifestFromDefinition({

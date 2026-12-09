@@ -933,6 +933,13 @@ export function checkRenderOwnRows(
     for (const [j, t] of (spec.tables ?? []).entries()) column(t, "id", at("tables", j));
     for (const [j, d] of (spec.distinct ?? []).entries()) {
       column(d.table, d.column, at("distinct", j));
+      // The host's own columns are no declared column the storage handle
+      // lists distinct values of (and every row's id is distinct anyway).
+      if (d.column === "id" || d.column === "created_at")
+        issueAt(
+          at("distinct", j),
+          `renderOwnRows reads the distinct values of "${d.table}.${d.column}", a column of the host's: read the distinct values of a column tables.${d.table} declares`,
+        );
       // The storage handle lists distinct values of scalar columns only.
       const distinctKind = renderColumnKind(own[d.table], d.column);
       if (
