@@ -278,10 +278,12 @@ records (`stage_reference_state.key_rows_at`, the same instant as its
 `updated_at`; a writer that predates the rows moves only `updated_at`). A
 Stage rebuilds the build record's rows before it plans when one did not, a
 reference check its rows before it checks, and a branch's check does not
-plan from such records. That is the backfill (the first Stage after the
-update) and what makes a rollback safe: v0.12.28 writes only the arrays and
-none of the marks, and the next Stage after the update back rebuilds the
-rows from them. A release that keeps the rows rebuilds nothing.
+plan from such records. That is what makes a rollback safe: v0.12.28
+writes only the arrays and none of the marks, and the next Stage after the
+update back rebuilds the rows from them. A release that keeps the rows
+rebuilds nothing. Backfill: migration 1190 writes the rows of the arrays
+the record holds and sets the marks, so the first Stage after the update
+writes no row it need not.
 Maintained == rebuilt: the oracle compares the rows with the arrays after
 every Stage (`keyRowsDrift`), the reference test with a rebuild.
 

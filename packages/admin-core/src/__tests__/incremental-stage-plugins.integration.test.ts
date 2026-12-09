@@ -279,13 +279,9 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
   it("the first Stage", async () => {
     const plan = await mutateAndCompare(async () => {});
     expect(plan.kind).toBe("full");
-    // The first build makes the share images' renditions (media variants),
-    // a kind the Stage does not follow page by page: the next one builds
-    // every page once more, and names it.
-    expect(await mutateAndCompare(async () => {})).toMatchObject({
-      kind: "full",
-      cause: expect.stringContaining("media file"),
-    });
+    // The first build makes the share images' renditions (media variants):
+    // since #1960 the next one builds only the pages that show those images.
+    expect(await mutateAndCompare(async () => {})).toMatchObject({ kind: "incremental" });
   }, 300_000);
 
   it("nothing changed: nothing is built", async () => {

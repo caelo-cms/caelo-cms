@@ -21,8 +21,10 @@
 -- list (the per-page reads and the diff a write makes): a write changes
 -- the rows of the keys a page gained or lost, nothing for a page whose
 -- keys stayed. The source of both is the array; each is rebuilt from it
--- when a writer since did not keep the rows (the marks below), which is
--- also the backfill. `stage_build.rebuild_read_keys` rebuilds both.
+-- when a writer since did not keep the rows (the marks below).
+-- `stage_build.rebuild_read_keys` rebuilds both. Backfill: below, from the
+-- arrays the record holds now, with the marks set, so the first Stage
+-- after the update writes no row it need not.
 --
 -- Expand-only. v0.12.28 (1130, released) reads and writes
 -- `stage_page_deps.deps` as before and never touches the new tables; the
@@ -79,6 +81,23 @@ DROP POLICY IF EXISTS stage_page_dep_keys_authenticated_scope ON stage_page_dep_
 CREATE POLICY stage_page_dep_keys_authenticated_scope ON stage_page_dep_keys
   USING (NULLIF(current_setting('caelo.actor_kind', true), '') IS NOT NULL)
   WITH CHECK (NULLIF(current_setting('caelo.actor_kind', true), '') IS NOT NULL);
+
+-- The backfill: every array's keys as rows, and the marks that say so.
+INSERT INTO stage_page_dep_keys (target_id, key, page_id)
+SELECT d.target_id, k.key, d.page_id
+  FROM stage_page_deps d CROSS JOIN LATERAL unnest(d.deps) AS k(key)
+ORDER BY 1, 2, 3
+ON CONFLICT DO NOTHING;
+UPDATE stage_build_state SET build_facts = build_facts || '{"keyRows": true}'::jsonb
+ WHERE NOT (build_facts ? 'keyRows');
+UPDATE stage_build_runs SET key_rows = true WHERE NOT key_rows;
+INSERT INTO stage_reference_keys (target_id, key, page_id)
+SELECT x.target_id, k.key, x.page_id
+  FROM stage_reference_pages x CROSS JOIN LATERAL unnest(x.keys) AS k(key)
+ORDER BY 1, 2, 3
+ON CONFLICT DO NOTHING;
+UPDATE stage_reference_state SET key_rows_at = updated_at
+ WHERE key_rows_at IS DISTINCT FROM updated_at;
 
 ALTER TABLE stage_reference_keys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE stage_reference_keys FORCE ROW LEVEL SECURITY;

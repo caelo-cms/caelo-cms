@@ -129,6 +129,13 @@ beforeAll(async () => {
   const first = await site.stage();
   expect(first.plan.kind).toBe("full");
   await site.expectOracleEquals(first);
+  // The first build makes renditions of the images it publishes (media
+  // variants, journaled): the next Stage builds the pages that show them,
+  // and then nothing is left.
+  const settled = await site.stage();
+  expect(settled.plan.kind).toBe("incremental");
+  await site.expectOracleEquals(settled);
+  expect((await unsampled()).plan).toMatchObject({ kind: "incremental", rendered: 0 });
 }, 300_000);
 
 afterAll(async () => {
@@ -309,9 +316,10 @@ describe("#1960 — a Stage follows the media kinds page by page", () => {
     blind: () => site.run("media.update_alt", { assetId: media.a, alt: "A lighthouse at dawn" }),
   });
 
-  it("the alt text the Stage shows is the image's (the proof above changed what both pages show)", async () => {
+  it("the alt text staging shows is the image's (after the proof and its negative control)", async () => {
+    // The negative control's change, shown since the build of every page that ended it.
     for (const page of [site.ids.n1, site.ids.team] as string[])
-      expect(await served(page)).toContain('alt="A lighthouse at dusk"');
+      expect(await served(page)).toContain('alt="A lighthouse at dawn"');
   }, 60_000);
 
   precise("a new rendition of an image: the page that shows it only", {
