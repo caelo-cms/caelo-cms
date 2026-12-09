@@ -2,7 +2,7 @@
 
 /**
  * #1735 — the Owner holds one plugin to fewer declared mails a day than the
- * cap approved with it (cms_admin 1060, ops/mail/plugin-caps.ts), on a real
+ * cap approved with it (cms_admin 1183, ops/mail/plugin-caps.ts), on a real
  * Postgres:
  *
  * - an Owner sets it (1 up to the granted cap), audited; a higher one is

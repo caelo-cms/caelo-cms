@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Epic #1893 (#1895) — contract migration 1079 retires the
+ * Epic #1893 (#1895) — contract migration 1187 retires the
  * `cms_admin_schema` capability's state: its grant receipts, pending AI
  * proposals to revoke it, and its name in `plugins.approved_capabilities`.
  *
@@ -29,7 +29,7 @@ const MIGRATION = join(
   "migrations",
   "migrations",
   "cms_admin",
-  "1079_retire_cms_admin_schema_grants.sql",
+  "1187_retire_cms_admin_schema_grants.sql",
 );
 
 /** The migration without its BEGIN/COMMIT, so it replays inside our transaction. */
@@ -63,29 +63,29 @@ INSERT INTO plugins (id, approved_capabilities) VALUES
   ('10790000-0000-4000-8000-000000000002', NULL);
 `;
 
-describe("1079 retires the cms_admin_schema capability (#1895)", () => {
+describe("1187 retires the cms_admin_schema capability (#1895)", () => {
   it("deletes its receipts despite forced row security, rejects its pending revocations, drops its name", async () => {
     const sql = new SQL(ADMIN_URL);
     const conn = await sql.reserve();
     try {
       await conn.unsafe("BEGIN");
-      await conn.unsafe("CREATE SCHEMA t1079_mig; SET LOCAL search_path = t1079_mig, public;");
+      await conn.unsafe("CREATE SCHEMA t1187_mig; SET LOCAL search_path = t1187_mig, public;");
       await conn.unsafe(FIXTURE);
       await conn.unsafe(replayable);
 
       const grants = (await conn`
-        SELECT capability FROM t1079_mig.plugin_capability_grants ORDER BY capability`) as {
+        SELECT capability FROM t1187_mig.plugin_capability_grants ORDER BY capability`) as {
         capability: string;
       }[];
       expect(grants.map((g) => g.capability)).toEqual(["email"]);
       const forced = (await conn`
         SELECT relforcerowsecurity AS forced FROM pg_class
-        WHERE oid = 't1079_mig.plugin_capability_grants'::regclass`) as { forced: boolean }[];
+        WHERE oid = 't1187_mig.plugin_capability_grants'::regclass`) as { forced: boolean }[];
       expect(forced[0]?.forced).toBe(true);
 
       const actions = (await conn`
         SELECT id::text AS id, status, decision_reason IS NOT NULL AS reasoned
-        FROM t1079_mig.plugin_pending_actions ORDER BY id`) as {
+        FROM t1187_mig.plugin_pending_actions ORDER BY id`) as {
         id: string;
         status: string;
         reasoned: boolean;
@@ -97,7 +97,7 @@ describe("1079 retires the cms_admin_schema capability (#1895)", () => {
       ]);
 
       const plugins = (await conn`
-        SELECT approved_capabilities FROM t1079_mig.plugins ORDER BY id`) as {
+        SELECT approved_capabilities FROM t1187_mig.plugins ORDER BY id`) as {
         approved_capabilities: string[] | null;
       }[];
       expect(plugins.map((p) => p.approved_capabilities)).toEqual([["email"], null]);

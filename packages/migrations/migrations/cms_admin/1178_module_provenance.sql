@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1051 — where a module came from (epic #1893 part B, module templates).
+-- 1178 — where a module came from (epic #1893 part B, module templates).
 --
 -- A plugin may ship module templates the AI copies into the site
 -- (`insert_module_template`). The copy belongs to the site; these columns

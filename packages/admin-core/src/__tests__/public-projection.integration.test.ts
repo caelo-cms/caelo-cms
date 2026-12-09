@@ -115,7 +115,7 @@ describe("drain (#635)", () => {
     expect(rows).toEqual([{ per_visitor_max: 9 }]);
   });
 
-  it("takes no comments row any more: the section went with core's comment archive (1076, #1895)", async () => {
+  it("takes no comments row any more: the section went with core's comment archive (1184, #1895)", async () => {
     let refused = "";
     try {
       await admin(async (tx) => {

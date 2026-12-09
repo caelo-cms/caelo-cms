@@ -85,7 +85,7 @@ const PAGE_SLUG = "home";
 const LEGACY_APPROVED = "1893c0aa-0000-4000-8000-000000000001";
 const LEGACY_IMPORTED = "1893c0aa-0000-4000-8000-000000000002";
 const LEGACY_IMPORT_ID = "1893c0aa-0000-4000-8000-0000000000ff";
-/** #1329 — a team post core kept (contract 1076 maps `posted_by`), under another page. */
+/** #1329 — a team post core kept (contract 1184 maps `posted_by`), under another page. */
 const LEGACY_TEAM = "1893c0aa-0000-4000-8000-000000000003";
 const LEGACY_TEAM_PAGE = "1893c0aa-0000-4000-8000-0000000000aa";
 const TEAM_MEMBER = "1893c0aa-0000-4000-8000-0000000000bb";

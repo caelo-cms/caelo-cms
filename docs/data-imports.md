@@ -91,7 +91,7 @@ Only the page-data reader shows the live release: the plugin-data build renders 
 
 A rollback moves the live pointer to an earlier run, whose frozen release and build view leave the import out. Undo before any build carried the import removes its rows from every table of the plugin by the stamp (`plugin_tables.remove_import_rows`, after the plugin's own `remove` if it declares one), so a plugin whose `apply` writes only its tables needs no `remove`. An undo after a build carried it leaves the rows; the reads hide them from the build that stamps the undo on.
 
-The comments of a 1.x install, imported ones included, move from core's retired archive into the comments plugin's own table through `plugin_legacy_rows` (the contract migration 1076 fills it, the loader drains it, keeping each row's values, its import and a team post's mark).
+The comments of a 1.x install, imported ones included, move from core's retired archive into the comments plugin's own table through `plugin_legacy_rows` (the contract migration 1184 fills it, the loader drains it, keeping each row's values, its import and a team post's mark).
 
 **Known limits.** An import made in a chat into a table with a draft lands on the main line, so other chats see its rows before the Stage that releases it (no visitor does). A worker that copies imported rows into a publish `now` table would show them to visitors before their release; no shipped plugin does. A chat's edit of an imported row whose import is then undone before any build leaves a snapshot that names a removed row.
 

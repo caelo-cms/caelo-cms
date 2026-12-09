@@ -214,7 +214,7 @@ It runs:
 - **`ctx.adminQuery.collectNow(table)`** drains the table fully.
 - **The tick** (`core:plugin-collect`, every 5 minutes, a 90-second slice) drains each table whose outside twin is due: at its last full drain plus `within` less 15 minutes. A table it could not finish goes first next time.
 
-`plugin_collect_state` (migration 1042) keeps, per table and environment,
+`plugin_collect_state` (migration 1175) keeps, per table and environment,
 the last full drain, the backlog, today's counts, when the door closed and
 the last error. Plugin health shows it (§2.9).
 
@@ -294,7 +294,7 @@ A one-time step in the loader moves format-1 data
 - **A list column format 1 kept as jsonb** (consent's `granted`) is converted to the declared array type on every outside twin, before the outside DDL, which never changes a column's type: a new column with the declared CHECK, filled from the jsonb array where every element and the list fit (else NULL), the old column dropped, in one transaction. Without it the gateway, which binds the declared `text[]`, could store no decision after the update.
 - Old public tables that now live in the admin are copied in once, validated as untrusted, then dropped.
 - An old public table that now publishes with the release (`publish: { when: "release" }`) was what visitors read. Before it is dropped, its rows are carried into the release state each public database serves (the frozen state its pointer names): the live database's rows into the live state, the staging database's into the staging state (when both serve one state, live's rows win). The drain then publishes that state, so visitors are served as before the update until the next Publish live replaces it. No pointer moves and nothing is frozen; it is the one write to a frozen state after its freeze, and it adds only rows that were live already (auth's `auth_config`).
-- Rows core holds for a plugin (`plugin_legacy_rows`, migration 1043) are drained into its table. A row's `caelo_import_id` in its values carries over, so imported comments keep following their import's release (§2.11). A row from a public table never brings one.
+- Rows core holds for a plugin (`plugin_legacy_rows`, migration 1176) are drained into its table. A row's `caelo_import_id` in its values carries over, so imported comments keep following their import's release (§2.11). A row from a public table never brings one.
 - **visitor-auth:** after the outside DDL, `public_users`, `visitor_sessions`, `password_reset_tokens` and `email_verification_tokens` move into `accounts`, `sessions`, `reset_tokens` and `verification_tokens` by id, with their `created_at`, in each public database. An account's `email_hash` is its #1334 `email_key`, or the hash of its normalised address for an older account, so it can still log in. Before the old rows are deleted, the moved ones are copied into the admin twins as the history copy copies an old row, so an account keeps when it signed up (the Accounts panel's date); a load that stopped part way copies them again by id. A login throttle row gets its `expires_at`.
 - **double-opt-in:** format 1 kept a 64-bit address hash and the address as typed. Before the history copy, every row of a subscriber table still in format-1 shape that has its address gets the SHA-256 of the normalised address the format-2 block looks up, and the normalised address where the format-2 `email` column takes it (the collect would drop an address with a capital letter). The copy therefore takes the hash the gateway reads: a team change publishes the admin's check values outside. A pending confirmation link from format 1 stops working (format 1 stored the raw token).
 - A row the new table refuses (an address its CHECK refuses, a second spelling of one address) stays in the old table, is counted and logged. The old table is dropped only when it is empty.
@@ -480,13 +480,18 @@ missing part.
 |---|---|---|---|---|
 | cms_admin, cms_public | 1030–1039 | release pre-approval (#1894) | approving a release's plugin changes before it installs | expand |
 | cms_admin | 1040–1041 | reserved for PR #1898 | | |
-| cms_admin | 1042–1049 | tables | `plugin_collect_state` (1042), `plugin_legacy_rows` (1043) | expand |
-| cms_admin | 1050–1055 | page data, module templates | `deploy_source_templates`, `deploy_source_regions` and `plugin_data_stale_pages.source` (1050), module provenance (1051) | expand |
-| cms_admin | 1056–1061 | mail | `themes.mail_frame` (1056), `gateway_mail_config` (1057), ledger columns (1058), each plugin's daily mail cap (1059), the Owner's lower mail cap per plugin (`plugin_mail_caps`, 1060, #1735) | expand |
 | cms_public | 1062–1065 | tables | the `caelo_plugin_row_pending` trigger function (1062), `plugin_table_door_counts` (1063) | expand |
 | cms_public | 1066–1071 | mail | `gateway_mail_deliveries` (1066), the gateways' mail settings, `published_mail_frame` and `published_staging_mail_team` (1067) | expand |
 | cms_public | 1072–1075 | removals | drop `mail_outbox` (1072), `published_comments` and its generations (1073), `gateway_plugin_op_events` (1074), comments 1.x's `comment_meta` (1075) | contract |
-| cms_admin | 1076–1079 | removals | `comment_archive` into `plugin_legacy_rows`, then drop it (1076); drop `static_bakes`, the hint watermark and the bakes' stale marks (1077); drop `mail_delivery_caps.staging_per_hour`, the `core:mail-outbox` task row and site-search 1.x's `public_settings` (1078); retire the `cms_admin_schema` grant receipts and pending revocations (1079) | contract |
+| cms_admin | 1175–1176 | tables | `plugin_collect_state` (1175), `plugin_legacy_rows` (1176) | expand |
+| cms_admin | 1177–1178 | page data, module templates | `deploy_source_templates`, `deploy_source_regions` and `plugin_data_stale_pages.source` (1177), module provenance (1178) | expand |
+| cms_admin | 1179–1183 | mail | `themes.mail_frame` (1179), `gateway_mail_config` (1180), ledger columns (1181), each plugin's daily mail cap (1182), the Owner's lower mail cap per plugin (`plugin_mail_caps`, 1183, #1735) | expand |
+| cms_admin | 1184–1187 | removals | `comment_archive` into `plugin_legacy_rows`, then drop it (1184); drop `static_bakes`, the hint watermark and the bakes' stale marks (1185); drop `mail_delivery_caps.staging_per_hour`, the `core:mail-outbox` task row and site-search 1.x's `public_settings` (1186); retire the `cms_admin_schema` grant receipts and pending revocations (1187) | contract |
+
+The cms_admin files sit above 1174 because v0.12.28 shipped cms_admin 1140
+before they were released: a migration numbered below a released one would
+run before it on a fresh install and after it on an upgraded one, and the
+release cut refuses that.
 
 The staging database runs the cms_public files. Plugin twin tables are
 provisioned by the loader, not by migrations.

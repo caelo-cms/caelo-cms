@@ -3,7 +3,7 @@
 /**
  * The admin's ledger of the declared mails it sends itself (epic #1893
  * part C, docs/dev/mail.md): mails of admin operations, campaigns and test
- * mails, counted in `public_mail_deliveries` (cms_admin 0610, 1058), so one
+ * mails, counted in `public_mail_deliveries` (cms_admin 0610, 1181), so one
  * per-recipient cap and one hourly cap hold for every road the admin sends
  * on.
  *

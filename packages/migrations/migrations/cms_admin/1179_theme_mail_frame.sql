@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1056 — epic #1893 part C (#1896): the site's mail frame.
+-- 1179 — epic #1893 part C (#1896): the site's mail frame.
 --
 -- Every mail a plugin declares is rendered inside the active theme's frame:
 -- logo, colours and footer around the mail's body, at its one
