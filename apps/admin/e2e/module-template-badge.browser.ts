@@ -6,7 +6,7 @@
  * <plugin>" badge; a module the site wrote itself carries none.
  *
  * The copy is seeded as `modules.insert_from_plugin_template` leaves it (the
- * `source_*` columns, migration 1051), for a plugin that is no longer
+ * `source_*` columns, migration 1178), for a plugin that is no longer
  * installed: no plugin row is added, so the admin under test loads nothing
  * new. No "Update offered" badge shows: that one needs the running
  * plugin's template, which module-templates.integration.test.ts covers.

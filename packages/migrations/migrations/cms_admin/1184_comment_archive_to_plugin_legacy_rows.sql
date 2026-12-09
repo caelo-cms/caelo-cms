@@ -1,13 +1,13 @@
 -- SPDX-License-Identifier: MPL-2.0
 -- caelo:contract drops comment_archive, its data-import pointer trigger and the projection's comments section; the previous release's admin archives approved comments into it and publishes them from it
 --
--- 1076 — epic #1893 part B (#1895): no core path for one plugin.
+-- 1184 — epic #1893 part B (#1895): no core path for one plugin.
 --
 -- Core kept every moderated comment in `comment_archive` and published the
 -- approved ones for the gateway. Comments 2.0 (manifest format 2) keeps
 -- its comments in its own table, `plugin_comments.comments`, which the
 -- loader creates. So every archived comment is handed over once through
--- `plugin_legacy_rows` (1043): when comments 2.0 loads, its legacy step
+-- `plugin_legacy_rows` (1176): when comments 2.0 loads, its legacy step
 -- validates each row against the table's declaration like collected data,
 -- inserts it into the table by its id, keeps its data import, and deletes
 -- it here (plugin-host `tables/legacy.ts`).

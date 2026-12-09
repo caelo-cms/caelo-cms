@@ -1116,7 +1116,7 @@ async function readSettings(tx: ProjectionTx): Promise<SettingsRows> {
     stagingHost,
   });
   const row = found[0];
-  // Epic #1893 part C — each environment's mail settings (cms_admin 1057).
+  // Epic #1893 part C — each environment's mail settings (cms_admin 1180).
   const mail = await readGatewayMailSettings(tx, {
     live: liveSiteOrigins({ baseUrl: baseUrl, publicHosts: [], stagingHost: null })[0] ?? null,
     staging: stagingSiteOrigins(stagingHost)[0] ?? null,

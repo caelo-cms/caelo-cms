@@ -87,7 +87,7 @@ removes them. Text with HTML tags is refused.
   test data. A row the new table cannot hold is dropped, counted and logged.
 - Approved comments lived in core's comment archive (`comment_archive`,
   retired with #1895). The contract
-  migration 1076 copies them into `plugin_legacy_rows` (table `comments`,
+  migration 1184 copies them into `plugin_legacy_rows` (table `comments`,
   values named like the columns, plus `created_at` and `caelo_import_id`; a
   team post keeps `team_post` and `posted_by`), and the loader drains them
   into the table on the first load.

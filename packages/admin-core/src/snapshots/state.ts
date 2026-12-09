@@ -25,7 +25,7 @@ export type StateSchemaVersion = 1;
 
 /**
  * Epic #1893 — the plugin module template a module was copied from
- * (`modules.source_*`, migration 1051). It decides whether the library
+ * (`modules.source_*`, migration 1178). It decides whether the library
  * offers an update and whether the Stage's `plugin-module-contract` check
  * asks the plugin about the copy, so every snapshot carries it.
  */

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Epic #1893 (#1895) — contract migration 1076 hands core's comment
+ * Epic #1893 (#1895) — contract migration 1184 hands core's comment
  * archive to the comments plugin through `plugin_legacy_rows`, then drops
  * it with the trigger that fed the projection from it.
  *
  * The migrated test database no longer has `comment_archive`, so the
- * migration is replayed on the pre-1076 shape in a scratch schema inside
+ * migration is replayed on the pre-1184 shape in a scratch schema inside
  * one transaction that rolls back (the 0649 test's pattern). What must
  * hold: every archived comment becomes one legacy row under its own id,
  * with the keys the comments plugin's legacy drain reads (a team post
@@ -34,7 +34,7 @@ const MIGRATION = join(
   "migrations",
   "migrations",
   "cms_admin",
-  "1076_comment_archive_to_plugin_legacy_rows.sql",
+  "1184_comment_archive_to_plugin_legacy_rows.sql",
 );
 
 /** The migration without its BEGIN/COMMIT, so it replays inside our transaction. */
@@ -53,7 +53,7 @@ const ID = {
   import: "30000000-0000-4000-8000-000000000001",
 };
 
-/** The pre-1076 shape of what the migration touches (0054, 0201, 0281, 0531, 0950). */
+/** The pre-1184 shape of what the migration touches (0054, 0201, 0281, 0531, 0950). */
 const FIXTURE = `
 CREATE TABLE comment_archive (
   id uuid PRIMARY KEY, public_row_id uuid NOT NULL UNIQUE, page_id uuid NOT NULL,
@@ -83,19 +83,19 @@ INSERT INTO comment_archive (id, public_row_id, page_id, author_name, content, s
 VALUES ('${ID.team}', gen_random_uuid(), '${ID.page}', 'Anna (editor)', 'Thanks, fixed!', 'approved', '2025-05-01T09:00:00Z', '${ID.owner}');
 `;
 
-describe("1076 hands core's comment archive to the comments plugin (#1895)", () => {
+describe("1184 hands core's comment archive to the comments plugin (#1895)", () => {
   it("copies every comment with the keys the legacy drain reads, then drops the archive and its feeds", async () => {
     const sql = new SQL(ADMIN_URL);
     const conn = await sql.reserve();
     try {
       await conn.unsafe("BEGIN");
-      await conn.unsafe("CREATE SCHEMA t1076_mig; SET LOCAL search_path = t1076_mig, public;");
+      await conn.unsafe("CREATE SCHEMA t1184_mig; SET LOCAL search_path = t1184_mig, public;");
       await conn.unsafe(FIXTURE);
       await conn.unsafe(replayable);
 
       const rows = (await conn`
         SELECT id::text AS id, plugin_slug, table_name, row_values
-        FROM t1076_mig.plugin_legacy_rows ORDER BY id`) as {
+        FROM t1184_mig.plugin_legacy_rows ORDER BY id`) as {
         id: string;
         plugin_slug: string;
         table_name: string;
@@ -145,11 +145,11 @@ describe("1076 hands core's comment archive to the comments plugin (#1895)", () 
 
       const left = (await conn`
         SELECT
-          to_regclass('t1076_mig.comment_archive') IS NULL AS archive_gone,
+          to_regclass('t1184_mig.comment_archive') IS NULL AS archive_gone,
           NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'caelo_data_import_pointer_moved') AS trigger_gone,
           NOT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-                      WHERE p.proname = 'caelo_data_import_pointer_moved' AND n.nspname = 't1076_mig') AS function_gone,
-          (SELECT array_agg(section ORDER BY id) FROM t1076_mig.public_projection_outbox) AS sections`) as {
+                      WHERE p.proname = 'caelo_data_import_pointer_moved' AND n.nspname = 't1184_mig') AS function_gone,
+          (SELECT array_agg(section ORDER BY id) FROM t1184_mig.public_projection_outbox) AS sections`) as {
         archive_gone: boolean;
         trigger_gone: boolean;
         function_gone: boolean;
@@ -164,7 +164,7 @@ describe("1076 hands core's comment archive to the comments plugin (#1895)", () 
       let refused = "";
       try {
         await conn.unsafe(
-          "SAVEPOINT s; INSERT INTO t1076_mig.public_projection_outbox (section) VALUES ('comments')",
+          "SAVEPOINT s; INSERT INTO t1184_mig.public_projection_outbox (section) VALUES ('comments')",
         );
       } catch (e) {
         refused = String(e);

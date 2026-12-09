@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1058 — epic #1893 part C (#1896): the admin's ledger counts declared mails.
+-- 1181 — epic #1893 part C (#1896): the admin's ledger counts declared mails.
 --
 -- `public_mail_deliveries` (0610) counted the outbox's mails for the
 -- delivery caps. The admin now also sends a plugin's declared mails itself
