@@ -27,6 +27,7 @@ import {
 import type { PageSetPredicate, ReadKey, StoredSetFace } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import type { ObservedOffer } from "../page-output.js";
+import { applyKeyRows, keyArraysOf, keyRowsDiff, rebuildKeyRows } from "./key-rows.js";
 import type {
   ChangedKey,
   PlanBase,
@@ -279,21 +280,12 @@ export async function runsKeptKeyRows(
 }
 
 /**
- * #1964 — write the target's keys as rows anew from its arrays: the
- * rebuild-from-source of `stage_page_dep_keys` (CLAUDE.md §2), and its
- * backfill (the first Stage after the update, whose record an older Caelo
- * wrote, rebuilds them through {@link depKeyRowsInStep}).
+ * #1964 — write the target's keys as rows anew from its arrays (`key-rows.ts`):
+ * the rebuild a Stage runs when a writer since did not keep them
+ * ({@link depKeyRowsInStep}).
  */
 export async function rebuildDepKeyRows(tx: TransactionRunner, targetId: string): Promise<void> {
-  await tx.execute(sql`DELETE FROM stage_page_dep_keys WHERE target_id = ${targetId}::uuid`);
-  await tx.execute(sql`
-    INSERT INTO stage_page_dep_keys (target_id, key, page_id)
-    SELECT d.target_id, k.key, d.page_id
-    FROM stage_page_deps d CROSS JOIN LATERAL unnest(d.deps) AS k(key)
-    WHERE d.target_id = ${targetId}::uuid
-    ORDER BY k.key, d.page_id
-    ON CONFLICT DO NOTHING
-  `);
+  await rebuildKeyRows(tx, "stage_page_dep_keys", targetId);
 }
 
 /** Kept pages a stratum lookup reads the record of (see {@link readerPages}). */
@@ -426,6 +418,13 @@ export async function writeRecordRows(
       entries: r.entries ?? null,
       observed: r.observed ?? null,
     }));
+    // #1964 — the arrays this chunk replaces, for its keys as rows.
+    const before = await keyArraysOf(
+      tx,
+      "stage_page_dep_keys",
+      targetId,
+      chunk.map((r) => r.page_id),
+    );
     // Data-modifying parts of one statement see one snapshot: the page
     // changes compare with the record before this statement changes it.
     await tx.execute(sql`
@@ -488,37 +487,30 @@ export async function writeRecordRows(
         WHERE d.target_id = ${targetId}::uuid AND d.page_id = r.page_id
           AND (r.removed OR NOT r.built OR cardinality(r.deps) = 0)
       ),
-      -- #1964 — the keys as rows follow the arrays: what each page read
-      -- before this statement, and what it reads now.
-      was_keys AS (
-        SELECT d.page_id, k.key
-        FROM stage_page_deps d JOIN r ON r.page_id = d.page_id
-        CROSS JOIN LATERAL unnest(d.deps) AS k(key)
-        WHERE d.target_id = ${targetId}::uuid
-      ),
-      now_keys AS (
-        SELECT r.page_id, k.key FROM r CROSS JOIN LATERAL unnest(r.deps) AS k(key)
-        WHERE NOT r.removed AND r.built
-      ),
-      key_adds AS (
-        -- In the index's order: neighbouring inserts share its pages.
-        INSERT INTO stage_page_dep_keys (target_id, key, page_id)
-        SELECT ${targetId}::uuid, n.key, n.page_id FROM now_keys n
-        WHERE NOT EXISTS (SELECT 1 FROM was_keys w WHERE w.page_id = n.page_id AND w.key = n.key)
-        ORDER BY n.key, n.page_id
-        ON CONFLICT DO NOTHING
-      ),
-      key_drops AS (
-        DELETE FROM stage_page_dep_keys k USING was_keys w
-        WHERE k.target_id = ${targetId}::uuid AND k.key = w.key AND k.page_id = w.page_id
-          AND NOT EXISTS (SELECT 1 FROM now_keys n WHERE n.page_id = w.page_id AND n.key = w.key)
-      ),
       gone AS (
         DELETE FROM stage_page_records x USING r
         WHERE x.target_id = ${targetId}::uuid AND x.page_id = r.page_id AND r.removed
       )
       SELECT 1
     `);
+    // The array each page holds now, as the statement above left it: none
+    // when removed, not built or reading nothing; as before when the row
+    // does not say whether it is built.
+    const after = new Map(
+      chunk.map((r): [string, readonly string[] | null] => [
+        r.page_id,
+        r.removed
+          ? null
+          : r.built === true
+            ? (r.deps?.length ?? 0) > 0
+              ? r.deps
+              : null
+            : r.built === false
+              ? null
+              : (before.get(r.page_id) ?? null),
+      ]),
+    );
+    await applyKeyRows(tx, "stage_page_dep_keys", targetId, keyRowsDiff(before, after));
   }
 }
 

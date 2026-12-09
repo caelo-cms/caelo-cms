@@ -19,8 +19,8 @@
 --
 -- Both are derived from the arrays beside them, which stay each page's own
 -- list (the per-page reads and the diff a write makes): a write changes
--- the rows of the keys a page gained or lost, nothing for a page whose
--- keys stayed. The source of both is the array; each is rebuilt from it
+-- the rows of the keys a page gained or lost, in the same transaction,
+-- nothing for a page whose keys stayed. The source of both is the array; each is rebuilt from it
 -- when a writer since did not keep the rows (the marks below).
 -- `stage_build.rebuild_read_keys` rebuilds both. Backfill: below, from the
 -- arrays the record holds now, with the marks set, so the first Stage

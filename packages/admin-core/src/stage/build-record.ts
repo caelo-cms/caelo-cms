@@ -55,14 +55,15 @@ import {
   STAGE_CLASSES,
 } from "@caelo-cms/shared";
 import {
+  applyKeyRows,
   loadRunPluginReads,
   mergeReads,
-  rebuildDepKeyRows,
+  rebuildKeyRows,
   stageConsumerName,
 } from "@caelo-cms/static-generator";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { rebuildReferenceKeyRows, referenceRecordsMark } from "../links/reference-records.js";
+import { referenceRecordsMark } from "../links/reference-records.js";
 import { jsonbParam } from "../sql-helpers.js";
 
 /** What the generator reports of a Stage's record (GenerateResult.record), checked at the boundary. */
@@ -280,6 +281,22 @@ export async function clearPlannedKeys(
   `);
 }
 
+/**
+ * #1964 — the keys as rows of the record rows a statement deleted (its
+ * `RETURNING page_id, deps`): every key of each array, dropped.
+ */
+async function dropDepKeyRowsOf(
+  tx: TransactionRunner,
+  target: string,
+  gone: unknown,
+): Promise<void> {
+  const rows = gone as { page_id: string; deps: string[] }[];
+  await applyKeyRows(tx, "stage_page_dep_keys", target, {
+    adds: [],
+    drops: rows.flatMap((r) => r.deps.map((key) => ({ pageId: r.page_id, key }))),
+  });
+}
+
 /** `stage_build.drain_changes` — drain one staging target's Stage consumer. */
 export const drainStageChangesOp = defineOperation({
   name: "stage_build.drain_changes",
@@ -316,8 +333,8 @@ export const rebuildReadKeyRowsOp = defineOperation({
   input: z.object({ targetId: z.string().uuid() }).strict(),
   output: z.object({}),
   handler: async (_ctx, input, tx) => {
-    await rebuildDepKeyRows(tx, input.targetId);
-    await rebuildReferenceKeyRows(tx, input.targetId);
+    await rebuildKeyRows(tx, "stage_page_dep_keys", input.targetId);
+    await rebuildKeyRows(tx, "stage_reference_keys", input.targetId);
     return ok({});
   },
 });
@@ -396,17 +413,16 @@ export async function applyBuildRecord(
   if (summary.progress.fullBuild) {
     const runs = uuidArray(summary.progress.runIds);
     // #1964 — with their keys as rows, which follow the arrays.
-    await tx.execute(sql`
-      WITH gone AS (
+    await dropDepKeyRowsOf(
+      tx,
+      target,
+      await tx.execute(sql`
         DELETE FROM stage_page_deps d USING stage_page_records r
         WHERE r.target_id = ${target}::uuid AND d.target_id = r.target_id AND d.page_id = r.page_id
           AND NOT (r.run_id = ANY(${runs}))
-        RETURNING d.page_id, d.deps
-      )
-      DELETE FROM stage_page_dep_keys k
-      USING gone CROSS JOIN LATERAL unnest(gone.deps) AS g(key)
-      WHERE k.target_id = ${target}::uuid AND k.key = g.key AND k.page_id = gone.page_id
-    `);
+        RETURNING d.page_id::text AS page_id, d.deps
+      `),
+    );
     await tx.execute(sql`
       DELETE FROM stage_page_records r
       WHERE r.target_id = ${target}::uuid AND NOT (r.run_id = ANY(${runs}))
@@ -605,17 +621,16 @@ export const discardStageRunRecordOp = defineOperation({
     const target = run[0]?.target_id;
     if (target !== undefined) {
       // #1964 — with their keys as rows, which follow the arrays.
-      await tx.execute(sql`
-        WITH gone AS (
+      await dropDepKeyRowsOf(
+        tx,
+        target,
+        await tx.execute(sql`
           DELETE FROM stage_page_deps d USING stage_page_records r
           WHERE r.target_id = ${target}::uuid AND r.run_id = ${input.runId}::uuid
             AND d.target_id = r.target_id AND d.page_id = r.page_id
-          RETURNING d.page_id, d.deps
-        )
-        DELETE FROM stage_page_dep_keys k
-        USING gone CROSS JOIN LATERAL unnest(gone.deps) AS g(key)
-        WHERE k.target_id = ${target}::uuid AND k.key = g.key AND k.page_id = gone.page_id
-      `);
+          RETURNING d.page_id::text AS page_id, d.deps
+        `),
+      );
       await tx.execute(sql`
         DELETE FROM stage_page_records
         WHERE target_id = ${target}::uuid AND run_id = ${input.runId}::uuid

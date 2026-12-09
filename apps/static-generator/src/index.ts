@@ -20,12 +20,19 @@ export {
 // Epic #1872 (#1878–#1881) — the Stage's build record: the site files
 // assembled from every built page's entries, and how a Stage plans.
 export type { PageEntries } from "./build-record/entries.js";
+export {
+  applyKeyRows,
+  type KeyRowsDiff,
+  type KeyRowsTable,
+  keyArraysOf,
+  keyRowsDiff,
+  rebuildKeyRows,
+} from "./build-record/key-rows.js";
 export type { PlanReason, StagePlan } from "./build-record/plan.js";
 export {
   loadChanges,
   loadRunPluginReads,
   mergeReads,
-  rebuildDepKeyRows,
   stageConsumerName,
 } from "./build-record/record-io.js";
 export { SiteFiles } from "./build-record/site-files.js";

@@ -44,6 +44,12 @@ import {
   uuidArray,
 } from "@caelo-cms/query-api";
 import { CAELO_VERSION, type LinkPageVariant } from "@caelo-cms/shared";
+import {
+  applyKeyRows,
+  keyArraysOf,
+  keyRowsDiff,
+  rebuildKeyRows,
+} from "@caelo-cms/static-generator";
 import { type SQL, sql } from "drizzle-orm";
 import { jsonbParam } from "../sql-helpers.js";
 import { REFERENCE_CHUNK_PAGES } from "./reference-chunks.js";
@@ -103,7 +109,7 @@ function digestOf(value: unknown): string {
  * this is the computed value.
  */
 export const REFERENCE_CHECK_CODE =
-  "84aea7cee05e0d2ed30f6cc6ed1b3ac984019b5b262259463b60cc4dc21a6254";
+  "e5942ed0a14a079e36732bdcd57ee19206a98fbc4f272927c4acbaea2a75da98";
 
 /**
  * What wrote a check's records: Caelo's release, the check's code and the
@@ -164,8 +170,8 @@ class RecordsUnreadable extends Error {
  * #1926: a check of every page after a site-wide change rewrites the rows
  * it moved, not every row); a page the scope no longer has loses its row.
  * #1964 — the keys as rows the readers come from (`stage_reference_keys`)
- * follow the arrays in the same statement: only the keys a page gained or
- * lost are written.
+ * follow the arrays: only the keys a page gained or lost are written
+ * (static-generator `key-rows.ts`).
  */
 async function storePages(
   tx: TransactionRunner,
@@ -174,51 +180,39 @@ async function storePages(
   gone: readonly string[],
 ): Promise<void> {
   for (let at = 0; at < scanned.length; at += 500) {
-    const rows = scanned.slice(at, at + 500).map((r) => ({
+    const slice = scanned.slice(at, at + 500);
+    const before = await keyArraysOf(
+      tx,
+      "stage_reference_keys",
+      targetId,
+      slice.map((r) => r.pageId),
+    );
+    const rows = slice.map((r) => ({
       page_id: r.pageId,
       keys: r.keys,
       issues: r.issues,
       pending_import: r.pendingImport,
       target_face: r.targetFace,
     }));
-    // Data-modifying parts of one statement see one snapshot: `was_keys`
-    // reads the arrays before the upsert changes them.
     await tx.execute(sql`
-      WITH r AS (
-        SELECT * FROM jsonb_to_recordset(${jsonbParam(rows)})
-          AS r(page_id uuid, keys text[], issues jsonb, pending_import boolean, target_face jsonb)
-      ),
-      upsert AS (
-        INSERT INTO stage_reference_pages AS x
-          (target_id, page_id, keys, issues, pending_import, target_face)
-        SELECT ${targetId}::uuid, r.page_id, r.keys, r.issues, r.pending_import, r.target_face
-        FROM r
-        ON CONFLICT (target_id, page_id) DO UPDATE SET keys = EXCLUDED.keys,
-          issues = EXCLUDED.issues, pending_import = EXCLUDED.pending_import,
-          target_face = EXCLUDED.target_face
-        WHERE (x.keys, x.issues, x.pending_import, x.target_face)
-              IS DISTINCT FROM
-              (EXCLUDED.keys, EXCLUDED.issues, EXCLUDED.pending_import, EXCLUDED.target_face)
-      ),
-      was_keys AS (
-        SELECT x.page_id, k.key
-        FROM stage_reference_pages x JOIN r ON r.page_id = x.page_id
-        CROSS JOIN LATERAL unnest(x.keys) AS k(key)
-        WHERE x.target_id = ${targetId}::uuid
-      ),
-      now_keys AS (SELECT r.page_id, k.key FROM r CROSS JOIN LATERAL unnest(r.keys) AS k(key)),
-      key_adds AS (
-        -- In the index's order: neighbouring inserts share its pages.
-        INSERT INTO stage_reference_keys (target_id, key, page_id)
-        SELECT ${targetId}::uuid, n.key, n.page_id FROM now_keys n
-        WHERE NOT EXISTS (SELECT 1 FROM was_keys w WHERE w.page_id = n.page_id AND w.key = n.key)
-        ORDER BY n.key, n.page_id
-        ON CONFLICT DO NOTHING
-      )
-      DELETE FROM stage_reference_keys k USING was_keys w
-      WHERE k.target_id = ${targetId}::uuid AND k.key = w.key AND k.page_id = w.page_id
-        AND NOT EXISTS (SELECT 1 FROM now_keys n WHERE n.page_id = w.page_id AND n.key = w.key)
+      INSERT INTO stage_reference_pages AS x
+        (target_id, page_id, keys, issues, pending_import, target_face)
+      SELECT ${targetId}::uuid, r.page_id, r.keys, r.issues, r.pending_import, r.target_face
+      FROM jsonb_to_recordset(${jsonbParam(rows)})
+        AS r(page_id uuid, keys text[], issues jsonb, pending_import boolean, target_face jsonb)
+      ON CONFLICT (target_id, page_id) DO UPDATE SET keys = EXCLUDED.keys,
+        issues = EXCLUDED.issues, pending_import = EXCLUDED.pending_import,
+        target_face = EXCLUDED.target_face
+      WHERE (x.keys, x.issues, x.pending_import, x.target_face)
+            IS DISTINCT FROM
+            (EXCLUDED.keys, EXCLUDED.issues, EXCLUDED.pending_import, EXCLUDED.target_face)
     `);
+    await applyKeyRows(
+      tx,
+      "stage_reference_keys",
+      targetId,
+      keyRowsDiff(before, new Map(slice.map((r) => [r.pageId, r.keys]))),
+    );
   }
   if (gone.length > 0) await dropPages(tx, targetId, sql`page_id = ANY(${uuidArray(gone)})`);
 }
@@ -230,42 +224,32 @@ async function storePages(
 async function dropPages(tx: TransactionRunner, targetId: string, which: SQL): Promise<void> {
   // Third review of #1926 — a plan for this statement's array (a cached
   // generic one would test every row against every element).
-  await executeWithCustomPlan(
+  const gone = (await executeWithCustomPlan(
     tx,
     sql`
-      WITH gone AS (
-        DELETE FROM stage_reference_pages
-        WHERE target_id = ${targetId}::uuid AND ${which}
-        RETURNING page_id, keys
-      )
-      DELETE FROM stage_reference_keys k
-      USING gone CROSS JOIN LATERAL unnest(gone.keys) AS g(key)
-      WHERE k.target_id = ${targetId}::uuid AND k.key = g.key AND k.page_id = gone.page_id
+      DELETE FROM stage_reference_pages
+      WHERE target_id = ${targetId}::uuid AND ${which}
+      RETURNING page_id::text AS page_id, keys
     `,
-  );
+  )) as unknown as { page_id: string; keys: string[] }[];
+  await applyKeyRows(tx, "stage_reference_keys", targetId, {
+    adds: [],
+    drops: gone.flatMap((r) => r.keys.map((key) => ({ pageId: r.page_id, key }))),
+  });
 }
 
 /**
  * #1964 — write the target's reference keys as rows anew from the arrays:
- * the rebuild-from-source of `stage_reference_keys` and its backfill. The
- * records' fingerprint names the check that wrote them; a record another
- * check wrote (another Caelo, which may predate the rows) is rebuilt
- * before it is read or written ({@link updateReferenceRecords}); a branch's
- * check does not serve from such records at all.
+ * the rebuild-from-source of `stage_reference_keys`. Records whose writer
+ * did not keep the rows (`stage_reference_state.key_rows_at`) are rebuilt
+ * before they are read or written ({@link updateReferenceRecords}); a
+ * branch's check does not serve from such records at all.
  */
 export async function rebuildReferenceKeyRows(
   tx: TransactionRunner,
   targetId: string,
 ): Promise<void> {
-  await tx.execute(sql`DELETE FROM stage_reference_keys WHERE target_id = ${targetId}::uuid`);
-  await tx.execute(sql`
-    INSERT INTO stage_reference_keys (target_id, key, page_id)
-    SELECT x.target_id, k.key, x.page_id
-    FROM stage_reference_pages x CROSS JOIN LATERAL unnest(x.keys) AS k(key)
-    WHERE x.target_id = ${targetId}::uuid
-    ORDER BY k.key, x.page_id
-    ON CONFLICT DO NOTHING
-  `);
+  await rebuildKeyRows(tx, "stage_reference_keys", targetId);
 }
 
 /**

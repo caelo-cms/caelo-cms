@@ -266,9 +266,14 @@ The reference check keeps its keys the same way (`stage_reference_keys`).
 
 The rows are derived from the arrays, which stay each page's own list (the
 per-page reads: the sample's strata, the later-changes check, the oracle).
-The statement that writes a page's array writes the difference to its
-rows too: the keys it gained are inserted, the keys it lost deleted, a page
-whose keys stayed writes no row. They are rebuilt from the arrays
+A write of a chunk's arrays reads the arrays it replaces first and writes
+the difference to the rows (`key-rows.ts`): the keys a page gained are
+inserted, the keys it lost deleted, a page whose keys stayed writes no row.
+The difference is computed in the generator, and the rows go to Postgres
+as parameter arrays under a custom plan: an anti-join of the unnested
+arrays inside one statement was planned from default row estimates as a
+nested loop, quadratic in a chunk's keys (a layout change that gave every
+page new keys took minutes at 3,620 pages). They are rebuilt from the arrays
 (`rebuildDepKeyRows`, `rebuildReferenceKeyRows`, both behind
 `stage_build.rebuild_read_keys`) only when a writer since did not keep
 them. Each writer says whether it did: the Stage that ended last
