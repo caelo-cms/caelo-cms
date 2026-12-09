@@ -187,8 +187,9 @@ describe("fourth review of #1883 — a stopped build of a large site converges",
       if (!("runId" in end)) throw new Error("the run that ends the build stopped");
       done = end;
     }
-    await site.expectOracleEquals(done);
-    // Nothing changed since: no never-published page is a clock page.
+    // Nothing changed since: no never-published page is a clock page. The
+    // idle Stage keeps every page the build wrote, so its comparison with a
+    // build of every page covers the build's too (one oracle build fewer).
     const idle = await hop(null);
     if (!("runId" in idle)) throw new Error("the idle Stage stopped");
     expect(idle.plan).toMatchObject({
