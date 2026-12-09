@@ -102,7 +102,7 @@ function digestOf(value: unknown): string {
  * this is the computed value.
  */
 export const REFERENCE_CHECK_CODE =
-  "f6b171ceae968b4860fd84c4dadb6b499824482854ab01c5adce1bc3a3d79a3d";
+  "ed0d6e980f99bb1c3c65ece52814b26e5fe03ed45ead35823d90161edc5b55cd";
 
 /**
  * What wrote a check's records: Caelo's release, the check's code and the
@@ -308,23 +308,40 @@ async function readersOfInstances(
   return out;
 }
 
+/** One stored page's issues, as {@link storedIssueRows} reads them. */
+interface StoredIssueRow {
+  readonly page_id: string;
+  readonly issues: StoredIssues;
+}
+
+/**
+ * The target's stored issues, read and parsed once: by the findings of a
+ * scope ({@link findingsFromRecords}) for the instances they name, then for
+ * the findings themselves. Throws {@link RecordsUnreadable} on a record this
+ * release cannot read.
+ */
+async function storedIssueRows(tx: TransactionRunner, targetId: string): Promise<StoredIssueRow[]> {
+  const stored = (await tx.execute(sql`
+    SELECT page_id::text AS page_id, issues FROM stage_reference_pages
+    WHERE target_id = ${targetId}::uuid AND issues IS NOT NULL
+  `)) as unknown as { page_id: string; issues: unknown }[];
+  return stored.map((r) => {
+    const parsed = storedIssuesSchema.safeParse(r.issues);
+    if (!parsed.success) throw new RecordsUnreadable(r.page_id);
+    return { page_id: r.page_id, issues: parsed.data };
+  });
+}
+
 /**
  * Third review of #1926 — the instances the content places of the target's
  * stored issues name: the only ones whose readers a branch's findings may
  * ask for besides those a checked page's own issues name.
  */
-async function issueInstances(tx: TransactionRunner, targetId: string): Promise<Set<string>> {
-  const rows = (await tx.execute(sql`
-    SELECT page_id::text AS page_id, issues FROM stage_reference_pages
-    WHERE target_id = ${targetId}::uuid AND issues IS NOT NULL
-  `)) as unknown as { page_id: string; issues: unknown }[];
+function issueInstances(rows: readonly StoredIssueRow[]): Set<string> {
   const out = new Set<string>();
-  for (const r of rows) {
-    const parsed = storedIssuesSchema.safeParse(r.issues);
-    if (!parsed.success) throw new RecordsUnreadable(r.page_id);
-    for (const view of Object.values(parsed.data.places))
+  for (const r of rows)
+    for (const view of Object.values(r.issues.places))
       if (view.place.kind === "content") out.add(view.place.contentInstanceId);
-  }
   return out;
 }
 
@@ -341,18 +358,12 @@ async function findingsOfRecords(
   /** Pages checked again in this scope that are not stored (null: the page is not in it). */
   overrides: ReadonlyMap<string, CheckedPage | null> = new Map(),
   amongChecked: ReadersAmongChecked = async () => new Map(),
+  /** The stored issues when the caller read them already ({@link storedIssueRows}). */
+  stored: readonly StoredIssueRow[] | null = null,
 ): Promise<ReferenceFinding[]> {
-  const stored = (await tx.execute(sql`
-    SELECT page_id::text AS page_id, issues FROM stage_reference_pages
-    WHERE target_id = ${targetId}::uuid AND issues IS NOT NULL
-  `)) as unknown as { page_id: string; issues: unknown }[];
-  const rows: { page_id: string; issues: StoredIssues }[] = [];
-  for (const r of stored) {
-    if (overrides.has(r.page_id)) continue;
-    const parsed = storedIssuesSchema.safeParse(r.issues);
-    if (!parsed.success) throw new RecordsUnreadable(r.page_id);
-    rows.push({ page_id: r.page_id, issues: parsed.data });
-  }
+  const rows: StoredIssueRow[] = (stored ?? (await storedIssueRows(tx, targetId))).filter(
+    (r) => !overrides.has(r.page_id),
+  );
   for (const [pageId, c] of overrides)
     if (c?.issues) rows.push({ page_id: pageId, issues: c.issues });
   const issues = new Map<string, ScannedIssue & { readonly pages: Set<string> }>();
@@ -539,17 +550,13 @@ async function reachOf(
   const plugins = new Set(referenceCheckPluginIds());
   const reached = new Set<string>();
   const changedPages = new Set<string>();
-  let pluginData = false;
   for (const key of keys) {
     const r = referenceKeyReach(key, plugins);
     if (r.reach === "every-page") return { everyPage: r.cause };
-    if (r.reach === "none") continue;
-    // Compared below: the plugin's link locations by their digest, the
-    // languages and groups it gives pages by the faces the records keep.
-    if (r.reach === "plugin") {
-      pluginData = true;
-      continue;
-    }
+    // A plugin's data is compared below, whatever key it left: its link
+    // locations by their digest, the languages and groups it gives pages by
+    // the faces the records keep.
+    if (r.reach === "none" || r.reach === "plugin") continue;
     for (const k of reachedKeys(key)) reached.add(k);
     if (key.startsWith("page:")) changedPages.add(key.slice("page:".length));
   }
@@ -590,24 +597,25 @@ async function reachOf(
       faceChanged(id, face);
     }
   }
-  if (pluginData) {
-    const seen = new Map(scope.variants);
-    for (const [id, v] of recorded) {
-      if (v === null) seen.delete(id);
-      else seen.set(id, v);
-    }
-    if (state.variants !== variantsDigestOf(seen)) {
-      let after = "00000000-0000-0000-0000-000000000000";
-      for (;;) {
-        const rows = (await tx.execute(sql`
-          SELECT page_id::text AS page_id, target_face FROM stage_reference_pages
-          WHERE target_id = ${targetId}::uuid AND page_id > ${after}::uuid
-          ORDER BY page_id LIMIT 5000
-        `)) as unknown as { page_id: string; target_face: TargetFace }[];
-        for (const r of rows) if (!recorded.has(r.page_id)) faceChanged(r.page_id, r.target_face);
-        if (rows.length < 5000) break;
-        after = rows[rows.length - 1]?.page_id as string;
-      }
+  // On every check, not only after a plugin's write: the answers can move
+  // without one (the host's merge of them, a plugin's code, an external
+  // answer), and every check stores the digest it saw (final look at #1926).
+  const seen = new Map(scope.variants);
+  for (const [id, v] of recorded) {
+    if (v === null) seen.delete(id);
+    else seen.set(id, v);
+  }
+  if (state.variants !== variantsDigestOf(seen)) {
+    let after = "00000000-0000-0000-0000-000000000000";
+    for (;;) {
+      const rows = (await tx.execute(sql`
+        SELECT page_id::text AS page_id, target_face FROM stage_reference_pages
+        WHERE target_id = ${targetId}::uuid AND page_id > ${after}::uuid
+        ORDER BY page_id LIMIT 5000
+      `)) as unknown as { page_id: string; target_face: TargetFace }[];
+      for (const r of rows) if (!recorded.has(r.page_id)) faceChanged(r.page_id, r.target_face);
+      if (rows.length < 5000) break;
+      after = rows[rows.length - 1]?.page_id as string;
     }
   }
   if (state.paths !== scope.lookup.digests.paths) reached.add("lookup:path");
@@ -824,13 +832,14 @@ export async function findingsFromRecords(
   // pages read (a pending header module reaches every page). An instance
   // only a checked page's own issue names is asked for by a second scan of
   // the checked pages, for those instances alone.
-  let named: Set<string>;
+  let storedIssues: StoredIssueRow[];
   try {
-    named = await issueInstances(tx, targetId);
+    storedIssues = await storedIssueRows(tx, targetId);
   } catch (e) {
     if (e instanceof RecordsUnreadable) return null;
     throw e;
   }
+  const named = issueInstances(storedIssues);
   const overrides = new Map<string, CheckedPage | null>(ids.map((id) => [id, null]));
   const instanceReaders = new Map<string, string | Set<string>>();
   const noteReaders = (
@@ -879,6 +888,7 @@ export async function findingsFromRecords(
       scanSiteWide(scope),
       overrides,
       amongChecked,
+      storedIssues,
     );
   } catch (e) {
     if (e instanceof RecordsUnreadable) return null;

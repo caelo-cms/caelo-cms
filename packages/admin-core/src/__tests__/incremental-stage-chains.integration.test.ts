@@ -184,7 +184,7 @@ async function withEnv<T>(vars: Record<string, string>, f: () => Promise<T>): Pr
 
 /** A Stage with `vars` set: the Stage, or how far it got when it stopped between two chunks. */
 async function stageWith(s: OracleSite, vars: Record<string, string>): Promise<Hop> {
-  return withEnv(vars, async () => {
+  const hop = await withEnv(vars, async (): Promise<Hop> => {
     try {
       return { stage: await s.stage() };
     } catch (e) {
@@ -193,6 +193,13 @@ async function stageWith(s: OracleSite, vars: Record<string, string>): Promise<H
       return { stopped: { built: Number(stop[1]), planned: Number(stop[2]) } };
     }
   });
+  // Review of the merge of #1952 — after every hop, stopped or ended, the
+  // content feed's store adds up (its parts' counts equal a recount, no
+  // part or own facts set lost): across two stopped runs taken over, and a
+  // take-over discarded by a build of every page.
+  const store = await s.run<{ ok: boolean }>("content_feed.check_store", {});
+  expect(store).toMatchObject({ ok: true });
+  return hop;
 }
 
 /** The Stage that ends a chain: it must not stop. */

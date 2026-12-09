@@ -58,6 +58,28 @@ async function sqlSystem<T>(fn: (tx: Bun.SQL) => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * As the superuser, with every trigger off (`session_replication_role =
+ * replica`): a write no journal row records, as a change of a plugin's code
+ * or of the host's merge of its answers moves what it answers.
+ */
+async function unjournaled(fn: (tx: Bun.SQL) => Promise<unknown>): Promise<void> {
+  const user = process.env.POSTGRES_USER;
+  if (!user) throw new Error("POSTGRES_USER required (see .env.example)");
+  const url = new URL(ADMIN_URL as string);
+  url.username = user;
+  url.password = process.env.POSTGRES_PASSWORD ?? "";
+  const sql = new SQL(url.toString(), { max: 1 });
+  try {
+    await sql.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL session_replication_role = replica");
+      await fn(tx as unknown as Bun.SQL);
+    });
+  } finally {
+    await sql.end();
+  }
+}
+
 async function sysOp<T>(name: string, args: unknown): Promise<T> {
   const r = await execute(registry, adapter, SYS, name, args);
   if (!r.ok) throw new Error(`${name}: ${JSON.stringify(r.error)}`);
@@ -387,6 +409,33 @@ describe("review of #1926 — the kept reference check with a plugin it reads", 
     const c = await check();
     expect(c.record).toEqual(await wholeSite());
     expect(JSON.stringify(c.record)).toContain(ids.goneLater as string);
+  }, 120_000);
+
+  it("link-resolve answers that move without a write the journal records: every face is compared (final look at #1926)", async () => {
+    await check();
+    const [row] = (await sqlSystem(async (tx) => {
+      await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${ids.plugin}', true)`);
+      return tx`SELECT group_id::text AS group_id FROM plugin_international_site.page_variants
+                WHERE page_id = ${ids.enVersioned}::uuid`;
+    })) as { group_id: string }[];
+    const group = row?.group_id as string;
+    // The en version leaves its group, and no key records it.
+    await unjournaled(
+      (tx) => tx`UPDATE plugin_international_site.page_variants SET group_id = gen_random_uuid()
+                 WHERE page_id = ${ids.enVersioned}::uuid`,
+    );
+    const moved = await check();
+    expect(moved.everyPage).toBeNull();
+    expect(moved.checked).toBeGreaterThan(0);
+    expect(moved.record).toEqual(await wholeSite());
+    expect(JSON.stringify(moved.record)).toContain("variant-missing");
+    await unjournaled(
+      (tx) => tx`UPDATE plugin_international_site.page_variants SET group_id = ${group}::uuid
+                 WHERE page_id = ${ids.enVersioned}::uuid`,
+    );
+    const back = await check();
+    expect(back.record).toEqual(await wholeSite());
+    expect(JSON.stringify(back.record)).not.toContain("variant-missing");
   }, 120_000);
 
   it("a plugin write that moves nothing the check reads checks no page again", async () => {
