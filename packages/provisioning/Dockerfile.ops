@@ -148,7 +148,7 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 # DEBIAN_SNAPSHOT (the same value as apps/admin/Dockerfile,
 # scripts/admin-ops-images.test.ts). The snapshot's Release files expire,
 # hence Check-Valid-Until: no; the archive signature is still checked.
-ARG DEBIAN_SNAPSHOT=20261204T081500Z
+ARG DEBIAN_SNAPSHOT=20261208T175404Z
 
 # python3: gcloud's runtime (the .deb declares python3 >= 3.10).
 # ca-certificates + curl: the verified downloads below; curl is removed
