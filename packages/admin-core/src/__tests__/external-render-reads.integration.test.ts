@@ -28,6 +28,7 @@ import {
 } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { readKey } from "@caelo-cms/shared";
+import { SQL } from "bun";
 import { sql } from "drizzle-orm";
 import { lockPluginRow } from "../locks.js";
 import { registerAdminOps } from "../register.js";
@@ -204,9 +205,26 @@ beforeAll(async () => {
   });
 }, 180_000);
 
+/** The probe's schema in the admin and both public databases: no later test file inherits it. */
+async function dropProbeSchema(): Promise<void> {
+  for (const url of [
+    process.env.ADMIN_DATABASE_URL,
+    process.env.PUBLIC_ADMIN_DATABASE_URL,
+    process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL,
+  ]) {
+    const db = new SQL(url as string);
+    try {
+      await db.unsafe(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
+    } finally {
+      await db.end();
+    }
+  }
+}
+
 afterAll(async () => {
   resetPluginHost();
   await cleanup();
+  await dropProbeSchema();
   await adapter.close();
   rmSync(pluginsRoot, { recursive: true, force: true });
 });
