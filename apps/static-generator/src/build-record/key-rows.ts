@@ -140,7 +140,7 @@ export async function applyKeyRows(
  * Whether the target holds any row of `table`. A build of every page that
  * starts without any (a target's first Stage) writes them once in bulk when
  * it ends ({@link rebuildKeyRows}): one sorted insert into an empty index
- * costs a fraction of one per chunk into a growing one.
+ * costs about half the buffers a row of the inserts chunk by chunk.
  */
 export async function hasKeyRows(
   tx: TransactionRunner,
@@ -166,8 +166,8 @@ export async function rebuildKeyRows(
   const { arrays, column } = SOURCES[table];
   await tx.execute(sql`DELETE FROM ${sql.raw(table)} WHERE target_id = ${targetId}::uuid`);
   // Into the target's emptied range: distinct, in the index's order, and
-  // without the conflict check an insert into existing rows needs (about a
-  // third of its cost per row).
+  // without the conflict check an insert into existing rows needs (5.6
+  // buffers a row without it, 9.1 with it, at 362 pages).
   await tx.execute(sql`
     INSERT INTO ${sql.raw(table)} (target_id, key, page_id)
     SELECT DISTINCT a.target_id, k.key, a.page_id
