@@ -21,6 +21,7 @@
  */
 
 import type {
+  ContentFeedChromeRefs,
   ContentFeedPassProgress,
   PageOutputFacts,
   PlacementChange,
@@ -31,8 +32,10 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import { hostInfra, hostSystemActorId, type LoadedPlugin } from "../dispatch.js";
 import { recordPluginError } from "../runtime-health.js";
 import {
+  type ChunkChromePart,
   type ChunkPage,
   callFinal,
+  chunkPageOf,
   deliverChunk,
   type FeedTarget,
   type Placements,
@@ -70,7 +73,15 @@ interface StoreRow {
   readonly facts: PageOutputFacts;
   readonly audit: PluginAuditPageFacts;
   readonly auditHash: string;
+  readonly chrome: ContentFeedChromeRefs;
   readonly placements: Placements;
+}
+
+/** What one `content_feed.read` gives: pages, the chrome parts they name, deliveries. */
+interface StoreRead {
+  readonly pages: StoreRow[];
+  readonly parts: ChunkChromePart[];
+  readonly deliveries: Delivery[];
 }
 
 interface Delivery {
@@ -288,24 +299,9 @@ export async function runContentFeedPasses(opts: {
     }
   };
   /** Delivers `pages` to `pluginIds`, recording what each received. */
-  const deliver = async (
-    pluginIds: readonly string[],
-    pages: readonly StoreRow[],
-    deliveries: readonly Delivery[],
-  ): Promise<Set<string>> => {
-    const chunkPages = new Map<string, ChunkPage>(
-      pages.map((p) => [
-        p.pageId,
-        {
-          pageId: p.pageId,
-          sourceHash: p.sourceHash,
-          facts: p.facts,
-          audit: p.audit,
-          auditHash: p.auditHash,
-          placements: p.placements,
-        },
-      ]),
-    );
+  const deliver = async (pluginIds: readonly string[], read: StoreRead): Promise<Set<string>> => {
+    const { pages, deliveries } = read;
+    const chunkPages = new Map<string, ChunkPage>(pages.map((p) => [p.pageId, chunkPageOf(p)]));
     const got = new Map(deliveries.map((d) => [`${d.pluginId}:${d.pageId}`, d] as const));
     const chunks: TargetChunk[] = [];
     for (const pluginId of pluginIds) {
@@ -335,6 +331,7 @@ export async function runContentFeedPasses(opts: {
       pass: progress,
       publishedPageCount: store.pageCount,
       pages: chunkPages,
+      parts: new Map(read.parts.map((p) => [p.hash, p] as const)),
       targets: chunks,
     });
     await recordDeliveries(null, result.records);
@@ -386,7 +383,7 @@ export async function runContentFeedPasses(opts: {
           .sort((a, b) => (a === b ? 0 : a === null ? -1 : b === null ? 1 : a < b ? -1 : 1))[0] ??
         null;
       const group = walking.filter(([, c]) => c.at === at).map(([id]) => id);
-      const read = await op<{ pages: StoreRow[]; deliveries: Delivery[] }>("content_feed.read", {
+      const read = await op<StoreRead>("content_feed.read", {
         after: { cursor: at, limit: PASS_CHUNK_PAGES },
         pluginIds: group,
       });
@@ -395,7 +392,7 @@ export async function runContentFeedPasses(opts: {
         await step(group, "sweep", null, 0);
         continue;
       }
-      const ok = await deliver(group, read.pages, read.deliveries);
+      const ok = await deliver(group, read);
       const last = (read.pages[read.pages.length - 1] as StoreRow).pageId;
       await step([...ok], "walk", last, read.pages.length);
       continue;
@@ -457,11 +454,11 @@ export async function runContentFeedPasses(opts: {
     let ok = true;
     for (let i = 0; i < due.length && ok; i += PASS_CHUNK_PAGES) {
       const ids = due.slice(i, i + PASS_CHUNK_PAGES);
-      const read = await op<{ pages: StoreRow[]; deliveries: Delivery[] }>("content_feed.read", {
+      const read = await op<StoreRead>("content_feed.read", {
         pageIds: ids,
         pluginIds: [pluginId],
       });
-      ok = (await deliver([pluginId], read.pages, read.deliveries)).has(pluginId);
+      ok = (await deliver([pluginId], read)).has(pluginId);
       if (ok) {
         for (const id of ids) swept.add(id);
         await step([pluginId], "sweep", at, read.pages.length);
@@ -539,22 +536,18 @@ async function unconfiguredSettingsHash(target: FeedTarget): Promise<string> {
  */
 async function sweepPageSettings(
   target: FeedTarget,
-  deliver: (
-    pluginIds: readonly string[],
-    pages: readonly StoreRow[],
-    deliveries: readonly Delivery[],
-  ) => Promise<Set<string>>,
+  deliver: (pluginIds: readonly string[], read: StoreRead) => Promise<Set<string>>,
 ): Promise<string[] | null> {
   const { plugin } = target.sub;
   if (!target.reader || !plugin.definition.entityConfig?.page) return [];
   const ids = [...(await target.reader.configured("page"))];
   for (let i = 0; i < ids.length; i += SETTINGS_READ_PAGES) {
-    const read = await op<{ pages: StoreRow[]; deliveries: Delivery[] }>("content_feed.read", {
+    const read = await op<StoreRead>("content_feed.read", {
       pageIds: ids.slice(i, i + SETTINGS_READ_PAGES),
       pluginIds: [plugin.pluginId],
     });
     if (read.pages.length === 0) continue;
-    const ok = await deliver([plugin.pluginId], read.pages, read.deliveries);
+    const ok = await deliver([plugin.pluginId], read);
     if (!ok.has(plugin.pluginId)) return null;
   }
   return ids;

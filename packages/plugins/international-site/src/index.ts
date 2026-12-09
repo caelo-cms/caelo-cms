@@ -51,6 +51,7 @@ import {
   renderOwnRowsArgs,
   renderRowsQuery,
   type SitemapContribution,
+  withWholePages,
   z,
 } from "@caelo-cms/plugin-sdk";
 import {
@@ -1393,7 +1394,8 @@ export default definePlugin<PluginContextTier1>({
       if ((args as ContentFeedCall).feed === "draft")
         return judgeDraftChanges(adminQueryOf(ctx), args as ContentFeedDraftArgs);
       const call = args as ContentFeedArgs;
-      return judgeStagedPages(call, await keptTextsOfCall(adminQueryOf(ctx), call));
+      // S3 (#1876): each page judged as a whole, its layout's parts included.
+      return judgeStagedPages(withWholePages(call), await keptTextsOfCall(adminQueryOf(ctx), call));
     },
 
     /**

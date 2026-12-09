@@ -164,6 +164,7 @@ export { type PassSlice, runContentFeedPasses } from "./content-feed/pass.js";
 /** #1843 review (X3) — a Stage's answer rows, applied as the plugin at its commit. */
 export { applyStageRows } from "./content-feed/pending-rows.js";
 export {
+  type DeliveredChromePart,
   type DeliveredPage,
   type FeedStageFinish,
   feedStageRunsInFlight,
@@ -503,6 +504,13 @@ export {
   hasSitemapEntriesContributors,
   type ResolvedVideoEntry,
 } from "./sitemap-entries.js";
+// S3 (#1876) — a staged page's facts in one parse, cut into its own part and its chrome's.
+export {
+  extractStagedPageFacts,
+  type StagedChromePartFacts,
+  type StagedPageFacts,
+  type StagedPageInput,
+} from "./staged-page-facts.js";
 export {
   parseListFilter,
   publicListSql,

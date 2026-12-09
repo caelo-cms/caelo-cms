@@ -21,7 +21,7 @@ import { z } from "zod";
 import { pluginAuditFinding } from "./audit-finding.js";
 // A type-only import: index.ts re-exports this file, and the audit facts live there.
 import type { PluginAuditPageFacts } from "./index.js";
-import type { PageOutputFacts, PlacementChange } from "./page-output.js";
+import type { PageOutputFacts, PageOutputModule, PlacementChange } from "./page-output.js";
 
 /**
  * What items are read from. `stage`: the staged build, as Publish live
@@ -272,8 +272,34 @@ const subscription = z
       })
       .strict()
       .optional(),
+    /**
+     * Staged pages with `output` or `audit`: how a page whose only change
+     * is its layout's chrome (a menu entry, the footer) reaches the plugin
+     * ({@link CONTENT_FEED_CHROME}). Absent: `"pages"`.
+     */
+    chrome: z.enum(["pages", "items"]).optional(),
   })
   .strict();
+
+/**
+ * How a stage subscription takes a change of a page's layout chrome. A
+ * page's facts come in parts: its own (the body's texts and links, and
+ * everything of the page as a whole) and its chrome's, one part per layout
+ * placement (header, breadcrumbs, footer, …) and per stretch of the
+ * layout's own markup, each stored and handed over once by the hash of its
+ * facts however many pages show it ({@link ContentFeedChromePart}).
+ *
+ * - `pages` (the default): a page whose chrome changed comes again whole,
+ *   its own facts with its chrome's parts. For a handler that judges each
+ *   page as a whole: one H1 on the page, the heading order, a few findings
+ *   per rule and page counted over the header, the body and the footer.
+ * - `items`: a page whose only change is its chrome comes as a reference
+ *   change ({@link ContentFeedArgs.chromeChanges}), without its own facts,
+ *   and each part once per call. For a handler that keeps the chrome apart
+ *   from each page (a search index that counts a menu's links once).
+ */
+export const CONTENT_FEED_CHROME = ["pages", "items"] as const;
+export type ContentFeedChromeMode = (typeof CONTENT_FEED_CHROME)[number];
 
 /**
  * Manifest form of `contentFeed` (docs/content-feed.md). One handler
@@ -521,6 +547,16 @@ export const contentFeedManifest = z
           message:
             'ownRows `linked` reads the pages a page links to from its output facts — add "output" to details',
         });
+      if (
+        s.chrome !== undefined &&
+        (s.feed !== "stage" || !(s.details ?? []).some((d) => d === "output" || d === "audit"))
+      )
+        ctx.addIssue({
+          code: "custom",
+          path: ["subscriptions", i, "chrome"],
+          message:
+            'chrome says how a staged page\'s layout parts arrive with its "output" or "audit" facts: drop it, or subscribe to those details of staged pages',
+        });
       if (s.feed === "draft" && s.placementSteps !== undefined)
         ctx.addIssue({
           code: "custom",
@@ -565,15 +601,70 @@ export interface ContentFeedSettings {
   readonly contentInstances: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
 }
 
+/**
+ * A page's layout chrome: the hashes of its parts, in document order
+ * before and after its body. Each part's facts are in the call's
+ * {@link ContentFeedArgs.chrome}.
+ */
+export interface ContentFeedChromeRefs {
+  readonly before: readonly string[];
+  readonly after: readonly string[];
+}
+
+/**
+ * One part of a page's layout chrome: what one layout placement (a header,
+ * the breadcrumbs, a footer) or one stretch of the layout's own markup
+ * shows on the pages that carry it, keyed by the hash of its facts. The
+ * same part on a thousand pages is one part. Its lists are the ones the
+ * page's own facts hold for its body; a text has no section `anchor`.
+ */
+export interface ContentFeedChromePart {
+  readonly hash: string;
+  /** With `details: ["output"]`. */
+  readonly output?: {
+    readonly texts: PageOutputFacts["texts"];
+    readonly links: PageOutputFacts["links"];
+  };
+  /** With `details: ["audit"]`. */
+  readonly audit?: Pick<PluginAuditPageFacts, "texts" | "links" | "headings" | "images">;
+}
+
+/**
+ * A page whose only change is its chrome, to a subscription with
+ * `chrome: "items"`: its parts now, what its chrome's parts are read with
+ * (its language, its layout's modules with their placement counts), and its
+ * settings when subscribed. Its own facts did not change.
+ */
+export interface ContentFeedChromeChange {
+  readonly pageId: string;
+  /** The page's language (`output.lang`). */
+  readonly lang: string;
+  readonly chrome: ContentFeedChromeRefs;
+  /** The page's modules in its layout chrome (`zone: "layout"`), as its output facts list them. */
+  readonly modules: readonly PageOutputModule[];
+  readonly settings?: ContentFeedSettings;
+}
+
 /** One page of a feed call. */
 export interface ContentFeedPage {
   readonly pageId: string;
-  /** With `details: ["output"]`. */
+  /**
+   * With `details: ["output"]`: the page's own output facts. `texts` and
+   * `links` are its body's (the template and the page's placements); the
+   * layout's are in its {@link chrome} parts. {@link wholePageFacts} puts
+   * them together.
+   */
   readonly output?: PageOutputFacts;
   /** With `details: ["settings"]`. */
   readonly settings?: ContentFeedSettings;
-  /** With `details: ["audit"]`. */
+  /**
+   * With `details: ["audit"]`: the page's own audit facts. `texts`,
+   * `links`, `headings` and `images` are its body's; the head and every
+   * other fact are the page's as a whole.
+   */
   readonly audit?: PluginAuditPageFacts;
+  /** With `output` or `audit`: the page's layout parts. */
+  readonly chrome?: ContentFeedChromeRefs;
   /**
    * Per `ownRows` table, the plugin's rows whose key column holds this
    * page's id; for a table with a `group`, also the rows of its group.
@@ -718,6 +809,100 @@ export interface ContentFeedArgs {
   readonly run: ContentFeedRunInputs;
   /** The answer to the previous call's `needs`; null otherwise. */
   readonly more: ContentFeedMore | null;
+  /**
+   * With `output` or `audit`: the facts of every chrome part this call's
+   * pages, its `more` pages and its {@link chromeChanges} name, by hash.
+   */
+  readonly chrome: Readonly<Record<string, ContentFeedChromePart>>;
+  /**
+   * With `chrome: "items"`: pages whose only change is their layout chrome
+   * (a menu entry, the footer), with their parts now; their own facts did
+   * not change and do not come. Empty for `chrome: "pages"`, where such a
+   * page comes again whole in `pages`.
+   */
+  readonly chromeChanges: readonly ContentFeedChromeChange[];
+}
+
+/**
+ * A page's facts as a whole: its own with its chrome's parts put back in
+ * document order (the parts before the body, the body's, the parts after).
+ * The facts a whole-page read gives, but that a chrome text has no section
+ * anchor, and that `output.outputHash` is the own facts' digest joined
+ * with the parts' hashes in document order (`<part>.<own>.<part>`).
+ *
+ * @throws when the call lacks a part the page names (a host fault).
+ * @example
+ *   for (const page of args.pages) {
+ *     const { output, audit } = wholePageFacts(page, args.chrome);
+ *     const h1s = audit?.headings.filter((h) => h.level === 1) ?? [];
+ *   }
+ */
+export function wholePageFacts(
+  page: Pick<ContentFeedPage, "pageId" | "output" | "audit" | "chrome">,
+  chrome: Readonly<Record<string, ContentFeedChromePart>>,
+): { readonly output?: PageOutputFacts; readonly audit?: PluginAuditPageFacts } {
+  const refs = page.chrome ?? { before: [], after: [] };
+  // A page without chrome parts is whole as it is.
+  if (refs.before.length === 0 && refs.after.length === 0)
+    return {
+      ...(page.output ? { output: page.output } : {}),
+      ...(page.audit ? { audit: page.audit } : {}),
+    };
+  const partOf = (hash: string): ContentFeedChromePart => {
+    const part = chrome[hash];
+    if (!part)
+      throw new Error(
+        `content feed: page ${page.pageId} names chrome part ${hash}, which the call does not carry — a host fault, report it with bug_report`,
+      );
+    return part;
+  };
+  const before = refs.before.map(partOf);
+  const after = refs.after.map(partOf);
+  const around = <T>(own: readonly T[], of: (p: ContentFeedChromePart) => readonly T[]): T[] => [
+    ...before.flatMap(of),
+    ...own,
+    ...after.flatMap(of),
+  ];
+  const output = page.output && {
+    ...page.output,
+    texts: around(page.output.texts, (p) => p.output?.texts ?? []),
+    links: around(page.output.links, (p) => p.output?.links ?? []),
+    // The own facts' digest covers the body alone: the whole page's is it
+    // with its parts' hashes in document order (each part is keyed by the
+    // hash of its facts), so equal digests still mean equal facts.
+    outputHash: [...refs.before, page.output.outputHash, ...refs.after].join("."),
+  };
+  const audit = page.audit && {
+    ...page.audit,
+    texts: around(page.audit.texts, (p) => p.audit?.texts ?? []),
+    links: around(page.audit.links, (p) => p.audit?.links ?? []),
+    headings: around(page.audit.headings, (p) => p.audit?.headings ?? []),
+    images: around(page.audit.images, (p) => p.audit?.images ?? []),
+  };
+  return { ...(output ? { output } : {}), ...(audit ? { audit } : {}) };
+}
+
+/**
+ * The call with every page's facts whole ({@link wholePageFacts}), the
+ * pages of its `more` too: for a handler with `chrome: "pages"` that judges
+ * each page as a whole and reads `pages[].output` / `.audit` as before.
+ *
+ * @example
+ *   feed: async (ctx, raw) => {
+ *     const args = withWholePages(raw as ContentFeedArgs);
+ *     return { findings: args.pages.flatMap((p) => checkPage(p.audit, p.output)) };
+ *   },
+ */
+export function withWholePages(args: ContentFeedArgs): ContentFeedArgs {
+  const whole = (p: ContentFeedPage): ContentFeedPage => ({
+    ...p,
+    ...wholePageFacts(p, args.chrome),
+  });
+  return {
+    ...args,
+    pages: args.pages.map(whole),
+    more: args.more && { ...args.more, pages: args.more.pages.map(whole) },
+  };
 }
 
 /** A module as the draft shows it (`items: "modules"`). */

@@ -50,6 +50,7 @@ import {
 import { jsonbParam } from "../sql-helpers.js";
 import { dropPendingRecord } from "../stage/build-record.js";
 import { discardContentFeedRun, discardOrphanedFeedState } from "./content_feed_commit.js";
+import { holdFeedStoreStartLock } from "./content_feed_store.js";
 
 /** What a run that died mid-build says, and what to do about it. */
 export const ORPHANED_RUN_MESSAGE =
@@ -238,6 +239,9 @@ export async function beginRunInTx(
       refusal: true,
     });
   }
+  // Review of #1952 — a site build reads the staged page store: it starts
+  // before or after a rebuild of it (content_feed.rebuild_store), never under one.
+  if (input.buildKind === "site") await holdFeedStoreStartLock(tx);
   const running = (await tx.execute(sql`
     SELECT id::text AS id FROM deploy_runs WHERE status = 'running' AND id <> ${input.runId}::uuid
   `)) as unknown as { id: string }[];

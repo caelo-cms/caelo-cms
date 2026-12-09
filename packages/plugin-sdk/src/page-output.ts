@@ -80,7 +80,11 @@ export interface PageOutputText {
   readonly source: string;
   /** 1–6 when the run is inside a heading ({@link headingLevel}), else null. */
   readonly heading: number | null;
-  /** The `id` of the nearest heading or section at or before the run: the link target of its section. */
+  /**
+   * The `id` of the nearest heading or section at or before the run: the
+   * link target of its section. Null in a chrome part (S3, #1876): the
+   * layout's text belongs to no section of the page.
+   */
   readonly anchor: string | null;
   /** True inside a `<form>`; field labels and buttons are form text. */
   readonly inForm: boolean;
@@ -169,7 +173,12 @@ export interface PageOutputFacts {
   readonly modules: readonly PageOutputModule[];
   readonly texts: readonly PageOutputText[];
   readonly links: readonly PageOutputLink[];
-  /** A digest of everything above; equal digests, equal facts. */
+  /**
+   * A digest of everything above; equal digests, equal facts. A content-feed
+   * page's own facts digest its body's facts; put together with its chrome
+   * parts (`wholePageFacts`) it is that digest and the parts' hashes in
+   * document order, joined by `.`.
+   */
   readonly outputHash: string;
 }
 

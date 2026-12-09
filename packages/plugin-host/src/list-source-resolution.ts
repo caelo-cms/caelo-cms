@@ -48,6 +48,7 @@ import {
   checkPluginMedia,
   checkPluginValue,
   describePluginMedia,
+  holdsNul,
   pluginMediaId,
 } from "./plugin-values.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
@@ -217,7 +218,13 @@ async function checkSourceValues(resolved: ResolvedListSources): Promise<Resolve
         for (const [key, value] of Object.entries(entry.values)) {
           const field = fields.get(key);
           if (!field) {
-            values[key] = value;
+            // A value its source does not declare is not substituted as the
+            // plugin's, so it is checked for what no page text holds here.
+            values[key] = holdsNul(value)
+              ? refusedPluginValue(
+                  pluginValueRefusedMarker(owner.pluginSlug, name, key, "nul-character"),
+                )
+              : value;
             continue;
           }
           const mediaRule = field.type === "media" ? checkPluginMedia(value, facts) : null;

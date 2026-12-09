@@ -12,6 +12,8 @@
  */
 
 import type {
+  ContentFeedChromePart,
+  ContentFeedChromeRefs,
   ContentFeedDraftList,
   ContentFeedDraftPage,
   ContentFeedModule,
@@ -26,6 +28,11 @@ export interface ModelPage {
   readonly path: string;
   readonly output: PageOutputFacts;
   readonly audit: PluginAuditPageFacts;
+  /**
+   * S3 (#1876) — its layout's parts: a breadcrumb of its own before its
+   * body, the footer every page shows after it.
+   */
+  readonly chrome: ContentFeedChromeRefs;
   readonly draft: ContentFeedDraftPage;
 }
 
@@ -35,6 +42,90 @@ export interface SiteModel {
   readonly modules: readonly ContentFeedModule[];
   readonly sharedContent: readonly ContentFeedSharedContent[];
   readonly lists: readonly ContentFeedDraftList[];
+  /** Every chrome part a page names (the footer, each page's breadcrumb), by hash. */
+  readonly chrome: Readonly<Record<string, Required<ContentFeedChromePart>>>;
+  /**
+   * The footer after an edit of its menu (review of #1952): a Stage after
+   * it changes every page's chrome and nothing else, which a subscription
+   * with `chrome: "items"` receives as chrome changes.
+   */
+  readonly changedFooter: Required<ContentFeedChromePart>;
+}
+
+/** The hash of page `i`'s breadcrumb part. */
+function crumbHash(i: number): string {
+  return `c${i.toString(16).padStart(63, "0")}`;
+}
+
+/** A chrome part of `moduleId` with these links (output and audit facts). */
+function chromePart(
+  hash: string,
+  moduleId: string,
+  links: readonly { readonly path: string; readonly text: string }[],
+): Required<ContentFeedChromePart> {
+  return {
+    hash,
+    output: {
+      texts: links.map((l) => ({
+        text: l.text,
+        moduleId,
+        contentInstanceId: null,
+        listItem: null,
+        pluginSlug: null,
+        pluginSource: null,
+        source: "text",
+        heading: null,
+        anchor: null,
+        inForm: false,
+        inLink: true,
+      })),
+      links: links.map((l) => ({
+        href: l.path,
+        path: l.path,
+        targetPageId: null,
+        text: l.text,
+        moduleId,
+        contentInstanceId: null,
+        zone: "layout",
+        pluginSlug: null,
+        pluginSource: null,
+      })),
+    },
+    audit: {
+      texts: links.map((l) => ({
+        text: l.text,
+        moduleId,
+        listItem: null,
+        pluginSlug: null,
+        pluginSource: null,
+        source: "text",
+      })),
+      links: links.map((l) => ({
+        href: `${BASE}${l.path}`,
+        path: l.path,
+        hreflang: null,
+        text: l.text,
+        moduleId,
+        listItem: null,
+        pluginSlug: null,
+        pluginSource: null,
+      })),
+      headings: [],
+      images: [],
+    },
+  } as unknown as Required<ContentFeedChromePart>;
+}
+
+/** The footer every generated page shows: a chrome part, the same at every size. */
+function footerPart(
+  moduleId: string,
+  about: string,
+  hash: string,
+): Required<ContentFeedChromePart> {
+  return chromePart(hash, moduleId, [
+    { path: "/", text: "Home" },
+    { path: "/page-1/", text: about },
+  ]);
 }
 
 const BASE = "https://measure.example";
@@ -95,14 +186,48 @@ export function siteModel(pageCount: number): SiteModel {
       children: [],
     })),
   }));
-  const pages = Array.from({ length: pageCount }, (_, i) => modelPage(i, pageCount, sharedContent));
-  return { pages, modules, sharedContent, lists };
+  // The breadcrumb: a chrome module of its own, after the content modules
+  // (their instances' modules stay as they were).
+  const crumbs: ContentFeedModule = {
+    id: modelId(2, moduleCount),
+    slug: "breadcrumb",
+    displayName: "Breadcrumb",
+    kind: "chrome",
+    html: `<nav><a href="/">Home</a></nav>`,
+    css: "",
+    js: "",
+    fields: [],
+  };
+  modules.push(crumbs);
+  const footerModule = (modules[0] as ContentFeedModule).id;
+  const layout = [footerModule, crumbs.id];
+  const pages = Array.from({ length: pageCount }, (_, i) =>
+    modelPage(i, pageCount, sharedContent, layout),
+  );
+  const footer = footerPart(footerModule, "About us", "f".repeat(64));
+  const chrome: Record<string, Required<ContentFeedChromePart>> = { [footer.hash]: footer };
+  for (let i = 0; i < pageCount; i += 1) {
+    const path = i === 0 ? "/" : `/page-${i}/`;
+    chrome[crumbHash(i)] = chromePart(crumbHash(i), crumbs.id, [
+      { path: "/", text: "Home" },
+      { path, text: `Page ${i}` },
+    ]);
+  }
+  return {
+    pages,
+    modules,
+    sharedContent,
+    lists,
+    chrome,
+    changedFooter: footerPart(footerModule, "About the team", "e".repeat(64)),
+  };
 }
 
 function modelPage(
   i: number,
   pageCount: number,
   sharedContent: readonly ContentFeedSharedContent[],
+  layout: readonly string[],
 ): ModelPage {
   const pageId = modelId(1, i);
   const path = i === 0 ? "/" : `/page-${i}/`;
@@ -139,6 +264,15 @@ function modelPage(
         placementCount: 1,
         contentPlacementCount: 1,
       },
+      ...layout.map((moduleId) => ({
+        moduleId,
+        name: "Chrome",
+        kind: "chrome",
+        zone: "layout",
+        contentInstanceId: null,
+        placementCount: pageCount,
+        contentPlacementCount: pageCount,
+      })),
     ],
     texts: [0, 1, 2].map((t) => ({
       text: t === 0 ? `Section ${i}` : `Paragraph ${t} of page ${i}, with a few words to index.`,
@@ -232,5 +366,12 @@ function modelPage(
       ogDescription: "",
     },
   };
-  return { pageId, path, output, audit, draft };
+  return {
+    pageId,
+    path,
+    output,
+    audit,
+    chrome: { before: [crumbHash(i)], after: ["f".repeat(64)] },
+    draft,
+  };
 }

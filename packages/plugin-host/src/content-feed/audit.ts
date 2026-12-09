@@ -238,7 +238,7 @@ export async function feedFindingsForAudit(
   if (status?.state === "waiting_for_stage")
     return {
       state: "missing",
-      message: `plugin "${slug}" has not read the staged pages yet (it was activated after this Stage was built, which read no page for it). Stage again: the Stage gives it the pages, and the check after it reads its findings.`,
+      message: `plugin "${slug}" has not read the staged pages yet: it was activated after this Stage was built, or no Stage of this Caelo release has filled the staged page store yet (after an update, or a rebuild of the store). Stage again: the Stage gives it the pages, and the check after it reads its findings.`,
     };
   if (status?.state === "failed")
     return {

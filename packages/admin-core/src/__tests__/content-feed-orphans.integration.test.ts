@@ -72,7 +72,7 @@ async function analyze(): Promise<void> {
   const su = new SQL(u.toString());
   try {
     await su.unsafe(
-      "ANALYZE stage_page_fact_sets, stage_page_facts, stage_output_commits, deploy_runs, plugin_feed_rows_pending, plugin_feed_delivery_pending, plugin_feed_findings_pending",
+      "ANALYZE stage_page_sets, stage_pages, stage_chrome_part_sets, stage_chrome_parts, stage_output_commits, deploy_runs, plugin_feed_rows_pending, plugin_feed_delivery_pending, plugin_feed_findings_pending",
     );
   } finally {
     await su.end();
@@ -93,15 +93,22 @@ async function seedRun(status: "running" | "failed" | "succeeded", lease: string
   });
 }
 
-/** Sets of `runId` no store row names: one with facts, one with only its placements. */
+/**
+ * Sets of `runId` no store row names: one with facts, one that names the
+ * facts the store holds (only its placements, chrome or source moved), and
+ * a chrome part (S3, #1876).
+ */
 async function seedSets(runId: string): Promise<void> {
   await sqlSystem(async (tx) => {
     await tx`
-      INSERT INTO stage_page_fact_sets (run_id, page_id, source_hash, facts_hash, facts, audit_hash, audit_facts)
+      INSERT INTO stage_page_sets (run_id, page_id, source_hash, facts_hash, facts, audit_hash, audit_facts)
       VALUES (${runId}::uuid, ${crypto.randomUUID()}::uuid, ${HASH}, ${HASH}, '{}'::jsonb, ${HASH}, '{}'::jsonb)`;
     await tx`
-      INSERT INTO stage_page_fact_sets (run_id, page_id, source_hash, placements)
-      VALUES (${runId}::uuid, ${crypto.randomUUID()}::uuid, ${HASH}, '[]'::jsonb)`;
+      INSERT INTO stage_page_sets (run_id, page_id, source_hash, facts_hash, audit_hash, placements)
+      VALUES (${runId}::uuid, ${crypto.randomUUID()}::uuid, ${HASH}, ${HASH}, ${HASH}, '[]'::jsonb)`;
+    await tx`
+      INSERT INTO stage_chrome_part_sets (run_id, hash, output, audit)
+      VALUES (${runId}::uuid, ${HASH}, '{}'::jsonb, '{}'::jsonb)`;
   });
 }
 
@@ -129,7 +136,8 @@ async function leftOf(runId: string): Promise<Record<string, number>> {
   return sqlSystem(async (tx) => {
     const out: Record<string, number> = {};
     for (const table of [
-      "stage_page_fact_sets",
+      "stage_page_sets",
+      "stage_chrome_part_sets",
       "plugin_feed_rows_pending",
       "plugin_feed_run_plugins",
       "plugin_feed_delivery_pending",
@@ -148,7 +156,8 @@ async function leftOf(runId: string): Promise<Record<string, number>> {
 }
 
 const none = {
-  stage_page_fact_sets: 0,
+  stage_page_sets: 0,
+  stage_chrome_part_sets: 0,
   plugin_feed_rows_pending: 0,
   plugin_feed_run_plugins: 0,
   plugin_feed_delivery_pending: 0,
@@ -273,7 +282,7 @@ describe("a Stage whose process died (#1845 review)", () => {
         leaseTtlMs: 60_000,
       }),
     );
-    const sets = async (runId: string) => (await leftOf(runId)).stage_page_fact_sets;
+    const sets = async (runId: string) => (await leftOf(runId)).stage_page_sets;
     expect(await sets(failed)).toBe(0);
     expect(await sets(gone)).toBe(0);
     expect(await sets(committedThenFailed)).toBe(1);
@@ -281,7 +290,7 @@ describe("a Stage whose process died (#1845 review)", () => {
     expect(await sets(running)).toBe(2);
     const store = await sqlSystem(
       async (tx) =>
-        (await tx`SELECT page_id::text AS page_id FROM stage_page_facts WHERE run_id = ${committedThenFailed}::uuid`) as {
+        (await tx`SELECT page_id::text AS page_id FROM stage_pages WHERE run_id = ${committedThenFailed}::uuid`) as {
           page_id: string;
         }[],
     );
@@ -332,7 +341,7 @@ describe("a Stage whose process died (#1845 review)", () => {
     expect(at20k).toBeLessThanOrEqual(at2k + 10);
     expect(at20k).toBeLessThan(200);
     await adapter.withAdminTransaction(SYS, (tx) => discardOrphanedFeedState(tx));
-    expect((await leftOf(committed)).stage_page_fact_sets).toBe(20000);
+    expect((await leftOf(committed)).stage_page_sets).toBe(20000);
   }, 120_000);
 
   it("drops the pending rows of a run that failed before its commit (a zombie build)", async () => {
@@ -340,7 +349,7 @@ describe("a Stage whose process died (#1845 review)", () => {
     // then died before its commit: no sets, but rows, deliveries, findings.
     const zombie = await seedRun("failed", null);
     await seedPending(zombie);
-    await sqlSystem((tx) => tx`DELETE FROM stage_page_fact_sets WHERE run_id = ${zombie}::uuid`);
+    await sqlSystem((tx) => tx`DELETE FROM stage_page_sets WHERE run_id = ${zombie}::uuid`);
     await adapter.withAdminTransaction(SYS, (tx) => discardOrphanedFeedState(tx));
     expect(await leftOf(zombie)).toEqual(none);
   });

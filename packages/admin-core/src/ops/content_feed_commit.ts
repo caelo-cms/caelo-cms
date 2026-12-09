@@ -213,6 +213,11 @@ async function voidedPlugins(tx: TransactionRunner, runId: string): Promise<Set<
  * values were stored out of line, so a Stage after a change to a module on
  * every page wrote them twice and deleted them once: 29,500 of its 52,000
  * buffers at 362 pages. Now it writes them once and updates a small row.
+ *
+ * S3 (#1876): a row of the run without facts names the own facts the store
+ * holds for its page: the store keeps them where they are and takes the
+ * row's source, chrome and placements. The chrome parts the run's pages
+ * name are counted first ({@link commitChromeParts}).
  */
 async function commitStore(tx: TransactionRunner, runId: string): Promise<void> {
   const [end] = (await tx.execute(sql`
@@ -225,50 +230,145 @@ async function commitStore(tx: TransactionRunner, runId: string): Promise<void> 
   }[];
   if (!end) {
     await discardFactSets(tx, runId);
+    await discardPartSets(tx, runId);
     return;
   }
+  // Before the store rows change: the references they hold are counted.
+  await commitChromeParts(tx, runId, end.leaving);
   if (end.leaving.length > 0) {
     await tx.execute(sql`
-      DELETE FROM stage_page_fact_sets s USING stage_page_facts f
+      DELETE FROM stage_page_sets s USING stage_pages f
       WHERE f.page_id = ANY(${uuidArray(end.leaving)}) AND s.run_id = f.run_id AND s.page_id = f.page_id
     `);
-    await tx.execute(
-      sql`DELETE FROM stage_page_facts WHERE page_id = ANY(${uuidArray(end.leaving)})`,
-    );
+    await tx.execute(sql`DELETE FROM stage_pages WHERE page_id = ANY(${uuidArray(end.leaving)})`);
   }
   // The store rows name the Stage's sets; the sets they named before go.
   // One statement, so the run's sets are read once, and the delete reads
   // the store rows as they were before the insert changes them.
   await tx.execute(sql`
     WITH n AS (
-      SELECT page_id, run_id, source_hash, facts_hash, audit_hash, placements
-      FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid AND facts IS NOT NULL
+      SELECT page_id, run_id, source_hash, facts_hash, audit_hash, chrome_before, chrome_after, placements
+      FROM stage_page_sets WHERE run_id = ${runId}::uuid AND facts IS NOT NULL
     ), replaced AS (
-      DELETE FROM stage_page_fact_sets s USING n, stage_page_facts f
+      DELETE FROM stage_page_sets s USING n, stage_pages f
       WHERE f.page_id = n.page_id AND f.run_id <> n.run_id
         AND s.run_id = f.run_id AND s.page_id = f.page_id
     )
-    INSERT INTO stage_page_facts (page_id, run_id, source_hash, facts_hash, audit_hash, placements, updated_at)
-    SELECT page_id, run_id, source_hash, facts_hash, audit_hash, placements, now() FROM n
+    INSERT INTO stage_pages
+      (page_id, run_id, source_hash, facts_hash, audit_hash, chrome_before, chrome_after, placements, updated_at)
+    SELECT page_id, run_id, source_hash, facts_hash, audit_hash, chrome_before, chrome_after, placements, now()
+    FROM n
     ON CONFLICT (page_id) DO UPDATE SET run_id = EXCLUDED.run_id, source_hash = EXCLUDED.source_hash,
       facts_hash = EXCLUDED.facts_hash, audit_hash = EXCLUDED.audit_hash,
+      chrome_before = EXCLUDED.chrome_before, chrome_after = EXCLUDED.chrome_after,
       placements = EXCLUDED.placements, updated_at = now()
   `);
-  // Only the counts moved: the facts the store names are this build's.
+  // The page's own facts read as the store holds them: they stay where they
+  // are; its source (its chrome, say), chrome and counts are this build's.
+  const [kept] = (await tx.execute(sql`
+    WITH k AS (
+      SELECT page_id, source_hash, facts_hash, audit_hash, chrome_before, chrome_after, placements
+      FROM stage_page_sets WHERE run_id = ${runId}::uuid AND facts IS NULL
+    ), updated AS (
+      UPDATE stage_pages f SET source_hash = k.source_hash, chrome_before = k.chrome_before,
+        chrome_after = k.chrome_after, placements = k.placements, updated_at = now()
+      FROM k
+      WHERE f.page_id = k.page_id AND f.facts_hash = k.facts_hash AND f.audit_hash = k.audit_hash
+      RETURNING f.page_id
+    )
+    SELECT (SELECT count(*) FROM k)::int AS rows, (SELECT count(*) FROM updated)::int AS applied
+  `)) as unknown as { rows: number; applied: number }[];
+  if (kept && kept.applied !== kept.rows)
+    throw new Error(
+      `content feed: ${kept.rows - kept.applied} of the Stage's pages name own facts the staged page store does not hold — the store changed under a running Stage, a bug (report it with bug_report)`,
+    );
+  // The rows that named held facts are applied; the run's parts no page of
+  // the store names (written, then not kept) go in the same statement.
   await tx.execute(sql`
-    UPDATE stage_page_facts f SET placements = p.placements, updated_at = now()
-    FROM stage_page_fact_sets p
-    WHERE p.run_id = ${runId}::uuid AND p.facts IS NULL AND f.page_id = p.page_id
-      AND f.source_hash = p.source_hash
+    WITH unnamed AS (
+      DELETE FROM stage_chrome_part_sets s WHERE s.run_id = ${runId}::uuid
+        AND (SELECT 1 FROM stage_chrome_parts p WHERE p.hash = s.hash AND p.run_id = s.run_id LIMIT 1) IS NULL
+    )
+    DELETE FROM stage_page_sets WHERE run_id = ${runId}::uuid AND facts IS NULL
   `);
-  await tx.execute(
-    sql`DELETE FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid AND facts IS NULL`,
-  );
   await tx.execute(sql`
-    INSERT INTO stage_page_store (id, filled_run_id, page_count, module_counts, updated_at)
-    VALUES (true, ${runId}::uuid, ${end.page_count}, ${jsonbParam(end.module_counts)}, now())
-    ON CONFLICT (id) DO UPDATE SET filled_run_id = EXCLUDED.filled_run_id, page_count = EXCLUDED.page_count,
+    INSERT INTO stage_page_store (id, filled_run_id, parts_filled_run_id, page_count, module_counts, updated_at)
+    VALUES (true, ${runId}::uuid, ${runId}::uuid, ${end.page_count}, ${jsonbParam(end.module_counts)}, now())
+    ON CONFLICT (id) DO UPDATE SET filled_run_id = EXCLUDED.filled_run_id,
+      parts_filled_run_id = EXCLUDED.parts_filled_run_id, page_count = EXCLUDED.page_count,
       module_counts = EXCLUDED.module_counts, updated_at = now()
+  `);
+}
+
+/**
+ * S3 (#1876) — counts the store's references to chrome parts as the
+ * Stage's commit changes them: + each part the run's rows name, − each part
+ * the store rows they replace named and each part a leaving page named. A
+ * part that gains its first reference becomes the store's (in the run's
+ * set); one that loses its last goes, with its set. One statement over the
+ * run's rows; every key it touches is a primary key.
+ *
+ * A part the run's rows name that the run did not write and the store does
+ * not hold, a reference count below zero, or a part the store must drop but
+ * does not hold, is a fault of the bookkeeping: the commit fails loudly.
+ */
+async function commitChromeParts(
+  tx: TransactionRunner,
+  runId: string,
+  leaving: readonly string[],
+): Promise<void> {
+  const [check] = (await tx.execute(sql`
+    WITH n AS (
+      SELECT page_id, chrome_before || chrome_after AS chrome
+      FROM stage_page_sets WHERE run_id = ${runId}::uuid
+    ), o AS (
+      SELECT f.chrome_before || f.chrome_after AS chrome
+      FROM stage_pages f JOIN n ON n.page_id = f.page_id
+      UNION ALL
+      SELECT f.chrome_before || f.chrome_after
+      FROM stage_pages f WHERE f.page_id = ANY(${uuidArray(leaving)})
+    ), d AS (
+      SELECT h, sum(k)::int AS k FROM (
+        SELECT unnest(n.chrome) AS h, 1 AS k FROM n
+        UNION ALL
+        SELECT unnest(o.chrome), -1 FROM o
+      ) x GROUP BY h HAVING sum(k) <> 0
+    ), held AS (
+      SELECT d.h, d.k, p.refs, p.run_id FROM d LEFT JOIN stage_chrome_parts p ON p.hash = d.h
+    ), up AS (
+      -- Data-modifying CTEs run whether read or not (as gone_sets and added).
+      UPDATE stage_chrome_parts p SET refs = p.refs + held.k FROM held
+      WHERE p.hash = held.h AND held.refs + held.k > 0
+    ), gone AS (
+      DELETE FROM stage_chrome_parts p USING held
+      WHERE p.hash = held.h AND held.refs + held.k = 0
+      RETURNING p.hash, p.run_id
+    ), gone_sets AS (
+      DELETE FROM stage_chrome_part_sets s USING gone
+      WHERE s.run_id = gone.run_id AND s.hash = gone.hash
+    ), added AS (
+      INSERT INTO stage_chrome_parts (hash, run_id, refs)
+      SELECT held.h, ${runId}::uuid, held.k FROM held WHERE held.refs IS NULL AND held.k > 0
+      RETURNING hash
+    )
+    SELECT
+      (SELECT count(*) FROM held WHERE held.refs IS NULL AND held.k < 0)::int AS unheld,
+      (SELECT count(*) FROM held WHERE held.refs + held.k < 0)::int AS negative,
+      (SELECT count(*) FROM added a
+       WHERE (SELECT 1 FROM stage_chrome_part_sets s
+              WHERE s.run_id = ${runId}::uuid AND s.hash = a.hash LIMIT 1) IS NULL)::int AS unwritten
+  `)) as unknown as { unheld: number; negative: number; unwritten: number }[];
+  if (check && (check.unheld > 0 || check.negative > 0 || check.unwritten > 0))
+    throw new Error(
+      `content feed: the staged page store's chrome parts do not add up at the commit of Stage ${runId} (${check.unwritten} named but never written, ${check.unheld} dropped but not held, ${check.negative} below zero) — a bug in the store's bookkeeping (report it with bug_report)`,
+    );
+}
+
+/** Drops a Stage's chrome part sets the store does not name: all of them for a Stage that never committed. */
+async function discardPartSets(tx: TransactionRunner, runId: string): Promise<void> {
+  await tx.execute(sql`
+    DELETE FROM stage_chrome_part_sets s WHERE s.run_id = ${runId}::uuid
+      AND (SELECT 1 FROM stage_chrome_parts p WHERE p.hash = s.hash AND p.run_id = s.run_id LIMIT 1) IS NULL
   `);
 }
 
@@ -359,8 +459,8 @@ async function applyPendingRows(
  */
 async function discardFactSets(tx: TransactionRunner, runId: string): Promise<void> {
   await tx.execute(sql`
-    DELETE FROM stage_page_fact_sets s WHERE s.run_id = ${runId}::uuid
-      AND NOT EXISTS (SELECT 1 FROM stage_page_facts f WHERE f.page_id = s.page_id AND f.run_id = s.run_id)
+    DELETE FROM stage_page_sets s WHERE s.run_id = ${runId}::uuid
+      AND NOT EXISTS (SELECT 1 FROM stage_pages f WHERE f.page_id = s.page_id AND f.run_id = s.run_id)
   `);
 }
 
@@ -385,7 +485,7 @@ async function stillCatchingUp(tx: TransactionRunner, pluginId: string): Promise
   if (!s || s.digest === null || s.pass_digest !== null || s.pass_requested_at !== null)
     return true;
   const store = (await tx.execute(
-    sql`SELECT page_id::text AS page_id, source_hash FROM stage_page_facts`,
+    sql`SELECT page_id::text AS page_id, source_hash FROM stage_pages`,
   )) as unknown as { page_id: string; source_hash: string }[];
   const received = (await tx.execute(sql`
     SELECT item_id::text AS item_id, source_hash, digest FROM plugin_feed_deliveries
@@ -443,12 +543,14 @@ function runsOf(table: string) {
  * gate, #1845 follow-up). A committed run (`stage_output_commits`) is never
  * dead. A run whose record is gone is dead unless its first set (by key) is
  * one the store names: a commit leaves only named sets of its run behind,
- * so the first one says it for all of them.
+ * so the first one says it for all of them. Its chrome part sets (S3,
+ * #1876) are read the same way.
  */
 export function orphanedRunsStatement() {
   return sql`
     WITH candidates AS (
-      SELECT run_id FROM ${runsOf("stage_page_fact_sets")} s
+      SELECT run_id FROM ${runsOf("stage_page_sets")} s
+      UNION SELECT run_id FROM ${runsOf("stage_chrome_part_sets")} c
       UNION SELECT run_id FROM ${runsOf("plugin_feed_rows_pending")} r
       UNION SELECT run_id FROM ${runsOf("plugin_feed_delivery_pending")} d
       UNION SELECT run_id FROM ${runsOf("plugin_feed_findings_pending")} f
@@ -460,10 +562,15 @@ export function orphanedRunsStatement() {
     WHERE coalesce((SELECT d.status FROM deploy_runs d WHERE d.id = c.run_id LIMIT 1), 'gone')
             IN ('failed', 'gone')
       AND (SELECT 1 FROM stage_output_commits o WHERE o.run_id = c.run_id LIMIT 1) IS NULL
-      AND (SELECT 1 FROM stage_page_facts f
+      AND (SELECT 1 FROM stage_pages f
            WHERE f.run_id = c.run_id
-             AND f.page_id = (SELECT s.page_id FROM stage_page_fact_sets s
+             AND f.page_id = (SELECT s.page_id FROM stage_page_sets s
                               WHERE s.run_id = c.run_id ORDER BY s.page_id LIMIT 1)
+           LIMIT 1) IS NULL
+      AND (SELECT 1 FROM stage_chrome_parts p
+           WHERE p.run_id = c.run_id
+             AND p.hash = (SELECT s.hash FROM stage_chrome_part_sets s
+                           WHERE s.run_id = c.run_id ORDER BY s.hash LIMIT 1)
            LIMIT 1) IS NULL
   `;
 }
@@ -494,6 +601,7 @@ export async function discardOrphanedFeedState(tx: TransactionRunner): Promise<v
 /** Drops what a Stage delivered and wrote for the feed: it never counts (a failed or superseded Stage). */
 export async function discardContentFeedRun(tx: TransactionRunner, runId: string): Promise<void> {
   await discardFactSets(tx, runId);
+  await discardPartSets(tx, runId);
   await tx.execute(sql`DELETE FROM plugin_feed_rows_pending WHERE run_id = ${runId}::uuid`);
   await tx.execute(sql`DELETE FROM plugin_feed_run_plugins WHERE run_id = ${runId}::uuid`);
   await tx.execute(sql`DELETE FROM plugin_feed_delivery_pending WHERE run_id = ${runId}::uuid`);
