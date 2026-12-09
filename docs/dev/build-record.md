@@ -320,11 +320,12 @@ the table by a key (`pluginReaders:`); every change names the table
 
 A build's render pass (plugin-host `render-pass.ts`) hands every chunk the
 plugin rows its first read found, though the build's plugin calls each run
-in a transaction of their own (and its chunks too, #1942). That is safe for
-the record: every read the pass keeps is made after the Stage's drain
-mark, a page records the keys of the rows it was handed, and a change made
-after the mark stays noted for the next Stage (`loadChanges` clears only
-keys first noted up to the mark), which builds every page that recorded it.
+in a transaction of their own, and its chunks commit one by one (#1883).
+That is safe for the record: every read the pass keeps is made after its
+run's drain mark, a page records the keys of the rows it was handed, and a
+change made after the mark stays noted for the next Stage (`loadChanges`
+clears only keys first noted up to the mark), which plans every page by
+the keys its own build did not see.
 
 A `byKey` read (plain) is recorded whole: which keys a call reads depends on
 every page it is asked about, so a key-by-key record would differ between a

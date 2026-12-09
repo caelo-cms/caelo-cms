@@ -11,21 +11,22 @@
  * bound memory.
  *
  * A pass is NOT one state. A build's plugin calls each run in a transaction
- * of their own (generator-subprocess.ts `pluginCallChannel`), and with a
- * transaction per chunk (#1942) the build's own reads move on between
- * chunks too, while the pass hands every chunk the rows its first read
- * found (for as long as it lives, `PASS_TTL_MS`). That is safe for a Stage
- * because of what its record promises, not because the state stands still:
+ * of their own (generator-subprocess.ts `pluginCallChannel`), and since
+ * #1883 the build commits chunk by chunk, each in its own transaction, while
+ * the pass hands every chunk the rows its first read found (for as long as
+ * it lives, `PASS_TTL_MS`). That is safe for a Stage because of what its
+ * record promises, not because the state stands still:
  *
- * 1. Every read a build's pass keeps is made after the Stage's drain mark:
- *    the pass is keyed by the run's id and begins with the build, which
- *    starts once the drain has taken its mark (deploy-trigger.ts).
+ * 1. Every read a build's pass keeps is made after its run's drain mark:
+ *    the pass is keyed by the run's id and begins with the run, which
+ *    starts once the drain has taken its mark (deploy-trigger.ts); a run
+ *    that continues a stopped build has an id and a pass of its own.
  * 2. A page records the keys of the rows it was handed, whichever read
  *    they came from (render-own-rows.ts `keysOf`).
  * 3. A change made after the mark stays noted for the next Stage: the
  *    Stage clears only the keys first noted up to its mark (the static
- *    generator's record-io.ts `loadChanges`), and the next Stage builds
- *    every page that recorded one of them.
+ *    generator's record-io.ts `loadChanges`), and a page is planned again by
+ *    every key its own build did not see (#1883, build-plan.ts).
  *
  * So a page built in a later chunk from a row a change after the mark made
  * stale (or a page built from a newer row than another chunk's) is built
