@@ -103,7 +103,7 @@ gets no such rewrite on a re-render: declared sources have no image field.
 **Stored with the run.** `deploy_source_templates(run_id, tpl_hash,
 plugin_id, source, source_digest, site_language, template)`,
 `deploy_source_regions(run_id, plugin_id, source, page_id, tpl_hash,
-key_value)` and `deploy_runs.source_template_run_id` (migration 1050).
+key_value)` and `deploy_runs.source_template_run_id` (migration 1177).
 `tplHash` is the first 16 hex digits of sha256 over source, declaration
 digest, site language and template. A run stores every region its files
 carry: the ones it rendered and, on an incremental Stage that keeps a
@@ -213,7 +213,7 @@ part of the manifest digest.
 through `pages.place_module` in the same transaction. The copy's slug is
 `<plugin>-<template>`, then `-2`, `-3`. Its row remembers where it came
 from (`modules.source_plugin_id`, `source_template`, `source_version`,
-`source_digest`, migration 1051), written with the row. Every module
+`source_digest`, migration 1178), written with the row. Every module
 snapshot carries it (`ModuleState.origin`), and the paths that write a
 snapshot back (`revert_module`, `revert_site`, the Stage's merge) restore
 it, so a reverted or merged copy keeps its offer and its contract check
@@ -317,5 +317,5 @@ reaches the live page with the next plugin-data tick.
 | Marks | `admin-core/src/plugin-data/page-data-marks.ts`, `plugin-data/stale-pages.ts` |
 | Module templates | `plugin-host/src/page-data/module-templates.ts`, `admin-core/src/ops/content/module-templates.ts`, tools `insert-module-template.ts`, `list-module-templates.ts` |
 | Contract check | `admin-core/src/quality/checks/plugin-module-contract{,-source}.ts` |
-| Schema | `cms_admin` 1050 (regions), 1051 (module origin) |
+| Schema | `cms_admin` 1177 (regions), 1178 (module origin) |
 | Tests | `plugin-host/src/page-data/read.integration.test.ts`, `shared/src/page-data-regions.test.ts`, `admin-core/src/__tests__/{page-data-regions,page-data-build,page-data-media,module-templates}.integration.test.ts`, `admin-core/src/ops/content/module-templates.test.ts`, `apps/admin/e2e/module-template-badge.browser.ts` |

@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1057 — epic #1893 part C (#1896): how each gateway sends mail.
+-- 1180 — epic #1893 part C (#1896): how each gateway sends mail.
 --
 -- The mails a visitor triggers (a confirmation, a team notice) are sent by
 -- the gateway that took the write, inside the visitor's request, with that

@@ -1,11 +1,11 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1043 — epic #1893 part B: rows core holds for a plugin's
+-- 1176 — epic #1893 part B: rows core holds for a plugin's
 -- format-2 tables (docs/plugin-tables.md, legacy data).
 --
 --   plugin_legacy_rows  one row of a plugin table that core kept before
 --       manifest format 2 (comment_archive's approved comments, copied in
---       by the contract migration 1076). The loader's one-time legacy
+--       by the contract migration 1184). The loader's one-time legacy
 --       step drains a plugin's rows into its admin twin when the plugin
 --       loads in format 2: each row is validated against the table's
 --       declaration like collected data, inserted by its id (so a repeated

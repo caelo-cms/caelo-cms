@@ -24,7 +24,7 @@ export interface ModuleOriginColumns {
  * The origin a module row records; null for a module the site wrote.
  *
  * @throws when only some of the four columns are set, which the
- *   `modules_source_complete` constraint (migration 1051) rules out.
+ *   `modules_source_complete` constraint (migration 1178) rules out.
  */
 export function moduleOriginOf(row: ModuleOriginColumns): ModuleOrigin | null {
   const { source_plugin_id, source_template, source_version, source_digest } = row;

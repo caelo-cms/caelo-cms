@@ -2,7 +2,7 @@
 
 /**
  * How each gateway sends the mails a visitor triggers (epic #1893 part C,
- * cms_admin 1057 `gateway_mail_config`, docs/dev/mail.md): the sender, the
+ * cms_admin 1180 `gateway_mail_config`, docs/dev/mail.md): the sender, the
  * SMTP server of an SMTP key, and the caps, per environment. The key itself
  * never passes these ops: a human pastes it under Settings → Email and the
  * admin adds it to the environment's secret (email/gateway-mail-key.ts);
@@ -88,7 +88,7 @@ interface ConfigRow {
 }
 
 /**
- * Both environments' settings. The rows are seeded by migration 1057; a
+ * Both environments' settings. The rows are seeded by migration 1180; a
  * missing one is a broken install, said loudly (no default at read time).
  */
 export async function readGatewayMail(
@@ -104,7 +104,7 @@ export async function readGatewayMail(
     const r = rows.find((x) => x.environment === env);
     if (!r) {
       throw new Error(
-        `gateway_mail_config has no "${env}" row: run the database migrations (cms_admin 1057 seeds both)`,
+        `gateway_mail_config has no "${env}" row: run the database migrations (cms_admin 1180 seeds both)`,
       );
     }
     return {
@@ -231,7 +231,7 @@ export const recordGatewayMailKeyOp = defineOperation({
       return err({
         kind: "HandlerError",
         operation: "gateway_mail.record_key",
-        message: `gateway_mail_config has no "${input.environment}" row: run the database migrations (1057 seeds it)`,
+        message: `gateway_mail_config has no "${input.environment}" row: run the database migrations (1180 seeds it)`,
       });
     }
     await recordAudit(tx, {

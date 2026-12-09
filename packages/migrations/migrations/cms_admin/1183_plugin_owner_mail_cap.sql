@@ -1,10 +1,10 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1060 — epic #1893 part C (#1735): the Owner's own daily mail cap per
+-- 1183 — epic #1893 part C (#1735): the Owner's own daily mail cap per
 -- plugin.
 --
 -- A plugin that declares mails may send at most the cap approved with it
--- in any 24 hours (`capabilityConstraints.email.maxDailySends`, 1059). The
+-- in any 24 hours (`capabilityConstraints.email.maxDailySends`, 1182). The
 -- Owner can hold one plugin to less: one row here per plugin, set or
 -- cleared at Settings → Plugins (`plugins.set_mail_cap`, human-only).
 -- The admin's ledger counts the plugin's mails against the lower of the

@@ -111,7 +111,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await admin(async (tx) => {
     await tx`DELETE FROM owner_settings_pending_actions WHERE proposed_by = ${AI.actorId}::uuid`;
-    // Back to the defaults migration 1057 seeds.
+    // Back to the defaults migration 1180 seeds.
     await tx`UPDATE gateway_mail_config SET from_address = NULL, from_name = NULL, smtp_host = NULL,
              smtp_port = NULL, smtp_secure = NULL, key_transport = NULL, key_set_at = NULL,
              per_recipient_per_day = 5, team_per_hour = 30,

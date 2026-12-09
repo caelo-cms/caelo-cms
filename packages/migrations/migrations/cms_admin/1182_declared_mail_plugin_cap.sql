@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1059 — epic #1893 part C (#1896, #1735): the daily mail cap of each
+-- 1182 — epic #1893 part C (#1896, #1735): the daily mail cap of each
 -- plugin.
 --
 -- Every plugin that declares mails says how many it may send from the

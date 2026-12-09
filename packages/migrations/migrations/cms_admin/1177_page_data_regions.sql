@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1050 — page data regions (epic #1893 part B, docs/plugin-page-data.md).
+-- 1177 — page data regions (epic #1893 part B, docs/plugin-page-data.md).
 --
 -- A build marks the section a module renders from a declared list source
 -- over a table without a draft (a rating, approved comments) as a region,

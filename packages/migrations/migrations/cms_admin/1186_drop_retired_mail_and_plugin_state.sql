@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: MPL-2.0
 -- caelo:contract drops mail_delivery_caps.staging_per_hour and plugin_site_search.public_settings; the previous release's admin caps the staging outbox drain by the column and site-search 1.x projects its counting switch from the table
 --
--- 1078 — epic #1893 parts B and C: state of removed paths.
+-- 1186 — epic #1893 parts B and C: state of removed paths.
 --
 --   - `mail_delivery_caps.staging_per_hour` capped the admin's drain of
 --     the staging site's mail outbox (#1337). The outbox is gone (cms_public
