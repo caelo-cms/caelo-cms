@@ -165,6 +165,19 @@ describe("#1880 — render point declarations", () => {
     ).toThrow("a timestamp column: a render reads by text");
   });
 
+  it("refuses a key prefix of a column that is no text", () => {
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: {
+          contributions: {
+            byValue: [{ table: "page_variants", column: "page_id", prefix: "1" }],
+          },
+        },
+      }),
+    ).toThrow("a prefix is read of a text column only");
+  });
+
   it("refuses a fixed key spelled other than its column's text", () => {
     expect(() =>
       manifestFromDefinition({

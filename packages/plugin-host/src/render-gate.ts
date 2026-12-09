@@ -176,15 +176,20 @@ export function renderGate(args: {
   const scopeModules = new Set<string>();
   const kindOf = (table: string, column: string) =>
     renderColumnKind(plugin.definition.tables?.[table]?.columns, column);
-  /** The withheld item rows' keys, per table and column, as their text. */
-  const brokeredKeys = new Map<string, Map<string, Set<string>>>();
+  /**
+   * The withheld rows' covers, per table and column, as their text: the
+   * call's keys and fixed keys, and the key prefixes (the table's rows of a
+   * declared prefix stayed behind with its item rows).
+   */
+  const brokeredKeys = new Map<string, Map<string, { keys: Set<string>; prefixes: string[] }>>();
   for (const [table, covers] of args.brokered ?? []) {
-    const columns = new Map<string, Set<string>>();
+    const columns = new Map<string, { keys: Set<string>; prefixes: string[] }>();
     for (const c of covers) {
-      if (!("values" in c)) continue;
-      const set = columns.get(c.column) ?? new Set<string>();
-      for (const v of c.values) set.add(renderKeyText(kindOf(table, c.column), v));
-      columns.set(c.column, set);
+      if ("all" in c) continue;
+      const of = columns.get(c.column) ?? { keys: new Set<string>(), prefixes: [] };
+      if ("prefix" in c) of.prefixes.push(c.prefix);
+      else for (const v of c.values) of.keys.add(renderKeyText(kindOf(table, c.column), v));
+      columns.set(c.column, of);
     }
     brokeredKeys.set(table, columns);
   }
@@ -260,11 +265,14 @@ export function renderGate(args: {
       if (sent !== undefined) {
         // A read of the item rows that stayed behind: by values of a key
         // column, each one of the call's keys, spelled as the column's text.
-        const keyed = [...sent].some(([column, keys]) => {
+        const keyed = [...sent].some(([column, { keys, prefixes }]) => {
           const kind = kindOf(table, column);
           return (
             restricted(opName, input, column)?.every(
-              (v) => renderKeySpellingError(kind, v) === null && keys.has(renderKeyText(kind, v)),
+              (v) =>
+                renderKeySpellingError(kind, v) === null &&
+                (keys.has(renderKeyText(kind, v)) ||
+                  (typeof v === "string" && prefixes.some((p) => v.startsWith(p)))),
             ) ?? false
           );
         });

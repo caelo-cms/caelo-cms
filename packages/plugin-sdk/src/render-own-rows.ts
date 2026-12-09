@@ -911,6 +911,16 @@ export function checkRenderOwnRows(
       // A fixed key as the column's text writes it: the key its pages record
       // is the one a change of its row names.
       const kind = renderColumnKind(own[b.table], b.column);
+      // A prefix is a text's: an integer, boolean or uuid column has none a
+      // row's value starts with as the read and the drain compare it.
+      if (
+        b.prefix !== undefined &&
+        !(typeof kind === "string" && /^(string|text|email|enum:.+)$/.test(kind))
+      )
+        issueAt(
+          at("byValue", j),
+          `renderOwnRows reads "${b.table}.${b.column}" by the prefix "${b.prefix}", a ${typeof kind === "string" ? kind : "host"} column: a prefix is read of a text column only — name its keys (equals) instead`,
+        );
       for (const [k, value] of (b.equals ?? []).entries()) {
         const wrong = renderKeySpellingError(kind, value);
         if (wrong !== null)

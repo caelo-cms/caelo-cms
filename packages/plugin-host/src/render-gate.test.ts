@@ -296,6 +296,38 @@ describe("#1880 — a point sees only the columns it declares", () => {
     const note = { id: "n", page_id: UUID, hidden: "h" };
     expect(g.storageAnswer("plugin_storage.list", { table: "notes" }, [note])).toEqual([note]);
   });
+  it("reads a declared prefix of a table whose rows stayed behind", () => {
+    const g = renderGate({
+      plugin: {
+        slug: "probe",
+        pluginId: "p1",
+        definition: { tables: { notes: { columns: { page_id: "uuid", key: "string" } } } },
+      } as unknown as LoadedPlugin,
+      point: "contributions",
+      spec: {
+        byItem: [{ table: "notes", key: "page_id" }],
+        byValue: [{ table: "notes", column: "key", prefix: "shared:" }],
+      },
+      itemPages: new Set([UUID]),
+      groupPages: new Set([UUID]),
+      brokered: new Map([
+        [
+          "notes",
+          [
+            { column: "page_id", values: [UUID] },
+            { column: "key", prefix: "shared:" },
+          ],
+        ],
+      ]),
+    });
+    expect(() =>
+      g.storageRead("plugin_storage.list", { table: "notes", filter: { key: "shared:notice" } }),
+    ).not.toThrow();
+    expect(() =>
+      g.storageRead("plugin_storage.list", { table: "notes", filter: { key: "other" } }),
+    ).toThrow("by the call's keys only");
+  });
+
   it("reads withheld item rows by the call's keys, looked up once per read", () => {
     const g = keyed();
     expect(() =>
