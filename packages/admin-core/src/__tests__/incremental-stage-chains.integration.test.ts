@@ -572,6 +572,8 @@ async function runChain(seed: number): Promise<string> {
   // longer moves with each run). From here on nothing changes, and every
   // run stops at the same boundary: the chain ends within as many runs as
   // its pages take at that pace, and a few more.
+  // FIXME(#1954): never-live pages are clock pages (dated with each run's
+  // start), so a chain of them cannot converge until their date is stable.
   await s.sql(
     (tx) => tx`UPDATE pages SET first_published_at = now() - interval '3 days'
                WHERE slug LIKE ${`${s.prefix}-%`} AND first_published_at IS NULL`,

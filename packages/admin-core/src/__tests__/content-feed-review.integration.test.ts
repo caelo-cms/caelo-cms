@@ -1038,6 +1038,44 @@ describe("a Stage that continues a stopped one keeps what it delivered (review o
     expect(await offer(y, { [p1]: "p1-x" })).toEqual([p1]);
   });
 
+  it("a page read again over a set it took over keeps the facts that set holds (merge of #1952)", async () => {
+    await fresh(["p0", "p1"]);
+    const [, p1] = ids as [string, string];
+    const target = await stagingTarget();
+    const x = await openStage({ [p1]: "p1-x" });
+    await stopped(x.runId);
+    // The plugin's state moved since: its deliveries are not taken over,
+    // so it needs p1 again, whose taken-over set carries facts the store
+    // does not hold.
+    await sqlSystem(async (tx) => {
+      await tx`UPDATE plugin_feed_run_plugins SET digest = ${"f".repeat(64)} WHERE run_id = ${x.runId}::uuid`;
+    });
+    const y = await newRun();
+    await localBuildPluginServices.feedStageAdopt(y, target, [x.runId]);
+    expect(await offer(y, { [p1]: "p1-x" })).toEqual([p1]);
+    const audit = auditOf(p1, "p1-x");
+    await localBuildPluginServices.feedStageDeliver(
+      y,
+      [
+        {
+          htmlHash: hex("html p1-x"),
+          facts: factsOf(p1, "p1-x", []),
+          audit,
+          auditHash: hex(JSON.stringify(audit)),
+          chrome: { before: [], after: [] },
+          placements: [],
+        },
+      ],
+      [],
+    );
+    // A row without facts would name facts only the taken-over set held,
+    // and the commit would refuse it.
+    const done = await commit(y);
+    expect(done.failed).toEqual([]);
+    expect((await storeTitles()).get(p1)).toBe("p1-x");
+    expect((await notes()).get(p1)).toBe("p1-x");
+  });
+
   it("takes over nothing a plugin received under a state that moved since", async () => {
     await fresh(["p0", "p1"]);
     const [, p1] = ids as [string, string];

@@ -178,7 +178,12 @@ What the stopped runs delivered to the content feed is taken over by the run
 that continues them (`content_feed.adopt_runs`), right after its plan and
 before the observers are asked which kept pages they need (they answer from
 what was delivered): it offers their pages without reading them again,
-unless they changed, and their deliveries commit with it. A plugin whose
+unless they changed, and their deliveries commit with it: their page sets
+(`stage_page_sets`) and the chrome parts they wrote (`stage_chrome_part_sets`,
+which those sets name; the commit refuses a part its run did not write). A
+page read again over a set it took over is written with its own facts unless
+the committed store (`stage_pages`) holds them as they are: a taken-over set
+may carry facts the store does not hold. A plugin whose
 state moved since gets nothing taken over. The takeover commits on its own,
 before the run's first chunk: a run that dies in between holds what it took
 over, no Stage continues it, and the next Stage delivers those pages again
@@ -468,6 +473,25 @@ shows it.
   reference check's `stage_reference_pages.keys && …`) read every record of
   the target: `&&` on an array is not leakproof, so under row security the
   GIN indexes cannot serve it (#1964). Keys stored as rows a btree serves would.
+- Pages that are not live are clock pages (#1954). A page that was never
+  live shows the run's start as its modified date and as its first
+  publication (JSON-LD, `article:published_time`, the news sitemap, the
+  structured data plugins get, list data and so its face), so every Stage
+  builds it and its readers again, and a chain of stopped runs ends only
+  once one run builds all of them. The chain oracle publishes such pages
+  before its convergence phase (`FIXME(#1954)`).
+- A live page whose staged content differs from what is live is dated with
+  the run's start too, until a Publish live ships it (#1954): the same
+  consequence for every page edited since the last Publish live.
+- A plugin's render point that reads another page fresh through
+  `ctx.cms.call`, rather than from the run's setup, can see a face part no
+  journal records (its date, say) change and change back during the run:
+  no run's face changes record that, so a page it rendered meanwhile is
+  kept with what it saw.
+- A build that loses its lease is killed, and the fence keeps it from
+  committing after that; uploads to its slot it had in flight can still land
+  after the run that took over read the slot. This predates #1883: the fence
+  covers the record, not the slot writes.
 - The quality audit follows the record since #1885: it reads the pages whose
   file hash changed and keeps the facts of the rest
   ([quality-checks.md](../quality-checks.md), "Per-page facts").
