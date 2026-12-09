@@ -15,7 +15,7 @@ import {
   PAGE_PART_CUT,
   splitPageParts,
 } from "@caelo-cms/shared";
-import { stagedPageHash } from "./page-output.js";
+import { linkTargetsOf, stagedPageHash } from "./page-output.js";
 
 const html = "<html><body><a href='https://example.org/x'>x</a></body></html>";
 const hosts = new Set(["example.com"]);
@@ -101,5 +101,37 @@ describe("stagedPageHash", () => {
         stagedPageHash(split.html, undefined, hosts, null, "c6,c17,s17,e25"),
       );
     });
+  });
+});
+
+describe("the staged page hash covers what the page's links resolve to (#1940)", () => {
+  const origins = new Set(["https://example.com"]);
+  const html =
+    '<p><a href="/x">x</a> <a href=\'/y/\'>y</a> <a href=/z?q=1>z</a> <a href="https://other.org/x">out</a> <a href="#top">top</a></p>';
+
+  it("names every site path the anchors link to, with its page", () => {
+    const targets = linkTargetsOf(
+      html,
+      "https://example.com/page/",
+      origins,
+      new Map([
+        ["/x", "page-x"],
+        ["/y", "page-y"],
+      ]),
+    );
+    expect(targets.map(([path]) => path)).toEqual(["/x", "/y", "/z"]);
+    expect(Object.fromEntries(targets)).toEqual({ "/x": "page-x", "/y": "page-y", "/z": null });
+  });
+
+  it("changes when another page takes a linked path, the HTML the same", () => {
+    const before = linkTargetsOf(html, "https://example.com/", origins, new Map([["/x", "old"]]));
+    const after = linkTargetsOf(html, "https://example.com/", origins, new Map([["/x", "new"]]));
+    const hosts = new Set(["example.com"]);
+    expect(stagedPageHash(html, undefined, hosts, null, "", before)).not.toBe(
+      stagedPageHash(html, undefined, hosts, null, "", after),
+    );
+    expect(stagedPageHash(html, undefined, hosts, null, "", before)).toBe(
+      stagedPageHash(html, undefined, hosts, null, "", [...before]),
+    );
   });
 });

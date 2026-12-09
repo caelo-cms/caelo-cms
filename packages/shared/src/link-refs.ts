@@ -558,10 +558,13 @@ export interface SiteLinkIndex {
    */
   forPage(renderingPageId: string | null, reads?: RenderReadSink): RecordingLinkResolver;
   /**
-   * The pages rendered in `variant`: where a stored value that belongs to
-   * one variant, not to a page, shows (a language's own chrome).
+   * The variant page `pageId` renders in, or null (unknown page, or no
+   * plugin has an opinion): where a stored value that belongs to one
+   * variant, not to a page, shows (a language's own chrome). Asked per
+   * page, so a check of a few pages never walks every page of a variant
+   * (#1926).
    */
-  pagesInVariant(variant: string): readonly string[];
+  variantOf(pageId: string): string | null;
   /** The page's public path (no style applied), or null when unknown. */
   pathOf(pageId: string): string | null;
 }
@@ -658,8 +661,7 @@ export function createSiteLinkIndex(input: SiteLinkIndexInput): SiteLinkIndex {
   return {
     env: input.env,
     pathOf: (pageId) => pages.get(pageId)?.path ?? null,
-    pagesInVariant: (variant) =>
-      [...variants].flatMap(([id, v]) => (v.variant === variant && pages.has(id) ? [id] : [])),
+    variantOf: (pageId) => (pages.has(pageId) ? (variants.get(pageId)?.variant ?? null) : null),
     forPage: (renderingPageId, reads = NO_READS) => {
       const observed: ObservedLinkResolution[] = [];
       const variant =

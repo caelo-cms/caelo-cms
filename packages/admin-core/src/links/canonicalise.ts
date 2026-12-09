@@ -43,6 +43,7 @@
  * the asset has and the URL to write instead.
  */
 
+import { createHash } from "node:crypto";
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import {
   collectLinkLiterals,
@@ -117,8 +118,24 @@ export async function loadLinkTargetLookup(
   chatBranchId: string | null,
   extraOwnHosts: readonly string[] = [],
   imports: ActiveImportTargets | null = null,
-  opts: { readonly pageRows?: PageRows; readonly targetPages?: readonly LinkTargetPage[] } = {},
-): Promise<LinkTargetLookup & { readonly targets: LinkTargets }> {
+  opts: {
+    readonly pageRows?: PageRows;
+    readonly targetPages?: readonly LinkTargetPage[];
+    /** See {@link loadLinkTargets}. */
+    readonly drift?: Set<string>;
+  } = {},
+): Promise<
+  LinkTargetLookup & {
+    readonly targets: LinkTargets;
+    readonly digests: LookupDigests;
+    /**
+     * Review of #1926 — the path a permanent redirect sends `path` to, or
+     * null: a page created there answers `path` too, so a reference check
+     * that asked `path` notes that one as well.
+     */
+    readonly redirectTargetOf: (path: string) => string | null;
+  }
+> {
   const targets = await loadLinkTargets(tx, chatBranchId, opts);
   const byPath = new Map<string, string>();
   for (const p of targets.pages) byPath.set(normaliseLinkPath(p.path), p.id);
@@ -169,6 +186,14 @@ export async function loadLinkTargetLookup(
 
   return {
     targets,
+    digests: {
+      paths: digestOf([
+        ...[...redirectTo].map(([from, to]) => `${from}>${to}`).sort(),
+        ...[...(imports?.runsByPath.keys() ?? [])].map((p) => `run:${p}`).sort(),
+        ...[...(imports?.rebuiltByPath ?? [])].map(([p, id]) => `rebuilt:${p}>${id}`).sort(),
+      ]),
+      hosts: digestOf([...hosts].sort()),
+    },
     pageIdForPath(path) {
       const direct = byPath.get(path);
       if (direct !== undefined) return direct;
@@ -180,12 +205,29 @@ export async function loadLinkTargetLookup(
       const rebuilt = imports?.rebuiltByPath.get(path);
       return rebuilt !== undefined && pageIds.has(rebuilt) ? rebuilt : null;
     },
+    redirectTargetOf: (path) => (byPath.has(path) ? null : (redirectTo.get(path) ?? null)),
     mediaIdForSlug: (slug) => bySlug.get(slug) ?? null,
     pageExists: (id) => pageIds.has(id),
     mediaExists: (id) => mediaIds.has(id),
     isOwnHost: (host) => hosts.has(host),
     ...(imports ? { isPendingPagePath: (path: string) => imports.runsByPath.has(path) } : {}),
   };
+}
+
+/**
+ * #1926 — what a link lookup answers besides the target pages and media:
+ * the old paths it follows to a page (permanent redirects, an import's
+ * planned and rebuilt pages) and the hosts it counts as the site's own. A
+ * reference check that kept a page's findings checks the page again when
+ * the one its references asked moved.
+ */
+export interface LookupDigests {
+  readonly paths: string;
+  readonly hosts: string;
+}
+
+function digestOf(lines: readonly string[]): string {
+  return createHash("sha256").update(lines.join("\n")).digest("hex");
 }
 
 /** The outcome of canonicalising one write. */

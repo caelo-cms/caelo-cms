@@ -51,6 +51,7 @@ import {
   type StagedChromePartFacts,
   type StagedPageFacts,
   siteHostsOf,
+  sitePathOf,
 } from "@caelo-cms/plugin-host";
 import type { PageOutputFacts, PageOutputLink, PageOutputModule } from "@caelo-cms/plugin-sdk";
 import type { TransactionRunner } from "@caelo-cms/query-api";
@@ -173,11 +174,53 @@ export function stagedPageHash(
   hosts: SiteHosts,
   alternates: ReturnType<typeof pageSitemapAlternates>,
   marks = "",
+  /**
+   * #1940 — the page each of its links' site paths resolves to now
+   * ({@link linkTargetsOf}): the facts name it (`targetPageId`), so a path
+   * another page takes delivers the page again although its HTML stayed.
+   */
+  linkTargets: readonly (readonly [string, string | null])[] = [],
 ): string {
   const hostsKey = [...hosts].sort().join(",");
   return pageHtmlHash(
-    `${pageOutputHash(html, meta)}\u0000${hostsKey}\u0000${stableJson(alternates)}\u0000${marks}`,
+    `${pageOutputHash(html, meta)}\u0000${hostsKey}\u0000${stableJson(alternates)}\u0000${marks}\u0000${stableJson(linkTargets)}`,
   );
+}
+
+/** Every `href` of an anchor in `html`, quoted or not. */
+const ANCHOR_HREF = /<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+
+/**
+ * #1940 — the site paths the page's anchors name, each with the page it
+ * resolves to (by `pageIdByPath`, as the facts resolve `targetPageId`),
+ * sorted: what of the site beyond its own HTML a page's facts carry. A scan
+ * of the anchors' `href`s, so it names at least every link the facts name.
+ */
+export function linkTargetsOf(
+  html: string,
+  pageUrl: string,
+  siteOrigins: ReadonlySet<string>,
+  pageIdByPath: ReadonlyMap<string, string>,
+): [string, string | null][] {
+  const paths = new Set<string>();
+  for (const m of html.matchAll(ANCHOR_HREF)) {
+    const href = decodeHtmlAttribute(m[1] ?? m[2] ?? m[3] ?? "");
+    const path = sitePathOf(href, pageUrl, siteOrigins);
+    if (path !== null) paths.add(path);
+  }
+  return [...paths].sort().map((path) => [path, pageIdByPath.get(path) ?? null]);
+}
+
+/** An attribute value as the HTML parser reads it: the entities `&amp;` and kin decoded. */
+function decodeHtmlAttribute(value: string): string {
+  return value.includes("&")
+    ? value
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;|&apos;/g, "'")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&amp;/g, "&")
+    : value;
 }
 
 /**
@@ -402,9 +445,17 @@ export class PageOutputCollector {
         // token of this process, which no hash may depend on; their kinds
         // and offsets (where the parts are cut) count.
         const split = splitPageParts(p.html);
+        const targets = linkTargetsOf(split.html, url, this.siteOrigins, this.pageIdByPath);
         return [
           p.pageId,
-          stagedPageHash(split.html, meta.get(p.pageId), this.hosts, alternates, split.marks),
+          stagedPageHash(
+            split.html,
+            meta.get(p.pageId),
+            this.hosts,
+            alternates,
+            split.marks,
+            targets,
+          ),
         ] as const;
       }),
     );

@@ -24,6 +24,13 @@
  * every page), the change record was lost, a plugin changed data its render
  * points read, or a change names no key the record can follow.
  *
+ * #1883 — a Stage that continues a stopped build plans every page by the
+ * build that last built it (a {@link PlanPoint}): a key noted after that
+ * build's mark, a fact that differs from the facts it saw, a face that
+ * differs from the face it saw. A page of the last Stage that ended counts
+ * as built by it. One rule, page by page: there is no list of what a
+ * stopped build planned, and no mark or facts of a whole chain of builds.
+ *
  * Pure but for the reader it is handed (`RecordReader`): the generator reads
  * the record from the database, the tests from memory.
  */
@@ -32,6 +39,7 @@ import {
   CATCH_ALL,
   CORE_OP_READS,
   type PageSetPredicate,
+  type PageSetView,
   pageSetMatches,
   type ReadKey,
   readKey,
@@ -76,6 +84,44 @@ export interface RecordedPage {
   readonly faceDigest: string;
   readonly linkDigest: string;
   readonly built: boolean;
+  /** #1883 — the run that wrote the row (whose build has the page's files). */
+  readonly runId?: string;
+  /**
+   * #1883 — the {@link PlanPoint} of the build that last built the page
+   * (an index into the plan's points; 0 when the plan has one).
+   */
+  readonly point?: number;
+}
+
+/** A page's face as the record keeps it: what the planner compares and page sets read. */
+export interface SeenFace {
+  readonly digest: string;
+  readonly linkDigest: string;
+  readonly setFace: StoredSetFace;
+}
+
+/**
+ * #1883 — one build the pages a plan may keep were last built by: the last
+ * Stage that ended, or a run of the stopped build this Stage continues.
+ * Each page is planned against the build that last built it
+ * (docs/dev/build-record.md, "Continuing a stopped build").
+ */
+export interface PlanPoint {
+  /** Its run's place in the build this Stage continues; -1: the last Stage that ended. */
+  readonly ordinal: number;
+  /**
+   * The changed-key mark that build planned from: a key last noted after it
+   * reaches its pages. Null: every key the record still holds does (the last
+   * Stage that ended: the keys it planned were cleared when it ended).
+   */
+  readonly mark: string | null;
+  /** The facts that build saw ({@link PlanBase.keyFacts}). */
+  readonly keyFacts: Readonly<Record<ReadKey, string>>;
+  /**
+   * Every page whose face now differs from the face that build saw, with
+   * the face it saw (null: the page was not there).
+   */
+  readonly changedFaces: ReadonlyMap<string, SeenFace | null>;
 }
 
 /** Reads of the record beyond the per-page digests, each scoped to what the plan needs. */
@@ -119,13 +165,26 @@ export interface PlanNow {
   ) => boolean;
 }
 
+/** A key the change consumer noted, with the number it was last noted under. */
+export interface ChangedKey<K extends string = ReadKey> {
+  readonly key: K;
+  /** `stage_changed_keys.last_seq`: a build whose mark is below it did not see the change. */
+  readonly last: string;
+  /**
+   * Epic #1893 — a change no journal row records, made as a run of this
+   * build began (an import it stamped): the {@link PlanPoint.ordinal} of
+   * that run. The builds that began from it on saw it; `last` is unused.
+   */
+  readonly byRun?: number;
+}
+
 /** What the change consumer collected since the record. */
 export interface PlanChanges {
   /** The record's journal reading was lost (behind the horizon): nothing can be planned. */
   readonly rebuildPending: boolean;
-  readonly keys: readonly ReadKey[];
+  readonly keys: readonly ChangedKey[];
   /** Causes of changes the record cannot follow (`full:<cause>` keys). */
-  readonly fullBuild: readonly string[];
+  readonly fullBuild: readonly ChangedKey<string>[];
 }
 
 /** Why everything is built: one sentence a person and the AI read. */
@@ -170,6 +229,9 @@ const SITE_KEY_PART_NAMES: Readonly<Record<string, string>> = {
  * The plan for a build (see the file header).
  *
  * @param force - a person's or the AI's "Build everything again", with its reason.
+ * @param points - #1883 — the builds the record's pages were last built by
+ *   ({@link RecordedPage.point}); without them, one: the base, with every
+ *   face compared with the face its row holds.
  */
 export async function planStage(args: {
   readonly force: string | null;
@@ -178,6 +240,7 @@ export async function planStage(args: {
   readonly now: PlanNow;
   readonly changes: PlanChanges;
   readonly reader: RecordReader;
+  readonly points?: readonly PlanPoint[];
 }): Promise<StagePlan> {
   const { base, now, changes, reader, recorded } = args;
   if (args.force !== null) return { kind: "full", cause: args.force };
@@ -198,52 +261,66 @@ export async function planStage(args: {
         "the record of what changed since the last Stage was lost (it was not read before the change journal was trimmed)",
     };
   }
-  if (changes.fullBuild.length > 0)
-    return { kind: "full", cause: [...new Set(changes.fullBuild)].sort().join("; ") };
-  const unseen = publicTableReads(base);
-  if (unseen !== null) return { kind: "full", cause: unseen };
+  const points = args.points ?? [await pointOfRecord(base, recorded, now, reader)];
+  // The builds that still own a page this plan may keep: only what they
+  // did not see can reach a kept page.
+  const owners = new Set<number>();
+  for (const rec of recorded.values()) if (rec.built) owners.add(rec.point ?? 0);
+  const unseen = (change: ChangedKey<string>, point: PlanPoint): boolean =>
+    change.byRun !== undefined
+      ? point.ordinal < change.byRun
+      : point.mark === null || BigInt(change.last) > BigInt(point.mark);
+  const unseenByAny = (change: ChangedKey<string>): boolean =>
+    [...owners].some((i) => unseen(change, points[i] as PlanPoint));
+  const fullCauses = changes.fullBuild.filter(unseenByAny).map((f) => f.key);
+  if (fullCauses.length > 0)
+    return { kind: "full", cause: [...new Set(fullCauses)].sort().join("; ") };
+  const publicReads = publicTableReads(base);
+  if (publicReads !== null) return { kind: "full", cause: publicReads };
 
-  const keys = new Set<ReadKey>();
-  for (const key of changes.keys) {
-    const pluginHit = pluginTableHit(key, base);
-    if (pluginHit !== null) return { kind: "full", cause: pluginHit };
-    // A plugin table no render point read reaches the pages that recorded
-    // it: those whose declared sources depend on the plugin's configuration.
-    keys.add(key);
-    expandKey(key, now, keys);
-  }
-  // A change of a kind reaches every reader of the whole kind.
-  for (const key of [...keys]) {
-    const kind = splitKey(key)[0];
-    const all = CATCH_ALL_OF[kind];
-    if (all !== undefined) keys.add(all);
-  }
-  // The facts the build takes over the whole site: a module whose verdict
-  // or placement count moved reaches the pages that show it.
-  for (const key of new Set([...Object.keys(base.keyFacts), ...Object.keys(now.keyFacts)])) {
-    if (base.keyFacts[key] !== now.keyFacts[key]) keys.add(key);
-  }
-
-  // Faces: every live page now and every page the record holds.
-  const changedFaces = new Set<string>();
-  for (const [pageId, face] of now.faces) {
-    if (recorded.get(pageId)?.faceDigest !== face.digest) changedFaces.add(pageId);
-  }
-  for (const pageId of recorded.keys()) if (!now.faces.has(pageId)) changedFaces.add(pageId);
-  const oldFaces = await reader.setFaces([...changedFaces].filter((id) => recorded.has(id)));
-  if (changedFaces.size > 0) keys.add(CATCH_ALL.pages);
-  for (const pageId of changedFaces) {
-    keys.add(readKey.entry(pageId));
-    // A link reads only the address, status, language and group.
-    if (recorded.get(pageId)?.linkDigest !== now.faces.get(pageId)?.linkDigest) {
-      keys.add(readKey.target(pageId));
-      keys.add(CATCH_ALL.targets);
+  // What reaches the pages of each build: the keys noted after its mark,
+  // the facts that moved since it, the faces that differ from what it saw.
+  const keysOf = new Map<number, Set<ReadKey>>();
+  for (const i of [...owners].sort((a, b) => a - b)) {
+    const point = points[i] as PlanPoint;
+    const keys = new Set<ReadKey>();
+    for (const change of changes.keys) {
+      if (!unseen(change, point)) continue;
+      const key = change.key;
+      const pluginHit = pluginTableHit(key, base);
+      if (pluginHit !== null) return { kind: "full", cause: pluginHit };
+      // A plugin table no render point read reaches the pages that recorded
+      // it: those whose declared sources depend on the plugin's configuration.
+      keys.add(key);
+      expandKey(key, now, keys);
     }
-    for (const face of [oldFaces.get(pageId), now.faces.get(pageId)?.setFace]) {
-      if (face === undefined) continue;
-      if (face.g !== null) keys.add(readKey.group(face.g));
-      keys.add(readKey.path(face.path));
+    // A change of a kind reaches every reader of the whole kind.
+    for (const key of [...keys]) {
+      const all = CATCH_ALL_OF[splitKey(key)[0]];
+      if (all !== undefined) keys.add(all);
     }
+    // The facts the build takes over the whole site: a module whose verdict
+    // or placement count moved reaches the pages that show it.
+    for (const key of new Set([...Object.keys(point.keyFacts), ...Object.keys(now.keyFacts)])) {
+      if (point.keyFacts[key] !== now.keyFacts[key]) keys.add(key);
+    }
+    // Faces that differ from the face the build saw.
+    if (point.changedFaces.size > 0) keys.add(CATCH_ALL.pages);
+    for (const [pageId, seen] of point.changedFaces) {
+      const current = now.faces.get(pageId);
+      keys.add(readKey.entry(pageId));
+      // A link reads only the address, status, language and group.
+      if (seen?.linkDigest !== current?.linkDigest) {
+        keys.add(readKey.target(pageId));
+        keys.add(CATCH_ALL.targets);
+      }
+      for (const face of [seen?.setFace, current?.setFace]) {
+        if (face === undefined) continue;
+        if (face.g !== null) keys.add(readKey.group(face.g));
+        keys.add(readKey.path(face.path));
+      }
+    }
+    keysOf.set(i, keys);
   }
 
   // A plugin whose page output asked core for data shows what that data
@@ -251,13 +328,14 @@ export async function planStage(args: {
   // an operation of unknown reach counts as reading everything. A render
   // point that declares its reads (#1880) notes none of this: its pages
   // record what they read, key by key.
-  if (keys.size > 0 || changedFaces.size > 0) {
+  const allKeys = new Set([...keysOf.values()].flatMap((k) => [...k]));
+  if (allKeys.size > 0) {
     const hits = Object.values(base.pluginReads)
       .flatMap((r) =>
         r.coreOps
           .filter((op) => {
             const reads = CORE_OP_READS[op];
-            return reads === undefined || reads.some((k) => keys.has(k));
+            return reads === undefined || reads.some((k) => allKeys.has(k));
           })
           .map((op) => ({ slug: r.slug, op })),
       )
@@ -292,26 +370,58 @@ export async function planStage(args: {
     render.add(pageId);
     reasons[reason] += 1;
   };
+  const pointOf = (pageId: string): number => recorded.get(pageId)?.point ?? 0;
+  // A page's own face: its files show it as its row says.
+  const changedFaces = new Set<string>();
+  for (const [pageId, face] of now.faces) {
+    if (recorded.get(pageId)?.faceDigest !== face.digest) changedFaces.add(pageId);
+  }
+  for (const pageId of recorded.keys()) if (!now.faces.has(pageId)) changedFaces.add(pageId);
   for (const pageId of now.built) if (!recorded.get(pageId)?.built) add(pageId, "new");
   for (const pageId of changedFaces) add(pageId, "face");
-  if (keys.size > 0) for (const pageId of await reader.readersOf([...keys])) add(pageId, "keys");
-  if (changedFaces.size > 0) {
-    const faces = [...changedFaces].map((id) => {
-      const before = oldFaces.get(id);
-      const after = now.faces.get(id)?.setFace;
-      return {
-        id,
-        before: before ? viewOfStoredFace(before) : null,
-        after: after ? viewOfStoredFace(after) : null,
-      };
-    });
+  // One read per distinct set of keys (the builds of a continued Stage
+  // mostly share theirs).
+  const byKeys = new Map<string, { keys: ReadKey[]; points: Set<number> }>();
+  for (const [i, keys] of keysOf) {
+    if (keys.size === 0) continue;
+    const sorted = [...keys].sort();
+    const id = sorted.join("\n");
+    const group = byKeys.get(id) ?? { keys: sorted, points: new Set<number>() };
+    group.points.add(i);
+    byKeys.set(id, group);
+  }
+  for (const { keys, points: of } of byKeys.values()) {
+    for (const pageId of await reader.readersOf(keys))
+      if (of.has(pointOf(pageId))) add(pageId, "keys");
+  }
+  if ([...keysOf.keys()].some((i) => (points[i] as PlanPoint).changedFaces.size > 0)) {
+    const facesOf = new Map<
+      number,
+      { id: string; before: PageSetView | null; after: PageSetView | null }[]
+    >();
+    for (const i of keysOf.keys()) {
+      facesOf.set(
+        i,
+        [...(points[i] as PlanPoint).changedFaces].map(([id, seen]) => {
+          const after = now.faces.get(id)?.setFace;
+          return {
+            id,
+            before: seen ? viewOfStoredFace(seen.setFace) : null,
+            after: after ? viewOfStoredFace(after) : null,
+          };
+        }),
+      );
+    }
     /**
      * Whether a changed page reaches a reader through one of its page sets:
      * it entered or left the set, or it stayed in a set the reader shows
      * only part of and may have moved into what it shows. A page that stayed
      * in a set the reader shows whole is one of its entries (`entry:` keys).
      */
-    const reaches = (set: PageSetPredicate, f: (typeof faces)[number]): boolean => {
+    const reaches = (
+      set: PageSetPredicate,
+      f: { id: string; before: PageSetView | null; after: PageSetView | null },
+    ): boolean => {
       const before = f.before !== null && pageSetMatches(set, f.id, f.before);
       const after = f.after !== null && pageSetMatches(set, f.id, f.after);
       if (before !== after) return true;
@@ -320,6 +430,7 @@ export async function planStage(args: {
     };
     for (const [reader_, sets] of await reader.pageSetReaders()) {
       if (render.has(reader_)) continue;
+      const faces = facesOf.get(pointOf(reader_)) ?? [];
       if (sets.some((set) => faces.some((f) => reaches(set, f)))) add(reader_, "pageSets");
     }
   }
@@ -328,6 +439,34 @@ export async function planStage(args: {
   const remove = new Set<string>();
   for (const [pageId, rec] of recorded) if (rec.built && !builtNow.has(pageId)) remove.add(pageId);
   return { kind: "incremental", render, remove, changedFaces, reasons };
+}
+
+/**
+ * The one point of a Stage that continues no stopped build: the base, with
+ * the faces its rows hold (every row's face is the one the base saw).
+ */
+async function pointOfRecord(
+  base: PlanBase,
+  recorded: ReadonlyMap<string, RecordedPage>,
+  now: PlanNow,
+  reader: RecordReader,
+): Promise<PlanPoint> {
+  const changed: string[] = [];
+  for (const [pageId, face] of now.faces) {
+    if (recorded.get(pageId)?.faceDigest !== face.digest) changed.push(pageId);
+  }
+  for (const pageId of recorded.keys()) if (!now.faces.has(pageId)) changed.push(pageId);
+  const setFaces = await reader.setFaces(changed.filter((id) => recorded.has(id)));
+  const changedFaces = new Map<string, SeenFace | null>();
+  for (const pageId of changed) {
+    const rec = recorded.get(pageId);
+    const setFace = setFaces.get(pageId);
+    changedFaces.set(
+      pageId,
+      rec && setFace ? { digest: rec.faceDigest, linkDigest: rec.linkDigest, setFace } : null,
+    );
+  }
+  return { ordinal: -1, mark: null, keyFacts: base.keyFacts, changedFaces };
 }
 
 /**

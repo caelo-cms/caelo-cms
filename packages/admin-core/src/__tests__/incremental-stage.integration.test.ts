@@ -19,17 +19,25 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetPluginHost } from "@caelo-cms/plugin-host";
 import { PRECISE_KINDS, VERDICT_CHECKS_FINGERPRINT } from "@caelo-cms/shared";
 import { isSitemapPart, loadChanges, sitemapPartIn } from "@caelo-cms/static-generator";
 import { clearPlannedKeys } from "../stage/build-record.js";
-import { ORACLE_SYS, OracleSite, type OracleStagePlan } from "./fixtures/incremental-oracle.js";
+import {
+  ORACLE_PAGE_BATCH,
+  ORACLE_SYS,
+  OracleSite,
+  type OracleStagePlan,
+} from "./fixtures/incremental-oracle.js";
 
 const PFX = `t1881-${Date.now().toString(36)}`;
 const STEPS = Number(process.env.CAELO_ORACLE_STEPS ?? "8");
 const SEED = Number(process.env.CAELO_ORACLE_SEED ?? "1881");
+const BATCH = ORACLE_PAGE_BATCH;
 
 let site: OracleSite;
 
@@ -363,6 +371,388 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     await site.expectOracleEquals(await site.stage());
   }, 300_000);
 
+  it("a write in the middle of a build: the later chunks see it, the next Stage builds the rest (#1883)", async () => {
+    await site.stage();
+    // The site's published pages that show a body of their own.
+    const live = new Set(
+      (
+        (await site.sql(
+          (tx) =>
+            tx`SELECT id::text AS id FROM pages WHERE status = 'published' AND deleted_at IS NULL`,
+        )) as { id: string }[]
+      ).map((r) => r.id),
+    );
+    const named = Object.entries(site.ids).filter(
+      (e): e is [string, string] => typeof e[1] === "string" && live.has(e[1]),
+    );
+    const pause = await mkdtemp(join(tmpdir(), "t1883-pause-"));
+    process.env.CAELO_TEST_BUILD_PAUSE = pause;
+    // Builds every page, in batches of BATCH; it waits after the first batch.
+    const staging = site.stage({ rebuildAll: { reason: "a build to write into" } });
+    try {
+      while (!existsSync(join(pause, "paused"))) await Bun.sleep(25);
+      // Every page's own content changes after the first batch committed
+      // (a batch reads its pages' content when it starts).
+      for (const [name, id] of named) await site.body(id, `Mid-build ${name}`, null);
+    } finally {
+      // Whatever happened above, the build goes on (it holds the Stage's lease).
+      writeFileSync(join(pause, "resume"), "");
+      delete process.env.CAELO_TEST_BUILD_PAUSE;
+    }
+    const midway = await staging;
+    await rm(pause, { recursive: true, force: true });
+    // Each page is built whole in one batch: the first batch's pages show
+    // their old content, the later batches' the new.
+    const routing = JSON.parse(
+      readFileSync(join(midway.buildDir, "routing-manifest.json"), "utf8"),
+    ) as { pages: { pageId: string; outputPath: string }[] };
+    const fileOf = new Map(routing.pages.map((p) => [p.pageId, p.outputPath]));
+    const seen = named.flatMap(([name, id]) => {
+      const file = fileOf.get(id);
+      if (file === undefined) return [];
+      const html = readFileSync(join(midway.buildDir, file), "utf8");
+      return [html.includes(`Mid-build ${name}<`) ? "new" : "old"];
+    });
+    expect(new Set(seen)).toEqual(new Set(["old", "new"]));
+    // The changes were noted after the build's drain: the next Stage builds
+    // the pages the first batch built before them, and equals a build of
+    // every page.
+    const next = await site.stage();
+    expect(next.plan).toMatchObject({ kind: "incremental" });
+    await site.expectOracleEquals(next);
+  }, 300_000);
+
+  it("a build of every page stopped after its first batch: the next Stage continues it (#1883)", async () => {
+    await site.stage();
+    // Builds every page in batches of BATCH and stops once the first committed
+    // (its rows are written at the end of the second, review of #1883).
+    process.env.CAELO_TEST_BUILD_STOP_AFTER = "4";
+    let stopped: unknown;
+    try {
+      await site.stage({ rebuildAll: { reason: "a build that stops" } });
+    } catch (e) {
+      stopped = e;
+    } finally {
+      delete process.env.CAELO_TEST_BUILD_STOP_AFTER;
+    }
+    // The answer names the progress and the next step, for a person and the AI.
+    const error = String(stopped);
+    expect(error).toMatch(/\d+ of the \d+ pages it planned were built/);
+    expect(error).toContain("the next Stage continues");
+    expect(error).toContain('"tool":"stage_changes"');
+    const [progress] = (await site.sql(
+      (tx) => tx`SELECT run_ids::text[] AS run_ids, full_build FROM stage_build_progress
+                 WHERE target_id = ${site.stagingTargetId}::uuid`,
+    )) as { run_ids: string[]; full_build: boolean }[];
+    expect(progress?.full_build).toBe(true);
+    const stoppedRun = progress?.run_ids[0] as string;
+    const written = (await site.sql(
+      (tx) => tx`SELECT count(*)::int AS n FROM stage_page_records
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND run_id = ${stoppedRun}::uuid AND built`,
+    )) as { n: number }[];
+    expect(written[0]?.n).toBe(BATCH);
+    // The next Stage builds only what the stopped one did not, keeps the
+    // batch from its files (the sample check builds some of them again and
+    // finds them as recorded), and equals one build of every page.
+    const next = await site.stage();
+    expect(next.plan.kind).toBe("incremental");
+    if (next.plan.kind === "incremental") {
+      const total = next.plan.rendered + next.plan.kept + next.plan.sampled;
+      // Every page the stopped build did not write is new to this one; the
+      // batch it wrote is kept (one showing the Stage's time is built again).
+      expect(next.plan.reasons.new).toBe(total - BATCH);
+      expect(next.plan.kept + next.plan.sampled).toBeGreaterThan(0);
+    }
+    await site.expectOracleEquals(next);
+    const left = await site.sql(
+      (tx) =>
+        tx`SELECT 1 FROM stage_build_progress WHERE target_id = ${site.stagingTargetId}::uuid`,
+    );
+    expect(left).toHaveLength(0);
+  }, 300_000);
+
+  /** Review of #1883 — a Stage that stops once `after` transactions committed; its answer. */
+  async function stageThatStops(after: number, input: Record<string, unknown> = {}) {
+    process.env.CAELO_TEST_BUILD_STOP_AFTER = String(after);
+    try {
+      await site.stage(input);
+    } catch (e) {
+      return String(e);
+    } finally {
+      delete process.env.CAELO_TEST_BUILD_STOP_AFTER;
+    }
+    throw new Error(`the Stage did not stop after ${after} transactions`);
+  }
+
+  async function progressRow() {
+    const [row] = (await site.sql(
+      (tx) => tx`SELECT run_ids::text[] AS run_ids, full_build
+                 FROM stage_build_progress WHERE target_id = ${site.stagingTargetId}::uuid`,
+    )) as { run_ids: string[]; full_build: boolean }[];
+    return row ?? null;
+  }
+
+  /** The changed-key mark each run of the unfinished build planned from, in its order. */
+  async function runMarks(runIds: readonly string[]): Promise<(string | null)[]> {
+    const rows = (await site.sql(
+      (tx) => tx`SELECT run_id::text AS run_id, keys_through::text AS mark FROM stage_build_runs
+                 WHERE target_id = ${site.stagingTargetId}::uuid`,
+    )) as { run_id: string; mark: string | null }[];
+    const byRun = new Map(rows.map((r) => [r.run_id, r.mark]));
+    return runIds.map((id) => {
+      if (!byRun.has(id)) throw new Error(`run ${id} of the build has no stage_build_runs row`);
+      return byRun.get(id) ?? null;
+    });
+  }
+
+  /** The pages run `runId` wrote into the record, built. */
+  async function builtBy(runId: string): Promise<string[]> {
+    const rows = (await site.sql(
+      (tx) => tx`SELECT page_id::text AS id FROM stage_page_records
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND run_id = ${runId}::uuid AND built`,
+    )) as { id: string }[];
+    return rows.map((r) => r.id);
+  }
+
+  it("stops in a row with an edit between them: the Stage that ends the build builds the edit (review of #1883)", async () => {
+    await site.stage();
+    await stageThatStops(4, { rebuildAll: { reason: "a build that stops" } });
+    const first = await progressRow();
+    const x = first?.run_ids[0] as string;
+    // A page the stopped run built, changed after it.
+    const editable = new Set(Object.values(site.ids));
+    const edited = (await builtBy(x)).find((id) => editable.has(id));
+    if (edited === undefined) throw new Error("the stopped run built none of the named pages");
+    await site.body(edited, "Edited between the stops", null);
+    // Two more Stages stop before they render a page: each continues the
+    // build and records the mark it planned from, past the edits before it.
+    await stageThatStops(1);
+    await site.body(edited, "Edited again between the stops", null);
+    await stageThatStops(1);
+    const third = await progressRow();
+    expect(third?.run_ids).toHaveLength(3);
+    expect(third?.run_ids[0]).toBe(x);
+    const marks = (await runMarks(third?.run_ids ?? [])).map((m) => BigInt(m ?? "0"));
+    expect(marks[1] as bigint).toBeGreaterThan(marks[0] as bigint);
+    expect(marks[2] as bigint).toBeGreaterThan(marks[1] as bigint);
+    const last = await site.stage();
+    expect(last.plan.kind).toBe("incremental");
+    await site.expectOracleEquals(last);
+    expect(await progressRow()).toBeNull();
+    // The build's page changes are the last run's, against the build staging
+    // served before it: the edited page changed, though the run that ended
+    // the build found it as an earlier run of it wrote it.
+    const changes = (await site.sql(
+      (tx) => tx`SELECT run_id::text AS run, page_id::text AS page, change FROM stage_run_pages
+                 WHERE run_id::text IN (SELECT jsonb_array_elements_text((${JSON.stringify([...(third?.run_ids ?? []), last.runId])}::text)::jsonb))`,
+    )) as { run: string; page: string; change: string }[];
+    expect(new Set(changes.map((c) => c.run))).toEqual(new Set([last.runId]));
+    expect(changes.find((c) => c.page === edited)?.change).toBe("changed");
+  }, 300_000);
+
+  it("a change that builds every page between a stop and its continuation starts a new lineage (review of #1883)", async () => {
+    await site.stage();
+    await stageThatStops(4, { rebuildAll: { reason: "a build that stops" } });
+    const x = (await progressRow())?.run_ids[0] as string;
+    // A media file: a kind a Stage does not follow page by page.
+    await site.media("between-the-stops");
+    await stageThatStops(4);
+    const reset = await progressRow();
+    expect(reset?.run_ids).toHaveLength(1);
+    expect(reset?.run_ids[0]).not.toBe(x);
+    expect(reset?.full_build).toBe(true);
+    const last = await site.stage();
+    await site.expectOracleEquals(last);
+  }, 300_000);
+
+  it("rows a stopped run wrote that no progress row holds are unknown: the next Stage builds every page (second review of #1883)", async () => {
+    await site.stage();
+    await stageThatStops(4, { rebuildAll: { reason: "a build whose progress is lost" } });
+    const x = (await progressRow())?.run_ids[0] as string;
+    expect((await builtBy(x)).length).toBeGreaterThan(0);
+    // A sample-mismatch retry that failed before it wrote its progress
+    // leaves the stopped run's rows without one.
+    await site.sql(async (tx) => {
+      await tx`DELETE FROM stage_build_progress WHERE target_id = ${site.stagingTargetId}::uuid`;
+    });
+    const next = await site.stage();
+    expect(next.plan).toMatchObject({ kind: "full" });
+    if (next.plan.kind === "full") expect(next.plan.cause).toContain("no Stage continues");
+    await site.expectOracleEquals(next);
+    // The build of every page replaced the record: no row of the stopped run is left.
+    expect(await builtBy(x)).toEqual([]);
+  }, 300_000);
+
+  it("a build of every page continued across a stopped run's rows past where it stops (third review of #1883)", async () => {
+    await site.stage();
+    // An incremental build that plans every page and stops late: its rows
+    // reach far into the site.
+    const pages = Object.values(site.ids).filter((id) => typeof id === "string");
+    const live = new Set(
+      (
+        (await site.sql(
+          (tx) =>
+            tx`SELECT id::text AS id FROM pages WHERE deleted_at IS NULL AND status = 'published'`,
+        )) as { id: string }[]
+      ).map((r) => r.id),
+    );
+    for (const id of pages) if (live.has(id)) await site.body(id, "Planned by X", null);
+    await stageThatStops(8);
+    const x = (await progressRow())?.run_ids[0] as string;
+    expect((await builtBy(x)).length).toBeGreaterThan(BATCH);
+    // A setting every page shows: the next Stage builds every page anew, and
+    // stops early, before it reaches what X wrote.
+    await site.sql(
+      (tx) => tx`UPDATE site_defaults SET site_name = ${`${PFX} renamed`} WHERE id = 1`,
+    );
+    await stageThatStops(4);
+    const y = await progressRow();
+    expect(y?.full_build).toBe(true);
+    expect(y?.run_ids).toHaveLength(1);
+    // The next one continues that build: X's rows are no build of it, so
+    // they hold nothing up (before, they forced a new build at every Stage).
+    await stageThatStops(4);
+    const z = await progressRow();
+    expect(z?.run_ids).toHaveLength(2);
+    expect(z?.run_ids[0]).toBe(y?.run_ids[0]);
+    const last = await site.stage();
+    await site.expectOracleEquals(last);
+  }, 300_000);
+
+  it("a run's plugin reads only grow: a note of fewer reads that lands last keeps the earlier ones (second review of #1883)", async () => {
+    const { runId } = await site.stage();
+    const plugin = crypto.randomUUID();
+    const note = (tables: string[], coreOps: string[]) =>
+      site.run("stage_build.note_run_plugin_reads", {
+        runId,
+        pluginReads: { [plugin]: { slug: "p", tables, coreOps } },
+      });
+    await note(["a", "b"], ["pages.list"]);
+    // Answered concurrently: the note taken before "b" was read lands last.
+    await note(["a"], []);
+    await site.run("stage_build.note_run_plugin_reads", {
+      runId,
+      pluginReads: { [crypto.randomUUID()]: { slug: "q", tables: ["c"], coreOps: [] } },
+    });
+    const [row] = (await site.sql(
+      (tx) => tx`SELECT plugin_reads FROM stage_run_plugin_reads WHERE run_id = ${runId}::uuid`,
+    )) as { plugin_reads: Record<string, { slug: string; tables: string[]; coreOps: string[] }> }[];
+    expect(row?.plugin_reads[plugin]).toEqual({
+      slug: "p",
+      tables: ["a", "b"],
+      coreOps: ["pages.list"],
+    });
+    expect(Object.keys(row?.plugin_reads ?? {})).toHaveLength(2);
+    await site.sql((tx) => tx`DELETE FROM stage_run_plugin_reads WHERE run_id = ${runId}::uuid`);
+  }, 300_000);
+
+  it("the first Stage of a target that stops is continued by the next one (review of #1883)", async () => {
+    await site.stage();
+    // The target as before its first Stage: no record, no state.
+    await site.sql(async (tx) => {
+      await tx`DELETE FROM stage_page_deps WHERE target_id = ${site.stagingTargetId}::uuid`;
+      await tx`DELETE FROM stage_page_records WHERE target_id = ${site.stagingTargetId}::uuid`;
+      await tx`DELETE FROM stage_build_state WHERE target_id = ${site.stagingTargetId}::uuid`;
+    });
+    await stageThatStops(4);
+    expect((await progressRow())?.full_build).toBe(true);
+    const next = await site.stage();
+    expect(next.plan.kind).toBe("incremental");
+    if (next.plan.kind === "incremental") {
+      const total = next.plan.rendered + next.plan.kept + next.plan.sampled;
+      expect(next.plan.reasons.new).toBe(total - BATCH);
+    }
+    await site.expectOracleEquals(next);
+  }, 300_000);
+
+  it("a build of every page forced by a base it cannot keep from is continued all the same (review of #1883)", async () => {
+    await site.stage();
+    const plant = () =>
+      site.sql(
+        (
+          tx,
+        ) => tx`UPDATE deploy_runs SET plugin_problems = '[{"slug":"comments","reason":"it did not start"}]'::jsonb
+                 WHERE id = (SELECT base_run_id FROM stage_build_state
+                             WHERE target_id = ${site.stagingTargetId}::uuid)`,
+      );
+    await plant();
+    const answer = await stageThatStops(4);
+    expect(answer).toMatch(/pages it planned were built/);
+    // The base is still the one the plugin did not run in: the build of
+    // every page does not depend on it, so the next Stage continues it.
+    const next = await site.stage();
+    expect(next.plan.kind).toBe("incremental");
+    if (next.plan.kind === "incremental") {
+      const total = next.plan.rendered + next.plan.kept + next.plan.sampled;
+      expect(next.plan.reasons.new).toBe(total - BATCH);
+    }
+    await site.expectOracleEquals(next);
+  }, 300_000);
+
+  it("a Stop at each chunk boundary of an incremental build is continued to the same site (review of #1883)", async () => {
+    await site.stage();
+    const pages = Object.values(site.ids).slice(0, 6);
+    for (let after = 1; after < 20; after += 1) {
+      for (const id of pages) await site.body(id, `Boundary ${after}`, null);
+      process.env.CAELO_TEST_BUILD_STOP_AFTER = String(after);
+      let done: Awaited<ReturnType<typeof site.stage>> | null = null;
+      try {
+        done = await site.stage();
+      } catch (e) {
+        expect(String(e)).toMatch(/pages it planned were built/);
+      } finally {
+        delete process.env.CAELO_TEST_BUILD_STOP_AFTER;
+      }
+      if (done !== null) {
+        // It no longer stops: every boundary was tried.
+        await site.expectOracleEquals(done);
+        expect(after).toBeGreaterThan(3);
+        return;
+      }
+      await site.expectOracleEquals(await site.stage());
+    }
+    throw new Error("an incremental Stage of six pages stopped at 19 boundaries");
+  }, 600_000);
+
+  it("a build killed mid-transaction is continued; the killed chunk is built again (review of #1883)", async () => {
+    await site.stage();
+    const pause = await mkdtemp(join(tmpdir(), "t1883-kill-"));
+    process.env.CAELO_TEST_BUILD_PAUSE = pause;
+    // Before the end of the second batch commits: it wrote the first's rows.
+    process.env.CAELO_TEST_BUILD_PAUSE_AT = "3";
+    const staging = site.stage({ rebuildAll: { reason: "a build to kill" } });
+    let killed: unknown = null;
+    try {
+      while (!existsSync(join(pause, "paused"))) await Bun.sleep(25);
+      process.kill(Number(readFileSync(join(pause, "paused"), "utf8")), "SIGKILL");
+      await staging.catch((e: unknown) => {
+        killed = e;
+      });
+    } finally {
+      delete process.env.CAELO_TEST_BUILD_PAUSE;
+      delete process.env.CAELO_TEST_BUILD_PAUSE_AT;
+      await rm(pause, { recursive: true, force: true });
+    }
+    expect(String(killed)).toContain("without a done event");
+    const x = (await progressRow())?.run_ids[0] as string;
+    // Its open transaction held the first batch's rows: none was committed.
+    expect(await builtBy(x)).toEqual([]);
+    const next = await site.stage();
+    await site.expectOracleEquals(next);
+  }, 300_000);
+
+  it("no transaction of a build writes the record of two page batches (review of #1883)", async () => {
+    const full = await site.stage({ rebuildAll: { reason: "count the transactions" } });
+    const groups = (await site.sql(
+      (tx) => tx`SELECT xmin::text AS tx, count(*)::int AS n FROM stage_page_records
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND run_id = ${full.runId}::uuid AND built
+                 GROUP BY xmin`,
+    )) as { tx: string; n: number }[];
+    expect(groups.length).toBeGreaterThan(1);
+    // CAELO_PAGE_BATCH (the oracle's): a transaction writes one batch's rows.
+    for (const g of groups) expect(g.n).toBeLessThanOrEqual(BATCH);
+  }, 300_000);
+
   it("plans from the keys of its own drain; a key the tick notes later waits (review of #1927)", async () => {
     await site.stage();
     const drain = () =>
@@ -385,7 +775,7 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     );
     const upTo = (k: { first: string }) => BigInt(k.first) <= BigInt(mark ?? "0");
     expect(keys.some((k) => !upTo(k))).toBe(true);
-    expect([...planned.keys].sort()).toEqual(
+    expect(planned.keys.map((k) => k.key).sort()).toEqual(
       keys
         .filter((k) => upTo(k) && !k.key.startsWith("full:"))
         .map((k) => k.key)
@@ -421,7 +811,10 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     const planned = await site.adapter.withAdminTransaction(ORACLE_SYS, (tx) =>
       loadChanges(tx, site.stagingTargetId, mark),
     );
-    expect(planned.keys).toContain(pageKey);
+    expect(planned.keys.map((k) => k.key)).toContain(pageKey);
+    // … with the number it was last noted under: a build whose mark is
+    // below it did not see the later change (#1883).
+    expect(planned.keys.find((k) => k.key === pageKey)?.last).toBe(noted?.last);
     expect(planned.throughSeq).toBe(mark);
     // … and clears only what was last noted up to its mark: the later
     // change waits for the next Stage.

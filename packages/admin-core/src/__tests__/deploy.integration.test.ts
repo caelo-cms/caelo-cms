@@ -488,8 +488,16 @@ describe("P6 deploy.trigger", () => {
       const timed = await latestRunTimings();
       expect(timed.status).toBe("failed");
       // #1873 — the checks before the build come first (`start`); #1330 — a
-      // Stage then takes the staging publish slot before anything else.
-      expect(timed.phases).toEqual(["start", "lock-wait", "record-drain", "prepare", "generator"]);
+      // Stage then takes the staging publish slot before anything else;
+      // #1926 — its reference check follows its drain.
+      expect(timed.phases).toEqual([
+        "start",
+        "lock-wait",
+        "record-drain",
+        "references",
+        "prepare",
+        "generator",
+      ]);
       expect(timed.spanCoversSteps).toBe(true);
     } finally {
       delete process.env.CAELO_GENERATOR_CLI;

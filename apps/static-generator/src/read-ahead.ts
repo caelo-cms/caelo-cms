@@ -10,7 +10,9 @@
  * composes. One read is in flight at a time, so at most two batches are in
  * memory whatever the site's size.
  *
- * The read and the batch being written share the build's transaction. A
+ * The read and the batch being written share the build's transaction (with
+ * one transaction per chunk, #1883: the chunk's, which ends only after the
+ * read it started has ended, {@link ReadAhead.settle}). A
  * read statement that fails aborts it, and the written batch's next
  * statement then fails with `25P02 current transaction is aborted`, which
  * names no cause. So a failure of the written batch is traced back to the
@@ -49,6 +51,25 @@ export class ReadAhead<T> {
       this.#failure = { error };
     });
     this.#pending = pending;
+  }
+
+  /**
+   * #1883 — wait until the read in flight, if any, has ended, and leave it
+   * to be taken. Its failure is thrown here: it aborted the transaction the
+   * caller is about to end (with one transaction per chunk, the chunk ends
+   * only once the read it started has ended, so no read straddles a commit).
+   */
+  async settle(): Promise<void> {
+    const pending = this.#pending;
+    if (pending === null) return;
+    await pending.then(
+      () => undefined,
+      () => undefined,
+    );
+    if (this.#failure !== null) {
+      this.#pending = null;
+      throw this.#failure.error;
+    }
   }
 
   /** The batch read started last; its own failure is thrown here. */

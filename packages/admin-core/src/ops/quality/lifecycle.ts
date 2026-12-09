@@ -643,7 +643,10 @@ async function loadClaimedRun(
   // shows up as a page staging does not serve / a dropped result.
   // #1885 — each page's file as the audited Stage's build record names it,
   // when the record is that Stage's (a newer Stage supersedes this audit;
-  // without a record of it, every page is read).
+  // without a record of it, every page is read). #1883 — only a row a Stage
+  // that ended wrote (the build staging serves holds its file): a Stage
+  // that is building or stopped writes rows for files the audited build
+  // does not hold, and such a page is read.
   const checkPages = (await tx.execute(sql`
     SELECT p.id::text AS page_id, p.current_path,
            (sd.not_found_page_id IS NOT NULL AND sd.not_found_page_id = p.id) AS is_not_found,
@@ -654,6 +657,7 @@ async function loadClaimedRun(
     LEFT JOIN stage_page_records rec
       ON ${info.recorded} AND rec.target_id = ${info.target_id}::uuid
          AND rec.page_id = p.id AND rec.built
+         AND EXISTS (SELECT 1 FROM deploy_runs d WHERE d.id = rec.run_id AND d.status = 'succeeded')
     WHERE p.status = 'published' AND p.deleted_at IS NULL AND p.chat_branch_id IS NULL
     ORDER BY (p.current_path = '/') DESC, p.current_path
   `)) as unknown as (AuditPageRow & { output_hash: string | null })[];

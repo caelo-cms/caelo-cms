@@ -158,3 +158,83 @@ describe("review of #1927 — what the page-output observers are told", () => {
     300_000,
   );
 });
+
+describe("second review of #1883 — a build the feed serves, in several Stages", () => {
+  /** The pages the last Stage that stopped planned (its stop says "N of the M pages"). */
+  let lastPlanned = 0;
+  /** Stage with `vars` set; returns the Stage, or null when it stopped between two chunks. */
+  async function stageWith(vars: Record<string, string>) {
+    Object.assign(process.env, vars);
+    try {
+      return await site.stage();
+    } catch (e) {
+      const stop = /(\d+) of the (\d+) pages it planned were built/.exec(String(e));
+      expect(stop).not.toBeNull();
+      lastPlanned = Number(stop?.[2]);
+      return null;
+    } finally {
+      for (const k of Object.keys(vars)) delete process.env[k];
+    }
+  }
+  const STOPS = { CAELO_TEST_BUILD_STOP_AFTER: "4", CAELO_STAGE_SAMPLE_PAGES: "0" };
+  const pages = () =>
+    ["about", "team", "n1", "n2", "n3", "n4", "note"].map((n) => site.ids[n] as string);
+
+  it("ends: what a stopped run delivered is the next run's before the observers say which kept pages they need", async () => {
+    await site.stage();
+    // Every page's output changes: each run hands the observer pages the
+    // last Stage that ended did not.
+    for (const id of pages()) await site.body(id, "Delivered in hops", null);
+    // Three runs that stop after their first batch: each plans only what
+    // the runs before it did not build. Before, the observers were asked
+    // before the takeover (and the backstop dropped what a stopped run
+    // delivered): every run planned the pages built before it again.
+    const left: number[] = [];
+    for (let hop = 0; hop < 3; hop += 1) {
+      expect(await stageWith(STOPS)).toBeNull();
+      left.push(lastPlanned);
+    }
+    console.log(`[t1927o] planned per run: ${left.join(", ")}`);
+    expect(left[1]).toBeLessThan(left[0] as number);
+    expect(left[2]).toBeLessThan(left[1] as number);
+    const done = await stageWith({ CAELO_STAGE_SAMPLE_PAGES: "0" });
+    expect(done).not.toBeNull();
+    if (done === null) return;
+    console.log(`[t1927o] plan: ${JSON.stringify(done.plan)}`);
+    expect(done.plan).toMatchObject({ kind: "incremental" });
+    if (done.plan.kind === "incremental") {
+      expect(done.plan.reasons.observers).toBe(0);
+      expect(done.plan.rendered).toBeLessThanOrEqual(left[2] as number);
+    }
+    await site.expectOracleEquals(done);
+  }, 600_000);
+
+  it("a placement count that goes A, B, A between runs builds again what a run built under B", async () => {
+    await site.stage();
+    // The about page's body module, shown on the team page too: its count
+    // goes from one to two, which the observers are told of both pages.
+    const [{ module_id: moduleId } = { module_id: "" }] = (await site.sql(
+      (tx) => tx`SELECT pm.module_id::text AS module_id FROM page_modules pm
+                 WHERE pm.page_id = ${site.ids.about}::uuid AND pm.block_name = 'content'
+                 ORDER BY pm.position LIMIT 1`,
+    )) as { module_id: string }[];
+    await site.run("pages.place_module", {
+      target: { kind: "pages", pageIds: [site.ids.team] },
+      blockName: "content",
+      position: "bottom",
+      module: { moduleId },
+    });
+    // More pages than one batch, so the run stops after the first (about
+    // sorts first: it is built under the count of two).
+    for (const n of ["n1", "n2", "n3", "n4"])
+      await site.body(site.ids[n] as string, "Built under B", null);
+    expect(await stageWith(STOPS)).toBeNull();
+    // Back to one: the team page's content without the about module.
+    await site.body(site.ids.team as string, "The team again", null);
+    const done = await stageWith({ CAELO_STAGE_SAMPLE_PAGES: "0" });
+    expect(done).not.toBeNull();
+    if (done === null) return;
+    console.log(`[t1927o] plan: ${JSON.stringify(done.plan)}`);
+    await site.expectOracleEquals(done);
+  }, 600_000);
+});

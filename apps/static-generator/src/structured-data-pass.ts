@@ -46,6 +46,7 @@ import {
 import { sql } from "drizzle-orm";
 import type { MediaPass } from "./media-pass.js";
 import type { RenderFailure } from "./nested-modules-pass.js";
+import { sitemapPartOf, sitemapSplitFor } from "./sitemap-index.js";
 
 /** What the SEO pass knows of one page of a batch, resolved as the page renders it. */
 export interface StructuredDataBatchPage {
@@ -437,8 +438,8 @@ export type NewsEntryFacts = NewsSitemapEntry;
 export type VideoEntryFacts = VideoSitemapEntry;
 
 export class ExtraSitemaps {
-  readonly #news: NewsSitemapEntry[] = [];
-  readonly #videos: VideoSitemapEntry[] = [];
+  readonly #news: { readonly pageId: string; readonly entry: NewsSitemapEntry }[] = [];
+  readonly #videos: { readonly pageId: string; readonly entry: VideoSitemapEntry }[] = [];
 
   /** @param siteName the publication's name (`sitemap-entries` refuses news without one). */
   constructor(private readonly siteName: string | null) {}
@@ -486,26 +487,50 @@ export class ExtraSitemaps {
   }
 
   /** Add one page's entries ({@link entriesOf}). */
-  add(entries: { readonly news?: NewsEntryFacts; readonly video?: VideoEntryFacts }): void {
-    if (entries.news) this.#news.push(entries.news);
-    if (entries.video) this.#videos.push(entries.video);
+  add(
+    pageId: string,
+    entries: { readonly news?: NewsEntryFacts; readonly video?: VideoEntryFacts },
+  ): void {
+    if (entries.news) this.#news.push({ pageId, entry: entries.news });
+    if (entries.video) this.#videos.push({ pageId, entry: entries.video });
   }
 
-  /** Write the sitemaps that have entries; returns their files. */
-  async write(write: (relPath: string, content: string) => Promise<void>): Promise<string[]> {
+  /**
+   * Write the sitemaps that have entries, each in parts by page-id bucket as
+   * `sitemap.xml`'s pages are (#1879: a part the last Stage shipped with the
+   * same bytes is kept, so a one-page change writes its part only). Returns
+   * the files and their hashes (the record's site files).
+   */
+  async write(
+    put: (relPath: string, content: string) => Promise<void>,
+    opts: { readonly partUrls: number; readonly hash: (content: string) => string },
+  ): Promise<{ readonly files: string[]; readonly hashes: Record<string, string> }> {
     const files: string[] = [];
-    // By address: the build record hands kept pages' entries in another
-    // order than a build of every page renders them (#1879).
-    const byLoc = (a: { loc: string }, b: { loc: string }) =>
-      a.loc < b.loc ? -1 : a.loc > b.loc ? 1 : 0;
-    if (this.#news.length > 0) {
-      await write(SITEMAP_KIND_FILES.news, renderNewsSitemap([...this.#news].sort(byLoc)));
-      files.push(SITEMAP_KIND_FILES.news);
-    }
-    if (this.#videos.length > 0) {
-      await write(SITEMAP_KIND_FILES.video, renderVideoSitemap([...this.#videos].sort(byLoc)));
-      files.push(SITEMAP_KIND_FILES.video);
-    }
-    return files;
+    const hashes: Record<string, string> = {};
+    const kind = async <E extends { readonly loc: string }>(
+      file: string,
+      list: readonly { readonly pageId: string; readonly entry: E }[],
+      render: (entries: readonly E[]) => string,
+    ): Promise<void> => {
+      if (list.length === 0) return;
+      const stem = file.replace(/\.xml$/, "");
+      const split = sitemapSplitFor(list.length, opts.partUrls);
+      const parts = new Map<string, E[]>();
+      for (const e of list) {
+        const part = sitemapPartOf(e.pageId, split, stem);
+        parts.set(part, [...(parts.get(part) ?? []), e.entry]);
+      }
+      for (const [part, entries] of [...parts].sort(([a], [b]) => (a < b ? -1 : 1))) {
+        // By address: the build record hands kept pages' entries in another
+        // order than a build of every page renders them (#1879).
+        const xml = render(entries.sort((a, b) => (a.loc < b.loc ? -1 : a.loc > b.loc ? 1 : 0)));
+        hashes[part] = opts.hash(xml);
+        await put(part, xml);
+        files.push(part);
+      }
+    };
+    await kind(SITEMAP_KIND_FILES.news, this.#news, renderNewsSitemap);
+    await kind(SITEMAP_KIND_FILES.video, this.#videos, renderVideoSitemap);
+    return { files, hashes };
   }
 }

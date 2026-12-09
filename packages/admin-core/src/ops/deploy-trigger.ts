@@ -94,6 +94,7 @@ import {
   removeUploadedBuild,
   retainedBuildsFor,
 } from "../deploy/build-cleanup.js";
+import type { GracefulStopKind } from "../deploy/build-stop.js";
 import {
   DEPLOY_RUN_HEARTBEAT_MS,
   DEPLOY_RUN_LEASE_TTL_MS,
@@ -168,7 +169,7 @@ import {
 } from "../stage/build-record.js";
 import { stagePhasesOfThisBuild } from "../stage/stage-phases-of-build.js";
 import { deployRunStartedAt, stampFirstPublished } from "./content/first-published.js";
-import { buildReferenceGate, type RecordedReferenceCheck } from "./content/link-integrity.js";
+import { buildReferenceGate } from "./content/link-integrity.js";
 
 import {
   effectiveOutDir,
@@ -494,10 +495,12 @@ export const startTriggerOp = defineOperation({
     // the merge's gate alone let them reach the generator's render gate.
     // #1604 — a production build refuses a link to something deleted here;
     // a Stage reports it (its build records it, Publish live refuses it).
+    // #1926 — a Stage checks its links after its drain, from the records of
+    // the pages a change reached (`links.stage_references`); only an Owner's
+    // production build reads every page here.
     let linkWarnings: string[] = [];
     let linkNotice: LinkNotice | null = null;
-    let referenceCheck: RecordedReferenceCheck | null = null;
-    if (target.env === "staging" || target.env === "production") {
+    if (target.env === "production") {
       const links = await buildReferenceGate(tx, target.env);
       if (!links.ok) {
         await recordBlockedRun(tx, ctx, {
@@ -514,7 +517,6 @@ export const startTriggerOp = defineOperation({
       }
       linkWarnings = links.warnings;
       linkNotice = links.notice;
-      referenceCheck = links.audit;
     }
     timer.lap("references");
     // #1008 — a site built without an active plugin lacks what it adds. A
@@ -607,13 +609,9 @@ export const startTriggerOp = defineOperation({
     if (auditRequest !== null) {
       const planned = await planStagingAudit(tx, { deployRunId: input.runId, ...auditRequest });
       // #1594 — the audit reports the links of what this build renders: the
-      // check above, under the Publish policy.
-      if (referenceCheck === null) {
-        throw new Error(`staging build ${input.runId} has no link check to record for its audit`);
-      }
+      // Stage's link check records them (`links.stage_references`).
       await tx.execute(sql`
-        UPDATE deploy_runs
-        SET planned_audit = ${jsonbParam(planned)}, reference_check = ${jsonbParam(referenceCheck)}
+        UPDATE deploy_runs SET planned_audit = ${jsonbParam(planned)}
         WHERE id = ${input.runId}::uuid
       `);
     }
@@ -1051,6 +1049,35 @@ async function drainForStage(
   };
 }
 
+/**
+ * Review of #1883 — what a stopped build answers. Only a Stage the request
+ * limit stopped asks to be staged again: an operator's Stop was a person's
+ * decision, and a production build continues nothing (it builds every page
+ * again when a person runs it).
+ */
+function stoppedAnswer(
+  env: string,
+  kind: GracefulStopKind,
+  message: string,
+): { readonly message: string; readonly nextAction?: { tool: string; reason: string } } {
+  if (env !== "staging")
+    return {
+      message: `${message}. Nothing was published: a production build that stops leaves the live site as it is, and the next one builds every page again.`,
+    };
+  if (kind === "operator")
+    return {
+      message: `${message}. Stopped by the operator; what it built is kept, and the next Stage continues from it.`,
+    };
+  return {
+    message: `${message}. It reached the longest a build may run here; what it built is kept, and the next Stage continues from it.`,
+    nextAction: {
+      tool: "stage_changes",
+      reason:
+        "Stage again: the next Stage continues this build from the pages it built, it does not start over.",
+    },
+  };
+}
+
 /** The body of deploy.trigger (see the module comment). */
 async function runTrigger(
   ctx: ExecutionContext,
@@ -1114,6 +1141,8 @@ async function runTrigger(
     stored: string,
     reply: string = stored,
     refusal = false,
+    /** Review of #1883 — a clean stop: its content-feed deliveries wait for the Stage that continues it. */
+    opts: { readonly stopped?: boolean } = {},
   ): Promise<Result<TriggerOutput, QueryError>> => {
     // A given-up upload serves nothing (no-op once publishStaging finished
     // it). #1877 — given up BEFORE the run records its failure, which
@@ -1128,7 +1157,8 @@ async function runTrigger(
     // Unrecorded, the run's lease lapses and the next run marks it failed.
     if (!r.ok) console.error("[deploy] could not record the failed run", { runId, error: r.error });
     // #1647 — a failed Stage delivered no page output: its pages go again next time.
-    if (plan.target.env === "staging") await afterFailedStage({ adapter, registry }, sys, runId);
+    if (plan.target.env === "staging")
+      await afterFailedStage({ adapter, registry }, sys, runId, { stopped: opts.stopped === true });
     logRunTimings(runKind, runId, timer, { status: "failed" }, { message: stored, refusal });
     return err({
       kind: "HandlerError",
@@ -1151,6 +1181,9 @@ async function runTrigger(
     let keysThrough: string | null = null;
     /** #1877 — the Stage holds the lease of the slot it fills (gcp). */
     let slotPinned = false;
+    /** #1926 — a Stage's link check, after its drain (null: the start's, an Owner's production build). */
+    let stageLinks: { readonly warnings: string[]; readonly notice: LinkNotice | null } | null =
+      null;
     if (plan.target.env === "staging") {
       const slot = await acquireLeaseStep<{
         acquired: boolean;
@@ -1174,6 +1207,24 @@ async function runTrigger(
       // up to now goes into the Stage's changed keys before the build plans.
       ({ force: recordForce, mark: keysThrough } = await drainForStage(steps, sys, plan.target.id));
       timer.lap("record-drain");
+      // #1926 — the links of the main line the build renders, from the
+      // records of the pages a change reached; Publish live refuses what the
+      // run records under its policy.
+      const links = await execute(registry, adapter, sys, "links.stage_references", {
+        targetId: plan.target.id,
+        runId,
+        keysThrough,
+        force: input.rebuildAll ? `it was asked for: ${input.rebuildAll.reason}` : recordForce,
+      });
+      timer.lap("references");
+      if (!links.ok)
+        return await fail(
+          `Blocked, links: ${describeError(links.error)}`,
+          describeError(links.error),
+          true,
+        );
+      const checked = links.value as { warnings: string[]; notice: LinkNotice | null };
+      stageLinks = { warnings: checked.warnings, notice: checked.notice };
     }
     // The active theme's raster favicon ships as its 64 px rendition
     // (ops/media_favicon.ts). One bound before that rule has none: create
@@ -1255,6 +1306,7 @@ async function runTrigger(
         mediaDelivery: mediaDeliveryFor(builder),
         ...(upload ? { upload } : {}),
         signal: stop,
+        killSignal: heartbeat.lost,
         ...(plan.target.env === "staging"
           ? { record: { targetId: plan.target.id, force, pluginReads, keysThrough } }
           : {}),
@@ -1360,6 +1412,18 @@ async function runTrigger(
           nextAction: text.nextAction,
         });
       }
+      // #1883 — stopped between two chunks (its request's limit, or a
+      // Stop): what it built is kept, and the next Stage continues it.
+      if (subprocess.stopped) {
+        const answer = stoppedAnswer(plan.target.env, subprocess.stopped.kind, subprocess.message);
+        await fail(answer.message, answer.message, false, { stopped: true });
+        return err({
+          kind: "HandlerError",
+          operation: "deploy.trigger",
+          message: answer.message,
+          ...(answer.nextAction ? { nextAction: answer.nextAction } : {}),
+        });
+      }
       const tail = subprocess.stderr ? `\n${subprocess.stderr.slice(-500)}` : "";
       // v0.2.77 — the stderr tail rides in the error so the operator's
       // toast carries the real reason, not just "exited 1".
@@ -1379,8 +1443,9 @@ async function runTrigger(
       plan.target.env === "staging"
         ? stagedRenderReport(built.renderFailures, built.renderFailureCount)
         : null;
-    const missedLinks = linksTheCheckMissed(plan.linkNotice, built.crossVariantLinks);
-    const linkNotice = withBuiltLinks(plan.linkNotice, missedLinks);
+    const checkedNotice = stageLinks ? stageLinks.notice : plan.linkNotice;
+    const missedLinks = linksTheCheckMissed(checkedNotice, built.crossVariantLinks);
+    const linkNotice = withBuiltLinks(checkedNotice, missedLinks);
     if (missedLinks.length > 0) {
       await reportGateDisagreement(
         steps,
@@ -1581,7 +1646,7 @@ async function runTrigger(
       ...(previewUrl ? { previewUrl } : {}),
       draftPages: (finished.value as { draftPages: z.infer<typeof draftPagesSummary> }).draftPages,
       unpublishedLinkTargets: built.unpublishedLinkTargets,
-      linkWarnings: plan.linkWarnings,
+      linkWarnings: stageLinks ? stageLinks.warnings : plan.linkWarnings,
       linkNotice,
       truncatedLists: built.truncatedLists,
       renderReport,

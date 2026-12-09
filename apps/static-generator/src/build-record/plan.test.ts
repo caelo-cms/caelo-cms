@@ -12,6 +12,7 @@ import {
   type PlanBase,
   type PlanChanges,
   type PlanNow,
+  type PlanPoint,
   planStage,
   type StagePlan,
 } from "./plan.js";
@@ -25,6 +26,8 @@ interface TestPage {
   readonly deps?: readonly ReadKey[];
   readonly sets?: readonly PageSetPredicate[];
   readonly clock?: boolean;
+  /** #1883 — the plan point of the build that last built it. */
+  readonly point?: number;
 }
 
 const face = (over: Partial<StoredSetFace> = {}): StoredSetFace => ({
@@ -54,8 +57,12 @@ function plan(args: {
     string,
     { digest: string; linkDigest?: string; face: StoredSetFace; built: boolean }
   >;
-  readonly keys?: readonly ReadKey[];
+  readonly keys?: readonly (
+    | ReadKey
+    | { readonly key: ReadKey; readonly last: string; readonly byRun?: number }
+  )[];
   readonly base?: Partial<PlanBase> | null;
+  readonly points?: readonly PlanPoint[];
   readonly changes?: Partial<PlanChanges>;
   readonly nowOver?: Partial<PlanNow>;
   readonly force?: string | null;
@@ -63,7 +70,12 @@ function plan(args: {
   const recorded = new Map(
     Object.entries(args.recorded).map(([id, p]) => [
       id,
-      { faceDigest: p.digest, linkDigest: p.linkDigest ?? "link", built: p.built },
+      {
+        faceDigest: p.digest,
+        linkDigest: p.linkDigest ?? "link",
+        built: p.built,
+        ...(p.point !== undefined ? { point: p.point } : {}),
+      },
     ]),
   );
   const now: PlanNow = {
@@ -91,7 +103,13 @@ function plan(args: {
     base: args.base === null ? null : { ...base, ...args.base },
     recorded,
     now,
-    changes: { rebuildPending: false, keys: args.keys ?? [], fullBuild: [], ...args.changes },
+    changes: {
+      rebuildPending: false,
+      keys: (args.keys ?? []).map((k) => (typeof k === "string" ? { key: k, last: "1" } : k)),
+      fullBuild: [],
+      ...args.changes,
+    },
+    ...(args.points ? { points: args.points } : {}),
     reader: {
       async setFaces(ids) {
         return new Map(
@@ -160,7 +178,10 @@ describe("the Stage planner (#1878, #1881)", () => {
       kind: "full",
       cause: "the operator asked",
     });
-    const plugin = await plan({ ...s, changes: { fullBuild: ["a plugin was updated"] } });
+    const plugin = await plan({
+      ...s,
+      changes: { fullBuild: [{ key: "a plugin was updated", last: "1" }] },
+    });
     expect(plugin).toEqual({ kind: "full", cause: "a plugin was updated" });
   });
 
@@ -417,5 +438,82 @@ describe("the Stage planner (#1878, #1881)", () => {
     expect(pageSetMatches({ variant: null }, "x", viewOfStoredFace(face({ b: false })))).toBe(
       false,
     );
+  });
+});
+
+describe("#1883 — a continued Stage plans each page by the build that last built it", () => {
+  /** p0, p1 built by the last Stage that ended (point 0), p2, p3 by a stopped run (point 1). */
+  function chain(): ReturnType<typeof site> {
+    const s = site(4);
+    for (const id of ["p0", "p1", "p2", "p3"])
+      (s.recorded[id] as { deps: string[]; point: number }).deps = [`page:${id}`, "module:m"];
+    for (const id of ["p2", "p3"]) (s.recorded[id] as { point: number }).point = 1;
+    return s;
+  }
+  const point = (over: Partial<PlanPoint> = {}): PlanPoint => ({
+    ordinal: -1,
+    mark: null,
+    keyFacts: {},
+    changedFaces: new Map(),
+    ...over,
+  });
+
+  it("a key reaches the pages of the builds that did not see it, and only those", async () => {
+    const points = [point(), point({ ordinal: 0, mark: "10" })];
+    // Noted before the stopped run planned: it built p2 and p3 with it.
+    expect(
+      rendered(await plan({ ...chain(), points, keys: [{ key: "module:m", last: "9" }] })),
+    ).toEqual(["p0", "p1"]);
+    // Noted again after it: every reader.
+    expect(
+      rendered(await plan({ ...chain(), points, keys: [{ key: "module:m", last: "11" }] })),
+    ).toEqual(["p0", "p1", "p2", "p3"]);
+  });
+
+  it("an import a run stamped reaches the pages of the builds that began before it (#1893)", async () => {
+    const points = [point(), point({ ordinal: 0, mark: "10" })];
+    // Stamped by the stopped run (ordinal 0): its own pages show it.
+    expect(
+      rendered(
+        await plan({ ...chain(), points, keys: [{ key: "module:m", last: "0", byRun: 0 }] }),
+      ),
+    ).toEqual(["p0", "p1"]);
+    // Stamped by this run (ordinal 1): no page shows it yet.
+    expect(
+      rendered(
+        await plan({ ...chain(), points, keys: [{ key: "module:m", last: "0", byRun: 1 }] }),
+      ),
+    ).toEqual(["p0", "p1", "p2", "p3"]);
+  });
+
+  it("a fact reaches the pages of the builds that saw it otherwise", async () => {
+    const points = [
+      point({ keyFacts: { "module:m": "1" } }),
+      point({ ordinal: 0, mark: "10", keyFacts: { "module:m": "2" } }),
+    ];
+    const now = { keyFacts: { "module:m": "2" } };
+    expect(rendered(await plan({ ...chain(), points, nowOver: now }))).toEqual(["p0", "p1"]);
+    // A, B, A: the stopped run's pages saw B.
+    expect(
+      rendered(await plan({ ...chain(), points, nowOver: { keyFacts: { "module:m": "1" } } })),
+    ).toEqual(["p2", "p3"]);
+  });
+
+  it("a face reaches the readers whose build saw it otherwise, by the face that build saw", async () => {
+    const s = chain();
+    (s.recorded.p0 as { deps: string[] }).deps = ["page:p0", "entry:p9"];
+    (s.recorded.p2 as { deps: string[] }).deps = ["page:p2", "entry:p9"];
+    // p1 and p3 link to the address p9 had before the stopped run moved it.
+    (s.recorded.p1 as { deps: string[] }).deps = ["page:p1", "path:/old"];
+    (s.recorded.p3 as { deps: string[] }).deps = ["page:p3", "path:/old"];
+    s.recorded.p9 = { face: face({ path: "/new" }), digest: "moved", built: true, point: 1 };
+    s.now.p9 = { face: face({ path: "/new" }), digest: "moved", built: true };
+    const seen = { digest: "before", linkDigest: "old-link", setFace: face({ path: "/old" }) };
+    const points = [
+      // The last Stage saw p9 at /old; the stopped run saw it moved.
+      point({ changedFaces: new Map([["p9", seen]]) }),
+      point({ ordinal: 0, mark: "10" }),
+    ];
+    expect(rendered(await plan({ ...s, points }))).toEqual(["p0", "p1"]);
   });
 });

@@ -30,6 +30,11 @@
  * build's, so the run stores them too, copied from the base run's template
  * run ({@link PageDataRegions.store} `keep`): Publish live hands the run's
  * regions to the plugin-data build, which re-renders only regions it finds.
+ *
+ * #1883 — a build that stops keeps what it recorded: each chunk stores the
+ * regions of the pages whose record it commits ({@link PageDataRegions.storePages}),
+ * and the Stage that continues it carries a page kept from a stopped run
+ * from that run's own regions.
  */
 
 import { randomUUID } from "node:crypto";
@@ -89,6 +94,10 @@ export class PageDataRegions {
   /** Templates the media pass has not rewritten yet, with the page that recorded each first. */
   readonly #unrewritten = new Map<string, string>();
   readonly #regions = new Map<string, StoredRegion>();
+  /** #1883 — per page, the keys of its regions not stored yet ({@link storePages}). */
+  readonly #pageRegions = new Map<string, Set<string>>();
+  /** #1883 — templates already stored with the run. */
+  readonly #storedTemplates = new Set<string>();
   /** Per page, the templates of its regions. */
   readonly #pageTemplates = new Map<string, Set<string>>();
   /** Per template, the media refs it named before its rewrite (#1879). */
@@ -149,13 +158,17 @@ export class PageDataRegions {
           const ofPage = this.#pageTemplates.get(pageId) ?? new Set<string>();
           ofPage.add(tplHash);
           this.#pageTemplates.set(pageId, ofPage);
-          this.#regions.set(`${use.pluginId}/${name}/${pageId}/${tplHash}`, {
+          const regionKey = `${use.pluginId}/${name}/${pageId}/${tplHash}`;
+          this.#regions.set(regionKey, {
             pluginId: use.pluginId,
             source: name,
             pageId,
             tplHash,
             keyValue: keys[name] ?? null,
           });
+          const pending = this.#pageRegions.get(pageId) ?? new Set<string>();
+          pending.add(regionKey);
+          this.#pageRegions.set(pageId, pending);
           const key = `<!--caelo-region:${this.#secret}:${this.#next++}-->`;
           standIns.set(
             key,
@@ -225,25 +238,41 @@ export class PageDataRegions {
   }
 
   /**
-   * Store the build's regions with run `runId`, and name the run as its
-   * own template run, so the run holds every region its files carry: the
-   * ones it rendered, and with `keep` (an incremental Stage) the regions of
-   * the pages whose files it took from its base build `baseRunId`.
+   * #1883 — store the regions of `pageIds` with run `runId`, and the
+   * templates they name that the run has not stored yet: the chunk that
+   * commits those pages' record stores them too, so a build that stops
+   * keeps the regions of every page it recorded, and the Stage that
+   * continues it carries them from this run ({@link carryKeptRegions}).
    */
-  async store(
+  async storePages(
     tx: TransactionRunner,
-    args: {
-      readonly runId: string;
-      readonly keep?: { readonly baseRunId: string; readonly pageIds: readonly string[] };
-    },
+    runId: string,
+    pageIds: readonly string[],
   ): Promise<void> {
-    const templates = [...this.#templates];
+    const regions: StoredRegion[] = [];
+    for (const pageId of pageIds) {
+      for (const key of this.#pageRegions.get(pageId) ?? []) {
+        const region = this.#regions.get(key);
+        if (region !== undefined) regions.push(region);
+        this.#regions.delete(key);
+      }
+      this.#pageRegions.delete(pageId);
+    }
+    if (regions.length === 0) return;
+    const templates = [...new Set(regions.map((r) => r.tplHash))]
+      .filter((hash) => !this.#storedTemplates.has(hash))
+      .map((hash) => {
+        const t = this.#templates.get(hash);
+        if (t === undefined)
+          throw new Error(`static-generator: the region template ${hash} was never recorded`);
+        return [hash, t] as const;
+      });
     for (let at = 0; at < templates.length; at += STORE_CHUNK) {
       const chunk = templates.slice(at, at + STORE_CHUNK);
       await tx.execute(sql`
         INSERT INTO deploy_source_templates
           (run_id, tpl_hash, plugin_id, source, source_digest, site_language, template)
-        SELECT ${args.runId}::uuid, t.tpl_hash, t.plugin_id::uuid, t.source, t.source_digest,
+        SELECT ${runId}::uuid, t.tpl_hash, t.plugin_id::uuid, t.source, t.source_digest,
                ${this.siteLanguage}, t.template
         FROM jsonb_to_recordset(${JSON.stringify(
           chunk.map(([hash, t]) => ({
@@ -256,13 +285,13 @@ export class PageDataRegions {
         )}::text::jsonb) AS t(tpl_hash text, plugin_id text, source text, source_digest text, template text)
         ON CONFLICT DO NOTHING
       `);
+      for (const [hash] of chunk) this.#storedTemplates.add(hash);
     }
-    const regions = [...this.#regions.values()];
     for (let at = 0; at < regions.length; at += STORE_CHUNK) {
       const chunk = regions.slice(at, at + STORE_CHUNK);
       await tx.execute(sql`
         INSERT INTO deploy_source_regions (run_id, plugin_id, source, page_id, tpl_hash, key_value)
-        SELECT ${args.runId}::uuid, r.plugin_id::uuid, r.source, r.page_id::uuid, r.tpl_hash, r.key_value
+        SELECT ${runId}::uuid, r.plugin_id::uuid, r.source, r.page_id::uuid, r.tpl_hash, r.key_value
         FROM jsonb_to_recordset(${JSON.stringify(
           chunk.map((r) => ({
             plugin_id: r.pluginId,
@@ -275,31 +304,58 @@ export class PageDataRegions {
         ON CONFLICT DO NOTHING
       `);
     }
+  }
+
+  /**
+   * Store what is left of the build's regions with run `runId`, and name
+   * the run as its own template run, so the run holds every region its
+   * files carry: the ones it rendered, and with `keep` (an incremental
+   * Stage) the regions of the pages whose files it took from another
+   * build. #1883 — `keep.from`: per build, the pages kept from it: the
+   * base build (its template run), or a stopped run this Stage continues
+   * (whose chunks stored their pages' regions with it).
+   */
+  async store(
+    tx: TransactionRunner,
+    args: {
+      readonly runId: string;
+      readonly keep?: {
+        readonly baseRunId: string;
+        readonly from: ReadonlyMap<string, readonly string[]>;
+      };
+    },
+  ): Promise<void> {
+    await this.storePages(tx, args.runId, [...this.#pageRegions.keys()]);
     await tx.execute(sql`
       UPDATE deploy_runs SET source_template_run_id = id WHERE id = ${args.runId}::uuid
     `);
-    if (args.keep !== undefined && args.keep.pageIds.length > 0) {
-      await carryKeptRegions(tx, args.runId, args.keep.baseRunId, args.keep.pageIds);
+    for (const [from, pageIds] of args.keep?.from ?? []) {
+      if (pageIds.length === 0) continue;
+      const templateRun =
+        from === args.keep?.baseRunId
+          ? ((
+              (await tx.execute(sql`
+                SELECT source_template_run_id::text AS run FROM deploy_runs
+                WHERE id = ${from}::uuid
+              `)) as unknown as { run: string | null }[]
+            )[0]?.run ?? null)
+          : from;
+      if (templateRun !== null) await carryKeptRegions(tx, args.runId, templateRun, pageIds);
     }
   }
 }
 
 /**
- * The regions of kept pages, copied from the base build's template run
- * into run `runId`: their templates first (the regions name them), then
- * the regions. A base without regions carries none.
+ * The regions of kept pages, copied from the template run `from` (the
+ * base build's, or a stopped run's own) into run `runId`: their templates
+ * first (the regions name them), then the regions.
  */
 async function carryKeptRegions(
   tx: TransactionRunner,
   runId: string,
-  baseRunId: string,
+  from: string,
   pageIds: readonly string[],
 ): Promise<void> {
-  const base = (await tx.execute(sql`
-    SELECT source_template_run_id::text AS run FROM deploy_runs WHERE id = ${baseRunId}::uuid
-  `)) as unknown as { run: string | null }[];
-  const from = base[0]?.run ?? null;
-  if (from === null) return;
   for (let at = 0; at < pageIds.length; at += STORE_CHUNK * 10) {
     const kept = uuidArray(pageIds.slice(at, at + STORE_CHUNK * 10));
     await tx.execute(sql`

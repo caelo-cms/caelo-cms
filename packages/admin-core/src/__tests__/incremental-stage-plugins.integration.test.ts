@@ -759,6 +759,86 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
     expect(talk("talk2")).toContain("Imported Ivo");
   }, 300_000);
 
+  // Fourth review of #1883 — over runs that stop: a page a stopped run
+  // recorded keeps the regions that run stored (the oracle compares them;
+  // they were lost when a build stored its regions only at its end), and
+  // an import a run stamped as it began, then stopped at its setup, reaches
+  // its page in the run that continues it (no later run stamps it again;
+  // here its rows' own journal keys reach the page too, the planner's unit
+  // test holds the stamp's keys per run).
+  it("a Stage that stops after a comment, then one that stamps an import and stops: the Stage that continues them equals the oracle", async () => {
+    /** A Stage that stops once `after` transactions committed; how far it got. */
+    const stopped = async (after: number): Promise<string> => {
+      process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+      process.env.CAELO_TEST_BUILD_STOP_AFTER = String(after);
+      try {
+        await site.stage();
+      } catch (e) {
+        return String(e);
+      } finally {
+        delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+        delete process.env.CAELO_TEST_BUILD_STOP_AFTER;
+      }
+      throw new Error(`the Stage did not stop after ${after} transactions`);
+    };
+    const posted = await runPluginOperation({
+      invocation: { origin: "owner-panel", actorId: ORACLE_SYS.actorId },
+      pluginSlug: "comments",
+      operationName: "post_team",
+      args: { page: site.ids.talk1, authorName: "Approved Abe", content: "Hi" },
+    });
+    if (!posted.ok) throw new Error(`post_team: ${posted.error.message}`);
+    // Runs that each record one batch (its rows commit with the chunk
+    // after it), until one recorded the page: its regions are that run's.
+    const recordedByChain = async (): Promise<boolean> =>
+      (
+        await site.sql(
+          (tx) => tx`SELECT 1 FROM stage_page_records r
+                     JOIN stage_build_progress p ON p.target_id = r.target_id
+                     WHERE r.target_id = ${site.stagingTargetId}::uuid
+                       AND r.page_id = ${site.ids.talk1}::uuid AND r.run_id = ANY(p.run_ids)`,
+        )
+      ).length > 0;
+    for (let run = 0; !(await recordedByChain()); run += 1) {
+      if (run === 6) throw new Error("no stopped run recorded the commented page");
+      expect(await stopped(4)).toMatch(/pages it planned were built/);
+    }
+    const bytes = new TextEncoder().encode(
+      [
+        "sourceKey,parentKey,page,authorName,content,submittedAt",
+        `old:2,,/${PFX}-talk2,Imported Ines,From the old site,2019-05-05T10:00:00Z`,
+      ].join("\n"),
+    );
+    const key = `data-uploads/${PFX}/${crypto.randomUUID()}`;
+    await getMediaStorage().put(key, bytes, "application/octet-stream");
+    const { uploadId } = await site.run<{ uploadId: string }>(
+      "data_uploads.record",
+      {
+        filename: "comments.csv",
+        format: "csv",
+        byteSize: bytes.byteLength,
+        sha256: "0".repeat(64),
+        storageKey: key,
+      },
+      ORACLE_HUMAN,
+    );
+    const imported = await runDataImport(
+      { registry: site.registry, adapter: site.adapter, storage: getMediaStorage },
+      {
+        ctx: ORACLE_HUMAN,
+        invocation: { origin: "owner-panel", actorId: ORACLE_HUMAN.actorId },
+      },
+      { kind: "comments", uploadIds: [uploadId], sourceLabel: "WordPress old.example.com" },
+    );
+    if (!imported.ok) throw new Error(imported.message);
+    // The run stamps the import as it begins, and stops before any page.
+    expect(await stopped(1)).toMatch(/0 of the \d+ pages it planned were built/);
+    const plan = await unsampled(async () => {});
+    expect(plan).toMatchObject({ kind: "incremental" });
+    expect(talk("talk1")).toContain("Approved Abe");
+    expect(talk("talk2")).toContain("Imported Ines");
+  }, 300_000);
+
   it("a popular query approved: the pages that show the popular queries are built again", async () => {
     const plan = await unsampled(async () => {
       const r = await runPluginOperation({

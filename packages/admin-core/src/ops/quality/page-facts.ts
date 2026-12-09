@@ -177,6 +177,9 @@ export const writePageFactsOp = defineOperation({
         })),
       )}) AS x(page_id uuid, facts_key text, deps jsonb, facts text, parts jsonb)
       JOIN stage_page_records r ON r.target_id = ${target}::uuid AND r.page_id = x.page_id
+        -- #1883 — a row a Stage that ended wrote: a page a building or
+        -- stopped Stage wrote is another file than the audited one.
+        AND EXISTS (SELECT 1 FROM deploy_runs d WHERE d.id = r.run_id AND d.status = 'succeeded')
       ON CONFLICT (target_id, page_id) DO UPDATE SET
         facts_key = EXCLUDED.facts_key, deps = EXCLUDED.deps, facts = EXCLUDED.facts,
         parts = EXCLUDED.parts, updated_at = EXCLUDED.updated_at

@@ -106,9 +106,16 @@ export async function loadLinkTargets(
      * properties and terms (#1882, `reference-chunks.ts`).
      */
     readonly targetPages?: readonly LinkTargetPage[];
+    /**
+     * Third review of #1926 — filled, on a branch, with the pages whose
+     * path the branch recomposes: its pending page rows, the pages below a
+     * pending rename or move, the pages a pending URL plugin row names.
+     */
+    readonly drift?: Set<string>;
   } = {},
 ): Promise<LinkTargets> {
-  const pages = opts.targetPages ?? (await loadLinkTargetPages(tx, chatBranchId, opts.pageRows));
+  const pages =
+    opts.targetPages ?? (await loadLinkTargetPages(tx, chatBranchId, opts.pageRows, opts.drift));
   const media = (await tx.execute(sql`
     SELECT id::text AS id, slug FROM media_assets WHERE deleted_at IS NULL
   `)) as unknown as LinkIndexMedia[];
@@ -120,6 +127,7 @@ async function loadLinkTargetPages(
   tx: TransactionRunner,
   chatBranchId: string | null,
   loaded?: PageRows,
+  drift?: Set<string>,
 ): Promise<LinkTargetPage[]> {
   const pageRows = loaded ?? (await loadPageRows(tx, chatBranchId));
   const annotated = await pendingUrlAnnotationPageIds(tx, chatBranchId);
@@ -135,6 +143,8 @@ async function loadLinkTargetPages(
       ...(await annotationDriftPaths(tx, tree, annotated, chatBranchId)),
       ...(await composePaths(tx, tree, drifted, { chatBranchId })),
     ]);
+    if (drift)
+      for (const id of [...pageRows.pending.keys(), ...drifted, ...annotated]) drift.add(id);
   }
   return linkTargetPagesOf(pageRows, driftPaths);
 }

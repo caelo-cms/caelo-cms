@@ -102,6 +102,7 @@ import type { ContentStates, RecordedState } from "./content-states.js";
 import type { MediaPass, OgImageOutcome } from "./media-pass.js";
 import type { RenderFailure } from "./nested-modules-pass.js";
 import { sitemapImageLines, sitemapImagesOf } from "./sitemap-images.js";
+import { sitemapPartNames } from "./sitemap-index.js";
 import {
   ExtraSitemaps,
   mediaIn,
@@ -1251,9 +1252,14 @@ export function buildRobotsTxtWithSitemap(
   return emitted.sitemap || emitted.feed ? `${body}${lines}\n` : `${body}\n${lines}\n`;
 }
 
-/** The news and video sitemaps a build's files carry, for robots.txt. */
+/**
+ * The news and video sitemaps a build's files carry, for robots.txt: each
+ * whole or in its parts by page-id bucket (`sitemapPartNames`).
+ */
 export function extraSitemapFiles(hasFile: (relPath: string) => boolean): string[] {
-  return Object.values(SITEMAP_KIND_FILES).filter((file) => hasFile(file));
+  return Object.values(SITEMAP_KIND_FILES).flatMap((file) =>
+    sitemapPartNames(file.replace(/\.xml$/, "")).filter((name) => hasFile(name)),
+  );
 }
 
 /**
