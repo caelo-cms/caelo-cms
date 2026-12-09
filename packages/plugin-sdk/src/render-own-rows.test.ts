@@ -670,3 +670,40 @@ describe("#1880 — a key as the column's text writes it", () => {
     expect(renderKeySpellingError("string", { a: 1 })).not.toBeNull();
   });
 });
+
+describe("#1880 — renderRowsQuery compares a jsonb column as JSON, and names any table", () => {
+  it("reads a filter's text as JSON, as the storage query binds it", async () => {
+    const q = renderRowsQuery(nothing, {
+      ownRows: {
+        settings: [
+          { id: "a", key: "n", value: 1 },
+          { id: "b", key: "s", value: "1" },
+          { id: "c", key: "o", value: { x: 1, y: [2] } },
+        ],
+      },
+      distinct: {},
+      ownRowsCover: { settings: [{ all: true as const }] },
+      ownRowsJson: { settings: ["value"] },
+    });
+    const ids = async (filter: Record<string, unknown>) =>
+      ((await q.list("settings", filter)) as { id: string }[]).map((r) => r.id);
+    expect(await ids({ value: 1 })).toEqual(["a"]);
+    expect(await ids({ value: "1" })).toEqual(["a"]);
+    expect(await ids({ value: '"1"' })).toEqual(["b"]);
+    expect(await ids({ value: '{"y":[2],"x":1}' })).toEqual(["c"]);
+    await expect(q.list("settings", { value: "not json" })).rejects.toThrow("is no JSON value");
+    await expect(q.list("settings", { anyOf: { value: [1] } })).rejects.toThrow(
+      "anyOf cannot match the jsonb column",
+    );
+  });
+  it("answers a table named like an object property", async () => {
+    const q = renderRowsQuery(nothing, {
+      ownRows: Object.assign(Object.create(null), { constructor: [] }),
+      distinct: {},
+      ownRowsCover: Object.assign(Object.create(null), { constructor: [{ all: true }] }),
+    });
+    expect(await q.list("constructor", {})).toEqual([]);
+    // Not received at all: the real handle (here: none) is asked.
+    await expect(q.list("toString", {})).rejects.toThrow();
+  });
+});

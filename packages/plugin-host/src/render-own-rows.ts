@@ -147,9 +147,10 @@ export async function renderOwnRowsFor(
   const q = hostAdminQueryFor(plugin, hostInfra(), { ...invocation });
   const pass = passRows(invocation, plugin.pluginId);
   const pid = plugin.pluginId;
-  const ownRows: Record<string, ContentFeedRow[]> = {};
-  const cover: Record<string, RenderRowsCover[]> = {};
-  const distinct: Record<string, (string | number | boolean | null)[]> = {};
+  // Without a prototype: a table may be called `constructor` or `__proto__`.
+  const ownRows: Record<string, ContentFeedRow[]> = Object.create(null);
+  const cover: Record<string, RenderRowsCover[]> = Object.create(null);
+  const distinct: Record<string, (string | number | boolean | null)[]> = Object.create(null);
   const itemKeys = new Map<string, Set<ReadKey>>(itemIds.map((id) => [id, new Set<ReadKey>()]));
   /** Keys every item takes: kept once, not once per item (a build holds them per page). */
   const common = new Set<ReadKey>();
@@ -483,8 +484,22 @@ export async function renderOwnRowsFor(
     brokeredDistinct,
     ...(opts.scope ? { scope: opts.scope } : {}),
   });
+  // The jsonb columns of the tables that travel: an equality on one compares
+  // JSON values in renderRowsQuery, as the storage query does.
+  const ownRowsJson: Record<string, string[]> = Object.create(null);
+  for (const table of Object.keys(ownRows)) {
+    const columns = Object.entries(plugin.definition.tables?.[table]?.columns ?? {})
+      .filter(([, kind]) => kind === "jsonb")
+      .map(([c]) => c);
+    if (columns.length > 0) ownRowsJson[table] = columns;
+  }
   return {
-    args: { ownRows, distinct, ownRowsCover: cover },
+    args: {
+      ownRows,
+      distinct,
+      ownRowsCover: cover,
+      ...(Object.keys(ownRowsJson).length > 0 ? { ownRowsJson } : {}),
+    },
     keysOf: (id) =>
       itemKeys.has(id) ? [...new Set([...common, ...(itemKeys.get(id) ?? [])])].sort() : [],
     sharedKeys: () => [...common].sort(),

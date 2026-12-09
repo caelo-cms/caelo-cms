@@ -332,6 +332,11 @@ export interface RenderOwnRows {
   readonly ownRows: Readonly<Record<string, readonly RenderRow[]>>;
   readonly distinct: Readonly<Record<string, readonly (string | number | boolean | null)[]>>;
   readonly ownRowsCover?: Readonly<Record<string, readonly RenderRowsCover[]>>;
+  /**
+   * Per table, its jsonb columns: an equality on one compares JSON values,
+   * as the storage query does (a filter's text is read as JSON).
+   */
+  readonly ownRowsJson?: Readonly<Record<string, readonly string[]>>;
 }
 
 /**
@@ -619,11 +624,18 @@ function anyColumnValue(columnValues: readonly unknown[]): (filterValue: unknown
 }
 
 /** A predicate for the rows a storage filter matches (equality, `anyOf`, `since`/`before`). */
-function matcher(filter: Readonly<Record<string, unknown>>): (row: RenderRow) => boolean {
-  const anyOf = Object.entries(anyOfLists(filter) ?? {}).map(
-    ([col, values]) => [col, anyFilterValue(values)] as const,
-  );
-  const equal = Object.entries(filter).filter(([k]) => !RESERVED.has(k));
+function matcher(
+  filter: Readonly<Record<string, unknown>>,
+  json: ReadonlySet<string> = new Set(),
+): (row: RenderRow) => boolean {
+  const anyOf = Object.entries(anyOfLists(filter) ?? {}).map(([col, values]) => {
+    if (json.has(col))
+      throw new Error(`list: anyOf cannot match the jsonb column "${col}", as the storage query`);
+    return [col, anyFilterValue(values)] as const;
+  });
+  const equal = Object.entries(filter)
+    .filter(([k]) => !RESERVED.has(k))
+    .map(([k, v]): [string, unknown] => [k, json.has(k) ? jsonbFilterValue(k, v) : v]);
   return (row) => {
     for (const [col, has] of anyOf) if (!has(row[col])) return false;
     // Strictly after, as the storage query reads it (`created_at > since`).
@@ -631,9 +643,39 @@ function matcher(filter: Readonly<Record<string, unknown>>): (row: RenderRow) =>
       return false;
     if (Object.hasOwn(filter, "before") && compareTimestamps(row.created_at, filter.before) >= 0)
       return false;
-    for (const [k, v] of equal) if (!sameValue(v, row[k])) return false;
+    for (const [k, v] of equal) {
+      if (json.has(k) ? !sameJson(v, row[k]) : !sameValue(v, row[k])) return false;
+    }
     return true;
   };
+}
+
+/** Marks a jsonb filter value that is SQL NULL (`IS NULL`), not a JSON value. */
+const SQL_NULL = Symbol("sql null");
+
+/**
+ * A filter value of a jsonb column as the storage query binds it: its text
+ * read as JSON (`"1"` is the number 1, `'"1"'` the string "1"), any other
+ * value as itself; null is `IS NULL`.
+ */
+function jsonbFilterValue(column: string, value: unknown): unknown {
+  if (value === null || value === undefined) return SQL_NULL;
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    throw new Error(
+      `list: ${JSON.stringify(value)} is no JSON value for the jsonb column "${column}"`,
+    );
+  }
+}
+
+/** A jsonb column's value equals a filter's as jsonb equality compares them. */
+function sameJson(filter: unknown, column: unknown): boolean {
+  const columnNull = column === null || column === undefined;
+  if (filter === SQL_NULL) return columnNull;
+  if (columnNull) return false;
+  return canonicalJson(filter) === canonicalJson(column);
 }
 
 /**
@@ -694,12 +736,16 @@ export function renderRowsQuery(q: PluginAdminQuery, args: unknown): PluginAdmin
   if (own === undefined) return q;
   const cover = (args as Partial<RenderOwnRows>).ownRowsCover ?? {};
   const distinctOf = (args as Partial<RenderOwnRows>).distinct;
+  const jsonOf = (args as Partial<RenderOwnRows>).ownRowsJson ?? {};
+  // A table named like an Object property (`constructor`) is no row list.
+  const ownOf = <V>(record: Readonly<Record<string, V>> | undefined, key: string): V | undefined =>
+    record !== undefined && Object.hasOwn(record, key) ? record[key] : undefined;
   const answer = (method: string, table: string, filter: Readonly<Record<string, unknown>>) => {
-    const rows = own[table];
+    const rows = ownOf(own, table);
     if (rows === undefined) return null;
     // Rows without what they cover answer nothing: a partial table must
     // never pass for the whole one (the host sends a cover with every table).
-    const covering = cover[table] ?? [];
+    const covering = ownOf(cover, table) ?? [];
     // Answered when the rows cover the whole table, or when the read names
     // values of a column and each of them is covered by one of the call's
     // covers of that column (two fixed keys of one column are two covers).
@@ -734,7 +780,7 @@ export function renderRowsQuery(q: PluginAdminQuery, args: unknown): PluginAdmin
           throw new Error(
             `${method}("${table}"): this render call sees no "${c}" of ${table} — its renderOwnRows declaration's columns leave it out; add it to columns.${table}, or filter by a column the point reads`,
           );
-    return rows.filter(matcher(filter));
+    return rows.filter(matcher(filter, new Set(ownOf(jsonOf, table) ?? [])));
   };
   return new Proxy(q, {
     get(target, prop, receiver) {
@@ -759,10 +805,10 @@ export function renderRowsQuery(q: PluginAdminQuery, args: unknown): PluginAdmin
       if (prop === "distinct")
         return async (table: string, column: string, filter: PluginQueryFilter = {}) => {
           // A declared distinct read came with the call (`args.distinct`).
-          const declared =
-            distinctOf?.[
-              renderDistinctKey({ table, column, where: filter as Record<string, unknown> })
-            ];
+          const declared = ownOf(
+            distinctOf,
+            renderDistinctKey({ table, column, where: filter as Record<string, unknown> }),
+          );
           if (declared !== undefined) return [...declared];
           const rows = answer("distinct", table, filter as Record<string, unknown>);
           if (rows === null) return target.distinct(table, column, filter as never);
@@ -1058,4 +1104,5 @@ export const renderOwnRowsArgs = {
     .record(z.string(), z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])))
     .optional(),
   ownRowsCover: z.record(z.string(), z.array(z.record(z.string(), z.unknown()))).optional(),
+  ownRowsJson: z.record(z.string(), z.array(z.string())).optional(),
 };
