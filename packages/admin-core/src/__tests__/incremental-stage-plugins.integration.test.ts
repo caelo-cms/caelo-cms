@@ -422,7 +422,7 @@ interface Proof {
   /** The plugin tables the change writes (`plugin_<slug>.<table>`), each read the proven way. */
   readonly tables: readonly string[];
   /** The change; each round changes what the pages show again. */
-  readonly mutate: (round: 1 | 2) => Promise<unknown>;
+  readonly mutate: (round: 1 | 2 | 3) => Promise<unknown>;
   /** The pages the kind claims the change reaches, read before it. */
   readonly reach: () => Promise<string[]>;
 }
@@ -438,7 +438,9 @@ interface Proof {
  *    those pages and no longer equals a build of every page. So the proof
  *    reaches its pages by this kind and no other.
  *
- * A build of every page afterwards puts the record right again.
+ * A third change, with the mapping back, builds the same pages again and so
+ * puts the site and its record right (the next proof's Stage is compared
+ * with a build of every page).
  */
 function preciseRead(name: string, kind: RenderReadKind, proof: Proof, timeout = 600_000): void {
   it(
@@ -475,12 +477,12 @@ function preciseRead(name: string, kind: RenderReadKind, proof: Proof, timeout =
         } finally {
           setRenderReadMappingOffForTest(null);
         }
+        await proof.mutate(3);
+        const healed = await site.stage();
+        expect(await site.builtPages(healed.runId)).toEqual(reach);
       } finally {
         delete process.env.CAELO_STAGE_SAMPLE_PAGES;
       }
-      await site.expectOracleEquals(
-        await site.stage({ rebuildAll: { reason: `after the ${kind} negative control` } }),
-      );
     },
     timeout,
   );
@@ -578,7 +580,8 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
         round === 1
           ? tx`INSERT INTO plugin_render_probe.grouped (page_id, group_id, text)
                VALUES (gen_random_uuid(), ${probe.group}::uuid, 'joined')`
-          : tx`UPDATE plugin_render_probe.grouped SET text = 'joined, edited' WHERE text = 'joined'`,
+          : tx`UPDATE plugin_render_probe.grouped SET text = ${`joined, edit ${round}`}
+               WHERE text LIKE 'joined%'`,
       ),
     reach: async () => {
       const group = [probe.pages[0], probe.pages[1]].sort() as string[];
@@ -636,7 +639,7 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
           {
             targetKey: `layout:${site.layoutId}:header:0`,
             localeCode: "de",
-            moduleId: round === 1 ? chrome.a : chrome.b,
+            moduleId: round === 2 ? chrome.b : chrome.a,
           },
         ],
       }),
@@ -665,7 +668,7 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
                    (locale_code, address, target, value, source_hash, status)
                  VALUES ('de', ${`instance/${local.instance}/links/item/${local.item}/label`},
                          ${`instance:${local.instance}`}, 'Lokaler Eintrag', '', 'translated')`
-            : tx`UPDATE plugin_international_site.list_value_translations SET value = 'Eintrag, neu'
+            : tx`UPDATE plugin_international_site.list_value_translations SET value = ${`Eintrag ${round}`}
                  WHERE address = ${`instance/${local.instance}/links/item/${local.item}/label`}`,
         ),
       reach: async () => {
