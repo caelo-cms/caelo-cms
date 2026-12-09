@@ -24,6 +24,7 @@ import {
 } from "./plan.js";
 import {
   type BuildProgress,
+  depKeyRowsInStep,
   type FaceChange,
   loadBuildRuns,
   loadChanges,
@@ -33,7 +34,9 @@ import {
   loadRunBuilds,
   loadRunPluginReads,
   mergeReads,
+  rebuildDepKeyRows,
   recordReader,
+  runsKeptKeyRows,
   runsNeitherEndedNorContinued,
 } from "./record-io.js";
 import type { SiteKey } from "./site-key.js";
@@ -188,6 +191,16 @@ export async function planBuild(
   // stops an incremental build from continuing: a build of every page
   // does not depend on the base.
   const progress = await loadProgress(tx, args.targetId);
+  // #1964 — the planner's readers and every write after this diff against
+  // the keys as rows: rebuilt first when another Caelo wrote the record.
+  if (
+    !depKeyRowsInStep(
+      loaded?.keyRows ?? null,
+      progress === null ? null : await runsKeptKeyRows(tx, progress.runIds),
+      (loaded?.recorded.size ?? 0) > 0,
+    )
+  )
+    await rebuildDepKeyRows(tx, args.targetId);
   let force = args.force;
   const baseForce = loaded?.base ? loaded.unusable : null;
   let continuing: BuildProgress | null = null;

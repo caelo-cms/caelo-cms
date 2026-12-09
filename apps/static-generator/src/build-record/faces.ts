@@ -14,9 +14,10 @@
  * The planner learns which faces changed by comparing every page's face
  * digest with the one the last build recorded, not from the change journal:
  * some of a face is not a stored column at all (a never-published page's
- * first publication is the run's start time, so its face changes at every
- * Stage; the live date comes from the live record), and an update that only
- * moves `updated_at` leaves no journal row, yet a query's order reads it.
+ * first publication is derived, #1954: its last content change, never
+ * later than the run's start; the live date comes from the live record),
+ * and an update that only moves `updated_at` leaves no journal row, yet a
+ * query's order reads it.
  * The comparison costs one read of the faces the build loads anyway.
  */
 
@@ -36,7 +37,7 @@ export interface PageFace {
   readonly pageTypeSlug: string;
   readonly properties: Readonly<Record<string, unknown>>;
   readonly terms: readonly string[];
-  /** As the build's list data has it: the run's start for a page it ships first. */
+  /** As the build's list data has it (#1954: `notLiveDate` for a page it ships first). */
   readonly firstPublishedAt: string | null;
   readonly updatedAt: string;
   readonly summary: string | null;

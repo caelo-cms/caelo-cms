@@ -13,11 +13,13 @@ Per staging target (migration 1130):
 |---|---|
 | `stage_build_state` | the run whose files the record describes (`base_run_id`), the site key and its parts, what plugins' per-page render points read, the build facts (`keyFacts`: placement counts and withheld-module verdicts by read key; `siteFiles`: the hash of each sitemap part) |
 | `stage_page_records` | per page: its face digest and link digest, its stored set face, whether it is built, its files with their hashes, the page sets it showed (`page_sets`), whether it showed the run's time (`clock`), and its entries for the site files (`entries`). A row the Stage wrote as it was is not rewritten |
-| `stage_page_deps` | per built page: the read keys its build read (GIN-indexed for the planner's join), rewritten only when they changed — a Stage rebuilds many pages whose keys stay the same |
+| `stage_page_deps` | per built page: the read keys its build read, rewritten only when they changed — a Stage rebuilds many pages whose keys stay the same |
+| `stage_page_dep_keys` | migration 1190 (#1964): the same keys one per row, `(target_id, key, page_id)`, the planner's readers of the changed keys (see "Readers of changed keys") |
 | `stage_page_records_pending` | unused since #1883 (the record is written per chunk); dropped by a later contract migration |
 | `stage_build_progress` | migration 1150 (#1883): the build that has not ended yet — its runs (oldest first), its site key, whether its first run built every page |
 | `stage_build_runs`, `stage_build_face_changes` | migration 1150 (#1883): per run of that build, the changed-key mark and the key facts it planned with, and the faces it saw change as it began (see "Continuing") |
 | `stage_reference_pages`, `stage_reference_state` | migration 1152 (#1926): per page, its link issues and what its references read; per target, which Stage brought them up to date (see "The reference check") |
+| `stage_reference_keys` | migration 1190 (#1964): what each page's references read, one key per row: the reference check's readers |
 | `stage_run_plugin_reads` | migration 1150 (#1883): per run, what its plugins' per-page calls read so far, for the Stage that continues it |
 | `stage_changed_keys` | the read keys the journal reports changed since the record's build, numbered; a Stage plans from them and clears what it read |
 | `stage_run_pages` | per run, each page's change (added, changed, moved, same, removed) for the Publish live review |
@@ -142,9 +144,9 @@ after the last change plans no page a run since that change built, and the
 build ends (`incremental-stage-convergence.integration.test.ts`).
 
 **Faces.** A face is not all in the journal (a never-published page's date is
-the run's start, the live date comes from the live record, an update that
-only moves `updated_at` leaves no journal row), so faces are compared, not
-keyed. Every run records, as it begins, each page whose face differs from
+derived from its `updated_at` and the run's start, the live date comes from
+the live record, an update that only moves `updated_at` leaves no journal
+row), so faces are compared, not keyed. Every run records, as it begins, each page whose face differs from
 the face last seen (the face the latest run's change left, else the face its
 row holds): the face before, the face it sees now (`face_before`,
 `face_after`; NULL where there is no such page). A page built by run *b* saw
@@ -249,6 +251,40 @@ the run's time, and new pages; built pages no longer shipped are removed.
 Faces are compared for every page on every Stage (cheap digests), which
 catches what the journal does not report as a change of the page itself.
 
+### Readers of changed keys (#1964)
+
+The pages whose record holds a changed key are an indexed equality join:
+`stage_page_dep_keys WHERE target_id = $1 AND key = ANY($keys)`, served by
+its primary key `(target_id, key, page_id)`, so the read costs what the
+changed keys' readers are, not the site. The arrays they were asked of
+before (`deps && $keys`) could not use an index: `&&` is not leakproof, and
+under the row security every table has forced, Postgres evaluates a
+non-leakproof condition only after the policy, row by row (the GIN index
+on the array was never used; about 11,000 buffers at 3,620 pages, 150,000
+at 50,000, per Stage and per draft link check). Text equality is leakproof.
+The reference check keeps its keys the same way (`stage_reference_keys`).
+
+The rows are derived from the arrays, which stay each page's own list (the
+per-page reads: the sample's strata, the later-changes check, the oracle).
+The statement that writes a page's array writes the difference to its
+rows too: the keys it gained are inserted, the keys it lost deleted, a page
+whose keys stayed writes no row. They are rebuilt from the arrays
+(`rebuildDepKeyRows`, `rebuildReferenceKeyRows`, both behind
+`stage_build.rebuild_read_keys`) only when a writer since did not keep
+them. Each writer says whether it did: the Stage that ended last
+(`stage_build_state.build_facts.keyRows`), each run of a build that has not
+ended (`stage_build_runs.key_rows`), the check that wrote the reference
+records (`stage_reference_state.key_rows_at`, the same instant as its
+`updated_at`; a writer that predates the rows moves only `updated_at`). A
+Stage rebuilds the build record's rows before it plans when one did not, a
+reference check its rows before it checks, and a branch's check does not
+plan from such records. That is the backfill (the first Stage after the
+update) and what makes a rollback safe: v0.12.28 writes only the arrays and
+none of the marks, and the next Stage after the update back rebuilds the
+rows from them. A release that keeps the rows rebuilds nothing.
+Maintained == rebuilt: the oracle compares the rows with the arrays after
+every Stage (`keyRowsDrift`), the reference test with a rebuild.
+
 ## Precise only where proven
 
 A read the recorder does not see would mean "nothing to rebuild", and a
@@ -269,7 +305,9 @@ each named test checks that its mutation wrote the kind.
 | `page_layout`, `content_instance` | page by page | one page's content |
 | `module` | page by page | one page's content, the header module's markup |
 | `list` | page by page | the shared menu; a term's name only the JSON-LD shows (seo); a vocabulary's slug only the page-output observers are told |
-| `page_terms`, `page_module_content`, `template`, `template_blocks`, `layout`, `layout_blocks`, `layout_module`, `list_type`, `page_type`, `media`, `media_variant`, `media_crop`, `site_defaults` | every page, the kind named | — (not yet proven) |
+| `media`, `media_variant` | page by page: the pages whose record names the image (`media:<id>`; a variant is journaled under its asset), and the pages that named its slug before it existed (`mediaSlug:`, from the slug it has now); an upload no page shows builds nothing (#1960) | an upload no page shows, an image's alt text and a new rendition (each with a negative control: its keys taken from the Stage, the pages stay as they were and the Stage differs from a build of every page), a deleted share image, the CDN copy threshold (`incremental-stage-media`) |
+| `media_crop` | none: no render reads a crop; the renditions it asks for are `media_variant` rows | — |
+| `page_terms`, `page_module_content`, `template`, `template_blocks`, `layout`, `layout_blocks`, `layout_module`, `list_type`, `page_type`, `site_defaults` | every page, the kind named | — (not yet proven) |
 | `theme`, `font` | every page (the site key moves) | site key unit test |
 | `plugin`, `plugin_installation`, `plugin_grant` | every page | — |
 | `plugin_row`, `plugin_storage`, `plugin_file` | a row of a declared source's table: the pages that show it, by the key the row holds now (the drain reads the changed rows' key columns, `declaredSourceChangeKeys`); every page that shows the source when the row's earlier key is unknown (a row deleted for good, a changed key column) or the source is keyed by site; every page when a per-page render point read the table (any read operation: `list`, the bulk reads, `distinct`; `storage-read-notes.ts`, its test fails on an unclassified storage operation) | plugin oracle (an approved comment, an imported comment, an approved popular query; a reworded consent category on a privacy page) |
@@ -282,7 +320,11 @@ Beyond the journal:
   row changed since the last Stage. The generator reads the keys of the
   stamped imports' rows in their plugin's declared sources
   (`stampedImportKeys`) and plans from them with the journal's keys. Proof:
-  the plugin oracle's imported comment.
+  the plugin oracle's imported comment. A run that fails takes its stamps
+  back (#1959, `unstampImportsOfFailedRun`, from `deploy.fail_run` and the
+  sweep of a run whose process died), so the next run stamps the import
+  again and plans its pages, whether or not it continues the failed build
+  (`incremental-stage-imports.integration.test.ts`).
 - **Page-data regions of kept pages** stay with the run: a Stage copies the
   base build's regions and templates of the pages it keeps into its own run
   (`page-data-regions.ts`), so Publish live hands the plugin-data build every
@@ -301,6 +343,19 @@ Beyond the journal:
   every page.
 - **A news sitemap entry** depends on the clock (the news window): its page
   is built at every Stage while it has one.
+- **Dates of what is not live yet** (#1954): a page that was never
+  published, and a live page whose staged content differs, show their last
+  content change (`notLiveDate`: `pages.updated_at`, never later than the
+  run's start) as `dateModified`, first publication (`article:published_time`,
+  JSON-LD `datePublished`, the news sitemap, the structured data plugins
+  get) and list data's `first_published_at`, which is part of their face. The
+  date moves only with the page, so such a page is built again only when
+  something it reads changed. Two cases still show the run's start and are
+  clock pages (built at every Stage): a page edited while the build ran, and
+  a live page whose row has not moved since the date it has live (its change
+  came through a content instance or a module): its own row cannot date the
+  change, and its date never goes back behind the one the record holds.
+  Publish live stamps the date the build showed (docs/dev/search-engine-feed.md).
 - **The site key** carries Caelo's release and a digest of the code that
   renders (`code-identity.ts`: the `.ts` and `.js` files of the generator
   and of every package it renders with): an update builds every page once,
@@ -424,7 +479,11 @@ instance is noticed when it runs again), a stored issue this release cannot
 read (they are read through a schema), or "Build everything again" check
 every page, in chunks, and write the rows that changed (the backfill: none needed,
 the first Stage finds no state). `links.rebuild_reference_records` (system)
-writes them anew from source; maintained == rebuilt is tested. Data of a
+writes them anew from source; maintained == rebuilt is tested. Images are
+followed page by page since #1960: the pages whose references name an image
+(`media:`) or its slug as it is now (`mediaSlug:`, which a reference to a
+slug no image had yet recorded); an upload no reference names checks no
+page. Data of a
 plugin the check reads checks every page only when one of its link
 locations changed (their digest: value, module, fields, label, area, where
 it renders); the languages and groups it gives pages are compared page by
@@ -469,20 +528,12 @@ shows it.
 - The whole-site reads outside the page loop (#1882): the missing-description
   gate and the render fingerprint still read the site; the reference check
   keeps per-page records (#1926).
-- The readers of changed keys (`stage_page_deps.deps && …`, and the
-  reference check's `stage_reference_pages.keys && …`) read every record of
-  the target: `&&` on an array is not leakproof, so under row security the
-  GIN indexes cannot serve it (#1964). Keys stored as rows a btree serves would.
-- Pages that are not live are clock pages (#1954). A page that was never
-  live shows the run's start as its modified date and as its first
-  publication (JSON-LD, `article:published_time`, the news sitemap, the
-  structured data plugins get, list data and so its face), so every Stage
-  builds it and its readers again, and a chain of stopped runs ends only
-  once one run builds all of them. The chain oracle publishes such pages
-  before its convergence phase (`FIXME(#1954)`).
-- A live page whose staged content differs from what is live is dated with
-  the run's start too, until a Publish live ships it (#1954): the same
-  consequence for every page edited since the last Publish live.
+- A live page whose staged content differs from what is live, and whose
+  own row has not moved since the date it has live (a text edit inside a
+  content instance, a module's markup), is dated with the run's start until
+  a Publish live ships it, so it is built at every Stage until then (#1954,
+  above). Dating it by the rows its body reads (its instances, its modules)
+  would end that.
 - A plugin's render point that reads another page fresh through
   `ctx.cms.call`, rather than from the run's setup, can see a face part no
   journal records (its date, say) change and change back during the run:

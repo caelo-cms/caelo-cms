@@ -496,6 +496,10 @@ export class OracleSite {
       ORACLE_TARGET_ID,
     );
     expect(record).toEqual(oracle);
+    // #1964 — the keys as rows the readers come from equal the arrays they
+    // derive from, for the build record and the reference check alike
+    // (maintained == rebuilt).
+    expect(await this.keyRowsDrift()).toEqual({ deps: [0, 0], references: [0, 0] });
     // Review of #1927 — the record's facts too: the site key, the facts by
     // read key, the sitemap parts' hashes; what plugins read covers the
     // oracle's (a Stage keeps its base's reads besides its own).
@@ -554,12 +558,39 @@ export class OracleSite {
     await this.sql(async (tx) => {
       for (const table of [
         "stage_page_deps",
+        "stage_page_dep_keys",
         "stage_page_records",
         "stage_build_runs",
         "stage_build_progress",
       ])
         await tx.unsafe(`DELETE FROM ${table} WHERE target_id = $1::uuid`, [ORACLE_TARGET_ID]);
     });
+  }
+
+  /**
+   * #1964 — how far the staging target's keys as rows are from the arrays
+   * they derive from: per table, [keys an array holds that no row does,
+   * rows no array holds].
+   */
+  async keyRowsDrift(): Promise<{ deps: [number, number]; references: [number, number] }> {
+    const drift = async (arrays: string, column: string, rows: string): Promise<[number, number]> => {
+      const [r] = (await this.sql((tx) =>
+        tx.unsafe(
+          `WITH expected AS (SELECT a.page_id, k.key FROM ${arrays} a
+                               CROSS JOIN LATERAL unnest(a.${column}) AS k(key)
+                              WHERE a.target_id = $1::uuid),
+                maintained AS (SELECT page_id, key::text AS key FROM ${rows} WHERE target_id = $1::uuid)
+           SELECT (SELECT count(*)::int FROM (SELECT * FROM expected EXCEPT SELECT * FROM maintained) m) AS missing,
+                  (SELECT count(*)::int FROM (SELECT * FROM maintained EXCEPT SELECT * FROM expected) m) AS extra`,
+          [this.stagingTargetId],
+        ),
+      )) as { missing: number; extra: number }[];
+      return [r?.missing ?? -1, r?.extra ?? -1];
+    };
+    return {
+      deps: await drift("stage_page_deps", "deps", "stage_page_dep_keys"),
+      references: await drift("stage_reference_pages", "keys", "stage_reference_keys"),
+    };
   }
 
   /** A run's page-data regions with their templates, in one order. */

@@ -844,7 +844,10 @@ export const finishTriggerOp = defineOperation({
         ctx,
         tx,
         input.runId,
-        await stampFirstPublished(tx, input.runId),
+        await stampFirstPublished(tx, input.runId, {
+          from: "build",
+          changes: input.searchFeed.changes,
+        }),
       );
     }
     // #1329 — the environment now serves the projection state this run

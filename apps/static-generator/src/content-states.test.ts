@@ -47,7 +47,7 @@ describe("ContentStates", () => {
     expect(s.finish().changes).toEqual([]);
   });
 
-  it("dates a changed page with the build and records the change", () => {
+  it("dates a changed page whose row did not move since it went live with the build, and records the change", () => {
     const s = states({
       p1: {
         url: "https://example.com/p1/",
@@ -107,25 +107,71 @@ describe("ContentStates", () => {
     expect(c?.prevUrl).toBe("https://example.com/old/");
   });
 
-  it("records a page the record never had as added once the record exists", () => {
+  it("records a page the record never had as added once the record exists, dated with its last edit (#1954)", () => {
     const s = states({});
     s.record(page("p1"));
     expect(s.finish().changes[0]?.kind).toBe("added");
-    expect(s.changedAt("p1")).toBe(PUBLISH_AT);
+    expect(s.changedAt("p1")).toBe("2026-10-05T00:00:00.000Z");
   });
 
-  it("records a page that was removed and is back as added", () => {
+  it("#1954 — a page never live shows the same date at every run, and goes into the feed as first published then", () => {
+    const at = (publishAt: string) => {
+      const s = ContentStates.fromRecord({ base: 7, live: new Map(), publishAt });
+      s.record(page("p1", { firstPublishedAt: null }));
+      return { changedAt: s.changedAt("p1"), feed: s.finish().feed[0] };
+    };
+    const first = at(PUBLISH_AT);
+    const later = at("2026-12-01T08:00:00.000Z");
+    expect(first.changedAt).toBe("2026-10-05T00:00:00.000Z");
+    expect(later).toEqual(first);
+    // The new-first tie rule (#1900) reads it as first published at its date.
+    expect(first.feed?.publishedAt).toBe(first.changedAt);
+  });
+
+  it("#1954 — a page edited while the build runs shows the run's start, never a later date", () => {
+    const s = states({});
+    s.record(page("p1", { firstPublishedAt: null, updatedAt: "2026-11-20T12:00:05.000Z" }));
+    expect(s.changedAt("p1")).toBe(PUBLISH_AT);
+    expect(s.finish().feed[0]?.publishedAt).toBe(PUBLISH_AT);
+  });
+
+  it("#1954 — a changed live page shows its last content change when its row moved since it went live", () => {
     const s = states({
       p1: {
-        url: null,
-        fingerprint: null,
+        url: "https://example.com/p1/",
+        fingerprint: FP_A,
         fingerprintVersion: FINGERPRINT_VERSION,
         pluginFingerprint: null,
         changedAt: "2026-11-01T00:00:00.000Z",
       },
     });
-    s.record(page("p1"));
-    expect(s.finish().changes[0]?.kind).toBe("added");
+    s.record(page("p1", { fingerprint: FP_B, updatedAt: "2026-11-10T09:30:00.000Z" }));
+    expect(s.changedAt("p1")).toBe("2026-11-10T09:30:00.000Z");
+    expect(s.finish().changes[0]).toMatchObject({
+      kind: "changed",
+      changedAt: "2026-11-10T09:30:00.000Z",
+    });
+  });
+
+  it("records a page that was removed and is back as added, never dated before its removal", () => {
+    const removed = (updatedAt: string) => {
+      const s = states({
+        p1: {
+          url: null,
+          fingerprint: null,
+          fingerprintVersion: FINGERPRINT_VERSION,
+          pluginFingerprint: null,
+          changedAt: "2026-11-01T00:00:00.000Z",
+        },
+      });
+      s.record(page("p1", { updatedAt }));
+      return s;
+    };
+    const back = removed("2026-11-10T00:00:00.000Z");
+    expect(back.finish().changes[0]?.kind).toBe("added");
+    expect(back.changedAt("p1")).toBe("2026-11-10T00:00:00.000Z");
+    // Its row did not move since it was removed (made indexable again).
+    expect(removed("2026-10-05T00:00:00.000Z").changedAt("p1")).toBe(PUBLISH_AT);
   });
 
   it("before the record began, a page live already is the baseline, dated by its last edit", () => {
@@ -135,7 +181,7 @@ describe("ContentStates", () => {
     const { changes } = s.finish();
     expect(changes.map((c) => [c.pageId, c.kind, c.changedAt])).toEqual([
       ["p1", "baseline", "2026-10-05T00:00:00.000Z"],
-      ["p2", "added", PUBLISH_AT],
+      ["p2", "added", "2026-10-05T00:00:00.000Z"],
     ]);
   });
 
@@ -195,7 +241,7 @@ describe("ContentStates", () => {
     }
     const { feed } = s.finish();
     expect(feed).toHaveLength(FEED_ENTRY_LIMIT);
-    // All carry the build's date: the URL orders the tie.
+    // All carry the same date (their last edit): the URL orders the tie.
     expect(feed[0]?.url).toBe("https://example.com/p000/");
   });
 
@@ -211,9 +257,12 @@ describe("ContentStates", () => {
       };
     }
     const s = states(live);
-    for (const id of Object.keys(live)) s.record(page(id, { fingerprint: FP_B }));
-    // First published with this build: its first publication is the build's date.
-    s.record(page("zz-new", { firstPublishedAt: null }));
+    // Every page last edited at the same instant, after the changed ones went
+    // live: each is dated with it (#1954).
+    const updatedAt = "2026-11-10T00:00:00.000Z";
+    for (const id of Object.keys(live)) s.record(page(id, { fingerprint: FP_B, updatedAt }));
+    // First published with this build: its first publication is that date too.
+    s.record(page("zz-new", { firstPublishedAt: null, updatedAt }));
     const { feed } = s.finish();
     expect(feed).toHaveLength(FEED_ENTRY_LIMIT);
     expect(feed[0]?.pageId).toBe("zz-new");

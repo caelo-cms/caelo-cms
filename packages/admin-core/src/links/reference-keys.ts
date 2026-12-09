@@ -41,6 +41,16 @@ export const REFERENCE_PRECISE_KINDS: Readonly<Partial<Record<JournalKind, reado
   ],
   module: ["a module's markup: every page that shows it is checked again"],
   list: ["the shared menu: every page that shows it is checked again"],
+  // #1960 — the pages whose references name the image (by id, or by the
+  // slug it has now: `reachOf` adds it).
+  media: [
+    "an image a page links, deleted: that page is checked again",
+    "an upload no page names: no page is checked again",
+  ],
+  media_variant: [
+    "an upload no page names: no page is checked again",
+    "a new rendition of an image a page links: that page is checked again",
+  ],
 };
 
 /**
@@ -61,6 +71,8 @@ export const STORED_KEY_PREFIXES: ReadonlySet<string> = new Set([
   "path",
   "group",
   "lookup",
+  "media",
+  "mediaSlug",
 ]);
 
 /** Whether a page's record keeps `key` ({@link STORED_KEY_PREFIXES}). */

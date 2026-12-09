@@ -50,6 +50,7 @@ describe("the Stage's journal classification (#1878)", () => {
       "incremental-stage-plugins",
       "incremental-stage-seo",
       "incremental-stage-observers",
+      "incremental-stage-media",
     ]
       .map((f) =>
         readFileSync(

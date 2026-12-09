@@ -54,10 +54,15 @@ import {
   ok,
   STAGE_CLASSES,
 } from "@caelo-cms/shared";
-import { loadRunPluginReads, mergeReads, stageConsumerName } from "@caelo-cms/static-generator";
+import {
+  loadRunPluginReads,
+  mergeReads,
+  rebuildDepKeyRows,
+  stageConsumerName,
+} from "@caelo-cms/static-generator";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { referenceRecordsMark } from "../links/reference-records.js";
+import { rebuildReferenceKeyRows, referenceRecordsMark } from "../links/reference-records.js";
 import { jsonbParam } from "../sql-helpers.js";
 
 /** What the generator reports of a Stage's record (GenerateResult.record), checked at the boundary. */
@@ -293,6 +298,30 @@ export const drainStageChangesOp = defineOperation({
   handler: async (_ctx, input, tx) => ok(await drainStageChanges(tx, input.targetId)),
 });
 
+/**
+ * `stage_build.rebuild_read_keys` — #1964: a staging target's read keys as
+ * rows written anew from the arrays they are derived from (the build
+ * record's `stage_page_deps`, the reference check's `stage_reference_pages`):
+ * the rebuild-from-source of `stage_page_dep_keys` and `stage_reference_keys`
+ * (CLAUDE.md §2). A Stage rebuilds them itself when another Caelo wrote the
+ * record; maintained == rebuilt is tested (incremental and reference oracles).
+ */
+export const rebuildReadKeyRowsOp = defineOperation({
+  name: "stage_build.rebuild_read_keys",
+  // Why human-only: maintenance of the Stage's derived state; nobody decides it.
+  actorScope: ["system"],
+  // Why site-wide: a rebuild of derived state from its source reads every record by purpose.
+  readScope: "site",
+  database: "cms_admin",
+  input: z.object({ targetId: z.string().uuid() }).strict(),
+  output: z.object({}),
+  handler: async (_ctx, input, tx) => {
+    await rebuildDepKeyRows(tx, input.targetId);
+    await rebuildReferenceKeyRows(tx, input.targetId);
+    return ok({});
+  },
+});
+
 /** `stage_build.drain_all` — the tick: drain every staging target's Stage consumer that has a record. */
 export const drainAllStageChangesOp = defineOperation({
   name: "stage_build.drain_all",
@@ -366,10 +395,17 @@ export async function applyBuildRecord(
   // rows of its runs (the stopped ones it continued, and itself) stay.
   if (summary.progress.fullBuild) {
     const runs = uuidArray(summary.progress.runIds);
+    // #1964 — with their keys as rows, which follow the arrays.
     await tx.execute(sql`
-      DELETE FROM stage_page_deps d USING stage_page_records r
-      WHERE r.target_id = ${target}::uuid AND d.target_id = r.target_id AND d.page_id = r.page_id
-        AND NOT (r.run_id = ANY(${runs}))
+      WITH gone AS (
+        DELETE FROM stage_page_deps d USING stage_page_records r
+        WHERE r.target_id = ${target}::uuid AND d.target_id = r.target_id AND d.page_id = r.page_id
+          AND NOT (r.run_id = ANY(${runs}))
+        RETURNING d.page_id, d.deps
+      )
+      DELETE FROM stage_page_dep_keys k
+      USING gone CROSS JOIN LATERAL unnest(gone.deps) AS g(key)
+      WHERE k.target_id = ${target}::uuid AND k.key = g.key AND k.page_id = gone.page_id
     `);
     await tx.execute(sql`
       DELETE FROM stage_page_records r
@@ -398,7 +434,12 @@ export async function applyBuildRecord(
       (target_id, base_run_id, site_key, site_key_parts, plugin_reads, build_facts, updated_at)
     VALUES (${target}::uuid, ${runId}::uuid, ${summary.siteKey.key},
             ${jsonbParam(summary.siteKey.parts)}, ${jsonbParam(pluginReads)},
-            ${jsonbParam({ keyFacts: summary.keyFacts, siteFiles: summary.siteFiles })}, clock_timestamp())
+            ${jsonbParam({
+              keyFacts: summary.keyFacts,
+              siteFiles: summary.siteFiles,
+              // #1964 — this build kept the keys as rows (record-io `depKeyRowsInStep`).
+              keyRows: true,
+            })}, clock_timestamp())
     ON CONFLICT (target_id) DO UPDATE SET
       base_run_id = EXCLUDED.base_run_id, site_key = EXCLUDED.site_key,
       site_key_parts = EXCLUDED.site_key_parts, plugin_reads = EXCLUDED.plugin_reads,
@@ -563,10 +604,17 @@ export const discardStageRunRecordOp = defineOperation({
     `)) as unknown as { target_id: string }[];
     const target = run[0]?.target_id;
     if (target !== undefined) {
+      // #1964 — with their keys as rows, which follow the arrays.
       await tx.execute(sql`
-        DELETE FROM stage_page_deps d USING stage_page_records r
-        WHERE r.target_id = ${target}::uuid AND r.run_id = ${input.runId}::uuid
-          AND d.target_id = r.target_id AND d.page_id = r.page_id
+        WITH gone AS (
+          DELETE FROM stage_page_deps d USING stage_page_records r
+          WHERE r.target_id = ${target}::uuid AND r.run_id = ${input.runId}::uuid
+            AND d.target_id = r.target_id AND d.page_id = r.page_id
+          RETURNING d.page_id, d.deps
+        )
+        DELETE FROM stage_page_dep_keys k
+        USING gone CROSS JOIN LATERAL unnest(gone.deps) AS g(key)
+        WHERE k.target_id = ${target}::uuid AND k.key = g.key AND k.page_id = gone.page_id
       `);
       await tx.execute(sql`
         DELETE FROM stage_page_records

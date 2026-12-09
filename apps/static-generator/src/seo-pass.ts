@@ -64,6 +64,7 @@ import {
   completeSeoOrigins,
   injectSeoIntoHead,
   MAX_IMAGE_PREVIEW_VALUES,
+  notLiveDate,
   type OgImageFailure,
   ogImageFailureMarker,
   type PageSeoHeadFields,
@@ -762,7 +763,8 @@ export async function prepareSeoPass(args: {
         const article =
           head.ogType.value === "article" && !p.followUp && isIndexable(bundle)
             ? {
-                publishedTime: bundle.firstPublishedAt ?? contentStates.publishAt,
+                publishedTime:
+                  bundle.firstPublishedAt ?? notLiveDate(bundle.updatedAt, contentStates.publishAt),
                 modifiedTime: ARTICLE_MODIFIED_TIME_PENDING,
               }
             : null;
@@ -792,7 +794,9 @@ export async function prepareSeoPass(args: {
               notFound !== null ? [] : breadcrumbJsonLdItems(p.breadcrumbTrail ?? null, crumbOf),
             liveDates: recorded
               ? {
-                  published: bundle.firstPublishedAt ?? contentStates.publishAt,
+                  published:
+                    bundle.firstPublishedAt ??
+                    notLiveDate(bundle.updatedAt, contentStates.publishAt),
                   modified: ARTICLE_MODIFIED_TIME_PENDING,
                 }
               : null,
@@ -826,7 +830,8 @@ export async function prepareSeoPass(args: {
             extraSitemaps.entriesOf(bundle, {
               loc: publicUrlOf(bundle),
               language: lang,
-              publishedAt: bundle.firstPublishedAt ?? contentStates.publishAt,
+              publishedAt:
+                bundle.firstPublishedAt ?? notLiveDate(bundle.updatedAt, contentStates.publishAt),
               news: sd.sitemap.news.get(bundle.pageId),
               videos: sd.sitemap.videos.get(bundle.pageId),
               mediaUrl: sd.mediaUrl,

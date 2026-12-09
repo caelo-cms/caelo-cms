@@ -42,7 +42,7 @@ import {
   resolveListOverlays,
 } from "@caelo-cms/plugin-host";
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import type { ListOverlayScope } from "@caelo-cms/shared";
+import { type ListOverlayScope, notLiveDate } from "@caelo-cms/shared";
 import {
   assembleListRenderData,
   assembleListRenderDataFrom,
@@ -171,10 +171,12 @@ function listSourcesOf(
       pageTypeId: p.pageTypeId,
       properties: p.properties,
       terms: p.terms,
-      // A published page that was never live shows as if it went live now —
-      // where the next Publish live puts it in "latest news" (#1121 review).
+      // A published page that was never live shows the date the next Stage
+      // gives it, which Publish live stores (#1954, `notLiveDate`): its last
+      // content change — where it lands in "latest news" (#1121 review).
       firstPublishedAt:
-        p.firstPublishedAt ?? (p.status === "published" ? opts.previewPublishAt : null),
+        p.firstPublishedAt ??
+        (p.status === "published" ? notLiveDate(p.updatedAt, opts.previewPublishAt) : null),
       updatedAt: p.updatedAt,
       published: p.status === "published",
     })),

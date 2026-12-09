@@ -75,6 +75,8 @@ export async function loadRecordBase(
   recorded: Map<string, RecordedPage>;
   /** Review of #1927 — why the record cannot be planned from (a missing fact); null: it can. */
   unusable: string | null;
+  /** #1964 — whether the Stage that ended last kept the keys as rows; null when none ended. */
+  keyRows: boolean | null;
 } | null> {
   const state = (await tx.execute(sql`
     SELECT s.base_run_id::text AS base_run_id, s.site_key, s.site_key_parts, s.plugin_reads,
@@ -86,7 +88,11 @@ export async function loadRecordBase(
     site_key: string;
     site_key_parts: Record<string, string>;
     plugin_reads: PlanBase["pluginReads"];
-    build_facts: { keyFacts?: Record<string, string>; siteFiles?: Record<string, string> };
+    build_facts: {
+      keyFacts?: Record<string, string>;
+      siteFiles?: Record<string, string>;
+      keyRows?: boolean;
+    };
     run_found: boolean;
     plugin_problems: unknown;
   }[];
@@ -108,7 +114,7 @@ export async function loadRecordBase(
       { faceDigest: r.face_digest, linkDigest: r.link_digest, built: r.built, runId: r.run_id },
     ]),
   );
-  if (!s) return { base: null, recorded, unusable: null };
+  if (!s) return { base: null, recorded, unusable: null, keyRows: null };
   return {
     base: {
       runId: s.base_run_id,
@@ -125,6 +131,7 @@ export async function loadRecordBase(
         ? "the build record lacks the facts of its build (key facts, site files)"
         : withoutPlugins(s.base_run_id, s.run_found, s.plugin_problems),
     recorded,
+    keyRows: s.build_facts.keyRows === true,
   };
 }
 
@@ -232,6 +239,63 @@ export async function loadChanges(
   };
 }
 
+/**
+ * #1964 — whether the keys as rows (`stage_page_dep_keys`) can be trusted to
+ * equal the arrays (`stage_page_deps`) they are derived from. A Caelo that
+ * keeps the rows writes both in one statement; one that predates them
+ * (v0.12.28, after a rollback) writes only the arrays. Every record row was
+ * written by the Stage that ended last or by a run of the build that has
+ * not ended; each says whether it kept the rows (`build_facts.keyRows`,
+ * `stage_build_runs.key_rows`, migration 1190). When one did not, the rows
+ * are rebuilt before anything reads or diffs them.
+ *
+ * @param ended whether the Stage that ended last kept the rows; null when
+ *   none ended
+ * @param unfinished whether every run of the build that has not ended kept
+ *   them; null when there is no such build
+ * @param hasRows whether the record holds any row (no Stage ended and no
+ *   build unfinished, yet rows: nothing vouches for them)
+ */
+export function depKeyRowsInStep(
+  ended: boolean | null,
+  unfinished: boolean | null,
+  hasRows: boolean,
+): boolean {
+  if (ended === null && unfinished === null) return !hasRows;
+  return ended !== false && unfinished !== false;
+}
+
+/** #1964 — whether every run of `runIds` kept the keys as rows (`stage_build_runs.key_rows`). */
+export async function runsKeptKeyRows(
+  tx: TransactionRunner,
+  runIds: readonly string[],
+): Promise<boolean> {
+  if (runIds.length === 0) return true;
+  const rows = (await tx.execute(sql`
+    SELECT count(*) FILTER (WHERE key_rows)::int AS kept FROM stage_build_runs
+    WHERE run_id = ANY(${uuidArray(runIds)})
+  `)) as unknown as { kept: number }[];
+  return (rows[0]?.kept ?? 0) === runIds.length;
+}
+
+/**
+ * #1964 — write the target's keys as rows anew from its arrays: the
+ * rebuild-from-source of `stage_page_dep_keys` (CLAUDE.md §2), and its
+ * backfill (the first Stage after the update, whose record an older Caelo
+ * wrote, rebuilds them through {@link depKeyRowsInStep}).
+ */
+export async function rebuildDepKeyRows(tx: TransactionRunner, targetId: string): Promise<void> {
+  await tx.execute(sql`DELETE FROM stage_page_dep_keys WHERE target_id = ${targetId}::uuid`);
+  await tx.execute(sql`
+    INSERT INTO stage_page_dep_keys (target_id, key, page_id)
+    SELECT d.target_id, k.key, d.page_id
+    FROM stage_page_deps d CROSS JOIN LATERAL unnest(d.deps) AS k(key)
+    WHERE d.target_id = ${targetId}::uuid
+    ORDER BY k.key, d.page_id
+    ON CONFLICT DO NOTHING
+  `);
+}
+
 /** Kept pages a stratum lookup reads the record of (see {@link readerPages}). */
 const STRATA_CANDIDATES = 500;
 
@@ -283,9 +347,11 @@ export function recordReader(tx: TransactionRunner, targetId: string): RecordRea
       return out;
     },
     async readersOf(keys: readonly ReadKey[]) {
+      // #1964 — an equality on the keys as rows: leakproof, so the primary
+      // key serves it under row security (`deps && …` read every record).
       const rows = (await tx.execute(sql`
-        SELECT page_id::text AS page_id FROM stage_page_deps
-        WHERE deps && ${textArray(keys)} AND target_id = ${targetId}::uuid
+        SELECT DISTINCT page_id::text AS page_id FROM stage_page_dep_keys
+        WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
       `)) as unknown as { page_id: string }[];
       return new Set(rows.map((r) => r.page_id));
     },
@@ -333,8 +399,10 @@ const RECORD_CHUNK = 500;
  *   was (added, changed, moved, same, removed);
  * - the page's row, rewritten only when it differs (a build of every page
  *   also stamps its run on every row, so its continuation knows them);
- * - its read keys, rewritten only when they changed (the planner's GIN
- *   index), dropped for a page that read none or is not built;
+ * - its read keys, rewritten only when they changed, dropped for a page
+ *   that read none or is not built; #1964 — and the keys as rows the
+ *   planner's readers come from (`stage_page_dep_keys`): only the keys a
+ *   page gained or lost, from the difference of its arrays;
  * - a removed page's row and keys, deleted.
  */
 export async function writeRecordRows(
@@ -419,6 +487,31 @@ export async function writeRecordRows(
         DELETE FROM stage_page_deps d USING r
         WHERE d.target_id = ${targetId}::uuid AND d.page_id = r.page_id
           AND (r.removed OR NOT r.built OR cardinality(r.deps) = 0)
+      ),
+      -- #1964 — the keys as rows follow the arrays: what each page read
+      -- before this statement, and what it reads now.
+      was_keys AS (
+        SELECT d.page_id, k.key
+        FROM stage_page_deps d JOIN r ON r.page_id = d.page_id
+        CROSS JOIN LATERAL unnest(d.deps) AS k(key)
+        WHERE d.target_id = ${targetId}::uuid
+      ),
+      now_keys AS (
+        SELECT r.page_id, k.key FROM r CROSS JOIN LATERAL unnest(r.deps) AS k(key)
+        WHERE NOT r.removed AND r.built
+      ),
+      key_adds AS (
+        -- In the index's order: neighbouring inserts share its pages.
+        INSERT INTO stage_page_dep_keys (target_id, key, page_id)
+        SELECT ${targetId}::uuid, n.key, n.page_id FROM now_keys n
+        WHERE NOT EXISTS (SELECT 1 FROM was_keys w WHERE w.page_id = n.page_id AND w.key = n.key)
+        ORDER BY n.key, n.page_id
+        ON CONFLICT DO NOTHING
+      ),
+      key_drops AS (
+        DELETE FROM stage_page_dep_keys k USING was_keys w
+        WHERE k.target_id = ${targetId}::uuid AND k.key = w.key AND k.page_id = w.page_id
+          AND NOT EXISTS (SELECT 1 FROM now_keys n WHERE n.page_id = w.page_id AND n.key = w.key)
       ),
       gone AS (
         DELETE FROM stage_page_records x USING r
@@ -574,12 +667,12 @@ export async function writeProgress(
   // A run's row is written once; a sample mismatch builds every page again
   // under the same run (stage_build.discard_run drops what it wrote first).
   await tx.execute(sql`
-    INSERT INTO stage_build_runs (run_id, target_id, keys_through, key_facts)
+    INSERT INTO stage_build_runs (run_id, target_id, keys_through, key_facts, key_rows)
     VALUES (${progress.run.runId}::uuid, ${targetId}::uuid,
             ${progress.run.keysThrough === null ? sql`NULL` : sql`${progress.run.keysThrough}::bigint`},
-            (${JSON.stringify(progress.run.keyFacts)}::text)::jsonb)
+            (${JSON.stringify(progress.run.keyFacts)}::text)::jsonb, true)
     ON CONFLICT (run_id) DO UPDATE SET
-      keys_through = EXCLUDED.keys_through, key_facts = EXCLUDED.key_facts
+      keys_through = EXCLUDED.keys_through, key_facts = EXCLUDED.key_facts, key_rows = true
   `);
   await tx.execute(sql`
     DELETE FROM stage_build_face_changes WHERE run_id = ${progress.run.runId}::uuid

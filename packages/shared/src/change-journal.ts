@@ -330,6 +330,10 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "build state of a Stage (#1883): the page faces each run of an unfinished build saw change",
   stage_reference_pages:
     "derived state of the Stage's reference check (#1926): each page's link issues and what its references read; rebuilt by a check of every page",
+  stage_page_dep_keys:
+    "derived build record of a Stage (#1964): each built page's read keys as rows, derived from stage_page_deps in the same statement; rebuilt from it by stage_build.rebuild_read_keys",
+  stage_reference_keys:
+    "derived state of the Stage's reference check (#1964): each page's reference read keys as rows, derived from stage_reference_pages in the same statement; rebuilt from it by stage_build.rebuild_read_keys",
   stage_reference_state:
     "derived state of the Stage's reference check (#1926): which Stage brought the per-page records up to date",
   stage_run_plugin_reads:

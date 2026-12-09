@@ -50,6 +50,33 @@ export async function stampImportsForRun(tx: TransactionRunner, runId: string): 
 }
 
 /**
+ * #1959 — a run that failed takes its stamps back (`deploy.fail_run`, and a
+ * run marked failed because its process stopped). The stamp names the run
+ * whose build first shows the import; once that run failed, no build of it
+ * reaches staging, and a Stage that does not continue it would never plan
+ * the import's pages: nothing journals an import, so only a stamp makes a
+ * Stage build them (`stampedImportKeys`). Taken back, the import is merged
+ * and unstamped again, so the next run stamps it (`stampImportsForRun`),
+ * whether it continues the failed build or not, and plans its pages. An
+ * undo a later run stamped keeps the import's own stamp.
+ */
+export async function unstampImportsOfFailedRun(
+  tx: TransactionRunner,
+  runId: string,
+): Promise<void> {
+  await tx.execute(sql`
+    UPDATE data_imports
+    SET undo_staged_run_id = NULL, undo_staged_since = NULL, updated_at = now()
+    WHERE undo_staged_run_id = ${runId}::uuid
+  `);
+  await tx.execute(sql`
+    UPDATE data_imports
+    SET staged_run_id = NULL, staged_since = NULL, updated_at = now()
+    WHERE staged_run_id = ${runId}::uuid AND undo_staged_since IS NULL
+  `);
+}
+
+/**
  * Stage hook (chat.merge_draft_to_main, chat.merge_to_main): the chats'
  * imports and undos are part of what this Stage ships.
  */

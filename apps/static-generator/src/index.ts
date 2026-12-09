@@ -25,6 +25,7 @@ export {
   loadChanges,
   loadRunPluginReads,
   mergeReads,
+  rebuildDepKeyRows,
   stageConsumerName,
 } from "./build-record/record-io.js";
 export { SiteFiles } from "./build-record/site-files.js";

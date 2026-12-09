@@ -30,6 +30,7 @@ import { defineOperation, OperationAbortError, type TransactionRunner } from "@c
 import { ok, phaseTimingSchema } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
+import { unstampImportsOfFailedRun } from "../data-imports/release.js";
 import { deployRunIsOrphaned, lockBuildOrderInTx } from "../deploy/deploy-run-lock.js";
 import {
   acquireLiveRelease,
@@ -141,6 +142,8 @@ export async function failRunIfOrphanedInTx(
   // sets, pending rows and deliveries) never counts, and no failure path of
   // the dead process will drop it: dropped here, with the run's failure.
   await discardContentFeedRun(tx, runId);
+  // #1959 — the imports it stamped wait for the next run's stamp.
+  await unstampImportsOfFailedRun(tx, runId);
   console.error("[deploy] marked a run that stopped mid-build as failed", { runId });
   return finishedAt;
 }
@@ -405,6 +408,9 @@ export const failDeployRunOp = defineOperation({
     // #1883 — a failed Stage leaves the record rows of the pages it built
     // and its progress: the next Stage continues the build (build-plan.ts).
     await releaseStagingSlotPin(tx, input.runId);
+    // #1959 — the imports it stamped wait for the next run's stamp, which
+    // plans their pages whether or not that run continues this build.
+    await unstampImportsOfFailedRun(tx, input.runId);
     return ok({});
   },
 });

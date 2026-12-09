@@ -12,9 +12,14 @@
  *    compare under the formula the live row was made with
  *    (`FINGERPRINT_VERSION`): the same content under an older one is
  *    `rehashed`, keeps its date and is not announced (#1900);
- *  - otherwise `changed` / `moved` / `added`, dated `publishAt` (the run's
- *    start, the same instant `first_published_at` uses, so the dates in the
- *    feed, the sitemap and the database agree);
+ *  - otherwise `changed` / `moved` / `added`, dated with its last content
+ *    change (#1954, `notLiveDate`: `pages.updated_at`, never later than the
+ *    run's start), the instant Publish live stamps as `first_published_at`
+ *    of a page it ships first, so the dates in the feed, the sitemap and the
+ *    database agree. A changed page whose row did not move since it went
+ *    live (its text is a content instance's, its module's markup changed)
+ *    has no date of its own for the change: it is dated with the run's
+ *    start, never before the date it has live;
  *  - a page live before but not among them (unpublished, deleted, noindex)
  *    is `removed`: a build renders every page of its target (#1812);
  *  - while the record is still empty (the first builds after the feed
@@ -27,7 +32,12 @@
  */
 
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import { FEED_ENTRY_LIMIT, FINGERPRINT_VERSION, type PageChange } from "@caelo-cms/shared";
+import {
+  FEED_ENTRY_LIMIT,
+  FINGERPRINT_VERSION,
+  notLiveDate,
+  type PageChange,
+} from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 
 /** A page's live state: `url` null when it is no longer live. */
@@ -105,7 +115,10 @@ export class ContentStates {
   private constructor(
     private readonly base: number | null,
     private readonly live: ReadonlyMap<string, LiveState>,
-    /** The run's start: the date of every page this build changes (and first publishes). */
+    /**
+     * The run's start: the latest date a page this build changes (or first
+     * publishes) can show (#1954, `notLiveDate`).
+     */
     readonly publishAt: string,
   ) {}
 
@@ -191,11 +204,11 @@ export class ContentStates {
         changedAt = new Date(Math.min(latest, Date.parse(this.publishAt))).toISOString();
         change = { kind: "baseline", prevUrl: null, changedAt };
       } else {
-        changedAt = this.publishAt;
+        changedAt = notLiveDate(page.updatedAt, this.publishAt);
         change = { kind: "added", prevUrl: null, changedAt };
       }
     } else if (live.url === null) {
-      changedAt = this.publishAt;
+      changedAt = this.laterThan(notLiveDate(page.updatedAt, this.publishAt), live.changedAt);
       change = { kind: "added", prevUrl: null, changedAt };
     } else if (
       live.url === page.url &&
@@ -210,7 +223,10 @@ export class ContentStates {
           ? null
           : { kind: "rehashed", prevUrl: live.url, changedAt };
     } else {
-      changedAt = this.publishAt;
+      // #1954 — its last content change; when its row has not moved since it
+      // went live, that row cannot date the change, so the run's start does
+      // (a date never goes back behind the one it has live).
+      changedAt = this.laterThan(notLiveDate(page.updatedAt, this.publishAt), live.changedAt);
       change = {
         kind: live.url === page.url ? "changed" : "moved",
         prevUrl: live.url,
@@ -234,6 +250,16 @@ export class ContentStates {
               ...change,
             },
     });
+  }
+
+  /**
+   * #1954 — `content` when it is later than `recorded` (the date the live
+   * record holds for the page), else the run's start: a page whose row did
+   * not move since that date has no date of its own for this change, and a
+   * date never goes back behind the one the record holds.
+   */
+  private laterThan(content: string, recorded: string): string {
+    return Date.parse(content) > Date.parse(recorded) ? content : this.publishAt;
   }
 
   /** The state this build recorded for a page (its build record keeps it); undefined when not recorded. */
@@ -310,7 +336,12 @@ export class ContentStates {
       title: page.title,
       summary: page.summary,
       changedAt,
-      publishedAt: page.firstPublishedAt === null ? this.publishAt : iso(page.firstPublishedAt),
+      // #1954 — a page first published by this build is dated as its change,
+      // so the feed's new-first tie rule (#1900) still finds it.
+      publishedAt:
+        page.firstPublishedAt === null
+          ? notLiveDate(page.updatedAt, this.publishAt)
+          : iso(page.firstPublishedAt),
     }));
     feed.sort(feedEntryOrder);
     return { base: this.base, changes, feed: feed.slice(0, FEED_ENTRY_LIMIT) };

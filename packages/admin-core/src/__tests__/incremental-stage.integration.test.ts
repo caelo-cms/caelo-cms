@@ -554,8 +554,12 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     await site.stage();
     await stageThatStops(4, { rebuildAll: { reason: "a build that stops" } });
     const x = (await progressRow())?.run_ids[0] as string;
-    // A media file: a kind a Stage does not follow page by page.
-    await site.media("between-the-stops");
+    // A template's markup: a kind a Stage does not follow page by page
+    // (#1960 made media precise; it was a media file here before).
+    await site.run("templates.update", {
+      templateId: site.templateId,
+      html: '<!doctype html><html><head><title>T</title></head><body><main><caelo-slot name="content">_</caelo-slot></main></body></html>',
+    });
     await stageThatStops(4);
     const reset = await progressRow();
     expect(reset?.run_ids).toHaveLength(1);
@@ -563,6 +567,39 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     expect(reset?.full_build).toBe(true);
     const last = await site.stage();
     await site.expectOracleEquals(last);
+  }, 300_000);
+
+  it("#1964 — a record whose last Stage did not keep the keys as rows (v0.12.28 after a rollback): the next Stage rebuilds them from the arrays and plans from them", async () => {
+    await site.stage();
+    // As a Stage of v0.12.28 leaves the record: its build facts without the
+    // mark, the arrays of what it built, and none of the rows (here, rows
+    // that no longer match: one lost, one stale).
+    const [kept] = (await site.sql(
+      (tx) => tx`SELECT page_id::text AS page_id, key FROM stage_page_dep_keys
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND key LIKE 'module:%'
+                 ORDER BY page_id, key LIMIT 1`,
+    )) as { page_id: string; key: string }[];
+    if (!kept) throw new Error("no key row to take away");
+    await site.sql(async (tx) => {
+      await tx`UPDATE stage_build_state SET build_facts = build_facts - 'keyRows'
+               WHERE target_id = ${site.stagingTargetId}::uuid`;
+      await tx`DELETE FROM stage_page_dep_keys
+               WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${kept.page_id}::uuid
+                 AND key = ${kept.key}`;
+      await tx`INSERT INTO stage_page_dep_keys (target_id, key, page_id)
+               VALUES (${site.stagingTargetId}::uuid, 'module:00000000-0000-4000-8000-000000000000',
+                       ${kept.page_id}::uuid)`;
+    });
+    expect((await site.keyRowsDrift()).deps).toEqual([1, 1]);
+    // The Stage rebuilds the rows before it plans (and keeps them after).
+    const staged = await site.stage();
+    expect((await site.keyRowsDrift()).deps).toEqual([0, 0]);
+    await site.expectOracleEquals(staged);
+    const [facts] = (await site.sql(
+      (tx) => tx`SELECT build_facts->'keyRows' AS key_rows FROM stage_build_state
+                 WHERE target_id = ${site.stagingTargetId}::uuid`,
+    )) as { key_rows: boolean }[];
+    expect(facts?.key_rows).toBe(true);
   }, 300_000);
 
   it("rows a stopped run wrote that no progress row holds are unknown: the next Stage builds every page (second review of #1883)", async () => {
@@ -651,6 +688,7 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     // The target as before its first Stage: no record, no state.
     await site.sql(async (tx) => {
       await tx`DELETE FROM stage_page_deps WHERE target_id = ${site.stagingTargetId}::uuid`;
+      await tx`DELETE FROM stage_page_dep_keys WHERE target_id = ${site.stagingTargetId}::uuid`;
       await tx`DELETE FROM stage_page_records WHERE target_id = ${site.stagingTargetId}::uuid`;
       await tx`DELETE FROM stage_build_state WHERE target_id = ${site.stagingTargetId}::uuid`;
     });

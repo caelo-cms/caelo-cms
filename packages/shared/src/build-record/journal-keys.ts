@@ -62,7 +62,10 @@ export const STAGE_CLASSES: Readonly<Record<JournalKind, StageClass>> = {
   page_type: page,
   media: page,
   media_variant: page,
-  media_crop: page,
+  media_crop: {
+    class: "none",
+    why: "no render reads a crop (the generator never reads media_crops): the renditions a crop asks for are media_variant rows, journaled and followed themselves",
+  },
   theme: { class: "siteKey", why: "the active theme's tokens and assets render into every page" },
   font: { class: "siteKey", why: "the resolved font set renders into every page" },
   // The rendered site defaults (base URL, language, home and 404 page,
@@ -135,6 +138,19 @@ export const PRECISE_KINDS: Readonly<Partial<Record<JournalKind, readonly string
     "a vocabulary term's name, which only the page's JSON-LD shows: that page is built again",
     "a vocabulary's slug, which only the page-output observers are told: the tagged page is built again",
   ],
+  // #1960 — incremental-stage-media.integration.test.ts, each with its
+  // negative control (the media keys taken away: the pages stay as they
+  // were, and the Stage differs from a build of every page).
+  media: [
+    "an upload no page shows: no page is built",
+    "an image's alt text, which two pages show: those two pages only",
+    "a page's share image deleted: that page only",
+    "an image crossing the CDN copy threshold: the pages that show it, and the manifest",
+  ],
+  media_variant: [
+    "an upload no page shows: no page is built",
+    "a new rendition of an image: the page that shows it only",
+  ],
 };
 
 /** What the cause names for a kind the Stage does not follow page by page. */
@@ -148,9 +164,6 @@ const KIND_NAMES: Readonly<Partial<Record<JournalKind, string>>> = {
   layout_module: "a layout's modules",
   list_type: "a list type",
   page_type: "a page type",
-  media: "a media file",
-  media_variant: "a media file's variants",
-  media_crop: "a media file's crops",
   site_defaults: "a site setting",
 };
 
@@ -251,9 +264,11 @@ function pageKeys(c: StageJournalChange): ReadKey[] {
       return [readKey.pageType(c.rowId), readKey.pageTypes()];
     case "media":
     case "media_variant":
+      // A variant row is journaled under its asset's id (change-journal.ts).
+      // The asset's slug as it is now joins in the planner (`expandKey`): a
+      // page that named the slug before the asset existed recorded only
+      // `mediaSlug:`.
       return [readKey.media(c.rowId), "media:*"];
-    case "media_crop":
-      return c.parentId === null ? ["media:*"] : [readKey.media(c.parentId), "media:*"];
     case "site_defaults":
       return [CATCH_ALL.siteDefaults];
     default:

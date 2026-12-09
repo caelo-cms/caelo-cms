@@ -296,6 +296,7 @@ afterAll(async () => {
   resetPluginHost();
   await sqlSystem(async (tx) => {
     await tx`DELETE FROM stage_reference_pages WHERE target_id = ${stagingTargetId}::uuid`;
+    await tx`DELETE FROM stage_reference_keys WHERE target_id = ${stagingTargetId}::uuid`;
     await tx`DELETE FROM stage_reference_state WHERE target_id = ${stagingTargetId}::uuid`;
   });
   await dropIntl();

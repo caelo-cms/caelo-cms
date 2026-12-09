@@ -552,13 +552,13 @@ export const finishPromoteOp = defineOperation({
         else redirectsHeldBack = released.reason;
       }
       // Epic #1107 — the pages of the build it ships get their
-      // first_published_at — the staged run's start, which the build rendered.
+      // first_published_at — the date the staged build showed (#1954).
       // #1517 — those pages take their URLs over from redirect rules there.
       await takeOverRedirectsOnFirstPublishedPages(
         ctx,
         tx,
         input.runId,
-        await stampFirstPublished(tx, input.fromRunId),
+        await stampFirstPublished(tx, input.fromRunId, { from: "staged" }),
       );
       // docs/dev/search-engine-feed.md — what the staged build changes per
       // page becomes the live record; its WebSub ping and IndexNow

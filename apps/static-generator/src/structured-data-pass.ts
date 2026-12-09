@@ -35,6 +35,7 @@ import {
   type GraphContribution,
   MEDIA_PLACEHOLDER_KEY,
   type NewsSitemapEntry,
+  notLiveDate,
   type PageUrlStyle,
   propertyTermRefs,
   readKey,
@@ -91,6 +92,7 @@ interface RecordRow {
   short_title: string;
   properties: unknown;
   first_published_at: Date | string | null;
+  updated_at: Date | string;
   page_type: string;
   type_properties: unknown;
 }
@@ -214,7 +216,8 @@ async function recordRows(
   return (await tx.execute(sql`
     SELECT p.id::text AS id, pt.id::text AS page_type_id, p.current_path, p.title,
            p.short_title, p.properties,
-           p.first_published_at, pt.slug AS page_type, pt.definition->'properties' AS type_properties
+           p.first_published_at, p.updated_at, pt.slug AS page_type,
+           pt.definition->'properties' AS type_properties
       FROM pages p
       JOIN page_types pt ON pt.id = p.page_type_id
      WHERE p.id IN ${jsonIds(pageIds)} AND p.deleted_at IS NULL
@@ -263,9 +266,10 @@ export async function prepareStructuredDataPass(args: {
   readonly pageUrlStyle: PageUrlStyle;
   readonly site: StructuredDataArgs["site"];
   /**
-   * When this build publishes (the live comparison's `publishAt`): a page it
+   * The build's run start (the live comparison's `publishAt`): a page it
    * records live for the first time has no `first_published_at` yet, and
-   * goes live with this date, as its graph and sitemap dates do.
+   * goes live with its last content change, never later than this (#1954,
+   * `notLiveDate`), as its graph and sitemap dates do.
    */
   readonly publishAt: string;
 }): Promise<StructuredDataPass | null> {
@@ -304,7 +308,7 @@ export async function prepareStructuredDataPass(args: {
           r.first_published_at !== null
             ? iso(r.first_published_at)
             : own?.live
-              ? args.publishAt
+              ? notLiveDate(r.updated_at, args.publishAt)
               : null,
         properties: (parse(r.properties) as Record<string, unknown>) ?? {},
         terms: t.tags.get(r.id) ?? [],

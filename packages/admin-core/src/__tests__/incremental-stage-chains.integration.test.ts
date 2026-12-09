@@ -20,20 +20,20 @@
  *
  * The catalogue: a page's content, a shared module placed on one more page
  * or taken off one, a module's markup, the shared menu, a page added
- * (never published: its date is the run's start, a face no journal row
- * records), deleted (alone, with its children, or moving them up) or
- * renamed, a page's `updated_at` moved alone (no journal row either), a
- * change of a kind the Stage does not follow page by page, a site setting
- * every page shows, a kept page planted off its record, an embed the
- * consent manager withholds, and a consent verdict changed. Each run
- * samples kept pages at the normal rate (every kept page while a planted
- * row is left).
+ * (never published: dated with its last content change, #1954), deleted
+ * (alone, with its children, or moving them up) or renamed, a page's
+ * `updated_at` moved alone (no journal row: a face change), an image
+ * uploaded (#1960: it reaches no page), a change of a kind the Stage does
+ * not follow page by page, a site setting every page shows, a kept page
+ * planted off its record, an embed the consent manager withholds, and a
+ * consent verdict changed. Each run samples kept pages at the normal rate
+ * (every kept page while a planted row is left).
  *
- * After the last mutation (the never-published pages go live; a planted
- * row no sample found is put back), every run stops at the same boundary
- * and samples nothing: each plans fewer pages than the one before, the
- * chain ends within a bounded number of runs (convergence), and the Stage
- * that ends it equals the oracle: a
+ * After the last mutation (a planted row no sample found is put back),
+ * every run stops at the same boundary and samples nothing: each plans
+ * fewer pages than the one before, no run begins a new build, the chain
+ * ends within a bounded number of runs (convergence), and the Stage that
+ * ends it equals the oracle: a
  * build of every page from the same state at the same run start, file for
  * file and record for record, with what the page-output observers were
  * offered and what the content feed's store keeps of each page.
@@ -463,8 +463,18 @@ async function runChain(seed: number): Promise<string> {
             tx`UPDATE pages SET updated_at = updated_at + interval '1 minute' WHERE id = ${id}::uuid`,
         ),
     ],
-    // A change of a kind the Stage does not follow page by page.
+    // An image uploaded: #1960, it reaches no page (and the renditions a
+    // build makes of an image reach only the pages that show it).
     ["media", () => s.media(`m${seed}x${made}`)],
+    // A change of a kind the Stage does not follow page by page.
+    [
+      "template",
+      () =>
+        s.run("templates.update", {
+          templateId: s.templateId,
+          html: `<!doctype html><html><head><title>T${made}</title></head><body><caelo-slot name="content">_</caelo-slot></body></html>`,
+        }),
+    ],
     // A site setting every page shows (the site key).
     [
       "setting",
@@ -575,16 +585,10 @@ async function runChain(seed: number): Promise<string> {
       );
     }
   }
-  // The last mutation: the pages never published go live (their date no
-  // longer moves with each run). From here on nothing changes, and every
-  // run stops at the same boundary: the chain ends within as many runs as
-  // its pages take at that pace, and a few more.
-  // FIXME(#1954): never-live pages are clock pages (dated with each run's
-  // start), so a chain of them cannot converge until their date is stable.
-  await s.sql(
-    (tx) => tx`UPDATE pages SET first_published_at = now() - interval '3 days'
-               WHERE slug LIKE ${`${s.prefix}-%`} AND first_published_at IS NULL`,
-  );
+  // From here on nothing changes, and every run stops at the same
+  // boundary: the chain ends within as many runs as its pages take at that
+  // pace, and a few more. The pages never published stay so: since #1954
+  // their date is their last content change, which no run moves.
   // A plant no sample found yet is put back: the runs below sample
   // nothing, so what they plan is the plan's alone.
   for (const [id, hash] of planted)
@@ -595,15 +599,13 @@ async function runChain(seed: number): Promise<string> {
                    AND files->0->>'hash' = 'planted'`,
     );
   // Each run records the rows of CONVERGE_STOP - 3 batches of two pages.
-  // A run that begins a new build (one of every page: a change it cannot
-  // follow page by page, such as the variants a build made of a media
-  // file added in the middle of a run) starts the count again; at most
-  // three may.
+  // No run begins a new build: nothing changes any more that a Stage does
+  // not follow page by page (#1960: the renditions a build makes of an
+  // image added in the middle of a run reach only the pages that show it;
+  // before, they began a new build of every page, up to three times).
   const perBuild = Math.ceil((await livePages(s)).length / ((CONVERGE_STOP - 3) * 2)) + 2;
   let done: OracleStage | null = null;
   const planned: number[] = [];
-  let restarts = 0;
-  let inBuild = 0;
   while (done === null) {
     const hopped = await stageWith(s, {
       ...NO_SAMPLE,
@@ -617,30 +619,22 @@ async function runChain(seed: number): Promise<string> {
       (tx) => tx`SELECT cardinality(run_ids) AS runs FROM stage_build_progress
                  WHERE target_id = ${s.stagingTargetId}::uuid`,
     )) as { runs: number }[];
-    if (progress?.runs === 1 && planned.length > 0) {
-      restarts += 1;
-      inBuild = 0;
-      planned.push(-1);
-      if (restarts > 3)
-        throw new Error(
-          `seed ${seed}: four new builds began after the last change (${runs.join(", ")})`,
-        );
-    }
+    if (progress?.runs === 1 && planned.length > 0)
+      throw new Error(
+        `seed ${seed}: a new build began after the last change (planned per run: ${[...planned, hopped.stopped.planned].join(", ")}; before: ${runs.join(", ")})`,
+      );
     planned.push(hopped.stopped.planned);
-    inBuild += 1;
     const [last, before] = [planned[planned.length - 1], planned[planned.length - 2]];
-    if (before !== undefined && before >= 0 && (last as number) >= before)
+    if (before !== undefined && (last as number) >= before)
       throw new Error(
         `seed ${seed}: a run after the last change planned ${last} pages, the one before ${before} (before: ${runs.join(", ")})`,
       );
-    if (inBuild > perBuild)
+    if (planned.length > perBuild)
       throw new Error(
         `seed ${seed}: the chain did not end within ${perBuild} runs of one build after its last change (planned per run: ${planned.join(", ")}; before: ${runs.join(", ")})`,
       );
   }
-  runs.push(
-    `ended ${planned.filter((n) => n >= 0).length + 1} runs after the last change (${done.plan.kind}${restarts > 0 ? `, ${restarts} new builds` : ""})`,
-  );
+  runs.push(`ended ${planned.length + 1} runs after the last change (${done.plan.kind})`);
   if (verdicts > 0) runs.push(`${verdicts} consent verdicts changed`);
   await expectChainEnds(s, done);
   return `seed ${seed}: ${runs.join(", ")}`;

@@ -44,7 +44,7 @@ import {
   uuidArray,
 } from "@caelo-cms/query-api";
 import { CAELO_VERSION, type LinkPageVariant } from "@caelo-cms/shared";
-import { sql } from "drizzle-orm";
+import { type SQL, sql } from "drizzle-orm";
 import { jsonbParam } from "../sql-helpers.js";
 import { REFERENCE_CHUNK_PAGES } from "./reference-chunks.js";
 import type { ReferencePlace } from "./reference-fix.js";
@@ -74,9 +74,10 @@ import {
 /**
  * Bumped when what the check finds changes in a way the digest of its code
  * cannot see (a change in a package it calls whose functions are not
- * hashed below).
+ * hashed below), and when a kind becomes precise (`STORED_KEY_PREFIXES`):
+ * 3 — #1960, the records keep `media:` and `mediaSlug:` keys.
  */
-const REFERENCE_CHECK_EPOCH = 2;
+const REFERENCE_CHECK_EPOCH = 3;
 
 /** Canonical JSON: object keys sorted, so equal values give equal text. */
 function stableJson(value: unknown): string {
@@ -102,7 +103,7 @@ function digestOf(value: unknown): string {
  * this is the computed value.
  */
 export const REFERENCE_CHECK_CODE =
-  "ed0d6e980f99bb1c3c65ece52814b26e5fe03ed45ead35823d90161edc5b55cd";
+  "84aea7cee05e0d2ed30f6cc6ed1b3ac984019b5b262259463b60cc4dc21a6254";
 
 /**
  * What wrote a check's records: Caelo's release, the check's code and the
@@ -162,6 +163,9 @@ class RecordsUnreadable extends Error {
  * Write the records of `pages`: a row only where it changed (review of
  * #1926: a check of every page after a site-wide change rewrites the rows
  * it moved, not every row); a page the scope no longer has loses its row.
+ * #1964 — the keys as rows the readers come from (`stage_reference_keys`)
+ * follow the arrays in the same statement: only the keys a page gained or
+ * lost are written.
  */
 async function storePages(
   tx: TransactionRunner,
@@ -177,25 +181,91 @@ async function storePages(
       pending_import: r.pendingImport,
       target_face: r.targetFace,
     }));
+    // Data-modifying parts of one statement see one snapshot: `was_keys`
+    // reads the arrays before the upsert changes them.
     await tx.execute(sql`
-      INSERT INTO stage_reference_pages AS x
-        (target_id, page_id, keys, issues, pending_import, target_face)
-      SELECT ${targetId}::uuid, r.page_id, r.keys, r.issues, r.pending_import, r.target_face
-      FROM jsonb_to_recordset(${jsonbParam(rows)})
-        AS r(page_id uuid, keys text[], issues jsonb, pending_import boolean, target_face jsonb)
-      ON CONFLICT (target_id, page_id) DO UPDATE SET keys = EXCLUDED.keys,
-        issues = EXCLUDED.issues, pending_import = EXCLUDED.pending_import,
-        target_face = EXCLUDED.target_face
-      WHERE (x.keys, x.issues, x.pending_import, x.target_face)
-            IS DISTINCT FROM
-            (EXCLUDED.keys, EXCLUDED.issues, EXCLUDED.pending_import, EXCLUDED.target_face)
+      WITH r AS (
+        SELECT * FROM jsonb_to_recordset(${jsonbParam(rows)})
+          AS r(page_id uuid, keys text[], issues jsonb, pending_import boolean, target_face jsonb)
+      ),
+      upsert AS (
+        INSERT INTO stage_reference_pages AS x
+          (target_id, page_id, keys, issues, pending_import, target_face)
+        SELECT ${targetId}::uuid, r.page_id, r.keys, r.issues, r.pending_import, r.target_face
+        FROM r
+        ON CONFLICT (target_id, page_id) DO UPDATE SET keys = EXCLUDED.keys,
+          issues = EXCLUDED.issues, pending_import = EXCLUDED.pending_import,
+          target_face = EXCLUDED.target_face
+        WHERE (x.keys, x.issues, x.pending_import, x.target_face)
+              IS DISTINCT FROM
+              (EXCLUDED.keys, EXCLUDED.issues, EXCLUDED.pending_import, EXCLUDED.target_face)
+      ),
+      was_keys AS (
+        SELECT x.page_id, k.key
+        FROM stage_reference_pages x JOIN r ON r.page_id = x.page_id
+        CROSS JOIN LATERAL unnest(x.keys) AS k(key)
+        WHERE x.target_id = ${targetId}::uuid
+      ),
+      now_keys AS (SELECT r.page_id, k.key FROM r CROSS JOIN LATERAL unnest(r.keys) AS k(key)),
+      key_adds AS (
+        -- In the index's order: neighbouring inserts share its pages.
+        INSERT INTO stage_reference_keys (target_id, key, page_id)
+        SELECT ${targetId}::uuid, n.key, n.page_id FROM now_keys n
+        WHERE NOT EXISTS (SELECT 1 FROM was_keys w WHERE w.page_id = n.page_id AND w.key = n.key)
+        ORDER BY n.key, n.page_id
+        ON CONFLICT DO NOTHING
+      )
+      DELETE FROM stage_reference_keys k USING was_keys w
+      WHERE k.target_id = ${targetId}::uuid AND k.key = w.key AND k.page_id = w.page_id
+        AND NOT EXISTS (SELECT 1 FROM now_keys n WHERE n.page_id = w.page_id AND n.key = w.key)
     `);
   }
-  if (gone.length > 0)
-    await tx.execute(sql`
-      DELETE FROM stage_reference_pages
-      WHERE target_id = ${targetId}::uuid AND page_id = ANY(${uuidArray(gone)})
-    `);
+  if (gone.length > 0) await dropPages(tx, targetId, sql`page_id = ANY(${uuidArray(gone)})`);
+}
+
+/**
+ * Delete the records of the target's pages that `which` names (a condition
+ * on `page_id`), with their keys as rows (#1964).
+ */
+async function dropPages(tx: TransactionRunner, targetId: string, which: SQL): Promise<void> {
+  // Third review of #1926 — a plan for this statement's array (a cached
+  // generic one would test every row against every element).
+  await executeWithCustomPlan(
+    tx,
+    sql`
+      WITH gone AS (
+        DELETE FROM stage_reference_pages
+        WHERE target_id = ${targetId}::uuid AND ${which}
+        RETURNING page_id, keys
+      )
+      DELETE FROM stage_reference_keys k
+      USING gone CROSS JOIN LATERAL unnest(gone.keys) AS g(key)
+      WHERE k.target_id = ${targetId}::uuid AND k.key = g.key AND k.page_id = gone.page_id
+    `,
+  );
+}
+
+/**
+ * #1964 — write the target's reference keys as rows anew from the arrays:
+ * the rebuild-from-source of `stage_reference_keys` and its backfill. The
+ * records' fingerprint names the check that wrote them; a record another
+ * check wrote (another Caelo, which may predate the rows) is rebuilt
+ * before it is read or written ({@link updateReferenceRecords}); a branch's
+ * check does not serve from such records at all.
+ */
+export async function rebuildReferenceKeyRows(
+  tx: TransactionRunner,
+  targetId: string,
+): Promise<void> {
+  await tx.execute(sql`DELETE FROM stage_reference_keys WHERE target_id = ${targetId}::uuid`);
+  await tx.execute(sql`
+    INSERT INTO stage_reference_keys (target_id, key, page_id)
+    SELECT x.target_id, k.key, x.page_id
+    FROM stage_reference_pages x CROSS JOIN LATERAL unnest(x.keys) AS k(key)
+    WHERE x.target_id = ${targetId}::uuid
+    ORDER BY k.key, x.page_id
+    ON CONFLICT DO NOTHING
+  `);
 }
 
 /**
@@ -293,15 +363,15 @@ async function readersOfInstances(
   const out = new Map(ids.map((id) => [id, new Set<string>()]));
   if (ids.length === 0) return out;
   const keys = ids.map((id) => `instance:${id}`);
+  // #1964 — an equality on the keys as rows, which the primary key serves
+  // under row security (`keys && …` read every record of the target).
   const rows = (await tx.execute(sql`
-    SELECT page_id::text AS page_id,
-           ARRAY(SELECT k FROM unnest(keys) AS k WHERE k = ANY(${textArray(keys)})) AS hit
-    FROM stage_reference_pages
-    WHERE target_id = ${targetId}::uuid AND keys && ${textArray(keys)}
-  `)) as unknown as { page_id: string; hit: string[] }[];
+    SELECT key, page_id::text AS page_id FROM stage_reference_keys
+    WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
+  `)) as unknown as { key: string; page_id: string }[];
   for (const r of rows) {
     if (overrides.has(r.page_id)) continue;
-    for (const k of r.hit) out.get(k.slice("instance:".length))?.add(r.page_id);
+    out.get(r.key.slice("instance:".length))?.add(r.page_id);
   }
   if (overrides.size > 0)
     for (const [id, pages] of await amongChecked(ids)) for (const p of pages) out.get(id)?.add(p);
@@ -478,6 +548,8 @@ interface ReferenceState {
   readonly hosts: string;
   readonly plugins: string;
   readonly variants: string;
+  /** #1964 — the check that wrote the records kept their keys as rows (`key_rows_at`). */
+  readonly keyRows: boolean;
 }
 
 async function referenceState(
@@ -487,7 +559,7 @@ async function referenceState(
   const rows = (await tx.execute(sql`
     SELECT base_run_id::text AS base, updated_by_run_id::text AS updated,
            keys_through::text AS keys_through, check_fingerprint, path_digest, host_digest,
-           plugin_digest, variants_digest
+           plugin_digest, variants_digest, key_rows_at IS NOT DISTINCT FROM updated_at AS key_rows
     FROM stage_reference_state WHERE target_id = ${targetId}::uuid
   `)) as unknown as {
     base: string | null;
@@ -498,6 +570,7 @@ async function referenceState(
     host_digest: string;
     plugin_digest: string;
     variants_digest: string;
+    key_rows: boolean;
   }[];
   const r = rows[0];
   return r
@@ -510,6 +583,7 @@ async function referenceState(
         hosts: r.host_digest,
         plugins: r.plugin_digest,
         variants: r.variants_digest,
+        keyRows: r.key_rows,
       }
     : null;
 }
@@ -536,6 +610,11 @@ function unusable(
   return null;
 }
 
+/** The scope's images by id, with the slug each has now. */
+function mediaSlugsOf(scope: ReferenceScope): Map<string, string> {
+  return new Map(scope.lookup.targets.media.map((m) => [m.id, m.slug]));
+}
+
 /**
  * The pages a scope checks again for `keys` (changed keys of the main line
  * and, on a branch, its pending changes), or why every page is checked.
@@ -550,6 +629,7 @@ async function reachOf(
   const plugins = new Set(referenceCheckPluginIds());
   const reached = new Set<string>();
   const changedPages = new Set<string>();
+  let slugOfMedia: Map<string, string> | undefined;
   for (const key of keys) {
     const r = referenceKeyReach(key, plugins);
     if (r.reach === "every-page") return { everyPage: r.cause };
@@ -558,6 +638,13 @@ async function reachOf(
     // the faces the records keep.
     if (r.reach === "none" || r.reach === "plugin") continue;
     for (const k of reachedKeys(key)) reached.add(k);
+    // #1960 — an image reaches the references that named its slug while no
+    // image had it (they recorded only `mediaSlug:`), by the slug it has now.
+    if (key.startsWith("media:") && key !== "media:*") {
+      if (slugOfMedia === undefined) slugOfMedia = mediaSlugsOf(scope);
+      const slug = slugOfMedia.get(key.slice("media:".length));
+      if (slug !== undefined) reached.add(`mediaSlug:${slug}`);
+    }
     if (key.startsWith("page:")) changedPages.add(key.slice("page:".length));
   }
   if (state.plugins !== pluginValuesDigestOf(scope))
@@ -620,9 +707,14 @@ async function reachOf(
   }
   if (state.paths !== scope.lookup.digests.paths) reached.add("lookup:path");
   if (state.hosts !== scope.lookup.digests.hosts) reached.add("lookup:host");
+  // #1964 — the readers of the reached keys through the keys as rows; the
+  // pages that name a page an import still builds through their own index.
   const readers = (await tx.execute(sql`
-    SELECT page_id::text AS page_id FROM stage_reference_pages
-    WHERE target_id = ${targetId}::uuid AND (keys && ${textArray([...reached])} OR pending_import)
+    SELECT page_id::text AS page_id FROM stage_reference_keys
+    WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray([...reached])})
+    UNION
+    SELECT page_id::text FROM stage_reference_pages
+    WHERE target_id = ${targetId}::uuid AND pending_import
   `)) as unknown as { page_id: string }[];
   return { pages: new Set([...changedPages, ...readers.map((r) => r.page_id)]) };
 }
@@ -696,6 +788,10 @@ export async function updateReferenceRecords(
   const state = await referenceState(tx, targetId);
   const base = await buildBase(tx, targetId);
   const fingerprint = referenceCheckFingerprint();
+  // #1964 — records whose writer did not keep their keys as rows (a check
+  // that predates them, or none yet) get them rebuilt from their arrays
+  // first, since every write below diffs against them.
+  if (state === null || !state.keyRows) await rebuildReferenceKeyRows(tx, targetId);
   let everyPage = args.force ?? unusable(state, base, fingerprint);
   const changes = await changedKeys(tx, targetId, args.keysThrough);
   let pages: Set<string> | null = null;
@@ -709,15 +805,7 @@ export async function updateReferenceRecords(
   // longer has: a release, a `full:` key or a plugin's link locations moving
   // do not pay the first Stage's write again.
   const all = async (): Promise<number> => {
-    // Third review of #1926 — a plan for this array's size (a cached
-    // generic one would test every row against every element).
-    await executeWithCustomPlan(
-      tx,
-      sql`
-        DELETE FROM stage_reference_pages
-        WHERE target_id = ${targetId}::uuid AND NOT (page_id = ANY(${uuidArray(scope.scanOrder)}))
-      `,
-    );
+    await dropPages(tx, targetId, sql`NOT (page_id = ANY(${uuidArray(scope.scanOrder)}))`);
     await checkAndStore(tx, targetId, scope, scope.scanOrder);
     return scope.scanOrder.length;
   };
@@ -730,16 +818,19 @@ export async function updateReferenceRecords(
   await tx.execute(sql`
     INSERT INTO stage_reference_state
       (target_id, base_run_id, updated_by_run_id, keys_through, check_fingerprint,
-       path_digest, host_digest, plugin_digest, variants_digest, updated_at)
-    VALUES (${targetId}::uuid, ${base}::uuid, ${args.runId}::uuid,
-            ${changes.through}::bigint, ${fingerprint}, ${scope.lookup.digests.paths},
-            ${scope.lookup.digests.hosts}, ${pluginValuesDigestOf(scope)},
-            ${variantsDigestOf(scope.variants)}, clock_timestamp())
+       path_digest, host_digest, plugin_digest, variants_digest, updated_at, key_rows_at)
+    SELECT ${targetId}::uuid, ${base}::uuid, ${args.runId}::uuid,
+           ${changes.through}::bigint, ${fingerprint}, ${scope.lookup.digests.paths},
+           ${scope.lookup.digests.hosts}, ${pluginValuesDigestOf(scope)},
+           ${variantsDigestOf(scope.variants)}, t.at, t.at
+      -- #1964 — the same instant twice: this check kept the keys as rows.
+      FROM (SELECT clock_timestamp() AS at) t
     ON CONFLICT (target_id) DO UPDATE SET base_run_id = EXCLUDED.base_run_id,
       updated_by_run_id = EXCLUDED.updated_by_run_id, keys_through = EXCLUDED.keys_through,
       check_fingerprint = EXCLUDED.check_fingerprint, path_digest = EXCLUDED.path_digest,
       host_digest = EXCLUDED.host_digest, plugin_digest = EXCLUDED.plugin_digest,
-      variants_digest = EXCLUDED.variants_digest, updated_at = EXCLUDED.updated_at
+      variants_digest = EXCLUDED.variants_digest, updated_at = EXCLUDED.updated_at,
+      key_rows_at = EXCLUDED.key_rows_at
   `);
   let findings: ReferenceFinding[];
   try {
@@ -821,6 +912,8 @@ export async function findingsFromRecords(
   const state = await referenceState(tx, targetId);
   const base = await buildBase(tx, targetId);
   if (state === null || unusable(state, base, referenceCheckFingerprint()) !== null) return null;
+  // #1964 — records whose keys as rows no one kept cannot name the readers.
+  if (!state.keyRows) return null;
   const stored = await changedKeys(tx, targetId, null);
   const reach = await reachOf(tx, targetId, scope, state, [...stored.keys, ...keys]);
   if ("everyPage" in reach) return null;

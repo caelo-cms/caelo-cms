@@ -434,27 +434,28 @@ describe("#1107 page types", () => {
       await tx.execute(
         (await import("drizzle-orm")).sql`SELECT set_config('caelo.actor_kind', 'system', true)`,
       );
-      await stampFirstPublished(tx, runId);
+      await stampFirstPublished(tx, runId, { from: "staged" });
     });
     const first = (
       await op<{ page: { firstPublishedAt: string | null } }>(SYS, "pages.get", { pageId })
     ).page.firstPublishedAt;
     expect(first).not.toBeNull();
-    // The stored value is the run's start: the instant the build rendered
-    // for this never-live page (#1121 review), not the moment of stamping.
-    const { deployRunStartedAt } = await import("../ops/content/first-published.js");
-    const startedAt = await adapter.admin.transaction(async (tx) => {
-      await tx.execute(
-        (await import("drizzle-orm")).sql`SELECT set_config('caelo.actor_kind', 'system', true)`,
-      );
-      return deployRunStartedAt(tx, runId);
-    });
-    expect(new Date(first ?? "").toISOString()).toBe(startedAt);
+    // A page this run recorded nothing for (no Stage recorded its change)
+    // stores the date the build showed for it as far as it is known now:
+    // its last content change, never later than the run's start (#1954),
+    // not the moment of stamping (#1121 review).
+    const [dates] = await asSystem(
+      (tx) => tx`SELECT date_trunc('milliseconds', least(p.updated_at, r.started_at)) AS shown
+                 FROM pages p, deploy_runs r WHERE p.id = ${pageId}::uuid AND r.id = ${runId}::uuid`,
+    );
+    expect(new Date(first ?? "").toISOString()).toBe(
+      new Date((dates as { shown: Date }).shown).toISOString(),
+    );
     await adapter.admin.transaction(async (tx) => {
       await tx.execute(
         (await import("drizzle-orm")).sql`SELECT set_config('caelo.actor_kind', 'system', true)`,
       );
-      await stampFirstPublished(tx, runId);
+      await stampFirstPublished(tx, runId, { from: "staged" });
     });
     expect(
       (await op<{ page: { firstPublishedAt: string | null } }>(SYS, "pages.get", { pageId })).page
