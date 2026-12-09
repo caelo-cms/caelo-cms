@@ -389,6 +389,24 @@ describe("#1880 — a declared render point", () => {
         { callArgs: { pageIds: few, values: "x".repeat(980 * 1024) } },
       );
       expect(crowded?.args.ownRows.versions).toBeUndefined();
+      // Nothing fits beside them: the whole tables and fixed keys stay
+      // behind too, and the gate lets the call read them itself.
+      expect(crowded?.args.ownRows).toEqual({});
+      expect(() =>
+        crowded?.gate.storageRead("plugin_storage.list", { table: "langs", filter: {} }),
+      ).not.toThrow();
+      expect(() =>
+        crowded?.gate.storageRead("plugin_storage.list", {
+          table: "settings",
+          filter: { key: "mode" },
+        }),
+      ).not.toThrow();
+      expect(() =>
+        crowded?.gate.storageRead("plugin_storage.list", {
+          table: "settings",
+          filter: { key: "other" },
+        }),
+      ).toThrow();
       expect(() =>
         call.gate.storageRead("plugin_storage.read_by_keys", {
           table: "versions",

@@ -430,30 +430,38 @@ export async function renderOwnRowsFor(
           for (const m of membersOf.get(g) ?? []) for (const k of pageKeys(m)) forItem(id, k);
   }
 
-  // The rows keyed to the items or their languages travel with the call
-  // while they fit one call's message (a sandboxed plugin receives a call as
-  // one message, call-wire-budget.ts): past that, a sandboxed plugin reads
-  // them itself, through its handle (renderRowsQuery does), and the gate
-  // holds those reads to the same keys. A plugin in process has no message
-  // to fit.
+  // The declared rows travel with the call while they fit beside its own
+  // arguments in one message (a sandboxed plugin receives a call as one
+  // message, call-wire-budget.ts): past that, a sandboxed plugin reads them
+  // itself, through its handle (renderRowsQuery does), and the gate holds
+  // those reads to what the rows covered (the call's keys, the fixed keys
+  // and prefixes, a whole table). The rows keyed to the items or their
+  // languages stay behind first; then, if the call still would not fit (a
+  // page whose own arguments fill the message), every other table. A plugin
+  // in process has no message to fit.
   const brokered = new Map<string, RenderRowsCover[]>();
   const room =
     opts.callArgs === undefined
       ? DECLARED_ROWS_WIRE_BYTES
       : PLUGIN_CALL_ARGS_BYTES - jsonWireBytes(opts.callArgs);
-  if (plugin.tier === 2 && jsonWireBytes({ ownRows, ownRowsCover: cover, distinct }) > room) {
+  const fits = () => jsonWireBytes({ ownRows, ownRowsCover: cover, distinct }) <= room;
+  const withhold = (table: string) => {
+    const covers = cover[table];
+    if (covers === undefined) return;
+    brokered.set(table, covers);
+    delete ownRows[table];
+    delete cover[table];
+  };
+  if (plugin.tier === 2 && !fits()) {
     for (const table of new Set([
       ...(spec.byItem ?? []).map((b) => b.table),
       ...(spec.byLanguage ?? []).map((b) => b.table),
     ])) {
-      const covers = cover[table];
-      // A table the call also reads whole stays: its rows are bounded by
-      // what whole reads may take, and its whole cover answers any read.
-      if (covers === undefined || covers.some((c) => "all" in c)) continue;
-      brokered.set(table, covers);
-      delete ownRows[table];
-      delete cover[table];
+      // A table the call also reads whole stays while the call fits: its
+      // rows are bounded by what whole reads may take.
+      if (!cover[table]?.some((c) => "all" in c)) withhold(table);
     }
+    if (!fits()) for (const table of Object.keys(ownRows)) withhold(table);
   }
   const gate = renderGate({
     plugin,

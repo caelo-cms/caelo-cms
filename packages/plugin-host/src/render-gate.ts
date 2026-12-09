@@ -182,10 +182,15 @@ export function renderGate(args: {
    * declared prefix stayed behind with its item rows).
    */
   const brokeredKeys = new Map<string, Map<string, { keys: Set<string>; prefixes: string[] }>>();
+  /** Withheld tables the call read whole: any read of them is one the call may make. */
+  const brokeredWhole = new Set<string>();
   for (const [table, covers] of args.brokered ?? []) {
     const columns = new Map<string, { keys: Set<string>; prefixes: string[] }>();
     for (const c of covers) {
-      if ("all" in c) continue;
+      if ("all" in c) {
+        brokeredWhole.add(table);
+        continue;
+      }
       const of = columns.get(c.column) ?? { keys: new Set<string>(), prefixes: [] };
       if ("prefix" in c) of.prefixes.push(c.prefix);
       else for (const v of c.values) of.keys.add(renderKeyText(kindOf(table, c.column), v));
@@ -261,6 +266,9 @@ export function renderGate(args: {
           `${where}: reads no visitor table ("${table}"): visitors write it where the Stage cannot follow it — show visitor data through a declared source over a collected table (docs/plugin-page-data.md)`,
         );
       seen(opName, table, input);
+      // A table the call read whole, whose rows stayed behind: every page
+      // of the call records it whole.
+      if (brokeredWhole.has(table)) return;
       const sent = brokeredKeys.get(table);
       if (sent !== undefined) {
         // A read of the item rows that stayed behind: by values of a key
