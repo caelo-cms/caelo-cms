@@ -365,4 +365,51 @@ describe("a Stage whose process died (#1845 review)", () => {
     await adapter.withAdminTransaction(SYS, (tx) => discardOrphanedFeedState(tx));
     expect(await leftOf(ended)).toEqual(none);
   });
+
+  /** An unapplied collection change of `runId`, and whether it is still undecided. */
+  async function seedChange(runId: string): Promise<() => Promise<boolean>> {
+    const [row] = (await sqlSystem(
+      (tx) =>
+        tx`INSERT INTO collection_changes (plugin_id, collection, run_id, store_key, upserts, deletes, bytes)
+           VALUES (${pluginId}::uuid, 'notes', ${runId}::uuid, ${`t1845o/${runId}`}, 1, 0, 10)
+           RETURNING id::text AS id`,
+    )) as { id: string }[];
+    return async () => {
+      const [c] = (await sqlSystem(
+        (tx) =>
+          tx`SELECT discarded_at IS NULL AS open FROM collection_changes WHERE id = ${row?.id as string}::uuid`,
+      )) as { open: boolean }[];
+      return c?.open === true;
+    };
+  }
+
+  it("keeps what a stopped run of a build that has not ended delivered; drops it, collection changes too, once no build holds the run (second review of #1883)", async () => {
+    const stopped = await seedRun("failed", null);
+    await seedPending(stopped);
+    const open = await seedChange(stopped);
+    await sqlSystem(
+      (tx) =>
+        tx`INSERT INTO stage_build_progress (target_id, run_ids, site_key, full_build)
+           SELECT id, ARRAY[${stopped}::uuid], 'k', true
+           FROM deploy_targets WHERE name = 'staging'
+           ON CONFLICT (target_id) DO UPDATE SET run_ids = EXCLUDED.run_ids`,
+    );
+    try {
+      // The Stage that continues it takes its state over: the backstop at
+      // that Stage's start must leave it.
+      await adapter.withAdminTransaction(SYS, (tx) => discardOrphanedFeedState(tx));
+      expect((await leftOf(stopped)).plugin_feed_delivery_pending).toBe(1);
+      expect(await open()).toBe(true);
+    } finally {
+      await sqlSystem(
+        (tx) =>
+          tx`DELETE FROM stage_build_progress WHERE target_id = (SELECT id FROM deploy_targets WHERE name = 'staging')`,
+      );
+    }
+    // The build ended (or another replaced it) without a Stage the feed
+    // served: the next site build's start drops what the run left.
+    await adapter.withAdminTransaction(SYS, (tx) => discardOrphanedFeedState(tx));
+    expect(await leftOf(stopped)).toEqual(none);
+    expect(await open()).toBe(false);
+  });
 });

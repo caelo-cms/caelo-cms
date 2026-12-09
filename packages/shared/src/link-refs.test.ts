@@ -671,10 +671,10 @@ describe("page variants (link-resolve) — links go to the rendering page's vari
     }
   });
 
-  it("names the pages of a variant", () => {
-    expect(variantIndex().pagesInVariant("de")).toContain(DE_HOME);
-    expect(variantIndex().pagesInVariant("de")).not.toContain(EN_SOLO);
-    expect(variantIndex().pagesInVariant("fr")).toEqual([]);
+  it("names the variant a page renders in", () => {
+    expect(variantIndex().variantOf(DE_HOME)).toBe("de");
+    expect(variantIndex().variantOf(EN_SOLO)).not.toBe("de");
+    expect(variantIndex().variantOf("00000000-0000-4000-8000-00000000ffff")).toBeNull();
   });
 
   it("maps nothing for a page no plugin has an opinion about, or a render outside a page", () => {

@@ -314,3 +314,69 @@ describe("#1885 — kept page facts", () => {
     expect(JSON.stringify(read.error)).toContain("not running");
   });
 });
+
+describe("#1885 with #1883 — an audit while a later Stage is stopped mid-build", () => {
+  it("claims and keeps facts only from rows a Stage that ended wrote", async () => {
+    const audit = await startRunningAudit(
+      ADMIN_URL as string,
+      { adapter, registry },
+      `t1885l-${Date.now().toString(36)}`,
+    );
+    const [kept, rebuilt] = [await publishedPage(), await publishedPage()];
+    const target = await asSystem(async (tx) => {
+      const [r] =
+        (await tx`SELECT target_id::text AS id FROM deploy_runs WHERE id = ${audit.deployRunId}::uuid`) as {
+          id: string;
+        }[];
+      const t = r?.id as string;
+      // The audited Stage r0 ended and is the record's build; a later Stage
+      // r1 stopped after it recorded one page again (another file).
+      const [stopped] = (await tx`INSERT INTO deploy_runs (target_id, actor_id, status, started_at)
+        VALUES (${t}::uuid, ${SYS.actorId}::uuid, 'failed', now() + interval '1 minute')
+        RETURNING id::text AS id`) as { id: string }[];
+      await tx`INSERT INTO stage_build_state
+                 (target_id, base_run_id, site_key, site_key_parts, plugin_reads, build_facts)
+               VALUES (${t}::uuid, ${audit.deployRunId}::uuid, 'k', '{}'::jsonb, '{}'::jsonb, '{}'::jsonb)`;
+      await tx`INSERT INTO stage_build_progress (target_id, run_ids, site_key, full_build)
+               VALUES (${t}::uuid, ARRAY[${stopped?.id}::uuid], 'k', false)`;
+      for (const [pageId, run, hash] of [
+        [kept, audit.deployRunId, "kept-hash"],
+        [rebuilt, stopped?.id as string, "stopped-hash"],
+      ] as const) {
+        await tx`INSERT INTO stage_page_records
+                   (target_id, page_id, run_id, face_digest, link_digest, set_face, built, files, entries)
+                 VALUES (${t}::uuid, ${pageId}::uuid, ${run}::uuid, 'f', 'l', '{}'::jsonb, true,
+                         (${JSON.stringify([{ path: `${pageId}/index.html`, hash }])}::text)::jsonb,
+                         (${JSON.stringify({ outputPath: `${pageId}/index.html` })}::text)::jsonb)`;
+      }
+      return { id: t, stopped: stopped?.id as string };
+    });
+    try {
+      const claimed = await op<{
+        state: string;
+        run: { checkPages: { pageId: string; outputHash: string | null }[] } | null;
+      }>("quality_audits.claim", { auditRunId: audit.auditRunId });
+      expect(claimed.value?.state).toBe("resumed");
+      const hashOf = (id: string) =>
+        claimed.value?.run?.checkPages.find((p) => p.pageId === id)?.outputHash;
+      // The stopped Stage's file is not the audited one: the page is read.
+      expect(hashOf(kept)).toBe("kept-hash");
+      expect(hashOf(rebuilt)).toBeNull();
+      const wrote = await op<{ kept: number; skipped: number }>("quality_audits.write_page_facts", {
+        auditRunId: audit.auditRunId,
+        pages: [wire(kept, KEY, { ok: 1 }), wire(rebuilt, KEY, { ok: 2 })],
+        parts: [],
+      });
+      expect(wrote.value).toEqual({ kept: 1, skipped: 1 });
+    } finally {
+      await asSystem(async (tx) => {
+        await tx`DELETE FROM quality_page_facts WHERE target_id = ${target.id}::uuid`;
+        await tx`DELETE FROM stage_page_records WHERE target_id = ${target.id}::uuid`;
+        await tx`DELETE FROM stage_build_progress WHERE target_id = ${target.id}::uuid`;
+        await tx`DELETE FROM stage_build_state WHERE target_id = ${target.id}::uuid`;
+        await tx`DELETE FROM deploy_runs WHERE id = ${target.stopped}::uuid`;
+      });
+      await audit.remove();
+    }
+  });
+});

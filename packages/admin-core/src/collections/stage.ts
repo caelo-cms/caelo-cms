@@ -172,9 +172,14 @@ export async function afterFailedStage(
   deps: AdminJobDeps,
   sys: ExecutionContext,
   runId: string,
+  opts: { readonly stopped?: boolean } = {},
 ): Promise<void> {
   // #1843 review (X8) — its content-feed state in the host goes with it.
   forgetFeedStageRun(runId);
+  // Review of #1883 — a Stage that stopped cleanly is continued by the
+  // next one, which takes over what it delivered (`content_feed.adopt_runs`)
+  // or, when it does not continue it, discards it.
+  if (opts.stopped) return;
   for (const op of ["content_feed.discard_run", "collections.discard_run_changes"] as const) {
     const r = await execute(deps.registry, deps.adapter, sys, op, { runId });
     if (!r.ok)

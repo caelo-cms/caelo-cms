@@ -386,12 +386,26 @@ export interface BuildUpload {
    */
   readonly keepsFrom?: string | null;
   /**
-   * Take `relPath` over from the build {@link keepsFrom} names, byte for
-   * byte, without its bytes passing the admin: a server-side copy in the
-   * staging bucket (nothing when the slot holds it already), and the
-   * provider's own hash where it addresses files by one.
+   * #1883 — every run whose files this upload can take over: the build
+   * staging serves ({@link keepsFrom}) and the runs of a stopped Stage whose
+   * files the slot being filled still holds.
    */
-  keep?(relPath: string): Promise<void>;
+  readonly keepsFromRuns?: readonly string[];
+  /**
+   * Take `relPath` over from the build {@link keepsFrom} names (or, #1883,
+   * from the stopped run `runId`), byte for byte, without its bytes passing
+   * the admin: a server-side copy in the staging bucket (nothing when the
+   * slot holds it already), and the provider's own hash where it addresses
+   * files by one.
+   */
+  keep?(relPath: string, runId?: string): Promise<void>;
+  /**
+   * #1883 — at each chunk's end of the build: record in the slot the files
+   * of the chunks before it (their writes done), while the chunk's own
+   * writes run on; `final` records every file. Should the Stage stop, the
+   * next one keeps what was recorded.
+   */
+  checkpoint?(opts: { readonly final: boolean }): Promise<void>;
 }
 
 /** Input of {@link StaticPublisher.syncRedirects}. */

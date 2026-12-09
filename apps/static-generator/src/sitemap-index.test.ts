@@ -10,6 +10,7 @@
 import { describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { SiteFiles } from "./build-record/site-files.js";
+import { extraSitemapFiles } from "./seo-pass.js";
 import {
   isSitemapPart,
   patchIndexLastmod,
@@ -148,5 +149,68 @@ describe("the sitemap index (#1879)", () => {
       for (const xml of split.parts.values())
         expect(xml.split("<url>").length - 1).toBeLessThanOrEqual(2_500);
     }
+  });
+});
+
+describe("the news and video sitemaps in parts (#1872 bundle Q)", () => {
+  /** Write `pages` news entries and one video each, parts of `partUrls`; the files written. */
+  async function written(ids: readonly string[], partUrls: number) {
+    const extra = new ExtraSitemaps("The Paper");
+    for (const pageId of ids) {
+      extra.add(pageId, {
+        news: {
+          loc: `${BASE}/${pageId}/`,
+          title: `News ${pageId}`,
+          publicationName: "The Paper",
+          language: "en",
+          publicationDate: "2026-12-01T00:00:00Z",
+        },
+        video: {
+          loc: `${BASE}/${pageId}/`,
+          videos: [
+            {
+              thumbnailLoc: `${BASE}/t.jpg`,
+              title: "A film",
+              description: "About it.",
+              publicationDate: "2026-12-01T00:00:00Z",
+            },
+          ],
+        },
+      });
+    }
+    const files = new Map<string, string>();
+    const out = await extra.write(async (file, xml) => void files.set(file, xml), {
+      partUrls,
+      hash: (xml) => String(xml.length),
+    });
+    return { files, out };
+  }
+
+  it("keeps one file of each kind while the site is small", async () => {
+    const { files, out } = await written([randomUUID(), randomUUID()], 2_000);
+    expect([...files.keys()].sort()).toEqual(["sitemap-news.xml", "sitemap-video.xml"]);
+    expect(Object.keys(out.hashes).sort()).toEqual(["sitemap-news.xml", "sitemap-video.xml"]);
+  });
+
+  it("splits a kind into parts by page-id bucket, each page in the part its id names", async () => {
+    const ids = ["0a", "0b", "1c", "f0", "f1"].map((p) => `${p}${randomUUID().slice(2)}`);
+    const { files, out } = await written(ids, 2);
+    expect([...files.keys()].sort()).toEqual([
+      "sitemap-news-0.xml",
+      "sitemap-news-1.xml",
+      "sitemap-news-f.xml",
+      "sitemap-video-0.xml",
+      "sitemap-video-1.xml",
+      "sitemap-video-f.xml",
+    ]);
+    for (const id of ids) {
+      expect(files.get(`sitemap-news-${id[0]}.xml`)).toContain(`${BASE}/${id}/`);
+    }
+    expect(out.files).toEqual([...files.keys()]);
+  });
+
+  it("names every part robots.txt can list", () => {
+    const has = new Set(["sitemap-news-a.xml", "sitemap-video.xml", "sitemap-news-0f.xml"]);
+    expect(extraSitemapFiles((f) => has.has(f)).sort()).toEqual([...has].sort());
   });
 });

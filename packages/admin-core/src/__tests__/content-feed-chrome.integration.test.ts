@@ -68,6 +68,11 @@ const WHOLE = `${PFX}-whole`;
 const ITEMS = `${PFX}-items`;
 const PAGES = [`${PFX}-a`, `${PFX}-b`, `${PFX}-c`];
 const HOME = "home";
+/**
+ * The chunk boundary after the last of the four pages (one per batch): the
+ * setup's, one per batch, the one after the batches and the final one.
+ */
+const STOP_AFTER_LAST_PAGE = 7;
 
 let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
@@ -163,6 +168,41 @@ async function stage(): Promise<string> {
   await markAudited(staged.runId);
   await expectStoreAddsUp();
   return staged.runId;
+}
+
+/**
+ * #1883 — a Stage that stops at its chunk boundary `after`
+ * (`CAELO_TEST_BUILD_STOP_AFTER`, one page per batch): its run, which the
+ * next Stage continues, and how many of the pages it planned it built.
+ */
+async function stoppedStage(
+  after: number,
+): Promise<{ runId: string; built: number; planned: number }> {
+  wholeCalls.length = 0;
+  itemCalls.length = 0;
+  const vars = { CAELO_PAGE_BATCH: "1", CAELO_TEST_BUILD_STOP_AFTER: String(after) };
+  const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, vars);
+  let message = "";
+  try {
+    const r = await execute(registry, adapter, HUMAN, "deploy.trigger", {
+      targetName: "staging",
+      repoRoot: root,
+    });
+    if (r.ok) throw new Error("the Stage was to stop, but it ended");
+    message = JSON.stringify(r.error);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+  const stop = /(\d+) of the (\d+) pages it planned were built/.exec(message);
+  if (stop === null) throw new Error(`the Stage failed instead of stopping: ${message}`);
+  const [run] = (await sqlSystem(
+    (tx) => tx`SELECT id::text AS id FROM deploy_runs ORDER BY started_at DESC LIMIT 1`,
+  )) as { id: string }[];
+  return { runId: run?.id as string, built: Number(stop[1]), planned: Number(stop[2]) };
 }
 
 async function catchUp(): Promise<void> {
@@ -461,6 +501,50 @@ describe("slim delivery of page facts (S3, #1876)", () => {
       expect(r).toBe(pageId === pageIds.get(PAGES[0] as string) ? run : runsBefore.get(pageId));
     expect(await storedParts()).toEqual(parts);
   }, 120_000);
+
+  it("a Stage that continues a stopped one keeps the chrome parts it wrote and reads no page again (merge of #1952 into #1883)", async () => {
+    const before = await storedParts();
+    const runsBefore = await factsRuns();
+    await ok("modules.update", { moduleId: headerId, html: headerHtml("Leistungen") });
+    // Stopped at its last boundary: every page built, its rows and its
+    // feed state written, the build not ended.
+    const stopped = await stoppedStage(STOP_AFTER_LAST_PAGE);
+    expect({ built: stopped.built, planned: stopped.planned }).toEqual({ built: 4, planned: 4 });
+    const header = (
+      (await sqlSystem(
+        (tx) => tx`SELECT hash FROM stage_chrome_part_sets WHERE run_id = ${stopped.runId}::uuid`,
+      )) as { hash: string }[]
+    ).map((r) => r.hash);
+    // The new header: the one part the store did not hold.
+    expect(header.length).toBe(1);
+    expect(before.has(header[0] as string)).toBe(false);
+    expect(withWholePagesOf(wholeCalls).size).toBe(4);
+
+    const run = await stage();
+    // Nothing read or delivered again: the stopped run's pages, facts and
+    // deliveries are the continuing run's.
+    expect(wholeCalls.flatMap((c) => c.pages.map((p) => p.pageId))).toEqual([]);
+    expect(itemCalls.flatMap((c) => c.pages.map((p) => p.pageId))).toEqual([]);
+    expect(itemCalls.flatMap((c) => c.chromeChanges)).toEqual([]);
+    // The part it wrote is the store's, in the continuing run's set (the
+    // commit fails on a part its run did not write), the replaced one gone.
+    const after = await storedParts();
+    expect([...after.values()]).toEqual([4, 4, 4]);
+    expect(after.has(header[0] as string)).toBe(true);
+    const owner = (await sqlSystem(
+      (tx) =>
+        tx`SELECT run_id::text AS run_id FROM stage_chrome_parts WHERE hash = ${header[0] as string}`,
+    )) as { run_id: string }[];
+    expect(owner.map((r) => r.run_id)).toEqual([run]);
+    const sets = (await sqlSystem(
+      (tx) =>
+        tx`SELECT run_id::text AS run_id, count(*)::int AS n FROM stage_chrome_part_sets GROUP BY run_id`,
+    )) as { run_id: string; n: number }[];
+    expect(sets.reduce((n, r) => n + r.n, 0)).toBe(3);
+    expect(sets.some((r) => r.run_id === stopped.runId)).toBe(false);
+    // Every page's own facts stay where they were.
+    expect(await factsRuns()).toEqual(runsBefore);
+  }, 180_000);
 });
 
 describe("a store no Stage of this release filled (review of #1952)", () => {

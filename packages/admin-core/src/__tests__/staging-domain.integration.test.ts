@@ -520,6 +520,8 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
       "lock-wait",
       // #1878 — the Stage reads the change journal up to now.
       "record-drain",
+      // #1926 — and checks the references its changes reach.
+      "references",
       "prepare",
       "generator",
       "publish",

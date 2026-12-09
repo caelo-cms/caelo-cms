@@ -305,9 +305,14 @@ afterAll(async () => {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
-  await wipe();
-  await restoreBase?.();
-  await restoreLang?.();
+  // The site settings go back whatever the clean-up does: a later file must
+  // not inherit this file's base URL or language.
+  try {
+    await wipe();
+  } finally {
+    await restoreBase?.();
+    await restoreLang?.();
+  }
   await rm(testRoot, { recursive: true, force: true });
   await adapter.close();
 });

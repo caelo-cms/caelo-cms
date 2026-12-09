@@ -654,13 +654,25 @@ class GcsBuildUpload implements BuildUpload {
     return this.#slot.servedRunId;
   }
 
-  async keep(relPath: string): Promise<void> {
+  /** #1883 — the served build's run and a stopped Stage's runs whose files the slot holds. */
+  get keepsFromRuns(): readonly string[] {
+    const served = this.#slot.servedRunId;
+    return [...(served ? [served] : []), ...this.#slot.partialRuns];
+  }
+
+  async keep(relPath: string, runId?: string): Promise<void> {
     if (this.#state !== "open") throw new Error(`gcs upload is ${this.#state}`);
     if (this.#paths.has(relPath)) {
       throw new Error(`static-publisher-gcs: ${relPath} was written twice`);
     }
     this.#paths.add(relPath);
-    await this.#slot.keep(relPath);
+    if (runId === undefined || runId === this.#slot.servedRunId) await this.#slot.keep(relPath);
+    else await this.#slot.keepTaken(relPath, runId);
+  }
+
+  async checkpoint(opts: { readonly final: boolean }): Promise<void> {
+    if (this.#state !== "open") throw new Error(`gcs upload is ${this.#state}`);
+    await this.#slot.checkpoint(opts);
   }
 
   async put(file: BuildUploadFile): Promise<void> {
@@ -680,13 +692,17 @@ class GcsBuildUpload implements BuildUpload {
     // copies a file whose type alone changed, #1461).
     const type = file.contentType ?? contentTypeFor(file.relPath);
     const crc32c = crc32cBase64(body);
-    await this.#slot.take(file.relPath, { type, hash: crc32c }, (destination) =>
-      destination.save(body, {
-        contentType: type,
-        resumable: false,
-        validation: false,
-        metadata: { cacheControl: "no-store", crc32c },
-      }),
+    await this.#slot.take(
+      file.relPath,
+      { type, hash: crc32c },
+      (destination) =>
+        destination.save(body, {
+          contentType: type,
+          resumable: false,
+          validation: false,
+          metadata: { cacheControl: "no-store", crc32c },
+        }),
+      this.#runId,
     );
   }
 
