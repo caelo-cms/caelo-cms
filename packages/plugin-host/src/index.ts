@@ -445,6 +445,8 @@ export {
 // #1878 — what a build's per-page plugin calls read (the Stage's build record).
 export { renderGateOf } from "./render-gate.js";
 export {
+  type AddressKeyTemplate,
+  addressKeysFrom,
   type ListOverlayUnitReads,
   listOverlayUnitReads,
   renderOwnRowsFor,

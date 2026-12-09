@@ -419,29 +419,57 @@ export async function renderOwnRowsFor(
 }
 
 /**
- * What composing page `id`'s address reads of the URL-annotating plugins'
- * own rows: the rows their `renderOwnRows.urlAnnotations.byItem` keys to
- * it, and any of them deleted or moved (a page that shows another page's
- * public URL depends on them; its host is no part of that page's face).
+ * #1880 — what composing any page's address reads of the URL-annotating
+ * plugins' own rows, the page left out: the rows their
+ * `renderOwnRows.urlAnnotations.byItem` keys to it, and any of them deleted
+ * or moved (a page that shows another page's public URL depends on them;
+ * its host is no part of that page's face). The same for every page, so a
+ * build asks for it once (a build plugin call is a transaction).
  */
-export function addressKeysOf(id: string): ReadKey[] {
-  const out: ReadKey[] = [];
+export interface AddressKeyTemplate {
+  /** The page's own rows: `pluginRow:<plugin>/<table>/<column>=<page id>`. */
+  readonly rows: readonly {
+    readonly pluginId: string;
+    readonly table: string;
+    readonly column: string;
+  }[];
+  /** What every page's address reads alike: readers, whole tables. */
+  readonly keys: readonly ReadKey[];
+}
+
+/** The address keys of every page (see {@link AddressKeyTemplate}). */
+export function addressKeyTemplate(): AddressKeyTemplate {
+  const rows: { pluginId: string; table: string; column: string }[] = [];
+  const keys = new Set<ReadKey>();
   for (const lp of loadedPlugins.all()) {
     const spec = lp.definition.renderOwnRows?.urlAnnotations;
     for (const b of spec?.byItem ?? []) {
-      out.push(readKey.pluginRow(lp.pluginId, b.table, b.key, id));
-      out.push(readKey.pluginReaders(lp.pluginId, b.table));
+      rows.push({ pluginId: lp.pluginId, table: b.table, column: b.key });
+      keys.add(readKey.pluginReaders(lp.pluginId, b.table));
       // Read with the page's group: another row of it could hold its host,
       // and which group it is is not known here: the whole table.
-      if (b.group !== undefined) out.push(pluginTableKey(lp.pluginId, b.table));
+      if (b.group !== undefined) keys.add(pluginTableKey(lp.pluginId, b.table));
     }
     // What it finds itself or reads by language could hold any page's host:
     // the whole table. (Whole tables and fixed keys every page records as it
     // composes its own address.)
     for (const b of [...(spec?.byKey ?? []), ...(spec?.byLanguage ?? [])])
-      out.push(pluginTableKey(lp.pluginId, b.table));
+      keys.add(pluginTableKey(lp.pluginId, b.table));
   }
-  return out;
+  return { rows, keys: [...keys] };
+}
+
+/** What composing page `id`'s address reads, from the template. */
+export function addressKeysFrom(template: AddressKeyTemplate, id: string): ReadKey[] {
+  return [
+    ...template.rows.map((r) => readKey.pluginRow(r.pluginId, r.table, r.column, id)),
+    ...template.keys,
+  ];
+}
+
+/** What composing page `id`'s address reads (see {@link AddressKeyTemplate}). */
+export function addressKeysOf(id: string): ReadKey[] {
+  return addressKeysFrom(addressKeyTemplate(), id);
 }
 
 /** One render call, prepared: its invocation, what it carries, and how its reads are kept. */

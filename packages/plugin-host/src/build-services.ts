@@ -73,7 +73,8 @@ import type { DeclaredSourceUse } from "./page-data/declarations.js";
 import { pageDataUses } from "./page-data/registry.js";
 import { type PublicUrlContext, type PublicUrlPage, resolvePublicPageUrls } from "./public-urls.js";
 import {
-  addressKeysOf,
+  type AddressKeyTemplate,
+  addressKeyTemplate,
   type ListOverlayUnitReads,
   listOverlayUnitReads,
 } from "./render-own-rows.js";
@@ -178,11 +179,13 @@ export interface BuildPluginServices {
    */
   listOverlayUnitReads(): Promise<ListOverlayUnitReads[]>;
   /**
-   * #1880 — per page, what composing its address reads of the URL plugins'
-   * own rows (render-own-rows.ts `addressKeysOf`): a page that shows
-   * another page's public URL (structured data naming it) records them.
+   * #1880 — what composing any page's address reads of the URL plugins'
+   * own rows, the page left out (render-own-rows.ts `AddressKeyTemplate`):
+   * a page that shows another page's public URL (structured data naming
+   * it) records them, filled in with `addressKeysFrom`. Asked once per
+   * build: every call is a transaction.
    */
-  addressKeysOf(pageIds: string[]): Promise<Record<string, string[]>>;
+  addressKeyTemplate(): Promise<AddressKeyTemplate>;
   /** #1843 — whether any active plugin subscribes to the staged pages (else the build reads none). */
   hasFeedSubscribers(): Promise<boolean>;
   /** #1843 — which offered pages the build must read: the store lacks them, or a plugin needs them. */
@@ -247,8 +250,7 @@ function localServices(base: RenderScope, reads?: PluginRenderReads): BuildPlugi
     collectBuildAssets: () => collectBuildAssets(base),
     resolveAgentFiles: () => resolveAgentFiles(),
     pluginPageReads: async (pageIds) => reads?.takePages(pageIds) ?? {},
-    addressKeysOf: async (pageIds) =>
-      Object.fromEntries(pageIds.map((id) => [id, addressKeysOf(id)])),
+    addressKeyTemplate: async () => addressKeyTemplate(),
     listOverlayUnitReads: async () =>
       listResolveContributors().flatMap((lp) => {
         const r = listOverlayUnitReads(lp);
@@ -328,7 +330,7 @@ export const BUILD_PLUGIN_METHODS = [
   "resolveAgentFiles",
   "pluginPageReads",
   "listOverlayUnitReads",
-  "addressKeysOf",
+  "addressKeyTemplate",
   "hasFeedSubscribers",
   "feedStageNeeds",
   "feedStageDeliver",
