@@ -18,12 +18,10 @@
  * Without a contributing plugin nothing is loaded and nobody is asked.
  */
 
-import {
-  type AddressKeyTemplate,
-  addressKeysFrom,
-  type BuildPluginServices,
-  type CollectedSitemapEntries,
-  type ResolvedVideoEntry,
+import type {
+  BuildPluginServices,
+  CollectedSitemapEntries,
+  ResolvedVideoEntry,
 } from "@caelo-cms/plugin-host";
 import {
   SITEMAP_KIND_FILES,
@@ -259,6 +257,10 @@ export function mediaIn(value: unknown, out: Set<string>): void {
 export async function prepareStructuredDataPass(args: {
   readonly tx: TransactionRunner;
   readonly plugins: BuildPluginServices;
+  /** #1880 — the address keys of named pages, asked of the plugin host once per build (generate.ts). */
+  readonly addressKeysOf: (
+    ids: Iterable<string>,
+  ) => Promise<ReadonlyMap<string, readonly string[]>>;
   readonly media: MediaPass;
   readonly siteBaseUrl: string;
   readonly pageUrlStyle: PageUrlStyle;
@@ -278,15 +280,7 @@ export async function prepareStructuredDataPass(args: {
   const urlContext = { siteBaseUrl: args.siteBaseUrl, pageUrlStyle: args.pageUrlStyle };
   const base = args.siteBaseUrl.replace(/\/$/, "");
   const mediaUrls = new Map<string, string | null>();
-  // #1880 — asked once per build, on the first page that names another.
-  let addressTemplate: Promise<AddressKeyTemplate> | null = null;
-  const addressKeysOf = async (ids: Iterable<string>): Promise<Map<string, string[]>> => {
-    const wanted = [...new Set(ids)];
-    if (wanted.length === 0) return new Map();
-    addressTemplate ??= args.plugins.addressKeyTemplate();
-    const template = await addressTemplate;
-    return new Map(wanted.map((id) => [id, addressKeysFrom(template, id)]));
-  };
+  const addressKeysOf = args.addressKeysOf;
 
   return {
     async forBatch(batch) {

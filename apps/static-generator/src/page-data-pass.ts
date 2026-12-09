@@ -42,6 +42,14 @@ export interface BuildPageData {
    * link to a page on another host is absolute (read.ts `publicUrls`).
    */
   readonly publicUrls: (pageIds: readonly string[]) => Promise<ReadonlyMap<string, string>>;
+  /**
+   * #1880 — what composing each page's address reads of the URL plugins'
+   * own rows: a page whose declared source links another page shows that
+   * page's URL, its host included, which no face of it holds.
+   */
+  readonly addressKeysOf: (
+    pageIds: Iterable<string>,
+  ) => Promise<ReadonlyMap<string, readonly string[]>>;
   /** Sources a shared list type generates entries from: shown wherever its lists are. */
   readonly everywhere: ReadonlySet<string>;
 }
@@ -143,12 +151,16 @@ export async function readBatchPageData(
     for (const name of Object.keys(bySource)) if (!own?.has(name)) delete bySource[name];
   }
   const byName = new Map(data.uses.map((u) => [u.source.name, u]));
+  // The pages the shown sources link: their URLs carry their hosts.
+  const linkedOf = (pageId: string) =>
+    [...(shown.get(pageId) ?? [])].flatMap((n) => [...(read.linked.get(pageId)?.get(n) ?? [])]);
+  const addresses = await data.addressKeysOf(new Set(pages.flatMap((p) => linkedOf(p.pageId))));
   const reads = new Map<string, readonly string[]>();
   for (const page of pages) {
-    reads.set(
-      page.pageId,
-      pageDataReadKeys(page.pageId, shown.get(page.pageId) ?? [], byName, read),
-    );
+    reads.set(page.pageId, [
+      ...pageDataReadKeys(page.pageId, shown.get(page.pageId) ?? [], byName, read),
+      ...linkedOf(page.pageId).flatMap((id) => addresses.get(id) ?? []),
+    ]);
   }
   return {
     entries: read.entries,

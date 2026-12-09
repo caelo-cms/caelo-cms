@@ -57,6 +57,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
+  type AddressKeyTemplate,
+  addressKeysFrom,
   type BuildPluginServices,
   injectPluginAssets,
   PLUGIN_ASSETS_LEFT_OUT,
@@ -1260,10 +1262,24 @@ async function buildSite(
   // Epic #1893 — declared sources: read with each batch from the plugins'
   // tables (page-data-pass.ts); null when no running plugin declares one.
   const declaredUses = await args.plugins.declaredPageSources();
+  // #1880 — what composing a page's address reads of the URL plugins' rows,
+  // for the pages that show another page's URL (a declared source's page
+  // link, structured data naming a page): the template is asked of the
+  // admin's plugin host once per build (a build plugin call is a
+  // transaction), and only when some page shows another page's URL.
+  let addressTemplate: Promise<AddressKeyTemplate> | null = null;
+  const addressKeysOf = async (ids: Iterable<string>): Promise<Map<string, string[]>> => {
+    const wanted = [...new Set(ids)];
+    if (wanted.length === 0) return new Map();
+    addressTemplate ??= args.plugins.addressKeyTemplate();
+    const template = await addressTemplate;
+    return new Map(wanted.map((id) => [id, addressKeysFrom(template, id)]));
+  };
   const pageData: BuildPageData | null =
     declaredUses.length === 0
       ? null
       : {
+          addressKeysOf,
           uses: declaredUses,
           view: { kind: "build", runId },
           pageUrls: buildPageUrls(tx, target.env, pageUrlStyle, notFoundPageId),
@@ -1436,6 +1452,7 @@ async function buildSite(
   const seo = await prepareSeoPass({
     tx,
     plugins: args.plugins,
+    addressKeysOf,
     media,
     pageIds: renderRows.map((p) => p.page_id),
     settings: seoSettings,

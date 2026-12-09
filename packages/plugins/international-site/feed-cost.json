@@ -1,7 +1,7 @@
 {
   "slug": "international-site",
   "version": "0.2.0",
-  "declarationsDigest": "eed925fc099f4eca09e5cbf5150fbd2db133fc2e1e9e35c1b0b9b21a117e8649",
+  "declarationsDigest": "c91d592603ce590b44a709954aada741f92891aa44aec3b4965306cf8bdd9363",
   "handlers": [
     {
       "handler": "content_feed (pages)",

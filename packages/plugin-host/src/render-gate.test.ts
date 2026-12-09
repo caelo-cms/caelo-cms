@@ -328,6 +328,31 @@ describe("#1880 — a point sees only the columns it declares", () => {
     ).toThrow("by the call's keys only");
   });
 
+  it("makes a declared distinct read whose values stayed behind, as declared only", () => {
+    const g = renderGate({
+      plugin: {
+        slug: "probe",
+        pluginId: "p1",
+        definition: { tables: { tags: { columns: { category: "string", on: "bool" } } } },
+      } as unknown as LoadedPlugin,
+      point: "listSources",
+      spec: { distinct: [{ table: "tags", column: "category", where: { on: true } }] },
+      itemPages: new Set(),
+      groupPages: new Set(),
+      brokeredDistinct: ['tags.category?{"on":true}'],
+    });
+    expect(() =>
+      g.storageRead("plugin_storage.distinct", {
+        table: "tags",
+        column: "category",
+        filter: { on: true },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      g.storageRead("plugin_storage.distinct", { table: "tags", column: "category", filter: {} }),
+    ).toThrow();
+  });
+
   it("reads withheld item rows by the call's keys, looked up once per read", () => {
     const g = keyed();
     expect(() =>

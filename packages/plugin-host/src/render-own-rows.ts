@@ -440,6 +440,8 @@ export async function renderOwnRowsFor(
   // page whose own arguments fill the message), every other table. A plugin
   // in process has no message to fit.
   const brokered = new Map<string, RenderRowsCover[]>();
+  /** Declared distinct reads whose values stayed behind (`renderDistinctKey`). */
+  const brokeredDistinct: string[] = [];
   const room =
     opts.callArgs === undefined
       ? DECLARED_ROWS_WIRE_BYTES
@@ -462,6 +464,14 @@ export async function renderOwnRowsFor(
       if (!cover[table]?.some((c) => "all" in c)) withhold(table);
     }
     if (!fits()) for (const table of Object.keys(ownRows)) withhold(table);
+    // Then the distinct values: the call reads them itself, as declared.
+    if (!fits())
+      for (const d of spec.distinct ?? []) {
+        const key = renderDistinctKey(d);
+        if (!(key in distinct)) continue;
+        delete distinct[key];
+        brokeredDistinct.push(key);
+      }
   }
   const gate = renderGate({
     plugin,
@@ -470,6 +480,7 @@ export async function renderOwnRowsFor(
     itemPages: new Set(itemIds),
     groupPages,
     brokered,
+    brokeredDistinct,
     ...(opts.scope ? { scope: opts.scope } : {}),
   });
   return {

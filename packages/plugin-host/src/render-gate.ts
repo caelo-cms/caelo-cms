@@ -33,6 +33,7 @@ import {
   type RenderRowsCover,
   renderColumnKind,
   renderCorePages,
+  renderDistinctKey,
   renderFilterColumns,
   renderKeySpellingError,
   renderKeyText,
@@ -146,6 +147,8 @@ export function renderGate(args: {
    * large for one message): the plugin reads them itself, by these keys only.
    */
   readonly brokered?: ReadonlyMap<string, readonly RenderRowsCover[]>;
+  /** Declared distinct reads whose values did not travel with the call (`renderDistinctKey`). */
+  readonly brokeredDistinct?: readonly string[];
   readonly scope?: RenderGateScope;
 }): RenderGate {
   const { plugin, point, spec } = args;
@@ -269,6 +272,16 @@ export function renderGate(args: {
       // A table the call read whole, whose rows stayed behind: every page
       // of the call records it whole.
       if (brokeredWhole.has(table)) return;
+      // A declared distinct read whose values stayed behind, made as declared.
+      if (opName.endsWith(".distinct") && (args.brokeredDistinct ?? []).length > 0) {
+        const i = (input ?? {}) as { column?: unknown; filter?: unknown };
+        const key = renderDistinctKey({
+          table,
+          column: String(i.column ?? ""),
+          where: (i.filter ?? {}) as Record<string, unknown>,
+        });
+        if (args.brokeredDistinct?.includes(key)) return;
+      }
       const sent = brokeredKeys.get(table);
       if (sent !== undefined) {
         // A read of the item rows that stayed behind: by values of a key
