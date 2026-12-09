@@ -14,6 +14,19 @@ import { jsonbParam } from "../sql-helpers.js";
 
 /** A uuid input. */
 export const uuid = z.string().uuid();
+
+/**
+ * S3 (#1876), review of #1952 — whether a Stage of this release filled the
+ * staged page store (`stage_page_store`'s row, as `s`): its last commit
+ * names itself in both columns. Before the first Stage after the upgrade
+ * `parts_filled_run_id` is null; after a rollback v0.12.28's commits move
+ * only `filled_run_id`, so a mismatch means this release's store
+ * (`stage_pages`) is older than the last committed Stage and is not read
+ * until a Stage of this release commits again. A filling Stage whose
+ * record is gone (its foreign key clears `filled_run_id`) counts the same:
+ * the store is never read on a guess, the next Stage fills it.
+ */
+export const storeFilledSql = sql`(s.parts_filled_run_id IS NOT NULL AND s.parts_filled_run_id = s.filled_run_id)`;
 /** A SHA-256 hex input. */
 export const hash = z.string().regex(/^[0-9a-f]{64}$/);
 /**
@@ -29,7 +42,11 @@ export const deliveryRow = z
     pageId: uuid,
     sourceHash: hash,
     itemHash: hash,
-    receivedHash: hash,
+    /**
+     * What the plugin received: the hash of the page's own facts, then
+     * (S3, #1876), when it reads them, a dot and its chrome's key.
+     */
+    receivedHash: z.string().regex(/^[0-9a-f]{64}(\.[0-9a-f]{64})?$/),
     digest: hash,
   })
   .strict();
@@ -110,7 +127,7 @@ export function moduleCountChanges(
 /** Every page id in the staged page store (its keys only). */
 export async function storedPageIds(tx: TransactionRunner): Promise<string[]> {
   const rows = (await tx.execute(
-    sql`SELECT page_id::text AS page_id FROM stage_page_facts`,
+    sql`SELECT page_id::text AS page_id FROM stage_pages`,
   )) as unknown as { page_id: string }[];
   return rows.map((r) => r.page_id);
 }

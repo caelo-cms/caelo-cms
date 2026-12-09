@@ -361,6 +361,10 @@ export default definePlugin({
         items: "pages",
         details: ["output", "settings"],
         placementSteps: { thresholds: ["counting.full_max", "counting.reduced_max"], halfFrom: 11 },
+        // S3 (#1876): chrome text is never indexed and chrome links count once
+        // per block, so a menu change is a reference change, never the
+        // pages again.
+        chrome: "items",
       },
     ],
     runInputs: { lists: Object.values(PROFILE_LISTS) },

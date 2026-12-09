@@ -31,6 +31,7 @@ import type { ListOverlayIssue } from "@caelo-cms/shared";
 import { resolveAgentFiles, type SiteAgentFiles } from "./agent-files.js";
 import { collectBuildAssets, type PluginClientAsset } from "./client-assets.js";
 import {
+  type DeliveredChromePart,
   type DeliveredPage,
   type FeedStageFinish,
   feedStageAdopt,
@@ -174,8 +175,16 @@ export interface BuildPluginServices {
     pages: OfferedPage[],
     publishedPageCount: number,
   ): Promise<string[]>;
-  /** #1843 — the facts of those pages: kept in the store and delivered to the plugins. */
-  feedStageDeliver(runId: string, pages: DeliveredPage[]): Promise<void>;
+  /**
+   * #1843 — the facts of those pages: kept in the store and delivered to
+   * the plugins. S3 (#1876): each page's own facts, and the chrome parts
+   * the pages name (each once per delivery).
+   */
+  feedStageDeliver(
+    runId: string,
+    pages: DeliveredPage[],
+    parts: DeliveredChromePart[],
+  ): Promise<void>;
   /** #1843 — the end of the build: every built page and the placement counts. */
   feedStageFinish(
     runId: string,
@@ -233,7 +242,7 @@ function localServices(base: RenderScope, reads?: PluginRenderReads): BuildPlugi
     feedStageAdopt: (runId, targetId, from) => feedStageAdopt(runId, targetId, from),
     feedStageNeeds: (runId, pages, publishedPageCount) =>
       feedStageNeeds(runId, pages, publishedPageCount),
-    feedStageDeliver: (runId, pages) => feedStageDeliver(runId, pages),
+    feedStageDeliver: (runId, pages, parts) => feedStageDeliver(runId, pages, parts),
     feedStageFinish: (runId, builtPageIds, moduleCounts) =>
       feedStageFinish(runId, builtPageIds, moduleCounts),
   };

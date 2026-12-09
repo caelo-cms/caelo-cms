@@ -20,7 +20,8 @@
  *   content_feed.audit_findings a plugin's stored findings of the staged
  *                               pages, and whether every one reached it
  *
- * The full pass's operations are in content_feed_pass.ts.
+ * The full pass's operations are in content_feed_pass.ts; the store's
+ * recount and rebuild (check_store, rebuild_store) in content_feed_store.ts.
  *
  * A succeeded Stage's deliveries count through `commitContentFeedRun`
  * (content_feed_commit.ts), inside `collections.finish_stage`, which orders
@@ -29,7 +30,7 @@
  */
 
 import { defineOperation, uuidArray } from "@caelo-cms/query-api";
-import { ok } from "@caelo-cms/shared";
+import { MAX_CHROME_PARTS_PER_SIDE, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { jsonbParam } from "../sql-helpers.js";
@@ -55,9 +56,27 @@ import {
   storedPageIds,
   uuid,
 } from "./content_feed_shared.js";
+import { contentFeedCheckStoreOp, contentFeedRebuildStoreOp } from "./content_feed_store.js";
 
 /** A page's placements with their content counts, as the build counted them. */
 const placementsSchema = z.array(z.tuple([z.string().max(80), z.number().int().min(0)])).max(5000);
+
+/** A page's chrome parts by hash, in document order around its body (S3, #1876). */
+const chromeRefs = z
+  .object({
+    before: z.array(hash).max(MAX_CHROME_PARTS_PER_SIDE),
+    after: z.array(hash).max(MAX_CHROME_PARTS_PER_SIDE),
+  })
+  .strict();
+
+/** One chrome part's facts as the store keeps them. */
+const chromePart = z
+  .object({
+    hash,
+    output: z.record(z.string(), z.unknown()),
+    audit: z.record(z.string(), z.unknown()),
+  })
+  .strict();
 
 /** Placements as one comparable text (their order is the build's). */
 const placementsKey = (p: readonly (readonly [string, number])[]) =>
@@ -95,6 +114,12 @@ export const contentFeedStageOfferOp = defineOperation({
   output: z.object({
     /** Pages the store lacks in this form: the Stage reads their facts. */
     read: z.array(z.string()),
+    /**
+     * S3 (#1876) — per page to read or needed that the store holds, the
+     * hashes of its own facts there: a page whose own facts read the same
+     * is written without them (`store_facts`), its chrome and source only.
+     */
+    stored: z.array(z.object({ pageId: z.string(), factsHash: z.string(), auditHash: z.string() })),
     /** Plugins that have received every page under their digest and run no pass. */
     caughtUp: z.array(z.string()),
     /** Per caught-up plugin, the pages it has not received in this form. */
@@ -111,16 +136,41 @@ export const contentFeedStageOfferOp = defineOperation({
     // and those of the stopped runs it continues (`content_feed.adopt_runs`),
     // whose pages it keeps without reading them again.
     const stored = (await tx.execute(sql`
-      SELECT DISTINCT ON (x.page_id) x.page_id::text AS page_id, x.source_hash, x.placements
+      SELECT coalesce(a.page_id, s.page_id)::text AS page_id,
+             coalesce(a.source_hash, s.source_hash) AS source_hash,
+             coalesce(a.placements, s.placements) AS placements,
+             coalesce(a.facts_hash, s.facts_hash) AS facts_hash,
+             coalesce(a.audit_hash, s.audit_hash) AS audit_hash,
+             coalesce(a.chrome_before, s.chrome_before) AS chrome_before,
+             coalesce(a.chrome_after, s.chrome_after) AS chrome_after,
+             s.facts_hash AS held_facts_hash, s.audit_hash AS held_audit_hash
       FROM (
-        SELECT page_id, source_hash, placements, 0 AS ord FROM stage_page_fact_sets
+        SELECT page_id, source_hash, placements, facts_hash, audit_hash, chrome_before, chrome_after
+        FROM stage_page_sets
         WHERE run_id = ${input.runId}::uuid AND page_id = ANY(${uuidArray(pageIds)})
-        UNION ALL
-        SELECT page_id, source_hash, placements, 1 FROM stage_page_facts
+      ) a
+      FULL JOIN (
+        SELECT page_id, source_hash, placements, facts_hash, audit_hash, chrome_before, chrome_after
+        FROM stage_pages
         WHERE page_id = ANY(${uuidArray(pageIds)})
-      ) x
-      ORDER BY x.page_id, x.ord
-    `)) as unknown as { page_id: string; source_hash: string; placements: [string, number][] }[];
+      ) s ON s.page_id = a.page_id
+    `)) as unknown as {
+      page_id: string;
+      source_hash: string;
+      placements: [string, number][];
+      facts_hash: string;
+      audit_hash: string;
+      chrome_before: string[];
+      chrome_after: string[];
+      /**
+       * The store's own hashes, null where it lacks the page. Only these
+       * may name facts a row leaves out (merge of #1952 into #1883): a set
+       * taken over from a stopped run may carry facts the store does not
+       * hold, and a row that named them would commit a page without facts.
+       */
+      held_facts_hash: string | null;
+      held_audit_hash: string | null;
+    }[];
     const storedOf = new Map(stored.map((r) => [r.page_id, r] as const));
     const read = input.pages
       .filter((p) => storedOf.get(p.pageId)?.source_hash !== p.sourceHash)
@@ -140,17 +190,30 @@ export const contentFeedStageOfferOp = defineOperation({
         placementsKey(s.placements) !== placementsKey(p.placements)
       );
     });
+    // A row without facts that names the facts the store holds (S3): the
+    // commit keeps them and takes the row's placements.
     if (recounted.length > 0)
       await tx.execute(sql`
-        INSERT INTO stage_page_fact_sets (run_id, page_id, source_hash, placements)
-        SELECT ${input.runId}::uuid, x.page_id, x.source_hash, x.placements
+        INSERT INTO stage_page_sets
+          (run_id, page_id, source_hash, facts_hash, audit_hash, chrome_before, chrome_after, placements)
+        SELECT ${input.runId}::uuid, x.page_id, x.source_hash, x.facts_hash, x.audit_hash,
+               ARRAY(SELECT jsonb_array_elements_text(x.chrome_before)),
+               ARRAY(SELECT jsonb_array_elements_text(x.chrome_after)), x.placements
         FROM jsonb_to_recordset(${jsonbParam(
-          recounted.map((p) => ({
-            page_id: p.pageId,
-            source_hash: p.sourceHash,
-            placements: p.placements,
-          })),
-        )}) AS x(page_id uuid, source_hash text, placements jsonb)
+          recounted.map((p) => {
+            const s = storedOf.get(p.pageId) as (typeof stored)[number];
+            return {
+              page_id: p.pageId,
+              source_hash: p.sourceHash,
+              facts_hash: s.facts_hash,
+              audit_hash: s.audit_hash,
+              chrome_before: s.chrome_before,
+              chrome_after: s.chrome_after,
+              placements: p.placements,
+            };
+          }),
+        )}) AS x(page_id uuid, source_hash text, facts_hash text, audit_hash text,
+                 chrome_before jsonb, chrome_after jsonb, placements jsonb)
         ON CONFLICT (run_id, page_id) DO UPDATE SET placements = EXCLUDED.placements
       `);
     const states = new Map(
@@ -206,7 +269,17 @@ export const contentFeedStageOfferOp = defineOperation({
         }
       }
     }
-    return ok({ read, caughtUp: caughtUp.map((p) => p.pluginId), needs });
+    const toRead = new Set([...read, ...needs.map((n) => n.pageId)]);
+    return ok({
+      read,
+      stored: stored.flatMap((r) =>
+        toRead.has(r.page_id) && r.held_facts_hash !== null && r.held_audit_hash !== null
+          ? [{ pageId: r.page_id, factsHash: r.held_facts_hash, auditHash: r.held_audit_hash }]
+          : [],
+      ),
+      caughtUp: caughtUp.map((p) => p.pluginId),
+      needs,
+    });
   },
 });
 
@@ -225,42 +298,68 @@ export const contentFeedStoreFactsOp = defineOperation({
             .object({
               pageId: uuid,
               sourceHash: hash,
+              /** Its own output facts' hash, and the facts when the store does not hold them as they are. */
               factsHash: hash,
-              facts: z.record(z.string(), z.unknown()),
-              /** Its audit facts (the feed's `audit` detail) and their hash. */
+              facts: z.record(z.string(), z.unknown()).optional(),
+              /** Its own audit facts (the feed's `audit` detail), the same way. */
               auditHash: hash,
-              audit: z.record(z.string(), z.unknown()),
+              audit: z.record(z.string(), z.unknown()).optional(),
+              /** S3 (#1876) — its layout's parts around its body, by hash. */
+              chrome: chromeRefs,
               /** Its placements with their content counts, for a pass's module steps. */
               placements: placementsSchema,
             })
-            .strict(),
+            .strict()
+            .refine((p) => (p.facts === undefined) === (p.audit === undefined), {
+              message: "a page carries both kinds of its own facts, or neither",
+            }),
         )
         .min(1)
         .max(500),
+      /**
+       * The chrome parts these pages name that the run has not written yet;
+       * a part the store holds is skipped.
+       */
+      parts: z.array(chromePart).max(1000),
     })
     .strict(),
   output: z.object({ stored: z.number().int() }),
   handler: async (_ctx, input, tx) => {
     // Pending for the run (#1843 review, X3): the staged page store holds
     // only what a committed Stage built, which is what a full pass, an
-    // audit and the next Stage read. The commit moves these in.
+    // audit and the next Stage read. The commit names these as the store's.
+    // One statement: the parts the store does not hold, then the pages' rows.
     await tx.execute(sql`
-      INSERT INTO stage_page_fact_sets (run_id, page_id, source_hash, facts_hash, facts, audit_hash, audit_facts, placements)
-      SELECT ${input.runId}::uuid, x.page_id, x.source_hash, x.facts_hash, x.facts, x.audit_hash, x.audit_facts, x.placements
+      WITH parts AS (
+        INSERT INTO stage_chrome_part_sets (run_id, hash, output, audit)
+        SELECT ${input.runId}::uuid, x.hash, x.output, x.audit
+        FROM jsonb_to_recordset(${jsonbParam(input.parts)}) AS x(hash text, output jsonb, audit jsonb)
+        WHERE NOT EXISTS (SELECT 1 FROM stage_chrome_parts p WHERE p.hash = x.hash)
+        ON CONFLICT (run_id, hash) DO NOTHING
+      )
+      INSERT INTO stage_page_sets
+        (run_id, page_id, source_hash, facts_hash, facts, audit_hash, audit_facts, chrome_before, chrome_after, placements)
+      SELECT ${input.runId}::uuid, x.page_id, x.source_hash, x.facts_hash, x.facts, x.audit_hash, x.audit_facts,
+             ARRAY(SELECT jsonb_array_elements_text(x.chrome_before)),
+             ARRAY(SELECT jsonb_array_elements_text(x.chrome_after)), x.placements
       FROM jsonb_to_recordset(${jsonbParam(
         input.pages.map((p) => ({
           page_id: p.pageId,
           source_hash: p.sourceHash,
           facts_hash: p.factsHash,
-          facts: p.facts,
+          facts: p.facts ?? null,
           audit_hash: p.auditHash,
-          audit_facts: p.audit,
+          audit_facts: p.audit ?? null,
+          chrome_before: p.chrome.before,
+          chrome_after: p.chrome.after,
           placements: p.placements,
         })),
-      )}) AS x(page_id uuid, source_hash text, facts_hash text, facts jsonb, audit_hash text, audit_facts jsonb, placements jsonb)
+      )}) AS x(page_id uuid, source_hash text, facts_hash text, facts jsonb, audit_hash text, audit_facts jsonb,
+               chrome_before jsonb, chrome_after jsonb, placements jsonb)
       ON CONFLICT (run_id, page_id) DO UPDATE SET source_hash = EXCLUDED.source_hash,
         facts_hash = EXCLUDED.facts_hash, facts = EXCLUDED.facts, audit_hash = EXCLUDED.audit_hash,
-        audit_facts = EXCLUDED.audit_facts, placements = EXCLUDED.placements
+        audit_facts = EXCLUDED.audit_facts, chrome_before = EXCLUDED.chrome_before,
+        chrome_after = EXCLUDED.chrome_after, placements = EXCLUDED.placements
     `);
     return ok({ stored: input.pages.length });
   },
@@ -432,7 +531,7 @@ export const contentFeedStageFinishOp = defineOperation({
     // Review of #1883 — facts this run took over from a stopped run, of a
     // page it no longer builds, are not the store's to commit.
     await tx.execute(sql`
-      DELETE FROM stage_page_fact_sets
+      DELETE FROM stage_page_sets
       WHERE run_id = ${input.runId}::uuid AND NOT (page_id = ANY(${uuidArray(input.builtPageIds)}))
     `);
     await tx.execute(sql`
@@ -538,12 +637,20 @@ export const contentFeedAdoptRunsOp = defineOperation({
         ).map((r) => r.plugin_id),
       );
       const facts = (await tx.execute(sql`
-        UPDATE stage_page_fact_sets f SET run_id = ${input.runId}::uuid
+        UPDATE stage_page_sets f SET run_id = ${input.runId}::uuid
         WHERE f.run_id = ${from}::uuid AND NOT EXISTS (
-          SELECT 1 FROM stage_page_fact_sets n WHERE n.run_id = ${input.runId}::uuid AND n.page_id = f.page_id)
+          SELECT 1 FROM stage_page_sets n WHERE n.run_id = ${input.runId}::uuid AND n.page_id = f.page_id)
         RETURNING 1
       `)) as unknown as unknown[];
       adopted += facts.length;
+      // S3 (#1876) — and the chrome parts it wrote: the sets it took over
+      // name them, and the commit fails on a part its run did not write.
+      // Content-addressed, so a part this run holds already is the same.
+      await tx.execute(sql`
+        UPDATE stage_chrome_part_sets c SET run_id = ${input.runId}::uuid
+        WHERE c.run_id = ${from}::uuid AND NOT EXISTS (
+          SELECT 1 FROM stage_chrome_part_sets n WHERE n.run_id = ${input.runId}::uuid AND n.hash = c.hash)
+      `);
       await tx.execute(sql`
         UPDATE plugin_feed_delivery_pending d SET run_id = ${input.runId}::uuid
         WHERE d.run_id = ${from}::uuid AND d.plugin_id = ANY(${valid}) AND NOT EXISTS (
@@ -736,7 +843,7 @@ export const contentFeedAuditFindingsOp = defineOperation({
     // committed Stage built: a newer Stage that runs or failed meanwhile
     // keeps its facts pending, and changes nothing here.
     const store = (await tx.execute(
-      sql`SELECT page_id::text AS page_id, source_hash FROM stage_page_facts`,
+      sql`SELECT page_id::text AS page_id, source_hash FROM stage_pages`,
     )) as unknown as { page_id: string; source_hash: string }[];
     const received = (await tx.execute(sql`
       SELECT item_id::text AS item_id, source_hash FROM plugin_feed_deliveries
@@ -791,4 +898,6 @@ export const CONTENT_FEED_OPS = [
   contentFeedStoreOp,
   contentFeedStatusOp,
   contentFeedRequestPassOp,
+  contentFeedCheckStoreOp,
+  contentFeedRebuildStoreOp,
 ] as const;

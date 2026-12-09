@@ -541,7 +541,8 @@ export class OracleSite {
     }
     await this.#forgetOracleRecord();
     await this.sql(async (tx) => {
-      await tx`DELETE FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid`;
+      await tx`DELETE FROM stage_page_sets WHERE run_id = ${runId}::uuid`;
+      await tx`DELETE FROM stage_chrome_part_sets WHERE run_id = ${runId}::uuid`;
       await tx`DELETE FROM stage_run_pages WHERE run_id = ${runId}::uuid`;
       await tx`DELETE FROM deploy_runs WHERE id = ${runId}::uuid`;
     });

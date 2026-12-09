@@ -59,6 +59,7 @@ import {
   invalidateGatewaySettings,
   setGatewayAdapter,
 } from "../src/server.js";
+import { requireAttached } from "./attached.js";
 
 function required(name: string): string {
   const v = process.env[name];
@@ -332,9 +333,7 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
     systemActorId: SYSTEM.actorId,
     testPlugins: [{ definition: formsPlugin }],
   });
-  if (gatewayReport.loaded.length !== 1) {
-    throw new Error(`gateway did not attach forms: ${JSON.stringify(gatewayReport)}`);
-  }
+  requireAttached(gatewayReport, [formsPlugin.slug]);
   return { buildDir: built.buildDir, gatewayAdapter };
 }
 

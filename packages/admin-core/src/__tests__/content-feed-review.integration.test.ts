@@ -291,7 +291,7 @@ async function seedStore(titles: readonly string[]): Promise<void> {
         };
       }),
     );
-    await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${ids.length}, '{}'::jsonb)
+    await tx`INSERT INTO stage_page_store (id, filled_run_id, parts_filled_run_id, page_count, module_counts) VALUES (true, (SELECT run_id FROM stage_pages ORDER BY page_id LIMIT 1), (SELECT run_id FROM stage_pages ORDER BY page_id LIMIT 1), ${ids.length}, '{}'::jsonb)
              ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
   });
 }
@@ -321,8 +321,8 @@ async function stored(): Promise<Map<string, string[]>> {
 async function storeTitles(): Promise<Map<string, string>> {
   const rows = (await sqlSystem(
     async (tx) =>
-      tx`SELECT f.page_id::text AS page_id, s.facts->>'title' AS title FROM stage_page_facts f
-         JOIN stage_page_fact_sets s ON s.run_id = f.run_id AND s.page_id = f.page_id`,
+      tx`SELECT f.page_id::text AS page_id, s.facts->>'title' AS title FROM stage_pages f
+         JOIN stage_page_sets s ON s.run_id = f.run_id AND s.page_id = f.page_id`,
   )) as { page_id: string; title: string }[];
   return new Map(rows.map((r) => [r.page_id, r.title] as const));
 }
@@ -380,9 +380,11 @@ async function openStage(
         facts: factsOf(pageId, title, modules),
         audit,
         auditHash: hex(JSON.stringify(audit)),
+        chrome: { before: [], after: [] },
         placements: modules.map((m) => [m.moduleId, m.count] as [string, number]),
       };
     }),
+    [],
   );
   return {
     runId,
@@ -445,8 +447,8 @@ async function wipe(): Promise<void> {
       "plugin_feed_rows_pending",
       "plugin_feed_run_plugins",
       "plugin_feed_states",
-      "stage_page_fact_sets",
-      "stage_page_facts",
+      "stage_page_sets",
+      "stage_pages",
       "stage_page_store_pending",
       "stage_page_store",
     ])
@@ -668,7 +670,7 @@ describe("placement counts reach the store (#1845 review, X10)", () => {
     });
     await s.finish();
     const rows = (await sqlSystem(
-      async (tx) => tx`SELECT page_id::text AS page_id, placements FROM stage_page_facts`,
+      async (tx) => tx`SELECT page_id::text AS page_id, placements FROM stage_pages`,
     )) as { page_id: string; placements: [string, number][] }[];
     for (const r of rows) expect(r.placements).toEqual([[m, 3]]);
   });
@@ -691,8 +693,8 @@ describe("the sweep reads the store one window at a time (#1845)", () => {
       });
     // A page that left the store, a page a Stage changed after the walk.
     await sqlSystem(async (tx) => {
-      await tx`DELETE FROM stage_page_facts WHERE page_id = ${w4}::uuid`;
-      await tx`UPDATE stage_page_facts SET source_hash = ${hex("html w0 changed")} WHERE page_id = ${w0}::uuid`;
+      await tx`DELETE FROM stage_pages WHERE page_id = ${w4}::uuid`;
+      await tx`UPDATE stage_pages SET source_hash = ${hex("html w0 changed")} WHERE page_id = ${w0}::uuid`;
     });
     const first = await sweep(null);
     expect(first).toMatchObject({ owed: [w0], next: w1, removed: [] });
@@ -969,7 +971,7 @@ describe("a Stage that continues a stopped one keeps what it delivered (review o
   async function pendingOf(runId: string): Promise<{ facts: number; deliveries: number }> {
     const [row] = (await sqlSystem(
       async (tx) => tx`SELECT
-        (SELECT count(*)::int FROM stage_page_fact_sets WHERE run_id = ${runId}::uuid) AS facts,
+        (SELECT count(*)::int FROM stage_page_sets WHERE run_id = ${runId}::uuid) AS facts,
         (SELECT count(*)::int FROM plugin_feed_delivery_pending WHERE run_id = ${runId}::uuid) AS deliveries`,
     )) as { facts: number; deliveries: number }[];
     return row as { facts: number; deliveries: number };

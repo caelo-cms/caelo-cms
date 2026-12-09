@@ -230,7 +230,7 @@ async function seedStore(titles: readonly string[]): Promise<void> {
         };
       }),
     );
-    await tx`INSERT INTO stage_page_store (id, page_count, module_counts) VALUES (true, ${ids.length}, '{}'::jsonb)
+    await tx`INSERT INTO stage_page_store (id, filled_run_id, parts_filled_run_id, page_count, module_counts) VALUES (true, (SELECT run_id FROM stage_pages ORDER BY page_id LIMIT 1), (SELECT run_id FROM stage_pages ORDER BY page_id LIMIT 1), ${ids.length}, '{}'::jsonb)
              ON CONFLICT (id) DO UPDATE SET page_count = EXCLUDED.page_count, module_counts = EXCLUDED.module_counts`;
   });
 }
@@ -276,7 +276,7 @@ async function stage(
   });
   const store = await sqlSystem(
     async (tx) =>
-      (await tx`SELECT page_id::text AS id, source_hash FROM stage_page_facts`) as {
+      (await tx`SELECT page_id::text AS id, source_hash FROM stage_pages`) as {
         id: string;
         source_hash: string;
       }[],
@@ -298,9 +298,11 @@ async function stage(
         facts: factsOf(pageId, title),
         audit,
         auditHash: hex(JSON.stringify(audit)),
+        chrome: { before: [], after: [] },
         placements: [],
       };
     }),
+    [],
   );
   const finish = await localBuildPluginServices.feedStageFinish(runId, [...built], []);
   // A Stage that fails after its build: nothing of it counts.

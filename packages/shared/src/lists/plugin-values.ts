@@ -45,6 +45,10 @@ import type { ListTypeDef, NodeDef } from "./list-type.js";
 //   reference image); {@link checkPluginMedia} takes what the media table
 //   says of the ids (the plugin host reads it, `describePluginMedia`).
 //
+// - every kind: no U+0000 anywhere in the value (`nul-character`, review
+//   of #1952). No stored text holds one, and a Stage cuts its pages at
+//   marks that start with it (`page-parts.ts`).
+//
 // A refusal names the rule (`element-script`, `attribute-onerror`,
 // `url-scheme`, …), which becomes the `plugin-value-refused` render
 // failure with the field it was in.
@@ -95,9 +99,15 @@ export function isLinkScheme(scheme: string): boolean {
   return s === "caelo" || ALLOWED_SCHEMES.has(`${s}:`);
 }
 
-/** Escape text for HTML content and quoted attribute values alike. */
+/**
+ * Escape text for HTML content and quoted attribute values alike. A
+ * U+0000 becomes U+FFFD, as a browser reads it (review of #1952): a page
+ * never carries one, so plugin text can never forge the marks a Stage cuts
+ * its pages at (shared `page-parts.ts`).
+ */
 export function escapePluginText(text: string): string {
   return text
+    .replaceAll("\u0000", "\ufffd")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
@@ -243,10 +253,22 @@ export function richtextProblem(html: string): string | null {
  */
 export function checkPluginValue(field: FieldDef, value: unknown): PluginValueCheck {
   try {
+    // Review of #1952 — no page text holds U+0000 (stored content cannot):
+    // a plugin's value that does is its fault, refused and named as such,
+    // never a mark the Stage would take for its own.
+    if (holdsNul(value)) return { ok: false, rule: "nul-character" };
     return checkValue(field, value);
   } catch {
     return { ok: false, rule: "value-unreadable" };
   }
+}
+
+/** Whether any string in `value` (a link's object, a list's items) holds U+0000. */
+export function holdsNul(value: unknown, depth = 0): boolean {
+  if (typeof value === "string") return value.includes("\u0000");
+  if (depth > 8 || value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some((v) => holdsNul(v, depth + 1));
+  return Object.entries(value).some(([k, v]) => k.includes("\u0000") || holdsNul(v, depth + 1));
 }
 
 function checkValue(field: FieldDef, value: unknown): PluginValueCheck {

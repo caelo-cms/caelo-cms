@@ -59,6 +59,19 @@ declares `changeConsumer`, `pageOutputObserver` or
 part of a release ever runs without the rest). A shipped plugin is
 rebuilt with its release.
 
+**Content-feed pages come in parts (S3, #1876).** A stage-feed page's
+`output` and `audit` carry its own facts (its body, and everything of the
+page as a whole); its layout's header, breadcrumb and footer facts come
+once per call in `args.chrome`, named by `page.chrome`
+([content-feed.md](./content-feed.md) "Chrome parts"). A plugin rebuilt
+against this SDK compiles unchanged, but a handler that reads
+`pages[].output.texts` or `.links` (or the audit's lists) as the whole
+page no longer sees the chrome's. Such a handler calls
+`withWholePages(args)` first (or `wholePageFacts(page, args.chrome)` per
+page), which puts each page back as a whole-page read gives it. A
+subscription that keeps the chrome apart declares `chrome: "items"`.
+This needs #1944's plugin model: it is not cherry-picked to 0.12.x.
+
 ## 2. Tables
 
 Each table is declared once. Its `direction` decides where its rows live

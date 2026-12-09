@@ -284,7 +284,7 @@ async function plantedLeft(s: OracleSite): Promise<boolean> {
 async function feedStore(s: OracleSite): Promise<Map<string, unknown>> {
   const rows = (await s.sql(
     (tx) => tx`SELECT page_id::text AS page_id, source_hash, placements
-               FROM stage_page_facts ORDER BY page_id`,
+               FROM stage_pages ORDER BY page_id`,
   )) as { page_id: string; source_hash: string; placements: unknown }[];
   return new Map(rows.map((r) => [r.page_id, [r.source_hash, r.placements]]));
 }

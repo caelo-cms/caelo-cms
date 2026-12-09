@@ -121,6 +121,28 @@ export async function afterStageBuild(
     // Nothing of the run counts: its writes never reach an index and its
     // pages come again with the next Stage.
     await afterFailedStage(deps, sys, runId);
+    // Review of #1952 — never expected (the content feed's commit throws
+    // only on a fault of its own bookkeeping): into the bug intake, where
+    // the operator and the AI (list_bug_reports) see it, not a log line.
+    const filed = await execute(deps.registry, deps.adapter, sys, "ai_bug_reports.create", {
+      title: "A Stage's page output and search index could not be committed",
+      whatHappened:
+        `collections.finish_stage failed for Stage ${runId}: ${describeError(finished.error)}`.slice(
+          0,
+          4000,
+        ),
+      expected:
+        "A succeeded Stage commits what the content feed delivered and plans its search index; its plugins' data and findings count.",
+      suspectedTool: "deploy.trigger",
+      severity: "degraded",
+      kind: "defect",
+      source: "auto",
+    }).catch((e: unknown) => ({ ok: false as const, error: e }));
+    if (!filed.ok)
+      console.error("[collections] could not file the failed commit", {
+        runId,
+        error: filed.error,
+      });
     return `the search index of this Stage could not be planned (${describeError(finished.error)}); Stage again`;
   }
   const { pending, superseded } = finished.value as { pending: number; superseded: boolean };

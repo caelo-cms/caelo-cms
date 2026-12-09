@@ -58,6 +58,7 @@ import {
   setGatewayAdapter,
 } from "../src/server.js";
 import { registerTestLiveOrigin, TEST_LIVE_ORIGIN } from "../src/test-support.js";
+import { requireAttached } from "./attached.js";
 
 const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
 
@@ -372,8 +373,9 @@ export async function prepareShippedPluginSite(
       systemActorId: SYSTEM_ACTOR_ID,
       testPlugins: [{ definition }],
     });
-    if (report.failed.length > 0 || report.loaded.length !== 1)
+    if (report.failed.length > 0)
       throw new Error(`the gateway did not attach ${slug}: ${JSON.stringify(report)}`);
+    requireAttached(report, [slug]);
   };
 
   let client = 0;

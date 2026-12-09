@@ -47,6 +47,7 @@ import {
 import { registerTestLiveOrigin } from "../src/test-support.js";
 import { VISITOR_AI_KEY_FILE_ENV } from "../src/visitor-ai/provider.js";
 import { resetVisitorAiCacheForTests } from "../src/visitor-ai/published.js";
+import { requireAttached } from "./attached.js";
 import { publishTestIndex, removeTestIndexes } from "./test-index.js";
 
 const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
@@ -293,8 +294,10 @@ export async function prepareAssistantSite(urls: {
     systemActorId: SYSTEM_ACTOR_ID,
     testPlugins: PLUGINS.map((definition) => ({ definition })),
   });
-  if (attached.loaded.length !== PLUGINS.length)
-    throw new Error(`the gateway did not attach both plugins: ${JSON.stringify(attached)}`);
+  requireAttached(
+    attached,
+    PLUGINS.map((p) => p.slug),
+  );
 
   const assistantId = idOf("site-assistant");
   const schema = "plugin_site_assistant";

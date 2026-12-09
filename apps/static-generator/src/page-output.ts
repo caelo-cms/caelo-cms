@@ -20,6 +20,15 @@
  * the site's hosts and the sitemap's alternates for the page. The store
  * keeps both, so a full pass and a plugin activated later read them too.
  *
+ * S3 (#1876) — one parser pass reads both kinds of facts and cuts them at
+ * the composer's part marks (plugin-host `extractStagedPageFacts`): the
+ * page's own facts (its body's runs, and everything of the page as a
+ * whole) and one part per stretch of its layout's chrome (each layout
+ * placement, and the layout's own markup when it shows anything), each
+ * part keyed by the hash of its facts. The store keeps a part once however
+ * many pages show it, so a menu change writes one part and a reference per
+ * page, not every page's facts again.
+ *
  * Placement counts are counted once, before the first page: top-level
  * placements and layout chrome over the published pages the build ships.
  * A module reached only through another module's field counts on the pages
@@ -30,24 +39,29 @@ import {
   type BuildPluginServices,
   type ComposedModuleRef,
   canonicalSitePath,
-  extractPageFacts,
-  extractPageHtmlFacts,
+  type DeliveredChromePart,
+  type DeliveredPage,
+  extractStagedPageFacts,
   type FeedStageFinish,
+  type PageHtmlLink,
   pageHtmlHash,
   pageSitemapAlternates,
   type SiteHosts,
   type SitemapAlternates,
+  type StagedChromePartFacts,
+  type StagedPageFacts,
   siteHostsOf,
   sitePathOf,
 } from "@caelo-cms/plugin-host";
-import type { PageOutputFacts, PageOutputModule } from "@caelo-cms/plugin-sdk";
+import type { PageOutputFacts, PageOutputLink, PageOutputModule } from "@caelo-cms/plugin-sdk";
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import { readKey, stripContentInstances } from "@caelo-cms/shared";
+import { readKey, splitPageParts } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 
 /** One page of a chunk, as the collector reads it. */
 export interface OutputPage {
   readonly pageId: string;
+  /** As composed for the feed: its placement stamps and part marks in it. */
   readonly html: string;
   /** The page's public path (`/de/preise/`). */
   readonly path: string;
@@ -149,12 +163,17 @@ function pageOutputHash(html: string, meta: PageMeta | undefined): string {
  * decide which links are the site's own) and the sitemap's alternates for
  * the page. Codex on #1845: keyed by the HTML alone, a Stage that changed
  * only a public domain or the sitemap setting kept every page's old facts.
+ * S3 (#1876): and where its parts are cut (`PageParts.marks`, Codex on
+ * #1952): an edit that moves markup across a part's boundary without
+ * changing the HTML must read the page again, or its facts keep the old
+ * partition.
  */
 export function stagedPageHash(
   html: string,
   meta: PageMeta | undefined,
   hosts: SiteHosts,
   alternates: ReturnType<typeof pageSitemapAlternates>,
+  marks = "",
   /**
    * #1940 — the page each of its links' site paths resolves to now
    * ({@link linkTargetsOf}): the facts name it (`targetPageId`), so a path
@@ -164,7 +183,7 @@ export function stagedPageHash(
 ): string {
   const hostsKey = [...hosts].sort().join(",");
   return pageHtmlHash(
-    `${pageOutputHash(html, meta)}\u0000${hostsKey}\u0000${stableJson(alternates)}\u0000${stableJson(linkTargets)}`,
+    `${pageOutputHash(html, meta)}\u0000${hostsKey}\u0000${stableJson(alternates)}\u0000${marks}\u0000${stableJson(linkTargets)}`,
   );
 }
 
@@ -422,10 +441,21 @@ export class PageOutputCollector {
       firsts.map((p) => {
         const url = new URL(p.path, this.siteBaseUrl).toString();
         const alternates = pageSitemapAlternates({ path: p.path, url }, this.hosts, sitemap);
-        const targets = linkTargetsOf(p.html, url, this.siteOrigins, this.pageIdByPath);
+        // As it ships, but for the placement stamps: the part marks hold a
+        // token of this process, which no hash may depend on; their kinds
+        // and offsets (where the parts are cut) count.
+        const split = splitPageParts(p.html);
+        const targets = linkTargetsOf(split.html, url, this.siteOrigins, this.pageIdByPath);
         return [
           p.pageId,
-          stagedPageHash(p.html, meta.get(p.pageId), this.hosts, alternates, targets),
+          stagedPageHash(
+            split.html,
+            meta.get(p.pageId),
+            this.hosts,
+            alternates,
+            split.marks,
+            targets,
+          ),
         ] as const;
       }),
     );
@@ -449,28 +479,46 @@ export class PageOutputCollector {
     );
     const wanted = firsts.filter((p) => needed.has(p.pageId));
     if (wanted.length === 0) return;
-    const delivered = wanted.map((p) => {
-      const audit = extractPageFacts(
-        {
-          pageId: p.pageId,
-          path: p.path,
-          url: new URL(p.path, this.siteBaseUrl).toString(),
-          // As the page ships: the feed's placement stamps never reach a file.
-          html: stripContentInstances(p.html),
-        },
-        this.hosts,
+    const parts = new Map<string, DeliveredChromePart>();
+    const delivered: DeliveredPage[] = wanted.map((p) => {
+      const url = new URL(p.path, this.siteBaseUrl).toString();
+      // One parse for both kinds of facts, cut at the composer's part marks.
+      const read = extractStagedPageFacts({
+        pageId: p.pageId,
+        path: p.path,
+        url,
+        html: p.html,
+        composed: p.composed,
+        siteOrigins: this.siteOrigins,
+        hosts: this.hosts,
         sitemap,
-      );
+      });
+      const refsOf = (list: readonly StagedChromePartFacts[]): string[] =>
+        list.map((raw) => {
+          const part = this.partOf(raw);
+          parts.set(part.hash, part);
+          return part.hash;
+        });
+      const chrome = { before: refsOf(read.chrome.before), after: refsOf(read.chrome.after) };
       return {
         htmlHash: hashes.get(p.pageId) as string,
-        facts: this.factsOf(p, meta.get(p.pageId)),
-        audit,
-        auditHash: pageHtmlHash(JSON.stringify(audit)),
+        facts: this.factsOf(p, meta.get(p.pageId), read.output),
+        audit: read.audit,
+        auditHash: pageHtmlHash(JSON.stringify(read.audit)),
+        chrome,
         placements: placementsOf(p),
       };
     });
-    for (let i = 0; i < delivered.length; i += 200)
-      await this.plugins.feedStageDeliver(this.runId, delivered.slice(i, i + 200));
+    for (let i = 0; i < delivered.length; i += 200) {
+      const slice = delivered.slice(i, i + 200);
+      // Each part once per delivery, with the pages that name it.
+      const named = new Set(slice.flatMap((d) => [...d.chrome.before, ...d.chrome.after]));
+      await this.plugins.feedStageDeliver(
+        this.runId,
+        slice,
+        [...named].map((hash) => parts.get(hash) as DeliveredChromePart),
+      );
+    }
   }
 
   /** On how many pages a placement shows the same content (its instance's, else its module's). */
@@ -479,16 +527,27 @@ export class PageOutputCollector {
     return this.modules.get(moduleId)?.count ?? 0;
   }
 
-  private factsOf(page: OutputPage, meta: PageMeta | undefined): PageOutputFacts {
+  /** A link with the page this build ships at its path. */
+  private targeted(l: PageHtmlLink): PageOutputLink {
+    return { ...l, targetPageId: l.path === null ? null : (this.pageIdByPath.get(l.path) ?? null) };
+  }
+
+  /** One chrome part as the feed keeps it: its links targeted, keyed by the hash of its facts. */
+  private partOf(raw: StagedChromePartFacts): DeliveredChromePart {
+    const facts = {
+      output: { texts: raw.output.texts, links: raw.output.links.map((l) => this.targeted(l)) },
+      audit: raw.audit,
+    };
+    return { hash: pageHtmlHash(JSON.stringify(facts)), ...facts };
+  }
+
+  /** The page's own output facts: its body's texts and links, everything page-wide. */
+  private factsOf(
+    page: OutputPage,
+    meta: PageMeta | undefined,
+    html: StagedPageFacts["output"],
+  ): PageOutputFacts {
     const url = new URL(page.path, this.siteBaseUrl).toString();
-    const html = extractPageHtmlFacts({
-      pageId: page.pageId,
-      path: page.path,
-      url,
-      html: page.html,
-      composed: page.composed,
-      siteOrigins: this.siteOrigins,
-    });
     const modules: PageOutputModule[] = html.modules.map((m) => {
       const info = this.modules.get(m.moduleId);
       return {
@@ -521,10 +580,7 @@ export class PageOutputCollector {
       truncated: html.truncated,
       modules,
       texts: html.texts,
-      links: html.links.map((l) => ({
-        ...l,
-        targetPageId: l.path === null ? null : (this.pageIdByPath.get(l.path) ?? null),
-      })),
+      links: html.links.map((l) => this.targeted(l)),
     };
     return { ...body, outputHash: pageHtmlHash(JSON.stringify(body)) };
   }

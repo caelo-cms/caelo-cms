@@ -50,6 +50,7 @@ import {
   invalidateGatewaySettings,
   setGatewayAdapter,
 } from "../src/server.js";
+import { requireAttached } from "./attached.js";
 import { publishTestIndex, removeTestIndexes } from "./test-index.js";
 
 function required(name: string): string {
@@ -247,8 +248,7 @@ async function prepare(): Promise<DatabaseAdapter> {
     systemActorId: SYSTEM_ACTOR_ID,
     testPlugins: [{ definition: siteSearch }],
   });
-  if (gw.loaded.length !== 1)
-    throw new Error(`the gateway did not attach site-search: ${JSON.stringify(gw)}`);
+  requireAttached(gw, [SLUG]);
   return gatewayAdapter;
 }
 
