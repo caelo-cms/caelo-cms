@@ -109,7 +109,7 @@ jobs:
 
 
   test:
-    name: Test shard ${{ matrix.shard }}/4
+    name: Test shard ${{ matrix.shard }}/5
     needs: lockfile
     # Least-privilege GITHUB_TOKEN: read the repo + upload an artifact.
     permissions:
@@ -117,15 +117,18 @@ jobs:
     runs-on: ubuntu-latest
     # The suite runs file by file against one database (the per-file reset
     # of scripts/test-preload.ts), so one job cannot run it in parallel: it
-    # had grown to 23 min. Four jobs, each with its own Postgres, run a
-    # quarter of the files each (`coverage:check --shard`, split by the
+    # had grown to 23 min. Five jobs, each with its own Postgres, run a
+    # fifth of the files each (`coverage:check --shard`, split by the
     # files' measured run time, scripts/test-timings.json); `check` unites
-    # their coverage and gates it.
+    # their coverage and gates it. Five, not four: four balanced shards
+    # ran 829-868 s of tests on Azure runners on 2026-12-09 (17 min a job,
+    # runners differ by up to 1.2x from the mean), too close to the bound
+    # for a suite that keeps growing.
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
 
     env:
       POSTGRES_USER: caelo
@@ -242,7 +245,7 @@ jobs:
         run: bunx tsc -b
 
       - name: Test (this shard's files; raw coverage, no gate)
-        run: bun run coverage:check --shard ${{ matrix.shard }}/4
+        run: bun run coverage:check --shard ${{ matrix.shard }}/5
 
       - name: Upload this shard's coverage data
         # `if: always()`: a failing shard's data still lands for inspection;
