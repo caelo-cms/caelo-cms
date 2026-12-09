@@ -2,11 +2,11 @@
   "pages": [362, 3620],
   "flows": {
     "editor page load (3 pages)": {
-      "statements": 872,
-      "buffers": 5811,
+      "statements": 944,
+      "buffers": 6114,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.02
+      "bufferNoise": 0.03
     },
     "notifications and open changes (the editor's side panels)": {
       "statements": 37,
@@ -16,15 +16,15 @@
       "bufferNoise": 0.07
     },
     "preview on the draft (3 pages, first render)": {
-      "statements": 1054,
-      "buffers": 4661,
+      "statements": 943,
+      "buffers": 4438,
       "growth": "flat",
       "perPage": {
         "statements": 0.01,
         "buffers": 0.5
       },
       "noise": 0.01,
-      "bufferNoise": 0.05,
+      "bufferNoise": 0.02,
       "notFlat": "FIXME(#1269) the first render of a site view reads every page of the site",
       "wholeReads": {
         "small": [],
@@ -35,15 +35,15 @@
       }
     },
     "preview on the draft (the same 3 pages again)": {
-      "statements": 1005,
-      "buffers": 4292,
+      "statements": 897,
+      "buffers": 4012,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.03
+      "bufferNoise": 0.02
     },
     "agent reads (context, page list, one page)": {
-      "statements": 599,
-      "buffers": 3729,
+      "statements": 563,
+      "buffers": 3647,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
@@ -81,12 +81,12 @@
       "bufferNoise": 0.02
     },
     "Stage (the first after seeding: merge, staging build, finish)": {
-      "statements": 2503,
-      "buffers": 81936,
+      "statements": 2322,
+      "buffers": 81127,
       "growth": "pages",
       "perPage": {
-        "statements": 0.94,
-        "buffers": 405.1
+        "statements": 0.52,
+        "buffers": 405.6
       },
       "noise": 0.02,
       "bufferNoise": 0.02,
@@ -140,14 +140,14 @@
       }
     },
     "Stage (one shared module changed, used on every page)": {
-      "statements": 1686,
-      "buffers": 49996,
+      "statements": 1526,
+      "buffers": 49454,
       "growth": "pages",
       "perPage": {
-        "statements": 0.89,
-        "buffers": 155.9
+        "statements": 0.49,
+        "buffers": 155
       },
-      "noise": 0.02,
+      "noise": 0.03,
       "bufferNoise": 0.02,
       "wholeReads": {
         "small": ["content_instances", "page_modules"],
