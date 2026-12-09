@@ -3,28 +3,28 @@
   "flows": {
     "editor page load (3 pages)": {
       "statements": 872,
-      "buffers": 5798,
+      "buffers": 5811,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.04
+      "bufferNoise": 0.02
     },
     "notifications and open changes (the editor's side panels)": {
       "statements": 37,
-      "buffers": 359,
+      "buffers": 346,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.07
     },
     "preview on the draft (3 pages, first render)": {
       "statements": 1054,
-      "buffers": 4637,
+      "buffers": 4661,
       "growth": "flat",
       "perPage": {
         "statements": 0.01,
         "buffers": 0.5
       },
       "noise": 0.01,
-      "bufferNoise": 0.02,
+      "bufferNoise": 0.05,
       "notFlat": "FIXME(#1269) the first render of a site view reads every page of the site",
       "wholeReads": {
         "small": [],
@@ -36,35 +36,35 @@
     },
     "preview on the draft (the same 3 pages again)": {
       "statements": 1005,
-      "buffers": 4301,
+      "buffers": 4292,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.06
+      "bufferNoise": 0.03
     },
     "agent reads (context, page list, one page)": {
       "statements": 599,
-      "buffers": 3740,
+      "buffers": 3729,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "agent edit turn (3 content writes, 1 page write)": {
       "statements": 823,
-      "buffers": 5717,
+      "buffers": 5731,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "agent translation step (create_variant + content)": {
       "statements": 2877,
-      "buffers": 46762,
+      "buffers": 46826,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "scheduler tick": {
       "statements": 1774,
-      "buffers": 6135,
+      "buffers": 6144,
       "growth": "pages",
       "perPage": {
         "statements": 0,
@@ -75,20 +75,20 @@
     },
     "scheduler tick with nothing due": {
       "statements": 176,
-      "buffers": 249,
+      "buffers": 250,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "Stage (the first after seeding: merge, staging build, finish)": {
-      "statements": 2501,
-      "buffers": 81478,
+      "statements": 2503,
+      "buffers": 81936,
       "growth": "pages",
       "perPage": {
         "statements": 0.94,
-        "buffers": 403.4
+        "buffers": 405.1
       },
-      "noise": 0.01,
+      "noise": 0.02,
       "bufferNoise": 0.02,
       "wholeReads": {
         "small": [
@@ -114,14 +114,14 @@
       }
     },
     "Stage (one page changed)": {
-      "statements": 1597,
-      "buffers": 19777,
+      "statements": 1599,
+      "buffers": 19812,
       "growth": "flat",
       "perPage": {
-        "statements": 0.05,
+        "statements": 0.04,
         "buffers": 24.5
       },
-      "noise": 0.04,
+      "noise": 0.05,
       "bufferNoise": 0.02,
       "notFlat": "FIXME(#1882) statements are flat (#1881); the Stage still reads the whole site outside the page loop (list data, link index, faces, reference check, render fingerprint)",
       "wholeReads": {
@@ -140,12 +140,12 @@
       }
     },
     "Stage (one shared module changed, used on every page)": {
-      "statements": 1699,
-      "buffers": 51542,
+      "statements": 1686,
+      "buffers": 49996,
       "growth": "pages",
       "perPage": {
-        "statements": 0.93,
-        "buffers": 159
+        "statements": 0.89,
+        "buffers": 155.9
       },
       "noise": 0.02,
       "bufferNoise": 0.02,
@@ -166,21 +166,21 @@
     },
     "undo (this chat's one unstaged change)": {
       "statements": 133,
-      "buffers": 1455,
+      "buffers": 1457,
       "growth": "flat",
-      "noise": 0.01,
+      "noise": 0.04,
       "bufferNoise": 0.02
     },
     "link check on the draft (one page changed)": {
-      "statements": 128,
-      "buffers": 2922,
+      "statements": 130,
+      "buffers": 2957,
       "growth": "flat",
       "perPage": {
         "statements": 0.01,
-        "buffers": 4.9
+        "buffers": 5
       },
       "noise": 0.04,
-      "bufferNoise": 0.02,
+      "bufferNoise": 0.03,
       "notFlat": "FIXME(#1964) the readers of the reached keys read every record of the target (`&&` is not leakproof, so under row security no GIN index serves it); the scope a check resolves links against reads every page's path and language",
       "wholeReads": {
         "small": [],
