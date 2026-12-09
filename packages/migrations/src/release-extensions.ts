@@ -395,7 +395,7 @@ export async function readGatewayMailSettings(
     const r = found.find((f) => f.environment === environment);
     if (!r) {
       throw new Error(
-        `gateway_mail_config has no "${environment}" row: run the database migrations (cms_admin 1057 creates both)`,
+        `gateway_mail_config has no "${environment}" row: run the database migrations (cms_admin 1180 creates both)`,
       );
     }
     const address = typeof r.from_address === "string" ? r.from_address : null;

@@ -4,7 +4,7 @@
 -- the site's mail design it renders with.
 --
 -- `published_gateway_settings` gains the environment's mail settings
--- (cms_admin 1057 `gateway_mail_config`, published with the `settings`
+-- (cms_admin 1180 `gateway_mail_config`, published with the `settings`
 -- section): the sender, the SMTP server of an SMTP key, the caps, and the
 -- site address its mails link to (live: the base URL's origin, staging:
 -- the staging host). `mail_from` NULL: this gateway sends no mail. The key

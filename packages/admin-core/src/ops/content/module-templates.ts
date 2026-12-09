@@ -7,7 +7,7 @@
  * A running plugin may ship modules for the AI to copy. The copy is the
  * site's own module from then on: `modules.insert_from_plugin_template`
  * creates it through `modules.create`'s body with where it came from
- * (`modules.source_*`, migration 1051, carried by every module snapshot),
+ * (`modules.source_*`, migration 1178, carried by every module snapshot),
  * and places it through `pages.place_module` in the same transaction. A
  * newer template is offered as an update and never applied to a copy.
  *

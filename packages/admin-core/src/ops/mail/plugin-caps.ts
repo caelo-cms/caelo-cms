@@ -13,7 +13,7 @@
  *   version (immutable, like the AI cap's), for a shipped plugin its
  *   manifest, which stops the plugin until the Owner approves a changed
  *   one (#1420). A plugin with mails and no granted cap sends nothing.
- * - the **Owner's** cap (cms_admin 1060, `plugin_mail_caps`), set at
+ * - the **Owner's** cap (cms_admin 1183, `plugin_mail_caps`), set at
  *   Settings → Plugins to hold one plugin to less than its grant.
  *
  * The lower one binds ({@link bindingMailCap}). Both are read per send, so
@@ -65,7 +65,7 @@ export function bindingMailCap(caps: PluginMailCaps): BindingMailCap | null {
  * a test mail to the acting human, and not the ones recorded as
  * `not-set-up` (no transport: nothing was sent). The ledger's reservation
  * and the read below count the same rows. Index: (plugin_id, created_at),
- * cms_admin 1059.
+ * cms_admin 1182.
  */
 function countedSince24h(pluginId: SQL): SQL {
   return sql`SELECT count(*)::int FROM public_mail_deliveries d

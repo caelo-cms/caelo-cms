@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: MPL-2.0
 -- caelo:contract deletes the cms_admin_schema grant receipts and removes the capability from plugins.approved_capabilities; the previous release's host reads them to hand a format-1 plugin its private storage
 --
--- 1079 — epic #1893 part B (#1895): the `cms_admin_schema` capability is
+-- 1187 — epic #1893 part B (#1895): the `cms_admin_schema` capability is
 -- retired. A plugin's own tables are its base (manifest format 2,
 -- `tables`); no manifest can request the capability any more, and a
 -- format-1 artifact that held it is refused at load with the next step.
