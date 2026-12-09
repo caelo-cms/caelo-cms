@@ -38,6 +38,12 @@ const PFX = `t1960-${Date.now().toString(36)}`;
 const ORACLE_TARGET_ID = "00000000-0000-4000-8000-000000001881";
 
 let site: OracleSite;
+/**
+ * The CDN copy setting the test found (site_defaults outlives the test
+ * database reset): restored after, and switched off before the first Stage
+ * so the threshold proof's switch-on is a change.
+ */
+let cdnBefore: { enabled: boolean; threshold: number } | null = null;
 /** The images: `a` on two pages, `b` on one, `share` as one page's share image. */
 const media: Record<"a" | "b" | "share", string> = { a: "", b: "", share: "" };
 
@@ -88,6 +94,12 @@ beforeAll(async () => {
   resetPluginHost();
   site = await OracleSite.open(PFX);
   await site.seed();
+  const [cdn] = (await site.sql(
+    (tx) => tx`SELECT media_cdn_copy_enabled AS enabled, media_cdn_usage_threshold AS threshold
+               FROM site_defaults WHERE id = 1`,
+  )) as { enabled: boolean; threshold: number }[];
+  cdnBefore = cdn ?? null;
+  await site.run("site_defaults.set_media_cdn", { enabled: false, threshold: 5 }, ORACLE_HUMAN);
   await site.run("list_types.upsert_many", {
     listTypes: [
       {
@@ -139,6 +151,7 @@ beforeAll(async () => {
 }, 300_000);
 
 afterAll(async () => {
+  if (cdnBefore) await site.run("site_defaults.set_media_cdn", cdnBefore, ORACLE_HUMAN);
   await site.close();
 });
 
