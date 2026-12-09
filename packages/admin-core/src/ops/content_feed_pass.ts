@@ -24,10 +24,12 @@ import {
   journalHeadSql,
   journalHorizonSql,
   snapshotCoversJournal,
+  type TransactionRunner,
+  textArray,
   uuidArray,
 } from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
-import { sql } from "drizzle-orm";
+import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { releaseWaitingCollections } from "../collections/ops.js";
 import { jsonbParam } from "../sql-helpers.js";
@@ -41,6 +43,7 @@ import {
   stateFingerprint,
   stateRow,
   storedModuleCounts,
+  storeFilledSql,
   uuid,
 } from "./content_feed_shared.js";
 
@@ -129,7 +132,7 @@ export const contentFeedEnsurePassesOp = defineOperation({
       await tx.execute(sql`
         UPDATE plugin_feed_states SET pass_digest = ${p.digest}, pass_version = ${p.version},
           pass_reason = ${reason}, pass_phase = 'walk', pass_cursor = NULL, pass_done = 0,
-          pass_total = (SELECT count(*)::int FROM stage_page_facts), pass_started_at = now(),
+          pass_total = (SELECT count(*)::int FROM stage_pages), pass_started_at = now(),
           pass_updated_at = now(), pass_error = NULL, pass_requested_at = NULL, pass_inputs_hash = NULL,
           passes_asked_in_row = CASE
             WHEN ${reason} = 'request' AND passed_at IS NOT NULL AND pass_requested_at <= passed_at
@@ -209,7 +212,7 @@ export const contentFeedPassesIdleOp = defineOperation({
     const [now] = (await tx.execute(sql`
       SELECT pg_current_snapshot()::text AS at, ${journalHeadSql} AS head,
              ${journalHorizonSql} AS horizon,
-             EXISTS (SELECT 1 FROM stage_page_store WHERE id = true) AS filled
+             EXISTS (SELECT 1 FROM stage_page_store s WHERE s.id = true AND ${storeFilledSql}) AS filled
     `)) as unknown as {
       at: string;
       head: string | null;
@@ -279,7 +282,17 @@ export const contentFeedReadOp = defineOperation({
         facts: z.record(z.string(), z.unknown()),
         auditHash: z.string(),
         audit: z.record(z.string(), z.unknown()),
+        /** S3 (#1876) — its layout's parts around its body, by hash. */
+        chrome: z.object({ before: z.array(z.string()), after: z.array(z.string()) }),
         placements: z.array(z.tuple([z.string(), z.number().int()])),
+      }),
+    ),
+    /** Every chrome part the pages name, once. */
+    parts: z.array(
+      z.object({
+        hash: z.string(),
+        output: z.record(z.string(), z.unknown()),
+        audit: z.record(z.string(), z.unknown()),
       }),
     ),
     deliveries: z.array(
@@ -296,78 +309,105 @@ export const contentFeedReadOp = defineOperation({
   handler: async (_ctx, input, tx) => {
     // A store row's facts are in the facts set of the Stage it names.
     const columns = sql`f.page_id::text AS "pageId", f.source_hash AS "sourceHash", f.facts_hash AS "factsHash",
-      s.facts, f.audit_hash AS "auditHash", s.audit_facts AS audit, f.placements`;
-    const sets = sql`LEFT JOIN stage_page_fact_sets s ON s.run_id = f.run_id AND s.page_id = f.page_id`;
+      s.facts, f.audit_hash AS "auditHash", s.audit_facts AS audit, f.chrome_before, f.chrome_after, f.placements`;
+    const sets = sql`LEFT JOIN stage_page_sets s ON s.run_id = f.run_id AND s.page_id = f.page_id`;
     const after = input.after;
-    // One statement per form, so each reads the primary key in order.
-    const stored = (input.pageIds !== undefined
-      ? await tx.execute(
-          sql`SELECT ${columns} FROM stage_page_facts f ${sets} WHERE f.page_id = ANY(${uuidArray(input.pageIds)})`,
-        )
-      : after?.cursor
-        ? await tx.execute(
-            sql`SELECT ${columns} FROM stage_page_facts f ${sets} WHERE f.page_id > ${after.cursor}::uuid ORDER BY f.page_id LIMIT ${after.limit}`,
-          )
-        : await tx.execute(
-            sql`SELECT ${columns} FROM stage_page_facts f ${sets} ORDER BY f.page_id LIMIT ${after?.limit ?? 1}`,
-          )) as unknown as {
+    type Row = {
       pageId: string;
       sourceHash: string;
       factsHash: string;
       facts: Record<string, unknown> | null;
       auditHash: string;
       audit: Record<string, unknown> | null;
+      chrome_before: string[];
+      chrome_after: string[];
       placements: [string, number][];
-    }[];
+    };
+    // One statement per form, so each reads the primary key in order, and
+    // the parts the rows name in the same statement: one snapshot, so a
+    // full pass that reads while a Stage commits never sees a row whose
+    // part the commit dropped (review of #1952).
+    const rowsOf = (where: SQL) => sql`
+      WITH f AS (SELECT ${columns} FROM stage_pages f ${sets} ${where}),
+      h AS (SELECT DISTINCT unnest(f.chrome_before || f.chrome_after) AS hash FROM f),
+      p AS (
+        SELECT s.hash, s.output, s.audit FROM h
+        JOIN stage_chrome_parts c ON c.hash = h.hash
+        JOIN stage_chrome_part_sets s ON s.run_id = c.run_id AND s.hash = c.hash
+      )
+      SELECT (SELECT coalesce(jsonb_agg(f ORDER BY f."pageId"), '[]'::jsonb) FROM f) AS rows,
+             (SELECT coalesce(jsonb_agg(p), '[]'::jsonb) FROM p) AS parts`;
+    const [read] = (await tx.execute(
+      input.pageIds !== undefined
+        ? rowsOf(sql`WHERE f.page_id = ANY(${uuidArray(input.pageIds)})`)
+        : after?.cursor
+          ? rowsOf(
+              sql`WHERE f.page_id > ${after.cursor}::uuid ORDER BY f.page_id LIMIT ${after.limit}`,
+            )
+          : rowsOf(sql`ORDER BY f.page_id LIMIT ${after?.limit ?? 1}`),
+    )) as unknown as { rows: Row[] | string; parts: ChromePartRow[] | string }[];
+    const parse = <T>(v: T[] | string | undefined): T[] =>
+      typeof v === "string" ? (JSON.parse(v) as T[]) : (v ?? []);
+    const stored = parse(read?.rows);
+    const committedParts = parse(read?.parts);
     const missing = stored.find((p) => p.facts === null || p.audit === null);
     if (missing)
       throw new Error(
         `the staged page store names facts of page ${missing.pageId} that its Stage no longer holds: a bug in the store's commit (report it with bug_report)`,
       );
-    const pages = stored as {
+    type Page = {
       pageId: string;
       sourceHash: string;
       factsHash: string;
       facts: Record<string, unknown>;
       auditHash: string;
       audit: Record<string, unknown>;
+      chrome: { before: string[]; after: string[] };
       placements: [string, number][];
-    }[];
+    };
+    const pageOf = (r: Row): Page => ({
+      pageId: r.pageId,
+      sourceHash: r.sourceHash,
+      factsHash: r.factsHash,
+      facts: r.facts as Record<string, unknown>,
+      auditHash: r.auditHash,
+      audit: r.audit as Record<string, unknown>,
+      chrome: { before: r.chrome_before, after: r.chrome_after },
+      placements: r.placements,
+    });
+    const pages = stored.map(pageOf);
     if (input.runId !== undefined && input.pageIds !== undefined && input.pageIds.length > 0) {
-      // The run's own facts of these pages win; a placements-only row
-      // (its HTML unchanged, its counts moved) keeps the committed facts.
+      // The run's own facts of these pages win; a row without facts (its
+      // own facts read as the store holds them: only its chrome, source or
+      // counts moved) keeps the committed facts and takes the rest.
       const mine = (await tx.execute(sql`
         SELECT page_id::text AS "pageId", source_hash AS "sourceHash", facts_hash AS "factsHash", facts,
-               audit_hash AS "auditHash", audit_facts AS audit, placements
-        FROM stage_page_fact_sets
+               audit_hash AS "auditHash", audit_facts AS audit, chrome_before, chrome_after, placements
+        FROM stage_page_sets
         WHERE run_id = ${input.runId}::uuid AND page_id = ANY(${uuidArray(input.pageIds)})
-      `)) as unknown as (Omit<
-        (typeof pages)[number],
-        "facts" | "audit" | "factsHash" | "auditHash"
-      > & {
-        facts: Record<string, unknown> | null;
-        audit: Record<string, unknown> | null;
-        factsHash: string | null;
-        auditHash: string | null;
-      })[];
+      `)) as unknown as Row[];
       const byId = new Map(pages.map((p) => [p.pageId, p] as const));
       for (const m of mine) {
         const committed = byId.get(m.pageId);
-        if (m.facts !== null)
+        if (m.facts !== null) byId.set(m.pageId, pageOf(m));
+        else if (committed)
           byId.set(m.pageId, {
-            pageId: m.pageId,
+            ...committed,
             sourceHash: m.sourceHash,
-            factsHash: m.factsHash as string,
-            facts: m.facts,
-            auditHash: m.auditHash as string,
-            audit: m.audit as Record<string, unknown>,
+            chrome: { before: m.chrome_before, after: m.chrome_after },
             placements: m.placements,
           });
-        else if (committed) byId.set(m.pageId, { ...committed, placements: m.placements });
       }
       pages.splice(0, pages.length, ...byId.values());
     }
-    if (pages.length === 0 || input.pluginIds.length === 0) return ok({ pages, deliveries: [] });
+    const parts = await readChromeParts(
+      tx,
+      [...new Set(pages.flatMap((p) => [...p.chrome.before, ...p.chrome.after]))],
+      committedParts,
+      input.runId ?? null,
+    );
+    if (pages.length === 0 || input.pluginIds.length === 0)
+      return ok({ pages, parts, deliveries: [] });
     const deliveries = (await tx.execute(sql`
       SELECT plugin_id::text AS "pluginId", item_id::text AS "pageId", source_hash AS "sourceHash",
              item_hash AS "itemHash", received_hash AS "receivedHash", digest
@@ -382,9 +422,58 @@ export const contentFeedReadOp = defineOperation({
       receivedHash: string;
       digest: string;
     }[];
-    return ok({ pages, deliveries });
+    return ok({ pages, parts, deliveries });
   },
 });
+
+/** One chrome part as the store keeps it. */
+type ChromePartRow = {
+  hash: string;
+  output: Record<string, unknown>;
+  audit: Record<string, unknown>;
+};
+
+/**
+ * S3 (#1876) — the facts of chrome parts by hash: the store's (read with
+ * its rows, `committed`), else, for a Stage reading its own pages
+ * (`runId`), the parts it wrote. A part a page names that neither holds is
+ * a fault of the store's commit, and fails loudly.
+ */
+async function readChromeParts(
+  tx: TransactionRunner,
+  hashes: readonly string[],
+  committed: readonly ChromePartRow[],
+  runId: string | null,
+): Promise<ChromePartRow[]> {
+  if (hashes.length === 0) return [];
+  const rows = [...committed];
+  const found = new Set(rows.map((r) => r.hash));
+  const rest = hashes.filter((h) => !found.has(h));
+  if (rest.length > 0 && runId !== null) {
+    // The Stage's own rows name parts the committed rows read above did
+    // not: the store's (held, so the Stage did not write them), or its own.
+    const own = (await tx.execute(sql`
+      SELECT s.hash, s.output, s.audit
+      FROM stage_chrome_parts p JOIN stage_chrome_part_sets s ON s.run_id = p.run_id AND s.hash = p.hash
+      WHERE p.hash = ANY(${textArray(rest)})
+      UNION ALL
+      SELECT hash, output, audit FROM stage_chrome_part_sets
+      WHERE run_id = ${runId}::uuid AND hash = ANY(${textArray(rest)})
+        AND (SELECT 1 FROM stage_chrome_parts p WHERE p.hash = stage_chrome_part_sets.hash LIMIT 1) IS NULL
+    `)) as unknown as ChromePartRow[];
+    for (const r of own) {
+      if (found.has(r.hash)) continue;
+      rows.push(r);
+      found.add(r.hash);
+    }
+  }
+  const lost = hashes.find((h) => !found.has(h));
+  if (lost !== undefined)
+    throw new Error(
+      `the staged page store names chrome part ${lost}, which no Stage holds: a bug in the store's commit (report it with bug_report)`,
+    );
+  return rows;
+}
 
 /** Most pages one sweep call compares (one window of the store, by its primary key). */
 export const SWEEP_WINDOW_MAX = 2000;
@@ -455,8 +544,8 @@ export const contentFeedSweepOp = defineOperation({
     // One statement per form, so each reads the primary key in order.
     const store = (await tx.execute(
       input.after === null
-        ? sql`SELECT ${columns} FROM stage_page_facts ORDER BY page_id LIMIT ${input.window}`
-        : sql`SELECT ${columns} FROM stage_page_facts WHERE page_id > ${input.after}::uuid
+        ? sql`SELECT ${columns} FROM stage_pages ORDER BY page_id LIMIT ${input.window}`
+        : sql`SELECT ${columns} FROM stage_pages WHERE page_id > ${input.after}::uuid
               ORDER BY page_id LIMIT ${input.window}`,
     )) as unknown as { page_id: string; source_hash: string; placements?: [string, number][] }[];
     const received =
@@ -499,7 +588,7 @@ export const contentFeedSweepOp = defineOperation({
     const removed = (await tx.execute(sql`
       SELECT d.item_id::text AS item_id FROM plugin_feed_deliveries d
       WHERE d.plugin_id = ${input.pluginId}::uuid AND d.item_kind = 'page'
-        AND NOT EXISTS (SELECT 1 FROM stage_page_facts f WHERE f.page_id = d.item_id)
+        AND NOT EXISTS (SELECT 1 FROM stage_pages f WHERE f.page_id = d.item_id)
       ORDER BY d.item_id
     `)) as unknown as { item_id: string }[];
     const [meta] = (await tx.execute(
@@ -658,14 +747,16 @@ export const contentFeedStoreOp = defineOperation({
   }),
   handler: async (_ctx, _input, tx) => {
     const [row] = (await tx.execute(sql`
-      SELECT filled_run_id::text AS filled_run_id, page_count, module_counts FROM stage_page_store WHERE id = true
+      SELECT ${storeFilledSql} AS filled, page_count, module_counts FROM stage_page_store s WHERE s.id = true
     `)) as unknown as {
-      filled_run_id: string | null;
+      filled: boolean;
       page_count: number;
       module_counts: Record<string, number>;
     }[];
+    // S3 (#1876): filled by a Stage of this release's store (stage_pages),
+    // and no Stage of an earlier release committed since (storeFilledSql).
     return ok({
-      filled: row !== undefined,
+      filled: row?.filled === true,
       pageCount: row?.page_count ?? 0,
       moduleCounts: Object.entries(row?.module_counts ?? {}),
     });
@@ -708,8 +799,13 @@ export const contentFeedStatusOp = defineOperation({
       ).map((s) => [s.pluginId, s] as const),
     );
     const [store] = (await tx.execute(
-      sql`SELECT filled_run_id, page_count FROM stage_page_store WHERE id = true`,
-    )) as unknown as { filled_run_id: string | null; page_count: number }[];
+      sql`SELECT ${storeFilledSql} AS filled, page_count FROM stage_page_store s WHERE s.id = true`,
+    )) as unknown as { filled: boolean; page_count: number }[];
+    // S3 (#1876), review of #1952: until a Stage of this release filled the
+    // store (after an upgrade, a rollback's commits, a rebuild) no plugin
+    // has read what it holds, caught up or not: the audit names it instead
+    // of reading findings of an empty or older store.
+    const filled = store?.filled === true;
     return ok({
       plugins: input.plugins.map((p) => {
         const s = states.get(p.pluginId);
@@ -723,13 +819,14 @@ export const contentFeedStatusOp = defineOperation({
         return {
           pluginId: p.pluginId,
           slug: p.slug,
-          state: !passing
-            ? ("caught_up" as const)
-            : s?.passError
+          state:
+            passing && s?.passError
               ? ("failed" as const)
-              : store === undefined
+              : !filled
                 ? ("waiting_for_stage" as const)
-                : ("catching_up" as const),
+                : passing
+                  ? ("catching_up" as const)
+                  : ("caught_up" as const),
           reason:
             s?.passReason ??
             (s === undefined ? "new" : s.passRequestedAt !== null ? "request" : null),

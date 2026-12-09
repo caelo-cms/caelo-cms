@@ -53,6 +53,8 @@ const call = (
   publishedPageCount: pages.length,
   run: { lists: {}, ownTables: {} },
   more: null,
+  chrome: {},
+  chromeChanges: [],
 });
 
 describe("seo's page index on the content feed", () => {

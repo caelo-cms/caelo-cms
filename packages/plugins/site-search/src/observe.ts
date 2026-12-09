@@ -28,6 +28,7 @@ import {
   type BlockDoc,
   blockDocId,
   blockDocument,
+  chromeAnchorDocuments,
   pageDocument,
 } from "./documents.js";
 import { buildProfile, type ListEntry, profileConfigOf } from "./profile.js";
@@ -227,6 +228,10 @@ export async function observe(ctx: Ctx, args: ContentFeedArgs): Promise<ObserveR
   }
   const placement = new Map<string, number>();
   for (const p of delivered) for (const m of p.modules) placement.set(m.moduleId, m.placementCount);
+  // S3 (#1876, `chrome: "items"`): a page whose only change is its chrome
+  // comes as a reference change; its document and own links stay.
+  for (const c of args.chromeChanges)
+    for (const m of c.modules) placement.set(m.moduleId, m.placementCount);
 
   // What the index holds for these pages: a page whose document and
   // anchor texts come out the same is not written again (an edit of the
@@ -298,6 +303,41 @@ export async function observe(ctx: Ctx, args: ContentFeedArgs): Promise<ObserveR
     const digest = digestOf(doc.values);
     if (!trust || old?.values.digest !== digest || ownChanged)
       upserts.push({ ...doc, values: { ...doc.values, digest, anchors_digest: anchorsDigest } });
+  }
+  // S3 (#1876): the chrome's parts come once per call, apart from the pages
+  // that show them; their blocks' links count as each page's did.
+  const shown: { lang: string; hashes: readonly string[]; modules: PageOutputFacts["modules"] }[] =
+    [
+      ...args.pages.map((p) => ({
+        lang: p.output?.lang ?? "",
+        hashes: [...(p.chrome?.before ?? []), ...(p.chrome?.after ?? [])],
+        modules: p.output?.modules ?? [],
+      })),
+      ...args.chromeChanges.map((c) => ({
+        lang: c.lang,
+        hashes: [...c.chrome.before, ...c.chrome.after],
+        modules: c.modules,
+      })),
+    ];
+  for (const s of shown) {
+    for (const m of s.modules)
+      if (m.zone === "layout" && !chrome.has(m.moduleId)) chrome.set(m.moduleId, []);
+    for (const hash of s.hashes) {
+      const part = args.chrome[hash];
+      if (!part?.output)
+        throw new Error(
+          `site-search: chrome part ${hash} came without its output facts (a host fault, report it with bug_report)`,
+        );
+      for (const d of chromeAnchorDocuments(part.output.links, s.lang || "und", {
+        chromeLinks: counting.chromeLinks,
+        placementOf: (id) => placement.get(id) ?? 1,
+      })) {
+        const moduleId = d.values.source.slice(2);
+        const list = chrome.get(moduleId) ?? [];
+        if (!list.some((x) => x.id === d.id)) list.push(d);
+        chrome.set(moduleId, list);
+      }
+    }
   }
   // A navigation block's links: replaced only when they differ from what
   // the index holds (its state document's digest, #1666).

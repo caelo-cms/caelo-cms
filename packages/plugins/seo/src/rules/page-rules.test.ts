@@ -328,6 +328,8 @@ describe("through the content feed", () => {
       publishedPageCount: 1,
       run: { lists: {}, listsByRole: {}, ownTables: {} },
       more: null,
+      chrome: {},
+      chromeChanges: [],
     } satisfies ContentFeedArgs);
     expect(rules(answer.findings ?? [])).toEqual(["h1-count"]);
     for (const f of answer.findings ?? []) {

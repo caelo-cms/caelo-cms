@@ -395,7 +395,8 @@ function escapedFor(part: Extract<SegmentedPart, { kind: "segment" }>, text: str
   if (t === part.text.trim()) return part.source;
   // In element content only `&` and `<` start markup: the stored value
   // stays as written otherwise (#1821 review: no `&#39;` in a page's text).
-  if (part.place === "text") return t.replaceAll("&", "&amp;").replaceAll("<", "&lt;");
+  if (part.place === "text")
+    return t.replaceAll("\u0000", "\ufffd").replaceAll("&", "&amp;").replaceAll("<", "&lt;");
   if (part.place.quote !== "") return escapePluginText(t);
   return escapeUnquotedPluginText(t);
 }

@@ -40,6 +40,8 @@
 import {
   type ContentFeedAnswer,
   type ContentFeedArgs,
+  type ContentFeedChromePart,
+  type ContentFeedChromeRefs,
   type ContentFeedDraftArgs,
   type ContentFeedDraftItem,
   type ContentFeedPage,
@@ -419,10 +421,28 @@ function inTime(clock: Clock): void {
 }
 
 /**
- * One full pass of a stage-feed subscription over `model`, or (`stage`) an
- * ordinary Stage of the model's first chunk after a pass: the pages came
- * again although nothing they are judged by changed. Returns whether an
- * answer asked for a full pass.
+ * How a measured stage-feed round calls: a full pass over every page
+ * (`pass`), an ordinary Stage of the model's first chunk after a pass
+ * (`stage`: the pages came again although nothing they are judged by
+ * changed), or (`chrome`, review of #1952) a Stage after an edit of the
+ * footer's menu, which changes every page's chrome and nothing else: a
+ * subscription with `chrome: "items"` gets every page as a chrome change.
+ */
+type StageRound = "pass" | "stage" | "chrome";
+
+/** Whether a subscription receives a page whose only change is its chrome as a chrome change. */
+function takesChromeChanges(sub: ContentFeedSubscription): boolean {
+  const details = sub.details ?? [];
+  return (
+    sub.feed === "stage" &&
+    sub.chrome === "items" &&
+    (details.includes("output") || details.includes("audit"))
+  );
+}
+
+/**
+ * One round of a stage-feed subscription over `model` ({@link StageRound}).
+ * Returns whether an answer asked for a full pass.
  */
 async function stagePass(
   manifest: PluginManifest,
@@ -433,15 +453,21 @@ async function stagePass(
   model: SiteModel,
   meter: StorageMeter,
   clock: Clock,
-  stage = false,
+  round: StageRound = "pass",
 ): Promise<boolean> {
+  const stage = round !== "pass";
   const details = new Set(sub.details ?? []);
+  const withFacts = details.has("output") || details.has("audit");
+  /** A page's chrome as this round shows it: the edited footer in a chrome round. */
+  const refsOf = (p: SiteModel["pages"][number]): ContentFeedChromeRefs =>
+    round === "chrome" ? { before: p.chrome.before, after: [model.changedFooter.hash] } : p.chrome;
   const pageOf = (i: number): ContentFeedPage => {
     const p = model.pages[i] as SiteModel["pages"][number];
     return {
       pageId: p.pageId,
       ...(details.has("output") ? { output: p.output } : {}),
       ...(details.has("audit") ? { audit: p.audit } : {}),
+      ...(withFacts ? { chrome: refsOf(p) } : {}),
       ...(details.has("settings")
         ? { settings: { page: null, modules: {}, contentInstances: {} } }
         : {}),
@@ -450,15 +476,45 @@ async function stagePass(
   };
   const handler = `${operation} (${sub.name})`;
   const inputs = runInputs(manifest, store, model, "stage");
-  const total = stage ? Math.min(FEED_CALL_PAGES, model.pages.length) : model.pages.length;
+  const total =
+    round === "stage" ? Math.min(FEED_CALL_PAGES, model.pages.length) : model.pages.length;
+  const parts = { ...model.chrome, [model.changedFooter.hash]: model.changedFooter };
+  /** The parts the call's pages and changes name, with the details subscribed (as the host sends them). */
+  const chromeOf = (refs: readonly ContentFeedChromeRefs[]): ContentFeedArgs["chrome"] => {
+    if (!withFacts) return {};
+    const out: Record<string, ContentFeedChromePart> = {};
+    for (const r of refs)
+      for (const hash of [...r.before, ...r.after]) {
+        const part = parts[hash] as Required<ContentFeedChromePart>;
+        out[hash] = {
+          hash,
+          ...(details.has("output") ? { output: part.output } : {}),
+          ...(details.has("audit") ? { audit: part.audit } : {}),
+        };
+      }
+    return out;
+  };
   let askedForPass = false;
   const call = async (
     pages: ContentFeedPage[],
     done: number,
     final: boolean,
     more: ContentFeedArgs["more"],
+    changes: readonly number[] = [],
   ) => {
     inTime(clock);
+    const chromeChanges = changes.map((i) => {
+      const p = model.pages[i] as SiteModel["pages"][number];
+      return {
+        pageId: p.pageId,
+        lang: p.output.lang,
+        chrome: refsOf(p),
+        modules: p.output.modules.filter((m) => m.zone === "layout"),
+        ...(details.has("settings")
+          ? { settings: { page: null, modules: {}, contentInstances: {} } }
+          : {}),
+      };
+    });
     const args: ContentFeedArgs = {
       feed: "stage",
       subscription: sub.name,
@@ -474,17 +530,24 @@ async function stagePass(
       publishedPageCount: total,
       run: inputs,
       more,
+      // S3 (#1876): the parts the call's pages name, with the details subscribed.
+      chrome: chromeOf([
+        ...[...pages, ...(more?.pages ?? [])].flatMap((p) => (p.chrome ? [p.chrome] : [])),
+        ...chromeChanges.map((c) => c.chrome),
+      ]),
+      chromeChanges,
     };
     const answer = await run(operation, feedContext(manifest, store, meter, "stage"), args);
     askedForPass ||= asksForPass(answer);
     return answer;
   };
   for (let i = 0; i < total; i += FEED_CALL_PAGES) {
-    const pages = Array.from({ length: Math.min(FEED_CALL_PAGES, total - i) }, (_, j) =>
-      pageOf(i + j),
-    );
+    const chunk = Array.from({ length: Math.min(FEED_CALL_PAGES, total - i) }, (_, j) => i + j);
+    // A chrome round's pages come as chrome changes, without their own facts.
+    const pages = round === "chrome" ? [] : chunk.map(pageOf);
+    const changes = round === "chrome" ? chunk : [];
     const needs = stageNeeds(
-      applyAnswer(store, await call(pages, i, false, null), handler),
+      applyAnswer(store, await call(pages, i, false, null, changes), handler),
       handler,
     );
     if (needs) {
@@ -496,7 +559,7 @@ async function stagePass(
         }),
         ownRows: neededOwnRows(store, needs),
       };
-      if (applyAnswer(store, await call(pages, i, false, more), handler))
+      if (applyAnswer(store, await call(pages, i, false, more, changes), handler))
         throw new FeedRuleBroken(
           `${handler} asked for more again in the call that answered what it asked for`,
         );
@@ -631,7 +694,10 @@ async function draftPass(
 /**
  * Measure one subscription on one site: a warm-up pass, then the measured
  * one, then an ordinary Stage (or change batch) of one chunk with nothing
- * else changed, which must not ask for every page again.
+ * else changed, which must not ask for every page again. A subscription
+ * that takes chrome changes (`chrome: "items"`) is measured on a Stage
+ * after a menu edit too, every page a chrome change (review of #1952),
+ * counted with the measured pass.
  */
 async function sample(
   manifest: PluginManifest,
@@ -643,21 +709,15 @@ async function sample(
   const operation = manifest.contentFeed?.operation as string;
   const model = siteModel(pages);
   const store = new MemoryStore();
-  const pass = sub.feed === "stage" ? stagePass : draftPass;
-  await pass(manifest, sub, run, operation, store, model, newMeter(), clock);
+  const pass = (meter: StorageMeter, round: StageRound) =>
+    sub.feed === "stage"
+      ? stagePass(manifest, sub, run, operation, store, model, meter, clock, round)
+      : draftPass(manifest, sub, run, operation, store, model, meter, clock, round === "stage");
+  await pass(newMeter(), "pass");
   const meter = newMeter();
-  await pass(manifest, sub, run, operation, store, model, meter, clock);
-  const asksForPass = await pass(
-    manifest,
-    sub,
-    run,
-    operation,
-    store,
-    model,
-    newMeter(),
-    clock,
-    true,
-  );
+  await pass(meter, "pass");
+  const chromeAsks = takesChromeChanges(sub) ? await pass(meter, "chrome") : false;
+  const asksForPass = (await pass(newMeter(), "stage")) || chromeAsks;
   return { pages, calls: meter.calls, rows: meter.rows, largest: meter.largest, asksForPass };
 }
 

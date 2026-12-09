@@ -519,7 +519,10 @@ function pluginOverlayValue(
     : checkPluginValue(field, value);
   const origin = { plugin: owner, point: "list-resolve", address, type: field.type };
   if (checked.ok) return pluginValue(origin, checked.value);
-  const onSource = translationOnSource(field, source, value);
+  // A value holding U+0000 is refused whole (review of #1952): no rebuild
+  // on the source's markup carries it into the page.
+  const onSource =
+    checked.rule === "nul-character" ? null : translationOnSource(field, source, value);
   return onSource !== null
     ? pluginValue({ ...origin, markup: "source" }, onSource)
     : refusedPluginValue(pluginValueRefusedMarker(owner, "list-resolve", address, checked.rule));

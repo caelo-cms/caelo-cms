@@ -176,6 +176,8 @@ describe("seo content-feed handler", () => {
     publishedPageCount: 1,
     run: { lists: {}, listsByRole: {}, ownTables: {} },
     more: null,
+    chrome: {},
+    chromeChanges: [],
     ...over,
   });
 

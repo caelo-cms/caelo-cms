@@ -75,6 +75,8 @@ async function observeOp(ctx: unknown, a: StageCall): Promise<ContentFeedAnswer>
     publishedPageCount: a.publishedPageCount,
     run: { lists: {}, ownTables: {} },
     more: null,
+    chrome: {},
+    chromeChanges: [],
   };
   const answer = (await (plugin.operations.observe as (c: unknown, x: unknown) => Promise<unknown>)(
     ctx,
@@ -383,11 +385,14 @@ describe("what counts (rules)", () => {
         .weighting,
     ).toBe("full");
   });
-  it("chrome text counts only on its home page; templates always; explicit modes win", () => {
+  it("chrome text never counts (S3, #1876); templates always; explicit modes win", () => {
     expect(w(mod({ zone: "layout", placementCount: 3 }))).toBe("none");
+    // The layout's chrome comes apart from the page: neither a home page
+    // nor an explicit mode makes its text a page's.
     expect(w(mod({ zone: "layout" }), "contact", { mode: "auto", homePage: "contact" })).toBe(
-      "full",
+      "none",
     );
+    expect(w(mod({ zone: "layout" }), "p", { mode: "full", homePage: null })).toBe("none");
     expect(w(mod({ zone: "template", placementCount: 5000 }))).toBe("full");
     expect(w(mod({ placementCount: 300 }), "p", { mode: "full", homePage: null })).toBe("full");
     expect(

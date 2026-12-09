@@ -182,8 +182,47 @@ export const MAX_PAGE_TEXT_CHARS = 200_000;
 /** Links one page's facts carry at most. */
 export const MAX_PAGE_LINKS = 2_000;
 
-/** Reads the facts of one page's final HTML. */
-export function extractPageHtmlFacts(input: PageHtmlInput): PageHtmlFacts {
+/**
+ * Where the parser stands: htmlparser2's `startIndex` (the current tag's
+ * first character) and `endIndex` (a text run's last character). One
+ * parser may drive several sinks (staged-page-facts.ts), each reading the
+ * same cursor.
+ */
+export interface ParseCursor {
+  readonly startIndex: number;
+  readonly endIndex: number;
+}
+
+/** The parser callbacks a sink takes, in document order. */
+export interface ParseSink {
+  onopentag(name: string, attrs: Record<string, string>): void;
+  ontext(raw: string): void;
+  onclosetag(name: string): void;
+}
+
+/**
+ * Where each entry of a page's text and link lists was taken: the parser
+ * offset at the moment it was added (a text run's end, an attribute's
+ * element, a link's close tag). Ascending in list order, so a list cut at
+ * offsets stays in document order (staged-page-facts.ts).
+ */
+export interface FactOffsets {
+  readonly texts: readonly number[];
+  readonly links: readonly number[];
+}
+
+/**
+ * The output-facts reader as a sink of one parser pass over `input.html`
+ * ({@link extractPageHtmlFacts} drives it alone; the content feed drives it
+ * beside the audit facts' reader, one parse for both).
+ */
+export function pageHtmlFactsSink(
+  input: PageHtmlInput,
+  cursor: () => ParseCursor,
+): ParseSink & {
+  facts(): Omit<PageHtmlFacts, "outputHash">;
+  offsets(): FactOffsets;
+} {
   // Keyed by placement: one design placed twice with two content instances
   // is two blocks, each with its own settings.
   const zoneOf = new Map<string, PageOutputZone>();
@@ -214,19 +253,32 @@ export function extractPageHtmlFacts(input: PageHtmlInput): PageHtmlFacts {
   let inTitle = false;
   let titleText = "";
   const texts: PageHtmlText[] = [];
+  const textAt: number[] = [];
   const links: PageHtmlLink[] = [];
+  const linkAt: number[] = [];
   const stack: Scope[] = [];
-  const open: { href: string; label: string | null; scope: Scope; text: string; depth: number }[] =
-    [];
+  const open: {
+    href: string;
+    label: string | null;
+    scope: Scope;
+    text: string;
+    depth: number;
+    /** Where its open tag starts: a link belongs to the part it opens in. */
+    at: number;
+  }[] = [];
   const top = (): Scope => stack[stack.length - 1] ?? ROOT;
   const regionAt = sourceRegionLookup(input.html);
   let textChars = 0;
-  /** `region`: the one at a text node's own offset, or an attribute's element's. */
+  /**
+   * `region`: the one at a text node's own offset, or an attribute's
+   * element's; `at`: the offset the run is taken at.
+   */
   const addText = (
     raw: string,
     scope: Scope,
     source: string,
     region: SourceRegion | null,
+    at: number,
   ): void => {
     const text = collapse(raw);
     if (text === "" || !/\p{L}|\p{N}/u.test(text)) return;
@@ -250,132 +302,156 @@ export function extractPageHtmlFacts(input: PageHtmlInput): PageHtmlFacts {
       inForm: scope.inForm,
       inLink: open.length > 0,
     });
+    textAt.push(at);
   };
-  const parser: Parser = new Parser(
-    {
-      onopentag(name, attrs) {
-        const parent = top();
-        const moduleId = attrs["data-caelo-module-id"];
-        // A module root names its placement's content instance when the
-        // generator stamped it; a nested module has none of its own.
-        const instance =
-          moduleId !== undefined
-            ? (attrs[CONTENT_INSTANCE_ATTRIBUTE] ?? onlyInstanceOf(moduleId))
-            : parent.contentInstanceId;
-        const translate = attrs.translate?.toLowerCase();
-        const level = headingLevel(name);
-        const key = moduleId !== undefined ? placementKey(moduleId, instance) : null;
-        const zone =
-          moduleId !== undefined
-            ? (zoneOf.get(key as string) ?? zoneOf.get(moduleId) ?? parent.zone ?? "page")
-            : parent.zone;
-        if (moduleId !== undefined && !modules.has(key as string))
-          modules.set(key as string, {
-            moduleId,
-            zone: zone ?? "page",
-            contentInstanceId: instance,
-          });
-        const scope: Scope = {
-          tag: name,
-          moduleId: moduleId ?? parent.moduleId,
+  return {
+    onopentag(name, attrs) {
+      const at = cursor().startIndex;
+      const parent = top();
+      const moduleId = attrs["data-caelo-module-id"];
+      // A module root names its placement's content instance when the
+      // generator stamped it; a nested module has none of its own.
+      const instance =
+        moduleId !== undefined
+          ? (attrs[CONTENT_INSTANCE_ATTRIBUTE] ?? onlyInstanceOf(moduleId))
+          : parent.contentInstanceId;
+      const translate = attrs.translate?.toLowerCase();
+      const level = headingLevel(name);
+      const key = moduleId !== undefined ? placementKey(moduleId, instance) : null;
+      const zone =
+        moduleId !== undefined
+          ? (zoneOf.get(key as string) ?? zoneOf.get(moduleId) ?? parent.zone ?? "page")
+          : parent.zone;
+      if (moduleId !== undefined && !modules.has(key as string))
+        modules.set(key as string, {
+          moduleId,
+          zone: zone ?? "page",
           contentInstanceId: instance,
-          zone,
-          listItem:
-            attrs["data-caelo-list-item"] ?? (moduleId === undefined ? parent.listItem : null),
-          region: regionAt(parser.startIndex),
-          invisible: parent.invisible || INVISIBLE.has(name),
-          literal: parent.literal || LITERAL.has(name),
-          noTranslate: translate === "no" || (translate !== "yes" && parent.noTranslate),
-          heading: level ?? parent.heading,
-          inForm: parent.inForm || name === "form",
-        };
-        stack.push(scope);
-        if (attrs["data-caelo-deferred"] !== undefined) hasDeferredContent = true;
-        if (name === "html" && attrs.lang !== undefined) lang = attrs.lang;
-        if (name === "title" && stack.some((s) => s.tag === "head")) {
-          inTitle = true;
-          titleText = "";
+        });
+      const scope: Scope = {
+        tag: name,
+        moduleId: moduleId ?? parent.moduleId,
+        contentInstanceId: instance,
+        zone,
+        listItem:
+          attrs["data-caelo-list-item"] ?? (moduleId === undefined ? parent.listItem : null),
+        region: regionAt(at),
+        invisible: parent.invisible || INVISIBLE.has(name),
+        literal: parent.literal || LITERAL.has(name),
+        noTranslate: translate === "no" || (translate !== "yes" && parent.noTranslate),
+        heading: level ?? parent.heading,
+        inForm: parent.inForm || name === "form",
+      };
+      stack.push(scope);
+      if (attrs["data-caelo-deferred"] !== undefined) hasDeferredContent = true;
+      if (name === "html" && attrs.lang !== undefined) lang = attrs.lang;
+      if (name === "title" && stack.some((s) => s.tag === "head")) {
+        inTitle = true;
+        titleText = "";
+      }
+      if (name === "meta") {
+        const key = (attrs.name ?? attrs.property ?? "").toLowerCase();
+        if (attrs.content !== undefined) {
+          if (key === "description") metaDescription = attrs.content;
+          else if (key === "robots") robots = attrs.content.toLowerCase();
         }
-        if (name === "meta") {
-          const key = (attrs.name ?? attrs.property ?? "").toLowerCase();
-          if (attrs.content !== undefined) {
-            if (key === "description") metaDescription = attrs.content;
-            else if (key === "robots") robots = attrs.content.toLowerCase();
-          }
-        }
-        if (scope.invisible) return;
-        if (
-          attrs.id !== undefined &&
-          attrs.id !== "" &&
-          (level !== null || name === "section" || name === "article")
-        )
-          anchor = attrs.id;
-        for (const attr of VISIBLE_ATTRS) {
-          const v = attrs[attr];
-          if (v !== undefined) addText(v, scope, attr, scope.region);
-        }
-        if (
-          name === "input" &&
-          BUTTON_INPUTS.has((attrs.type ?? "").toLowerCase()) &&
-          attrs.value !== undefined
-        )
-          addText(attrs.value, scope, "value", scope.region);
-        if (name === "a" && attrs.href !== undefined) {
-          open.push({
-            href: attrs.href,
-            label: attrs["aria-label"] ?? attrs.title ?? null,
-            scope,
-            text: "",
-            depth: stack.length,
-          });
-        }
-      },
-      ontext(raw) {
-        if (inTitle) titleText += raw;
-        const scope = top();
-        if (scope.invisible) return;
-        for (const l of open) l.text += raw;
-        addText(raw, scope, "text", regionAt(parser.endIndex));
-      },
-      onclosetag(name) {
-        if (name === "title" && inTitle) {
-          inTitle = false;
-          if (title === null) title = collapse(titleText);
-        }
-        const last = open[open.length - 1];
-        if (name === "a" && last && last.depth === stack.length) {
-          open.pop();
-          links.push({
-            href: last.href,
-            path: sitePathOf(last.href, input.url, input.siteOrigins),
-            text: collapse(last.text) || collapse(last.label ?? ""),
-            moduleId: last.scope.moduleId,
-            contentInstanceId: last.scope.contentInstanceId,
-            zone: last.scope.zone,
-            pluginSlug: last.scope.region?.slug ?? null,
-            pluginSource: last.scope.region?.source ?? null,
-          });
-        }
-        stack.pop();
-      },
+      }
+      if (scope.invisible) return;
+      if (
+        attrs.id !== undefined &&
+        attrs.id !== "" &&
+        (level !== null || name === "section" || name === "article")
+      )
+        anchor = attrs.id;
+      for (const attr of VISIBLE_ATTRS) {
+        const v = attrs[attr];
+        if (v !== undefined) addText(v, scope, attr, scope.region, at);
+      }
+      if (
+        name === "input" &&
+        BUTTON_INPUTS.has((attrs.type ?? "").toLowerCase()) &&
+        attrs.value !== undefined
+      )
+        addText(attrs.value, scope, "value", scope.region, at);
+      if (name === "a" && attrs.href !== undefined) {
+        open.push({
+          href: attrs.href,
+          label: attrs["aria-label"] ?? attrs.title ?? null,
+          scope,
+          text: "",
+          depth: stack.length,
+          at,
+        });
+      }
     },
-    { decodeEntities: true, lowerCaseTags: true, lowerCaseAttributeNames: true },
-  );
+    ontext(raw) {
+      if (inTitle) titleText += raw;
+      const scope = top();
+      if (scope.invisible) return;
+      for (const l of open) l.text += raw;
+      const at = cursor().endIndex;
+      addText(raw, scope, "text", regionAt(at), at);
+    },
+    onclosetag(name) {
+      if (name === "title" && inTitle) {
+        inTitle = false;
+        if (title === null) title = collapse(titleText);
+      }
+      const last = open[open.length - 1];
+      if (name === "a" && last && last.depth === stack.length) {
+        open.pop();
+        links.push({
+          href: last.href,
+          path: sitePathOf(last.href, input.url, input.siteOrigins),
+          text: collapse(last.text) || collapse(last.label ?? ""),
+          moduleId: last.scope.moduleId,
+          contentInstanceId: last.scope.contentInstanceId,
+          zone: last.scope.zone,
+          pluginSlug: last.scope.region?.slug ?? null,
+          pluginSource: last.scope.region?.source ?? null,
+        });
+        // At its open tag (review of #1952, N4): a link the parser closes
+        // past the body's end, implied by a later close tag, stays the body's.
+        linkAt.push(last.at);
+      }
+      stack.pop();
+    },
+    facts() {
+      return {
+        pageId: input.pageId,
+        path: input.path,
+        lang,
+        title,
+        metaDescription,
+        robots,
+        modules: [...modules.values()],
+        texts,
+        links: links.slice(0, MAX_PAGE_LINKS),
+        hasDeferredContent,
+        truncated: truncated || links.length > MAX_PAGE_LINKS,
+      };
+    },
+    offsets() {
+      return { texts: textAt, links: linkAt.slice(0, MAX_PAGE_LINKS) };
+    },
+  };
+}
+
+/** The parser options every page-fact reader parses with. */
+export const PAGE_PARSE_OPTIONS = {
+  decodeEntities: true,
+  lowerCaseTags: true,
+  lowerCaseAttributeNames: true,
+} as const;
+
+/** Reads the facts of one page's final HTML. */
+export function extractPageHtmlFacts(input: PageHtmlInput): PageHtmlFacts {
+  let parser: Parser | null = null;
+  const sink = pageHtmlFactsSink(input, () => parser as Parser);
+  parser = new Parser(sink, PAGE_PARSE_OPTIONS);
   parser.write(input.html);
   parser.end();
-  const facts = {
-    pageId: input.pageId,
-    path: input.path,
-    lang,
-    title,
-    metaDescription,
-    robots,
-    modules: [...modules.values()],
-    texts,
-    links: links.slice(0, MAX_PAGE_LINKS),
-    hasDeferredContent,
-    truncated: truncated || links.length > MAX_PAGE_LINKS,
-  };
+  const facts = sink.facts();
   return { ...facts, outputHash: createHash("sha256").update(JSON.stringify(facts)).digest("hex") };
 }
 
