@@ -193,7 +193,10 @@ export async function renderReadChangeKeys(
     const keyColumns = new Set(t.keys.map((k) => k.column));
     // The oracle's negative control: one kind's mapping switched off.
     const mapped = t.keys.filter((k) => k.kind !== mappingOffForTest);
-    const read = t.columns === null ? null : new Set([...t.columns, ...keyColumns]);
+    // The columns a point sees (renderVisibleColumns): its declared ones, its
+    // key columns and the host's id and created_at, which every point sees.
+    const read =
+      t.columns === null ? null : new Set([...t.columns, ...keyColumns, "id", "created_at"]);
     const known: string[] = [];
     for (const c of list) {
       if (c.op === "truncate") {

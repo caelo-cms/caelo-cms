@@ -524,6 +524,10 @@ describe("#1880 — a declared render point", () => {
     );
     // A column no point reads: nothing.
     expect(await keys({ op: "update", changedColumns: ["note"] })).toEqual([]);
+    // created_at, which every point sees though `columns` does not name it: the row's keys.
+    expect(await keys({ op: "update", changedColumns: ["created_at"] })).toContain(
+      readKey.pluginRow(pid, "versions", "group_id", GROUP),
+    );
     // A row whose key is null: the readers of that null (a read noted `=null`).
     const [ungrouped] = await asPlugin(
       (tx) => tx`INSERT INTO ${tx(SCHEMA)}.versions (page_id, group_id, lang, note)
