@@ -24,7 +24,11 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { declaredSourceChangeKeys, renderReadChangeKeys } from "@caelo-cms/plugin-host";
+import {
+  declaredSourceChangeKeys,
+  renderReadChangeKeys,
+  withoutRenderReadMappingOff,
+} from "@caelo-cms/plugin-host";
 import {
   beginConsumerRebuild,
   claimConsumer,
@@ -166,6 +170,7 @@ export async function drainStageChanges(
       // #1880 — and a changed row of a table a render point declares it
       // reads reaches the pages that read it, by the key it holds.
       for (const k of await renderReadChangeKeys(tx, pluginChanges)) keys.add(k);
+      withoutRenderReadMappingOff(keys);
       await noteKeys(tx, targetId, [...keys]);
       if (!(await commitChangesIfCurrent(tx, name, batch.token, { holder }))) {
         throw new Error(

@@ -20,7 +20,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { registerAdminOps } from "@caelo-cms/admin-core";
 import { definePlugin, renderRowsQuery } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { pluginTableKey, readKey } from "@caelo-cms/shared";
+import { PRECISE_RENDER_READS, pluginTableKey, readKey } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import {
   bootstrap,
@@ -34,6 +34,7 @@ import {
   renderOwnRowsFor,
   renderReadChangeKeys,
   resetPluginHost,
+  stampedImportRenderKeys,
 } from "./index.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
@@ -51,8 +52,16 @@ let infra: PluginHostInfra;
 /** The fixture's pages: two of one group, one in none. */
 const page = { a: "", b: "", c: "" };
 /** What the probe's head operation does this time. */
-let mode: "good" | "undeclared-table" | "uncovered-rows" | "undeclared-core" | "core-outside" =
-  "good";
+let mode:
+  | "good"
+  | "undeclared-table"
+  | "uncovered-rows"
+  | "undeclared-core"
+  | "core-outside"
+  | "hidden-column"
+  | "caught-refusal" = "good";
+/** The columns of the `versions` rows the last call was handed. */
+let handedColumns: string[] = [];
 
 const probe = definePlugin({
   slug: SLUG,
@@ -109,6 +118,17 @@ const probe = definePlugin({
       if (mode === "undeclared-core") await cms.call("modules.list", {});
       if (mode === "core-outside")
         await cms.call("pages.list_statuses", { pageIds: [page.c, page.a] });
+      if (mode === "hidden-column")
+        await q.list("versions", { anyOf: { page_id: pageIds }, note: "" });
+      // A refusal the plugin swallows still fails the call.
+      if (mode === "caught-refusal") await cms.call("modules.list", {}).catch(() => null);
+      handedColumns = [
+        ...new Set(
+          (
+            (args as { ownRows?: { versions?: Record<string, unknown>[] } }).ownRows?.versions ?? []
+          ).flatMap((r) => Object.keys(r)),
+        ),
+      ].sort();
       const mine = (await q.list("versions", { anyOf: { page_id: pageIds } })) as {
         page_id: string;
         group_id: string;
@@ -261,6 +281,9 @@ describe("#1880 — a declared render point", () => {
     expect(keysOf(page.c)).not.toContain(readKey.entry(page.b));
     // Nothing noted for the plugin as a whole: it is not opaque.
     expect(reads.toJSON()[pid]).toBeUndefined();
+    // The rows came without the column no point reads (`columns`): a change
+    // of it reaches no page, and the point cannot have shown it.
+    expect(handedColumns).toEqual(["created_at", "group_id", "id", "lang", "page_id"]);
   });
 
   for (const [bad, message] of [
@@ -268,6 +291,8 @@ describe("#1880 — a declared render point", () => {
     ["uncovered-rows", "received only the versions rows its renderOwnRows declaration names"],
     ["undeclared-core", "asks core only what renderOwnRows.contributions.core declares"],
     ["core-outside", "declares it for the call's pages and their groups"],
+    ["hidden-column", 'sees no "note" of versions'],
+    ["caught-refusal", "RenderReadRefused"],
   ] as const) {
     it(`refuses ${bad} and fails the render point loudly`, async () => {
       mode = bad;
@@ -515,5 +540,73 @@ describe("#1880 — a declared render point", () => {
       readKey.pluginRow(pid, "settings", "key", "mode"),
     ]);
     expect(await settingKeys(keyOf("other"))).toEqual([]);
+  });
+
+  it("builds every page for a change of a table read by a kind without proof, naming it", async () => {
+    const pid = loadedPlugins.bySlug(SLUG)?.pluginId as string;
+    const [row] = (await asPlugin(
+      (tx) => tx`SELECT id::text AS id FROM ${tx(SCHEMA)}.versions LIMIT 1`,
+    )) as { id: string }[];
+    const keys = await adapter.withAdminTransaction(
+      { actorId: SYSTEM_ACTOR_ID, actorKind: "system", requestId: "t1880" },
+      (tx) =>
+        renderReadChangeKeys(
+          tx,
+          [
+            {
+              table: `${SCHEMA}.versions`,
+              pluginId: pid,
+              rowId: row?.id as string,
+              op: "update",
+              changedColumns: ["lang"],
+            },
+          ],
+          { ...PRECISE_RENDER_READS, group: [] },
+        ),
+    );
+    expect(keys).toEqual([
+      `full:the ${SLUG} plugin's contributions reads its versions rows by group, which a Stage does not yet follow page by page`,
+    ]);
+  });
+
+  it("names the keys an import's stamp releases into a table a point reads", async () => {
+    const pid = loadedPlugins.bySlug(SLUG)?.pluginId as string;
+    const importId = crypto.randomUUID();
+    await asPlugin(
+      (tx) => tx`INSERT INTO ${tx(SCHEMA)}.versions (page_id, group_id, lang, note, caelo_import_id)
+                 VALUES (${page.c}::uuid, ${GROUP}::uuid, 'pt', '', ${importId}::uuid)`,
+    );
+    const stamp = (id: string) =>
+      adapter.withAdminTransaction(
+        { actorId: SYSTEM_ACTOR_ID, actorKind: "system", requestId: "t1880" },
+        (tx) => stampedImportRenderKeys(tx, [{ id, owner: SLUG }]),
+      );
+    try {
+      expect(await stamp(importId)).toEqual(
+        expect.arrayContaining([
+          pluginTableKey(pid, "versions"),
+          readKey.pluginRow(pid, "versions", "page_id", page.c),
+          readKey.pluginRow(pid, "versions", "group_id", GROUP),
+        ]),
+      );
+      // An import whose rows are gone (undone): every reader of the table.
+      expect(await stamp(crypto.randomUUID())).toEqual(
+        expect.arrayContaining([
+          pluginTableKey(pid, "versions"),
+          readKey.pluginReaders(pid, "versions"),
+        ]),
+      );
+      // Another plugin's import names nothing here.
+      expect(
+        await adapter.withAdminTransaction(
+          { actorId: SYSTEM_ACTOR_ID, actorKind: "system", requestId: "t1880" },
+          (tx) => stampedImportRenderKeys(tx, [{ id: importId, owner: "another" }]),
+        ),
+      ).toEqual([]);
+    } finally {
+      await asPlugin(
+        (tx) => tx`DELETE FROM ${tx(SCHEMA)}.versions WHERE caelo_import_id = ${importId}::uuid`,
+      );
+    }
   });
 });

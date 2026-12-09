@@ -452,7 +452,14 @@ export {
   listOverlayUnitReads,
   renderOwnRowsFor,
 } from "./render-own-rows.js";
-export { renderReadChangeKeys, renderReadKindsByTable } from "./render-read-changes.js";
+export {
+  renderReadChangeKeys,
+  renderReadKindsByTable,
+  type StampedImport,
+  setRenderReadMappingOffForTest,
+  stampedImportRenderKeys,
+  withoutRenderReadMappingOff,
+} from "./render-read-changes.js";
 export { type PluginPageRead, PluginRenderReads } from "./render-reads.js";
 // #1361 — the plugin host's part of every admin request's start.
 export { pluginHostRequestStart } from "./request-start.js";

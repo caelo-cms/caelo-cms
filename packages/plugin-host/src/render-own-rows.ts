@@ -35,6 +35,8 @@ import {
   renderCorePages,
   renderDistinctKey,
   renderKeyText,
+  renderVisibleColumns,
+  renderVisibleRow,
 } from "@caelo-cms/plugin-sdk";
 import { joinHeldTransaction } from "@caelo-cms/query-api";
 import { pluginTableKey, RENDER_CORE_READS, type ReadKey, readKey } from "@caelo-cms/shared";
@@ -49,7 +51,12 @@ import {
   type RenderScope,
   renderInvocation,
 } from "./dispatch.js";
-import { type RenderGate, renderGate, withRenderGate } from "./render-gate.js";
+import {
+  type RenderGate,
+  type RenderGateScope,
+  renderGate,
+  withRenderGate,
+} from "./render-gate.js";
 import { type ByValue, passRows } from "./render-pass.js";
 
 /** A declared render call's arguments, what each item read, and its gate. */
@@ -58,6 +65,14 @@ export interface DeclaredRenderCall {
   readonly args: RenderOwnRows;
   /** The read keys an item's answer depends on (its own rows and declared core reads). */
   readonly keysOf: (itemId: string) => ReadKey[];
+  /**
+   * The keys every item of the call takes alike (whole tables, fixed keys,
+   * settings, site reads, what the call read itself), once per call: a
+   * build keeps one copy of them for all the call's pages.
+   */
+  readonly sharedKeys: () => readonly ReadKey[];
+  /** The keys only `itemId` takes (its rows, its group's, its language's). */
+  readonly ownKeys: (itemId: string) => readonly ReadKey[];
   /** The gate the call's invocation carries ({@link renderGate}). */
   readonly gate: RenderGate;
 }
@@ -69,12 +84,23 @@ const WHOLE_PAGE_BYTES = 4 * 1024 * 1024;
 export interface DeclaredRenderOptions {
   /** Each page's language (its link-resolve variant), when the point reads `byLanguage`. */
   readonly languagesOf?: (pageIds: readonly string[]) => Promise<ReadonlyMap<string, string>>;
-  /** List resolve: what the call's scope names (its core reads may name nothing else). */
-  readonly scope?: {
-    readonly listIds: readonly string[];
-    readonly contentInstanceIds: readonly string[];
-    readonly pageIds: readonly string[];
+  /** List resolve: what the call's scope names (its reads may name nothing else). */
+  readonly scope?: RenderGateScope;
+}
+
+/**
+ * `rows` frozen, nested values too: the pass shares them across the calls
+ * of a render (render-pass.ts), so a plugin in process that changed one
+ * would change what the next call is handed.
+ */
+function frozen(rows: ContentFeedRow[]): ContentFeedRow[] {
+  const deep = (v: unknown): void => {
+    if (v === null || typeof v !== "object" || Object.isFrozen(v)) return;
+    Object.freeze(v);
+    for (const x of Object.values(v)) deep(x);
   };
+  for (const r of rows) deep(r);
+  return rows;
 }
 
 /** Rows by the string value of `column`. */
@@ -115,14 +141,21 @@ export async function renderOwnRowsFor(
   const cover: Record<string, RenderRowsCover[]> = {};
   const distinct: Record<string, (string | number | boolean | null)[]> = {};
   const itemKeys = new Map<string, Set<ReadKey>>(itemIds.map((id) => [id, new Set<ReadKey>()]));
+  /** Keys every item takes: kept once, not once per item (a build holds them per page). */
+  const common = new Set<ReadKey>();
   const forEvery = (key: ReadKey) => {
-    for (const set of itemKeys.values()) set.add(key);
+    common.add(key);
   };
   const forItem = (id: string, key: ReadKey) => itemKeys.get(id)?.add(key);
   const add = (table: string, rows: readonly ContentFeedRow[], c: RenderRowsCover) => {
     const have = ownRows[table] ?? [];
     const seen = new Set(have.map((r) => String(r.id)));
-    for (const r of rows) if (!seen.has(String(r.id))) have.push(r);
+    // The columns the point declares it reads, its key columns, id and
+    // created_at only: a change of another column reaches no page, so the
+    // point must not see one (render-read-changes.ts).
+    const visible = renderVisibleColumns(spec, table);
+    for (const r of rows)
+      if (!seen.has(String(r.id))) have.push(visible ? renderVisibleRow(r, visible) : r);
     ownRows[table] = have;
     cover[table] = [...(cover[table] ?? []), c];
   };
@@ -138,7 +171,7 @@ export async function renderOwnRowsFor(
         await q.readAllPage<ContentFeedRow>(table, undefined, after, WHOLE_PAGE_BYTES);
       rows.push(...page.rows);
       if (rows.length > cap) return null;
-      if (page.next === null) return rows;
+      if (page.next === null) return frozen(rows);
       after = page.next;
     }
   };
@@ -185,7 +218,7 @@ export async function renderOwnRowsFor(
     for (let i = 0; i < missing.length; i += BULK_KEYS_MAX) {
       const slice = missing.slice(i, i + BULK_KEYS_MAX);
       const read = byColumn(
-        await q.readByKeys<string, ContentFeedRow>(table, column, slice),
+        frozen(await q.readByKeys<string, ContentFeedRow>(table, column, slice)),
         column,
       );
       for (const v of slice) cached.set(v, read.get(v) ?? []);
@@ -211,9 +244,10 @@ export async function renderOwnRowsFor(
     if (cached) return cached;
     const read = await readAllWithin(q, table, RENDER_OWN_ROWS_BYTES - wholeBytes);
     if (read.over) throw tooLarge();
-    readWhole.set(table, read.rows);
-    pass?.whole.set(table, read.rows);
-    return read.rows;
+    const rows = frozen(read.rows);
+    readWhole.set(table, rows);
+    pass?.whole.set(table, rows);
+    return rows;
   };
   // The small tables read whole first: a fixed key of one of them is then
   // answered from it, not read again.
@@ -254,7 +288,7 @@ export async function renderOwnRowsFor(
         if (page.next === null) break;
         after = page.next;
       }
-      pass?.whole.set(cacheKey, rows);
+      pass?.whole.set(cacheKey, frozen(rows));
     }
     scanned.set(table, rows);
   }
@@ -269,10 +303,8 @@ export async function renderOwnRowsFor(
   for (const { table, key, group } of spec.byItem ?? []) {
     const mine = await keyed(table, key, itemIds);
     add(table, mine, { column: key, values: [...itemIds] });
-    for (const id of itemIds) {
-      forItem(id, readKey.pluginReaders(pid, table));
-      forItem(id, readKey.pluginRow(pid, table, key, id));
-    }
+    forEvery(readKey.pluginReaders(pid, table));
+    for (const id of itemIds) forItem(id, readKey.pluginRow(pid, table, key, id));
     if (group === undefined) continue;
     const groups = new Set<string>();
     for (const r of mine) {
@@ -306,8 +338,8 @@ export async function renderOwnRowsFor(
     const codes = [...new Set(languages.values())];
     for (const { table, column } of spec.byLanguage ?? []) {
       add(table, await keyed(table, column, codes), { column, values: codes });
+      forEvery(readKey.pluginReaders(pid, table));
       for (const id of itemIds) {
-        forItem(id, readKey.pluginReaders(pid, table));
         const code = languages.get(id);
         // A page without a language reads no row of it.
         if (code !== undefined) forItem(id, readKey.pluginRow(pid, table, column, code));
@@ -339,6 +371,16 @@ export async function renderOwnRowsFor(
     }
     forEvery(readKey.pluginReaders(pid, v.table));
   }
+
+  // Tables the call reads by keys it finds itself: a page records them whole.
+  // Which keys a call reads depends on every page it is asked about, so a
+  // page's record would depend on which pages shared its call (a build of
+  // one page and a build of every page would record different keys).
+  if (RENDER_OWN_ROWS_POINTS[point] === "pages")
+    for (const table of new Set((spec.byKey ?? []).map((b) => b.table))) {
+      forEvery(pluginTableKey(pid, table));
+      forEvery(readKey.pluginReaders(pid, table));
+    }
 
   // Small tables whole.
   for (const table of spec.tables ?? []) {
@@ -413,7 +455,10 @@ export async function renderOwnRowsFor(
   });
   return {
     args: { ownRows, distinct, ownRowsCover: cover },
-    keysOf: (id) => [...new Set([...(itemKeys.get(id) ?? []), ...gate.noted])].sort(),
+    keysOf: (id) =>
+      itemKeys.has(id) ? [...new Set([...common, ...(itemKeys.get(id) ?? [])])].sort() : [],
+    sharedKeys: () => [...common].sort(),
+    ownKeys: (id) => [...(itemKeys.get(id) ?? [])],
     gate,
   };
 }
@@ -480,8 +525,18 @@ export interface PreparedRenderCall {
   readonly args: Partial<RenderOwnRows>;
   /** The declared call, or null for a point without declaration (its plugin is opaque). */
   readonly declared: DeclaredRenderCall | null;
-  /** Keep the call's reads for its pages in a build's record; call it once the plugin answered. */
-  done(): void;
+  /**
+   * The call's outcome as the point takes it: a refusal of the gate fails
+   * the call even when the plugin caught it (kind `RenderReadRefused`); an
+   * answered call keeps its pages' reads in a build's record.
+   */
+  outcome<R extends CallResult>(r: R): R | RenderReadRefused;
+}
+
+/** A declared call whose gate refused a read, whatever the plugin answered. */
+interface RenderReadRefused {
+  readonly ok: false;
+  readonly error: { readonly kind: "RenderReadRefused"; readonly message: string };
 }
 
 /**
@@ -500,9 +555,13 @@ export async function prepareRenderCall(
   scope: RenderScope,
   opts: DeclaredRenderOptions = {},
 ): Promise<PreparedRenderCall> {
-  if (plugin?.definition.renderOwnRows?.[point] === undefined) {
-    return { invocation: renderInvocation(scope), args: {}, declared: null, done: () => {} };
-  }
+  const undeclared = (): PreparedRenderCall => ({
+    invocation: renderInvocation(scope),
+    args: {},
+    declared: null,
+    outcome: (r) => r,
+  });
+  if (plugin?.definition.renderOwnRows?.[point] === undefined) return undeclared();
   const untracked: RenderScope = { ...scope, reads: undefined };
   // A render runs inside whatever transaction its caller holds (a page
   // write composing an address): the declared rows are read in it, as the
@@ -510,26 +569,40 @@ export async function prepareRenderCall(
   const declared = await joinHeldTransaction(() =>
     renderOwnRowsFor(plugin, point, itemIds, renderInvocation(untracked), opts),
   );
-  if (declared === null)
-    return { invocation: renderInvocation(scope), args: {}, declared: null, done: () => {} };
+  if (declared === null) return undeclared();
   const invocation = withRenderGate(renderInvocation(untracked), declared.gate);
+  const done = () => {
+    if (!scope.reads || RENDER_OWN_ROWS_POINTS[point] !== "pages") return;
+    // Each item records what its answer read: a page asked about as
+    // another page's target records what it records as itself (its own
+    // address, its host among it, is composed from the same rows). The
+    // pages that show another page's address take its reads where they
+    // show it (head-composition.ts: alternates).
+    const shows =
+      point === "listSources"
+        ? (plugin.definition.listSources ?? []).flatMap((s) => ("from" in s ? [] : [s.name]))
+        : undefined;
+    // The keys all the call's pages share are one array, held once.
+    const shared = declared.sharedKeys();
+    for (const id of itemIds)
+      scope.reads.page(plugin.pluginId, point, id, declared.ownKeys(id), shows, shared);
+  };
   return {
     invocation,
     args: declared.args,
     declared,
-    done: () => {
-      if (!scope.reads || RENDER_OWN_ROWS_POINTS[point] !== "pages") return;
-      // Each item records what its answer read: a page asked about as
-      // another page's target records what it records as itself (its own
-      // address, its host among it, is composed from the same rows). The
-      // pages that show another page's address take its reads where they
-      // show it (head-composition.ts: alternates).
-      const shows =
-        point === "listSources"
-          ? (plugin.definition.listSources ?? []).flatMap((s) => ("from" in s ? [] : [s.name]))
-          : undefined;
-      for (const id of itemIds)
-        scope.reads.page(plugin.pluginId, point, id, declared.keysOf(id), shows);
+    outcome: (r) => {
+      const refused = declared.gate.refusals;
+      if (refused.length > 0)
+        return {
+          ok: false,
+          error: {
+            kind: "RenderReadRefused",
+            message: `${refused[0]}${refused.length > 1 ? ` (and ${refused.length - 1} more refused read${refused.length > 2 ? "s" : ""})` : ""}`,
+          },
+        };
+      if (r.ok) done();
+      return r;
     },
   };
 }
@@ -552,7 +625,9 @@ export async function runRenderCall<R extends CallResult>(
   scope: RenderScope,
   run: (call: PreparedRenderCall) => Promise<R>,
   opts: DeclaredRenderOptions = {},
-): Promise<R | { ok: false; error: { kind: "OwnRowsFailed"; message: string } }> {
+): Promise<
+  R | RenderReadRefused | { ok: false; error: { kind: "OwnRowsFailed"; message: string } }
+> {
   let call: PreparedRenderCall;
   try {
     call = await prepareRenderCall(plugin, point, itemIds, scope, opts);
@@ -562,9 +637,7 @@ export async function runRenderCall<R extends CallResult>(
       error: { kind: "OwnRowsFailed", message: e instanceof Error ? e.message : String(e) },
     };
   }
-  const r = await run(call);
-  if (r.ok) call.done();
-  return r;
+  return call.outcome(await run(call));
 }
 
 /**

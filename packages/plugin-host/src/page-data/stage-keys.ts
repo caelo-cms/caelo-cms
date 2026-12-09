@@ -200,6 +200,17 @@ export async function declaredSourceChangeKeys(
   return [...out].sort();
 }
 
+/** The imports run `runId` stamped or stamped undone, with their owning plugin's slug. */
+export async function stampedImportsOf(
+  tx: TransactionRunner,
+  runId: string,
+): Promise<{ id: string; owner: string }[]> {
+  return (await tx.execute(sql`
+    SELECT id::text AS id, owner FROM data_imports
+    WHERE staged_run_id = ${runId}::uuid OR undo_staged_run_id = ${runId}::uuid
+  `)) as unknown as { id: string; owner: string }[];
+}
+
 /**
  * The read keys of the imports run `runId` stamped or stamped undone (at
  * the run's start, admin-core `data-imports/release.ts`): the keys their
@@ -210,12 +221,11 @@ export async function stampedImportKeys(
   tx: TransactionRunner,
   runId: string,
   uses: readonly DeclaredSourceBinding[],
+  /** The run's stamped imports, when the caller read them ({@link stampedImportsOf}). */
+  known?: readonly { id: string; owner: string }[],
 ): Promise<ReadKey[]> {
   if (uses.length === 0) return [];
-  const stamped = (await tx.execute(sql`
-    SELECT id::text AS id, owner FROM data_imports
-    WHERE staged_run_id = ${runId}::uuid OR undo_staged_run_id = ${runId}::uuid
-  `)) as unknown as { id: string; owner: string }[];
+  const stamped = known ?? (await stampedImportsOf(tx, runId));
   if (stamped.length === 0) return [];
   const out = new Set<ReadKey>();
   for (const b of uses) {

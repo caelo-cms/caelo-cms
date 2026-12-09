@@ -295,14 +295,15 @@ export async function sourceEntriesOf(
     const r =
       ownError !== null || call === null
         ? ({ ok: false, error: { kind: "OwnRowsFailed", message: ownError ?? "" } } as const)
-        : await runPluginOperation({
-            invocation: call.invocation,
-            pluginSlug: source.pluginSlug,
-            operationName: source.operationName,
-            args: { pageIds: chunk, pageUrlStyle, ...call.args },
-            maxAnswerBytes: LIST_SOURCE_ANSWER_MAX_BYTES,
-          });
-    if (r.ok) call?.done();
+        : call.outcome(
+            await runPluginOperation({
+              invocation: call.invocation,
+              pluginSlug: source.pluginSlug,
+              operationName: source.operationName,
+              args: { pageIds: chunk, pageUrlStyle, ...call.args },
+              maxAnswerBytes: LIST_SOURCE_ANSWER_MAX_BYTES,
+            }),
+          );
     if (!r.ok) {
       const reason = `${label} failed: ${r.error.kind}: ${r.error.message}`;
       // #1087 — a preview renders this plugin's sources as not offered and

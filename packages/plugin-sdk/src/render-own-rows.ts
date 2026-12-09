@@ -207,8 +207,11 @@ const renderRowsSpec = z
       .max(8)
       .optional(),
     /**
-     * The columns the point reads of a table. A change of other columns
-     * only (a translation's status) reaches no page. Leave a table out to
+     * The columns the point reads of a table. The point sees only these,
+     * the key columns it reads the table by, `id` and `created_at`: Caelo
+     * hands it its rows with no other column and refuses a read that
+     * filters or orders by one. A change of other columns only (a
+     * translation's status) then reaches no page. Leave a table out to
      * read every column.
      */
     columns: z.record(ident, z.array(ident).min(1).max(32)).optional(),
@@ -242,6 +245,58 @@ export const renderOwnRowsManifest = z
 
 export type RenderOwnRowsManifest = Partial<Record<RenderOwnRowsPoint, RenderOwnRowsSpec>>;
 export type RenderOwnRowsSpec = z.infer<typeof renderRowsSpec>;
+
+/**
+ * #1880 — the columns of `table` a point that declares `columns` for it
+ * sees: those, the key columns it reads the table by (`byItem`,
+ * `byLanguage`, `byValue`, `byKey`, a `distinct` read and its filter), and
+ * the host's `id` and `created_at`. Null when the point sees every column.
+ */
+export function renderVisibleColumns(
+  spec: RenderOwnRowsSpec,
+  table: string,
+): ReadonlySet<string> | null {
+  const declared = spec.columns?.[table];
+  if (declared === undefined) return null;
+  const out = new Set<string>([...declared, "id", "created_at"]);
+  for (const b of spec.byItem ?? []) {
+    if (b.table !== table) continue;
+    out.add(b.key);
+    if (b.group !== undefined) out.add(b.group);
+  }
+  for (const b of spec.byLanguage ?? []) if (b.table === table) out.add(b.column);
+  for (const b of spec.byValue ?? []) if (b.table === table) out.add(b.column);
+  for (const b of spec.byKey ?? []) if (b.table === table) out.add(b.column);
+  for (const d of spec.distinct ?? []) {
+    if (d.table !== table) continue;
+    out.add(d.column);
+    for (const c of Object.keys(d.where ?? {})) out.add(c);
+  }
+  return out;
+}
+
+/** `row` with only the `visible` columns ({@link renderVisibleColumns}). */
+export function renderVisibleRow<R extends Readonly<Record<string, unknown>>>(
+  row: R,
+  visible: ReadonlySet<string>,
+): R {
+  const out: Record<string, unknown> = {};
+  for (const c of visible) if (Object.hasOwn(row, c)) out[c] = row[c];
+  return out as R;
+}
+
+/**
+ * The columns a storage filter names (equalities, `anyOf`, `orderBy`),
+ * beside the paging words: a read of rows a point sees only some columns
+ * of may name no other.
+ */
+export function renderFilterColumns(filter: Readonly<Record<string, unknown>>): string[] {
+  const out = Object.keys(filter).filter((k) => !RESERVED.has(k));
+  const anyOf = filter.anyOf;
+  if (anyOf !== null && typeof anyOf === "object") out.push(...Object.keys(anyOf));
+  if (typeof filter.orderBy === "string") out.push(filter.orderBy);
+  return out;
+}
 
 /**
  * The key of one declared distinct read in {@link RenderOwnRows.distinct}:
@@ -301,10 +356,29 @@ function restrictedValues(
   filter: Readonly<Record<string, unknown>>,
   column: string,
 ): readonly unknown[] | null {
-  const anyOf = filter.anyOf as Readonly<Record<string, readonly unknown[]>> | undefined;
-  if (anyOf && Array.isArray(anyOf[column])) return anyOf[column] as readonly unknown[];
+  const anyOf = anyOfLists(filter);
+  if (anyOf && Object.hasOwn(anyOf, column)) return anyOf[column] as readonly unknown[];
   if (Object.hasOwn(filter, column)) return [filter[column]];
   return null;
+}
+
+/**
+ * A filter's `anyOf`, each entry a list of values, as the storage query
+ * takes it: a string there is no list of its characters but a mistake.
+ */
+function anyOfLists(
+  filter: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, readonly unknown[]>> | undefined {
+  const anyOf = filter.anyOf;
+  if (anyOf === undefined || anyOf === null) return undefined;
+  if (typeof anyOf !== "object" || Array.isArray(anyOf))
+    throw new Error("list: anyOf maps columns to lists of values ({ column: [a, b] })");
+  for (const [column, values] of Object.entries(anyOf))
+    if (!Array.isArray(values))
+      throw new Error(
+        `list: anyOf.${column} must be a list of values ([${JSON.stringify(values)}]), not one value`,
+      );
+  return anyOf as Readonly<Record<string, readonly unknown[]>>;
 }
 
 const RESERVED = new Set(["limit", "orderBy", "orderDir", "since", "before", "anyOf", "afterId"]);
@@ -372,6 +446,38 @@ export function renderKeyText(kind: unknown, value: unknown): string {
 
 /** A uuid's text, in either case. */
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * #1880 — why `value` is no key of a `kind` column as a render may name it,
+ * or null when it is one. A render names a key the way PostgreSQL writes
+ * the column's text, give or take a uuid's case: the key a page records is
+ * then the key a changed row names. Other spellings the column would take
+ * (a braced or unhyphenated uuid, `0x10`, `1_000` or `01`, `yes` or `t`)
+ * read the row but are recorded under a key no change names, so they are
+ * refused: a hyphenated uuid, an integer as a number or as `-?(0|[1-9]\d*)`,
+ * a boolean as one or as `"true"`/`"false"`. `null` names `IS NULL`.
+ *
+ * @param kind the column's kind ({@link renderColumnKind})
+ */
+export function renderKeySpellingError(kind: unknown, value: unknown): string | null {
+  if (value === null) return null;
+  if (kind === "uuid" || (typeof kind === "string" && kind.startsWith("ref:")))
+    return typeof value === "string" && UUID_TEXT.test(value)
+      ? null
+      : `${JSON.stringify(value)} is no uuid as PostgreSQL writes one (8-4-4-4-12 hexadecimal digits with hyphens)`;
+  if (kind === "int")
+    return (typeof value === "number" && Number.isSafeInteger(value)) ||
+      (typeof value === "string" && /^-?(0|[1-9]\d*)$/.test(value))
+      ? null
+      : `${JSON.stringify(value)} is no integer as PostgreSQL writes one (digits, a leading minus, no padding)`;
+  if (kind === "bool")
+    return typeof value === "boolean" || value === "true" || value === "false"
+      ? null
+      : `${JSON.stringify(value)} is no boolean as PostgreSQL writes one (true or false)`;
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean"
+    ? null
+    : `${JSON.stringify(value)} is no key (a text, number or boolean)`;
+}
 
 /** A JSON value with its object keys sorted: equal JSON values give equal text. */
 function canonicalJson(value: unknown): string {
@@ -514,7 +620,7 @@ function anyColumnValue(columnValues: readonly unknown[]): (filterValue: unknown
 
 /** A predicate for the rows a storage filter matches (equality, `anyOf`, `since`/`before`). */
 function matcher(filter: Readonly<Record<string, unknown>>): (row: RenderRow) => boolean {
-  const anyOf = Object.entries((filter.anyOf ?? {}) as Record<string, unknown[]>).map(
+  const anyOf = Object.entries(anyOfLists(filter) ?? {}).map(
     ([col, values]) => [col, anyFilterValue(values)] as const,
   );
   const equal = Object.entries(filter).filter(([k]) => !RESERVED.has(k));
@@ -618,6 +724,16 @@ export function renderRowsQuery(q: PluginAdminQuery, args: unknown): PluginAdmin
           )}) — read by those keys, or declare the rows this read needs in renderOwnRows (docs/content-feed.md "Own rows with a render chunk")`,
       );
     }
+    // A column the rows do not carry (the point sees only the columns it
+    // declares) would match nothing here and something in the database:
+    // refused, as the storage handle refuses it.
+    const sample = rows[0];
+    if (sample !== undefined)
+      for (const c of renderFilterColumns(filter))
+        if (!Object.hasOwn(sample, c))
+          throw new Error(
+            `${method}("${table}"): this render call sees no "${c}" of ${table} — its renderOwnRows declaration's columns leave it out; add it to columns.${table}, or filter by a column the point reads`,
+          );
     return rows.filter(matcher(filter));
   };
   return new Proxy(q, {
@@ -792,6 +908,17 @@ export function checkRenderOwnRows(
       column(b.table, b.column, at("byValue", j));
       if (b.equals !== undefined && !scannedTables.has(b.table))
         leads(b.table, b.column, at("byValue", j));
+      // A fixed key as the column's text writes it: the key its pages record
+      // is the one a change of its row names.
+      const kind = renderColumnKind(own[b.table], b.column);
+      for (const [k, value] of (b.equals ?? []).entries()) {
+        const wrong = renderKeySpellingError(kind, value);
+        if (wrong !== null)
+          issueAt(
+            at("byValue", j, "equals", k),
+            `renderOwnRows reads "${b.table}.${b.column}" = ${wrong} — name the key as the column holds it`,
+          );
+      }
     }
     for (const [j, t] of (spec.tables ?? []).entries()) column(t, "id", at("tables", j));
     for (const [j, d] of (spec.distinct ?? []).entries()) {

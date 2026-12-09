@@ -61,6 +61,7 @@ import {
   injectPluginAssets,
   PLUGIN_ASSETS_LEFT_OUT,
   stampedImportKeys,
+  stampedImportsOf,
   withAssetContent,
 } from "@caelo-cms/plugin-host";
 import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
@@ -1337,7 +1338,15 @@ async function buildSite(
       // Epic #1893 — the imports this run stamped (or stamped undone)
       // change what the plugin's declared sources show, though no row of
       // them changed since the last Stage (docs/data-imports.md).
-      importKeys: await stampedImportKeys(tx, runId, declaredUses),
+      importKeys: await (async () => {
+        const stamped = await stampedImportsOf(tx, runId);
+        return [
+          ...(await stampedImportKeys(tx, runId, declaredUses, stamped)),
+          // #1880 — and in the tables the plugins' render points read,
+          // which the admin's plugin host knows (asked only when there is one).
+          ...(stamped.length === 0 ? [] : await args.plugins.stampedImportRenderKeys(stamped)),
+        ];
+      })(),
       canKeepFrom: async (runId) =>
         output.keep !== undefined && output.canKeepFrom !== undefined
           ? output.canKeepFrom(runId)

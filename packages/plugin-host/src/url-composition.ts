@@ -45,6 +45,7 @@ import {
   type RenderScope,
   runPluginOperation,
 } from "./dispatch.js";
+import { reportPluginRenderFailure } from "./render-failures.js";
 import { runRenderCall } from "./render-own-rows.js";
 import {
   type DeclaredUrlValue,
@@ -434,9 +435,14 @@ export async function collectUrlAnnotations(
         }),
     );
     if (!r.ok) {
-      throw new Error(
-        `url-composition: annotation op ${pluginSlug}.${operationName} failed: ${r.error.kind}: ${r.error.message}`,
-      );
+      const reason = `url-composition: annotation op ${pluginSlug}.${operationName} failed: ${r.error.kind}: ${r.error.message}`;
+      // #1087, #1880 — as at every other point: a render that shows a
+      // degraded page (the preview) composes without this plugin's
+      // annotations and names the plugin; anything else stops with the
+      // plugin named (a path composed without them would be stored wrong).
+      if (reportPluginRenderFailure(scope, { slug: pluginSlug, point: "url-annotations", reason }))
+        continue;
+      throw new Error(reason);
     }
     const annotations = (r.value as { annotations?: Record<string, Record<string, unknown>> })
       .annotations;

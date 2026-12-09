@@ -7,9 +7,30 @@
  * site-wide core reads it declares (`site_defaults.get`, `list_types.list`,
  * `page_types.list`) are read once per pass, not once per point. Kept by
  * the pass's id (a build pass, or one render): no pass (a write composing
- * an address, a tool) keeps nothing, every read is fresh. A pass is one
- * render of one state, so nothing in it goes stale; the limits below only
+ * an address, a tool) keeps nothing, every read is fresh. The limits below
  * bound memory.
+ *
+ * A pass is NOT one state. A build's plugin calls each run in a transaction
+ * of their own (generator-subprocess.ts `pluginCallChannel`), and with a
+ * transaction per chunk (#1942) the build's own reads move on between
+ * chunks too, while the pass hands every chunk the rows its first read
+ * found (for as long as it lives, `PASS_TTL_MS`). That is safe for a Stage
+ * because of what its record promises, not because the state stands still:
+ *
+ * 1. Every read a build's pass keeps is made after the Stage's drain mark:
+ *    the pass is keyed by the run's id and begins with the build, which
+ *    starts once the drain has taken its mark (deploy-trigger.ts).
+ * 2. A page records the keys of the rows it was handed, whichever read
+ *    they came from (render-own-rows.ts `keysOf`).
+ * 3. A change made after the mark stays noted for the next Stage: the
+ *    Stage clears only the keys first noted up to its mark (the static
+ *    generator's record-io.ts `loadChanges`), and the next Stage builds
+ *    every page that recorded one of them.
+ *
+ * So a page built in a later chunk from a row a change after the mark made
+ * stale (or a page built from a newer row than another chunk's) is built
+ * again by the next Stage, as any page that read a row changed during a
+ * Stage is. A preview pass (one render, `renderId`) is about one request.
  */
 
 import type { ContentFeedRow, PluginInvocation } from "@caelo-cms/plugin-sdk";

@@ -64,7 +64,7 @@ import { makePluginPrivateFiles } from "./private-files.js";
 import { validatePublicRows } from "./public-row-schema.js";
 import type { PublicRunContext } from "./public-run-context.js";
 import { isPublicSideHost, makeProjectedAdminQuery } from "./published-state.js";
-import { renderGateOf } from "./render-gate.js";
+import { type RenderGate, renderGateOf } from "./render-gate.js";
 import { passCoreRead } from "./render-pass.js";
 import { invocationReads } from "./render-reads.js";
 import type { SandboxKind } from "./sandbox-kind.js";
@@ -192,6 +192,12 @@ export async function makePluginContext(
     invocation.origin !== "feed"
       ? { feed: makePluginFeed(plugin, infra) }
       : {};
+  // #1880 — a render call of a point that declares its reads reads only
+  // what it declares: a collection's index, a conversation's tools and an
+  // import's rows are none of it, so no key of its pages would follow them.
+  const gate = renderGateOf(invocation);
+  const inRender = <T extends object>(handle: T): T =>
+    gate ? refusedInDeclaredRender(handle, gate) : handle;
   const baseCtx: PluginContext = {
     api: makePluginApi(plugin, infra),
     theme: makePluginTheme(),
@@ -199,11 +205,11 @@ export async function makePluginContext(
     captcha: makePluginCaptcha(visitorContext),
     invocation: Object.freeze({ ...invocation }),
     ...configHandle,
-    ...collectionsHandle,
-    ...chatToolsHandle,
+    ...inRender(collectionsHandle),
+    ...inRender(chatToolsHandle),
     ...feedHandle,
     ...(!isPublicSideHost(infra) && invocation.origin !== "visitor"
-      ? importsHandle(plugin, infra, importViewOf(invocation))
+      ? inRender(importsHandle(plugin, infra, importViewOf(invocation)))
       : {}),
   };
 
@@ -763,7 +769,8 @@ function makeScopedQuery(
     const input = withImports(opName, rawInput);
     // #1880 — a render call of a point that declares its reads reads only
     // what the declaration allows (render-gate.ts).
-    if (STORAGE_READ_OPS.has(opName)) renderGateOf(invocation)?.storageRead(opName, input);
+    const gate = STORAGE_READ_OPS.has(opName) ? renderGateOf(invocation) : undefined;
+    gate?.storageRead(opName, input);
     // #1878 — a build's per-page render call notes the tables it read,
     // through whichever read operation (storage-read-notes.ts).
     const reads = invocationReads(invocation);
@@ -775,7 +782,8 @@ function makeScopedQuery(
     if (!r.ok) {
       throw new Error("message" in r.error ? String(r.error.message) : r.error.kind);
     }
-    return r.value as T;
+    // #1880 — the rows as the declared point may see them (its `columns`).
+    return (gate ? gate.storageAnswer(opName, input, r.value) : r.value) as T;
   }
 
   /**
@@ -1430,6 +1438,33 @@ function makePluginTheme(): PluginTheme {
  * `ctx.imports` (docs/data-imports.md): a shipped plugin that declares
  * import kinds reads their rows. Its own rows, nothing to grant.
  */
+/**
+ * #1880 — `handles` (`{ collections }`, `{ chatTools }`, `{ imports }`) as a
+ * render call of a point that declares its reads gets them: the same names
+ * (a sandboxed plugin sees the same methods), every method refusing. What
+ * they answer is no row the declaration names, so a page built from it
+ * would not follow its change; the refusal fails the call even when the
+ * plugin catches it (render-gate.ts `refusals`).
+ */
+export function refusedInDeclaredRender<T extends object>(handles: T, gate: RenderGate): T {
+  const wrap = (value: unknown, path: string): unknown => {
+    if (typeof value === "function")
+      return () => {
+        throw gate.refuse(
+          `render point ${gate.point} of plugin "${gate.pluginSlug}": ctx.${path}() is not read in a render that declares its reads — what it answers is no row renderOwnRows declares, so no page would follow its change; read it in a tool or worker and keep the result in a declared table`,
+        );
+      };
+    if (value !== null && typeof value === "object")
+      return Object.freeze(
+        Object.fromEntries(
+          Object.entries(value).map(([k, v]) => [k, wrap(v, path ? `${path}.${k}` : k)]),
+        ),
+      );
+    return value;
+  };
+  return Object.fromEntries(Object.entries(handles).map(([k, v]) => [k, wrap(v, k)])) as T;
+}
+
 function importsHandle(
   plugin: LoadedPlugin,
   infra: PluginHostInfra,

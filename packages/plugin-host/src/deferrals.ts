@@ -134,13 +134,15 @@ export async function resolveModuleDeferrals(
         }
         throw new Error(reason);
       }
-      const r = await runPluginOperation({
-        invocation: call.invocation,
-        pluginSlug: lp.slug,
-        operationName,
-        args: { moduleIds, modules: chunk, ...call.args },
-        maxAnswerBytes: DEFERRALS_CALL.maxAnswerBytes,
-      });
+      const r = call.outcome(
+        await runPluginOperation({
+          invocation: call.invocation,
+          pluginSlug: lp.slug,
+          operationName,
+          args: { moduleIds, modules: chunk, ...call.args },
+          maxAnswerBytes: DEFERRALS_CALL.maxAnswerBytes,
+        }),
+      );
       if (!r.ok) {
         const reason = `${label} failed: ${r.error.kind}: ${r.error.message}`;
         // #1087 — a preview shows the modules ungated and flags it; a build

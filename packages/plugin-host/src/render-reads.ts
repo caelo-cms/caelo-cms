@@ -49,7 +49,17 @@ export class PluginRenderReads {
   /** #1880 — per page, the keys of its declared render points' reads. */
   readonly #pages = new Map<
     string,
-    Map<string, { pluginId: string; point: string; keys: Set<string>; shows?: readonly string[] }>
+    Map<
+      string,
+      {
+        pluginId: string;
+        point: string;
+        keys: Set<string>;
+        /** Key lists shared with the other pages of a call, held by reference. */
+        shared: Set<readonly string[]>;
+        shows?: readonly string[];
+      }
+    >
   >();
 
   #of(pluginId: string, slug: string): PluginReadNote {
@@ -85,6 +95,12 @@ export class PluginRenderReads {
     pageId: string,
     keys: Iterable<string>,
     shows?: readonly string[],
+    /**
+     * Keys the page shares with the other pages of its call: kept by
+     * reference, so a build holds the call's common keys once, not once
+     * per page (a full build of 50,000 pages would hold them 50,000 times).
+     */
+    shared?: readonly string[],
   ): void {
     const byPoint = this.#pages.get(pageId) ?? new Map();
     const at = `${pluginId}|${point}`;
@@ -92,9 +108,11 @@ export class PluginRenderReads {
       pluginId,
       point,
       keys: new Set<string>(),
+      shared: new Set<readonly string[]>(),
       ...(shows ? { shows } : {}),
     };
     for (const k of keys) entry.keys.add(k);
+    if (shared !== undefined && shared.length > 0) entry.shared.add(shared);
     byPoint.set(at, entry);
     this.#pages.set(pageId, byPoint);
   }
@@ -114,7 +132,7 @@ export class PluginRenderReads {
         .map((e) => ({
           pluginId: e.pluginId,
           point: e.point,
-          keys: [...e.keys].sort(),
+          keys: [...new Set([...e.keys, ...[...e.shared].flat()])].sort(),
           ...(e.shows ? { shows: e.shows } : {}),
         }))
         .sort((a, b) => (a.pluginId + a.point < b.pluginId + b.point ? -1 : 1));

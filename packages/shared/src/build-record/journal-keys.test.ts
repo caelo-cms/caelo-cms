@@ -82,7 +82,7 @@ describe("the Stage's journal classification (#1878)", () => {
     }
   });
 
-  it("#1880 — names, for every render-read kind, plugin-oracle tests that exist", () => {
+  it("#1880 — names, for every render-read kind, a plugin-oracle proof of that kind", () => {
     const oracle = readFileSync(
       join(
         import.meta.dir,
@@ -97,7 +97,7 @@ describe("the Stage's journal classification (#1878)", () => {
           kind,
           name,
           found: new RegExp(
-            `preciseRead\\(\\s*${JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`,
+            `preciseRead\\(\\s*${JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")},\\s*${JSON.stringify(kind)},`,
           ).test(oracle),
         }).toEqual({ kind, name, found: true });
     }

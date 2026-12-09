@@ -235,6 +235,7 @@ export async function askListResolve(
                 listIds: pageScope.listIds,
                 contentInstanceIds: pageScope.contentInstanceIds,
                 pageIds: pageScope.pageIds,
+                sourceNames: (pageScope.sources ?? []).map((s) => s.name),
               },
             }
           : {},

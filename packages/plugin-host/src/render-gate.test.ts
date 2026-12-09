@@ -6,8 +6,42 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { refusedInDeclaredRender } from "./capabilities.js";
 import type { LoadedPlugin } from "./dispatch.js";
 import { renderGate } from "./render-gate.js";
+
+const UUID = "7b3c0a52-1d2e-4f5a-9b8c-0d1e2f3a4b5c";
+
+/** A gate of a page point whose plugin reads `notes` by key and `versions` by page. */
+const keyed = () =>
+  renderGate({
+    plugin: {
+      slug: "probe",
+      pluginId: "p1",
+      definition: {
+        tables: {
+          notes: {
+            columns: { page_id: "uuid", seq: "int", on: "bool", tag: "string", hidden: "text" },
+          },
+          versions: { columns: { page_id: "uuid", lang: "string", status: "string" } },
+        },
+      },
+    } as unknown as LoadedPlugin,
+    point: "contributions",
+    spec: {
+      byKey: [
+        { table: "notes", column: "page_id" },
+        { table: "notes", column: "seq" },
+        { table: "notes", column: "on" },
+        { table: "notes", column: "tag" },
+      ],
+      byItem: [{ table: "versions", key: "page_id" }],
+      columns: { versions: ["lang"] },
+    },
+    itemPages: new Set([UUID]),
+    groupPages: new Set([UUID]),
+    brokered: new Map([["versions", [{ column: "page_id", values: [UUID] }]]]),
+  });
 
 const gate = () =>
   renderGate({
@@ -168,10 +202,11 @@ describe("#1880 — list resolve's core reads stay inside its scope", () => {
       g.storageRead("plugin_storage.read_by_keys", {
         table: "notes",
         column: "id",
-        values: ["n-1"],
+        values: [UUID.toUpperCase()],
       }),
     ).not.toThrow();
-    expect([...g.noted]).toContain("pluginRow:p1/notes/id=n-1");
+    // The host's id is a uuid: recorded as PostgreSQL writes it.
+    expect([...g.noted]).toContain(`pluginRow:p1/notes/id=${UUID}`);
     expect(() =>
       g.storageRead("plugin_storage.read_by_keys", {
         table: "notes",
@@ -179,5 +214,157 @@ describe("#1880 — list resolve's core reads stay inside its scope", () => {
         values: ["page-2"],
       }),
     ).toThrow();
+  });
+});
+
+describe("#1880 — the gate takes a key only as the column's text writes it", () => {
+  const read = (column: string, value: unknown) => () =>
+    keyed().storageRead("plugin_storage.list", { table: "notes", filter: { [column]: value } });
+  it("takes a hyphenated uuid in either case, an integer, a boolean, any text", () => {
+    expect(read("page_id", UUID)).not.toThrow();
+    expect(read("page_id", UUID.toUpperCase())).not.toThrow();
+    expect(read("seq", 10)).not.toThrow();
+    expect(read("seq", "-10")).not.toThrow();
+    expect(read("on", true)).not.toThrow();
+    expect(read("on", "false")).not.toThrow();
+    expect(read("tag", "01")).not.toThrow();
+  });
+  it("refuses the other spellings the column would match", () => {
+    expect(read("page_id", `{${UUID}}`)).toThrow("no uuid as PostgreSQL writes one");
+    expect(read("page_id", UUID.replaceAll("-", ""))).toThrow("no uuid");
+    for (const v of ["01", "0x10", "1_000", "+1", " 1", 1.5])
+      expect(read("seq", v)).toThrow("no integer as PostgreSQL writes one");
+    for (const v of ["t", "tr", "ye", "yes", "fa", "of", "1", 0])
+      expect(read("on", v)).toThrow("no boolean as PostgreSQL writes one");
+  });
+  it("records every refusal, which fails the call even when the plugin caught it", () => {
+    const g = keyed();
+    expect(() =>
+      g.storageRead("plugin_storage.list", { table: "notes", filter: { seq: "01" } }),
+    ).toThrow();
+    expect(g.refusals).toHaveLength(1);
+    expect(() => g.coreRead("modules.list", {})).toThrow();
+    expect(g.refusals).toHaveLength(2);
+  });
+});
+
+describe("#1880 — a point sees only the columns it declares", () => {
+  it("refuses a read that filters or orders by a column it leaves out", () => {
+    const g = keyed();
+    expect(() =>
+      g.storageRead("plugin_storage.list", {
+        table: "versions",
+        filter: { anyOf: { page_id: [UUID] } },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      g.storageRead("plugin_storage.list", {
+        table: "versions",
+        filter: { anyOf: { page_id: [UUID] }, status: "draft" },
+      }),
+    ).toThrow('names "status"');
+    expect(() =>
+      g.storageRead("plugin_storage.list", {
+        table: "versions",
+        filter: { anyOf: { page_id: [UUID] }, orderBy: "status" },
+      }),
+    ).toThrow('names "status"');
+  });
+  it("hands the rows of a gated read without the columns it leaves out", () => {
+    const g = keyed();
+    const row = {
+      id: "r1",
+      created_at: "2026-01-01T00:00:00Z",
+      page_id: UUID,
+      lang: "de",
+      status: "x",
+    };
+    expect(g.storageAnswer("plugin_storage.list", { table: "versions" }, [row])).toEqual([
+      { id: "r1", created_at: "2026-01-01T00:00:00Z", page_id: UUID, lang: "de" },
+    ]);
+    expect(
+      g.storageAnswer(
+        "plugin_storage.read_all",
+        { table: "versions" },
+        { rows: [row], next: null },
+      ),
+    ).toEqual({
+      rows: [{ id: "r1", created_at: "2026-01-01T00:00:00Z", page_id: UUID, lang: "de" }],
+      next: null,
+    });
+    // A table without declared columns: every column.
+    const note = { id: "n", page_id: UUID, hidden: "h" };
+    expect(g.storageAnswer("plugin_storage.list", { table: "notes" }, [note])).toEqual([note]);
+  });
+  it("reads withheld item rows by the call's keys, looked up once per read", () => {
+    const g = keyed();
+    expect(() =>
+      g.storageRead("plugin_storage.list", {
+        table: "versions",
+        filter: { anyOf: { page_id: [UUID.toUpperCase()] } },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      g.storageRead("plugin_storage.list", {
+        table: "versions",
+        filter: { anyOf: { page_id: ["5b3c0a52-1d2e-4f5a-9b8c-0d1e2f3a4b5c"] } },
+      }),
+    ).toThrow("by the call's keys only");
+  });
+});
+
+describe("#1880 — list resolve reads the list addresses of its scope only", () => {
+  const scoped = () =>
+    renderGate({
+      plugin: { slug: "langs", pluginId: "p1", definition: {} } as unknown as LoadedPlugin,
+      point: "listResolve",
+      spec: { byKey: [{ table: "texts", column: "address", as: "address" }] },
+      itemPages: new Set(),
+      groupPages: new Set(),
+      scope: {
+        listIds: ["list-1"],
+        contentInstanceIds: ["ci-1"],
+        pageIds: ["page-1"],
+        sourceNames: ["badges"],
+      },
+    });
+  const read = (address: string) => () =>
+    scoped().storageRead("plugin_storage.list", {
+      table: "texts",
+      filter: { anyOf: { address: [address] } },
+    });
+  it("takes an address of a list, content, page or source the scope names", () => {
+    expect(read("list/list-1/item/e/label")).not.toThrow();
+    expect(read("instance/ci-1/links/item/e/label")).not.toThrow();
+    expect(read("page/page-1/props/title")).not.toThrow();
+    expect(read("source/badges/item/e/text")).not.toThrow();
+  });
+  it("refuses one outside it", () => {
+    for (const a of [
+      "list/list-2/item/e/label",
+      "instance/ci-2/links/item/e/label",
+      "page/page-2/props/title",
+      "source/other/item/e/text",
+    ])
+      expect(read(a)).toThrow("which the call's scope does not name");
+  });
+});
+
+describe("#1880 — collections, chat tools and imports refuse in a declared render", () => {
+  it("keeps the handles' names and refuses every method, recording the refusal", async () => {
+    const g = keyed();
+    const handles = refusedInDeclaredRender(
+      {
+        collections: { pages: { query: async () => [], get: async () => null } },
+        chatTools: { run: async () => ({}) },
+      },
+      g,
+    );
+    expect(Object.keys(handles.collections)).toEqual(["pages"]);
+    expect(() => handles.collections.pages.query()).toThrow(
+      "ctx.collections.pages.query() is not read in a render that declares its reads",
+    );
+    expect(() => handles.chatTools.run()).toThrow("ctx.chatTools.run()");
+    expect(g.refusals).toHaveLength(2);
   });
 });

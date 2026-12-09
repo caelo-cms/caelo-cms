@@ -11,7 +11,9 @@
  *
  * - **Key known** (an insert, an update of no key column): the row's key
  *   columns as they are now name `pluginRow:` keys — by page, group,
- *   language, fixed key (`=`), key prefix (`^`) or list address (`@`).
+ *   language, fixed key (`=`), key prefix (`^`) or list address (`@`). A
+ *   table read by keys the call finds itself (`byKey`) is recorded whole
+ *   and followed by its table key.
  * - **Key unknown** (a delete, an update of a key column or of every
  *   column, a truncate, a row gone by the time of the drain): the earlier
  *   key cannot be read, so the change names `pluginReaders:<plugin>/<table>`,
@@ -33,6 +35,7 @@ import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import {
   listAddressUnit,
   PRECISE_RENDER_READS,
+  pluginTableKey,
   type ReadKey,
   type RenderReadKind,
   readKey,
@@ -112,8 +115,12 @@ function declaredTableReads(): Map<string, TableReads> {
           keyed(v.table, { column: v.column, kind: "value", values });
         }
       }
-      for (const b of spec.byKey ?? [])
-        keyed(b.table, { column: b.column, kind: b.as === "address" ? "address" : "key" });
+      // A table read by keys the call finds itself is recorded whole (its
+      // keys depend on which pages shared the call), list addresses by unit.
+      for (const b of spec.byKey ?? []) {
+        if (b.as === "address") keyed(b.table, { column: b.column, kind: "address" });
+        else of(b.table).kinds.add("table");
+      }
       for (const t of spec.tables ?? []) of(t).kinds.add("table");
       for (const d of spec.distinct ?? []) of(d.table).kinds.add("table");
     }
@@ -160,6 +167,8 @@ function keysOfValue(pid: string, table: string, read: KeyRead, value: string): 
 export async function renderReadChangeKeys(
   tx: TransactionRunner,
   changes: readonly DeclaredSourceChange[],
+  /** The proven kinds ({@link PRECISE_RENDER_READS}); a test names an unproven one. */
+  proofs: Readonly<Record<RenderReadKind, readonly string[]>> = PRECISE_RENDER_READS,
 ): Promise<ReadKey[]> {
   const reads = declaredTableReads();
   const out = new Set<ReadKey>();
@@ -171,7 +180,7 @@ export async function renderReadChangeKeys(
   for (const [physical, list] of byTable) {
     const t = reads.get(physical) as TableReads;
     const pid = t.plugin.pluginId;
-    const unproven = [...t.kinds].filter((k) => PRECISE_RENDER_READS[k].length === 0);
+    const unproven = [...t.kinds].filter((k) => (proofs[k] ?? []).length === 0);
     if (unproven.length > 0) {
       out.add(
         `full:the ${t.plugin.slug} plugin's ${[...t.points].sort().join(", ")} reads its ${t.table} rows by ${unproven.sort().join(", ")}, which a Stage does not yet follow page by page`,
@@ -180,6 +189,8 @@ export async function renderReadChangeKeys(
     }
     if (t.keys.length === 0) continue;
     const keyColumns = new Set(t.keys.map((k) => k.column));
+    // The oracle's negative control: one kind's mapping switched off.
+    const mapped = t.keys.filter((k) => k.kind !== mappingOffForTest);
     const read = t.columns === null ? null : new Set([...t.columns, ...keyColumns]);
     const known: string[] = [];
     for (const c of list) {
@@ -225,7 +236,7 @@ export async function renderReadChangeKeys(
     // Key columns compare as text (the manifest check, RENDER_KEY_KINDS):
     // a changed row's key text is the text a read recorded.
     for (const row of rows) {
-      for (const k of t.keys) {
+      for (const k of mapped) {
         // A null key is the value a read named as null (the gate notes
         // `String(null)`), so its readers follow the row too.
         const value = row[k.column] ?? "null";
@@ -235,6 +246,31 @@ export async function renderReadChangeKeys(
     }
   }
   return [...out].sort();
+}
+
+/**
+ * The plugin oracle's negative controls (incremental-stage-plugins
+ * integration test): one kind's mapping switched off, so the test can show
+ * that its proof fails without it, that the proof's change reaches pages
+ * by that kind and no other. Null everywhere but in that test.
+ */
+let mappingOffForTest: RenderReadKind | null = null;
+
+/** Switch one kind's mapping off for the oracle's negative control (null: every kind maps). */
+export function setRenderReadMappingOffForTest(kind: RenderReadKind | null): void {
+  mappingOffForTest = kind;
+}
+
+/**
+ * The drain's keys without the whole-table keys of tables a render point
+ * reads whole, while the oracle's negative control switches `table` off
+ * (the journal names `pluginTable:` for every change, journal-keys.ts).
+ * Every other time it changes nothing.
+ */
+export function withoutRenderReadMappingOff(keys: Set<ReadKey>): void {
+  if (mappingOffForTest !== "table") return;
+  for (const t of declaredTableReads().values())
+    if (t.kinds.has("table")) keys.delete(pluginTableKey(t.plugin.pluginId, t.table));
 }
 
 /** The host columns that decide whether a row is seen at all (private-storage.ts). */
@@ -262,6 +298,57 @@ async function withPluginScope<T>(
   } finally {
     await tx.execute(sql`SELECT set_config('caelo.plugin_id', ${prev[0]?.v ?? ""}, true)`);
   }
+}
+
+/** An import a Stage's run stamped (or stamped undone), by its owning plugin's slug. */
+export interface StampedImport {
+  readonly id: string;
+  readonly owner: string;
+}
+
+/**
+ * #1880 — the read keys the imports a Stage's run stamped (or stamped
+ * undone) name in the tables render points declare: an import is released
+ * by its stamp, not by a row change since the last Stage, so the drain
+ * named nothing for it (stage-keys.ts `stampedImportKeys` does the same for
+ * declared sources). Its rows name their keys as inserted rows do; an
+ * import whose rows are gone (undone) names every reader of the table. A
+ * whole-table read follows the table's own key.
+ */
+export async function stampedImportRenderKeys(
+  tx: TransactionRunner,
+  imports: readonly StampedImport[],
+): Promise<ReadKey[]> {
+  if (imports.length === 0) return [];
+  const out = new Set<ReadKey>();
+  for (const [physical, t] of declaredTableReads()) {
+    const ids = imports.filter((i) => i.owner === t.plugin.slug).map((i) => i.id);
+    if (ids.length === 0) continue;
+    const pid = t.plugin.pluginId;
+    const fq = sql.raw(`"${pluginTableSchema(t.plugin.slug)}".${ident(t.table)}`);
+    const rows = await withPluginScope(
+      tx,
+      pid,
+      async () =>
+        (await tx.execute(sql`
+          SELECT id::text AS id FROM ${fq} WHERE "caelo_import_id" = ANY(${uuidArray(ids)})
+        `)) as unknown as { id: string }[],
+    );
+    out.add(pluginTableKey(pid, t.table));
+    if (rows.length === 0) {
+      out.add(readKey.pluginReaders(pid, t.table));
+      continue;
+    }
+    const inserted = rows.map((r) => ({
+      table: physical,
+      pluginId: pid,
+      rowId: r.id,
+      op: "insert" as const,
+      changedColumns: null,
+    }));
+    for (const k of await renderReadChangeKeys(tx, inserted)) out.add(k);
+  }
+  return [...out].sort();
 }
 
 /**

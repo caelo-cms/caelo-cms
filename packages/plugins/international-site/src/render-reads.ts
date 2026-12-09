@@ -24,7 +24,9 @@
  *   the versions of the pages the entries link to.
  *
  * Only these columns of `page_variants` decide an answer of these points;
- * a translation's status or fingerprint does not (`columns`).
+ * a translation's status or fingerprint does not (`columns`). Caelo hands
+ * every point those columns only (and refuses a read by another), so a
+ * change of the others reaches no page.
  */
 
 import type { RenderOwnRowsManifest } from "@caelo-cms/plugin-sdk";
@@ -97,6 +99,7 @@ export const RENDER_OWN_ROWS: RenderOwnRowsManifest = {
     ],
     tables: ["locales"],
     byValue: [PREFIX_SETTING],
+    columns: { page_variants: VARIANT_COLUMNS },
     core: [
       { operation: "list_types.list", pages: "site" },
       { operation: "lists.list", pages: "scope" },

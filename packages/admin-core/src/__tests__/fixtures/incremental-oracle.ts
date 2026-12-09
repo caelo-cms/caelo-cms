@@ -515,6 +515,44 @@ export class OracleSite {
     await rm(join(this.root, "output/oracle"), { recursive: true, force: true });
   }
 
+  /**
+   * #1880 — whether the Stage differs from a build of every page (a
+   * negative control expects it to): the oracle's comparison, its failure
+   * caught, and what a failed comparison leaves behind cleared.
+   */
+  async oracleDiffers(staged: OracleStage): Promise<boolean> {
+    try {
+      await this.expectOracleEquals(staged);
+      return false;
+    } catch {
+      await this.sql(async (tx) => {
+        await tx`DELETE FROM stage_page_records_pending WHERE target_id = ${ORACLE_TARGET_ID}::uuid`;
+        await tx`DELETE FROM deploy_runs WHERE target_id = ${ORACLE_TARGET_ID}::uuid`;
+      });
+      await rm(join(this.root, "output/oracle"), { recursive: true, force: true });
+      return true;
+    }
+  }
+
+  /** #1880 — the pages a Stage built (its run's page changes, removals aside). */
+  async builtPages(runId: string): Promise<string[]> {
+    const rows = (await this.sql(
+      (tx) => tx`SELECT page_id::text AS id FROM stage_run_pages
+                 WHERE run_id = ${runId}::uuid AND change <> 'removed' ORDER BY 1`,
+    )) as { id: string }[];
+    return rows.map((r) => r.id);
+  }
+
+  /** #1880 — the pages whose record holds `key`. */
+  async recording(key: string): Promise<string[]> {
+    const rows = (await this.sql(
+      (tx) => tx`SELECT page_id::text AS id FROM stage_page_deps
+                 WHERE target_id = ${this.stagingTargetId}::uuid AND deps @> ARRAY[${key}]::text[]
+                 ORDER BY 1`,
+    )) as { id: string }[];
+    return rows.map((r) => r.id);
+  }
+
   /** A run's page-data regions with their templates, in one order. */
   async #regions(runId: string): Promise<Record<string, unknown>[]> {
     return (await this.sql(

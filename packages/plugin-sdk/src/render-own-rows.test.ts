@@ -10,8 +10,12 @@ import { manifestFromDefinition, type PluginAdminQuery, type PluginTables } from
 import {
   renderColumnKind,
   renderDistinctKey,
+  renderFilterColumns,
+  renderKeySpellingError,
   renderKeyText,
   renderRowsQuery,
+  renderVisibleColumns,
+  renderVisibleRow,
 } from "./render-own-rows.js";
 
 const tables = {
@@ -159,6 +163,19 @@ describe("#1880 — render point declarations", () => {
         },
       }),
     ).toThrow("a timestamp column: a render reads by text");
+  });
+
+  it("refuses a fixed key spelled other than its column's text", () => {
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: {
+          contributions: {
+            byValue: [{ table: "page_variants", column: "page_id", equals: ["{abc}"] }],
+          },
+        },
+      }),
+    ).toThrow("no uuid as PostgreSQL writes one");
   });
 
   it("refuses a distinct read of a jsonb column, which has no values to list", () => {
@@ -563,5 +580,70 @@ describe("#1880 — renderRowsQuery reads the rows that came with the call", () 
 
   it("is the handle itself for a call that carries no rows", () => {
     expect(renderRowsQuery(nothing, { pageIds: [] })).toBe(nothing);
+  });
+});
+
+describe("#1880 — what a point sees of a table that declares its columns", () => {
+  const spec = {
+    byItem: [{ table: "page_variants", key: "page_id", group: "group_id" }],
+    columns: { page_variants: ["locale_code"] },
+  };
+  it("the declared columns, the key columns, id and created_at", () => {
+    expect([...(renderVisibleColumns(spec, "page_variants") ?? [])].sort()).toEqual(
+      ["created_at", "group_id", "id", "locale_code", "page_id"].sort(),
+    );
+    expect(renderVisibleColumns(spec, "locales")).toBeNull();
+    expect(
+      renderVisibleRow(
+        { id: "1", page_id: "p", group_id: "g", locale_code: "de", status: "x" },
+        renderVisibleColumns(spec, "page_variants") as ReadonlySet<string>,
+      ),
+    ).toEqual({ id: "1", page_id: "p", group_id: "g", locale_code: "de" });
+  });
+  it("the columns a filter names", () => {
+    expect(
+      renderFilterColumns({ a: 1, anyOf: { b: [1] }, orderBy: "c", limit: 3, since: "x" }).sort(),
+    ).toEqual(["a", "b", "c"]);
+  });
+  it("renderRowsQuery refuses a filter by a column the rows do not carry", async () => {
+    const q = renderRowsQuery(nothing, {
+      ownRows: { page_variants: [{ id: "1", page_id: "p", locale_code: "de" }] },
+      distinct: {},
+      ownRowsCover: { page_variants: [{ all: true as const }] },
+    });
+    expect(await q.list("page_variants", { locale_code: "de" })).toHaveLength(1);
+    await expect(q.list("page_variants", { status: "x" })).rejects.toThrow(
+      'sees no "status" of page_variants',
+    );
+    await expect(q.list("page_variants", { orderBy: "status" })).rejects.toThrow(
+      'sees no "status"',
+    );
+  });
+  it("renderRowsQuery refuses an anyOf entry that is no list", async () => {
+    const q = renderRowsQuery(nothing, {
+      ownRows: { page_variants: [{ id: "1", page_id: "p", locale_code: "de" }] },
+      distinct: {},
+      ownRowsCover: { page_variants: [{ all: true as const }] },
+    });
+    await expect(q.list("page_variants", { anyOf: { locale_code: "de" } })).rejects.toThrow(
+      "anyOf.locale_code must be a list of values",
+    );
+  });
+});
+
+describe("#1880 — a key as the column's text writes it", () => {
+  it("names what is wrong with another spelling", () => {
+    expect(renderKeySpellingError("uuid", "7b3c0a52-1d2e-4f5a-9b8c-0d1e2f3a4b5c")).toBeNull();
+    expect(renderKeySpellingError("ref:pages", "7B3C0A52-1D2E-4F5A-9B8C-0D1E2F3A4B5C")).toBeNull();
+    expect(renderKeySpellingError("uuid", "{7b3c0a52-1d2e-4f5a-9b8c-0d1e2f3a4b5c}")).not.toBeNull();
+    expect(renderKeySpellingError("int", 3)).toBeNull();
+    expect(renderKeySpellingError("int", "-3")).toBeNull();
+    expect(renderKeySpellingError("int", "03")).not.toBeNull();
+    expect(renderKeySpellingError("int", "0x10")).not.toBeNull();
+    expect(renderKeySpellingError("bool", "true")).toBeNull();
+    expect(renderKeySpellingError("bool", "yes")).not.toBeNull();
+    expect(renderKeySpellingError("string", "anything")).toBeNull();
+    expect(renderKeySpellingError("string", null)).toBeNull();
+    expect(renderKeySpellingError("string", { a: 1 })).not.toBeNull();
   });
 });
