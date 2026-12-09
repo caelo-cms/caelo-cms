@@ -125,7 +125,9 @@ export async function resolveModuleDeferrals(
       // once per chunk; the call reads nothing else.
       let call: PreparedRenderCall;
       try {
-        call = await prepareRenderCall(lp, "deferrals", moduleIds, scope);
+        call = await prepareRenderCall(lp, "deferrals", moduleIds, scope, {
+          callArgs: { moduleIds, modules: chunk },
+        });
       } catch (e) {
         const reason = `${label}: its own rows could not be read: ${e instanceof Error ? e.message : String(e)}`;
         if (reportPluginRenderFailure(scope, { slug: lp.slug, point: "deferrals", reason })) {

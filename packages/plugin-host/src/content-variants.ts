@@ -146,7 +146,7 @@ export async function resolveContentVariants(
             args: { pages: chunk, ...call.args },
             maxAnswerBytes: CONTENT_VARIANTS_ANSWER_MAX_BYTES,
           }),
-        { languagesOf: languagesIn(scope) },
+        { languagesOf: languagesIn(scope), callArgs: { pages: chunk } },
       );
       if (!r.ok) {
         const reason = `${label} failed: ${r.error.kind}: ${r.error.message}`;

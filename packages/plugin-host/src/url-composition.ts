@@ -433,6 +433,7 @@ export async function collectUrlAnnotations(
           operationName,
           args: { pageIds: [...pageIds], ...call.args },
         }),
+      { callArgs: { pageIds } },
     );
     if (!r.ok) {
       const reason = `url-composition: annotation op ${pluginSlug}.${operationName} failed: ${r.error.kind}: ${r.error.message}`;

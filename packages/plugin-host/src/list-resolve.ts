@@ -237,6 +237,7 @@ export async function askListResolve(
                 pageIds: pageScope.pageIds,
                 sourceNames: (pageScope.sources ?? []).map((s) => s.name),
               },
+              callArgs: { variants, scope: pageScope },
             }
           : {},
       );

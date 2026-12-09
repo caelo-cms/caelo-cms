@@ -105,14 +105,20 @@ export async function resolveShareImages(
     const label = `share-images: ${lp.slug}.${operationName}`;
     for (const chunk of chunkPageIds(pageIds, { maxIds: SHARE_IMAGES_PAGES_PER_CALL })) {
       // #1880 — under the point's declared reads, when it declares them.
-      const r = await runRenderCall(lp, "shareImages", chunk, scope, (call) =>
-        runPluginOperation({
-          invocation: call.invocation,
-          pluginSlug: lp.slug,
-          operationName,
-          args: { pageIds: chunk, ...call.args },
-          maxAnswerBytes: SHARE_IMAGES_ANSWER_MAX_BYTES,
-        }),
+      const r = await runRenderCall(
+        lp,
+        "shareImages",
+        chunk,
+        scope,
+        (call) =>
+          runPluginOperation({
+            invocation: call.invocation,
+            pluginSlug: lp.slug,
+            operationName,
+            args: { pageIds: chunk, ...call.args },
+            maxAnswerBytes: SHARE_IMAGES_ANSWER_MAX_BYTES,
+          }),
+        { callArgs: { pageIds: chunk } },
       );
       const tooLarge = r.ok
         ? Buffer.byteLength(JSON.stringify(r.value ?? null)) > SHARE_IMAGES_ANSWER_MAX_BYTES

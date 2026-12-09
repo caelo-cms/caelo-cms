@@ -369,6 +369,26 @@ describe("#1880 — a declared render point", () => {
       if (!call) throw new Error("the point declares its reads");
       expect(call.args.ownRows.versions).toBeUndefined();
       expect(call.args.ownRows.langs).toBeDefined();
+      // A few rows travel with a call of small arguments, and stay behind
+      // beside arguments that leave no room for them (a page whose
+      // placements carry 980 KB of values: one message holds both).
+      const few = items.slice(0, 10);
+      const small = await renderOwnRowsFor(
+        { ...plugin, tier: 2 },
+        "contributions",
+        few,
+        renderInvocation(MAIN_RENDER),
+        { callArgs: { pageIds: few } },
+      );
+      expect(small?.args.ownRows.versions).toHaveLength(few.length);
+      const crowded = await renderOwnRowsFor(
+        { ...plugin, tier: 2 },
+        "contributions",
+        few,
+        renderInvocation(MAIN_RENDER),
+        { callArgs: { pageIds: few, values: "x".repeat(980 * 1024) } },
+      );
+      expect(crowded?.args.ownRows.versions).toBeUndefined();
       expect(() =>
         call.gate.storageRead("plugin_storage.read_by_keys", {
           table: "versions",

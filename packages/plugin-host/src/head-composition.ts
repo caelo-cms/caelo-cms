@@ -343,6 +343,7 @@ async function askChunk(
         args: { pageIds: chunk, ...call.args },
         maxAnswerBytes: HEAD_ANSWER_MAX_BYTES,
       }),
+    { callArgs: { pageIds: chunk } },
   );
   if (!r.ok) {
     // A sandboxed answer over the cap is refused while its parts arrive.

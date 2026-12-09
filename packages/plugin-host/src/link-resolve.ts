@@ -344,14 +344,20 @@ async function askPlugin(
     // #1880 — under the point's declared reads, when it declares them. Its
     // answer is part of every page's face, which a Stage compares for every
     // page: nothing of it is recorded page by page.
-    const r = await runRenderCall(lp, "linkResolve", chunk, scope, (call) =>
-      runPluginOperation({
-        invocation: call.invocation,
-        pluginSlug: lp.slug,
-        operationName,
-        args: { pageIds: chunk, ...call.args },
-        maxAnswerBytes: LINK_RESOLVE_ANSWER_MAX_BYTES,
-      }),
+    const r = await runRenderCall(
+      lp,
+      "linkResolve",
+      chunk,
+      scope,
+      (call) =>
+        runPluginOperation({
+          invocation: call.invocation,
+          pluginSlug: lp.slug,
+          operationName,
+          args: { pageIds: chunk, ...call.args },
+          maxAnswerBytes: LINK_RESOLVE_ANSWER_MAX_BYTES,
+        }),
+      { callArgs: { pageIds: chunk } },
     );
     if (!r.ok) {
       const reason = `${label} failed: ${r.error.kind}: ${r.error.message}`;

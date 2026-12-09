@@ -41,7 +41,11 @@ import {
 import { joinHeldTransaction } from "@caelo-cms/query-api";
 import { pluginTableKey, RENDER_CORE_READS, type ReadKey, readKey } from "@caelo-cms/shared";
 import { BULK_READ_PAGE } from "./bulk-storage.js";
-import { DECLARED_ROWS_WIRE_BYTES, jsonWireBytes } from "./call-wire-budget.js";
+import {
+  DECLARED_ROWS_WIRE_BYTES,
+  jsonWireBytes,
+  PLUGIN_CALL_ARGS_BYTES,
+} from "./call-wire-budget.js";
 import { hostAdminQueryFor } from "./capabilities.js";
 import { readAllWithin } from "./content-feed/reader.js";
 import {
@@ -86,6 +90,12 @@ export interface DeclaredRenderOptions {
   readonly languagesOf?: (pageIds: readonly string[]) => Promise<ReadonlyMap<string, string>>;
   /** List resolve: what the call's scope names (its reads may name nothing else). */
   readonly scope?: RenderGateScope;
+  /**
+   * The call's own arguments, beside the declared rows: a sandboxed plugin
+   * receives both in one message, so the item rows stay behind when they
+   * would not fit beside these (a page with large placement values).
+   */
+  readonly callArgs?: unknown;
 }
 
 /**
@@ -427,10 +437,11 @@ export async function renderOwnRowsFor(
   // holds those reads to the same keys. A plugin in process has no message
   // to fit.
   const brokered = new Map<string, RenderRowsCover[]>();
-  if (
-    plugin.tier === 2 &&
-    jsonWireBytes({ ownRows, ownRowsCover: cover, distinct }) > DECLARED_ROWS_WIRE_BYTES
-  ) {
+  const room =
+    opts.callArgs === undefined
+      ? DECLARED_ROWS_WIRE_BYTES
+      : PLUGIN_CALL_ARGS_BYTES - jsonWireBytes(opts.callArgs);
+  if (plugin.tier === 2 && jsonWireBytes({ ownRows, ownRowsCover: cover, distinct }) > room) {
     for (const table of new Set([
       ...(spec.byItem ?? []).map((b) => b.table),
       ...(spec.byLanguage ?? []).map((b) => b.table),

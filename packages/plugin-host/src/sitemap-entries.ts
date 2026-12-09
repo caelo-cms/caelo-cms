@@ -194,14 +194,20 @@ export async function collectSitemapEntries(
     for (const call of calls) {
       const asked = new Set(call.pages.map((p) => p.pageId));
       // #1880 — under the point's declared reads, when it declares them.
-      const r = await runRenderCall(lp, "sitemapEntries", [...asked], opts, (declared) =>
-        runPluginOperation({
-          invocation: declared.invocation,
-          pluginSlug: lp.slug,
-          operationName,
-          args: { ...(call.args as object), ...declared.args },
-          maxAnswerBytes: SITEMAP_ANSWER_MAX_BYTES,
-        }),
+      const r = await runRenderCall(
+        lp,
+        "sitemapEntries",
+        [...asked],
+        opts,
+        (declared) =>
+          runPluginOperation({
+            invocation: declared.invocation,
+            pluginSlug: lp.slug,
+            operationName,
+            args: { ...(call.args as object), ...declared.args },
+            maxAnswerBytes: SITEMAP_ANSWER_MAX_BYTES,
+          }),
+        { callArgs: call.args },
       );
       const tooLarge = r.ok
         ? Buffer.byteLength(JSON.stringify(r.value ?? null)) > SITEMAP_ANSWER_MAX_BYTES

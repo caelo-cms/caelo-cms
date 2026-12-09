@@ -288,7 +288,9 @@ export async function sourceEntriesOf(
     let call: PreparedRenderCall | null = null;
     let ownError: string | null = null;
     try {
-      call = await prepareRenderCall(plugin, "listSources", chunk, scope);
+      call = await prepareRenderCall(plugin, "listSources", chunk, scope, {
+        callArgs: { pageIds: chunk, pageUrlStyle },
+      });
     } catch (e) {
       ownError = e instanceof Error ? e.message : String(e);
     }
