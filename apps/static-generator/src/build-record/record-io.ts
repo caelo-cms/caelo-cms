@@ -399,7 +399,13 @@ const RECORD_CHUNK = 500;
  */
 export async function writeRecordRows(
   tx: TransactionRunner,
-  write: { readonly runId: string; readonly targetId: string; readonly fullBuild: boolean },
+  write: {
+    readonly runId: string;
+    readonly targetId: string;
+    readonly fullBuild: boolean;
+    /** #1964 — false: the build writes the keys as rows in bulk when it ends (`BuildRun.keyRows`). */
+    readonly keyRows: boolean;
+  },
   rows: readonly RecordRow[],
 ): Promise<void> {
   const { runId, targetId } = write;
@@ -419,12 +425,14 @@ export async function writeRecordRows(
       observed: r.observed ?? null,
     }));
     // #1964 — the arrays this chunk replaces, for its keys as rows.
-    const before = await keyArraysOf(
-      tx,
-      "stage_page_dep_keys",
-      targetId,
-      chunk.map((r) => r.page_id),
-    );
+    const before = write.keyRows
+      ? await keyArraysOf(
+          tx,
+          "stage_page_dep_keys",
+          targetId,
+          chunk.map((r) => r.page_id),
+        )
+      : null;
     // Data-modifying parts of one statement see one snapshot: the page
     // changes compare with the record before this statement changes it.
     await tx.execute(sql`
@@ -493,6 +501,7 @@ export async function writeRecordRows(
       )
       SELECT 1
     `);
+    if (before === null) continue;
     // The array each page holds now, as the statement above left it: none
     // when removed, not built or reading nothing; as before when the row
     // does not say whether it is built.
@@ -542,6 +551,12 @@ export interface BuildRun {
   /** The changed-key mark it planned from; null: there was no key. */
   readonly keysThrough: string | null;
   readonly keyFacts: Readonly<Record<string, string>>;
+  /**
+   * #1964 — whether its chunks keep the keys as rows (`stage_build_runs.key_rows`):
+   * false for a build of every page that writes them in bulk when it ends.
+   * Absent: they do.
+   */
+  readonly keyRows?: boolean;
 }
 
 /** #1883 — a page whose face, as a run began, differed from the face the run before saw. */
@@ -662,9 +677,10 @@ export async function writeProgress(
     INSERT INTO stage_build_runs (run_id, target_id, keys_through, key_facts, key_rows)
     VALUES (${progress.run.runId}::uuid, ${targetId}::uuid,
             ${progress.run.keysThrough === null ? sql`NULL` : sql`${progress.run.keysThrough}::bigint`},
-            (${JSON.stringify(progress.run.keyFacts)}::text)::jsonb, true)
+            (${JSON.stringify(progress.run.keyFacts)}::text)::jsonb, ${progress.run.keyRows !== false})
     ON CONFLICT (run_id) DO UPDATE SET
-      keys_through = EXCLUDED.keys_through, key_facts = EXCLUDED.key_facts, key_rows = true
+      keys_through = EXCLUDED.keys_through, key_facts = EXCLUDED.key_facts,
+      key_rows = EXCLUDED.key_rows
   `);
   await tx.execute(sql`
     DELETE FROM stage_build_face_changes WHERE run_id = ${progress.run.runId}::uuid

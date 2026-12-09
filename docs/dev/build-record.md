@@ -273,7 +273,13 @@ The difference is computed in the generator, and the rows go to Postgres
 as parameter arrays under a custom plan: an anti-join of the unnested
 arrays inside one statement was planned from default row estimates as a
 nested loop, quadratic in a chunk's keys (a layout change that gave every
-page new keys took minutes at 3,620 pages). They are rebuilt from the arrays
+page new keys took minutes at 3,620 pages). A build of every page of a
+target with no rows yet (its first Stage) writes none chunk by chunk: its
+run says so (`stage_build_runs.key_rows` false) and the Stage that ends it
+writes them once, in bulk and in the index's order, from the arrays (a
+sorted insert into an empty index costs about a third of inserts into a
+growing one); a Stage that continues such a run rebuilds them first. The
+first reference check of every page does the same. They are rebuilt from the arrays
 (`rebuildDepKeyRows`, `rebuildReferenceKeyRows`, both behind
 `stage_build.rebuild_read_keys`) only when a writer since did not keep
 them. Each writer says whether it did: the Stage that ended last

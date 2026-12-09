@@ -59,6 +59,7 @@ import {
   loadRunPluginReads,
   mergeReads,
   rebuildKeyRows,
+  runsKeptKeyRows,
   stageConsumerName,
 } from "@caelo-cms/static-generator";
 import { sql } from "drizzle-orm";
@@ -407,6 +408,10 @@ export async function applyBuildRecord(
   await tx.execute(sql`
     DELETE FROM stage_run_plugin_reads WHERE run_id = ANY(${uuidArray(summary.progress.runIds)})
   `);
+  // #1964 — whether every run of the build kept the keys as rows chunk by
+  // chunk; a build of every page that began without any wrote none (its
+  // first Stage), and they are written in bulk below.
+  const keyRowsKept = await runsKeptKeyRows(tx, summary.progress.runIds);
   // #1883 — the generator wrote the rows and the run's page changes chunk
   // by chunk. A build of every page leaves no other page's row: only the
   // rows of its runs (the stopped ones it continued, and itself) stay.
@@ -428,6 +433,7 @@ export async function applyBuildRecord(
       WHERE r.target_id = ${target}::uuid AND NOT (r.run_id = ANY(${runs}))
     `);
   }
+  if (!keyRowsKept) await rebuildKeyRows(tx, "stage_page_dep_keys", target);
   await foldLineagePageChanges(tx, summary.progress.runIds);
   // Second review of #1883 — the rows the stopped runs wrote are this
   // build's: the next Stage keeps their pages from the build staging serves

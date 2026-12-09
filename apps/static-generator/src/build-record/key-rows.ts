@@ -137,6 +137,23 @@ export async function applyKeyRows(
 }
 
 /**
+ * Whether the target holds any row of `table`. A build of every page that
+ * starts without any (a target's first Stage) writes them once in bulk when
+ * it ends ({@link rebuildKeyRows}): one sorted insert into an empty index
+ * costs a fraction of one per chunk into a growing one.
+ */
+export async function hasKeyRows(
+  tx: TransactionRunner,
+  table: KeyRowsTable,
+  targetId: string,
+): Promise<boolean> {
+  const rows = (await tx.execute(sql`
+    SELECT EXISTS (SELECT 1 FROM ${sql.raw(table)} WHERE target_id = ${targetId}::uuid) AS has
+  `)) as unknown as { has: boolean }[];
+  return rows[0]?.has === true;
+}
+
+/**
  * Write the target's rows of `table` anew from their arrays: the
  * rebuild-from-source (CLAUDE.md §2), run when a writer since did not keep
  * them.
@@ -148,12 +165,14 @@ export async function rebuildKeyRows(
 ): Promise<void> {
   const { arrays, column } = SOURCES[table];
   await tx.execute(sql`DELETE FROM ${sql.raw(table)} WHERE target_id = ${targetId}::uuid`);
+  // Into the target's emptied range: distinct, in the index's order, and
+  // without the conflict check an insert into existing rows needs (about a
+  // third of its cost per row).
   await tx.execute(sql`
     INSERT INTO ${sql.raw(table)} (target_id, key, page_id)
-    SELECT a.target_id, k.key, a.page_id
+    SELECT DISTINCT a.target_id, k.key, a.page_id
     FROM ${sql.raw(arrays)} a CROSS JOIN LATERAL unnest(a.${sql.raw(column)}) AS k(key)
     WHERE a.target_id = ${targetId}::uuid
-    ORDER BY k.key, a.page_id
-    ON CONFLICT DO NOTHING
+    ORDER BY 2, 3
   `);
 }

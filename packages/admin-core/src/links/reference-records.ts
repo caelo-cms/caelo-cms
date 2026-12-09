@@ -46,6 +46,7 @@ import {
 import { CAELO_VERSION, type LinkPageVariant } from "@caelo-cms/shared";
 import {
   applyKeyRows,
+  hasKeyRows,
   keyArraysOf,
   keyRowsDiff,
   rebuildKeyRows,
@@ -109,7 +110,7 @@ function digestOf(value: unknown): string {
  * this is the computed value.
  */
 export const REFERENCE_CHECK_CODE =
-  "e5942ed0a14a079e36732bdcd57ee19206a98fbc4f272927c4acbaea2a75da98";
+  "aad80a897e15d4644a5d59ed65ec34f5d53d1e9f1170b521e6fc8ccb769d3cae";
 
 /**
  * What wrote a check's records: Caelo's release, the check's code and the
@@ -178,15 +179,19 @@ async function storePages(
   targetId: string,
   scanned: readonly PageRecord[],
   gone: readonly string[],
+  /** False: the caller writes the keys as rows in bulk afterwards. */
+  keyRows: boolean,
 ): Promise<void> {
   for (let at = 0; at < scanned.length; at += 500) {
     const slice = scanned.slice(at, at + 500);
-    const before = await keyArraysOf(
-      tx,
-      "stage_reference_keys",
-      targetId,
-      slice.map((r) => r.pageId),
-    );
+    const before = keyRows
+      ? await keyArraysOf(
+          tx,
+          "stage_reference_keys",
+          targetId,
+          slice.map((r) => r.pageId),
+        )
+      : null;
     const rows = slice.map((r) => ({
       page_id: r.pageId,
       keys: r.keys,
@@ -207,12 +212,13 @@ async function storePages(
             IS DISTINCT FROM
             (EXCLUDED.keys, EXCLUDED.issues, EXCLUDED.pending_import, EXCLUDED.target_face)
     `);
-    await applyKeyRows(
-      tx,
-      "stage_reference_keys",
-      targetId,
-      keyRowsDiff(before, new Map(slice.map((r) => [r.pageId, r.keys]))),
-    );
+    if (before !== null)
+      await applyKeyRows(
+        tx,
+        "stage_reference_keys",
+        targetId,
+        keyRowsDiff(before, new Map(slice.map((r) => [r.pageId, r.keys]))),
+      );
   }
   if (gone.length > 0) await dropPages(tx, targetId, sql`page_id = ANY(${uuidArray(gone)})`);
 }
@@ -735,6 +741,7 @@ async function checkAndStore(
   targetId: string,
   scope: ReferenceScope,
   ids: readonly string[],
+  keyRows = true,
 ): Promise<void> {
   for (let at = 0; at < ids.length; at += REFERENCE_CHUNK_PAGES) {
     const slice = ids.slice(at, at + REFERENCE_CHUNK_PAGES);
@@ -743,6 +750,7 @@ async function checkAndStore(
       targetId,
       await scanPages(tx, scope, slice),
       slice.filter((id) => !scope.targetById.has(id)),
+      keyRows,
     );
   }
 }
@@ -790,7 +798,11 @@ export async function updateReferenceRecords(
   // do not pay the first Stage's write again.
   const all = async (): Promise<number> => {
     await dropPages(tx, targetId, sql`NOT (page_id = ANY(${uuidArray(scope.scanOrder)}))`);
-    await checkAndStore(tx, targetId, scope, scope.scanOrder);
+    // #1964 — without any keys as rows yet (the first check), they are
+    // written once at the end, in bulk, not chunk by chunk.
+    const bulk = !(await hasKeyRows(tx, "stage_reference_keys", targetId));
+    await checkAndStore(tx, targetId, scope, scope.scanOrder, !bulk);
+    if (bulk) await rebuildKeyRows(tx, "stage_reference_keys", targetId);
     return scope.scanOrder.length;
   };
   let checked: number;

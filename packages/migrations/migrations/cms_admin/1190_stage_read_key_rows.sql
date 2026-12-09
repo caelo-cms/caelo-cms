@@ -84,7 +84,7 @@ CREATE POLICY stage_page_dep_keys_authenticated_scope ON stage_page_dep_keys
 
 -- The backfill: every array's keys as rows, and the marks that say so.
 INSERT INTO stage_page_dep_keys (target_id, key, page_id)
-SELECT d.target_id, k.key, d.page_id
+SELECT DISTINCT d.target_id, k.key, d.page_id
   FROM stage_page_deps d CROSS JOIN LATERAL unnest(d.deps) AS k(key)
 ORDER BY 1, 2, 3
 ON CONFLICT DO NOTHING;
@@ -92,7 +92,7 @@ UPDATE stage_build_state SET build_facts = build_facts || '{"keyRows": true}'::j
  WHERE NOT (build_facts ? 'keyRows');
 UPDATE stage_build_runs SET key_rows = true WHERE NOT key_rows;
 INSERT INTO stage_reference_keys (target_id, key, page_id)
-SELECT x.target_id, k.key, x.page_id
+SELECT DISTINCT x.target_id, k.key, x.page_id
   FROM stage_reference_pages x CROSS JOIN LATERAL unnest(x.keys) AS k(key)
 ORDER BY 1, 2, 3
 ON CONFLICT DO NOTHING;

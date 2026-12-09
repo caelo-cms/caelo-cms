@@ -22,6 +22,7 @@ export {
 export type { PageEntries } from "./build-record/entries.js";
 export {
   applyKeyRows,
+  hasKeyRows,
   type KeyRowsDiff,
   type KeyRowsTable,
   keyArraysOf,
@@ -33,6 +34,7 @@ export {
   loadChanges,
   loadRunPluginReads,
   mergeReads,
+  runsKeptKeyRows,
   stageConsumerName,
 } from "./build-record/record-io.js";
 export { SiteFiles } from "./build-record/site-files.js";
