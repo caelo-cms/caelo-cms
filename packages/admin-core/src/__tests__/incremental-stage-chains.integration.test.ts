@@ -98,6 +98,14 @@ async function dropPluginSchemas(): Promise<void> {
   }
 }
 
+/**
+ * The site name before the first fresh site; undefined until then. The
+ * chains rename the site, and `site_defaults` survives the database reset
+ * (a seed-bearing table), so `afterAll` restores it: a later file in the
+ * same shard renders it into every page's head.
+ */
+let siteNameBefore: string | null | undefined;
+
 /** A fresh database and site: the oracle site, its plugins, a module shared by two pages. */
 async function freshSite(name: string): Promise<OracleSite> {
   if (site !== null) await site.close();
@@ -107,6 +115,12 @@ async function freshSite(name: string): Promise<OracleSite> {
   await dropPluginSchemas();
   const s = await OracleSite.open(`${PFX}-${name}`);
   site = s;
+  if (siteNameBefore === undefined) {
+    const [defaults] = (await s.sql(
+      (tx) => tx`SELECT site_name FROM site_defaults WHERE id = 1`,
+    )) as { site_name: string | null }[];
+    siteNameBefore = defaults?.site_name ?? null;
+  }
   const report = await bootstrap({
     infra: {
       adapter: s.adapter,
@@ -135,7 +149,13 @@ async function freshSite(name: string): Promise<OracleSite> {
 }
 
 afterAll(async () => {
-  if (site !== null) await site.close();
+  if (site !== null) {
+    if (siteNameBefore !== undefined) {
+      const name = siteNameBefore;
+      await site.sql((tx) => tx`UPDATE site_defaults SET site_name = ${name} WHERE id = 1`);
+    }
+    await site.close();
+  }
   resetPluginHost();
   await dropPluginSchemas();
 });

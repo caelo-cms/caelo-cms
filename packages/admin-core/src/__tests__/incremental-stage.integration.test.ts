@@ -40,14 +40,25 @@ const SEED = Number(process.env.CAELO_ORACLE_SEED ?? "1881");
 const BATCH = ORACLE_PAGE_BATCH;
 
 let site: OracleSite;
+/**
+ * The site name before this file renames it. `site_defaults` survives the
+ * per-file reset (a seed-bearing table), so a test that changes it restores
+ * it: a later file in the same shard renders it into every page's head.
+ */
+let siteNameBefore: string | null = null;
 
 beforeAll(async () => {
   resetPluginHost();
   site = await OracleSite.open(PFX);
+  const [defaults] = (await site.sql(
+    (tx) => tx`SELECT site_name FROM site_defaults WHERE id = 1`,
+  )) as { site_name: string | null }[];
+  siteNameBefore = defaults?.site_name ?? null;
   await site.seed();
 }, 180_000);
 
 afterAll(async () => {
+  await site.sql((tx) => tx`UPDATE site_defaults SET site_name = ${siteNameBefore} WHERE id = 1`);
   await site.close();
 });
 
