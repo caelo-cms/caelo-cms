@@ -259,12 +259,15 @@ export interface TransactionOptions {
  * docs/dev/connection-budget.md), and the connections' lifetime
  * ({@link POOL_MAX_LIFETIME_SECONDS}).
  *
- * #1971 — while the lifetime is on, this timer never fires first: a
- * connection that sat unused for 300 s is at least 300 s old, so its
- * lifetime ended no later than its idle time. The protection against
- * GCP's ten-minute idle drop then comes from the lifetime; this timer is
+ * #1971 — while the lifetime is on, this timer never fires first. Bun's
+ * lifetime closes an unused connection by itself once it is over, as this
+ * timer does (pool-guard.integration.test.ts pins both), and a connection
+ * that sat unused for 300 s is at least 300 s old, so its lifetime ended
+ * no later than its idle time. The protection against GCP's ten-minute
+ * idle drop then comes from the lifetime for the work pools; this timer is
  * what keeps it where the lifetime is off
- * (`CAELO_DB_POOL_MAX_LIFETIME_SECONDS=0`, the per-flow budget's admin).
+ * (`CAELO_DB_POOL_MAX_LIFETIME_SECONDS=0`, the per-flow budget's admin)
+ * and on the adapter's one-connection cancel pool, which has no lifetime.
  * Keep it, so turning the lifetime off never brings back connections the
  * network has forgotten.
  */
@@ -272,15 +275,17 @@ export const POOL_IDLE_TIMEOUT_SECONDS = 300;
 
 /**
  * #1971 — the longest a pooled connection lives, in seconds, plus the
- * transaction running when it ends. Bun.SQL replaces a connection whose
- * lifetime is over between two uses: a transaction or a reservation
- * running at that moment finishes on it first (it closes on release;
- * pool-guard.integration.test.ts pins this), and the next checkout opens a
- * new connection. It holds for every pool of every {@link DatabaseAdapter}:
- * the admin's cms_admin and cms_public pools, the gateways' public pools,
- * the staging adapter, the static generator's and the jobs'. Since no
- * connection lives past it, it is also what keeps a pooled connection
- * younger than GCP's ten-minute idle drop (see
+ * transaction running when it ends. Bun.SQL closes a connection once its
+ * lifetime is over: an unused one at once, a busy one when its
+ * transaction or reservation ends (it closes on release; the running work
+ * is never cut short). pool-guard.integration.test.ts pins both. The next
+ * checkout opens a new connection. It holds for the two work pools of
+ * every {@link DatabaseAdapter} (its cms_admin pool and its public one):
+ * the admin's, the gateways', the staging adapter's, the static
+ * generator's and the jobs'. Not for the LISTEN connection and the
+ * one-connection cancel pool (#1843), which run no work of their own and
+ * keep the idle timeout. Since no work connection lives past it, it is
+ * also what keeps them younger than GCP's ten-minute idle drop (see
  * {@link POOL_IDLE_TIMEOUT_SECONDS}).
  *
  * What a connection holds grows with everything it has run, and the pool
