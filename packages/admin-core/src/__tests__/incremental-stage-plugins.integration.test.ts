@@ -33,6 +33,7 @@ import {
   renderReadKindsByTable,
   resetPluginHost,
   runPluginOperation,
+  setListUnitReadsOffForTest,
   setRenderReadMappingOffForTest,
   setUnseenColumnsOffForTest,
 } from "@caelo-cms/plugin-host";
@@ -42,7 +43,7 @@ import ratingsPlugin from "@caelo-cms/plugin-ratings";
 import seoPlugin from "@caelo-cms/plugin-seo";
 import siteAssistantPlugin from "@caelo-cms/plugin-site-assistant";
 import siteSearchPlugin from "@caelo-cms/plugin-site-search";
-import { pluginTableKey, type RenderReadKind, readKey } from "@caelo-cms/shared";
+import { CATCH_ALL, pluginTableKey, type RenderReadKind, readKey } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { runDataImport } from "../data-imports/run.js";
 import { getMediaStorage } from "../media/storage.js";
@@ -1062,4 +1063,96 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
     );
     expect(plan.kind).toBe("incremental");
   }, 300_000);
+
+  // #1970 — a page that shows the language switcher in German overlays a
+  // plugin source (`overlayUnit:source/language_links`). Its overlay reads
+  // the source's translations only (international-site declares
+  // `units.source`), so another page's address or title is none of its
+  // business: only the pages whose switcher shows that page follow it.
+  it("another page's title: a German page showing only the switcher is not built", async () => {
+    site.ids.contact = await site.page("contact");
+    site.ids.kontakt = await site.page("kontakt");
+    await site.sql(
+      (tx) =>
+        tx`UPDATE pages SET first_published_at = now() - interval '2 days'
+           WHERE id IN (${site.ids.contact}::uuid, ${site.ids.kontakt}::uuid)`,
+    );
+    await plugin("international-site", "link_page_variants", {
+      groupPageId: site.ids.contact,
+      pageId: site.ids.kontakt,
+      localeCode: "de",
+    });
+    // The German page shows the shared menu too, as every page of a site
+    // whose header shows it (the German header here is the language's own
+    // since an earlier test): its batch asks list resolve for German.
+    await site.run("pages.build_page", {
+      page: { pageId: site.ids.kontakt },
+      modules: [
+        {
+          blockName: "content",
+          displayName: `${PFX} kontakt menu`,
+          description: "The main menu, in the page.",
+          kind: "content",
+          html: '<nav class="menu">{{#menu}}<a href="{{link}}">{{label}}</a>{{/menu}}</nav>',
+          fields: [
+            {
+              name: "menu",
+              kind: "list",
+              label: "Menu",
+              listType: "links",
+              bind: "shared",
+              list: `caelo:list/${site.menuListId}`,
+            },
+          ],
+          content: { source: "inline", values: {} },
+        },
+      ],
+    });
+    await site.run("modules.insert_from_plugin_template", {
+      plugin: "international-site",
+      template: "language-switcher",
+      displayName: `${PFX} contact switcher`,
+      place: {
+        target: { kind: "pages", pageIds: [site.ids.contact, site.ids.kontakt] },
+        blockName: "content",
+        position: "bottom",
+      },
+    });
+    await mutateAndCompare(async () => {});
+    const kontakt = site.ids.kontakt as string;
+    expect(await site.recording(readKey.overlayUnit("source/language_links"))).toContain(kontakt);
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+    let round = 0;
+    const retitle = async () => {
+      round += 1;
+      await site.run("pages.update", { pageId: site.ids.story, title: `Page story ${round}` });
+      const staged = await site.stage();
+      return { staged, built: await site.builtPages(staged.runId) };
+    };
+    try {
+      const { staged, built } = await retitle();
+      expect(staged.plan.kind).toBe("incremental");
+      expect(built).toContain(site.ids.story);
+      expect(built).not.toContain(kontakt);
+      await site.expectOracleEquals(staged);
+      // The negative control: with every unit taking everything again (as
+      // before #1970), the German page's switcher follows every page's
+      // face (`targets:*`). Its record is written when it is built, so it
+      // is built once with the reads off first.
+      setListUnitReadsOffForTest(true);
+      try {
+        await site.body(kontakt, "Kontakt", null);
+        await site.stage();
+        expect(await site.recording(CATCH_ALL.targets)).toContain(kontakt);
+        expect((await retitle()).built).toContain(kontakt);
+      } finally {
+        setListUnitReadsOffForTest(false);
+      }
+      // Its record without the catch-all again, as a build of every page holds it.
+      await site.body(kontakt, "Kontakt, wieder", null);
+      await site.expectOracleEquals(await site.stage());
+    } finally {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    }
+  }, 600_000);
 });

@@ -100,6 +100,11 @@ export const RENDER_OWN_ROWS: RenderOwnRowsManifest = {
     tables: ["locales"],
     byValue: [PREFIX_SETTING],
     columns: { page_variants: VARIANT_COLUMNS },
+    // #1970 — a plugin source's entries carry texts only (no links, no
+    // terms): their overlay is their translations by address, in the
+    // site's languages, not the pages and placements the batch names
+    // (list-translation.ts `collectSources`).
+    units: { source: { tables: ["locales"] } },
     core: [
       { operation: "list_types.list", pages: "site" },
       { operation: "lists.list", pages: "scope" },

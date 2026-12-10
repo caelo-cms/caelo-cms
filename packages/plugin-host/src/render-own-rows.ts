@@ -25,6 +25,8 @@
 import {
   BULK_KEYS_MAX,
   type ContentFeedRow,
+  LIST_UNIT_KINDS,
+  type ListUnitKind,
   type PluginInvocation,
   type PluginTableDecl,
   RENDER_OWN_ROWS_BYTES,
@@ -732,6 +734,12 @@ export interface ListOverlayUnitReads {
   readonly address: readonly { readonly table: string; readonly column: string }[];
   /** The keys every unit of the plugin takes. */
   readonly keys: readonly ReadKey[];
+  /**
+   * #1970 — the keys a unit of one kind takes, for the kinds the
+   * declaration says what their overlay reads (`units`); any other kind
+   * takes {@link keys}.
+   */
+  readonly units: Readonly<Partial<Record<ListUnitKind, readonly ReadKey[]>>>;
 }
 
 /** {@link ListOverlayUnitReads} of a list-resolve plugin, or null when its point declares nothing. */
@@ -739,36 +747,72 @@ export function listOverlayUnitReads(plugin: LoadedPlugin): ListOverlayUnitReads
   const spec = plugin.definition.renderOwnRows?.listResolve;
   if (!spec) return null;
   const pid = plugin.pluginId;
-  const keys = new Set<ReadKey>([
-    pluginTableKey(pid, "caelo_config"),
-    pluginTableKey(pid, "caelo_entity_config"),
-  ]);
   const address: { table: string; column: string }[] = [];
-  const whole = (table: string) => {
-    keys.add(pluginTableKey(pid, table));
-    keys.add(readKey.pluginReaders(pid, table));
-  };
-  for (const b of spec.byKey ?? []) {
-    keys.add(readKey.pluginReaders(pid, b.table));
+  for (const b of spec.byKey ?? [])
     if (b.as === "address") address.push({ table: b.table, column: b.column });
-    else whole(b.table);
-  }
-  for (const b of spec.byItem ?? []) whole(b.table);
-  for (const b of spec.byLanguage ?? []) whole(b.table);
-  for (const t of spec.tables ?? []) whole(t);
-  for (const d of spec.distinct ?? []) whole(d.table);
-  for (const v of spec.byValue ?? []) {
-    keys.add(readKey.pluginReaders(pid, v.table));
-    if (v.prefix !== undefined) keys.add(readKey.pluginRowPrefix(pid, v.table, v.column, v.prefix));
-    const kind = renderColumnKind(plugin.definition.tables?.[v.table]?.columns, v.column);
-    for (const value of v.equals ?? [])
-      keys.add(readKey.pluginRow(pid, v.table, v.column, renderKeyText(kind, value)));
-  }
-  for (const c of spec.core ?? []) {
-    const reach = RENDER_CORE_READS[c.operation];
-    const pages = renderCorePages(c);
-    if (pages === "site") for (const k of reach?.site ?? []) keys.add(k);
-    if (pages === "scope") for (const k of reach?.scope ?? []) keys.add(k);
-  }
-  return { pluginId: pid, address, keys: [...keys].sort() };
+  /**
+   * The keys of the reads `tables` and `core` allow (null: every read of
+   * the declaration). A unit reads its own address rows by key: their
+   * readers' key always counts, the rows themselves are the unit's own.
+   */
+  const keysOf = (allowed: {
+    readonly tables: ReadonlySet<string> | null;
+    readonly core: ReadonlySet<string> | null;
+  }): ReadKey[] => {
+    const keys = new Set<ReadKey>([
+      pluginTableKey(pid, "caelo_config"),
+      pluginTableKey(pid, "caelo_entity_config"),
+    ]);
+    const reads = (table: string) => allowed.tables === null || allowed.tables.has(table);
+    const whole = (table: string) => {
+      if (!reads(table)) return;
+      keys.add(pluginTableKey(pid, table));
+      keys.add(readKey.pluginReaders(pid, table));
+    };
+    for (const b of spec.byKey ?? []) {
+      if (b.as === "address") keys.add(readKey.pluginReaders(pid, b.table));
+      else whole(b.table);
+    }
+    for (const b of spec.byItem ?? []) whole(b.table);
+    for (const b of spec.byLanguage ?? []) whole(b.table);
+    for (const t of spec.tables ?? []) whole(t);
+    for (const d of spec.distinct ?? []) whole(d.table);
+    for (const v of spec.byValue ?? []) {
+      if (!reads(v.table)) continue;
+      keys.add(readKey.pluginReaders(pid, v.table));
+      if (v.prefix !== undefined)
+        keys.add(readKey.pluginRowPrefix(pid, v.table, v.column, v.prefix));
+      const kind = renderColumnKind(plugin.definition.tables?.[v.table]?.columns, v.column);
+      for (const value of v.equals ?? [])
+        keys.add(readKey.pluginRow(pid, v.table, v.column, renderKeyText(kind, value)));
+    }
+    for (const c of spec.core ?? []) {
+      if (allowed.core !== null && !allowed.core.has(c.operation)) continue;
+      const reach = RENDER_CORE_READS[c.operation];
+      const pages = renderCorePages(c);
+      if (pages === "site") for (const k of reach?.site ?? []) keys.add(k);
+      if (pages === "scope") for (const k of reach?.scope ?? []) keys.add(k);
+    }
+    return [...keys].sort();
+  };
+  const units: Partial<Record<ListUnitKind, readonly ReadKey[]>> = {};
+  if (!unitsOffForTest)
+    for (const kind of LIST_UNIT_KINDS) {
+      const u = spec.units?.[kind];
+      if (u !== undefined)
+        units[kind] = keysOf({ tables: new Set(u.tables ?? []), core: new Set(u.core ?? []) });
+    }
+  return { pluginId: pid, address, keys: keysOf({ tables: null, core: null }), units };
+}
+
+/**
+ * The plugin oracle's negative control for #1970: true makes every list
+ * unit take everything its plugin's list resolve declares, as before units
+ * said what their overlay reads. False everywhere but in that test.
+ */
+let unitsOffForTest = false;
+
+/** Switch the per-unit reads off for the oracle's negative control. */
+export function setListUnitReadsOffForTest(off: boolean): void {
+  unitsOffForTest = off;
 }

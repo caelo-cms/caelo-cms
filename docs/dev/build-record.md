@@ -369,7 +369,17 @@ Beyond the journal:
   plans, and keeps one digest per list in the build's facts (`list:<id>`): a
   list whose translations, hidden entries or linked versions changed builds
   the pages that show it, whichever data it came from. Proof: the plugin
-  oracle's menu entry hidden in German.
+  oracle's menu entry hidden in German. A content's local list, a plugin
+  source or a page's properties shown in a non-default language
+  (`overlayUnit:<kind>/<id>`) takes the plugin's list-resolve reads, with
+  its own translations by list address; where the declaration says what a
+  kind's overlay reads (`renderOwnRows.listResolve.units`, #1970), only
+  those. international-site's plugin sources read their translations and
+  the languages only, so a page that shows the language switcher does not
+  take the scope's `pages.list` and `pages.list_shared_content` (every
+  page's face, `targets:*`, and every placement, `placements:*`). Proof:
+  the plugin oracle's "another page's title" (a German page showing only
+  the switcher is not built; with `setListUnitReadsOffForTest` it is).
 - **A page's alternates** show other pages' addresses: the head point's host
   records each named page's face (`entry:`) for the page that names it, and
   the URL annotations' reads every page makes for its own address.
