@@ -580,9 +580,9 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     await site.expectOracleEquals(last);
   }, 300_000);
 
-  it("#1964 — a record whose last Stage did not keep the keys as rows (v0.12.29 after a rollback): the next Stage rebuilds them from the arrays and plans from them", async () => {
+  it("#1964 — a record whose last Stage did not keep the keys as rows (v0.12.29 or v0.12.30 after a rollback): the next Stage rebuilds them from the arrays and plans from them", async () => {
     await site.stage();
-    // As a Stage of v0.12.29 leaves the record: its build facts without the
+    // As a Stage of v0.12.29 or v0.12.30 leaves the record: its build facts without the
     // mark, the arrays of what it built, and none of the rows (here, rows
     // that no longer match: one lost, one stale).
     const [kept] = (await site.sql(
@@ -615,7 +615,7 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
 
   it("#1964 — a build of every page over rows nobody kept (the first Stage after an update) writes them anew when it ends", async () => {
     await site.stage();
-    // Stale rows, and the mark gone: what an update leaves (migration 1190
+    // Stale rows, and the mark gone: what an update leaves (migration 1192
     // sets no mark).
     const [kept] = (await site.sql(
       (tx) => tx`SELECT page_id::text AS page_id, key FROM stage_page_dep_keys

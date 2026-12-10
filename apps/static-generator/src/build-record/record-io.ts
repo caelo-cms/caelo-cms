@@ -244,10 +244,10 @@ export async function loadChanges(
  * #1964 — whether the keys as rows (`stage_page_dep_keys`) can be trusted to
  * equal the arrays (`stage_page_deps`) they are derived from. A Caelo that
  * keeps the rows writes both in one statement; one that predates them
- * (v0.12.29, after a rollback) writes only the arrays. Every record row was
+ * (v0.12.29 or v0.12.30, after a rollback) writes only the arrays. Every record row was
  * written by the Stage that ended last or by a run of the build that has
  * not ended; each says whether it kept the rows (`build_facts.keyRows`,
- * `stage_build_runs.key_rows`, migration 1190). When one did not, the rows
+ * `stage_build_runs.key_rows`, migration 1192). When one did not, the rows
  * are rebuilt before anything reads or diffs them.
  *
  * @param ended whether the Stage that ended last kept the rows; null when

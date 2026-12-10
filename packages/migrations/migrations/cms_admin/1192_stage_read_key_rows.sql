@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1190 — the readers of changed keys as an indexed equality join (#1964;
+-- 1192 — the readers of changed keys as an indexed equality join (#1964;
 -- docs/dev/build-record.md "Readers of changed keys" and "The reference
 -- check").
 --
@@ -38,16 +38,17 @@
 -- about half of their cost). A deleted deploy target takes its rows with
 -- it through the trigger below instead, in the same statement.
 --
--- Expand-only. v0.12.29, the latest release, ships 1150 and 1152: it reads
--- and writes `stage_page_deps.deps`, `stage_build_runs` and the reference
--- records as before and never touches the new tables or columns. The GIN
--- indexes it had are dropped, which changes none of its plans (row
--- security kept them unused) and only spares its writes their upkeep. It
--- sets none of the marks (`build_facts.keyRows`, `stage_build_runs.key_rows`
--- keep their default, `stage_reference_state.key_rows_at` stays behind its
--- `updated_at`), so after a rollback to it and the next update the rows
--- are written anew from the arrays it left. The two columns added below
--- are new and defaulted or nullable.
+-- Expand-only. The latest releases, v0.12.29 and v0.12.30 (whose 1191 is
+-- the update flow's), ship 1150 and 1152: they read and write
+-- `stage_page_deps.deps`, `stage_build_runs` and the reference records as
+-- before and never touch the new tables or columns. The GIN indexes they
+-- had are dropped, which changes none of their plans (row security kept
+-- them unused) and only spares their writes the upkeep. They set none of
+-- the marks (`build_facts.keyRows`, `stage_build_runs.key_rows` keep their
+-- default, `stage_reference_state.key_rows_at` stays behind its
+-- `updated_at`), so after a rollback to one of them and the next update
+-- the rows are written anew from the arrays it left. The two columns added
+-- below are new and defaulted or nullable.
 
 BEGIN;
 SET LOCAL caelo.actor_kind = 'system';

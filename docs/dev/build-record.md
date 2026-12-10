@@ -14,12 +14,12 @@ Per staging target (migration 1130):
 | `stage_build_state` | the run whose files the record describes (`base_run_id`), the site key and its parts, what plugins' per-page render points read, the build facts (`keyFacts`: placement counts and withheld-module verdicts by read key; `siteFiles`: the hash of each sitemap part) |
 | `stage_page_records` | per page: its face digest and link digest, its stored set face, whether it is built, its files with their hashes, the page sets it showed (`page_sets`), whether it showed the run's time (`clock`), and its entries for the site files (`entries`). A row the Stage wrote as it was is not rewritten |
 | `stage_page_deps` | per built page: the read keys its build read, rewritten only when they changed — a Stage rebuilds many pages whose keys stay the same |
-| `stage_page_dep_keys` | migration 1190 (#1964): the same keys one per row, `(target_id, key, page_id)`, the planner's readers of the changed keys (see "Readers of changed keys") |
+| `stage_page_dep_keys` | migration 1192 (#1964): the same keys one per row, `(target_id, key, page_id)`, the planner's readers of the changed keys (see "Readers of changed keys") |
 | `stage_page_records_pending` | unused since #1883 (the record is written per chunk); dropped by a later contract migration |
 | `stage_build_progress` | migration 1150 (#1883): the build that has not ended yet — its runs (oldest first), its site key, whether its first run built every page |
 | `stage_build_runs`, `stage_build_face_changes` | migration 1150 (#1883): per run of that build, the changed-key mark and the key facts it planned with, and the faces it saw change as it began (see "Continuing") |
 | `stage_reference_pages`, `stage_reference_state` | migration 1152 (#1926): per page, its link issues and what its references read; per target, which Stage brought them up to date (see "The reference check") |
-| `stage_reference_keys` | migration 1190 (#1964): what each page's references read, one key per row: the reference check's readers |
+| `stage_reference_keys` | migration 1192 (#1964): what each page's references read, one key per row: the reference check's readers |
 | `stage_run_plugin_reads` | migration 1150 (#1883): per run, what its plugins' per-page calls read so far, for the Stage that continues it |
 | `stage_changed_keys` | the read keys the journal reports changed since the record's build, numbered; a Stage plans from them and clears what it read |
 | `stage_run_pages` | per run, each page's change (added, changed, moved, same, removed) for the Publish live review |
@@ -295,7 +295,7 @@ Stage that ended last (`stage_build_state.build_facts.keyRows`), each run
 of a build that has not ended (`stage_build_runs.key_rows`), the check
 that wrote the reference records (`stage_reference_state.key_rows_at`, the
 same instant as its `updated_at`; a writer that predates the rows moves
-only `updated_at`). Migration 1190 sets no mark and writes no row, so
+only `updated_at`). Migration 1192 sets no mark and writes no row, so
 nothing vouches for rows a writer of another release may still change.
 Rows nobody kept are written anew only when a reader needs them:
 
@@ -315,15 +315,16 @@ Rows nobody kept are written anew only when a reader needs them:
   when it ends; a branch's check does not plan from such records.
 
 `stage_build.rebuild_read_keys` rebuilds both. That is what makes a
-rollback safe: v0.12.29 writes only the arrays and none of the marks, and
-the next Stage after the update back writes the rows anew from them. A
+rollback safe: v0.12.29 and v0.12.30 write only the arrays and none of the
+marks, and the next Stage after the update back writes the rows anew from
+them. A
 release that keeps the rows rewrites nothing.
 
 The key tables have no foreign key to `deploy_targets`: one would check
 every row written (a target's first Stage writes about 87 a page, and the
 check was about half of their cost). A deleted deploy target takes its
 rows with it through a statement trigger on `deploy_targets`
-(`caelo_stage_key_rows_target_delete`, migration 1190), in the deleting
+(`caelo_stage_key_rows_target_delete`, migration 1192), in the deleting
 statement and under its caller's row security.
 Maintained == rebuilt: the oracle compares the rows with the arrays after
 every Stage (`keyRowsDrift`), the reference test with a rebuild.
