@@ -39,21 +39,22 @@ ALTER TABLE google_organisation_record FORCE ROW LEVEL SECURITY;
 -- Any authenticated session may read: the identity gate runs in human and
 -- AI requests, and a domain is no secret. Only the system writes, after
 -- the admin verified the IAP assertion (CLAUDE.md §2: at the Postgres
--- layer, not only in the route).
+-- layer, not only in the route). The setting tests go through the 0475
+-- helpers, which the planner estimates as "passes" (rls-planner gate).
 DROP POLICY IF EXISTS google_organisation_record_read ON google_organisation_record;
 CREATE POLICY google_organisation_record_read ON google_organisation_record FOR SELECT
   USING (NULLIF(current_setting('caelo.actor_kind', true), '') IS NOT NULL);
 DROP POLICY IF EXISTS google_organisation_record_write ON google_organisation_record;
 CREATE POLICY google_organisation_record_write ON google_organisation_record FOR INSERT
-  WITH CHECK (current_setting('caelo.actor_kind', true) = 'system');
+  WITH CHECK (caelo_setting_is('caelo.actor_kind', 'system'));
 -- A fresh proof replaces it (system only, audited by the op). The system
 -- may delete it (a reset; the integration tests' cleanup), nobody else.
 DROP POLICY IF EXISTS google_organisation_record_update ON google_organisation_record;
 CREATE POLICY google_organisation_record_update ON google_organisation_record FOR UPDATE
-  USING (current_setting('caelo.actor_kind', true) = 'system')
-  WITH CHECK (current_setting('caelo.actor_kind', true) = 'system');
+  USING (caelo_setting_is('caelo.actor_kind', 'system'))
+  WITH CHECK (caelo_setting_is('caelo.actor_kind', 'system'));
 DROP POLICY IF EXISTS google_organisation_record_delete ON google_organisation_record;
 CREATE POLICY google_organisation_record_delete ON google_organisation_record FOR DELETE
-  USING (current_setting('caelo.actor_kind', true) = 'system');
+  USING (caelo_setting_is('caelo.actor_kind', 'system'));
 
 COMMIT;

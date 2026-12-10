@@ -99,6 +99,8 @@ describe("proveOrganisation", () => {
       "bob@gmail.com",
       "bob@googlemail.com",
       "bob@outlook.com",
+      "bob@mail.com",
+      "bob@yandex.com",
       "robot@acme-project.iam.gserviceaccount.com",
       "123@cloudservices.gserviceaccount.com",
     ]) {
