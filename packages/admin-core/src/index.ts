@@ -410,6 +410,7 @@ export {
   GOOGLE_SIGN_IN_SETTINGS_PATH,
   googleIapGate,
   type IdentityGate,
+  ownerOrganisationDomain,
   setIdentityGateEnvForTests,
 } from "./security/identity-gate.js";
 export type { OperatorAccessTrigger } from "./security/operator-access/gcp-job-trigger.js";

@@ -17,6 +17,7 @@ import {
   ensureRemoteMcpEdge,
   findRemoteMcpTarget,
   type LiveUrlMap,
+  orgDomainNotReadNote,
   planUrlMapPaths,
   type RemoteMcpTarget,
   resolveGoogleOrgDomain,
@@ -490,7 +491,7 @@ describe("resolveRemoteMcpIdentity", () => {
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(r.identity.googleOrgDomain).toBeUndefined();
-    expect(r.orgDomainError).toContain("Organization Viewer");
+    expect(r.orgDomainError).toContain("PERMISSION_DENIED");
   });
 
   it("gcp: reads the IAP-enabled admin backend service's numeric id", async () => {
@@ -534,14 +535,14 @@ describe("resolveGoogleOrgDomain (#914)", () => {
     expect(await resolveGoogleOrgDomain("acme", { run })).toEqual({ ok: true, domain: "none" });
   });
 
-  it("fails naming the missing role when the organisation cannot be read", async () => {
+  it("fails naming what it read when the organisation cannot be read", async () => {
     const { run } = fakeGcloud({
       "projects get-ancestors acme": ANCESTORS_IN_ORG,
       "organizations describe 123456": ok("not a domain\n"),
     });
     const r = await resolveGoogleOrgDomain("acme", { run });
     expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.error).toContain("Organization Viewer");
+    if (!r.ok) expect(r.error).toContain('unexpected name "not a domain"');
   });
 });
 
@@ -599,7 +600,7 @@ describe("resolveStackRemoteMcpIdentity (#1082)", () => {
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(r.identity.googleOrgDomain).toBe("acme.com");
-    expect(r.orgDomainError).toContain("Organization Viewer");
+    expect(r.orgDomainError).toContain("PERMISSION_DENIED");
   });
 
   it("sets no domain when neither the organisation nor the admin has one", async () => {
@@ -1062,5 +1063,19 @@ describe("gcp load balancer (remote-mcp-edge)", () => {
     );
     expect(r.ok).toBe(true);
     expect(order).toEqual(["service", "policy", "neg", "backend", "url-map", "gateway-policy"]);
+  });
+});
+
+describe("orgDomainNotReadNote (v0.12.29)", () => {
+  // The converge job runs as the provisioner, which Caelo never gives an
+  // organisation-level role, so it can never read the organisation. The
+  // update said "re-run upgrade as an account with the Organization Viewer
+  // role", a step no Owner should take: the admin goes by its first Owner.
+  it("names no role to grant and no terminal step, and says nothing needs doing", () => {
+    const note = orgDomainNotReadNote("read organization 123: PERMISSION_DENIED");
+    expect(note).toContain("PERMISSION_DENIED");
+    expect(note).toContain("Nothing to do");
+    expect(note).toContain("first Owner's domain");
+    expect(note).not.toMatch(/Organization Viewer|re-run|cms-provision|gcloud/);
   });
 });

@@ -15,9 +15,15 @@
  *     organisation. An address outside it can pass only once the Owner has
  *     set up the install's Google sign-in client (Settings → Google
  *     sign-in), which IAP then signs people in with. The organisation's
- *     domain is read by the provisioner (`CAELO_GOOGLE_ORG_DOMAIN`, see
- *     packages/provisioning remote-mcp.ts) — the admin's own service account
- *     cannot read the organisation.
+ *     domain is the provisioner's record (`CAELO_GOOGLE_ORG_DOMAIN`, see
+ *     packages/provisioning remote-mcp.ts) when the account that ran it
+ *     could read the organisation. Reading it takes an organisation-level
+ *     role, which Caelo never grants itself, so an install job or an
+ *     update from Settings → Updates cannot. Without that record the gate
+ *     goes by the domain of the install's first Owner while no sign-in
+ *     client is set up: the first Owner is the install's fixed IAP member,
+ *     and IAP's built-in sign-in, the only one in use then, admits an
+ *     account only from the project's own organisation.
  *   - every other provider: passes. Their gates (Caddy forward_auth,
  *     ALB + Cognito, Easy Auth + Entra ID) are allowlisted by group in the
  *     provider's IdP, which Caelo does not manage yet; they answer for
@@ -50,8 +56,19 @@ export interface IdentityGate {
   readonly kind: "google-iap" | "none";
   /** The organisation's domains the gate admits without a sign-in client (google-iap only). */
   readonly organisationDomains: readonly string[] | "none" | "unknown";
-  /** Whether `email` can pass, given whether the install's Google sign-in client is set up. */
-  check(email: string, ctx: { readonly signInClientConfigured: boolean }): IdentityGateVerdict;
+  /**
+   * Whether `email` can pass, given whether the install's Google sign-in
+   * client is set up and the install's first Owner (null when there is none
+   * yet): the organisation's domain when the provisioner recorded none.
+   */
+  check(email: string, ctx: IdentityGateContext): IdentityGateVerdict;
+}
+
+/** What {@link IdentityGate.check} weighs besides the email. */
+export interface IdentityGateContext {
+  readonly signInClientConfigured: boolean;
+  /** The install's first Owner's email, or null when there is none. */
+  readonly firstOwnerEmail: string | null;
 }
 
 const PASS: IdentityGateVerdict = { ok: true };
@@ -82,6 +99,21 @@ export function parseOrganisationDomains(
     .filter(Boolean);
 }
 
+/**
+ * The organisation's domain as the install's first Owner shows it, when the
+ * provisioner recorded none (`unknown`); null otherwise. Only valid while no
+ * Google sign-in client is set up: then the Owner, the install's fixed IAP
+ * member, signs in through IAP's built-in sign-in, which admits accounts of
+ * the project's own organisation only.
+ */
+export function ownerOrganisationDomain(
+  organisationDomains: readonly string[] | "none" | "unknown",
+  firstOwnerEmail: string | null,
+): string | null {
+  if (organisationDomains !== "unknown" || !firstOwnerEmail) return null;
+  return emailDomain(firstOwnerEmail) || null;
+}
+
 /** The Google IAP gate for an organisation (or `none` / `unknown`). */
 export function googleIapGate(
   organisationDomains: readonly string[] | "none" | "unknown",
@@ -89,14 +121,24 @@ export function googleIapGate(
   return {
     kind: "google-iap",
     organisationDomains,
-    check(email, { signInClientConfigured }) {
+    check(email, { signInClientConfigured, firstOwnerEmail }) {
       if (signInClientConfigured) return PASS;
       if (organisationDomains === "unknown") {
+        const ownerDomain = ownerOrganisationDomain(organisationDomains, firstOwnerEmail);
+        if (!ownerDomain) {
+          return {
+            ok: false,
+            code: "organisation-unknown",
+            reason: `Caelo cannot tell whether ${email} can pass Google IAP: this install has no record of its Google organisation and no Owner yet whose account would show it. IAP's built-in sign-in admits only that organisation's accounts.`,
+            nextStep: SET_UP_SIGN_IN,
+          };
+        }
+        if (emailDomain(email) === ownerDomain) return PASS;
         return {
           ok: false,
-          code: "organisation-unknown",
-          reason: `Caelo cannot tell whether ${email} can pass Google IAP: this install does not know its Google organisation (\`cms-provision upgrade\` records it when the account running it may view the organisation). IAP's built-in sign-in admits only that organisation's accounts.`,
-          nextStep: `${SET_UP_SIGN_IN} Alternatively re-run \`cms-provision upgrade\` as an account with the Organization Viewer role.`,
+          code: "outside-organisation",
+          reason: `${email} is outside ${ownerDomain}, the Google organisation domain of this install's Owner. Google IAP's built-in sign-in admits only accounts of the project's organisation, so this user would see "You don't have access".`,
+          nextStep: SET_UP_SIGN_IN,
         };
       }
       if (organisationDomains === "none") {
@@ -162,9 +204,21 @@ export function currentIdentityGate(): IdentityGate {
  * The emails among `emails` that pass `gate` only because the Google
  * sign-in client is set up — who cannot sign in without it (shown on the
  * setup page while it is missing, and in the warning before removing it).
+ *
+ * @param firstOwnerEmail the install's first Owner, only while no client is
+ *   set up: then the Owner signs in through IAP's built-in sign-in, which
+ *   proves the Owner's domain is the organisation's. Pass null while a
+ *   client is set up (the warning before removing it): an Owner who signs
+ *   in through that client may be outside the organisation (#1827).
  */
-export function emailsNeedingSignInClient(gate: IdentityGate, emails: readonly string[]): string[] {
-  return emails.filter((email) => !gate.check(email, { signInClientConfigured: false }).ok);
+export function emailsNeedingSignInClient(
+  gate: IdentityGate,
+  emails: readonly string[],
+  firstOwnerEmail: string | null,
+): string[] {
+  return emails.filter(
+    (email) => !gate.check(email, { signInClientConfigured: false, firstOwnerEmail }).ok,
+  );
 }
 
 /** {@link IdentityGateVerdict} as one operator- and AI-facing sentence pair. */

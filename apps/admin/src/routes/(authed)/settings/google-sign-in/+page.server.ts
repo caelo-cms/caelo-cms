@@ -26,6 +26,7 @@ import {
   type GoogleSignInConfigureResult,
   googleIapGate,
   googleSignInClientInputSchema,
+  ownerOrganisationDomain,
   preflightGoogleSignInClient,
   recheckGoogleSignIn,
   removeGoogleSignInClient,
@@ -55,22 +56,16 @@ async function configuredClient(locals: App.Locals): Promise<ConfiguredClient> {
   return (r.value as { client: ConfiguredClient }).client;
 }
 
-/**
- * The users who can sign in only through this client: outside the
- * organisation IAP's built-in sign-in admits. Shown while it is missing,
- * and in the warning before removing it.
- */
-async function usersNeedingClient(
+/** The users with a role: only they pass IAP at all (users.operator_access_members). */
+async function usersWithRoles(
   locals: App.Locals,
-  organisationDomains: readonly string[] | "none" | "unknown",
-): Promise<string[]> {
+): Promise<{ email: string; isFirstOwner: boolean }[]> {
   const { adapter, registry } = getQueryContext();
   const r = await execute(registry, adapter, locals.ctx, "users.list", {});
   if (!r.ok) throw new Error(`users.list failed: ${JSON.stringify(r.error)}`);
-  const users = (r.value as { users: { email: string; roles: string[] }[] }).users;
-  // Only users with a role pass IAP at all (users.operator_access_members).
-  const emails = users.filter((u) => u.roles.length > 0).map((u) => u.email);
-  return emailsNeedingSignInClient(googleIapGate(organisationDomains), emails);
+  const users = (r.value as { users: { email: string; isFirstOwner: boolean; roles: string[] }[] })
+    .users;
+  return users.filter((u) => u.roles.length > 0);
 }
 
 export const load: PageServerLoad = async ({ locals }) => {
@@ -80,14 +75,28 @@ export const load: PageServerLoad = async ({ locals }) => {
     return {
       availability,
       client: null,
+      organisation: "unknown" as readonly string[] | "none" | "unknown",
+      organisationFromOwner: false,
       outsideOrganisation: [] as string[],
       redirectChecks: [] as SelfCheckLine[],
     };
   }
-  const [client, outsideOrganisation] = await Promise.all([
-    configuredClient(locals),
-    usersNeedingClient(locals, availability.organisationDomains),
-  ]);
+  const [client, users] = await Promise.all([configuredClient(locals), usersWithRoles(locals)]);
+  // While no client is set up, the first Owner signs in through IAP's
+  // built-in sign-in, so the Owner's domain is the organisation's when the
+  // provisioner recorded none (identity-gate.ts). With a client set up the
+  // list is the warning before removing it: an Owner who signs in through
+  // the client may be outside the organisation, so it proves nothing then.
+  const firstOwnerEmail = client ? null : (users.find((u) => u.isFirstOwner)?.email ?? null);
+  const ownerDomain = ownerOrganisationDomain(availability.organisationDomains, firstOwnerEmail);
+  // The users who can sign in only through the client: outside the
+  // organisation IAP's built-in sign-in admits.
+  const outsideOrganisation = emailsNeedingSignInClient(
+    googleIapGate(availability.organisationDomains),
+    users.map((u) => u.email),
+    firstOwnerEmail,
+  );
+  const organisation = ownerDomain ? [ownerDomain] : availability.organisationDomains;
   // Two read-only GETs of Google's authorize endpoint (preflight.ts).
   const redirectChecks = client
     ? await checkClientRedirectUris(deps().check ?? { fetch }, {
@@ -96,7 +105,14 @@ export const load: PageServerLoad = async ({ locals }) => {
         brokerRedirectUri: availability.brokerRedirectUri,
       })
     : [];
-  return { availability, client, outsideOrganisation, redirectChecks };
+  return {
+    availability,
+    client,
+    organisation,
+    organisationFromOwner: ownerDomain !== null,
+    outsideOrganisation,
+    redirectChecks,
+  };
 };
 
 /** A configure result as the page's `form`; failures as 4xx/5xx with the step. */

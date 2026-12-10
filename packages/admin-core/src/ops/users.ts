@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { defineOperation, OperationAbortError, type TransactionRunner } from "@caelo-cms/query-api";
-import { err, ok } from "@caelo-cms/shared";
+import { type ExecutionContext, err, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAudit, SYSTEM_ACTOR_ID } from "../audit.js";
@@ -288,14 +288,49 @@ type OpTx = Parameters<Parameters<typeof defineOperation>[0]["handler"]>[2];
  * caller's transaction, so a proposal approved after the client was
  * removed is refused at apply time too.
  */
-export async function identityGateRefusal(tx: OpTx, email: string): Promise<string | null> {
+export async function identityGateRefusal(
+  tx: OpTx,
+  ctx: Pick<ExecutionContext, "actorKind">,
+  email: string,
+): Promise<string | null> {
   const gate = currentIdentityGate();
   if (gate.kind === "none") return null;
   const rows = (await tx.execute(
     sql`SELECT 1 AS configured FROM operator_oauth_client LIMIT 1`,
   )) as unknown as { configured: number }[];
-  const verdict = gate.check(email, { signInClientConfigured: rows.length > 0 });
+  const signInClientConfigured = rows.length > 0;
+  // Only an install without a record of its organisation needs the first
+  // Owner (identity-gate.ts says why the Owner's domain is the answer).
+  const firstOwnerEmail =
+    !signInClientConfigured && gate.organisationDomains === "unknown"
+      ? await firstOwnerEmailIn(tx, ctx)
+      : null;
+  const verdict = gate.check(email, { signInClientConfigured, firstOwnerEmail });
   return verdict.ok ? null : identityGateMessage(verdict);
+}
+
+/**
+ * The install's first Owner's email, or null when there is none. The first
+ * Owner always keeps the owner role (users.set_roles refuses to remove it),
+ * so the lookup starts from the role's unique name and follows indexes.
+ * users RLS is self-or-system, hence withSystemRls (the AI and an Owner who
+ * is not the first one would see no row).
+ */
+async function firstOwnerEmailIn(
+  tx: OpTx,
+  ctx: Pick<ExecutionContext, "actorKind">,
+): Promise<string | null> {
+  const rows = (await withSystemRls(tx, ctx, () =>
+    tx.execute(
+      sql`SELECT u.email FROM roles r
+          JOIN user_roles ur ON ur.role_id = r.id
+          JOIN users u ON u.id = ur.user_id
+          WHERE r.name = 'owner' AND u.is_first_owner AND u.deleted_at IS NULL
+          ORDER BY u.created_at
+          LIMIT 1`,
+    ),
+  )) as unknown as { email: string }[];
+  return rows[0]?.email ?? null;
 }
 
 export const createUserOp = defineOperation({
@@ -333,7 +368,7 @@ export const createUserOp = defineOperation({
 
     // #914 — never create a user the identity gate in front of the admin
     // will refuse (CLAUDE.md §2: fail loudly with the next step).
-    const refusal = await identityGateRefusal(tx, input.email);
+    const refusal = await identityGateRefusal(tx, ctx, input.email);
     if (refusal) {
       return err({ kind: "HandlerError", operation: "users.create", message: refusal });
     }
@@ -499,7 +534,7 @@ export const setUserEmailOp = defineOperation({
     if (dup.length > 0) {
       return fail(`another user already has the email ${input.email}`, "email-already-exists");
     }
-    const refusal = await identityGateRefusal(tx, input.email);
+    const refusal = await identityGateRefusal(tx, ctx, input.email);
     if (refusal) return fail(refusal, "identity-gate");
     await withSystemRls(tx, ctx, () =>
       tx.execute(sql`UPDATE users SET email = ${input.email} WHERE id = ${input.userId}::uuid`),

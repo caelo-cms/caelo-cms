@@ -476,12 +476,46 @@ describe("user creation asks the identity gate first (#914)", () => {
     expect((await propose(gmail())).ok).toBe(true);
   });
 
-  it("refuses loudly when the install does not know its organisation", async () => {
+  it("without a record of its organisation, goes by the first Owner's domain — panel and AI", async () => {
+    // v0.12.29: an install updated from Settings → Updates has no record of
+    // its organisation (reading it takes an organisation-level role, which
+    // the in-cloud jobs never hold), and every new user was refused. The
+    // first Owner passed IAP's built-in sign-in, so their domain is the
+    // organisation's.
     setIdentityGateEnvForTests({ CAELO_PROVIDER: "gcp" });
-    const r = await create(OWNER, inOrg());
-    expect(r.ok === false && r.error.kind === "HandlerError" && r.error.message).toContain(
-      "does not know its Google organisation",
-    );
+    const firstOwner = (await admin(
+      (tx) => tx`SELECT u.email FROM roles r
+                 JOIN user_roles ur ON ur.role_id = r.id
+                 JOIN users u ON u.id = ur.user_id
+                 WHERE r.name = 'owner' AND u.is_first_owner AND u.deleted_at IS NULL
+                 ORDER BY u.created_at LIMIT 1`,
+    )) as { email: string }[];
+    const marked = firstOwner.length === 0;
+    if (marked) {
+      await admin((tx) => tx`UPDATE users SET is_first_owner = true WHERE id = ${ownerId}::uuid`);
+    }
+    try {
+      const ownerEmail = firstOwner[0]?.email ?? `${ownerId}@t914-signin.test`;
+      const domain = ownerEmail.slice(ownerEmail.lastIndexOf("@") + 1).toLowerCase();
+      const sameDomain = `t914-${crypto.randomUUID().slice(0, 8)}@${domain}`;
+      expect((await create(OWNER, sameDomain)).ok).toBe(true);
+      const outside = gmail();
+      for (const r of [await create(OWNER, outside), await propose(outside)]) {
+        expect(r.ok).toBe(false);
+        if (r.ok || r.error.kind !== "HandlerError") throw new Error("expected a HandlerError");
+        expect(r.error.message).toContain(
+          `${domain}, the Google organisation domain of this install's Owner`,
+        );
+        expect(r.error.message).toContain("Next step: Set up Google sign-in first");
+        expect(r.error.message).not.toMatch(/Organization Viewer|cms-provision/);
+      }
+    } finally {
+      if (marked) {
+        await admin(
+          (tx) => tx`UPDATE users SET is_first_owner = false WHERE id = ${ownerId}::uuid`,
+        );
+      }
+    }
   });
 
   it("passes through on providers whose gate Caelo does not manage", async () => {

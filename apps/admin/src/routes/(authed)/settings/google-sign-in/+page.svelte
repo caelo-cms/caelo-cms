@@ -60,9 +60,7 @@
   const preflightPassed = $derived(
     form?.action === "preflight" && form && "passed" in form && form.passed === true && !editedSinceCheck,
   );
-  const organisation = $derived(
-    data.availability.status === "available" ? data.availability.organisationDomains : "unknown",
-  );
+  const organisation = $derived(data.organisation);
   const brokenRedirects = $derived(data.redirectChecks.filter((c) => !c.ok));
 
   function submitting(action: string) {
@@ -135,16 +133,19 @@
             Signing in with Google OAuth client <code>{data.client.clientId}</code> since
             {data.client.configuredAt.slice(0, 10)}.
           {:else if organisation === "unknown"}
-            Not set up, and Caelo could not read which Google organisation this project belongs to —
-            so it adds no new users until this is set up.
+            Not set up, and Caelo has no record of this project's Google organisation and no Owner
+            whose account shows it — so it adds no new users until this is set up.
           {:else if organisation === "none"}
             Not set up. This project belongs to no Google organisation, so nobody can sign in
             through Google's built-in client — set this up before adding users.
           {:else if data.outsideOrganisation.length === 0}
-            Not set up, and not needed right now: every user belongs to {organisation.join(", ")}.
-            Set it up when you want remote MCP or a user outside your organisation.
+            Not set up, and not needed right now: every user belongs to {organisation.join(", ")}{data.organisationFromOwner
+              ? " (your organisation, as your Owner account shows it)"
+              : ""}. Set it up when you want remote MCP or a user outside your organisation.
           {:else}
-            Not set up. Only accounts of {organisation.join(", ")} can sign in.
+            Not set up. Only accounts of {organisation.join(", ")}{data.organisationFromOwner
+              ? " (your organisation, as your Owner account shows it)"
+              : ""} can sign in.
           {/if}
         </CardDescription>
       </CardHeader>
