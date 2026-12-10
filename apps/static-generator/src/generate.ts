@@ -168,6 +168,13 @@ import { BuildRefusal } from "./build-refusal.js";
 import { BuildVerdicts, type VerdictWrites } from "./check-verdicts.js";
 import { type BodyDigests, bodyContentDigests } from "./content-fingerprint.js";
 import { ContentStates } from "./content-states.js";
+import {
+  batchContentIds,
+  type ContentTimes,
+  contentTimeOf,
+  readBatchContentTimes,
+  readSiteContentTimes,
+} from "./content-times.js";
 import type { VariantComposeModule } from "./content-variants-pass.js";
 import { publishFontFiles } from "./font-assets.js";
 import { loadSiteFontUsage } from "./font-usage-sources.js";
@@ -979,6 +986,14 @@ async function buildSite(
       for (const r of rows) layouts.set(r.id, { slug: r.slug, html: r.html, css: r.css });
     }
   }
+  // Review of #1972 — what dates the pages' content besides their batch's
+  // modules and instances (content-times.ts).
+  const siteContentTimes = await readSiteContentTimes(tx, {
+    templates: [...templates.keys()],
+    layouts: [...layouts.keys()],
+  });
+  /** The dates of the modules and instances the batch being written may render. */
+  let batchContentTimes: ContentTimes = new Map();
   timer.lap("load-pages");
 
   // P6.7.6 — load layout modules once for the whole build, keyed by
@@ -1943,7 +1958,12 @@ async function buildSite(
     renderFailures.push(...(await timer.measure(parts, "seo", () => seo.apply(pages))));
     // docs/dev/search-engine-feed.md — the live comparison reads the final
     // page, plugin regions included.
-    await seo.recordStates(pages, (pageId) => pageReads.get(pageId)?.keys() ?? []);
+    seo.recordStates(pages, (pageId, updatedAt) =>
+      contentTimeOf(updatedAt, pageReads.get(pageId)?.keys() ?? [], [
+        siteContentTimes,
+        batchContentTimes,
+      ]),
+    );
     // #1879 — what each page gives the site files, now that it is dated.
     const seoEntries = await seo.entriesOf(pages);
     await timer.measure(parts, "plugin-assets", () => {
@@ -2230,7 +2250,11 @@ async function buildSite(
   const readBatch = async (
     readTx: TransactionRunner,
     batch: readonly PageRow[],
-  ): Promise<{ loaded: LoadedBatch; overlays: BatchListOverlays | undefined }> => {
+  ): Promise<{
+    loaded: LoadedBatch;
+    overlays: BatchListOverlays | undefined;
+    contentTimes: ContentTimes;
+  }> => {
     const loaded = await loadBatch({
       tx: readTx,
       plugins: args.plugins,
@@ -2247,7 +2271,16 @@ async function buildSite(
     const overlays = listOverlays
       ? await listOverlays.forBatch(overlayBatchPages(batch, loaded))
       : undefined;
-    return { loaded, overlays };
+    // Review of #1972 — the dates of what its pages may render, read with it.
+    const contentTimes = await readBatchContentTimes(
+      readTx,
+      batchContentIds({
+        blocks: [...loaded.composeInputs.values()].flatMap((c) => [...c.blocks, ...c.layoutBlocks]),
+        nestedModuleIds: loaded.nestedModules.modules.map((m) => m.moduleId),
+        nestedInstanceIds: loaded.nestedModules.contentInstanceIds,
+      }),
+    );
+    return { loaded, overlays, contentTimes };
   };
 
   // #1876 S3 — each batch is read while the batch before it composes and
@@ -2270,7 +2303,10 @@ async function buildSite(
     if (b > 0) await chunkEnd();
     batches += 1;
     // What the batch still waits for once the batch before it is written.
-    const { loaded, overlays } = await timer.measure(parts, "load-batch", () => reads.take());
+    const { loaded, overlays, contentTimes } = await timer.measure(parts, "load-batch", () =>
+      reads.take(),
+    );
+    batchContentTimes = contentTimes;
     const next = pageBatches[b + 1];
     if (next) reads.start(() => readBatch(tx, next));
     for (const cut of loaded.pageDataCut) {

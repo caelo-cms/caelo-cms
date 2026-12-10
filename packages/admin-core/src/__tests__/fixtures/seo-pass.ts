@@ -96,8 +96,8 @@ export async function runSeoPass(args: {
   }));
   // #1753 — what the batch's structured data could not carry as given.
   const batchFailures = await seo.apply(pages);
-  // The fixture renders no body through the generator: its pages read only their own rows.
-  await seo.recordStates(pages, () => []);
+  // The fixture renders no body through the generator: its pages are dated by their own rows.
+  seo.recordStates(pages, (_pageId, updatedAt) => updatedAt);
   pages.forEach((p, i) => {
     const original = args.pages[i];
     if (original) original.html = p.html;

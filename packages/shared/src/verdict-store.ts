@@ -49,7 +49,7 @@ export type VerdictCheck = "core-value-content" | "rendered-end";
  * is the computed one.
  */
 export const VERDICT_CHECKS_FINGERPRINT =
-  "658c694f2361b986c3ed93fb451b9dff83c281dee47144b3eee005512c86f4fd";
+  "087b333453c006826aafc6c8205c84e7adf642902abb1189d07a03237052b93e";
 
 /** Clean verdicts known before a check runs, and the place new ones go. */
 export interface VerdictStore {
