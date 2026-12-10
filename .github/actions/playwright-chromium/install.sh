@@ -12,9 +12,11 @@
 # cancelled jobs on timeout. The fonts must stay: screenshot and a11y
 # rendering depend on them.
 #
-# How: the `plan` command asks Playwright which of its declared packages are
-# not installed on this runner (`install-deps --dry-run`, a no-root apt
-# simulation) and keeps only the ones with no installed version at all -
+# How: the `plan` command first makes sure apt sees the Ubuntu archive at all
+# (`ensure_ubuntu_archive`: some runners boot without it), then asks
+# Playwright which of its declared packages are not installed on this runner
+# (`install-deps --dry-run`, a no-root apt simulation) and keeps only the
+# ones with no installed version at all -
 # upgrades of libraries the image already ships are not needed to run
 # Chromium. That exact set names the cache key, so a runner image that starts
 # (or stops) shipping a package gets a new key instead of a stale cache.
@@ -34,8 +36,73 @@ STATE_DIR="${RUNNER_TEMP:-/tmp}/playwright-chromium"
 MISSING_FILE="$STATE_DIR/missing-packages.txt"
 mkdir -p "$STATE_DIR"
 
+# The source ensure_ubuntu_archive adds on a runner that has none.
+UBUNTU_SOURCES=/etc/apt/sources.list.d/caelo-ubuntu-archive.sources
+
 playwright() {
   bun "$PLAYWRIGHT_CLI" "$@"
+}
+
+# The release codename of this runner (e.g. resolute).
+ubuntu_codename() {
+  # shellcheck source=/dev/null
+  (. /etc/os-release && echo "${VERSION_CODENAME:?/etc/os-release has no VERSION_CODENAME}")
+}
+
+# True when apt has package lists of the Ubuntu archive's universe component
+# for this release (Playwright's fonts live in main and universe). Reads only
+# local state. The policy is captured first: `grep -q` would close the pipe
+# early, and under pipefail apt-cache's SIGPIPE would read as "no match".
+ubuntu_archive_indexed() {
+  local codename="$1" policy
+  policy="$(apt-cache policy 2>/dev/null)" || return 1
+  grep -Eq "o=Ubuntu,a=${codename},.*c=universe" <<<"$policy"
+}
+
+# Makes sure apt sees the Ubuntu archive before Playwright asks it anything.
+#
+# Why: GitHub's Ubuntu images configure the archive in the deb822 file
+# /etc/apt/sources.list.d/ubuntu.sources and ship its package lists, so this
+# normally costs one local check. But on the AWS-hosted fleet that file is
+# rewritten at boot (cloud-init, the EC2 mirror), and on 2026-12-09 an
+# AWS-hosted ubuntu-26.04 runner (image 20261207.23.1, provisioner
+# 20261207.648) booted with packages.microsoft.com as its only apt source: no
+# Ubuntu source, no Ubuntu lists. `apt-get install -s` knew none of the fonts,
+# and Playwright's own `apt-get update` fetched only Microsoft's index, so
+# `--with-deps` failed as well and the job died before its tests. An `apt-get
+# update` alone cannot help a runner without the source, so: refresh the
+# lists when the source is there, add the archive as our own source when not.
+ensure_ubuntu_archive() {
+  local codename
+  codename="$(ubuntu_codename)"
+  ubuntu_archive_indexed "$codename" && return 0
+  echo "::warning::apt has no Ubuntu archive lists for ${codename}; running apt-get update"
+  sudo apt-get update
+  ubuntu_archive_indexed "$codename" && return 0
+
+  if [[ "$(dpkg --print-architecture)" != "amd64" ]]; then
+    echo "::error::No Ubuntu archive source is configured, and this script knows only the amd64 archive URL. Add the release's archive under /etc/apt/sources.list.d before this step."
+    return 1
+  fi
+  # The release pocket only, without -updates and -security: the source is
+  # here to name packages, not to upgrade the image. With today's -updates the
+  # simulation would upgrade installed libraries and list their new
+  # dependencies (dbus-broker on 2026-12-09) as missing, a different set than
+  # healthy runners plan, so the .deb cache would miss and the job would
+  # download from the mirror after all.
+  echo "::warning::No Ubuntu archive source is configured on this runner; adding ${UBUNTU_SOURCES}"
+  sudo tee "$UBUNTU_SOURCES" >/dev/null <<EOF
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu/
+Suites: ${codename}
+Components: main universe
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+EOF
+  sudo apt-get update -o Acquire::Languages=none
+  if ! ubuntu_archive_indexed "$codename"; then
+    echo "::error::apt still has no Ubuntu archive lists for ${codename} after adding ${UBUNTU_SOURCES}; see the apt-get update output above."
+    return 1
+  fi
 }
 
 # Prints the Playwright-declared packages for chromium that have no installed
@@ -63,6 +130,7 @@ list_missing_packages() {
 cmd_plan() {
   local version digest
   version="$(jq -r .version "$(dirname "$PLAYWRIGHT_CLI")/package.json")"
+  ensure_ubuntu_archive
   if ! list_missing_packages >"$MISSING_FILE"; then
     # No usable apt simulation: we cannot tell what to cache, so `install`
     # takes the uncached `--with-deps` path and the cache is left alone.
@@ -148,11 +216,15 @@ cmd_install() {
   playwright install chromium
 }
 
-case "${1:-}" in
-  plan) cmd_plan ;;
-  install) cmd_install ;;
-  *)
-    echo "usage: $0 plan|install" >&2
-    exit 2
-    ;;
-esac
+# Sourced by its test (install.test.ts), which stubs apt and sudo, the
+# script defines its functions and runs nothing.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  case "${1:-}" in
+    plan) cmd_plan ;;
+    install) cmd_install ;;
+    *)
+      echo "usage: $0 plan|install" >&2
+      exit 2
+      ;;
+  esac
+fi

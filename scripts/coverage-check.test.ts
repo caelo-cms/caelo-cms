@@ -217,7 +217,7 @@ describe("shardFiles / parseShard (sharded CI)", () => {
     expect(shards.flat().sort()).toEqual(files);
   });
 
-  it("balances by size, largest first into the lightest shard", () => {
+  it("balances by weight, heaviest first into the lightest shard", () => {
     expect([1, 2].map((i) => shardFiles(files, size, i, 2))).toEqual([
       ["a.test.ts", "b.test.ts", "d.test.ts"],
       ["c.test.ts", "e.test.ts"],
