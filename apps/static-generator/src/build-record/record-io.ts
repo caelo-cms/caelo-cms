@@ -244,7 +244,7 @@ export async function loadChanges(
  * #1964 — whether the keys as rows (`stage_page_dep_keys`) can be trusted to
  * equal the arrays (`stage_page_deps`) they are derived from. A Caelo that
  * keeps the rows writes both in one statement; one that predates them
- * (v0.12.28, after a rollback) writes only the arrays. Every record row was
+ * (v0.12.29, after a rollback) writes only the arrays. Every record row was
  * written by the Stage that ended last or by a run of the build that has
  * not ended; each says whether it kept the rows (`build_facts.keyRows`,
  * `stage_build_runs.key_rows`, migration 1190). When one did not, the rows
@@ -324,8 +324,19 @@ export async function readerPages(
   return [...out];
 }
 
-/** The database side of the planner's {@link RecordReader}. */
-export function recordReader(tx: TransactionRunner, targetId: string): RecordReader {
+/**
+ * The database side of the planner's {@link RecordReader}.
+ *
+ * @param keyRowsReady called before the readers of changed keys are read:
+ *   brings the keys as rows in step with the arrays when a writer did not
+ *   keep them (#1964). A plan of every page never asks, and leaves the
+ *   rows to the bulk write at its end.
+ */
+export function recordReader(
+  tx: TransactionRunner,
+  targetId: string,
+  keyRowsReady: () => Promise<void> = async () => {},
+): RecordReader {
   return {
     async setFaces(pageIds) {
       const out = new Map<string, StoredSetFace>();
@@ -339,6 +350,7 @@ export function recordReader(tx: TransactionRunner, targetId: string): RecordRea
       return out;
     },
     async readersOf(keys: readonly ReadKey[]) {
+      await keyRowsReady();
       // #1964 — an equality on the keys as rows: leakproof, so the primary
       // key serves it under row security (`deps && …` read every record).
       const rows = (await tx.execute(sql`

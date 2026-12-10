@@ -1,7 +1,8 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
 -- 1190 — the readers of changed keys as an indexed equality join (#1964;
--- docs/dev/build-record.md "What is recorded" and "The reference check").
+-- docs/dev/build-record.md "Readers of changed keys" and "The reference
+-- check").
 --
 -- The Stage planner asked `stage_page_deps.deps && $keys`, and the reference
 -- check `stage_reference_pages.keys && $keys`. `&&` (arrayoverlap) is not
@@ -20,45 +21,56 @@
 -- Both are derived from the arrays beside them, which stay each page's own
 -- list (the per-page reads and the diff a write makes): a write changes
 -- the rows of the keys a page gained or lost, in the same transaction,
--- nothing for a page whose keys stayed. The source of both is the array; each is rebuilt from it
--- when a writer since did not keep the rows (the marks below).
--- `stage_build.rebuild_read_keys` rebuilds both. Backfill: below, from the
--- arrays the record holds now, with the marks set, so the first Stage
--- after the update writes no row it need not.
+-- nothing for a page whose keys stayed. Each is rebuilt from its arrays
+-- when a writer since did not keep the rows (the marks below);
+-- `stage_build.rebuild_read_keys` rebuilds both.
 --
--- Expand-only. v0.12.28 (1130, released) reads and writes
--- `stage_page_deps.deps` as before and never touches the new tables; the
--- GIN indexes it had are dropped, which changes none of its plans (row
--- security kept them unused) and only spares its writes their upkeep.
--- After a rollback to v0.12.28 its first Stage builds every page (the
--- site key carries the release and the code digest) and so rewrites
--- every array that changed; after the next upgrade the first Stage
--- rebuilds the rows from those arrays. `stage_reference_pages` (1152) has
--- shipped in no release yet; its `keys` array stays, as the check's own
--- per-page list. The two columns added below are new and nullable or
--- defaulted; no released version reads their tables.
+-- No backfill, and no mark set here: every mark starts unset, so nothing
+-- vouches for rows a writer of another release may still change (a run of
+-- a build that has not ended, a check in flight). The first Stage after an
+-- update builds every page (its site key carries the release) and writes
+-- the rows once, in bulk, when it ends; the first reference check of every
+-- page does the same. That also keeps this migration short: it writes no
+-- row under its locks.
+--
+-- No foreign key to deploy_targets: one would check every row written (a
+-- target's first Stage writes about 87 rows a page, and the check was
+-- about half of their cost). A deleted deploy target takes its rows with
+-- it through the trigger below instead, in the same statement.
+--
+-- Expand-only. v0.12.29, the latest release, ships 1150 and 1152: it reads
+-- and writes `stage_page_deps.deps`, `stage_build_runs` and the reference
+-- records as before and never touches the new tables or columns. The GIN
+-- indexes it had are dropped, which changes none of its plans (row
+-- security kept them unused) and only spares its writes their upkeep. It
+-- sets none of the marks (`build_facts.keyRows`, `stage_build_runs.key_rows`
+-- keep their default, `stage_reference_state.key_rows_at` stays behind its
+-- `updated_at`), so after a rollback to it and the next update the rows
+-- are written anew from the arrays it left. The two columns added below
+-- are new and defaulted or nullable.
 
 BEGIN;
 SET LOCAL caelo.actor_kind = 'system';
 
 CREATE TABLE IF NOT EXISTS stage_page_dep_keys (
-  target_id  uuid NOT NULL REFERENCES deploy_targets(id) ON DELETE CASCADE,
+  target_id  uuid NOT NULL,
   key        text COLLATE "C" NOT NULL,
   page_id    uuid NOT NULL,
-  -- The readers of a key: an equality on (target_id, key). Also the FK's index.
+  -- The readers of a key: an equality on (target_id, key); also a
+  -- target's rows, which the trigger below deletes with it.
   PRIMARY KEY (target_id, key, page_id)
 );
 
 CREATE TABLE IF NOT EXISTS stage_reference_keys (
-  target_id  uuid NOT NULL REFERENCES deploy_targets(id) ON DELETE CASCADE,
+  target_id  uuid NOT NULL,
   key        text COLLATE "C" NOT NULL,
   page_id    uuid NOT NULL,
   PRIMARY KEY (target_id, key, page_id)
 );
 
--- Who kept the rows in step with the arrays: a writer that predates the
--- rows sets none of these, so the next Stage rebuilds the rows from the
--- arrays (and only then; a new release that keeps them rebuilds nothing):
+-- Who kept the rows in step with the arrays; a writer that predates the
+-- rows sets none of these, so the rows are written anew from the arrays
+-- (and only then; a release that keeps them rewrites nothing):
 --   stage_build_runs.key_rows        a run of a build that has not ended
 --                                    wrote its record rows with their keys
 --                                    as rows (the Stage that ended last says
@@ -82,28 +94,30 @@ CREATE POLICY stage_page_dep_keys_authenticated_scope ON stage_page_dep_keys
   USING (NULLIF(current_setting('caelo.actor_kind', true), '') IS NOT NULL)
   WITH CHECK (NULLIF(current_setting('caelo.actor_kind', true), '') IS NOT NULL);
 
--- The backfill: every array's keys as rows, and the marks that say so.
-INSERT INTO stage_page_dep_keys (target_id, key, page_id)
-SELECT DISTINCT d.target_id, k.key, d.page_id
-  FROM stage_page_deps d CROSS JOIN LATERAL unnest(d.deps) AS k(key)
-ORDER BY 1, 2, 3
-ON CONFLICT DO NOTHING;
-UPDATE stage_build_state SET build_facts = build_facts || '{"keyRows": true}'::jsonb
- WHERE NOT (build_facts ? 'keyRows');
-UPDATE stage_build_runs SET key_rows = true WHERE NOT key_rows;
-INSERT INTO stage_reference_keys (target_id, key, page_id)
-SELECT DISTINCT x.target_id, k.key, x.page_id
-  FROM stage_reference_pages x CROSS JOIN LATERAL unnest(x.keys) AS k(key)
-ORDER BY 1, 2, 3
-ON CONFLICT DO NOTHING;
-UPDATE stage_reference_state SET key_rows_at = updated_at
- WHERE key_rows_at IS DISTINCT FROM updated_at;
-
 ALTER TABLE stage_reference_keys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE stage_reference_keys FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS stage_reference_keys_authenticated_scope ON stage_reference_keys;
 CREATE POLICY stage_reference_keys_authenticated_scope ON stage_reference_keys
   USING (NULLIF(current_setting('caelo.actor_kind', true), '') IS NOT NULL)
   WITH CHECK (NULLIF(current_setting('caelo.actor_kind', true), '') IS NOT NULL);
+
+-- A deleted deploy target's keys as rows go with it, in the deleting
+-- statement and under its caller's row security (the same policy as
+-- deploy_targets', so whoever may delete the target may delete these).
+CREATE OR REPLACE FUNCTION caelo_stage_key_rows_on_target_delete() RETURNS trigger
+LANGUAGE plpgsql
+AS $fn$
+BEGIN
+  DELETE FROM stage_page_dep_keys k USING old_rows o WHERE k.target_id = o.id;
+  DELETE FROM stage_reference_keys k USING old_rows o WHERE k.target_id = o.id;
+  RETURN NULL;
+END
+$fn$;
+
+DROP TRIGGER IF EXISTS caelo_stage_key_rows_target_delete ON deploy_targets;
+CREATE TRIGGER caelo_stage_key_rows_target_delete
+  AFTER DELETE ON deploy_targets
+  REFERENCING OLD TABLE AS old_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION caelo_stage_key_rows_on_target_delete();
 
 COMMIT;

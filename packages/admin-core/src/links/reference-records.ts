@@ -781,13 +781,18 @@ export async function updateReferenceRecords(
   const base = await buildBase(tx, targetId);
   const fingerprint = referenceCheckFingerprint();
   // #1964 — records whose writer did not keep their keys as rows (a check
-  // that predates them, or none yet) get them rebuilt from their arrays
-  // first, since every write below diffs against them.
-  if (state === null || !state.keyRows) await rebuildReferenceKeyRows(tx, targetId);
+  // that predates them, or none yet): a check of every page writes the rows
+  // in bulk when it ends; a check of the reached pages rebuilds them from
+  // their arrays first, since it reads the readers and diffs against them.
+  let keyRowsInStep = state?.keyRows === true;
   let everyPage = args.force ?? unusable(state, base, fingerprint);
   const changes = await changedKeys(tx, targetId, args.keysThrough);
   let pages: Set<string> | null = null;
   if (everyPage === null && state !== null) {
+    if (!keyRowsInStep) {
+      await rebuildReferenceKeyRows(tx, targetId);
+      keyRowsInStep = true;
+    }
     const reach = await reachOf(tx, targetId, scope, state, changes.keys);
     if ("everyPage" in reach) everyPage = reach.everyPage;
     else pages = reach.pages;
@@ -798,9 +803,10 @@ export async function updateReferenceRecords(
   // do not pay the first Stage's write again.
   const all = async (): Promise<number> => {
     await dropPages(tx, targetId, sql`NOT (page_id = ANY(${uuidArray(scope.scanOrder)}))`);
-    // #1964 — without any keys as rows yet (the first check), they are
-    // written once at the end, in bulk, not chunk by chunk.
-    const bulk = !(await hasKeyRows(tx, "stage_reference_keys", targetId));
+    // #1964 — without any keys as rows yet (the first check), or with rows
+    // no writer kept in step, they are written once at the end, in bulk,
+    // not chunk by chunk.
+    const bulk = !keyRowsInStep || !(await hasKeyRows(tx, "stage_reference_keys", targetId));
     await checkAndStore(tx, targetId, scope, scope.scanOrder, !bulk);
     if (bulk) await rebuildKeyRows(tx, "stage_reference_keys", targetId);
     return scope.scanOrder.length;
