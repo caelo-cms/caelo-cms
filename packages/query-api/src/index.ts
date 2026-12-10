@@ -32,6 +32,7 @@ export {
   type ListenHandle,
   type PluginSchemaProvisionOutcome,
   POOL_IDLE_TIMEOUT_SECONDS,
+  POOL_MAX_LIFETIME_SECONDS,
   type PublicDatabaseName,
   type TransactionOptions,
   thrownToQueryError,
