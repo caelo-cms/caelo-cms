@@ -11,6 +11,7 @@
 
 import { describe, expect, it } from "bun:test";
 import type { IapVerificationResult } from "./iap-assertion.js";
+import { identityGateFromEnv } from "./identity-gate.js";
 import {
   GOOGLE_MANAGED_IAP_CLIENT_IDS,
   type OrganisationProofDeps,
@@ -148,5 +149,30 @@ describe("proveOrganisation", () => {
       }),
     );
     expect(asked).toBe(0);
+  });
+});
+
+describe("as merged: no managed client pinned yet", () => {
+  // The maintainer's decision: #1982 ships with GOOGLE_MANAGED_IAP_CLIENT_IDS
+  // empty. On an install whose provisioner recorded no organisation, a full
+  // sign-in (verified assertion, matching address, the client caelo-cms.com
+  // shows) records nothing, and the gate refuses new users with
+  // `organisation-unknown`, the same verdict as main before this change.
+  it("records nothing, and rule 4 refuses with organisation-unknown", async () => {
+    expect(GOOGLE_MANAGED_IAP_CLIENT_IDS.size).toBe(0);
+    const proof = await proveOrganisation(
+      "alice@corp.com",
+      deps({
+        signInClient: async () => ({ ok: true, clientId: RECORDED_CUSTOM }),
+        managedClientIds: undefined,
+      }),
+    );
+    expect(proof.kind).toBe("unproven");
+    const gate = identityGateFromEnv({ CAELO_PROVIDER: "gcp-firebase" });
+    for (const email of ["alice@corp.com", "bob@gmail.com"]) {
+      expect(
+        gate.check(email, { signInClientConfigured: false, provenDomain: null }),
+      ).toMatchObject({ ok: false, code: "organisation-unknown" });
+    }
   });
 });
