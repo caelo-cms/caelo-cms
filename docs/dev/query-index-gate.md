@@ -78,7 +78,8 @@ O(n) per call — and O(n²) per Stage when it runs once per page.
 
 **Shards.** The integration tier runs in four jobs, each on its own
 database with its own plan log (`shard-files.ts`: the test job's split by
-file size), because in one job it passed its 40-minute bound on a slow
+measured run time, see [coverage.md](./coverage.md#how-the-shards-are-split)),
+because in one job it passed its 40-minute bound on a slow
 runner (2026-12-04: the tier takes about 31 min serially without the plan
 log, the plan log adds about 13 %, and the same tier took 26 min on one
 runner and 38.5 on another). The job `Query index gate (unindexed
