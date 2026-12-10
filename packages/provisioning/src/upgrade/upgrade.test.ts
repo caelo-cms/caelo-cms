@@ -1592,7 +1592,8 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
     const events: string[] = [];
     const { deps, lines, recorded } = upgradeDeps(events, {
       overrides: [
-        [/^beta run domain-mappings describe/, ok("staging.acme.com\n")],
+        // The mapping leads to the service that is now the MCP-Auth-Proxy.
+        [/^beta run domain-mappings describe/, ok(`${PROXY}\n`)],
         // Nothing else keeps this converge incomplete.
         [/^compute firewall-rules list/, ok("[]")],
       ],
@@ -1622,6 +1623,18 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
     expect(events.some((e) => e.includes("domain-mappings delete"))).toBe(false);
     expect(lines.some((l) => l.includes("staging.acme.com  A  199.36.158.100"))).toBe(true);
     expect(lines.some((l) => l.includes("keeps that route"))).toBe(true);
+    // v0.12.29 — the old route sends visitors on to the staging site instead
+    // of the MCP-Auth-Proxy's 404 (staging.caelo-cms.com answered JSON).
+    expect(lines.some((l) => l.includes("sends visitors on to the staging site"))).toBe(true);
+    expect(
+      events.some(
+        (e) =>
+          e.startsWith(`gcloud run services update ${PROXY} `) &&
+          e.includes(
+            "--update-env-vars=CAELO_STAGING_OLD_ROUTE=staging.acme.com https://caelo-production-stg-",
+          ),
+      ),
+    ).toBe(true);
     // The Owner's DNS change must not hold every later update back.
     expect(recorded.contract).toEqual([TARGET.infraContractVersion]);
   });
