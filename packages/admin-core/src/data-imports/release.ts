@@ -59,20 +59,34 @@ export async function stampImportsForRun(tx: TransactionRunner, runId: string): 
  * and unstamped again, so the next run stamps it (`stampImportsForRun`),
  * whether it continues the failed build or not, and plans its pages. An
  * undo a later run stamped keeps the import's own stamp.
+ *
+ * Review of #1972 — only while no run of any target that started at or
+ * after the stamp succeeded: such a run's environment shows the import by
+ * the stamp (the rule above), so it keeps it. A production build that
+ * started after a Stage stamped an import, and succeeded, still shows the
+ * import when that Stage fails afterwards.
  */
 export async function unstampImportsOfFailedRun(
   tx: TransactionRunner,
   runId: string,
 ): Promise<void> {
   await tx.execute(sql`
-    UPDATE data_imports
+    UPDATE data_imports di
     SET undo_staged_run_id = NULL, undo_staged_since = NULL, updated_at = now()
-    WHERE undo_staged_run_id = ${runId}::uuid
+    WHERE di.undo_staged_run_id = ${runId}::uuid
+      AND NOT EXISTS (
+        SELECT 1 FROM deploy_runs r
+        WHERE r.status = 'succeeded' AND r.started_at >= di.undo_staged_since
+      )
   `);
   await tx.execute(sql`
-    UPDATE data_imports
+    UPDATE data_imports di
     SET staged_run_id = NULL, staged_since = NULL, updated_at = now()
-    WHERE staged_run_id = ${runId}::uuid AND undo_staged_since IS NULL
+    WHERE di.staged_run_id = ${runId}::uuid AND di.undo_staged_since IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM deploy_runs r
+        WHERE r.status = 'succeeded' AND r.started_at >= di.staged_since
+      )
   `);
 }
 

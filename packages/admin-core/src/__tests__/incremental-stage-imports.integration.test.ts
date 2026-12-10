@@ -269,4 +269,63 @@ describe("#1959 — an import whose stamping run failed reaches its pages with t
     expect((await lastRun()).status).toBe("succeeded");
     expect(await stampOf(importId)).toBe(next.runId);
   }, 600_000);
+
+  it("review of #1972 — a run of another target that started after the stamp and succeeded keeps it when the stamping run fails", async () => {
+    const importId = await importComment("talk2", "Imported Ina");
+    const [production] = (await site.sql(
+      (tx) => tx`SELECT id::text AS id FROM deploy_targets WHERE env = 'production' LIMIT 1`,
+    )) as { id: string }[];
+    if (!production) throw new Error("no production target");
+    /**
+     * A Stage run that stamped the import and still runs (it started now,
+     * after every run before it), and a run of the production target that
+     * started `productionAfter` seconds later and succeeded; then the Stage
+     * run fails.
+     */
+    const scenario = async (productionAfter: number): Promise<string | null> => {
+      const [stage] = (await site.sql(
+        (tx) => tx`INSERT INTO deploy_runs (target_id, actor_id, status, started_at)
+                   VALUES (${site.stagingTargetId}::uuid, ${ORACLE_SYS.actorId}::uuid, 'running',
+                           clock_timestamp())
+                   RETURNING id::text AS id, started_at`,
+      )) as { id: string; started_at: Date }[];
+      if (!stage) throw new Error("no run");
+      const [prod] = (await site.sql(
+        (tx) => tx`INSERT INTO deploy_runs (target_id, actor_id, status, started_at, finished_at)
+                   VALUES (${production.id}::uuid, ${ORACLE_SYS.actorId}::uuid, 'succeeded',
+                           ${stage.started_at}::timestamptz + make_interval(secs => ${productionAfter}),
+                           now())
+                   RETURNING id::text AS id`,
+      )) as { id: string }[];
+      await site.sql(
+        (tx) => tx`UPDATE data_imports
+                   SET merged_at = COALESCE(merged_at, now()), staged_run_id = ${stage.id}::uuid,
+                       staged_since = ${stage.started_at}::timestamptz
+                   WHERE id = ${importId}::uuid`,
+      );
+      await site.run(
+        "deploy.fail_run",
+        { runId: stage.id, message: "the Stage failed after production built", phaseTimings: [] },
+        ORACLE_SYS,
+      );
+      const stamp = await stampOf(importId);
+      await site.sql(
+        (tx) => tx`UPDATE data_imports SET staged_run_id = NULL, staged_since = NULL
+                   WHERE id = ${importId}::uuid`,
+      );
+      await site.sql(
+        (tx) =>
+          tx`DELETE FROM deploy_runs WHERE id IN (${stage.id}::uuid, ${prod?.id as string}::uuid)`,
+      );
+      return stamp === null ? null : "kept";
+    };
+    // Production built it after the stamp: production shows it, so it stays.
+    expect(await scenario(60)).toBe("kept");
+    // Production built before the stamp: nothing shows it, so it goes.
+    expect(await scenario(-60)).toBeNull();
+    // A Stage then ships it as before.
+    const next = await nextStage();
+    expect(await stampOf(importId)).toBe(next.runId);
+    expect(talk("talk2")).toContain("Imported Ina");
+  }, 600_000);
 });
