@@ -193,14 +193,18 @@ export async function renderOwnRowsFor(
 
   /** Tables this call read whole: a later read of one by key reads nothing. */
   const readWhole = new Map<string, ContentFeedRow[]>();
-  /** Every row of `table`, or null as soon as it holds more than `cap` rows. */
+  /**
+   * Every row of `table` as the point sees it, or null as soon as it holds
+   * more than `cap` rows.
+   */
   const readWholeUpTo = async (table: string, cap: number): Promise<ContentFeedRow[] | null> => {
+    const view = seen(table);
     const rows: ContentFeedRow[] = [];
     let after: string | null = null;
     for (;;) {
       const page: { rows: ContentFeedRow[]; next: string | null } =
         await q.readAllPage<ContentFeedRow>(table, undefined, after, WHOLE_PAGE_BYTES);
-      rows.push(...page.rows);
+      for (const r of page.rows) rows.push(view.row(r));
       if (rows.length > cap) return null;
       if (page.next === null) return frozen(rows);
       after = page.next;
@@ -221,8 +225,10 @@ export async function renderOwnRowsFor(
     // of its rows, not one per 1000 asked items that mostly have none:
     // variant rows exist for the translated pages only (#1212 cost test).
     // That is how international-site read them before it declared its reads.
-    const view = seen(table).key;
-    let all = readWhole.get(view) ?? pass?.whole.get(view) ?? pass?.complete.get(table);
+    // Every cache holds the rows as this point sees them (its view): what a
+    // point does not see is neither handed to it nor kept for it.
+    const view = seen(table);
+    let all = readWhole.get(view.key) ?? pass?.whole.get(view.key) ?? pass?.complete.get(view.key);
     if (all === undefined && wanted.length > BULK_READ_PAGE) {
       // Whole only while the table is not much larger than the keys asked:
       // past that, reading by key costs less (and a table past the bulk
@@ -230,9 +236,9 @@ export async function renderOwnRowsFor(
       const whole = await readWholeUpTo(table, Math.max(2 * wanted.length, BULK_READ_PAGE));
       if (whole !== null) {
         all = whole;
-        readWhole.set(view, whole);
+        readWhole.set(view.key, whole);
         if (pass) {
-          pass.complete.set(table, whole);
+          pass.complete.set(view.key, whole);
           pass.size += whole.length;
         }
       }
@@ -244,13 +250,13 @@ export async function renderOwnRowsFor(
         return v !== null && v !== undefined && asked.has(String(v));
       });
     }
-    const cacheKey = `${table}|${column}`;
+    const cacheKey = `${view.key}|${column}`;
     const cached = pass?.keyed.get(cacheKey) ?? new Map<string, ContentFeedRow[]>();
     const missing = wanted.filter((v) => !cached.has(v));
     for (let i = 0; i < missing.length; i += BULK_KEYS_MAX) {
       const slice = missing.slice(i, i + BULK_KEYS_MAX);
       const read = byColumn(
-        frozen(await q.readByKeys<string, ContentFeedRow>(table, column, slice)),
+        frozen((await q.readByKeys<string, ContentFeedRow>(table, column, slice)).map(view.row)),
         column,
       );
       for (const v of slice) cached.set(v, read.get(v) ?? []);

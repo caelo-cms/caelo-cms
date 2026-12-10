@@ -38,6 +38,7 @@ import {
   setUnseenColumnsOffForTest,
   stampedImportRenderKeys,
 } from "./index.js";
+import { passRows } from "./render-pass.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -335,6 +336,15 @@ describe("#1880 — a declared render point", () => {
       expect(versions.map((r) => r.page_id)).toEqual(expect.arrayContaining([page.a, page.b]));
       expect(versions.length).toBe(2);
       expect(ops).toContain("plugin_storage.read_by_keys");
+      // Review of #1976 — a render pass keeps the rows as the point sees
+      // them: no `note` (a column no point reads) in what it read by key.
+      const passed = renderInvocation({ ...MAIN_RENDER, renderId: crypto.randomUUID() });
+      await renderOwnRowsFor(plugin, "contributions", items, passed);
+      const kept = [...(passRows(passed, plugin.pluginId)?.keyed.values() ?? [])].flatMap((m) =>
+        [...m.values()].flat(),
+      );
+      expect(kept.length).toBeGreaterThan(0);
+      expect(kept.some((r) => "note" in r)).toBe(false);
     } finally {
       adapter.runOperation = run;
       await asPlugin((tx) => tx.unsafe(`DELETE FROM ${SCHEMA}.versions WHERE note = 'bulk'`));
