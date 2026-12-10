@@ -118,6 +118,20 @@ export function ownerOrganisationDomain(
   return emailDomain(firstOwnerEmail) || null;
 }
 
+/**
+ * Why a Google sign-in client cannot be removed while the organisation is
+ * not on record, and what to do instead (google-sign-in/configure.ts and
+ * the `operator_oauth.clear` op): without the client the gate would go by
+ * the first Owner's domain, which signing in through a client does not
+ * prove ({@link ownerOrganisationDomain}).
+ */
+export const KEEP_SIGN_IN_CLIENT = {
+  reason:
+    "Caelo has no record of this project's Google organisation. Without this client it would have to tell who may sign in from the first Owner's address, which signing in through this client does not prove, and it could lock people out.",
+  nextStep:
+    "Keep Google sign-in set up. To use another client, save the new one here instead of removing this one.",
+} as const;
+
 /** The Google IAP gate for an organisation (or `none` / `unknown`). */
 export function googleIapGate(
   organisationDomains: readonly string[] | "none" | "unknown",

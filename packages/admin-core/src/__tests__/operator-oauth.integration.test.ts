@@ -453,6 +453,13 @@ describe("Settings → Google sign-in flows (configure.ts)", () => {
     expect(r.ok === false && r.nextStep).toContain("Keep Google sign-in set up");
     expect(payloads).toEqual([]);
     expect((await get())?.clientId).toBe(CLIENT);
+    // The op refuses on its own too, for any caller besides this flow.
+    setIdentityGateEnvForTests({ CAELO_PROVIDER: "gcp-firebase" });
+    const cleared = await execute(registry, adapter, OWNER, "operator_oauth.clear", {});
+    expect(cleared.ok).toBe(false);
+    if (cleared.ok || cleared.error.kind !== "HandlerError") throw new Error("expected a refusal");
+    expect(cleared.error.message).toContain("Keep Google sign-in set up");
+    expect((await get())?.clientId).toBe(CLIENT);
   });
 });
 

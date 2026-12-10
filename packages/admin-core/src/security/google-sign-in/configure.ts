@@ -32,6 +32,7 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import { z } from "zod";
 import { googleOAuthClientIdSchema } from "../../ops/security/operator_oauth.js";
 import { type OperatorAccessSync, syncOperatorAccess } from "../../ops/user_access.js";
+import { KEEP_SIGN_IN_CLIENT } from "../identity-gate.js";
 import { defaultGoogleDeps, type GoogleDeps } from "../operator-access/google-iam.js";
 import {
   type PreflightDeps,
@@ -241,10 +242,8 @@ export async function removeGoogleSignInClient(
     return {
       ok: false,
       step: "confirm",
-      error:
-        "Caelo has no record of this project's Google organisation. Without this client it would have to tell who may sign in from the first Owner's address, which signing in through this client does not prove, and it could lock people out.",
-      nextStep:
-        "Keep Google sign-in set up. To use another client, save the new one here instead of removing this one.",
+      error: KEEP_SIGN_IN_CLIENT.reason,
+      nextStep: KEEP_SIGN_IN_CLIENT.nextStep,
     };
   }
   try {
