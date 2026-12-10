@@ -274,7 +274,7 @@ export function gcpConvergeDeps(
             meta.provider as "gcp" | "gcp-firebase",
             digests,
             m.version,
-            { stack: "none", manifest: m },
+            { runsIn: "job-container", manifest: m },
           );
           unrecorded = records.installJson.ok ? null : records.installJson.reason;
         },

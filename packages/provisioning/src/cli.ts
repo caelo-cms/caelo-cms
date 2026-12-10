@@ -1699,7 +1699,7 @@ async function serveStagingHost(
   }
   if (edge.domainMappingKept) {
     console.log(
-      `${host} still points at its old Cloud Run route, which stays until those records are set; the next upgrade removes it.`,
+      `${host} still points at its old Cloud Run route, which stays, sending visitors on to the staging site, until those records are set; the next upgrade after that removes it.`,
     );
   }
   console.log(

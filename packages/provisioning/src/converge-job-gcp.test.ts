@@ -190,8 +190,8 @@ describe("the converge job's records (v0.12.29)", () => {
   const source = readFileSync(resolve(import.meta.dir, "converge-job-gcp.ts"), "utf8");
 
   it("records the rolled release without a stack config", () => {
-    expect(source).toContain('{ stack: "none", manifest: m }');
-    expect(source).not.toContain('stack: "pin"');
+    expect(source).toContain('{ runsIn: "job-container", manifest: m }');
+    expect(source).not.toContain('runsIn: "operator-machine"');
     expect(source).not.toContain("writeImageDigestsToStack");
   });
 

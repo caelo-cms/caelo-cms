@@ -129,7 +129,7 @@ export type ConvergeUpgradeOutcome =
  * it; the next update records the release that serves, once that account
  * can write the file again (as the upgrader job's twin message says).
  */
-export function unrecordedReason(version: string, projectId: string, why: string): string {
+function unrecordedReason(version: string, projectId: string, why: string): string {
   return `Caelo ${version} serves and passed its checks, but install.json (gs://${opsBucketName(projectId)}/${OPS_INSTALL_PREFIX}/install.json) could not be updated (${why}), so it still names the previous release. The next update records it by itself once the converge job's account (${provisionerServiceAccountEmail(projectId)}) can write that file again; check its access to the bucket.`;
 }
 

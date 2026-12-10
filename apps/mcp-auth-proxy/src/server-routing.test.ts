@@ -11,7 +11,11 @@ import { describe, expect, it } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { JSON_SECURITY_HEADERS, TRUSTED_PROXY_HOPS_ENV } from "@caelo-cms/shared";
+import {
+  JSON_SECURITY_HEADERS,
+  STAGING_OLD_ROUTE_ENV,
+  TRUSTED_PROXY_HOPS_ENV,
+} from "@caelo-cms/shared";
 import { BASE_ENV, CONFIGURED_FILE, PUBLIC } from "./__tests__/harness.js";
 import { createProxyHandler, REMOTE_MCP_ENV, remoteMcpModeFromEnv } from "./server.js";
 
@@ -141,5 +145,116 @@ describe("no forwarding (#1331)", () => {
       expect(res.status).toBe(404);
       expect(await res.json()).toEqual(OFF);
     }
+  });
+});
+
+describe("the staging host's old route (#1455, v0.12.29)", () => {
+  // caelo-cms.com: staging.caelo-cms.com is still a CNAME to the Cloud Run
+  // domain mapping that leads here, so the update kept the mapping (it holds
+  // the certificate), and the address answered this service's JSON 404
+  // until the DNS moved. The converge now names the host and the staging
+  // site that serves it; its requests go there with a redirect.
+  const STAGING_SITE = "https://caelo-production-stg-84d7a4.web.app";
+  const oldRouteEnv = (extra: Record<string, string> = {}) =>
+    configuredEnv({ [STAGING_OLD_ROUTE_ENV]: `staging.example.com ${STAGING_SITE}`, ...extra });
+
+  it("sends the staging host to the staging site, path and query kept, never cached", async () => {
+    for (const env of [
+      oldRouteEnv(),
+      {
+        [REMOTE_MCP_ENV]: "unavailable",
+        [STAGING_OLD_ROUTE_ENV]: `staging.example.com ${STAGING_SITE}`,
+      },
+    ]) {
+      const handler = createProxyHandler({ env });
+      for (const [path, method] of [
+        ["/", "GET"],
+        ["/_caelo/staging-access?t=abc&next=%2Fblog", "GET"],
+        ["/api/plugin/forms/submit", "POST"],
+        ["/api/mcp/chat", "POST"],
+      ] as const) {
+        const res = await handler(
+          new Request(`https://STAGING.example.com${path}`, {
+            method,
+            ...(method === "POST" ? { body: "{}" } : {}),
+          }),
+          PEER,
+        );
+        expect(res.status).toBe(307);
+        expect(res.headers.get("location")).toBe(`${STAGING_SITE}${path}`);
+        expect(res.headers.get("cache-control")).toBe("no-store");
+      }
+    }
+  });
+
+  it("leaves every other host as it was: health, remote MCP, the fixed 404", async () => {
+    const handler = createProxyHandler({ env: oldRouteEnv() });
+    expect((await handler(new Request("https://staging.example.com/healthz"), PEER)).status).toBe(
+      200,
+    );
+    const status = await handler(new Request(`${PUBLIC}/api/mcp/oauth/status`), PEER);
+    expect(status.status).toBe(200);
+    const other = await handler(new Request(`${PUBLIC}/api/plugin/forms/submit`), PEER);
+    expect(other.status).toBe(404);
+    expect(await other.json()).toEqual(OFF);
+  });
+
+  it("refuses to start on a value the converge would never write", () => {
+    expect(() =>
+      createProxyHandler({
+        env: oldRouteEnv({ [STAGING_OLD_ROUTE_ENV]: "staging.example.com http://evil.test" }),
+      }),
+    ).toThrow(STAGING_OLD_ROUTE_ENV);
+  });
+});
+
+describe("no raw JSON on a site address", () => {
+  const browser = { accept: "text/html,application/xhtml+xml,*/*;q=0.8" };
+
+  it("answers a browser on a site address with a readable page that names the in-product fix", async () => {
+    // Without the old route set (an install the converge has not reached
+    // yet), the staging host still must not show a person JSON.
+    const handler = createProxyHandler({ env: configuredEnv() });
+    const res = await handler(
+      new Request("https://staging.example.com/", { headers: browser }),
+      PEER,
+    );
+    expect(res.status).toBe(404);
+    expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(res.headers.get("content-security-policy")).toContain("default-src 'none'");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const html = await res.text();
+    expect(html).toContain("This address is not served here");
+    expect(html).toContain(
+      '<a href="https://admin.example.com/settings/updates">Settings → Updates</a>',
+    );
+    expect(html).toContain("DNS records");
+    expect(html).not.toContain("{");
+    expect(html).not.toMatch(/gcloud|pulumi|cms-provision/);
+  });
+
+  it("names Settings → Updates without a link when it does not know the admin's origin", async () => {
+    const handler = createProxyHandler({ env: { [REMOTE_MCP_ENV]: "unavailable" } });
+    const res = await handler(
+      new Request("https://staging.example.com/", { headers: browser }),
+      PEER,
+    );
+    const html = await res.text();
+    expect(html).toContain("Settings → Updates shows the DNS records");
+    expect(html).not.toContain("<a ");
+  });
+
+  it("keeps the fixed JSON for API clients and on this service's own run.app address", async () => {
+    const handler = createProxyHandler({ env: configuredEnv() });
+    const api = await handler(new Request("https://staging.example.com/"), PEER);
+    expect(api.headers.get("content-type")).toBe("application/json");
+    expect(await api.json()).toEqual(OFF);
+    const own = await handler(
+      new Request("https://caelo-production-gateway-eed8d4c-xyz-ew.a.run.app/", {
+        headers: browser,
+      }),
+      PEER,
+    );
+    expect(await own.json()).toEqual(OFF);
   });
 });

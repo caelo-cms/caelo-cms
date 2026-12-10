@@ -701,8 +701,8 @@ async function upgradeLockedInstall(
           // #696 — the version the upgrader job judges later updates by.
           canonicalReleaseTag(targetTag)?.replace(/^v/, "") ??
             (await releaseVersionForDigest(run, "admin", digests.admin)),
-          // This machine's stack work dir persists: pin it.
-          { stack: "pin" },
+          // This machine's install dir and stack work dir persist.
+          { runsIn: "operator-machine" },
         );
         unrecorded = unrecordedRecords(records);
       },
@@ -774,16 +774,18 @@ async function gcpHealthProbe(
  * (upgrade/record-rolled.ts `unrecordedRecords`) could not be written: it
  * names each record, so the operator applies the fix printed for that one.
  */
-export function unrecordedUpgradeMessage(unrecorded: readonly string[]): string {
+function unrecordedUpgradeMessage(unrecorded: readonly string[]): string {
   return `The new release serves, but the upgrade could not record it in ${unrecorded.join(" and ")}. Apply the fix printed above for each; until then this upgrade counts as failed.`;
 }
 
 /**
  * Record the digests just rolled (upgrade/record-rolled.ts), wired to this
- * install's install.json and, with `stack: "pin"`, its Pulumi stack config
- * in this machine's work dir. The converge job (#819, converge-job-gcp.ts)
- * records through the same function with `stack: "none"`: its work dir
- * lives in the job's container, so a pin there would vanish with it.
+ * install's install.json and, on the operator's machine, its Pulumi stack
+ * config in that machine's work dir. The converge job (#819,
+ * converge-job-gcp.ts) records through the same function from its
+ * container (`runsIn: "job-container"`): no stack pin, since its work dir
+ * dies with the container, and no local path in a message, since nobody
+ * can open it.
  *
  * @param opts.manifest - the verified manifest of the rolled release, when
  *   the caller holds it: its signed platform digests save the index lookup
@@ -794,7 +796,10 @@ export async function recordRolledRelease(
   provider: "gcp" | "gcp-firebase",
   digests: ImageDigests,
   releaseVersion: string | null,
-  opts: { readonly stack: "pin" | "none"; readonly manifest?: ReleaseManifest | null },
+  opts: {
+    readonly runsIn: "operator-machine" | "job-container";
+    readonly manifest?: ReleaseManifest | null;
+  },
 ): Promise<RecordRolledOutcome> {
   // The local copy always names where the state lives (install-state.ts
   // stateStoreFor), and reading it cannot fail on bucket access.
@@ -815,7 +820,7 @@ export async function recordRolledRelease(
     recordInstall: (d, v) =>
       recordImageDigests(installId, d, v, platform.ok ? platform.platformDigests : null),
     stack:
-      opts.stack === "none"
+      opts.runsIn === "job-container"
         ? null
         : {
             pin: async (d) => {
@@ -836,7 +841,7 @@ export async function recordRolledRelease(
             recovery: (d) => stackConfigRecovery(installId, local ?? {}, provider, d),
           },
     installJsonLocation: bucket
-      ? `gs://${bucket}/${OPS_INSTALL_PREFIX}/install.json (and ${join(installRoot(installId), "install.json")})`
+      ? `gs://${bucket}/${OPS_INSTALL_PREFIX}/install.json${opts.runsIn === "job-container" ? "" : ` (and ${join(installRoot(installId), "install.json")})`}`
       : join(installRoot(installId), "install.json"),
     log: {
       info: (m) => log.info(dim(m)),
