@@ -76,6 +76,13 @@ describe("release-images.yml — ops image", () => {
     const smoke = steps.find((s) => s.name?.startsWith("Boot smoke (caelo-ops"));
     expect(smoke?.if).toBe("matrix.service == 'ops'");
     expect(smoke?.run).toContain("--version");
+    // Every stack's Pulumi.yaml through the image's Pulumi and the CLI's
+    // own pin code: v0.12.26–v0.12.29 shipped a gcp-firebase project file
+    // no Pulumi command could load, and the smoke only tried the gcp one.
+    expect(smoke?.run).toContain(
+      '-v "${PWD}/scripts/ops-stack-smoke.ts:/tmp/smoke/ops-stack-smoke.ts:ro"',
+    );
+    expect(smoke?.run).toContain("--entrypoint bun caelo-ops:smoke /tmp/smoke/ops-stack-smoke.ts");
     const push = steps.find((s) => s.name === "Build + push");
     // biome-ignore lint/suspicious/noTemplateCurlyInString: literal GitHub Actions expression
     expect(push?.with?.platforms).toBe("${{ matrix.platforms }}");
