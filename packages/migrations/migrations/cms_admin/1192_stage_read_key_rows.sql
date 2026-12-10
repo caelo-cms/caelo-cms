@@ -38,8 +38,8 @@
 -- about half of their cost). A deleted deploy target takes its rows with
 -- it through the trigger below instead, in the same statement.
 --
--- Expand-only. The latest releases, v0.12.29 and v0.12.30 (whose 1191 is
--- the update flow's), ship 1150 and 1152: they read and write
+-- Expand-only. The releases before this one, v0.12.29 and v0.12.30, ship
+-- the record tables of 1150 and 1152: they read and write
 -- `stage_page_deps.deps`, `stage_build_runs` and the reference records as
 -- before and never touch the new tables or columns. The GIN indexes they
 -- had are dropped, which changes none of their plans (row security kept
