@@ -57,4 +57,11 @@ DROP POLICY IF EXISTS google_organisation_record_delete ON google_organisation_r
 CREATE POLICY google_organisation_record_delete ON google_organisation_record FOR DELETE
   USING (caelo_setting_is('caelo.actor_kind', 'system'));
 
+-- users.set_email's duplicate check (`lower(email) = lower($1) AND
+-- deleted_at IS NULL`) had no index to serve it: the unique constraint is
+-- on `email` as typed. The organisation tests first ran that op under the
+-- query index gate (docs/dev/query-index-gate.md), which found it.
+CREATE INDEX IF NOT EXISTS users_lower_email_live_idx
+  ON users (lower(email)) WHERE deleted_at IS NULL;
+
 COMMIT;
