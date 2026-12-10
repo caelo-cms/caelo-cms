@@ -83,6 +83,21 @@ export function passRows(invocation: PluginInvocation, pluginId: string): PassRo
 }
 
 /**
+ * `value` frozen, nested values too: a render pass shares its rows and core
+ * answers across the calls of a render, so a plugin in process that
+ * changed one would change what the next call is handed.
+ */
+export function deepFrozen<T>(value: T): T {
+  const deep = (v: unknown): void => {
+    if (v === null || typeof v !== "object" || Object.isFrozen(v)) return;
+    Object.freeze(v);
+    for (const x of Object.values(v)) deep(x);
+  };
+  deep(value);
+  return value;
+}
+
+/**
  * A gated render call's core read through its pass: a site-wide read
  * (`site` in `RENDER_CORE_READS`) the pass already made answers from it, any
  * other runs. The gate has checked the call declares the read, and the
@@ -101,7 +116,8 @@ export function passCoreRead<T>(
   const key = `${opName}|${JSON.stringify(input ?? null)}`;
   const kept = pass.core.get(key);
   if (kept !== undefined) return kept as Promise<T>;
-  const read = run();
+  // Frozen like the pass's rows: the next call is handed the same answer.
+  const read = run().then(deepFrozen);
   pass.core.set(key, read);
   // A failed read is not kept: the next call asks again.
   read.catch(() => pass.core.delete(key));

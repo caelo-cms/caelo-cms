@@ -18,19 +18,32 @@
  *   column, a truncate, a row gone by the time of the drain): the earlier
  *   key cannot be read, so the change names `pluginReaders:<plugin>/<table>`,
  *   which every page that read the table by any key holds.
- * - **Columns no point reads** (the declaration's `columns`): an update of
- *   only those names no row key.
+ * - **Columns no point sees** (`renderVisibleColumns`: the declaration's
+ *   `columns`, the point's key columns, `id` and `created_at`): an update
+ *   of only those names no row key, and its table key is not named either
+ *   (`renderUnseenChanges`, used by the Stage's drain) when every render
+ *   point the plugin answers declares its reads, so no undeclared read
+ *   could see the column. A translation's status or fingerprint reaches no
+ *   page that way.
  * - **A kind without proof** (`PRECISE_RENDER_READS`): the change builds
  *   every page and names the kind.
  *
  * A whole table read (`tables`, `distinct`) is followed by the table's own
- * key (`pluginTable:`), which every change names (`changeKeys`). A row of
+ * key (`pluginTable:`), which every change names (`changeKeys`) but an
+ * update of columns no point sees. A row of
  * any environment names its keys: a declared read takes the rows of every
  * environment a collected table holds. No plugin code runs: declarations
  * and rows are core's to read.
  */
 
-import { type RenderOwnRowsSpec, renderColumnKind, renderKeyText } from "@caelo-cms/plugin-sdk";
+import {
+  isDeclaredSource,
+  type RenderOwnRowsPoint,
+  type RenderOwnRowsSpec,
+  renderColumnKind,
+  renderKeyText,
+  renderVisibleColumns,
+} from "@caelo-cms/plugin-sdk";
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import {
   listAddressUnit,
@@ -61,8 +74,8 @@ interface TableReads {
   readonly keys: KeyRead[];
   /** Kinds the table is read by (whole tables included), for the proof check. */
   readonly kinds: Set<RenderReadKind>;
-  /** The columns read; null when a point reads every column. */
-  columns: Set<string> | null;
+  /** The columns some point sees (`renderVisibleColumns`); null when a point sees every column. */
+  visible: Set<string> | null;
   /** Where the reads are declared, for a cause. */
   readonly points: Set<string>;
 }
@@ -83,15 +96,17 @@ function declaredTableReads(): Map<string, TableReads> {
             table,
             keys: [],
             kinds: new Set(),
-            columns: new Set(),
+            visible: new Set(),
             points: new Set(),
           };
           out.set(key, t);
         }
-        t.points.add(point);
-        const cols = spec.columns?.[table];
-        if (cols === undefined) t.columns = null;
-        else if (t.columns !== null) for (const c of cols) t.columns.add(c);
+        if (!t.points.has(point)) {
+          t.points.add(point);
+          const cols = renderVisibleColumns(spec, table);
+          if (cols === null) t.visible = null;
+          else if (t.visible !== null) for (const c of cols) t.visible.add(c);
+        }
         return t;
       };
       const keyed = (table: string, read: KeyRead) => {
@@ -126,6 +141,91 @@ function declaredTableReads(): Map<string, TableReads> {
     }
   }
   return out;
+}
+
+/**
+ * Whether update `c` changed only columns no render point of the table
+ * sees (`TableReads.visible`). The host's own visibility columns always
+ * count: a soft delete or a move between branches is an update of them
+ * alone.
+ */
+function unseenBy(t: TableReads, c: DeclaredSourceChange): boolean {
+  const visible = t.visible;
+  if (c.op !== "update" || c.changedColumns === null || visible === null) return false;
+  return !c.changedColumns.some((col) => visible.has(col) || HOST_VISIBILITY_COLUMNS.has(col));
+}
+
+/**
+ * Whether every render point `plugin` answers declares what it reads. An
+ * undeclared point (and the build data, which has no declaration) reads
+ * its tables as a whole, every column (render-reads.ts), so a change of any
+ * column of them must reach its pages.
+ */
+export function rendersOnlyDeclared(plugin: LoadedPlugin): boolean {
+  const def = plugin.definition;
+  const declared = def.renderOwnRows ?? {};
+  const answered: [RenderOwnRowsPoint, boolean][] = [
+    ["deferrals", def.deferralsOperation !== undefined],
+    [
+      "listSources",
+      def.listSourcesOperation !== undefined &&
+        (def.listSources ?? []).some((s) => !isDeclaredSource(s)),
+    ],
+    ["contributions", def.contributionsOperation !== undefined],
+    ["contentVariants", def.contentVariantsOperation !== undefined],
+    ["linkResolve", def.linkResolveOperation !== undefined],
+    ["listResolve", def.listResolveOperation !== undefined],
+    ["shareImages", def.shareImagesOperation !== undefined],
+    ["structuredData", def.structuredDataOperation !== undefined],
+    ["sitemapEntries", def.sitemapEntriesOperation !== undefined],
+    ["urlAnnotations", (def.urlContributions ?? []).length > 0],
+  ];
+  if (def.buildDataOperation !== undefined) return false;
+  return answered.every(([point, answers]) => !answers || declared[point] !== undefined);
+}
+
+/**
+ * #1880 — the plugin table changes whose table key (`pluginTable:`, what
+ * `changeKeys` names for every change) reaches no page: updates of columns
+ * no render point of the table sees, of a plugin whose every render point
+ * declares its reads. The Stage's drain names nothing for them. (Declared
+ * page data follows its own columns, `declaredSourceChangeKeys`.)
+ */
+export function renderUnseenChanges(
+  changes: readonly DeclaredSourceChange[],
+): Set<DeclaredSourceChange> {
+  const out = new Set<DeclaredSourceChange>();
+  if (unseenOffForTest) return out;
+  const reads = declaredTableReads();
+  const complete = new Map<LoadedPlugin, boolean>();
+  for (const c of changes) {
+    const t = reads.get(c.table);
+    if (t === undefined || !unseenBy(t, c)) continue;
+    let only = complete.get(t.plugin);
+    if (only === undefined) {
+      only = rendersOnlyDeclared(t.plugin);
+      complete.set(t.plugin, only);
+    }
+    if (only) out.add(c);
+  }
+  return out;
+}
+
+/**
+ * The plugin oracle's negative control for unseen columns: true makes every
+ * update reach the pages that read its table (or show it as page data), as
+ * before columns were followed. False everywhere but in that test.
+ */
+let unseenOffForTest = false;
+
+/** Switch the unseen-columns rule off for the oracle's negative control. */
+export function setUnseenColumnsOffForTest(off: boolean): void {
+  unseenOffForTest = off;
+}
+
+/** Whether the oracle's negative control switched the unseen-columns rule off. */
+export function unseenColumnsOffForTest(): boolean {
+  return unseenOffForTest;
 }
 
 /** A plain SQL identifier, quoted (declarations are checked; a bad one is a host bug). */
@@ -193,23 +293,14 @@ export async function renderReadChangeKeys(
     const keyColumns = new Set(t.keys.map((k) => k.column));
     // The oracle's negative control: one kind's mapping switched off.
     const mapped = t.keys.filter((k) => k.kind !== mappingOffForTest);
-    // The columns a point sees (renderVisibleColumns): its declared ones, its
-    // key columns and the host's id and created_at, which every point sees.
-    const read =
-      t.columns === null ? null : new Set([...t.columns, ...keyColumns, "id", "created_at"]);
     const known: string[] = [];
     for (const c of list) {
       if (c.op === "truncate") {
         out.add(readKey.pluginReaders(pid, t.table));
         continue;
       }
-      if (c.op === "update" && c.changedColumns !== null && read !== null) {
-        // Only columns no point reads: no page shows the change. The host's
-        // own visibility columns always count: a soft delete or a move
-        // between branches is an update of them alone.
-        if (!c.changedColumns.some((col) => read.has(col) || HOST_VISIBILITY_COLUMNS.has(col)))
-          continue;
-      }
+      // Only columns no point sees: no page shows the change.
+      if (unseenBy(t, c)) continue;
       const keyKnown =
         c.op === "insert" ||
         (c.op === "update" &&

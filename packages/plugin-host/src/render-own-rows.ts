@@ -62,7 +62,7 @@ import {
   renderGate,
   withRenderGate,
 } from "./render-gate.js";
-import { type ByValue, passRows } from "./render-pass.js";
+import { type ByValue, deepFrozen, passRows } from "./render-pass.js";
 import { storageColumnType } from "./tables/definition.js";
 
 /**
@@ -116,18 +116,9 @@ export interface DeclaredRenderOptions {
   readonly callArgs?: unknown;
 }
 
-/**
- * `rows` frozen, nested values too: the pass shares them across the calls
- * of a render (render-pass.ts), so a plugin in process that changed one
- * would change what the next call is handed.
- */
+/** `rows` frozen, nested values too ({@link deepFrozen}: the pass shares them). */
 function frozen(rows: ContentFeedRow[]): ContentFeedRow[] {
-  const deep = (v: unknown): void => {
-    if (v === null || typeof v !== "object" || Object.isFrozen(v)) return;
-    Object.freeze(v);
-    for (const x of Object.values(v)) deep(x);
-  };
-  for (const r of rows) deep(r);
+  for (const r of rows) deepFrozen(r);
   return rows;
 }
 

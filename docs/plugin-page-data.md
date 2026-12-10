@@ -124,7 +124,9 @@ source's table and names the same keys, so an approved comment builds its
 page and no other (`plugin-host/src/page-data/stage-keys.ts`). A change
 whose earlier key the row cannot show (a row deleted for good, a changed
 key column), a site-keyed source and an import the Stage stamps name the
-whole source.
+whole source. An update of only columns no source of the table reads (its
+key, `where`, `order` and fields) names nothing (#1880): a translation's
+status changes no language switcher.
 
 **Fingerprint.** A region counts in the page's plugin fingerprint, never in
 its body digest (`content-fingerprint.ts`): a refreshed region moves the

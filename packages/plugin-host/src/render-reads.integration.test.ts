@@ -33,7 +33,9 @@ import {
   renderInvocation,
   renderOwnRowsFor,
   renderReadChangeKeys,
+  renderUnseenChanges,
   resetPluginHost,
+  setUnseenColumnsOffForTest,
   stampedImportRenderKeys,
 } from "./index.js";
 
@@ -582,6 +584,37 @@ describe("#1880 — a declared render point", () => {
       readKey.pluginRow(pid, "settings", "key", "mode"),
     ]);
     expect(await settingKeys(keyOf("other"))).toEqual([]);
+  });
+
+  it("holds back even the table key of an update of columns no point sees (#1880)", () => {
+    const pid = loadedPlugins.bySlug(SLUG)?.pluginId as string;
+    const change = (c: Partial<Parameters<typeof renderUnseenChanges>[0][number]>) => ({
+      table: `${SCHEMA}.versions`,
+      pluginId: pid,
+      rowId: crypto.randomUUID(),
+      op: "update" as const,
+      changedColumns: ["note", "caelo_version", "caelo_updated_at"] as string[] | null,
+      ...c,
+    });
+    const unseen = change({});
+    const held = renderUnseenChanges([
+      unseen,
+      change({ changedColumns: ["lang"] }),
+      change({ changedColumns: ["created_at"] }),
+      change({ changedColumns: ["caelo_deleted_at"] }),
+      change({ changedColumns: null }),
+      change({ op: "insert", changedColumns: null }),
+      // A table no point reads: not the render reads' to hold back.
+      change({ table: `${SCHEMA}.notes`, changedColumns: ["text"] }),
+    ]);
+    expect([...held]).toEqual([unseen]);
+    // The oracle's negative control: nothing is held back.
+    setUnseenColumnsOffForTest(true);
+    try {
+      expect(renderUnseenChanges([unseen]).size).toBe(0);
+    } finally {
+      setUnseenColumnsOffForTest(false);
+    }
   });
 
   it("builds every page for a change of a table read by a kind without proof, naming it", async () => {

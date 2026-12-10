@@ -303,10 +303,19 @@ kind's mapping switched off (`setRenderReadMappingOffForTest`) must build
 none of those pages and leave the Stage different from a build of every
 page. The drain reads a changed row's key columns as they are
 now: an insert, or an update of no key column, names the keys the row holds;
-an update of only columns no point reads (`columns`) names nothing; a
-delete, an update of a key column or a truncate names every page that read
-the table by a key (`pluginReaders:`); every change names the table
-(`pluginTable:`), which the pages that read it whole hold.
+an update of only columns no point sees (`renderVisibleColumns`: the
+declared `columns`, the point's key columns, `id`, `created_at`) names
+nothing; a delete, an update of a key column or a truncate names every page
+that read the table by a key (`pluginReaders:`); every other change names
+the table (`pluginTable:`), which the pages that read it whole hold. An
+update of unseen columns names not even the table when every render point
+the plugin answers declares its reads (`renderUnseenChanges`, applied by
+the drain; an undeclared point sees every column), and a declared page-data
+source likewise names nothing for an update of columns it does not read
+(`declaredSourceChangeKeys`): a translation's status or fingerprint, which
+the draft feed rewrites on every source edit, builds no page. The oracle's
+negative control for it switches the rule off (`setUnseenColumnsOffForTest`)
+and sees the language switcher's pages built.
 
 | Render-read kind | Declared as | A changed row reaches | Proof (plugin oracle) |
 |---|---|---|---|

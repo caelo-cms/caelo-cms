@@ -432,7 +432,43 @@ export class OracleSite {
       readonly feedStore?: (oracle: Map<string, unknown>) => void;
     } = {},
   ): Promise<void> {
+    await this.#compareWithOracle(staged, opts, (actual, expected) =>
+      expect(actual).toEqual(expected),
+    );
+  }
+
+  /**
+   * Build every page as the oracle and hand each comparison of the Stage
+   * with it to `same`. A failure to build the oracle throws; what the
+   * oracle left behind is cleared either way.
+   */
+  async #compareWithOracle(
+    staged: OracleStage,
+    opts: { readonly feedStore?: (oracle: Map<string, unknown>) => void },
+    same: (actual: unknown, expected: unknown) => void,
+  ): Promise<void> {
     const runId = crypto.randomUUID();
+    try {
+      await this.#buildAndCompare(staged, opts, same, runId);
+    } finally {
+      await this.#forgetOracleRecord();
+      await this.sql(async (tx) => {
+        await tx`DELETE FROM stage_page_records_pending WHERE target_id = ${ORACLE_TARGET_ID}::uuid`;
+        await tx`DELETE FROM stage_page_sets WHERE run_id = ${runId}::uuid`;
+        await tx`DELETE FROM stage_chrome_part_sets WHERE run_id = ${runId}::uuid`;
+        await tx`DELETE FROM stage_run_pages WHERE run_id = ${runId}::uuid`;
+        await tx`DELETE FROM deploy_runs WHERE target_id = ${ORACLE_TARGET_ID}::uuid`;
+      });
+      await rm(join(this.root, "output/oracle"), { recursive: true, force: true });
+    }
+  }
+
+  async #buildAndCompare(
+    staged: OracleStage,
+    opts: { readonly feedStore?: (oracle: Map<string, unknown>) => void },
+    same: (actual: unknown, expected: unknown) => void,
+    runId: string,
+  ): Promise<void> {
     await this.#forgetOracleRecord();
     await this.sql(
       (tx) => tx`
@@ -473,12 +509,13 @@ export class OracleSite {
     expect(built.result.transactions).toBeGreaterThanOrEqual(built.result.batches + 2);
     const oracleDir = join(this.root, "output/oracle/builds", runId);
     const stageFiles = await filesOf(staged.buildDir);
-    expect(stageFiles).toEqual(await filesOf(oracleDir));
-    for (const f of stageFiles) {
-      expect({ file: f, bytes: await comparable(staged.buildDir, f) }).toEqual({
-        file: f,
-        bytes: await comparable(oracleDir, f),
-      });
+    const oracleFiles = await filesOf(oracleDir);
+    same(stageFiles, oracleFiles);
+    for (const f of stageFiles.filter((f) => oracleFiles.includes(f))) {
+      same(
+        { file: f, bytes: await comparable(staged.buildDir, f) },
+        { file: f, bytes: await comparable(oracleDir, f) },
+      );
     }
     const record = await this.#record(
       `stage_page_records x LEFT JOIN stage_page_deps d
@@ -495,7 +532,7 @@ export class OracleSite {
       "x.target_id",
       ORACLE_TARGET_ID,
     );
-    expect(record).toEqual(oracle);
+    same(record, oracle);
     // Review of #1927 — the record's facts too: the site key, the facts by
     // read key, the sitemap parts' hashes; what plugins read covers the
     // oracle's (a Stage keeps its base's reads besides its own).
@@ -511,23 +548,28 @@ export class OracleSite {
     // The target part names the target (the oracle builds for one of its own).
     const { target: _stage, ...stagedParts } = state?.site_key_parts ?? {};
     const { target: _oracle, ...oracleParts } = summary?.siteKey.parts ?? {};
-    expect({
-      siteKeyParts: stagedParts,
-      keyFacts: state?.build_facts.keyFacts,
-      siteFiles: state?.build_facts.siteFiles,
-    }).toEqual({
-      siteKeyParts: oracleParts,
-      keyFacts: summary?.keyFacts,
-      siteFiles: summary?.siteFiles,
-    });
+    same(
+      {
+        siteKeyParts: stagedParts,
+        keyFacts: state?.build_facts.keyFacts,
+        siteFiles: state?.build_facts.siteFiles,
+      },
+      {
+        siteKeyParts: oracleParts,
+        keyFacts: summary?.keyFacts,
+        siteFiles: summary?.siteFiles,
+      },
+    );
     // Epic #1893 — the page-data regions the run hands to Publish live and
     // the plugin-data build: the ones it rendered and, for the pages it
     // kept, its base build's, exactly as a build of every page stores them.
-    expect(await this.#regions(staged.runId)).toEqual(await this.#regions(runId));
+    same(await this.#regions(staged.runId), await this.#regions(runId));
     for (const [plugin, reads] of Object.entries(pluginReads.toJSON())) {
       const stored = state?.plugin_reads[plugin];
-      for (const t of reads.tables) expect({ plugin, t, kept: stored?.tables.includes(t) }).toEqual({ plugin, t, kept: true });
-      for (const o of reads.coreOps) expect({ plugin, o, kept: stored?.coreOps.includes(o) }).toEqual({ plugin, o, kept: true });
+      for (const t of reads.tables)
+        same({ plugin, t, kept: stored?.tables.includes(t) }, { plugin, t, kept: true });
+      for (const o of reads.coreOps)
+        same({ plugin, o, kept: stored?.coreOps.includes(o) }, { plugin, o, kept: true });
     }
     if (opts.feedStore) {
       const offers = (await this.sql(
@@ -539,34 +581,20 @@ export class OracleSite {
         new Map(offers.map((r) => [r.page_id, [r.observed.hash, r.observed.modules]])),
       );
     }
-    await this.#forgetOracleRecord();
-    await this.sql(async (tx) => {
-      await tx`DELETE FROM stage_page_sets WHERE run_id = ${runId}::uuid`;
-      await tx`DELETE FROM stage_chrome_part_sets WHERE run_id = ${runId}::uuid`;
-      await tx`DELETE FROM stage_run_pages WHERE run_id = ${runId}::uuid`;
-      await tx`DELETE FROM deploy_runs WHERE id = ${runId}::uuid`;
-    });
-    await rm(join(this.root, "output/oracle"), { recursive: true, force: true });
   }
 
   /**
    * #1880 — whether the Stage differs from a build of every page (a
-   * negative control expects it to): the oracle's comparison, its failure
-   * caught, and what a failed comparison leaves behind cleared.
+   * negative control expects it to): the oracle's comparisons, each
+   * mismatch counted. A failure to build the oracle is no difference: it
+   * throws.
    */
   async oracleDiffers(staged: OracleStage): Promise<boolean> {
-    try {
-      await this.expectOracleEquals(staged);
-      return false;
-    } catch {
-      await this.#forgetOracleRecord();
-      await this.sql(async (tx) => {
-        await tx`DELETE FROM stage_page_records_pending WHERE target_id = ${ORACLE_TARGET_ID}::uuid`;
-        await tx`DELETE FROM deploy_runs WHERE target_id = ${ORACLE_TARGET_ID}::uuid`;
-      });
-      await rm(join(this.root, "output/oracle"), { recursive: true, force: true });
-      return true;
-    }
+    let differs = false;
+    await this.#compareWithOracle(staged, {}, (actual, expected) => {
+      if (!Bun.deepEquals(actual, expected)) differs = true;
+    });
+    return differs;
   }
 
   /** #1880 — the pages a Stage built (its run's page changes, removals aside). */

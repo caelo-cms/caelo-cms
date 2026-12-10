@@ -24,6 +24,7 @@ import { DatabaseAdapter, OperationRegistry, type TransactionRunner } from "@cae
 import { type ExecutionContext, type PluginSourceEntry, pluginValueOf } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { bootstrap, loadedPlugins, resetPluginHost } from "../index.js";
+import { setUnseenColumnsOffForTest } from "../render-read-changes.js";
 import { declaredSourceBindings, declaredSourceUse } from "./declarations.js";
 import { type PageDataView, readDeclaredSources } from "./read.js";
 import {
@@ -66,7 +67,8 @@ const TABLES = pluginTables.parse({
   },
   variants: {
     description: "Language versions.",
-    columns: { group_id: "uuid", page_id: "uuid", label: "string" },
+    // `status`: no source reads it (a translation's state, #1880).
+    columns: { group_id: "uuid", page_id: "uuid", label: "string", status: "string" },
     direction: { adminOnly: { draft: true } },
   },
   popular: {
@@ -491,6 +493,31 @@ describe("Stage keys of declared sources", () => {
         key("t1893_languages", "group", GROUP),
       ].sort(),
     );
+  });
+
+  it("names nothing for an update of columns no source of the table reads (#1880)", async () => {
+    const deutsch = await rowId("variants", `label = 'Deutsch'`);
+    const status = (changedColumns: string[]) =>
+      changeKeysOf([
+        { table: t("variants"), pluginId, rowId: deutsch, op: "update", changedColumns },
+      ]);
+    // A translation's state, and the host's bookkeeping beside it.
+    expect(await status(["status", "caelo_version", "caelo_updated_at"])).toEqual([]);
+    // What the source reads: its order column, its key, a soft delete.
+    for (const read of [["label"], ["group_id"], ["caelo_deleted_at"]])
+      expect((await status(read)).length).toBeGreaterThan(0);
+    // The oracle's negative control switches the rule off: the row's keys again.
+    setUnseenColumnsOffForTest(true);
+    try {
+      expect(await status(["status"])).toEqual(
+        [
+          key("t1893_languages", "page", P[3] as string),
+          key("t1893_languages", "group", GROUP),
+        ].sort(),
+      );
+    } finally {
+      setUnseenColumnsOffForTest(false);
+    }
   });
 
   it("names every reader when the row's earlier key is unknown, or the source is keyed by site", async () => {

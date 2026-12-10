@@ -34,6 +34,7 @@ import {
   resetPluginHost,
   runPluginOperation,
   setRenderReadMappingOffForTest,
+  setUnseenColumnsOffForTest,
 } from "@caelo-cms/plugin-host";
 import intlPlugin from "@caelo-cms/plugin-international-site";
 import newsletterPlugin from "@caelo-cms/plugin-newsletter";
@@ -708,6 +709,51 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
     );
     expect(html).toContain("columns: created_at,id,label_code,page_id,text");
     expect(html).not.toContain("secret");
+  }, 300_000);
+
+  // Review of #1880 — a translation's status (or fingerprint) is no column
+  // a render point sees nor one the language switcher reads: the draft
+  // feed marking a version needs_update (draft-feed.ts) builds no page.
+  // The about page and its German version show the switcher, so each
+  // records the other's address, which reads page_variants by group and
+  // is recorded as the whole table (render-own-rows.ts addressKeyTemplate):
+  // its table key, which every change names, is what the rule holds back.
+  it("a translation's status only: no page is built, though the switcher's pages read the table", async () => {
+    const intl = pluginIdOf("international-site");
+    expect(await site.recording(pluginTableKey(intl, "page_variants"))).toEqual(
+      expect.arrayContaining([site.ids.about, site.ids.ueber]),
+    );
+    const status = (value: string) =>
+      asPlugin(
+        "international-site",
+        (tx) =>
+          tx`UPDATE plugin_international_site.page_variants
+             SET translation_status = ${value} WHERE page_id = ${site.ids.ueber}::uuid`,
+      );
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+    try {
+      const mark = await site.journalMark();
+      await status("needs_update");
+      expect(await writtenTables(mark)).toEqual(["plugin_international_site.page_variants"]);
+      const staged = await site.stage();
+      expect(staged.plan).toMatchObject({ kind: "incremental", rendered: 0 });
+      expect(await site.builtPages(staged.runId)).toEqual([]);
+      await site.expectOracleEquals(staged);
+      // The negative control: with the rule off (as before it), the same
+      // kind of update builds the pages that show the switcher.
+      setUnseenColumnsOffForTest(true);
+      try {
+        await status("up_to_date");
+        const blind = await site.stage();
+        expect(await site.builtPages(blind.runId)).toEqual(
+          expect.arrayContaining([site.ids.about, site.ids.ueber]),
+        );
+      } finally {
+        setUnseenColumnsOffForTest(false);
+      }
+    } finally {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    }
   }, 300_000);
 
   // Epic #1893 — a declared source's changed row reaches the pages that

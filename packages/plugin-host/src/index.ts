@@ -457,8 +457,10 @@ export {
 export {
   renderReadChangeKeys,
   renderReadKindsByTable,
+  renderUnseenChanges,
   type StampedImport,
   setRenderReadMappingOffForTest,
+  setUnseenColumnsOffForTest,
   stampedImportRenderKeys,
   withoutRenderReadMappingOff,
 } from "./render-read-changes.js";
