@@ -170,7 +170,7 @@ export function gcpConvergeDeps(
     });
     if (!attached.ok) {
       reporter.error(`Could not read the install's records: ${attached.error}`);
-      return { ok: false, rolledBack: false, unrecorded: false };
+      return { ok: false, rolledBack: false, unrecorded: null };
     }
     const installId = attached.installId;
     // Lazily: the CLI's lifecycle module (clack, the wizards' Pulumi
@@ -179,7 +179,7 @@ export function gcpConvergeDeps(
     const meta = readMetadata(installId) as InstallMetadata;
     if ((meta.provider !== "gcp" && meta.provider !== "gcp-firebase") || !meta.region) {
       reporter.error(`install.json of ${installId} is not a Google Cloud install with a region.`);
-      return { ok: false, rolledBack: false, unrecorded: false };
+      return { ok: false, rolledBack: false, unrecorded: null };
     }
     // #883 review — install.json is writable by the upgrader's account
     // (install/ in the ops bucket), and this job runs as the provisioner:
@@ -201,7 +201,7 @@ export function gcpConvergeDeps(
       reporter.error(
         `Nothing was changed: the install's records name ${meta.ownerEmail} as Owner, which this update could not confirm against the admin's current access settings (${ownerCheck}). Run the update once from Cloud Shell or the computer you installed from.`,
       );
-      return { ok: false, rolledBack: false, unrecorded: false };
+      return { ok: false, rolledBack: false, unrecorded: null };
     }
     const admin = await resolveGcpResourceName(
       run,
@@ -224,9 +224,10 @@ export function gcpConvergeDeps(
       reporter.error(
         `Nothing was changed: the install's records name ${meta.domain} in ${meta.region}, which this update could not confirm against what the admin serves today (${siteCheck}). Run the update once from Cloud Shell or the computer you installed from.`,
       );
-      return { ok: false, rolledBack: false, unrecorded: false };
+      return { ok: false, rolledBack: false, unrecorded: null };
     }
-    let recorded = true;
+    // Why install.json is unrecorded, or null once it records the release.
+    let unrecorded: string | null = null;
     let converged = false;
     const outcome = await upgradeGcpInstallOutcome(
       {
@@ -262,14 +263,20 @@ export function gcpConvergeDeps(
             { run },
           ),
         healthProbe: (plan, context) => healthProbeFor(run, http, plan, context),
+        // install.json only, like the upgrader job. The Pulumi stack config
+        // is a file in the stack work dir, and this job's work dir is in its
+        // container: a pin there dies with the container, and no later run
+        // reads it (the ops bucket keeps no stack settings). The installer
+        // sets the digests itself before every `pulumi up` it runs.
         recordDigests: async (digests) => {
-          recorded = await recordRolledRelease(
+          const records = await recordRolledRelease(
             installId,
             meta.provider as "gcp" | "gcp-firebase",
             digests,
             m.version,
-            m,
+            { runsIn: "job-container", manifest: m },
           );
+          unrecorded = records.installJson.ok ? null : records.installJson.reason;
         },
         resolveOpsImage: async () => releaseImageRef("ops", m.digests.ops),
         recordInfraContractVersion: (version) => {
@@ -283,12 +290,12 @@ export function gcpConvergeDeps(
     // rolled_back only when the rollback really put the previous release
     // back (app-roll.ts reports it structurally), never from log text.
     const result: ConvergeUpgradeOutcome =
-      outcome.ok && recorded
+      outcome.ok && unrecorded === null
         ? { ok: true, converged }
         : {
             ok: false,
             rolledBack: !outcome.ok && outcome.rolledBack,
-            unrecorded: outcome.ok && !recorded,
+            unrecorded: outcome.ok ? unrecorded : null,
           };
     return result;
   };

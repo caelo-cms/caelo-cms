@@ -609,7 +609,7 @@ export function startConverge(
       }
       if (edge.domainMappingKept) {
         r.warn(
-          `${install.stagingHost} still points at its old Cloud Run route, so this update keeps that route and the address keeps its certificate. Once the services have rolled it answers 404 until the records above are set; then the staging site is back. The next update that changes the cloud setup removes the old route.`,
+          `${install.stagingHost} still points at its old Cloud Run route. This update keeps that route, with its certificate, and it sends visitors on to the staging site, behind the staging gate, until the records above are set. The first update that changes the cloud setup after that removes the old route.`,
         );
       }
       return;

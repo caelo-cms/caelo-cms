@@ -12,25 +12,35 @@
  * Each request, in order:
  *
  *   1. `/healthz`, `/api/mcp/health` → `{ ok }` (upgrade health check; no version since #1326).
- *   2. Remote MCP unavailable on this provider ({@link REMOTE_MCP_ENV}), or
- *      a path that is not remote MCP → the fixed 404 (http.ts).
- *   3. The router (routes.ts): the fixed 404 while the Owner has not set up
+ *   2. The staging host, while its old route still leads here
+ *      ({@link STAGING_OLD_ROUTE_ENV}) → a redirect to the staging site.
+ *   3. Remote MCP unavailable on this provider ({@link REMOTE_MCP_ENV}), or
+ *      a path that is not remote MCP → the fixed 404 (http.ts); a browser
+ *      that opens a site address gets it as a readable page, never JSON.
+ *   4. The router (routes.ts): the fixed 404 while the Owner has not set up
  *      Google sign-in, else rate limits, the OAuth broker and the proxy.
  *
  * On gcp-firebase this service is the one that served the gateway before
  * #1328 (E13 a). Nothing else reaches it any more since #1331: the live
  * release's `/api/**` rewrite names the data gateway (#1380), and the
  * staging host is served by the staging gateway (#1330) — so it forwards
- * nothing; a visitor request that still arrives gets the fixed 404.
+ * nothing. The one exception is the staging host of an install whose DNS
+ * still points at the old Cloud Run domain mapping (#1455): its requests are
+ * sent to the staging site with a redirect, so the address keeps working
+ * until the DNS moves, and still nothing is passed on.
  */
 
 import {
   ClientAddressError,
   clientAddress,
+  parseStagingOldRoute,
+  STAGING_OLD_ROUTE_ENV,
+  type StagingOldRoute,
   trustedProxyHopsFromEnv,
   withJsonSecurityHeaders,
 } from "@caelo-cms/shared";
-import { fixedNotFound } from "./http.js";
+import { MCP_ENV } from "./config.js";
+import { fixedNotFound, siteAddressNotServed } from "./http.js";
 import { MAX_PROXY_BODY_BYTES } from "./proxy.js";
 import { createMcpRouter, isMcpPath, type McpRouter } from "./routes.js";
 
@@ -62,6 +72,49 @@ export function remoteMcpModeFromEnv(env: Env): RemoteMcpMode {
   throw new Error(
     `${REMOTE_MCP_ENV} is ${raw === undefined ? "not set" : `"${raw}"`}; the MCP-Auth-Proxy needs it to be "available" (Google IAP installs) or "unavailable". Run \`cms-provision upgrade\`, which sets it per provider.`,
   );
+}
+
+/**
+ * The answer to a request for the staging host over its old route: a 307 to
+ * the same path and query on the staging site, never cached, so a browser
+ * goes straight to the staging host once its DNS moved. The staging gate
+ * holds there as on every host (its `/_caelo/staging-access?t=…` link keeps
+ * its token), and the staging site's links lead back to the staging host,
+ * which sends them on again.
+ */
+function toStagingSite(route: StagingOldRoute, url: URL): Response {
+  return new Response(null, {
+    status: 307,
+    headers: {
+      location: `${route.origin}${url.pathname}${url.search}`,
+      "cache-control": "no-store",
+    },
+  });
+}
+
+/**
+ * The fixed 404, or for a browser that opened a site address (any host but
+ * this service's own `*.run.app`), the same answer as a page a person can
+ * read: nobody should meet raw JSON on a site address.
+ */
+function notServedHere(req: Request, url: URL, updatesUrl: string | null): Response {
+  const browser = (req.headers.get("accept") ?? "").includes("text/html");
+  return browser && !url.hostname.endsWith(".run.app")
+    ? siteAddressNotServed(updatesUrl)
+    : fixedNotFound();
+}
+
+/** Settings → Updates in the admin, when `CAELO_ADMIN_URL` is an https origin; null otherwise. */
+function adminUpdatesUrl(env: Env): string | null {
+  const raw = (env[MCP_ENV.adminUrl] ?? "").trim();
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" && url.origin === raw
+      ? `${url.origin}/settings/updates`
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The connection facts a request handler cannot read from the Request itself. */
@@ -104,15 +157,22 @@ function health(): Response {
 export function createProxyHandler(deps: ProxyServerDeps = {}): ProxyHandler {
   const env = deps.env ?? process.env;
   const mode = remoteMcpModeFromEnv(env);
+  // Refuses to start on a malformed value, like the mode above.
+  const stagingOldRoute = parseStagingOldRoute(env[STAGING_OLD_ROUTE_ENV]);
+  const updatesUrl = adminUpdatesUrl(env);
   const router = deps.router ?? createMcpRouter({ env });
 
   // #1326 L2 — every JSON answer (health, the fixed 404, the broker's JSON,
   // the admin's JSON it streams) carries the JSON security headers.
   const own = async (req: Request, conn: ProxyConnection): Promise<Response> => {
-    const { pathname } = new URL(req.url);
+    const url = new URL(req.url);
+    const { pathname } = url;
     if (HEALTH_PATHS.includes(pathname)) return health();
+    if (stagingOldRoute && url.hostname.toLowerCase() === stagingOldRoute.host) {
+      return toStagingSite(stagingOldRoute, url);
+    }
     const mcpPath = isMcpPath(pathname);
-    if (mode === "unavailable" || !mcpPath) return fixedNotFound();
+    if (mode === "unavailable" || !mcpPath) return notServedHere(req, url, updatesUrl);
     try {
       const res = await router(req, {
         clientAddress: () => clientAddress(req, trustedProxyHopsFromEnv(env), conn.peerAddress),

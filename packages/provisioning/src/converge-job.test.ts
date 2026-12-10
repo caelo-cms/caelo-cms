@@ -465,7 +465,7 @@ describe("runConvergeJob — stage 2 (the target release's own installer)", () =
   });
 
   it("a release that failed its checks ends rolled back and keeps the checkpoint for a retry", async () => {
-    const h = harness({ outcome: { ok: false, rolledBack: true, unrecorded: false } });
+    const h = harness({ outcome: { ok: false, rolledBack: true, unrecorded: null } });
     const r = await runConvergeJob(h.deps);
     expect(r.status).toBe("rolled_back");
     expect(r.exitCode).toBe(1);
@@ -474,10 +474,22 @@ describe("runConvergeJob — stage 2 (the target release's own installer)", () =
   });
 
   it("a roll install.json could not record fails the run (no fallbacks)", async () => {
-    const h = harness({ outcome: { ok: false, rolledBack: false, unrecorded: true } });
+    const h = harness({
+      outcome: { ok: false, rolledBack: false, unrecorded: "Could not write install.json: 403" },
+    });
     const r = await runConvergeJob(h.deps);
     expect(r.status).toBe("failed");
     expect(h.q.ends[0]?.codes).toEqual(["record"]);
+    // It names the record that failed, where it lives and why, and the
+    // step that works: no "start the same update again" (the admin already
+    // serves the release, so Settings → Updates offers no install of it).
+    const reason = h.q.ends[0]?.reason ?? "";
+    expect(reason).toContain("install.json (gs://");
+    expect(reason).toContain("-caelo-ops/install/install.json)");
+    expect(reason).toContain("Could not write install.json: 403");
+    expect(reason).toContain("caelo-provisioner@");
+    expect(reason).not.toMatch(/start the update again/i);
+    expect(reason).not.toMatch(/pulumi/i);
   });
 });
 

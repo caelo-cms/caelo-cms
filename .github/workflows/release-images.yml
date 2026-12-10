@@ -198,15 +198,18 @@ jobs:
             gcloud version
             gcloud beta --help >/dev/null
             test -f /opt/caelo-ops/packages/provisioning/stacks/gcp/Pulumi.yaml
-            # The CLI writes Pulumi.<stack>.yaml into the stack dir as the
-            # non-root user: exercise exactly that (local backend, no cloud).
-            export PULUMI_BACKEND_URL="file://${HOME}/.pulumi-smoke" PULUMI_CONFIG_PASSPHRASE=smoke
-            mkdir -p "${HOME}/.pulumi-smoke"
-            cd /opt/caelo-ops/packages/provisioning/stacks/gcp
-            pulumi stack init smoke --non-interactive
-            pulumi config set caelo-gcp:domain smoke.example --stack smoke --non-interactive
-            test -f Pulumi.smoke.yaml
           '
+          # Every stack's project file, through the image's own Pulumi and
+          # the CLI's own code, as the non-root user (local file backend, no
+          # cloud): the install's work dir, the wizard's first Pulumi step
+          # and the upgrade's digest pin on gcp + gcp-firebase, stack init +
+          # config set on the others. v0.12.26–v0.12.29 shipped a
+          # gcp-firebase Pulumi.yaml no Pulumi command could load.
+          # No network: nothing here may reach a cloud, a plugin download or
+          # Pulumi's update check.
+          docker run --rm --network none -e PULUMI_SKIP_UPDATE_CHECK=true \
+            -v "${PWD}/scripts/ops-stack-smoke.ts:/tmp/smoke/ops-stack-smoke.ts:ro" \
+            --entrypoint bun caelo-ops:smoke /tmp/smoke/ops-stack-smoke.ts
           # The upgrader entry (#696) loads its whole module graph, then
           # fails at the metadata server it cannot reach outside Google
           # Cloud — its own structured error, not a missing module.

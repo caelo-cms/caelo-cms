@@ -128,6 +128,7 @@ export * from "./source-text-transport.js";
 export * from "./stage-status.js";
 export * from "./staged-site.js";
 export * from "./staging-gate.js";
+export * from "./staging-old-route.js";
 export * from "./staging-plugin-stub.js";
 export * from "./static-cache-policy.js";
 export * from "./static-files.js";
