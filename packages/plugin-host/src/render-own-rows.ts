@@ -33,6 +33,7 @@ import {
   RENDER_OWN_ROWS_POINTS,
   type RenderOwnRows,
   type RenderOwnRowsPoint,
+  type RenderOwnRowsSpec,
   type RenderRowsCover,
   renderColumnKind,
   renderCorePages,
@@ -116,6 +117,40 @@ export interface DeclaredRenderOptions {
    * would not fit beside these (a page with large placement values).
    */
   readonly callArgs?: unknown;
+  /**
+   * #1970 — a list-resolve call about one kind of list unit only: held to
+   * what `renderOwnRows.listResolve.units.<kind>` says that kind's overlay
+   * reads ({@link unitRenderSpec}), not to the whole declaration.
+   */
+  readonly unit?: ListUnitKind;
+}
+
+/**
+ * #1970 — the list-resolve declaration held to what one kind of list unit's
+ * overlay reads (`units.<kind>`): its list addresses (`byKey` with `as:
+ * "address"`), and of its other reads only the tables and core operations
+ * the kind names. A call about units of that kind reads nothing else: the
+ * gate refuses it, so what a page records for the unit is what its overlay
+ * could read.
+ */
+export function unitRenderSpec(
+  spec: RenderOwnRowsSpec,
+  unit: { readonly tables?: readonly string[]; readonly core?: readonly string[] },
+): RenderOwnRowsSpec {
+  const tables = new Set(unit.tables ?? []);
+  const core = new Set(unit.core ?? []);
+  const kept = <T extends { readonly table: string }>(reads: readonly T[] | undefined) =>
+    reads?.filter((r) => tables.has(r.table));
+  return {
+    byItem: kept(spec.byItem),
+    byLanguage: kept(spec.byLanguage),
+    byValue: kept(spec.byValue),
+    tables: spec.tables?.filter((t) => tables.has(t)),
+    distinct: kept(spec.distinct),
+    byKey: spec.byKey?.filter((b) => b.as === "address" || tables.has(b.table)),
+    columns: spec.columns,
+    core: spec.core?.filter((c) => core.has(c.operation)),
+  };
 }
 
 /** `rows` frozen, nested values too ({@link deepFrozen}: the pass shares them). */
@@ -151,8 +186,14 @@ export async function renderOwnRowsFor(
   invocation: PluginInvocation,
   opts: DeclaredRenderOptions = {},
 ): Promise<DeclaredRenderCall | null> {
-  const spec = plugin.definition.renderOwnRows?.[point];
-  if (!spec) return null;
+  const declaredSpec = plugin.definition.renderOwnRows?.[point];
+  if (!declaredSpec) return null;
+  const unitReads = opts.unit === undefined ? undefined : declaredSpec.units?.[opts.unit];
+  if (opts.unit !== undefined && unitReads === undefined)
+    throw new Error(
+      `plugin "${plugin.slug}": a ${point} call about ${opts.unit} units, which renderOwnRows.${point}.units does not declare`,
+    );
+  const spec = unitReads === undefined ? declaredSpec : unitRenderSpec(declaredSpec, unitReads);
   // The host's own reads: no read note of the plugin's (a copy of the
   // invocation is tracked by nothing) and no gate.
   const q = hostAdminQueryFor(plugin, hostInfra(), { ...invocation });
@@ -514,6 +555,7 @@ export async function renderOwnRowsFor(
   const gate = renderGate({
     plugin,
     point,
+    ...(opts.unit ? { declaration: `${point}.units.${opts.unit}` } : {}),
     spec,
     itemPages: new Set(itemIds),
     groupPages,

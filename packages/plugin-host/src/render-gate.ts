@@ -139,6 +139,12 @@ const DECLARE =
 export function renderGate(args: {
   readonly plugin: LoadedPlugin;
   readonly point: RenderOwnRowsPoint;
+  /**
+   * #1970 — where `spec` is declared, when it is not the point's whole
+   * declaration (a list-resolve call about one kind of unit:
+   * `listResolve.units.source`): the refusals name it.
+   */
+  readonly declaration?: string;
   readonly spec: RenderOwnRowsSpec;
   readonly itemPages: ReadonlySet<string>;
   readonly groupPages: ReadonlySet<string>;
@@ -151,7 +157,9 @@ export function renderGate(args: {
   readonly brokeredDistinct?: readonly string[];
   readonly scope?: RenderGateScope;
 }): RenderGate {
-  const { plugin, point, spec } = args;
+  const { plugin, spec } = args;
+  // In what it says: the point, or the part of its declaration the call is held to.
+  const point = args.declaration ?? args.point;
   const pid = plugin.pluginId;
   const where = `render point ${point} of plugin "${plugin.slug}"`;
   const noted = new Set<ReadKey>();
@@ -258,7 +266,7 @@ export function renderGate(args: {
   return {
     pluginSlug: plugin.slug,
     pluginId: pid,
-    point,
+    point: args.point,
     noted,
     refusals,
     refuse,

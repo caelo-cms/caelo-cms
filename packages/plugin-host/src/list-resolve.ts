@@ -36,13 +36,18 @@
  */
 
 import { isDeepStrictEqual } from "node:util";
-import { type ListResolveScope, listResolveVariantOverlay } from "@caelo-cms/plugin-sdk";
+import {
+  type ListResolveScope,
+  type ListUnitKind,
+  listResolveVariantOverlay,
+} from "@caelo-cms/plugin-sdk";
 import type { ListOverlayIssue, ListVariantOverlay, PluginMediaFacts } from "@caelo-cms/shared";
 import { z } from "zod";
 import {
   hostInfra,
   hostSystemActorId,
   isPluginDisabled,
+  type LoadedPlugin,
   loadedPlugins,
   type RenderScope,
   runPluginOperation,
@@ -205,7 +210,9 @@ export async function askListResolve(
     let failed = false;
     // #1729 — a scope too big for one wire line is asked in parts
     // (render-points.ts); a preview's scope is one page's and fits in one.
-    for (const pageScope of chunkListResolveScope(scopeFor(lp.slug))) {
+    // #1970 — a kind of unit the declaration says what its overlay reads is
+    // asked in calls of its own, held to that.
+    for (const { scope: pageScope, unit } of listResolveCalls(lp, scopeFor(lp.slug))) {
       // #1880 — under the point's declared reads, when it declares them: its
       // core reads stay inside the scope. What a page that shows the overlay
       // records comes from the declaration (`listOverlayUnitReads`) and the
@@ -238,6 +245,7 @@ export async function askListResolve(
                 sourceNames: (pageScope.sources ?? []).map((s) => s.name),
               },
               callArgs: { variants, scope: pageScope },
+              ...(unit ? { unit } : {}),
             }
           : {},
       );
@@ -277,6 +285,51 @@ export async function askListResolve(
     plugins: answers,
     media: Object.fromEntries(await describePluginMedia(mediaIds)),
   };
+}
+
+/**
+ * #1970 — the calls one plugin's `list-resolve` answer for `scope` takes.
+ * A kind of list unit whose overlay the declaration says it reads
+ * (`renderOwnRows.listResolve.units`: `source` for the plugin sources,
+ * `instance` for the contents, `page` for the pages) is asked in calls of
+ * its own, which the gate holds to that kind's reads and addresses
+ * (render-own-rows.ts `unitRenderSpec`, the scope names that kind only);
+ * the rest of the scope in calls held to the whole declaration. Each part
+ * is split to fit a wire line ({@link chunkListResolveScope}).
+ */
+export function listResolveCalls(
+  plugin: Pick<LoadedPlugin, "definition">,
+  scope: ListResolveScope | undefined,
+): { readonly scope: ListResolveScope | undefined; readonly unit?: ListUnitKind }[] {
+  const units = plugin.definition.renderOwnRows?.listResolve?.units;
+  if (scope === undefined || units === undefined)
+    return chunkListResolveScope(scope).map((s) => ({ scope: s }));
+  const none = (): ListResolveScope => ({ listIds: [], contentInstanceIds: [], pageIds: [] });
+  const out: { scope: ListResolveScope | undefined; unit?: ListUnitKind }[] = [];
+  const rest: ListResolveScope = { ...scope };
+  const own = (unit: ListUnitKind, part: ListResolveScope) => {
+    for (const s of chunkListResolveScope(part)) out.push({ scope: s, unit });
+  };
+  if (units.source !== undefined && (scope.sources?.length ?? 0) > 0) {
+    own("source", { ...none(), sources: scope.sources });
+    delete (rest as { sources?: unknown }).sources;
+  }
+  if (units.instance !== undefined && scope.contentInstanceIds.length > 0) {
+    own("instance", { ...none(), contentInstanceIds: scope.contentInstanceIds });
+    rest.contentInstanceIds = [];
+  }
+  if (units.page !== undefined && scope.pageIds.length > 0) {
+    own("page", { ...none(), pageIds: scope.pageIds });
+    rest.pageIds = [];
+  }
+  const left =
+    rest.listIds.length +
+    rest.contentInstanceIds.length +
+    rest.pageIds.length +
+    (rest.sources?.length ?? 0);
+  // Nothing left: the unit calls are the answer.
+  const main = left > 0 || out.length === 0 ? chunkListResolveScope(rest) : [];
+  return [...main.map((s) => ({ scope: s })), ...out];
 }
 
 /**

@@ -1064,95 +1064,126 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
     expect(plan.kind).toBe("incremental");
   }, 300_000);
 
-  // #1970 — a page that shows the language switcher in German overlays a
+  // #1970 — a German page that shows the language switcher overlays a
   // plugin source (`overlayUnit:source/language_links`). Its overlay reads
-  // the source's translations only (international-site declares
-  // `units.source`), so another page's address or title is none of its
-  // business: only the pages whose switcher shows that page follow it.
-  it("another page's title: a German page showing only the switcher is not built", async () => {
-    site.ids.contact = await site.page("contact");
-    site.ids.kontakt = await site.page("kontakt");
-    await site.sql(
-      (tx) =>
-        tx`UPDATE pages SET first_published_at = now() - interval '2 days'
-           WHERE id IN (${site.ids.contact}::uuid, ${site.ids.kontakt}::uuid)`,
-    );
-    await plugin("international-site", "link_page_variants", {
-      groupPageId: site.ids.contact,
-      pageId: site.ids.kontakt,
-      localeCode: "de",
-    });
-    // The German page shows the shared menu too, as every page of a site
-    // whose header shows it (the German header here is the language's own
-    // since an earlier test): its batch asks list resolve for German.
-    await site.run("pages.build_page", {
-      page: { pageId: site.ids.kontakt },
-      modules: [
-        {
+  // the source's translations and the languages only (international-site's
+  // `units.source`, which Caelo enforces: it asks the sources in a
+  // list-resolve call of their own, held to those reads), not every page's
+  // own rows (`placements:*`) or link face (`targets:*`). So another page's
+  // title reaches it not at all, another page's address only when its
+  // switcher links that page (`target:<page>`, the switcher's own record).
+  it("another page's title or address: a German page with the switcher follows only the pages it links", async () => {
+    /** A page and its German version, both showing the switcher; the version the shared menu too. */
+    const pair = async (en: string, de: string): Promise<void> => {
+      site.ids[en] = await site.page(en);
+      site.ids[de] = await site.page(de);
+      await site.sql(
+        (tx) =>
+          tx`UPDATE pages SET first_published_at = now() - interval '2 days'
+             WHERE id IN (${site.ids[en]}::uuid, ${site.ids[de]}::uuid)`,
+      );
+      await plugin("international-site", "link_page_variants", {
+        groupPageId: site.ids[en],
+        pageId: site.ids[de],
+        localeCode: "de",
+      });
+      // As on a site whose header shows the menu (the German header here is
+      // the language's own since an earlier test): the version's batch
+      // asks list resolve for German.
+      await site.run("pages.build_page", {
+        page: { pageId: site.ids[de] },
+        modules: [
+          {
+            blockName: "content",
+            displayName: `${PFX} ${de} menu`,
+            description: "The main menu, in the page.",
+            kind: "content",
+            html: '<nav class="menu">{{#menu}}<a href="{{link}}">{{label}}</a>{{/menu}}</nav>',
+            fields: [
+              {
+                name: "menu",
+                kind: "list",
+                label: "Menu",
+                listType: "links",
+                bind: "shared",
+                list: `caelo:list/${site.menuListId}`,
+              },
+            ],
+            content: { source: "inline", values: {} },
+          },
+        ],
+      });
+      await site.run("modules.insert_from_plugin_template", {
+        plugin: "international-site",
+        template: "language-switcher",
+        displayName: `${PFX} ${en} switcher`,
+        place: {
+          target: { kind: "pages", pageIds: [site.ids[en], site.ids[de]] },
           blockName: "content",
-          displayName: `${PFX} kontakt menu`,
-          description: "The main menu, in the page.",
-          kind: "content",
-          html: '<nav class="menu">{{#menu}}<a href="{{link}}">{{label}}</a>{{/menu}}</nav>',
-          fields: [
-            {
-              name: "menu",
-              kind: "list",
-              label: "Menu",
-              listType: "links",
-              bind: "shared",
-              list: `caelo:list/${site.menuListId}`,
-            },
-          ],
-          content: { source: "inline", values: {} },
+          position: "bottom",
         },
-      ],
-    });
-    await site.run("modules.insert_from_plugin_template", {
-      plugin: "international-site",
-      template: "language-switcher",
-      displayName: `${PFX} contact switcher`,
-      place: {
-        target: { kind: "pages", pageIds: [site.ids.contact, site.ids.kontakt] },
-        blockName: "content",
-        position: "bottom",
-      },
-    });
+      });
+    };
+    await pair("contact", "kontakt");
+    await pair("help", "hilfe");
     await mutateAndCompare(async () => {});
+    const contact = site.ids.contact as string;
     const kontakt = site.ids.kontakt as string;
-    expect(await site.recording(readKey.overlayUnit("source/language_links"))).toContain(kontakt);
+    const hilfe = site.ids.hilfe as string;
+    expect(await site.recording(readKey.overlayUnit("source/language_links"))).toEqual(
+      expect.arrayContaining([kontakt, hilfe]),
+    );
     process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
     let round = 0;
-    const retitle = async () => {
-      round += 1;
-      await site.run("pages.update", { pageId: site.ids.story, title: `Page story ${round}` });
-      const staged = await site.stage();
-      return { staged, built: await site.builtPages(staged.runId) };
+    const staged = async (change: () => Promise<unknown>) => {
+      await change();
+      const run = await site.stage();
+      return { run, built: await site.builtPages(run.runId) };
     };
+    const retitle = () =>
+      staged(() =>
+        site.run("pages.update", { pageId: site.ids.story, title: `Page story ${++round}` }),
+      );
+    const move = () =>
+      staged(() =>
+        site.run("pages.update", { pageId: contact, slug: `${PFX}-contact-${++round}` }),
+      );
     try {
-      const { staged, built } = await retitle();
-      expect(staged.plan.kind).toBe("incremental");
-      expect(built).toContain(site.ids.story);
-      expect(built).not.toContain(kontakt);
-      await site.expectOracleEquals(staged);
-      // The negative control: with every unit taking everything again (as
-      // before #1970), the German page's switcher follows every page's
-      // face (`targets:*`). Its record is written when it is built, so it
-      // is built once with the reads off first.
+      // A title is a page's own row (`placements:*`), not its link face.
+      const titled = await retitle();
+      expect(titled.run.plan.kind).toBe("incremental");
+      expect(titled.built).toContain(site.ids.story);
+      expect(titled.built).not.toContain(kontakt);
+      expect(titled.built).not.toContain(hilfe);
+      await site.expectOracleEquals(titled.run);
+      // An address is a link face (`targets:*`, `target:<page>`): the
+      // switchers that link the page follow it, and no other.
+      const moved = await move();
+      expect(moved.built).toEqual(expect.arrayContaining([contact, kontakt]));
+      expect(moved.built).not.toContain(hilfe);
+      await site.expectOracleEquals(moved.run);
+      // The negative control: with every unit taking everything list
+      // resolve declares again (as before #1970), the version that links
+      // neither page takes both catch-alls and follows both changes. A
+      // page's record is written when it is built: built once with the
+      // reads off first.
       setListUnitReadsOffForTest(true);
       try {
-        await site.body(kontakt, "Kontakt", null);
-        await site.stage();
-        expect(await site.recording(CATCH_ALL.targets)).toContain(kontakt);
-        expect((await retitle()).built).toContain(kontakt);
+        await staged(() => site.run("pages.update", { pageId: hilfe, title: "Hilfe 1" }));
+        expect(await site.recording(CATCH_ALL.targets)).toContain(hilfe);
+        expect(await site.recording(CATCH_ALL.placements)).toContain(hilfe);
+        expect((await retitle()).built).toContain(hilfe);
+        expect((await move()).built).toContain(hilfe);
       } finally {
         setListUnitReadsOffForTest(false);
       }
-      // Its record without the catch-all again, as a build of every page holds it.
-      await site.body(kontakt, "Kontakt, wieder", null);
-      await site.expectOracleEquals(await site.stage());
+      // Its record without the catch-alls again, as a build of every page holds it.
+      const back = await staged(() =>
+        site.run("pages.update", { pageId: hilfe, title: "Hilfe 2" }),
+      );
+      await site.expectOracleEquals(back.run);
     } finally {
       delete process.env.CAELO_STAGE_SAMPLE_PAGES;
     }
-  }, 600_000);
+  }, 900_000);
 });
