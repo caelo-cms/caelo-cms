@@ -231,6 +231,22 @@ export async function removeGoogleSignInClient(
   removedClientId: string | null,
   deps: ConfigureDeps = {},
 ): Promise<GoogleSignInConfigureResult> {
+  // Without a record of the organisation, the identity gate goes by the
+  // first Owner's domain once no client is set up (identity-gate.ts). That
+  // holds only if the first Owner signed in through IAP's built-in sign-in,
+  // which a client set up before or since does not prove: the Owner may be
+  // outside the organisation (#1827) or have moved to another address. So
+  // the client stays while the organisation is not on record.
+  if (available.organisationDomains === "unknown") {
+    return {
+      ok: false,
+      step: "confirm",
+      error:
+        "Caelo has no record of this project's Google organisation. Without this client it would have to tell who may sign in from the first Owner's address, which signing in through this client does not prove, and it could lock people out.",
+      nextStep:
+        "Keep Google sign-in set up. To use another client, save the new one here instead of removing this one.",
+    };
+  }
   try {
     await addSecretVersion(
       deps.google ?? defaultGoogleDeps(),

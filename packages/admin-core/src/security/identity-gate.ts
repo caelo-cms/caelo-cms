@@ -23,7 +23,11 @@
  *     goes by the domain of the install's first Owner while no sign-in
  *     client is set up: the first Owner is the install's fixed IAP member,
  *     and IAP's built-in sign-in, the only one in use then, admits an
- *     account only from the project's own organisation.
+ *     account only from the project's own organisation. That proof holds
+ *     only if no client was ever set up (an Owner signing in through one
+ *     may be outside the organisation, #1827, or have moved address since),
+ *     so a client cannot be removed while the organisation is not on record
+ *     (google-sign-in/configure.ts removeGoogleSignInClient).
  *   - every other provider: passes. Their gates (Caddy forward_auth,
  *     ALB + Cognito, Easy Auth + Entra ID) are allowlisted by group in the
  *     provider's IdP, which Caelo does not manage yet; they answer for

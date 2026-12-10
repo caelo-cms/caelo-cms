@@ -430,6 +430,30 @@ describe("Settings → Google sign-in flows (configure.ts)", () => {
       ["admin-sign-in", true],
     ]);
   });
+
+  it("remove: refused while the organisation is not on record, before anything changes", async () => {
+    // Without the client the gate would go by the first Owner's domain, and
+    // an Owner who signs in through the client may be outside the
+    // organisation (or moved to another address since): keep the client.
+    const unknownOrg = googleSignInAvailability({
+      CAELO_PROVIDER: "gcp-firebase",
+      CAELO_ADMIN_URL: ADMIN_SITE,
+      CAELO_MCP_PUBLIC_URL: PUBLIC,
+      CAELO_OPERATOR_OAUTH_CLIENT_STORE: STORE,
+    });
+    if (unknownOrg.status !== "available") throw new Error("fixture env not available");
+    await execute(registry, adapter, OWNER, "operator_oauth.set", { clientId: CLIENT });
+    const { google, payloads } = fakeGoogle();
+    const r = await removeGoogleSignInClient(registry, adapter, OWNER, unknownOrg, CLIENT, {
+      google,
+      check: fakeIap(payloads),
+      sync: synced,
+    });
+    expect(r.ok === false && r.step).toBe("confirm");
+    expect(r.ok === false && r.nextStep).toContain("Keep Google sign-in set up");
+    expect(payloads).toEqual([]);
+    expect((await get())?.clientId).toBe(CLIENT);
+  });
 });
 
 describe("user creation asks the identity gate first (#914)", () => {
