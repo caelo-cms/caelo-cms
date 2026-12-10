@@ -6,6 +6,8 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   type ConvergeCheckpoint,
   convergeCheckpointUrl,
@@ -176,5 +178,26 @@ describe("convergeExecutionNameError (#883 review)", () => {
   it("refuses a run of another job or a value that is no Cloud Run name", () => {
     expect(convergeExecutionNameError("caelo-production-upgrader-x1")).not.toBeNull();
     expect(convergeExecutionNameError("caelo-production-converge-X;rm")).not.toBeNull();
+  });
+});
+
+describe("the converge job's records (v0.12.29)", () => {
+  // The job's Pulumi stack work dir is in its container, and the ops bucket
+  // keeps no stack settings: a pin there would vanish with the container.
+  // v0.12.29 failed a finished update over such a pin and printed a
+  // recovery command naming the container's path. The job records
+  // install.json only, like the upgrader job.
+  const source = readFileSync(resolve(import.meta.dir, "converge-job-gcp.ts"), "utf8");
+
+  it("records the rolled release without a stack config", () => {
+    expect(source).toContain('{ runsIn: "job-container", manifest: m }');
+    expect(source).not.toContain('runsIn: "operator-machine"');
+    expect(source).not.toContain("writeImageDigestsToStack");
+  });
+
+  it("fails the request only on install.json, with its reason", () => {
+    expect(source).toContain(
+      "unrecorded = records.installJson.ok ? null : records.installJson.reason;",
+    );
   });
 });
