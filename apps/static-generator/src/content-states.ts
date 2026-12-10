@@ -13,13 +13,17 @@
  *    (`FINGERPRINT_VERSION`): the same content under an older one is
  *    `rehashed`, keeps its date and is not announced (#1900);
  *  - otherwise `changed` / `moved` / `added`, dated with its last content
- *    change (#1954, `notLiveDate`: `pages.updated_at`, never later than the
- *    run's start), the instant Publish live stamps as `first_published_at`
- *    of a page it ships first, so the dates in the feed, the sitemap and the
- *    database agree. A changed page whose row did not move since it went
- *    live (its text is a content instance's, its module's markup changed)
- *    has no date of its own for the change: it is dated with the run's
- *    start, never before the date it has live;
+ *    change, never later than the run's start (#1954, `notLiveDate`). A
+ *    page never live takes `pages.updated_at`, the instant Publish live
+ *    stamps as its `first_published_at`, as every other place that dates
+ *    it does. A page live before takes its content time (review of #1972,
+ *    `contentUpdatedAt`: the latest `updated_at` of its row and the rows
+ *    its render read, content-times.ts), so a change made in a content
+ *    instance or a module is dated when it was made. A date never goes
+ *    back: when that time is not after the date the page has live (a
+ *    change no dated row made: a linked page's address, an image's alt
+ *    text, a plugin's data), it is the live date and one millisecond, the
+ *    same at every Stage until Publish live moves the live date;
  *  - a page live before but not among them (unpublished, deleted, noindex)
  *    is `removed`: a build renders every page of its target (#1812);
  *  - while the record is still empty (the first builds after the feed
@@ -71,6 +75,12 @@ export interface RecordedPage {
   readonly firstPublishedAt: string | null;
   /** `pages.updated_at`: the baseline date of a page live before the record began. */
   readonly updatedAt: string;
+  /**
+   * Review of #1972 — its content time: the latest `updated_at` of its
+   * row and of the rows its render read (content-times.ts); never before
+   * `updatedAt`.
+   */
+  readonly contentUpdatedAt: string;
 }
 
 /** One entry of the feed. */
@@ -99,7 +109,10 @@ export interface RecordedState {
 export interface ContentStatesResult {
   readonly base: number | null;
   readonly changes: PageChange[];
-  /** The {@link FEED_ENTRY_LIMIT} pages changed last, newest first. */
+  /**
+   * At most {@link FEED_ENTRY_LIMIT} pages: those this build adds first,
+   * then the pages changed last; each part newest first.
+   */
   readonly feed: FeedEntry[];
 }
 
@@ -208,7 +221,7 @@ export class ContentStates {
         change = { kind: "added", prevUrl: null, changedAt };
       }
     } else if (live.url === null) {
-      changedAt = this.laterThan(notLiveDate(page.updatedAt, this.publishAt), live.changedAt);
+      changedAt = this.liveChangeAt(page, live.changedAt);
       change = { kind: "added", prevUrl: null, changedAt };
     } else if (
       live.url === page.url &&
@@ -223,10 +236,8 @@ export class ContentStates {
           ? null
           : { kind: "rehashed", prevUrl: live.url, changedAt };
     } else {
-      // #1954 — its last content change; when its row has not moved since it
-      // went live, that row cannot date the change, so the run's start does
-      // (a date never goes back behind the one it has live).
-      changedAt = this.laterThan(notLiveDate(page.updatedAt, this.publishAt), live.changedAt);
+      // #1954, review of #1972 — its last content change (see the file header).
+      changedAt = this.liveChangeAt(page, live.changedAt);
       change = {
         kind: live.url === page.url ? "changed" : "moved",
         prevUrl: live.url,
@@ -253,13 +264,17 @@ export class ContentStates {
   }
 
   /**
-   * #1954 — `content` when it is later than `recorded` (the date the live
-   * record holds for the page), else the run's start: a page whose row did
-   * not move since that date has no date of its own for this change, and a
-   * date never goes back behind the one the record holds.
+   * Review of #1972 — the date of a change to a page the live record holds
+   * (`recorded`, its date there): its content time, never later than the
+   * run's start; when that is not after `recorded` (no dated row moved
+   * since: the change came from a row that dates nothing), `recorded` and
+   * one millisecond. Both are the same at every Stage until Publish live
+   * moves `recorded`, so such a page is no clock page.
    */
-  private laterThan(content: string, recorded: string): string {
-    return Date.parse(content) > Date.parse(recorded) ? content : this.publishAt;
+  private liveChangeAt(page: RecordedPage, recorded: string): string {
+    const content = notLiveDate(page.contentUpdatedAt, this.publishAt);
+    const live = Date.parse(recorded);
+    return Date.parse(content) > live ? content : new Date(live + 1).toISOString();
   }
 
   /** The state this build recorded for a page (its build record keeps it); undefined when not recorded. */
@@ -330,21 +345,35 @@ export class ContentStates {
         changedAt: this.publishAt,
       });
     }
-    const feed: FeedEntry[] = [...this.recorded.values()].map(({ page, changedAt }) => ({
-      pageId: page.pageId,
-      url: page.url,
-      title: page.title,
-      summary: page.summary,
-      changedAt,
-      // #1954 — a page first published by this build is dated as its change,
-      // so the feed's new-first tie rule (#1900) still finds it.
-      publishedAt:
-        page.firstPublishedAt === null
-          ? notLiveDate(page.updatedAt, this.publishAt)
-          : iso(page.firstPublishedAt),
-    }));
-    feed.sort(feedEntryOrder);
-    return { base: this.base, changes, feed: feed.slice(0, FEED_ENTRY_LIMIT) };
+    const added: FeedEntry[] = [];
+    const others: FeedEntry[] = [];
+    for (const { page, changedAt, change } of this.recorded.values()) {
+      const entry: FeedEntry = {
+        pageId: page.pageId,
+        url: page.url,
+        title: page.title,
+        summary: page.summary,
+        changedAt,
+        // #1954 — a page first published by this build is dated as its change,
+        // so the feed's new-first tie rule (#1900) still finds it.
+        publishedAt:
+          page.firstPublishedAt === null
+            ? notLiveDate(page.updatedAt, this.publishAt)
+            : iso(page.firstPublishedAt),
+      };
+      (change?.kind === "added" ? added : others).push(entry);
+    }
+    // Review of #1972 — every page this build adds goes into the feed, up
+    // to its size, ahead of the changed pages whatever their dates (#1900:
+    // a run that changes more pages than the feed holds must not leave its
+    // new pages out); the changed and unchanged pages fill the rest by date.
+    added.sort(feedEntryOrder);
+    others.sort(feedEntryOrder);
+    return {
+      base: this.base,
+      changes,
+      feed: [...added, ...others].slice(0, FEED_ENTRY_LIMIT),
+    };
   }
 }
 

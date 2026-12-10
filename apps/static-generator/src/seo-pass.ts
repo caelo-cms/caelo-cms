@@ -75,6 +75,7 @@ import {
   pageTypeSeoSchema,
   pickShareImage,
   pluginValueRefusedMarker,
+  type ReadKey,
   type ResolvedPageSeoHead,
   type RobotsRules,
   readKey,
@@ -100,6 +101,7 @@ import {
   pluginRegionsDigest,
 } from "./content-fingerprint.js";
 import type { ContentStates, RecordedState } from "./content-states.js";
+import { contentTimesOf } from "./content-times.js";
 import type { MediaPass, OgImageOutcome } from "./media-pass.js";
 import type { RenderFailure } from "./nested-modules-pass.js";
 import { sitemapImageLines, sitemapImagesOf } from "./sitemap-images.js";
@@ -176,8 +178,14 @@ export interface SeoPass {
    * Record one batch's indexable pages in the live comparison, once their
    * HTML is final (after the plugin pass): page 1 of every indexable page,
    * which is what the feed, the sitemap date and IndexNow speak for.
+   *
+   * @param readsOf the keys a page's render read: they date its content
+   *   (content-times.ts).
    */
-  recordStates(pages: readonly SeoPagesContext[]): void;
+  recordStates(
+    pages: readonly SeoPagesContext[],
+    readsOf: (pageId: string) => Iterable<ReadKey>,
+  ): Promise<void>;
   /**
    * Epic #1872 (#1879) — what each page 1 of the batch contributes to the
    * site files (sitemap entries, news and video entries, llms.txt, its live
@@ -620,7 +628,20 @@ export async function prepareSeoPass(args: {
   return {
     renderFailures,
 
-    recordStates(pages) {
+    async recordStates(pages, readsOf) {
+      const recordable = pages.flatMap((p) => {
+        const bundle = bundleById.get(p.pageId);
+        return bundle && !p.followUp && isIndexable(bundle) ? [bundle] : [];
+      });
+      // Review of #1972 — when each page's content last changed.
+      const contentTimes = await contentTimesOf(
+        tx,
+        recordable.map((b) => ({
+          pageId: b.pageId,
+          updatedAt: b.updatedAt,
+          reads: readsOf(b.pageId),
+        })),
+      );
       for (const p of pages) {
         const bundle = bundleById.get(p.pageId);
         if (!bundle || p.followUp || !isIndexable(bundle)) {
@@ -658,6 +679,7 @@ export async function prepareSeoPass(args: {
           summary: bundle.metaDescription,
           firstPublishedAt: bundle.firstPublishedAt,
           updatedAt: bundle.updatedAt,
+          contentUpdatedAt: contentTimeOf(contentTimes, bundle.pageId),
         });
         // #1762 — the library images the page shows, as it ships.
         imagesOf.set(bundle.pageId, sitemapImagesOf(p.html, settings.siteBaseUrl));
@@ -928,11 +950,16 @@ export async function prepareSeoPass(args: {
         const url = publicUrlOf(b);
         const shareImage = shareImageOf.get(b.pageId) ?? null;
         const structuredMedia = structuredMediaOf.get(b.pageId);
+        // Review of #1972 — a language's share image core refused (a
+        // reference image, one gone, not an image) is read too: making it a
+        // library image builds the page with it.
+        const refusedShareImage = languageImages.refused.get(b.pageId)?.assetId ?? null;
         const readKeys = [
           ...new Set([
             readKey.pageType(b.pageTypeId),
             ...[
               ...(shareImage !== null ? [shareImage] : []),
+              ...(refusedShareImage !== null ? [refusedShareImage] : []),
               ...(structuredMedia?.named ?? []),
             ].map((id) => readKey.media(id)),
             ...(structuredMedia?.reads ?? []),
@@ -1283,4 +1310,15 @@ export async function readRobotsRules(tx: TransactionRunner): Promise<RobotsRule
     );
   }
   return parsed.data;
+}
+
+/** A page's content time, which the build worked out from what it read. */
+function contentTimeOf(contentTimes: ReadonlyMap<string, string>, pageId: string): string {
+  const at = contentTimes.get(pageId);
+  if (at === undefined) {
+    throw new Error(
+      `seo-pass: page ${pageId} has no content time; the build dates every page it renders from what it read (content-times.ts)`,
+    );
+  }
+  return at;
 }

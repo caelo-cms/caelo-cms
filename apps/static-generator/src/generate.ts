@@ -68,6 +68,7 @@ import {
 } from "@caelo-cms/plugin-host";
 import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
 import {
+  ALL_MEDIA_KEY,
   assertNoPageParts,
   type BuildSearchFeed,
   buildMediaUrl,
@@ -88,6 +89,7 @@ import {
   hasPageUpdatedToken,
   indexNowKeyFile,
   isRasterImageMime,
+  isRefusedPluginMedia,
   LIST_QUERY_MAX_LIMIT,
   type ListRenderContext,
   linkMarkersOf,
@@ -1451,12 +1453,14 @@ async function buildSite(
   const progressRuns = [...(lineage?.runIds ?? []), runId];
   const fullProgress = plan?.kind === "full" || (lineage?.fullBuild ?? false);
   // #1964 — a build of every page of a target with no keys as rows yet (its
-  // first Stage) writes them once when it ends, in bulk (key-rows.ts); its
+  // first Stage), or with rows no writer kept in step (the first Stage after
+  // an update), writes them once when it ends, in bulk (key-rows.ts); its
   // run says so, so a Stage that continues it rebuilds them first.
   const keyRowsByChunk = !(
     recording !== null &&
     plan?.kind === "full" &&
-    !(await hasKeyRows(tx, "stage_page_dep_keys", recording.targetId))
+    (!(buildPlan?.keyRowsInStep ?? false) ||
+      !(await hasKeyRows(tx, "stage_page_dep_keys", recording.targetId)))
   );
   if (recording !== null && buildPlan !== null && plan !== null && siteKey !== null) {
     await writeProgress(tx, recording.targetId, {
@@ -1691,33 +1695,30 @@ async function buildSite(
     }
     // #1878 — a Stage's record: what this page's render reads, every
     // render of it (a paginated overview renders several) in one record.
-    const reads = recording !== null ? new RenderReads() : undefined;
-    if (reads) pageReads.set(page.page_id, reads);
-    const nestedModules = reads
-      ? recordingNested(loaded.nestedModules, reads)
-      : loaded.nestedModules;
-    if (reads) {
-      for (const key of frameKeys({
-        pageId: page.page_id,
-        templateId: page.template_id,
-        layoutId: page.layout_id,
-        group: listData.pageVariants?.get(page.page_id)?.group ?? null,
-      })) {
-        reads.key(key);
-      }
-      for (const b of blocks) {
-        for (const m of b.modules) {
-          reads.key(readKey.module(m.moduleId));
-          const instance = m.contentInstanceId ?? m.sourceInstanceId;
-          if (instance) reads.key(readKey.instance(instance));
-        }
-      }
-      for (const b of layoutBlocks)
-        for (const m of b.modules) reads.key(readKey.module(m.moduleId));
-      // Epic #1893 — the declared sources it shows, by the key their rows
-      // were read by (plugin-host page-data/stage-keys.ts).
-      for (const key of loaded.pageDataReads.get(page.page_id) ?? []) reads.key(key);
+    // Review of #1972 — every build keeps them for its pages' dates
+    // (content-times.ts); only a Stage writes them to its record.
+    const reads = new RenderReads();
+    pageReads.set(page.page_id, reads);
+    const nestedModules = recordingNested(loaded.nestedModules, reads);
+    for (const key of frameKeys({
+      pageId: page.page_id,
+      templateId: page.template_id,
+      layoutId: page.layout_id,
+      group: listData.pageVariants?.get(page.page_id)?.group ?? null,
+    })) {
+      reads.key(key);
     }
+    for (const b of blocks) {
+      for (const m of b.modules) {
+        reads.key(readKey.module(m.moduleId));
+        const instance = m.contentInstanceId ?? m.sourceInstanceId;
+        if (instance) reads.key(readKey.instance(instance));
+      }
+    }
+    for (const b of layoutBlocks) for (const m of b.modules) reads.key(readKey.module(m.moduleId));
+    // Epic #1893 — the declared sources it shows, by the key their rows
+    // were read by (plugin-host page-data/stage-keys.ts).
+    for (const key of loaded.pageDataReads.get(page.page_id) ?? []) reads.key(key);
     // P6.7.6 — composer throws ComposeError on layout misconfiguration
     // (e.g. layout HTML missing the required `content` slot). Surface
     // it with the page slug so the deploy operator can locate the
@@ -1734,7 +1735,7 @@ async function buildSite(
         pageUrlStyle,
         ...(pagination ? { pagination } : {}),
         ...(pageRegions ? { sourceRegions: pageRegions.recorders } : {}),
-        ...(reads ? { reads } : {}),
+        reads,
       });
       try {
         const composed = composePageWithLayout({
@@ -1762,7 +1763,7 @@ async function buildSite(
           // #1875 — the layout's header, footer and menus render once per
           // batch and variant where they read nothing of the page.
           chrome: { renders: chromeRenders, variant: chromeVariant(page.page_id) },
-          ...(reads ? { reads } : {}),
+          reads,
         });
         // Epic #1893 — no marker but the build's own: neutralise, then put
         // the regions in. `contentHtml` feeds only the body digests, which
@@ -1942,7 +1943,7 @@ async function buildSite(
     renderFailures.push(...(await timer.measure(parts, "seo", () => seo.apply(pages))));
     // docs/dev/search-engine-feed.md — the live comparison reads the final
     // page, plugin regions included.
-    seo.recordStates(pages);
+    await seo.recordStates(pages, (pageId) => pageReads.get(pageId)?.keys() ?? []);
     // #1879 — what each page gives the site files, now that it is dated.
     const seoEntries = await seo.entriesOf(pages);
     await timer.measure(parts, "plugin-assets", () => {
@@ -2118,6 +2119,13 @@ async function buildSite(
           // (repairing one builds the page), its page type's SEO defaults,
           // and the pages and page types its structured data was handed.
           for (const key of seoEntry?.readKeys ?? []) reads.key(key);
+          // Review of #1972 — a plugin's media value the host refused for
+          // what the media table says of it (a reference image, one gone,
+          // not an image) leaves a stand-in that names no media: a change
+          // of the media lifts the refusal, so the page reads every media
+          // item until it shows the image (it fails Publish live till then).
+          if ((failuresOf.get(pageId) ?? []).some((f) => isRefusedPluginMedia(f.reason)))
+            reads.key(ALL_MEDIA_KEY);
           // Review of #1927 — what the page-output observers were told of
           // it beyond its row: the lists its terms come from.
           for (const key of pageOutput?.readsOf(pageId) ?? []) reads.key(key);
@@ -2165,10 +2173,10 @@ async function buildSite(
             entries,
             observed: pageOutput?.offerOf(pageId) ?? null,
           });
-          pageReads.delete(pageId);
         }
       }
     });
+    for (const p of pages) pageReads.delete(p.pageId);
     args.onProgress?.({ pagesDone, pagesTotal: pageRows.length });
     // #1271 — a full collection after each chunk. What the chunk held is
     // garbage now, but the engine grows its heap with the allocation rate,

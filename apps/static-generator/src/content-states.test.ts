@@ -8,8 +8,9 @@ const PUBLISH_AT = "2026-11-20T12:00:00.000Z";
 const FP_A = "a".repeat(64);
 const FP_B = "b".repeat(64);
 
+/** A recorded page; its content time is its row's unless `over` names one. */
 function page(id: string, over: Partial<RecordedPage> = {}): RecordedPage {
-  return {
+  const merged = {
     pageId: id,
     url: `https://example.com/${id}/`,
     fingerprint: FP_A,
@@ -21,7 +22,11 @@ function page(id: string, over: Partial<RecordedPage> = {}): RecordedPage {
     updatedAt: "2026-10-05T00:00:00.000Z",
     ...over,
   };
+  return { ...merged, contentUpdatedAt: over.contentUpdatedAt ?? merged.updatedAt };
 }
+
+/** The live date and one millisecond: a change no dated row made. */
+const AFTER_LIVE = "2026-11-01T00:00:00.001Z";
 
 function states(live: Record<string, LiveState>, base: number | null = 7) {
   return ContentStates.fromRecord({
@@ -47,7 +52,7 @@ describe("ContentStates", () => {
     expect(s.finish().changes).toEqual([]);
   });
 
-  it("dates a changed page whose row did not move since it went live with the build, and records the change", () => {
+  it("dates a change no dated row made with the live date and one millisecond, the same at every run (review of #1972), and records it", () => {
     const s = states({
       p1: {
         url: "https://example.com/p1/",
@@ -58,7 +63,7 @@ describe("ContentStates", () => {
       },
     });
     s.record(page("p1", { fingerprint: FP_B }));
-    expect(s.changedAt("p1")).toBe(PUBLISH_AT);
+    expect(s.changedAt("p1")).toBe(AFTER_LIVE);
     expect(s.finish().changes).toEqual([
       {
         pageId: "p1",
@@ -70,9 +75,49 @@ describe("ContentStates", () => {
         title: "Page p1",
         summary: "",
         prevUrl: "https://example.com/p1/",
-        changedAt: PUBLISH_AT,
+        changedAt: AFTER_LIVE,
       },
     ]);
+    // Not the run's start: the next Stage dates it the same (no clock page).
+    const later = ContentStates.fromRecord({
+      base: 7,
+      live: new Map([
+        [
+          "p1",
+          {
+            url: "https://example.com/p1/",
+            fingerprint: FP_A,
+            fingerprintVersion: FINGERPRINT_VERSION,
+            pluginFingerprint: null,
+            changedAt: "2026-11-01T00:00:00.000Z",
+          },
+        ],
+      ]),
+      publishAt: "2026-12-01T08:00:00.000Z",
+    });
+    later.record(page("p1", { fingerprint: FP_B }));
+    expect(later.changedAt("p1")).toBe(AFTER_LIVE);
+  });
+
+  it("review of #1972 — a changed live page whose text changed in a content instance or a module shows when that row changed", () => {
+    const s = states({
+      p1: {
+        url: "https://example.com/p1/",
+        fingerprint: FP_A,
+        fingerprintVersion: FINGERPRINT_VERSION,
+        pluginFingerprint: null,
+        changedAt: "2026-11-01T00:00:00.000Z",
+      },
+    });
+    // Its own row is older than the live date; the instance it shows is not.
+    s.record(
+      page("p1", {
+        fingerprint: FP_B,
+        updatedAt: "2026-10-05T00:00:00.000Z",
+        contentUpdatedAt: "2026-11-12T08:15:00.000Z",
+      }),
+    );
+    expect(s.changedAt("p1")).toBe("2026-11-12T08:15:00.000Z");
   });
 
   it("dates a page whose baked plugin content changed, like any other change", () => {
@@ -86,7 +131,7 @@ describe("ContentStates", () => {
       },
     });
     s.record(page("p1", { pluginFingerprint: FP_B }));
-    expect(s.changedAt("p1")).toBe(PUBLISH_AT);
+    expect(s.changedAt("p1")).toBe(AFTER_LIVE);
     const [c] = s.finish().changes;
     expect(c).toMatchObject({ kind: "changed", fingerprint: FP_A, pluginFingerprint: FP_B });
   });
@@ -171,7 +216,7 @@ describe("ContentStates", () => {
     expect(back.finish().changes[0]?.kind).toBe("added");
     expect(back.changedAt("p1")).toBe("2026-11-10T00:00:00.000Z");
     // Its row did not move since it was removed (made indexable again).
-    expect(removed("2026-10-05T00:00:00.000Z").changedAt("p1")).toBe(PUBLISH_AT);
+    expect(removed("2026-10-05T00:00:00.000Z").changedAt("p1")).toBe(AFTER_LIVE);
   });
 
   it("before the record began, a page live already is the baseline, dated by its last edit", () => {
@@ -269,6 +314,40 @@ describe("ContentStates", () => {
     expect(feed[1]?.pageId).toBe("a000");
   });
 
+  it("review of #1972 — 150 live pages changed through a module, whose rows did not move, leave the build's new page in the feed", () => {
+    const live: Record<string, LiveState> = {};
+    const ids = Array.from({ length: 150 }, (_, i) => `a${String(i).padStart(3, "0")}`);
+    for (const id of ids) {
+      live[id] = {
+        url: `https://example.com/${id}/`,
+        fingerprint: FP_A,
+        fingerprintVersion: FINGERPRINT_VERSION,
+        pluginFingerprint: null,
+        changedAt: "2026-11-01T00:00:00.000Z",
+      };
+    }
+    const run = (contentUpdatedAt: string) => {
+      const s = states(live);
+      // Their rows are older than the live date; the module they show
+      // changed after the new page was last edited.
+      for (const id of ids) s.record(page(id, { fingerprint: FP_B, contentUpdatedAt }));
+      s.record(page("zz-new", { firstPublishedAt: null, updatedAt: "2026-11-05T00:00:00.000Z" }));
+      return s;
+    };
+    const moduleEdited = run("2026-11-15T10:00:00.000Z");
+    const { feed } = moduleEdited.finish();
+    expect(feed).toHaveLength(FEED_ENTRY_LIMIT);
+    // Every page the build adds comes first, whatever the changed pages' dates.
+    expect(feed[0]?.pageId).toBe("zz-new");
+    expect(moduleEdited.changedAt("a000")).toBe("2026-11-15T10:00:00.000Z");
+    // The changed pages fill the rest, by date and then address.
+    expect(feed.slice(1).map((e) => e.pageId)).toEqual(ids.slice(0, FEED_ENTRY_LIMIT - 1));
+    // No dated row moved: each shows the live date and one millisecond.
+    const unmoved = run("2026-10-05T00:00:00.000Z");
+    expect(unmoved.changedAt("a000")).toBe(AFTER_LIVE);
+    expect(unmoved.finish().feed[0]?.pageId).toBe("zz-new");
+  });
+
   describe("a live row of an older fingerprint formula (#1900)", () => {
     const v1Live = (fingerprint: string): Record<string, LiveState> => ({
       p1: {
@@ -303,7 +382,7 @@ describe("ContentStates", () => {
     it("dates content that changed under that formula with the build", () => {
       const s = states(v1Live(FP_A));
       s.record(page("p1", { fingerprint: FP_A, legacyFingerprints: { 1: FP_B } }));
-      expect(s.changedAt("p1")).toBe(PUBLISH_AT);
+      expect(s.changedAt("p1")).toBe(AFTER_LIVE);
       expect(s.finish().changes[0]).toMatchObject({ kind: "changed", fingerprint: FP_A });
     });
 

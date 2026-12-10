@@ -304,3 +304,77 @@ describe("a build with the feed and IndexNow on", () => {
     expect(result.searchFeed.indexNowKey).toBeNull();
   });
 });
+
+describe("review of #1972 — a module edit that changes many live pages, whose own rows did not move", () => {
+  const COUNT = 150;
+
+  it("dates them by the module, keeps those dates at the next build, and leaves the build's new page in the feed", async () => {
+    await asSystem(
+      (tx) =>
+        tx`UPDATE site_defaults SET feed_enabled = true, indexnow_enabled = true WHERE id = 1`,
+    );
+    // 150 more pages showing the seeded page's module and content.
+    await asSystem(async (tx) => {
+      await tx`
+        INSERT INTO pages (slug, title, short_title, template_id, page_type_id, status, current_path)
+        SELECT ${`${PFX}-m`} || g, ${`${PFX} M `} || g, 'm' || g, p.template_id, p.page_type_id,
+               'published', ${`/${PFX}-m`} || g
+        FROM pages p, generate_series(1, ${COUNT}) g WHERE p.id = ${pageId}::uuid`;
+      await tx`
+        INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
+        SELECT n.id, pm.block_name, pm.position, pm.module_id, pm.content_instance_id, 'synced'
+        FROM page_modules pm, pages n
+        WHERE pm.page_id = ${pageId}::uuid AND n.slug LIKE ${`${PFX}-m%`}`;
+    });
+    const many = (result: GenerateResult) =>
+      result.searchFeed.changes.filter((c) => c.url?.startsWith(`${BASE}/${PFX}-m`));
+    const now = () => new Date(Date.now() + 1000).toISOString();
+    const live = now();
+    const first = await build(live);
+    expect(many(first.result)).toHaveLength(COUNT);
+    await publishLive(first.result, live);
+    await Bun.sleep(20);
+    // A page written now, published with the next build.
+    await asSystem(
+      (tx) => tx`
+        INSERT INTO pages (slug, title, short_title, template_id, page_type_id, status, current_path)
+        SELECT ${`${PFX}-new`}, ${`${PFX} New`}, 'new', template_id, page_type_id, 'published',
+               ${`/${PFX}-new`}
+        FROM pages WHERE id = ${pageId}::uuid`,
+    );
+    await asSystem(
+      (tx) => tx`
+        INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
+        SELECT n.id, pm.block_name, pm.position, pm.module_id, pm.content_instance_id, 'synced'
+        FROM page_modules pm, pages n
+        WHERE pm.page_id = ${pageId}::uuid AND n.slug = ${`${PFX}-new`}`,
+    );
+    await Bun.sleep(20);
+    // Then the module's markup changes: no page row moves.
+    const [edited] = (await asSystem(
+      (tx) => tx`UPDATE modules SET html = replace(html, '</div>', '<p>Since 2027</p></div>'),
+                   updated_at = clock_timestamp()
+                 WHERE display_name = ${`${PFX} Body`}
+                 RETURNING updated_at`,
+    )) as { updated_at: Date }[];
+    const moduleAt = new Date(edited?.updated_at as Date).toISOString();
+    const second = await build(now());
+    const changed = many(second.result);
+    expect(changed).toHaveLength(COUNT);
+    // Each is dated when its module changed, not with the build's start.
+    expect([...new Set(changed.map((c) => [c.kind, c.changedAt].join(" ")))]).toEqual([
+      `changed ${moduleAt}`,
+    ]);
+    // The new page leads the feed, though it was written before the edit.
+    const xml = await readFile(join(second.dir, "feed.xml"), "utf8");
+    const ids = [...xml.matchAll(/<id>urn:uuid:([0-9a-f-]+)<\/id>/g)].map((m) => m[1]);
+    const [newPage] = (await asSystem(
+      (tx) => tx`SELECT id::text AS id FROM pages WHERE slug = ${`${PFX}-new`}`,
+    )) as { id: string }[];
+    expect(ids).toHaveLength(100);
+    expect(ids[0]).toBe(newPage?.id);
+    // The next build dates them the same: they are no clock pages.
+    const third = await build(now());
+    expect([...new Set(many(third.result).map((c) => c.changedAt))]).toEqual([moduleAt]);
+  }, 300_000);
+});

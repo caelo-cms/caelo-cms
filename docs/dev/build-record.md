@@ -288,29 +288,43 @@ The difference is computed in the generator, and the rows go to Postgres
 as parameter arrays under a custom plan: an anti-join of the unnested
 arrays inside one statement was planned from default row estimates as a
 nested loop, quadratic in a chunk's keys (a layout change that gave every
-page new keys took minutes at 3,620 pages). A build of every page of a
-target with no rows yet (its first Stage) writes none chunk by chunk: its
-run says so (`stage_build_runs.key_rows` false) and the Stage that ends it
-writes them once, in bulk and in the index's order, from the arrays (one
-distinct insert without a conflict check: 5.2 to 5.6 buffers a row, where
-the chunk by chunk inserts cost 10 to 11, measured at 362 and 3,620
-pages); a Stage that continues such a run rebuilds them first. The first
-reference check of every page does the same. They are rebuilt from the arrays
-(`rebuildDepKeyRows`, `rebuildReferenceKeyRows`, both behind
-`stage_build.rebuild_read_keys`) only when a writer since did not keep
-them. Each writer says whether it did: the Stage that ended last
-(`stage_build_state.build_facts.keyRows`), each run of a build that has not
-ended (`stage_build_runs.key_rows`), the check that wrote the reference
-records (`stage_reference_state.key_rows_at`, the same instant as its
-`updated_at`; a writer that predates the rows moves only `updated_at`). A
-Stage rebuilds the build record's rows before it plans when one did not, a
-reference check its rows before it checks, and a branch's check does not
-plan from such records. That is what makes a rollback safe: v0.12.28
-writes only the arrays and none of the marks, and the next Stage after the
-update back rebuilds the rows from them. A release that keeps the rows
-rebuilds nothing. Backfill: migration 1190 writes the rows of the arrays
-the record holds and sets the marks, so the first Stage after the update
-writes no row it need not.
+page new keys took minutes at 3,620 pages).
+
+Each writer says whether it kept the rows in step with the arrays: the
+Stage that ended last (`stage_build_state.build_facts.keyRows`), each run
+of a build that has not ended (`stage_build_runs.key_rows`), the check
+that wrote the reference records (`stage_reference_state.key_rows_at`, the
+same instant as its `updated_at`; a writer that predates the rows moves
+only `updated_at`). Migration 1190 sets no mark and writes no row, so
+nothing vouches for rows a writer of another release may still change.
+Rows nobody kept are written anew only when a reader needs them:
+
+- a Stage that keeps pages rebuilds them from the arrays (`rebuildDepKeyRows`)
+  the first time its plan reads the readers of changed keys, or before it
+  writes when its plan read none;
+- a build of every page reads no reader: it writes no row chunk by chunk
+  (its run says so, `stage_build_runs.key_rows` false) and the Stage that
+  ends it writes them all once, in bulk and in the index's order, from the
+  arrays (one distinct insert without a conflict check: 5.2 to 5.6 buffers
+  a row, where the chunk by chunk inserts cost 10 to 11, measured at 362
+  and 3,620 pages). A target's first Stage, and the first Stage after an
+  update (its site key carries the release), take this path. A Stage that
+  continues such a run rebuilds them first;
+- a reference check of the reached pages rebuilds them first
+  (`rebuildReferenceKeyRows`); a check of every page writes them in bulk
+  when it ends; a branch's check does not plan from such records.
+
+`stage_build.rebuild_read_keys` rebuilds both. That is what makes a
+rollback safe: v0.12.29 writes only the arrays and none of the marks, and
+the next Stage after the update back writes the rows anew from them. A
+release that keeps the rows rewrites nothing.
+
+The key tables have no foreign key to `deploy_targets`: one would check
+every row written (a target's first Stage writes about 87 a page, and the
+check was about half of their cost). A deleted deploy target takes its
+rows with it through a statement trigger on `deploy_targets`
+(`caelo_stage_key_rows_target_delete`, migration 1190), in the deleting
+statement and under its caller's row security.
 Maintained == rebuilt: the oracle compares the rows with the arrays after
 every Stage (`keyRowsDrift`), the reference test with a rebuild.
 
@@ -441,12 +455,14 @@ Beyond the journal:
   JSON-LD `datePublished`, the news sitemap, the structured data plugins
   get) and list data's `first_published_at`, which is part of their face. The
   date moves only with the page, so such a page is built again only when
-  something it reads changed. Two cases still show the run's start and are
-  clock pages (built at every Stage): a page edited while the build ran, and
-  a live page whose row has not moved since the date it has live (its change
-  came through a content instance or a module): its own row cannot date the
-  change, and its date never goes back behind the one the record holds.
-  Publish live stamps the date the build showed (docs/dev/search-engine-feed.md).
+  something it reads changed. A changed live page shows its content time
+  (review of #1972, `content-times.ts`: the latest `updated_at` of its row
+  and of the template, layout, modules, content instances and lists its
+  render read), or the date it has live and one millisecond when no dated
+  row moved since then; neither moves between Stages. Only a page edited
+  while the build ran still shows the run's start, and is a clock page
+  (built at every Stage) until a Stage starts after the edit. Publish live
+  stamps the date the build showed (docs/dev/search-engine-feed.md).
 - **The site key** carries Caelo's release and a digest of the code that
   renders (`code-identity.ts`: the `.ts` and `.js` files of the generator
   and of every package it renders with): an update builds every page once,
@@ -623,12 +639,6 @@ shows it.
 - The whole-site reads outside the page loop (#1882): the missing-description
   gate and the render fingerprint still read the site; the reference check
   keeps per-page records (#1926).
-- A live page whose staged content differs from what is live, and whose
-  own row has not moved since the date it has live (a text edit inside a
-  content instance, a module's markup), is dated with the run's start until
-  a Publish live ships it, so it is built at every Stage until then (#1954,
-  above). Dating it by the rows its body reads (its instances, its modules)
-  would end that.
 - A plugin's render point that reads another page fresh through
   `ctx.cms.call`, rather than from the run's setup, can see a face part no
   journal records (its date, say) change and change back during the run:

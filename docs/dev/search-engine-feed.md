@@ -112,13 +112,19 @@ append, in the transaction that records the run:
   page edited between the Stage and Publish live). So the HTML, the feed, the
   sitemap and the database agree, and the date does not move from one Stage
   to the next: a page that is not live yet is built again only when it
-  changes (epic #1872). A changed live page whose row has not moved since
-  the date it has live (its text lives in a content instance, a module's
-  markup changed) has no date of its own for the change: it is dated with
-  the run's start, as before #1954, and so built again at every Stage until
-  Publish live; a date never goes back behind the one the record holds. A
-  page's date in the feed and the sitemap is therefore its edit time, not
-  the time it went live (maintainer decision on #1954). A full
+  changes (epic #1872). A changed live page is dated with its content time
+  (review of #1972, static-generator `content-times.ts`): the latest
+  `updated_at` of its row and of the rows its render read that make up what
+  it shows (its template and layout, the modules it renders, nested ones
+  included, their content instances, the lists it renders), never later
+  than the run's start. So a change made in a content instance or a module
+  is dated when it was made, the same at every Stage. A date never goes
+  back: a change no dated row made (a linked page's address, an image's alt
+  text, a plugin's data) is dated with the date the page has live and one
+  millisecond, also the same at every Stage until Publish live moves the
+  live date. Neither is a clock page. A page's date in the feed and the
+  sitemap is therefore its edit time, not the time it went live
+  (maintainer decision on #1954). A full
   build also knows which live pages it no longer ships (`removed`). The Stage
   keeps this delta in `staged_page_changes`, with the record's head it was
   computed against (`deploy_runs.live_versions_base`). The two newest Stages
@@ -177,11 +183,15 @@ change, the removed pages included.
 
 ## The feed
 
-`/feed.xml` lists the 100 pages that changed last, newest first; on the same
-date the pages first published then come first, so a run that changes more
-pages than the feed holds never leaves its new pages out (#1900): a page
-first published by the build carries the same date as published and as
-updated (#1954), so the rule finds it. Each entry
+`/feed.xml` lists up to 100 pages: first every page the build adds, newest
+first, whatever the dates of the pages it changes, then the pages that
+changed last, newest first. So a run that changes more pages than the feed
+holds never leaves its new pages out (#1900; review of #1972: a module edit
+that changes many live pages dates them after a new page that was written
+earlier). On the same date a page first published then comes before a
+changed one (a page first published by the build carries the same date as
+published and as updated, #1954), which is how an update of the live feed
+(the plugin-data build, `updateAtomFeed`) orders them. Each entry
 carries `urn:uuid:<page id>` (permanent across URL changes), the canonical URL
 (made absolute against the site address when an override is relative),
 `published` (first publication) and `updated` (the change date), the `<title>`
