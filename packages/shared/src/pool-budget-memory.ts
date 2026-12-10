@@ -31,12 +31,13 @@
  * docs/dev/connection-budget.md, "The memory half"). `idle`, `schemaWork`
  * and `small` were set from measurements on PostgreSQL 16 and 17
  * ({@link MEASURED_POSTGRES_MAJORS}), which agreed within half a MB on
- * each (2026-12-01). The numbers since manifest format 2, which set
- * `adminPool`, are PostgreSQL 17 only: 16 has not been measured with
- * format 2. Since #1971 the test measures on a seeded site whose tables
- * are analyzed, as production's are, and counts the catalog cache by what
- * it uses, not by the 8 MB block it grows in; the comments below give the
- * PostgreSQL 17.12 numbers at migration 1188, `held` with the plain sum of
+ * each (2026-12-01). Since #1971 the test measures on a seeded site whose
+ * tables are analyzed, as production's are, and counts the catalog cache
+ * by what it uses, not by the 8 MB block it grows in. With manifest format
+ * 2 and migration 1188 it was measured on both majors again (2026-12-10):
+ * PostgreSQL 16.16 (`postgres:16`, the release gate's image) read 0.2 MB
+ * or less below 17.12 on every row (adminPool 33.85 MB against 34.01).
+ * The comments below give the 17.12 numbers, `held` with the plain sum of
  * the contexts in brackets. admin-core's
  * `backend-memory.integration.test.ts` measures the schema's share again
  * on every run and fails when it outgrows these.
@@ -105,8 +106,8 @@ export const BACKEND_MEMORY_MB = {
  * The PostgreSQL majors {@link BACKEND_MEMORY_MB} was measured on: 16,
  * which every adapter deploys and the release gate runs, and 17, which PR
  * CI and the dev stack run (2026-12-01: 16.16 and 17.12 agree within
- * 0.5 MB on every number; manifest format 2's numbers, which raised
- * `adminPool` on 2026-12-04, are measured on 17 only).
+ * 0.5 MB on every number; 2026-12-10, with manifest format 2 and the
+ * method of #1971: within 0.2 MB).
  *
  * What a backend keeps per table and per trigger is the server's own
  * bookkeeping, so another major has to be measured before the constants
