@@ -81,14 +81,14 @@
       "bufferNoise": 0.02
     },
     "Stage (the first after seeding: merge, staging build, finish)": {
-      "statements": 2322,
-      "buffers": 81127,
+      "statements": 2329,
+      "buffers": 180075,
       "growth": "pages",
       "perPage": {
         "statements": 0.52,
-        "buffers": 405.6
+        "buffers": 398.7
       },
-      "noise": 0.02,
+      "noise": 0.01,
       "bufferNoise": 0.02,
       "wholeReads": {
         "small": [
