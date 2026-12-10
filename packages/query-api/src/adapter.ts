@@ -393,6 +393,35 @@ export function resolvePoolMax(explicit?: number): number | undefined {
 }
 
 /**
+ * #1971 — the env that overrides {@link POOL_MAX_LIFETIME_SECONDS}, in
+ * seconds; 0 lets a pooled connection live as long as the process. No
+ * provisioned service sets it: only the per-flow budget's admin does
+ * (ci.yml `flow-budget`), which measures each flow on warm connections. A
+ * lifetime ends at a time, not at a flow, and a fresh connection plans a
+ * statement for its parameters on its first five runs, so the same code
+ * measured some flows a tenth higher or lower depending on where the five
+ * minutes ended (docs/dev/scale-gate.md, "Determinism").
+ */
+export const DB_POOL_MAX_LIFETIME_ENV = "CAELO_DB_POOL_MAX_LIFETIME_SECONDS";
+
+/**
+ * The lifetime of the adapter's pooled connections in seconds: `explicit`
+ * > {@link DB_POOL_MAX_LIFETIME_ENV} > {@link POOL_MAX_LIFETIME_SECONDS}.
+ * A present but malformed value throws, as the pool caps do.
+ */
+export function resolvePoolMaxLifetime(explicit?: number): number {
+  const raw = explicit ?? process.env[DB_POOL_MAX_LIFETIME_ENV];
+  if (raw === undefined || raw === "") return POOL_MAX_LIFETIME_SECONDS;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(
+      `${explicit === undefined ? DB_POOL_MAX_LIFETIME_ENV : "poolMaxLifetimeSeconds option"} must be a whole number of seconds, 0 for no lifetime (got ${JSON.stringify(raw)})`,
+    );
+  }
+  return value;
+}
+
+/**
  * #1254 — the cms_public pool's cap: `explicitPublic` > the
  * `CAELO_DB_PUBLIC_POOL_MAX` env > whatever {@link resolvePoolMax} gives
  * every pool (`explicitAll`, then `CAELO_DB_POOL_MAX`). A present but
@@ -571,7 +600,7 @@ export class DatabaseAdapter {
     const poolMax = resolvePoolMax(config.poolMax);
     const publicPoolMax = resolvePublicPoolMax(config.publicPoolMax, config.poolMax);
     const idleTimeout = config.poolIdleTimeoutSeconds ?? POOL_IDLE_TIMEOUT_SECONDS;
-    const maxLifetime = config.poolMaxLifetimeSeconds ?? POOL_MAX_LIFETIME_SECONDS;
+    const maxLifetime = resolvePoolMaxLifetime(config.poolMaxLifetimeSeconds);
     this.#tls = config.tls ?? null;
     const tls = this.#tls ? { tls: this.#tls } : {};
     const connection = { ...CONNECTION_SETTINGS };

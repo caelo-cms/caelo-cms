@@ -502,7 +502,12 @@ jobs:
               # #1881 — plugin collections have their store, as on an install:
               # without it site-search's page-output observer fails every
               # Stage, and a Stage builds every page again for it.
-              PORT=4391 NODE_ENV=development \
+              # #1971 — pooled connections live as long as the admin here:
+              # a lifetime ends at a time, not at a flow, and a fresh
+              # connection plans differently for its first runs, which
+              # moved a flow's buffers by a tenth (docs/dev/scale-gate.md,
+              # "Determinism").
+              PORT=4391 NODE_ENV=development CAELO_DB_POOL_MAX_LIFETIME_SECONDS=0 \
                 CAELO_OUTPUT_ROOT="$GITHUB_WORKSPACE/flow-budget/site" CAELO_SKIP_STAGING_SERVE_CHECK=1 \
                 CAELO_COLLECTIONS_STAGING_STORE="file://$GITHUB_WORKSPACE/flow-budget/collections-staging-$pages" \
                 CAELO_COLLECTIONS_LIVE_STORE="file://$GITHUB_WORKSPACE/flow-budget/collections-live-$pages" \
