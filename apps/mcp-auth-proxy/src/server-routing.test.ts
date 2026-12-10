@@ -206,6 +206,68 @@ describe("the staging host's old route (#1455, v0.12.29)", () => {
       }),
     ).toThrow(STAGING_OLD_ROUTE_ENV);
   });
+
+  it("keeps the staging gate's cookie in play: the access link and every rewritten staging URL land on the cookie's origin", async () => {
+    // The staging gateway answers the access link with a host-only
+    // `__session` cookie and a 303 to a path, so the cookie belongs to the
+    // staging site's own address. Its pages link to the staging host (the
+    // gateway rewrites the build's origin to it), and on the old route those
+    // requests reach this proxy, not the gate: each one goes back to the
+    // staging site, where the browser sends the cookie (a top-level GET, so
+    // SameSite=Lax holds). A tiny browser follows that here: one cookie jar
+    // per host, and a fake staging site that gates on the cookie.
+    const handler = createProxyHandler({ env: oldRouteEnv() });
+    const jar = new Map<string, string>();
+    const stagingSite = (url: URL, cookie: string | undefined): Response => {
+      if (url.pathname === "/_caelo/staging-access" && url.searchParams.get("t") === "ok") {
+        return new Response(null, {
+          status: 303,
+          headers: {
+            location: url.searchParams.get("next") ?? "/",
+            "set-cookie": "__session=s1; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200; Secure",
+          },
+        });
+      }
+      return cookie === "__session=s1"
+        ? new Response('<a href="https://staging.example.com/blog/post">post</a>', { status: 200 })
+        : new Response("staging gate", { status: 401 });
+    };
+    const browse = async (start: string): Promise<{ status: number; visited: string[] }> => {
+      let url = new URL(start);
+      const visited: string[] = [];
+      for (let hop = 0; hop < 5; hop++) {
+        visited.push(url.origin);
+        const res =
+          url.origin === STAGING_SITE
+            ? stagingSite(url, jar.get(url.host))
+            : await handler(new Request(url), PEER);
+        const setCookie = res.headers.get("set-cookie");
+        // Host-only: no Domain attribute, so it is the answering host's alone.
+        if (setCookie) {
+          expect(setCookie).not.toMatch(/domain=/i);
+          jar.set(url.host, setCookie.split(";")[0] as string);
+        }
+        const location = res.headers.get("location");
+        if (res.status < 300 || res.status >= 400 || !location) {
+          return { status: res.status, visited };
+        }
+        url = new URL(location, url);
+      }
+      throw new Error("redirect loop");
+    };
+    const opened = await browse(
+      "https://staging.example.com/_caelo/staging-access?t=ok&next=%2Fblog",
+    );
+    expect(opened).toEqual({
+      status: 200,
+      visited: ["https://staging.example.com", STAGING_SITE, STAGING_SITE],
+    });
+    // The page's rewritten link, followed: no second gate.
+    const next = await browse("https://staging.example.com/blog/post");
+    expect(next).toEqual({ status: 200, visited: ["https://staging.example.com", STAGING_SITE] });
+    // The staging host itself never held a cookie, and needed none.
+    expect(jar.has("staging.example.com")).toBe(false);
+  });
 });
 
 describe("no raw JSON on a site address", () => {
