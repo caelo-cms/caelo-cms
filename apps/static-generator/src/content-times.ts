@@ -18,9 +18,11 @@
  *
  * The dates are read with what they date, never in a statement of their
  * own while a batch is written: the templates, layouts and lists once per
- * build ({@link readSiteContentTimes}), a batch's modules and content
- * instances in the batch's read ({@link readBatchContentTimes}), which may
- * run while the batch before it is written (read-ahead.ts).
+ * build ({@link readSiteContentTimes}), the chrome's modules with the
+ * layout modules, and a batch's modules and content instances with its
+ * placements and nested modules (page-batch.ts, module-definitions.ts), in
+ * the batch's read, which may run while the batch before it is written
+ * (read-ahead.ts). A content variant's override module is not dated.
  */
 
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
@@ -44,24 +46,6 @@ export async function readSiteContentTimes(
     UNION ALL
     SELECT 'list:' || id::text, updated_at FROM lists
      WHERE chat_branch_id IS NULL AND deleted_at IS NULL
-  `)) as unknown as { key: string; updated_at: string | Date }[];
-  return timesOf(rows);
-}
-
-/** The dates of the modules and content instances one batch's pages may render. */
-export async function readBatchContentTimes(
-  tx: TransactionRunner,
-  ids: { readonly modules: Iterable<string>; readonly instances: Iterable<string> },
-): Promise<ContentTimes> {
-  const modules = [...new Set(ids.modules)];
-  const instances = [...new Set(ids.instances)];
-  if (modules.length === 0 && instances.length === 0) return new Map();
-  const rows = (await tx.execute(sql`
-    SELECT 'module:' || id::text AS key, updated_at FROM modules
-     WHERE id = ANY(${uuidArray(modules)})
-    UNION ALL
-    SELECT 'instance:' || id::text, updated_at FROM content_instances
-     WHERE id = ANY(${uuidArray(instances)})
   `)) as unknown as { key: string; updated_at: string | Date }[];
   return timesOf(rows);
 }
@@ -91,28 +75,4 @@ export function contentTimeOf(
     }
   }
   return new Date(latest).toISOString();
-}
-
-/** The modules and content instances a batch's placements, chrome and nested modules name. */
-export function batchContentIds(args: {
-  readonly blocks: Iterable<{
-    readonly modules: readonly {
-      readonly moduleId: string;
-      readonly contentInstanceId?: string | null;
-      readonly sourceInstanceId?: string | null;
-    }[];
-  }>;
-  readonly nestedModuleIds: Iterable<string>;
-  readonly nestedInstanceIds: Iterable<string>;
-}): { readonly modules: string[]; readonly instances: string[] } {
-  const modules = new Set<string>(args.nestedModuleIds);
-  const instances = new Set<string>(args.nestedInstanceIds);
-  for (const b of args.blocks) {
-    for (const m of b.modules) {
-      modules.add(m.moduleId);
-      if (m.contentInstanceId) instances.add(m.contentInstanceId);
-      if (m.sourceInstanceId) instances.add(m.sourceInstanceId);
-    }
-  }
-  return { modules: [...modules], instances: [...instances] };
 }

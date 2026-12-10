@@ -168,13 +168,7 @@ import { BuildRefusal } from "./build-refusal.js";
 import { BuildVerdicts, type VerdictWrites } from "./check-verdicts.js";
 import { type BodyDigests, bodyContentDigests } from "./content-fingerprint.js";
 import { ContentStates } from "./content-states.js";
-import {
-  batchContentIds,
-  type ContentTimes,
-  contentTimeOf,
-  readBatchContentTimes,
-  readSiteContentTimes,
-} from "./content-times.js";
+import { type ContentTimes, contentTimeOf, readSiteContentTimes } from "./content-times.js";
 import type { VariantComposeModule } from "./content-variants-pass.js";
 import { publishFontFiles } from "./font-assets.js";
 import { loadSiteFontUsage } from "./font-usage-sources.js";
@@ -1010,7 +1004,8 @@ async function buildSite(
            m.html        AS html,
            m.css         AS css,
            m.js          AS js,
-           m.fields::text AS fields
+           m.fields::text AS fields,
+           m.updated_at  AS updated_at
     FROM layout_modules lm JOIN modules m ON m.id = lm.module_id
     WHERE m.deleted_at IS NULL
       -- v0.9.0 — main-only; branched modules don't ship.
@@ -1027,8 +1022,13 @@ async function buildSite(
     css: string;
     js: string;
     fields: string | null;
+    updated_at: string | Date;
   }[];
   const layoutModulesByLayout = new Map<string, Map<string, LayoutModule[]>>();
+  // Review of #1972 — the chrome's modules date the pages that show them.
+  const layoutModuleTimes: ContentTimes = new Map(
+    layoutModRows.map((r) => [readKey.module(r.module_id), new Date(r.updated_at).getTime()]),
+  );
   for (const r of layoutModRows) {
     let perLayout = layoutModulesByLayout.get(r.layout_id);
     if (!perLayout) {
@@ -1961,6 +1961,7 @@ async function buildSite(
     seo.recordStates(pages, (pageId, updatedAt) =>
       contentTimeOf(updatedAt, pageReads.get(pageId)?.keys() ?? [], [
         siteContentTimes,
+        layoutModuleTimes,
         batchContentTimes,
       ]),
     );
@@ -2250,11 +2251,7 @@ async function buildSite(
   const readBatch = async (
     readTx: TransactionRunner,
     batch: readonly PageRow[],
-  ): Promise<{
-    loaded: LoadedBatch;
-    overlays: BatchListOverlays | undefined;
-    contentTimes: ContentTimes;
-  }> => {
+  ): Promise<{ loaded: LoadedBatch; overlays: BatchListOverlays | undefined }> => {
     const loaded = await loadBatch({
       tx: readTx,
       plugins: args.plugins,
@@ -2271,16 +2268,7 @@ async function buildSite(
     const overlays = listOverlays
       ? await listOverlays.forBatch(overlayBatchPages(batch, loaded))
       : undefined;
-    // Review of #1972 — the dates of what its pages may render, read with it.
-    const contentTimes = await readBatchContentTimes(
-      readTx,
-      batchContentIds({
-        blocks: [...loaded.composeInputs.values()].flatMap((c) => [...c.blocks, ...c.layoutBlocks]),
-        nestedModuleIds: loaded.nestedModules.modules.map((m) => m.moduleId),
-        nestedInstanceIds: loaded.nestedModules.contentInstanceIds,
-      }),
-    );
-    return { loaded, overlays, contentTimes };
+    return { loaded, overlays };
   };
 
   // #1876 S3 — each batch is read while the batch before it composes and
@@ -2303,10 +2291,8 @@ async function buildSite(
     if (b > 0) await chunkEnd();
     batches += 1;
     // What the batch still waits for once the batch before it is written.
-    const { loaded, overlays, contentTimes } = await timer.measure(parts, "load-batch", () =>
-      reads.take(),
-    );
-    batchContentTimes = contentTimes;
+    const { loaded, overlays } = await timer.measure(parts, "load-batch", () => reads.take());
+    batchContentTimes = loaded.contentTimes;
     const next = pageBatches[b + 1];
     if (next) reads.start(() => readBatch(tx, next));
     for (const cut of loaded.pageDataCut) {
@@ -2896,6 +2882,7 @@ function recordingNested(
   return {
     modules: nested.modules,
     contentInstanceIds: nested.contentInstanceIds,
+    contentTimes: nested.contentTimes,
     getModule(id) {
       reads.key(readKey.module(id));
       return nested.getModule(id);
