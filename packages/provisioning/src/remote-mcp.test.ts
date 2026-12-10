@@ -1070,12 +1070,13 @@ describe("orgDomainNotReadNote (v0.12.29)", () => {
   // The converge job runs as the provisioner, which Caelo never gives an
   // organisation-level role, so it can never read the organisation. The
   // update said "re-run upgrade as an account with the Organization Viewer
-  // role", a step no Owner should take: the admin goes by its first Owner.
+  // role", a step no Owner should take: the admin proves it from the
+  // Owner's verified IAP sign-in.
   it("names no role to grant and no terminal step, and says nothing needs doing", () => {
     const note = orgDomainNotReadNote("read organization 123: PERMISSION_DENIED");
     expect(note).toContain("PERMISSION_DENIED");
     expect(note).toContain("Nothing to do");
-    expect(note).toContain("first Owner's domain");
+    expect(note).toContain("the Owner's verified Google sign-in");
     expect(note).not.toMatch(/Organization Viewer|re-run|cms-provision|gcloud/);
   });
 });

@@ -17,11 +17,10 @@
  */
 
 import { defineOperation } from "@caelo-cms/query-api";
-import { err, GOOGLE_OAUTH_CLIENT_ID, ok } from "@caelo-cms/shared";
+import { GOOGLE_OAUTH_CLIENT_ID, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAudit, SYSTEM_ACTOR_ID } from "../../audit.js";
-import { currentIdentityGate, KEEP_SIGN_IN_CLIENT } from "../../security/identity-gate.js";
 
 /** `GOOGLE_OAUTH_CLIENT_ID` (shared, = the 0323 CHECK) as a trimmed Zod string with an operator-facing message. */
 export const googleOAuthClientIdSchema = z
@@ -109,17 +108,6 @@ export const clearOperatorOAuthClientOp = defineOperation({
   input: z.object({}).strict(),
   output: z.object({ cleared: z.boolean() }),
   handler: async (ctx, _input, tx) => {
-    // The removal flow refuses first (google-sign-in/configure.ts); this
-    // holds for any other caller too: without a record of the organisation,
-    // the client stays (identity-gate.ts KEEP_SIGN_IN_CLIENT).
-    const gate = currentIdentityGate();
-    if (gate.kind === "google-iap" && gate.organisationDomains === "unknown") {
-      return err({
-        kind: "HandlerError",
-        operation: "operator_oauth.clear",
-        message: `${KEEP_SIGN_IN_CLIENT.reason} Next step: ${KEEP_SIGN_IN_CLIENT.nextStep}`,
-      });
-    }
     const rows = (await tx.execute(sql`
       DELETE FROM operator_oauth_client WHERE id RETURNING client_id
     `)) as unknown as { client_id: string }[];

@@ -20,14 +20,13 @@
  *     could read the organisation. Reading it takes an organisation-level
  *     role, which Caelo never grants itself, so an install job or an
  *     update from Settings → Updates cannot. Without that record the gate
- *     goes by the domain of the install's first Owner while no sign-in
- *     client is set up: the first Owner is the install's fixed IAP member,
- *     and IAP's built-in sign-in, the only one in use then, admits an
- *     account only from the project's own organisation. That proof holds
- *     only if no client was ever set up (an Owner signing in through one
- *     may be outside the organisation, #1827, or have moved address since),
- *     so a client cannot be removed while the organisation is not on record
- *     (google-sign-in/configure.ts removeGoogleSignInClient).
+ *     goes by the domain a verified IAP sign-in proved
+ *     (`google_organisation_record`, organisation-proof.ts): the Owner's
+ *     IAP-asserted account at /setup, or an Owner confirming it under
+ *     Settings → Google sign-in, while IAP signed in with its
+ *     Google-managed client. Never a typed address, never a consumer
+ *     domain. The proof is about the organisation, not about any user row,
+ *     so later client changes and address changes do not touch it.
  *   - every other provider: passes. Their gates (Caddy forward_auth,
  *     ALB + Cognito, Easy Auth + Entra ID) are allowlisted by group in the
  *     provider's IdP, which Caelo does not manage yet; they answer for
@@ -62,8 +61,8 @@ export interface IdentityGate {
   readonly organisationDomains: readonly string[] | "none" | "unknown";
   /**
    * Whether `email` can pass, given whether the install's Google sign-in
-   * client is set up and the install's first Owner (null when there is none
-   * yet): the organisation's domain when the provisioner recorded none.
+   * client is set up and the organisation domain a verified sign-in proved
+   * (used only when the provisioner recorded none).
    */
   check(email: string, ctx: IdentityGateContext): IdentityGateVerdict;
 }
@@ -71,13 +70,18 @@ export interface IdentityGate {
 /** What {@link IdentityGate.check} weighs besides the email. */
 export interface IdentityGateContext {
   readonly signInClientConfigured: boolean;
-  /** The install's first Owner's email, or null when there is none. */
-  readonly firstOwnerEmail: string | null;
+  /**
+   * The domain in `google_organisation_record` (organisation-proof.ts), or
+   * null when no verified sign-in proved one.
+   */
+  readonly provenDomain: string | null;
 }
 
 const PASS: IdentityGateVerdict = { ok: true };
 
 const SET_UP_SIGN_IN = `Set up Google sign-in first: Settings → Google sign-in (${GOOGLE_SIGN_IN_SETTINGS_PATH}). With it, any Google account (Gmail or another company's Workspace) that is a user here can sign in. Then create the user again.`;
+
+const SET_UP_SIGN_IN_OR_CONFIRM = `An Owner opens Settings → Google sign-in (${GOOGLE_SIGN_IN_SETTINGS_PATH}) and confirms the organisation from their own Google sign-in, which admits the organisation's accounts; or sets up Google sign-in there, which admits any Google account that is a user here. Then create the user again.`;
 
 /** Lower-cased domain part of an email address ('' when there is none). */
 export function emailDomain(email: string): string {
@@ -104,33 +108,48 @@ export function parseOrganisationDomains(
 }
 
 /**
- * The organisation's domain as the install's first Owner shows it, when the
- * provisioner recorded none (`unknown`); null otherwise. Only valid while no
- * Google sign-in client is set up: then the Owner, the install's fixed IAP
- * member, signs in through IAP's built-in sign-in, which admits accounts of
- * the project's own organisation only.
+ * Domains of public mail services. None of them can be a Google
+ * organisation's domain, so an account there proves no organisation, and
+ * the gate never goes by one (organisation-proof.ts).
  */
-export function ownerOrganisationDomain(
-  organisationDomains: readonly string[] | "none" | "unknown",
-  firstOwnerEmail: string | null,
-): string | null {
-  if (organisationDomains !== "unknown" || !firstOwnerEmail) return null;
-  return emailDomain(firstOwnerEmail) || null;
+const CONSUMER_EMAIL_DOMAINS: ReadonlySet<string> = new Set([
+  "gmail.com",
+  "googlemail.com",
+  "outlook.com",
+  "hotmail.com",
+  "live.com",
+  "msn.com",
+  "yahoo.com",
+  "icloud.com",
+  "me.com",
+  "mac.com",
+  "aol.com",
+  "proton.me",
+  "protonmail.com",
+  "gmx.de",
+  "gmx.net",
+  "web.de",
+  "t-online.de",
+]);
+
+/** Whether `domain` belongs to a public mail service (never an organisation's). */
+export function isConsumerEmailDomain(domain: string): boolean {
+  return CONSUMER_EMAIL_DOMAINS.has(domain.trim().toLowerCase());
 }
 
 /**
- * Why a Google sign-in client cannot be removed while the organisation is
- * not on record, and what to do instead (google-sign-in/configure.ts and
- * the `operator_oauth.clear` op): without the client the gate would go by
- * the first Owner's domain, which signing in through a client does not
- * prove ({@link ownerOrganisationDomain}).
+ * The proven domain the gate goes by: only when the provisioner recorded
+ * no organisation (`unknown`), and never a consumer domain (a record that
+ * names one counts as no proof).
  */
-export const KEEP_SIGN_IN_CLIENT = {
-  reason:
-    "Caelo has no record of this project's Google organisation. Without this client it would have to tell who may sign in from the first Owner's address, which signing in through this client does not prove, and it could lock people out.",
-  nextStep:
-    "Keep Google sign-in set up. To use another client, save the new one here instead of removing this one.",
-} as const;
+export function provenOrganisationDomain(
+  organisationDomains: readonly string[] | "none" | "unknown",
+  provenDomain: string | null,
+): string | null {
+  if (organisationDomains !== "unknown" || !provenDomain) return null;
+  const domain = provenDomain.trim().toLowerCase();
+  return domain && !isConsumerEmailDomain(domain) ? domain : null;
+}
 
 /** The Google IAP gate for an organisation (or `none` / `unknown`). */
 export function googleIapGate(
@@ -139,23 +158,23 @@ export function googleIapGate(
   return {
     kind: "google-iap",
     organisationDomains,
-    check(email, { signInClientConfigured, firstOwnerEmail }) {
+    check(email, { signInClientConfigured, provenDomain }) {
       if (signInClientConfigured) return PASS;
       if (organisationDomains === "unknown") {
-        const ownerDomain = ownerOrganisationDomain(organisationDomains, firstOwnerEmail);
-        if (!ownerDomain) {
+        const domain = provenOrganisationDomain(organisationDomains, provenDomain);
+        if (!domain) {
           return {
             ok: false,
             code: "organisation-unknown",
-            reason: `Caelo cannot tell whether ${email} can pass Google IAP: this install has no record of its Google organisation and no Owner yet whose account would show it. IAP's built-in sign-in admits only that organisation's accounts.`,
-            nextStep: SET_UP_SIGN_IN,
+            reason: `Caelo cannot tell whether ${email} can pass Google IAP: it knows no domain of this project's Google organisation yet. IAP's built-in sign-in admits only that organisation's accounts.`,
+            nextStep: SET_UP_SIGN_IN_OR_CONFIRM,
           };
         }
-        if (emailDomain(email) === ownerDomain) return PASS;
+        if (emailDomain(email) === domain) return PASS;
         return {
           ok: false,
           code: "outside-organisation",
-          reason: `${email} is outside ${ownerDomain}, the Google organisation domain of this install's Owner. Google IAP's built-in sign-in admits only accounts of the project's organisation, so this user would see "You don't have access".`,
+          reason: `${email} is outside ${domain}, this project's Google organisation domain as the Owner's Google sign-in proved it. Google IAP's built-in sign-in admits only that organisation's accounts, so this user would see "You don't have access".`,
           nextStep: SET_UP_SIGN_IN,
         };
       }
@@ -223,19 +242,16 @@ export function currentIdentityGate(): IdentityGate {
  * sign-in client is set up — who cannot sign in without it (shown on the
  * setup page while it is missing, and in the warning before removing it).
  *
- * @param firstOwnerEmail the install's first Owner, only while no client is
- *   set up: then the Owner signs in through IAP's built-in sign-in, which
- *   proves the Owner's domain is the organisation's. Pass null while a
- *   client is set up (the warning before removing it): an Owner who signs
- *   in through that client may be outside the organisation (#1827).
+ * @param provenDomain the organisation domain a verified sign-in proved
+ *   (`google_organisation_record`), or null
  */
 export function emailsNeedingSignInClient(
   gate: IdentityGate,
   emails: readonly string[],
-  firstOwnerEmail: string | null,
+  provenDomain: string | null,
 ): string[] {
   return emails.filter(
-    (email) => !gate.check(email, { signInClientConfigured: false, firstOwnerEmail }).ok,
+    (email) => !gate.check(email, { signInClientConfigured: false, provenDomain }).ok,
   );
 }
 

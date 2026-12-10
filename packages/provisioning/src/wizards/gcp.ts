@@ -1816,7 +1816,7 @@ async function stepResolveRemoteMcpIdentity(
   if (!resolved.ok) return failed(resolved.error);
   s.stop(green(`Remote-MCP URLs read (${resolved.identity.mcpPublicUrl})`));
   if (resolved.orgDomainError && when === "after") {
-    // #914 — no step: the admin goes by its first Owner's domain.
+    // #914 — no step: the admin proves it from the Owner's verified IAP sign-in.
     log.info(orgDomainNotReadNote(resolved.orgDomainError));
   }
   return { target, identity: resolved.identity };

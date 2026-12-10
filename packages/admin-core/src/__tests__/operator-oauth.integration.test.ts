@@ -430,37 +430,6 @@ describe("Settings → Google sign-in flows (configure.ts)", () => {
       ["admin-sign-in", true],
     ]);
   });
-
-  it("remove: refused while the organisation is not on record, before anything changes", async () => {
-    // Without the client the gate would go by the first Owner's domain, and
-    // an Owner who signs in through the client may be outside the
-    // organisation (or moved to another address since): keep the client.
-    const unknownOrg = googleSignInAvailability({
-      CAELO_PROVIDER: "gcp-firebase",
-      CAELO_ADMIN_URL: ADMIN_SITE,
-      CAELO_MCP_PUBLIC_URL: PUBLIC,
-      CAELO_OPERATOR_OAUTH_CLIENT_STORE: STORE,
-    });
-    if (unknownOrg.status !== "available") throw new Error("fixture env not available");
-    await execute(registry, adapter, OWNER, "operator_oauth.set", { clientId: CLIENT });
-    const { google, payloads } = fakeGoogle();
-    const r = await removeGoogleSignInClient(registry, adapter, OWNER, unknownOrg, CLIENT, {
-      google,
-      check: fakeIap(payloads),
-      sync: synced,
-    });
-    expect(r.ok === false && r.step).toBe("confirm");
-    expect(r.ok === false && r.nextStep).toContain("Keep Google sign-in set up");
-    expect(payloads).toEqual([]);
-    expect((await get())?.clientId).toBe(CLIENT);
-    // The op refuses on its own too, for any caller besides this flow.
-    setIdentityGateEnvForTests({ CAELO_PROVIDER: "gcp-firebase" });
-    const cleared = await execute(registry, adapter, OWNER, "operator_oauth.clear", {});
-    expect(cleared.ok).toBe(false);
-    if (cleared.ok || cleared.error.kind !== "HandlerError") throw new Error("expected a refusal");
-    expect(cleared.error.message).toContain("Keep Google sign-in set up");
-    expect((await get())?.clientId).toBe(CLIENT);
-  });
 });
 
 describe("user creation asks the identity gate first (#914)", () => {
@@ -507,46 +476,85 @@ describe("user creation asks the identity gate first (#914)", () => {
     expect((await propose(gmail())).ok).toBe(true);
   });
 
-  it("without a record of its organisation, goes by the first Owner's domain — panel and AI", async () => {
-    // v0.12.29: an install updated from Settings → Updates has no record of
-    // its organisation (reading it takes an organisation-level role, which
-    // the in-cloud jobs never hold), and every new user was refused. The
-    // first Owner passed IAP's built-in sign-in, so their domain is the
-    // organisation's.
+  it("without the provisioner's record, goes by the domain a verified sign-in proved — panel and AI", async () => {
+    // v0.12.29 / #1979 review: an install updated from Settings → Updates has
+    // no record of its organisation (reading it takes an organisation-level
+    // role, which the in-cloud jobs never hold). The domain comes from IAP's
+    // verified assertion (organisation-proof.ts), recorded by the system.
     setIdentityGateEnvForTests({ CAELO_PROVIDER: "gcp" });
-    const firstOwner = (await admin(
-      (tx) => tx`SELECT u.email FROM roles r
-                 JOIN user_roles ur ON ur.role_id = r.id
-                 JOIN users u ON u.id = ur.user_id
-                 WHERE r.name = 'owner' AND u.is_first_owner AND u.deleted_at IS NULL
-                 ORDER BY u.created_at LIMIT 1`,
-    )) as { email: string }[];
-    const marked = firstOwner.length === 0;
-    if (marked) {
-      await admin((tx) => tx`UPDATE users SET is_first_owner = true WHERE id = ${ownerId}::uuid`);
-    }
+    const recorded = await execute(registry, adapter, SYSTEM, "google_organisation.record", {
+      organisation: { domain: "acme.com", assertedEmail: "owner@acme.com" },
+    });
+    expect(recorded.ok && recorded.value).toEqual({ recorded: true });
     try {
-      const ownerEmail = firstOwner[0]?.email ?? `${ownerId}@t914-signin.test`;
-      const domain = ownerEmail.slice(ownerEmail.lastIndexOf("@") + 1).toLowerCase();
-      const sameDomain = `t914-${crypto.randomUUID().slice(0, 8)}@${domain}`;
-      expect((await create(OWNER, sameDomain)).ok).toBe(true);
+      expect((await create(OWNER, inOrg())).ok).toBe(true);
       const outside = gmail();
       for (const r of [await create(OWNER, outside), await propose(outside)]) {
         expect(r.ok).toBe(false);
         if (r.ok || r.error.kind !== "HandlerError") throw new Error("expected a HandlerError");
         expect(r.error.message).toContain(
-          `${domain}, the Google organisation domain of this install's Owner`,
+          "is outside acme.com, this project's Google organisation domain",
         );
         expect(r.error.message).toContain("Next step: Set up Google sign-in first");
         expect(r.error.message).not.toMatch(/Organization Viewer|cms-provision/);
       }
+
+      // Moving an Owner's address to another domain changes nothing about
+      // the organisation: refused without a client, allowed with one, and
+      // once the client is gone again the gate still goes by acme.com.
+      const moved = gmail();
+      const setEmail = (email: string) =>
+        execute(registry, adapter, OWNER, "users.set_email", { userId: ownerId, email });
+      const refusedMove = await setEmail(moved);
+      expect(refusedMove.ok === false && refusedMove.error.kind === "HandlerError").toBe(true);
+      await execute(registry, adapter, OWNER, "operator_oauth.set", { clientId: CLIENT });
+      expect((await setEmail(moved)).ok).toBe(true);
+      expect((await execute(registry, adapter, OWNER, "operator_oauth.clear", {})).ok).toBe(true);
+      expect((await create(OWNER, inOrg())).ok).toBe(true);
+      expect((await create(OWNER, gmail())).ok).toBe(false);
+      // Back to the fixture's address (through a client, as it is outside acme.com).
+      await execute(registry, adapter, OWNER, "operator_oauth.set", { clientId: CLIENT });
+      expect((await setEmail(`${ownerId}@t914-signin.test`)).ok).toBe(true);
+      await execute(registry, adapter, OWNER, "operator_oauth.clear", {});
+
+      // The first proof stands; a second one is kept out, both audited.
+      const again = await execute(registry, adapter, SYSTEM, "google_organisation.record", {
+        organisation: { domain: "other.org", assertedEmail: "x@other.org" },
+      });
+      expect(again.ok && again.value).toEqual({ recorded: false });
+      const audit = (await admin(
+        (tx) =>
+          tx`SELECT succeeded FROM audit_events WHERE operation = 'google_organisation.record' AND request_id = ${SYSTEM.requestId} ORDER BY created_at`,
+      )) as { succeeded: boolean }[];
+      expect(audit.map((a) => a.succeeded)).toEqual([true, false]);
     } finally {
-      if (marked) {
-        await admin(
-          (tx) => tx`UPDATE users SET is_first_owner = false WHERE id = ${ownerId}::uuid`,
-        );
-      }
+      await admin((tx) => tx`DELETE FROM google_organisation_record`);
     }
+  });
+
+  it("records no consumer domain and no domain that is not the asserted account's", async () => {
+    for (const organisation of [
+      { domain: "gmail.com", assertedEmail: "bob@gmail.com" },
+      { domain: "acme.com", assertedEmail: "bob@other.org" },
+    ]) {
+      const r = await execute(registry, adapter, SYSTEM, "google_organisation.record", {
+        organisation,
+      });
+      expect(r.ok === false && r.error.kind).toBe("ValidationFailed");
+    }
+    // System-only: no human may hand in a domain.
+    const human = await execute(registry, adapter, OWNER, "google_organisation.record", {
+      organisation: { domain: "acme.com", assertedEmail: "owner@acme.com" },
+    });
+    expect(human.ok).toBe(false);
+  });
+
+  it("without the provisioner's record or a proof, refuses with the in-product steps", async () => {
+    setIdentityGateEnvForTests({ CAELO_PROVIDER: "gcp" });
+    const r = await create(OWNER, inOrg());
+    expect(r.ok === false && r.error.kind === "HandlerError" && r.error.message).toContain(
+      "confirms the organisation from their own Google sign-in",
+    );
   });
 
   it("passes through on providers whose gate Caelo does not manage", async () => {

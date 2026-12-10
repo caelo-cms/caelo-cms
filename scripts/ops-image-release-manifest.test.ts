@@ -83,6 +83,7 @@ describe("release-images.yml — ops image", () => {
       '-v "${PWD}/scripts/ops-stack-smoke.ts:/tmp/smoke/ops-stack-smoke.ts:ro"',
     );
     expect(smoke?.run).toContain("--entrypoint bun caelo-ops:smoke /tmp/smoke/ops-stack-smoke.ts");
+    expect(smoke?.run).toContain("docker run --rm --network none -e PULUMI_SKIP_UPDATE_CHECK=true");
     const push = steps.find((s) => s.name === "Build + push");
     // biome-ignore lint/suspicious/noTemplateCurlyInString: literal GitHub Actions expression
     expect(push?.with?.platforms).toBe("${{ matrix.platforms }}");

@@ -79,7 +79,7 @@ export const proposeUserCreateOp = defineOperation({
     }
     // #914 — refuse before the Owner is asked to approve a user who could
     // never get past the identity gate (users.create checks again on apply).
-    const refusal = await identityGateRefusal(tx, ctx, input.email);
+    const refusal = await identityGateRefusal(tx, input.email);
     if (refusal) {
       return err({ kind: "HandlerError", operation: "users.propose_create", message: refusal });
     }

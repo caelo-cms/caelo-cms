@@ -32,7 +32,6 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import { z } from "zod";
 import { googleOAuthClientIdSchema } from "../../ops/security/operator_oauth.js";
 import { type OperatorAccessSync, syncOperatorAccess } from "../../ops/user_access.js";
-import { KEEP_SIGN_IN_CLIENT } from "../identity-gate.js";
 import { defaultGoogleDeps, type GoogleDeps } from "../operator-access/google-iam.js";
 import {
   type PreflightDeps,
@@ -232,20 +231,6 @@ export async function removeGoogleSignInClient(
   removedClientId: string | null,
   deps: ConfigureDeps = {},
 ): Promise<GoogleSignInConfigureResult> {
-  // Without a record of the organisation, the identity gate goes by the
-  // first Owner's domain once no client is set up (identity-gate.ts). That
-  // holds only if the first Owner signed in through IAP's built-in sign-in,
-  // which a client set up before or since does not prove: the Owner may be
-  // outside the organisation (#1827) or have moved to another address. So
-  // the client stays while the organisation is not on record.
-  if (available.organisationDomains === "unknown") {
-    return {
-      ok: false,
-      step: "confirm",
-      error: KEEP_SIGN_IN_CLIENT.reason,
-      nextStep: KEEP_SIGN_IN_CLIENT.nextStep,
-    };
-  }
   try {
     await addSecretVersion(
       deps.google ?? defaultGoogleDeps(),

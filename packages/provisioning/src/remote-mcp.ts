@@ -105,8 +105,8 @@ function lines(stdout: string): string[] {
  * an operator who administers it often has that, while the install's own
  * accounts (the install and converge jobs run as the provisioner) never do,
  * because Caelo grants itself no organisation-level role. Without it the
- * admin goes by its first Owner's domain (admin-core identity-gate.ts), so
- * a failure here is no step for anyone.
+ * admin goes by the domain an Owner's verified IAP sign-in proved (admin-core
+ * security/organisation-proof.ts), so a failure here is no step for anyone.
  */
 export async function resolveGoogleOrgDomain(
   projectId: string,
@@ -139,7 +139,7 @@ export async function resolveGoogleOrgDomain(
  * itself, and the admin needs none of it (admin-core identity-gate.ts).
  */
 export function orgDomainNotReadNote(error: string): string {
-  return `This project's Google organisation was not read (${error}); that takes an organisation-level role, which Caelo does not grant itself. Nothing to do: the admin keeps the organisation it has on record, and without one it admits new users from its first Owner's domain. Settings → Google sign-in admits anyone else.`;
+  return `This project's Google organisation was not read (${error}); that takes an organisation-level role, which Caelo does not grant itself. Nothing to do here: the admin keeps the organisation it has on record, and otherwise takes it from the Owner's verified Google sign-in (at setup, or when an Owner confirms it under Settings → Google sign-in). Settings → Google sign-in also admits anyone else.`;
 }
 
 /** `CAELO_GOOGLE_ORG_DOMAIN` value for a project outside any organisation (admin-core identity-gate.ts). */
@@ -152,8 +152,8 @@ export const NO_GOOGLE_ORGANISATION = "none";
  *
  * The organisation domain (#914) is best-effort: when it cannot be read,
  * `orgDomainError` says why and the identity carries none, so the admin's
- * var keeps its value. An admin without one goes by its first Owner's
- * domain ({@link orgDomainNotReadNote}).
+ * var keeps its value. An admin without one goes by the domain an Owner's
+ * verified sign-in proved ({@link orgDomainNotReadNote}).
  */
 export async function resolveRemoteMcpIdentity(
   target: RemoteMcpTarget,

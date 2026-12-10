@@ -205,7 +205,9 @@ jobs:
           # and the upgrade's digest pin on gcp + gcp-firebase, stack init +
           # config set on the others. v0.12.26–v0.12.29 shipped a
           # gcp-firebase Pulumi.yaml no Pulumi command could load.
-          docker run --rm \
+          # No network: nothing here may reach a cloud, a plugin download or
+          # Pulumi's update check.
+          docker run --rm --network none -e PULUMI_SKIP_UPDATE_CHECK=true \
             -v "${PWD}/scripts/ops-stack-smoke.ts:/tmp/smoke/ops-stack-smoke.ts:ro" \
             --entrypoint bun caelo-ops:smoke /tmp/smoke/ops-stack-smoke.ts
           # The upgrader entry (#696) loads its whole module graph, then
