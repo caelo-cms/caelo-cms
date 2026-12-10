@@ -145,7 +145,7 @@ export const PRECISE_KINDS: Readonly<Partial<Record<JournalKind, readonly string
     "an upload no page shows: no page is built",
     "an image's alt text, which two pages show: those two pages only",
     "a page's share image deleted: that page only",
-    "an image crossing the CDN copy threshold: the pages that show it, and the manifest",
+    "an image crossing the CDN copy threshold: no page is built, the manifest copies it",
   ],
   media_variant: [
     "an upload no page shows: no page is built",
@@ -214,6 +214,34 @@ export interface StageJournalChange {
   readonly rowId: string;
   readonly parentId: string | null;
   readonly pluginId: string | null;
+  /** The journal row's operation (`insert`, `update`, …); absent: unknown. */
+  readonly op?: string;
+  /** An update's changed columns; null or absent: unknown (every column). */
+  readonly changedColumns?: readonly string[] | null;
+}
+
+/**
+ * Columns of a kind that no page renders, with the reason: an update that
+ * changed only these (and `updated_at`, which the journal never counts)
+ * names no key. Only for columns whose every reader is rebuilt at every
+ * Stage anyway.
+ */
+export const UNRENDERED_COLUMNS: Readonly<
+  Partial<Record<JournalKind, { readonly columns: readonly string[]; readonly why: string }>>
+> = {
+  media: {
+    columns: ["usage_count", "last_used_at"],
+    why: "a media item's use counter and last use: their only reader in a build is the CDN copy manifest, which every Stage writes anew from the table (media-pass.ts); no page shows them",
+  },
+};
+
+/** Whether `change` is an update of a kind's unrendered columns only. */
+export function changesUnrenderedColumnsOnly(change: StageJournalChange): boolean {
+  const unrendered = UNRENDERED_COLUMNS[change.kind as JournalKind];
+  if (unrendered === undefined || change.op !== "update") return false;
+  const cols = change.changedColumns;
+  if (cols == null || cols.length === 0) return false;
+  return cols.every((c) => unrendered.columns.includes(c) || c === "updated_at");
 }
 
 /** The plugin data key of a change: the plugin and the table it wrote. */
@@ -237,6 +265,7 @@ const NOTHING: StageChangeMeaning = { keys: [] };
 export function changeKeys(change: StageJournalChange): StageChangeMeaning {
   const spec = JOURNALED_TABLES[change.table];
   if (spec?.mode === "snapshot" || spec?.mode === "header") return NOTHING;
+  if (changesUnrenderedColumnsOnly(change)) return NOTHING;
   const cls = STAGE_CLASSES[change.kind as JournalKind];
   if (cls === undefined) {
     // A kind this release does not know (a newer image wrote it): the

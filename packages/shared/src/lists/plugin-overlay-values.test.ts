@@ -17,7 +17,11 @@ import { renderTemplate, type TemplateField } from "../template-engine.js";
 import type { FieldDef } from "./fields.js";
 import { fixtureData, fixtureLinkIndex, ITEM, LIST, PAGE, PAGES } from "./list-fixtures.test.js";
 import type { ListTypeDef } from "./list-type.js";
-import type { PluginMediaFacts } from "./plugin-values.js";
+import {
+  isRefusedPluginMedia,
+  type PluginMediaFacts,
+  pluginValueRefusedMarker,
+} from "./plugin-values.js";
 import type { ListRenderData, ListVariantOverlay } from "./render-data.js";
 import { createListRenderContext, type ListFieldSpec } from "./resolve.js";
 import type { ScopeEntry, ScopeValue } from "./scope.js";
@@ -514,5 +518,20 @@ describe("#1819 — a translated overlay on the core value's markup (§4.5)", ()
       );
       expect(r.missingSlots.some((m) => m.startsWith("value-breaks-markup:"))).toBe(true);
     });
+  });
+});
+
+describe("review of #1972 — a refused plugin media value is told apart", () => {
+  it("by the rules a change of the media can lift", () => {
+    for (const rule of ["media-missing", "media-reference", "media-not-image"])
+      expect(
+        isRefusedPluginMedia(pluginValueRefusedMarker("p", "share-images", "image", rule)),
+      ).toBe(true);
+    expect(
+      isRefusedPluginMedia(
+        pluginValueRefusedMarker("p", "share-images", "image", "image-id-invalid"),
+      ),
+    ).toBe(false);
+    expect(isRefusedPluginMedia("site-text-missing:media-reference")).toBe(false);
   });
 });

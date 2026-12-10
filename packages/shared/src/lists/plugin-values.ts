@@ -333,6 +333,24 @@ export function checkPluginMedia(
 /** Marker kind of a plugin value the host refused. */
 export const PLUGIN_VALUE_REFUSED = "plugin-value-refused";
 
+/** The rules {@link checkPluginMedia} refuses a media value by. */
+export const PLUGIN_MEDIA_RULES: ReadonlySet<string> = new Set([
+  "media-missing",
+  "media-reference",
+  "media-not-image",
+]);
+
+/**
+ * Whether a render failure's reason is a plugin's media value the host
+ * refused for what the media table says of it (missing, a reference
+ * image, not an image): a change of the media can lift it.
+ */
+export function isRefusedPluginMedia(reason: string): boolean {
+  if (!reason.startsWith(`${PLUGIN_VALUE_REFUSED}:`)) return false;
+  const rule = reason.slice(reason.lastIndexOf(":") + 1);
+  return PLUGIN_MEDIA_RULES.has(rule);
+}
+
 /**
  * #1729 — the `<source>` of a refusal from the head-contribution point
  * (head entries, sitemap adjustments, the document language): not a list

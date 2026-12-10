@@ -7,7 +7,10 @@
  * named the slug before the image existed), and an upload no page shows
  * builds nothing. Every render path that reads an image records its key
  * (link refs, list and field values, the media pass's per-page refs, the
- * share image and the JSON-LD images), so each proof here checks the
+ * share image and the JSON-LD images; a plugin's image the host refused
+ * records its own key where its id is known, and every media item
+ * otherwise, since its stand-in names none: review of #1972, proven in
+ * incremental-stage-plugins), so each proof here checks the
  * pages the change reaches, a Stage equal to a build of every page, and a
  * negative control: the same kind of change with its keys taken from the
  * Stage (as if the kind mapped to none) leaves the pages as they were, and
@@ -346,10 +349,12 @@ describe("#1960 — a Stage follows the media kinds page by page", () => {
     reach: () => [site.ids.about as string],
   });
 
-  precise("an image crossing the CDN copy threshold: the pages that show it, and the manifest", {
+  precise("an image crossing the CDN copy threshold: no page is built, the manifest copies it", {
     mutate: async () => {
       // CDN copy on (a media setting: the site key, so this Stage builds
-      // every page), then image a used often enough to be copied.
+      // every page), then image a used often enough to be copied. No page
+      // shows its use counter (review of #1972, UNRENDERED_COLUMNS): the
+      // manifest, which every Stage writes anew, is all it changes.
       await site.run("site_defaults.set_media_cdn", { enabled: true, threshold: 3 }, ORACLE_HUMAN);
       const full = await unsampled();
       expect(full.plan.kind).toBe("full");
@@ -358,7 +363,8 @@ describe("#1960 — a Stage follows the media kinds page by page", () => {
         (tx) => tx`UPDATE media_assets SET usage_count = 9 WHERE id = ${media.a}::uuid`,
       );
     },
-    reach: () => [site.ids.n1 as string, site.ids.team as string],
+    reach: () => [],
+    expectPlan: (plan) => expect(plan).toMatchObject({ kind: "incremental", rendered: 0 }),
   });
 
   it("the manifest the Stage wrote copies the image that crossed the threshold", async () => {
