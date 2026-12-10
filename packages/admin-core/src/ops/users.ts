@@ -141,7 +141,7 @@ export const createFirstOwnerOp = defineOperation({
           message: `the Owner's address ${input.email} is not the IAP-asserted account ${input.organisation.assertedEmail}`,
         });
       }
-      await writeProvenOrganisation(tx, ctx.requestId, input.organisation);
+      await writeProvenOrganisation(tx, ctx, input.organisation);
     }
 
     await recordAudit(tx, {

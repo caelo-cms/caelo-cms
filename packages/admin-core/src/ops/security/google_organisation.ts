@@ -15,7 +15,7 @@
  */
 
 import { defineOperation, type TransactionRunner } from "@caelo-cms/query-api";
-import { ok } from "@caelo-cms/shared";
+import { type ExecutionContext, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAudit, SYSTEM_ACTOR_ID } from "../../audit.js";
@@ -48,7 +48,7 @@ export const provenOrganisationSchema = z
  */
 export async function writeProvenOrganisation(
   tx: TransactionRunner,
-  requestId: string,
+  ctx: Pick<ExecutionContext, "requestId">,
   proven: z.infer<typeof provenOrganisationSchema>,
 ): Promise<{ readonly recorded: boolean; readonly replaced: string | null }> {
   const before = (await tx.execute(sql`
@@ -67,7 +67,7 @@ export async function writeProvenOrganisation(
   const recorded = rows.length > 0;
   await recordAudit(tx, {
     actorId: SYSTEM_ACTOR_ID,
-    requestId,
+    requestId: ctx.requestId,
     operation: "google_organisation.record",
     input: proven,
     succeeded: recorded,
@@ -114,6 +114,5 @@ export const recordGoogleOrganisationOp = defineOperation({
   database: "cms_admin",
   input: z.object({ organisation: provenOrganisationSchema }).strict(),
   output: z.object({ recorded: z.boolean(), replaced: z.string().nullable() }),
-  handler: async (ctx, input, tx) =>
-    ok(await writeProvenOrganisation(tx, ctx.requestId, input.organisation)),
+  handler: async (ctx, input, tx) => ok(await writeProvenOrganisation(tx, ctx, input.organisation)),
 });
