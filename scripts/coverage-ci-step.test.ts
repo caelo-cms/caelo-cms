@@ -9,8 +9,8 @@
  * `if: always()`, the gate stops protecting `main`. This test parses the
  * workflow and locks the wiring, mirroring `scripts/madge-ci-step.test.ts`.
  *
- * Since the suite is sharded (four `test` jobs, each with its own database,
- * each running `coverage:check --shard <i>/4`; `check` unites them with
+ * Since the suite is sharded (five `test` jobs, each with its own database,
+ * each running `coverage:check --shard <i>/5`; `check` unites them with
  * `coverage:check --merge`):
  *
  * CC1: every test shard runs `bun run coverage:check --shard`, one per matrix
