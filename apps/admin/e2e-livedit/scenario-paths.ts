@@ -500,6 +500,9 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${A}/ops/imports*.ts`,
   `${A}/ops/import_media.ts`,
   "packages/site-importer/**",
+  // The staging host's old route (#1979): the converge sets it on the
+  // MCP-Auth-Proxy, which redirects with it. No AI path reads or writes it.
+  `${SHARED}/staging-old-route.ts`,
   // No scenario reaches these ops: redirects, provider setup, theme import,
   // revert proposals, proposal cancel, background GC loops.
   `${A}/ops/redirects.ts`,
