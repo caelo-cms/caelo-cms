@@ -11,7 +11,11 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import type { PluginContextTier1, RenderOwnRows } from "@caelo-cms/plugin-sdk";
+import {
+  type PluginContextTier1,
+  type RenderOwnRows,
+  renderDistinctKey,
+} from "@caelo-cms/plugin-sdk";
 import { DEFAULT_CATEGORIES } from "./categories.js";
 import consentPlugin from "./index.js";
 
@@ -62,10 +66,16 @@ function guard(n: number, status: string, category: string, hosts: string[]) {
 }
 
 /** What the host hands a deferrals chunk (renderOwnRows.deferrals). */
-function deferralRows(guards: unknown[]): RenderOwnRows {
+function deferralRows(guards: { module_id: string }[]): RenderOwnRows {
   return {
     ownRows: { module_guards: guards as never, settings: [settings], categories },
     distinct: {},
+    // #1880 — what each table's rows cover: the chunk's modules' verdicts.
+    ownRowsCover: {
+      module_guards: [{ column: "module_id", values: guards.map((g) => g.module_id) }],
+      settings: [{ all: true }],
+      categories: [{ all: true }],
+    },
   };
 }
 
@@ -73,7 +83,14 @@ function deferralRows(guards: unknown[]): RenderOwnRows {
 function listRows(gated: string[], tags: unknown[] = []): RenderOwnRows {
   return {
     ownRows: { categories, settings: [settings], tags: tags as never },
-    distinct: { "module_guards.category_key": gated },
+    distinct: {
+      [renderDistinctKey({
+        table: "module_guards",
+        column: "category_key",
+        where: { status: "gated" },
+      })]: gated,
+    },
+    ownRowsCover: { categories: [{ all: true }], settings: [{ all: true }], tags: [{ all: true }] },
   };
 }
 

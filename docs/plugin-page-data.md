@@ -9,7 +9,11 @@ a page is built or while its data is refreshed.
 
 The declarations themselves (fields, checks, limits) are in
 [plugin-tables.md](./plugin-tables.md) §3 and §4. This page is how they
-run. Since #1895 it is the only way plugin data reaches a page: the
+run. The render points that stay code (head and sitemap entries, content
+variants, link and list resolution, share images, structured data, URL
+annotations, code list sources) declare what they read instead
+(`renderOwnRows`, #1880, [content-feed.md](./content-feed.md) "Own rows with a
+render chunk"), so a Stage follows their data page by page too. Since #1895 it is the only way plugin data reaches a page: the
 format-1 static render (`staticRender`, `metaSignature`, `bakedData`) and
 its bake cache are gone, and a manifest that names `hasStaticRender` or
 `bakedData` is refused with this next step.
@@ -120,7 +124,9 @@ source's table and names the same keys, so an approved comment builds its
 page and no other (`plugin-host/src/page-data/stage-keys.ts`). A change
 whose earlier key the row cannot show (a row deleted for good, a changed
 key column), a site-keyed source and an import the Stage stamps name the
-whole source.
+whole source. An update of only columns no source of the table reads (its
+key, `where`, `order` and fields) names nothing (#1880): a translation's
+status changes no language switcher.
 
 **Fingerprint.** A region counts in the page's plugin fingerprint, never in
 its body digest (`content-fingerprint.ts`): a refreshed region moves the

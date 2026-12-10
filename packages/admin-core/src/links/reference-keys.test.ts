@@ -111,6 +111,14 @@ describe("the reference check's precise kinds (#1926)", () => {
       "plugin",
     );
     expect(referenceKeyReach(`placeholder:${plugin}`, new Set()).reach).toBe("none");
+    // #1880 — a row of a table a render point reads is the plugin's data too.
+    expect(
+      referenceKeyReach(`pluginRow:${plugin}/chrome_variants/locale_code=de`, new Set([plugin]))
+        .reach,
+    ).toBe("plugin");
+    expect(referenceKeyReach(`pluginReaders:${plugin}/chrome_variants`, new Set()).reach).toBe(
+      "none",
+    );
     expect(referenceKeyReach("somethingNew:1", new Set()).reach).toBe("every-page");
   });
 

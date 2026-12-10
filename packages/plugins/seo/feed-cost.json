@@ -1,7 +1,7 @@
 {
   "slug": "seo",
   "version": "1.2.0",
-  "declarationsDigest": "21ae534accb4bab749b928f9539e6f8ef754bc05201d4a9130c740e9a1a67283",
+  "declarationsDigest": "00fc1b6cbd19cec587bfbb44416ad2fd68cfb72f71ab836204cbbfcc96291220",
   "handlers": [
     {
       "handler": "observe_pages (pages)",

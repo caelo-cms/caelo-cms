@@ -78,8 +78,6 @@ import {
   type ContentFeedManifest,
   contentFeedManifest,
   type PluginFeed,
-  type RenderOwnRowsManifest,
-  renderOwnRowsManifest,
   runInputTables,
 } from "./content-feed.js";
 import {
@@ -110,7 +108,6 @@ import {
 import {
   checkDeclaredSources,
   checkModuleTemplates,
-  codeListSources,
   declaredListSource,
   MODULE_TEMPLATE_LIMITS,
   type PluginDeclaredSource,
@@ -187,6 +184,7 @@ export * from "./page-data.js";
 export * from "./public-run.js";
 export * from "./public-run-tables.js";
 export * from "./public-surface.js";
+export * from "./render-own-rows.js";
 export * from "./sitemap-entries.js";
 export * from "./structured-data.js";
 export * from "./tables.js";
@@ -196,6 +194,12 @@ export * from "./visitor-auth.js";
 /** Re-exported so plugins can validate at their boundaries (CLAUDE.md
  *  §4 "Zod at every boundary") without importing zod directly — the
  *  sandbox validator allowlists only the SDK + component-kit. */
+import {
+  checkRenderOwnRows,
+  type RenderOwnRowsManifest,
+  renderOwnRowsArgs,
+  renderOwnRowsManifest,
+} from "./render-own-rows.js";
 import { type PluginUrlTables, pluginUrlTables, urlTableSlots } from "./url-tables.js";
 
 export { z };
@@ -621,6 +625,8 @@ export const listResolveArgs = z
   .object({
     variants: z.array(z.string().min(1).max(64)),
     scope: listResolveScope.optional(),
+    // #1880 — the rows `renderOwnRows.listResolve` declares, when it does.
+    ...renderOwnRowsArgs,
   })
   .strict();
 
@@ -1803,35 +1809,20 @@ const manifestBody = z
           "a draft-feed subscription needs the cms_admin read grant",
         );
     }
-    // #1843 — render own rows name the plugin's own tables and columns, and a
-    // point the plugin answers.
-    for (const [point, spec] of Object.entries(m.renderOwnRows ?? {})) {
-      const answers =
-        point === "deferrals" ? m.hasDeferrals === true : codeListSources(m.listSources).length > 0;
-      if (!answers)
-        issueAt(
-          ["renderOwnRows", point],
-          `renderOwnRows.${point} names a render point the plugin does not answer`,
-        );
-      const column = (table: string, col: string, path: (string | number)[]) => {
-        const t = own[table];
-        if (!t) issueAt(path, `renderOwnRows names "${table}", which tables does not declare`);
-        else if (col !== "id" && !(col in t))
-          issueAt(
-            path,
-            `renderOwnRows names "${table}.${col}", which tables.${table} does not declare`,
-          );
-      };
-      for (const [j, b] of (spec?.byItem ?? []).entries())
-        column(b.table, b.key, ["renderOwnRows", point, "byItem", j]);
-      for (const [j, t] of (spec?.tables ?? []).entries())
-        column(t, "id", ["renderOwnRows", point, "tables", j]);
-      for (const [j, d] of (spec?.distinct ?? []).entries()) {
-        column(d.table, d.column, ["renderOwnRows", point, "distinct", j]);
-        for (const c of Object.keys(d.where ?? {}))
-          column(d.table, c, ["renderOwnRows", point, "distinct", j, "where"]);
-      }
-    }
+    // #1843, #1880 — what a render point reads names the plugin's own
+    // tables and columns, a point the plugin answers, and core reads from
+    // the vocabulary whose reach the Stage knows.
+    checkRenderOwnRows(
+      m,
+      own,
+      issueAt,
+      Object.fromEntries(
+        Object.entries(m.tables).map(([t, d]) => [
+          t,
+          (d.indexes ?? []).map((i) => (Array.isArray(i) ? i : i.columns)),
+        ]),
+      ),
+    );
     for (const [i, b] of (m.batchOperations ?? []).entries()) {
       named(["batchOperations", i, "operation"], b.operation, "the batch operation");
       named(["batchOperations", i, "pieces", "plan"], b.pieces?.plan, "the batch's piece plan");

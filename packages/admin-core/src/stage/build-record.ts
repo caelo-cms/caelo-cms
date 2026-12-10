@@ -27,7 +27,12 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { declaredSourceChangeKeys } from "@caelo-cms/plugin-host";
+import {
+  declaredSourceChangeKeys,
+  renderReadChangeKeys,
+  renderUnseenChanges,
+  withoutRenderReadMappingOff,
+} from "@caelo-cms/plugin-host";
 import {
   beginConsumerRebuild,
   claimConsumer,
@@ -164,18 +169,23 @@ export async function drainStageChanges(
       }
       rows += batch.changes.length;
       const keys = new Set<string>();
+      const pluginChanges = batch.changes.filter((c) => c.kind === "plugin_storage");
+      // #1880 — an update of plugin table columns no render point sees names
+      // not even its table key (a translation's status reaches no page).
+      const unseen = renderUnseenChanges(pluginChanges);
       for (const change of batch.changes) {
+        if (unseen.has(change)) continue;
         const meaning = changeKeys(change);
         if ("fullBuild" in meaning) keys.add(`full:${meaning.fullBuild}`);
         else for (const k of meaning.keys) keys.add(k);
       }
       // Epic #1893 — a changed row of a plugin's declared source reaches the
       // pages that show it, by the key it holds (plugin-host stage-keys.ts).
-      for (const k of await declaredSourceChangeKeys(
-        tx,
-        batch.changes.filter((c) => c.kind === "plugin_storage"),
-      ))
-        keys.add(k);
+      for (const k of await declaredSourceChangeKeys(tx, pluginChanges)) keys.add(k);
+      // #1880 — and a changed row of a table a render point declares it
+      // reads reaches the pages that read it, by the key it holds.
+      for (const k of await renderReadChangeKeys(tx, pluginChanges)) keys.add(k);
+      withoutRenderReadMappingOff(keys);
       await noteKeys(tx, targetId, [...keys]);
       if (!(await commitChangesIfCurrent(tx, name, batch.token, { holder }))) {
         throw new Error(

@@ -207,12 +207,34 @@ A write on main journals its row and its snapshot; only the row says which colum
 
 **The full pass over the draft** ("every draft item again") is the consumer's resumable rebuild: on first sight (activation), when the plugin's digest moved (a new version, new settings), when it asked (`ctx.feed.requestFullPass()`), or when its cursor fell behind the journal's horizon. It walks main's items in kind and id order, 200 per chunk, its cursor on the consumer and its progress in `plugin_draft_feed_states` (migration 1123), at most 10 chunks per drain, so it resumes after an interruption. Changes made while it runs come after it (the rebuild moved the cursor first). A subscriber that follows chats' branches first takes in the branch changes it has not received, each on its branch, and its pass begins once it is caught up: the pass walks main only, and moving the cursor first would skip them. At its end, own rows keyed to an item that no longer exists on main are deleted, then the handler gets its final call (`final: true`).
 
-### Own rows with a render chunk
+### Own rows with a render chunk: what every render point reads
 
-A render point asks a plugin about a chunk of items: a deferrals call about the modules of a render, a list-sources call about pages. A plugin declares `renderOwnRows` per point and gets its rows with each chunk instead of reading them in its render hook:
+A render point asks a plugin about a chunk of items: the pages of a head, list-source, content-variants, share-image, structured-data or sitemap call, the pages whose addresses a URL contribution annotates, the pages of a link-resolve call, the modules of a deferrals call, a language and the lists a page batch shows for list resolve. A Stage keeps a page only while nothing it showed changed (`docs/dev/build-record.md`), so each point declares, in the manifest the Owner approves, what its answers depend on (`renderOwnRows.<point>`, #1843 and #1880). One plugin model: the host enforces the declaration for a shipped and a runtime-installed plugin alike, whatever its provenance: a call reads only the rows, columns and core data it declares. What the host cannot see is which of a call's rows the plugin uses for which page's answer; that is the plugin's promise (below).
 
 ```ts
 renderOwnRows: {
+  contributions: {
+    // The page's own row, and every row of the page's group.
+    byItem: [{ table: "page_variants", key: "page_id", group: "group_id" }],
+    // Small tables, whole.
+    tables: ["locales"],
+    // Rows of fixed keys, or of a key prefix.
+    byValue: [{ table: "settings", column: "key", equals: ["prefix_default_locale"] }],
+    // The columns that decide an answer: the point sees only these (and its
+    // key columns, id, created_at); a change of others reaches no page.
+    columns: { page_variants: ["page_id", "group_id", "locale_code", "created_at"] },
+    // What the call asks core, and which pages its input names.
+    core: [
+      { operation: "pages.list_statuses", pages: "group" },
+      { operation: "site_defaults.get" },
+    ],
+  },
+  contentVariants: {
+    byItem: [{ table: "page_variants", key: "page_id" }],
+    // The rows of the page's language (its link-resolve variant).
+    byLanguage: [{ table: "chrome_variants", column: "locale_code" }],
+    core: [{ operation: "list_types.list", pages: "site" }],
+  },
   deferrals: { byItem: [{ table: "module_guards", key: "module_id" }], tables: ["settings", "categories"] },
   listSources: {
     tables: ["categories", "settings", "tags"],
@@ -221,7 +243,44 @@ renderOwnRows: {
 },
 ```
 
-Caelo reads them once per chunk, as the plugin, on the render's branch (`packages/plugin-host/src/render-own-rows.ts`): `byItem` the rows keyed to the chunk's ids (one read per table), `tables` whole (host-paged), `distinct` the values of a column (one read each). The call carries `args.ownRows` (per table) and `args.distinct` (per `<table>.<column>`, `renderDistinctKey`). Whole tables and distinct values take at most 256 KB a call (`RENDER_OWN_ROWS_BYTES`); past that the render fails with the next step (key the rows to the chunk's items). A whole table, here and as a run input, is read only up to what it may take (host pages bounded by bytes, one row past the allowance): one far larger is refused without being read whole first. The plugin's own tables need no grant (epic #1893).
+The operation reads them from the call:
+
+```ts
+head_contributions: async (ctx, args) => {
+  const q = renderRowsQuery(ctx.adminQuery, args); // answers from args.ownRows
+  const mine = await q.list("page_variants", { anyOf: { page_id: args.pageIds } });
+  const group = await q.list("page_variants", { anyOf: { group_id: mine.map((r) => r.group_id) } });
+  …
+},
+```
+
+**What a declaration says** (`packages/plugin-sdk/src/render-own-rows.ts`):
+
+| Field | Rows | A page records |
+|---|---|---|
+| `byItem` | whose `key` column holds one of the chunk's ids; with `group`, also every row whose `group` column holds what an item's own row holds there | `pluginRow:<plugin>/<table>/<key>=<page>` and `…/<group>=<group>` |
+| `byLanguage` | whose `column` holds the page's language (`contentVariants` only: the point Caelo asks with each page's language) | `pluginRow:…/<column>=<language>` |
+| `byValue` | whose `column` equals one of `equals`, or starts with `prefix` | `pluginRow:…/<column>=<value>`, `…/<column>^<prefix>` |
+| `tables`, `distinct` | the whole table (at most 256 KB with the value reads, `RENDER_OWN_ROWS_BYTES`) | `pluginTable:<plugin>/<table>` |
+| `byKey` | rows the call finds itself, each read naming values of `column` (list resolve: the translations of the lists a batch shows; `as: "address"` for list addresses) | the table whole (`pluginTable:` and its readers): which keys a call reads depends on every page it is asked about, so a key-by-key record would differ between a build of one page and a build of every page; list addresses per list, content or plugin source the page shows |
+| `core` | `pages.list_statuses`, `pages.resolve_public_urls` (`item`, `group`), `site_defaults.get`, `list_types.list`, `page_types.list` (`site`), `lists.list`, `modules.list`, `content_instances.list`, `pages.list`, `pages.list_shared_content` (`scope`, list resolve) | each named page's face (`entry:<page>`), or the kind's catch-all key |
+
+Every page read by a key also records `pluginReaders:<plugin>/<table>`, and every page a declared point answered records the plugin's settings (`pluginTable:<plugin>/caelo_config`). A column a page reads by key leads an index of its table (the manifest check says which).
+
+**The host** (`packages/plugin-host/src/render-own-rows.ts`) reads the declared rows once per chunk, as the plugin, on the render's branch and inside whatever transaction the render runs in, shares them across the points of one render pass (`render-pass.ts`; asked for more keys than one read takes, as when a preview composes every page's address, it reads the table whole), and passes them as `args.ownRows`, `args.ownRowsCover` (what each table's rows cover) and `args.distinct` (per `<table>.<column>` and its `where`, `renderDistinctKey`; `renderRowsQuery(...).distinct` answers from it). Add `...renderOwnRowsArgs` to a strict argument schema. While the call runs, its invocation carries a gate (`render-gate.ts`): a storage read outside the declaration, a read of a visitor table, a core operation the point does not declare and a core read whose pages leave its relation are refused with the next step, so the render point fails loudly (a build stops; a Stage records a render failure, which Publish live refuses). A declared site-wide core read (`site_defaults.get`, `list_types.list`, `page_types.list`) is made once per render pass. `renderRowsQuery` refuses a read the received rows cannot answer in full, never answering with fewer rows. A sandboxed plugin receives a call as one message: when the rows keyed to the items would take more than half of it, they stay behind and `renderRowsQuery` reads them through the handle, which the gate holds to the call's keys. So read declared rows through `renderRowsQuery`, not from `args.ownRows` directly.
+
+**What the gate holds a call to** (`render-gate.ts`):
+
+- **Columns.** A point that declares `columns` for a table sees only those, the key columns it reads the table by, `id` and `created_at` (`renderVisibleColumns`): the rows that come with the call and the rows a gated read returns carry no other column, and a read that filters or orders by another is refused. So a change of only the columns a point leaves out reaches none of its pages, and the point cannot have shown them.
+- **Key spellings.** A key is named as PostgreSQL writes the column's text, give or take a uuid's case: a hyphenated uuid, an integer as a number or as `-?(0|[1-9]\d*)`, a boolean as one or as `"true"`/`"false"` (`renderKeySpellingError`). The column would match other spellings (a braced uuid, `01`, `0x10`, `yes`), but the page would record a key no change of the row names, so they are refused, in a read and in a `byValue.equals` at the manifest check.
+- **Scope.** A scoped list-resolve call reads list addresses of its scope only: `list/` of its `listIds`, `instance/` of its `contentInstanceIds`, `page/` of its `pageIds`, `source/` of the sources it carries.
+- **Other handles.** `ctx.collections`, `ctx.chatTools` and `ctx.imports` refuse every method in a declared render: what they answer is no row the declaration names, so no key of a page would follow it. Read them in a tool or a worker and keep what a page shows in a declared table.
+- **A refusal fails the call** (`RenderReadRefused`), even when the plugin catches it and answers anyway: an answer given past a refused read is one its pages' keys do not cover. The point reports it like any failed call, naming the plugin (a preview shows the page without the plugin's part and flags it; a build stops). URL annotations do the same since #1880: a preview composes without the failing plugin's annotations and names it; a page write and a build stop with the plugin named, as a path composed without them would be stored wrong.
+- **Rows are frozen.** A render pass shares the rows it read across its calls; a plugin in process cannot change what the next call is handed.
+
+**What the declaration cannot check: the plugin's promise.** The host knows which rows a call was handed and records, for each page of the call, the keys its rows were read by: the page's own row, its group's, its language's. Which of the call's rows a plugin actually uses for which page's answer it cannot see. A plugin that answers for page A from page B's row (both in the same call) would leave A's record without B's key. That attribution inside one call is the plugin's promise, made in the declaration the Owner approves (`byItem` says "each page's answer depends on the rows keyed to it and its group"), not something the gate enforces. Shipped plugins keep it; the plugin oracle (`incremental-stage-plugins.integration.test.ts`) checks that every Stage equals a build of every page.
+
+**The Stage** (`docs/dev/build-record.md`): each page's record keeps the keys of what its points read (`PluginRenderReads.page`, taken by the generator per chunk; a list source's only on a page that shows one of the plugin's sources). The drain names, for a changed row, the keys its key columns hold now (`render-read-changes.ts`): an insert or an update of no key column reaches the pages that read those keys, an update of columns no point sees reaches none (not even through the table's own key, when every point of the plugin declares its reads; a declared page-data source likewise follows only the columns it reads, so a translation's status changes no language switcher), a delete or an update of a key column reaches every page that read the table by a key. A shared list's overlays are compared from one build to the next (`list:<id>` facts), a content's local list follows its translations by list address. An import a Stage stamps (or stamps undone) names, in each table a point reads, the keys its rows hold as inserted rows do, and every reader of the table when its rows are gone (`stampedImportRenderKeys`): its release is a stamp, no row change the drain sees. A point without a declaration keeps its old access, and its plugin is opaque: a change of data it read builds every page, and the Stage names the plugin.
 
 ### Cost
 

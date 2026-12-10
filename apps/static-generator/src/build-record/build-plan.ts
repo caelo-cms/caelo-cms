@@ -56,6 +56,14 @@ export async function loadFaces(
       `)) as unknown as { page_id: string; canonical_url: string }[]
     ).map((r) => [r.page_id, r.canonical_url]),
   );
+  // #1880 — the few noindex pages, by their partial index (pages_seo_noindex_idx, migration 0027).
+  const noindex = new Set(
+    (
+      (await tx.execute(sql`
+        SELECT s.page_id::text AS page_id FROM pages_seo s WHERE s.noindex
+      `)) as unknown as { page_id: string }[]
+    ).map((r) => r.page_id),
+  );
   const faces = new Map<string, PageFace>();
   for (const [id, facts] of args.linkIndex.pageFacts) {
     const p = args.listData.pages.get(id);
@@ -82,6 +90,7 @@ export async function loadFaces(
       variant: v?.variant ?? null,
       group: v?.group ?? null,
       canonical: canonicals.get(id) ?? null,
+      noindex: noindex.has(id),
       live: args.contentStates.liveState(id),
     });
   }

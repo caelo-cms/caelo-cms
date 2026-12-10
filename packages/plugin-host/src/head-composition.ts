@@ -38,20 +38,21 @@ import {
   type SitemapContribution,
 } from "@caelo-cms/plugin-sdk";
 import { execute, joinHeldTransaction } from "@caelo-cms/query-api";
-import { PLUGIN_HEAD_POINT, pluginValueRefusedMarker } from "@caelo-cms/shared";
+import { PLUGIN_HEAD_POINT, pluginValueRefusedMarker, readKey } from "@caelo-cms/shared";
 import {
   hostInfra,
   hostSystemActorId,
   isPluginDisabled,
   loadedPlugins,
   type RenderScope,
-  renderInvocation,
   runPluginOperation,
 } from "./dispatch.js";
 import { type CheckedHeadAnswer, checkHeadAnswer, type HeadRefusal } from "./head-vocabulary.js";
 import { type PublicUrlContext, type PublicUrlPage, resolvePublicPageUrls } from "./public-urls.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
+import { runRenderCall } from "./render-own-rows.js";
 import { chunkPageIds } from "./render-points.js";
+import { PluginRenderReads } from "./render-reads.js";
 
 /**
  * Pages one contribution call is asked about. An answer grows with its
@@ -194,7 +195,34 @@ export async function collectContributions(
       for (const alt of s.alternates ?? []) targets.add(alt.pageId);
     }
   }
-  const urls = await resolveTargetUrls([...targets], opts);
+  // #1880 — a page's alternates show the other pages' addresses: the page
+  // reads each one's face and what its address was composed from (a URL
+  // contribution's reads of that page), so a change to them builds it.
+  const capture = opts.reads ? new PluginRenderReads() : undefined;
+  const urls = await resolveTargetUrls([...targets], capture ? { ...opts, reads: capture } : opts);
+  const targetReads = capture?.takePages([...targets]) ?? {};
+  if (capture) opts.reads?.absorbNotes(capture);
+  const showsAlternates = (pluginSlug: string, pageId: string, named: readonly string[]): void => {
+    const pluginId = loadedPlugins.bySlug(pluginSlug)?.pluginId;
+    if (!opts.reads || pluginId === undefined || named.length === 0) return;
+    opts.reads.page(pluginId, "contributions", pageId, named.map(readKey.entry));
+    for (const m of named)
+      for (const r of targetReads[m] ?? []) opts.reads.page(r.pluginId, r.point, pageId, r.keys);
+  };
+  for (const { pluginSlug, checked } of answers) {
+    for (const [pageId, entries] of checked.head)
+      showsAlternates(
+        pluginSlug,
+        pageId,
+        entries.flatMap((e) => (e.kind === "link" ? [e.pageId] : [])),
+      );
+    for (const [pageId, s] of checked.sitemap)
+      showsAlternates(
+        pluginSlug,
+        pageId,
+        (s.alternates ?? []).map((a) => a.pageId),
+      );
+  }
 
   const headKeys = new Map<string, Map<string, { value: string; source: string }>>();
   const langSource = new Map<string, string>();
@@ -301,13 +329,22 @@ async function askChunk(
     lang: new Map(),
     refusals: chunk.map((pageId) => ({ pageId, field: "answer", rule: "answer-too-large" })),
   });
-  const r = await runPluginOperation({
-    invocation: renderInvocation(opts),
-    pluginSlug: source.pluginSlug,
-    operationName: source.operationName,
-    args: { pageIds: chunk },
-    maxAnswerBytes: HEAD_ANSWER_MAX_BYTES,
-  });
+  // #1880 — under the point's declared reads, when it declares them.
+  const r = await runRenderCall(
+    loadedPlugins.bySlug(source.pluginSlug),
+    "contributions",
+    chunk,
+    opts,
+    (call) =>
+      runPluginOperation({
+        invocation: call.invocation,
+        pluginSlug: source.pluginSlug,
+        operationName: source.operationName,
+        args: { pageIds: chunk, ...call.args },
+        maxAnswerBytes: HEAD_ANSWER_MAX_BYTES,
+      }),
+    { callArgs: { pageIds: chunk } },
+  );
   if (!r.ok) {
     // A sandboxed answer over the cap is refused while its parts arrive.
     if (r.error.message.includes("SandboxAnswerTooLarge")) return tooLarge();

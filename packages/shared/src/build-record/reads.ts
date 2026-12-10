@@ -98,7 +98,55 @@ export const readKey = {
     kind: "page" | "group",
     value: string,
   ): ReadKey => `pluginSourceKey:${pluginId}/${source}/${kind}:${value}`,
+  /**
+   * #1880 — a code render point read the plugin's rows of `table` whose
+   * `column` holds `value` (the page, its group, its language, a fixed
+   * key): a changed row names the values its key columns hold now, so it
+   * reaches only the pages that read them.
+   */
+  pluginRow: (pluginId: string, table: string, column: string, value: string): ReadKey =>
+    `pluginRow:${pluginId}/${table}/${column}=${value}`,
+  /** #1880 — the rows of `table` whose `column` starts with `prefix` (a family of settings). */
+  pluginRowPrefix: (pluginId: string, table: string, column: string, prefix: string): ReadKey =>
+    `pluginRow:${pluginId}/${table}/${column}^${prefix}`,
+  /**
+   * #1880 — the rows of `table` whose `column` holds a list address of
+   * `unit` (`list/<id>`, `instance/<id>`, `page/<id>`, `source/<name>`):
+   * a list's translations follow the list.
+   */
+  pluginRowUnit: (pluginId: string, table: string, column: string, unit: string): ReadKey =>
+    `pluginRow:${pluginId}/${table}/${column}@${unit}`,
+  /**
+   * #1880 — the page read rows of `table` by a key: a change whose earlier
+   * key the row cannot show (a row deleted for good, a changed key column)
+   * reaches every such reader. A table read whole is `pluginTable:` (any
+   * change reaches it).
+   */
+  pluginReaders: (pluginId: string, table: string): ReadKey => `pluginReaders:${pluginId}/${table}`,
+  /**
+   * #1880 — the page shows a plugin's code list source (`{{#name}}`): the
+   * source point's reads count for the page only then.
+   */
+  listSource: (name: string): ReadKey => `listSource:${name}`,
+  /**
+   * #1880 — the page shows the local list of a content instance in a
+   * language (`instance/<id>`): a list-resolve plugin's reads of that
+   * content's translations count for it.
+   */
+  overlayUnit: (unit: string): ReadKey => `overlayUnit:${unit}`,
 } as const;
+
+/**
+ * #1880 — the unit a list address names (`list/<id>`, `instance/<id>`,
+ * `page/<id>`, `source/<name>`), or null when it is no list address. The
+ * list overlay's addresses (`docs/lists.md`): `list/<id>/item/<item>/<field>`,
+ * `instance/<id>/<field>/item/<item>/<field>`, `page/<id>/props/<prop>`,
+ * `source/<name>/item/<item>/<field>`.
+ */
+export function listAddressUnit(address: string): string | null {
+  const m = /^(list|instance|page|source)\/([^/]+)(?:\/|$)/.exec(address);
+  return m ? `${m[1]}/${m[2]}` : null;
+}
 
 /** Where a render reports what it read. Every collector method is cheap and synchronous. */
 export interface RenderReadSink {
@@ -157,6 +205,11 @@ export class RenderReads implements RenderReadSink {
     for (const k of other.#keys) this.key(k);
     for (const p of other.#sets.values()) this.pageSet(p);
     if (other.#clock) this.clock();
+  }
+
+  /** Whether the render read `key`. */
+  has(key: ReadKey): boolean {
+    return this.#keys.has(key);
   }
 
   /** The keys, sorted (the record stores them sorted, so two builds compare equal). */

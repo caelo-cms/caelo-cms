@@ -239,4 +239,14 @@ describe("BuildListOverlays (#1307)", () => {
       plugins: [{ slug: "intl", overlays: { de: { values: {}, hidden: [issue.address] } } }],
     });
   });
+
+  it("#1880: a variant token named like an object property is data in the list facts", async () => {
+    const facts = (variants: string[]) =>
+      new BuildListOverlays(recordingPlugins([]), site(2), "pass-facts").listFacts(variants);
+    const special = await facts(["__proto__", "constructor", "de"]);
+    const de = await facts(["de"]);
+    expect(Object.keys(special)).toEqual(["list:l1"]);
+    // The special tokens' overlays count: the digest differs from German alone.
+    expect(special["list:l1"]).not.toBe(de["list:l1"]);
+  });
 });

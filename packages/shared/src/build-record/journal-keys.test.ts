@@ -4,7 +4,13 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { JOURNAL_KINDS, JOURNALED_TABLES } from "../change-journal.js";
-import { changeKeys, PRECISE_KINDS, pluginTableKey, STAGE_CLASSES } from "./journal-keys.js";
+import {
+  changeKeys,
+  PRECISE_KINDS,
+  PRECISE_RENDER_READS,
+  pluginTableKey,
+  STAGE_CLASSES,
+} from "./journal-keys.js";
 
 const id = "11111111-1111-4111-8111-111111111111";
 const parent = "22222222-2222-4222-8222-222222222222";
@@ -73,6 +79,27 @@ describe("the Stage's journal classification (#1878)", () => {
           name,
           found: true,
         });
+    }
+  });
+
+  it("#1880 — names, for every render-read kind, a plugin-oracle proof of that kind", () => {
+    const oracle = readFileSync(
+      join(
+        import.meta.dir,
+        "../../../admin-core/src/__tests__/incremental-stage-plugins.integration.test.ts",
+      ),
+      "utf8",
+    );
+    for (const [kind, tests] of Object.entries(PRECISE_RENDER_READS)) {
+      expect(tests.length, kind).toBeGreaterThan(0);
+      for (const name of tests)
+        expect({
+          kind,
+          name,
+          found: new RegExp(
+            `preciseRead\\(\\s*${JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")},\\s*${JSON.stringify(kind)},`,
+          ).test(oracle),
+        }).toEqual({ kind, name, found: true });
     }
   });
 

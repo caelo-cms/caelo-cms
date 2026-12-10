@@ -27,6 +27,7 @@
  */
 
 import type { ListResolveScope } from "@caelo-cms/plugin-sdk";
+import { joinHeldTransaction } from "@caelo-cms/query-api";
 import type { ListOverlayIssue } from "@caelo-cms/shared";
 import { resolveAgentFiles, type SiteAgentFiles } from "./agent-files.js";
 import { collectBuildAssets, type PluginClientAsset } from "./client-assets.js";
@@ -51,7 +52,7 @@ import {
   type ResolvedDeferrals,
   resolveModuleDeferrals,
 } from "./deferrals.js";
-import { MAIN_RENDER, type RenderScope } from "./dispatch.js";
+import { hostInfra, hostSystemActorId, MAIN_RENDER, type RenderScope } from "./dispatch.js";
 import { type CollectedContributions, collectContributions } from "./head-composition.js";
 import {
   hasLinkResolveContributors,
@@ -60,6 +61,7 @@ import {
 } from "./link-resolve.js";
 import {
   hasListResolveContributors,
+  listResolveContributors,
   type ResolvedListOverlays,
   reportListOverlayIssues,
   resolveListOverlays,
@@ -73,7 +75,14 @@ import { pluginListSourcesRegistry } from "./list-sources.js";
 import type { DeclaredSourceUse } from "./page-data/declarations.js";
 import { pageDataUses } from "./page-data/registry.js";
 import { type PublicUrlContext, type PublicUrlPage, resolvePublicPageUrls } from "./public-urls.js";
-import type { PluginRenderReads } from "./render-reads.js";
+import {
+  type AddressKeyTemplate,
+  addressKeyTemplate,
+  type ListOverlayUnitReads,
+  listOverlayUnitReads,
+} from "./render-own-rows.js";
+import { type StampedImport, stampedImportRenderKeys } from "./render-read-changes.js";
+import type { PluginPageRead, PluginRenderReads } from "./render-reads.js";
 import { type ResolvedShareImages, resolveShareImages } from "./share-images.js";
 import {
   type CollectedSitemapEntries,
@@ -161,6 +170,32 @@ export interface BuildPluginServices {
   collectBuildAssets(): Promise<PluginClientAsset[]>;
   /** #1763 — the files for agents the build writes (`/llms.txt`), as plugins switch them. */
   resolveAgentFiles(): Promise<SiteAgentFiles>;
+  /**
+   * #1880 — what the declared render points read for each of `pageIds`
+   * (render-own-rows.ts), handed over once: the build adds the keys to the
+   * pages' records. Empty outside a Stage that records.
+   */
+  pluginPageReads(pageIds: string[]): Promise<Record<string, PluginPageRead[]>>;
+  /**
+   * #1880 — per list-resolve plugin that declares its reads, what its
+   * overlay of a content's local list or a plugin source depends on
+   * (render-own-rows.ts `listOverlayUnitReads`).
+   */
+  listOverlayUnitReads(): Promise<ListOverlayUnitReads[]>;
+  /**
+   * #1880 — what composing any page's address reads of the URL plugins'
+   * own rows, the page left out (render-own-rows.ts `AddressKeyTemplate`):
+   * a page that shows another page's public URL (structured data naming
+   * it) records them, filled in with `addressKeysFrom`. Asked once per
+   * build: every call is a transaction.
+   */
+  addressKeyTemplate(): Promise<AddressKeyTemplate>;
+  /**
+   * #1880 — what the imports this run stamped (or stamped undone) name in
+   * the tables render points declare (render-read-changes.ts
+   * `stampedImportRenderKeys`). Asked only when the run stamped one.
+   */
+  stampedImportRenderKeys(imports: StampedImport[]): Promise<string[]>;
   /** #1843 — whether any active plugin subscribes to the staged pages (else the build reads none). */
   hasFeedSubscribers(): Promise<boolean>;
   /**
@@ -238,6 +273,21 @@ function localServices(base: RenderScope, reads?: PluginRenderReads): BuildPlugi
     resolvePublicPageUrls: (pages, urlContext) => resolvePublicPageUrls(pages, urlContext, main),
     collectBuildAssets: () => collectBuildAssets(base),
     resolveAgentFiles: () => resolveAgentFiles(),
+    pluginPageReads: async (pageIds) => reads?.takePages(pageIds) ?? {},
+    addressKeyTemplate: async () => addressKeyTemplate(),
+    stampedImportRenderKeys: (imports) =>
+      joinHeldTransaction(() =>
+        hostInfra().adapter.withAdminTransaction(
+          { actorId: hostSystemActorId(), actorKind: "system", requestId: "stage-import-keys" },
+          (tx) => stampedImportRenderKeys(tx, imports),
+          { holder: "stage.import-render-keys" },
+        ),
+      ),
+    listOverlayUnitReads: async () =>
+      listResolveContributors().flatMap((lp) => {
+        const r = listOverlayUnitReads(lp);
+        return r === null ? [] : [r];
+      }),
     hasFeedSubscribers: async () => hasStageFeedSubscribers(),
     feedStageAdopt: (runId, targetId, from) => feedStageAdopt(runId, targetId, from),
     feedStageNeeds: (runId, pages, publishedPageCount) =>
@@ -311,6 +361,10 @@ export const BUILD_PLUGIN_METHODS = [
   "resolvePublicPageUrls",
   "collectBuildAssets",
   "resolveAgentFiles",
+  "pluginPageReads",
+  "listOverlayUnitReads",
+  "addressKeyTemplate",
+  "stampedImportRenderKeys",
   "hasFeedSubscribers",
   "feedStageAdopt",
   "feedStageNeeds",

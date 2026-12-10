@@ -39,7 +39,6 @@ import {
   isPluginDisabled,
   loadedPlugins,
   type RenderScope,
-  renderInvocation,
   runPluginOperation,
 } from "./dispatch.js";
 import { overlayListSources } from "./list-source-overlays.js";
@@ -53,7 +52,7 @@ import {
   pluginMediaId,
 } from "./plugin-values.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
-import { renderOwnRowsFor } from "./render-own-rows.js";
+import { type PreparedRenderCall, prepareRenderCall } from "./render-own-rows.js";
 import { assertAnswerSize, chunkPageIds } from "./render-points.js";
 
 /** pageId → source name → entries. A missing page or name means "not offered". */
@@ -283,26 +282,30 @@ export async function sourceEntriesOf(
     chunk: string[],
   ): Promise<boolean> {
     const label = `list-sources: ${source.pluginSlug}.${source.operationName}`;
-    const invocation = renderInvocation(scope);
-    // #1843 — the plugin's own rows for these pages, read once per chunk.
+    // #1843, #1880 — the plugin's declared rows for these pages, read once
+    // per chunk; the call reads nothing else.
     const plugin = loadedPlugins.bySlug(source.pluginSlug);
-    let own: Awaited<ReturnType<typeof renderOwnRowsFor>> = null;
+    let call: PreparedRenderCall | null = null;
     let ownError: string | null = null;
     try {
-      own = plugin ? await renderOwnRowsFor(plugin, "listSources", chunk, invocation) : null;
+      call = await prepareRenderCall(plugin, "listSources", chunk, scope, {
+        callArgs: { pageIds: chunk, pageUrlStyle },
+      });
     } catch (e) {
       ownError = e instanceof Error ? e.message : String(e);
     }
     const r =
-      ownError !== null
-        ? ({ ok: false, error: { kind: "OwnRowsFailed", message: ownError } } as const)
-        : await runPluginOperation({
-            invocation,
-            pluginSlug: source.pluginSlug,
-            operationName: source.operationName,
-            args: { pageIds: chunk, pageUrlStyle, ...(own ?? {}) },
-            maxAnswerBytes: LIST_SOURCE_ANSWER_MAX_BYTES,
-          });
+      ownError !== null || call === null
+        ? ({ ok: false, error: { kind: "OwnRowsFailed", message: ownError ?? "" } } as const)
+        : call.outcome(
+            await runPluginOperation({
+              invocation: call.invocation,
+              pluginSlug: source.pluginSlug,
+              operationName: source.operationName,
+              args: { pageIds: chunk, pageUrlStyle, ...call.args },
+              maxAnswerBytes: LIST_SOURCE_ANSWER_MAX_BYTES,
+            }),
+          );
     if (!r.ok) {
       const reason = `${label} failed: ${r.error.kind}: ${r.error.message}`;
       // #1087 — a preview renders this plugin's sources as not offered and

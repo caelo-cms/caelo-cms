@@ -137,6 +137,46 @@ export const PRECISE_KINDS: Readonly<Partial<Record<JournalKind, readonly string
   ],
 };
 
+/**
+ * #1880 — how a plugin's render point reads a table, as its declaration
+ * says (`renderOwnRows.<point>`): by the page (`byItem` key), by its group
+ * (`byItem` group), by its language (`byLanguage`), by fixed keys or a key
+ * prefix (`byValue`), whole (`tables`, `distinct`, and `byKey`: values the
+ * call finds itself, which depend on every page of the call, so a page
+ * records the table whole), or by list address (`byKey` with `as:
+ * "address"`, list resolve).
+ */
+export type RenderReadKind =
+  | "page"
+  | "group"
+  | "language"
+  | "value"
+  | "prefix"
+  | "table"
+  | "address";
+
+/**
+ * #1880 — the render-read kinds a Stage follows row by row, each with the
+ * plugin-oracle test that proves it (incremental-stage-plugins:
+ * `preciseRead(name, kind, …)`): its change writes a table read that way,
+ * its Stage builds exactly the pages the kind claims and equals a build of
+ * every page, and with the kind's mapping switched off the same change
+ * reaches none of them and the Stage differs (the negative control). A
+ * changed row of a table some point reads by a kind without proof builds
+ * every page and names the kind, as an unproven journal kind does
+ * ({@link PRECISE_KINDS}; plugin-host `renderReadChangeKeys` takes the
+ * proofs as an argument, so that branch is tested too).
+ */
+export const PRECISE_RENDER_READS: Readonly<Record<RenderReadKind, readonly string[]>> = {
+  page: ["a page's own row: that page only"],
+  group: ["a row joins a page group: the group's pages only"],
+  language: ["a language's own header: that language's pages"],
+  value: ["a row of a fixed key: the pages that read it"],
+  prefix: ["a row of a key prefix: the pages that read the prefix"],
+  table: ["a row of a table read whole: the pages that read the table"],
+  address: ["a content's local list entry translated into German: the pages that show the content"],
+};
+
 /** What the cause names for a kind the Stage does not follow page by page. */
 const KIND_NAMES: Readonly<Partial<Record<JournalKind, string>>> = {
   page_terms: "a page's terms",

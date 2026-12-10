@@ -27,6 +27,7 @@
  * page types) once per build, not once per batch.
  */
 
+import { createHash } from "node:crypto";
 import type {
   BuildPluginServices,
   PluginListOverlays,
@@ -39,8 +40,10 @@ import {
   type ListRenderData,
   type PluginMediaFacts,
   pageListOverlayScope,
+  readKey,
   type ScopedModule,
 } from "@caelo-cms/shared";
+import { stableJson } from "./build-record/faces.js";
 
 /** One page of a batch, as far as its overlay scope goes. */
 export interface OverlayBatchPage {
@@ -84,6 +87,8 @@ interface VariantAsk {
 }
 
 const PAGE_PROPS_RE = /^page\/([^/]+)\/props\//;
+/** The list a shared list's overlay address names (`list/<id>/…`). */
+const LIST_ADDRESS_RE = /^list\/([^/]+)\//;
 
 /** The build's per-batch `list-resolve` overlays (see the file header). */
 export class BuildListOverlays {
@@ -143,6 +148,63 @@ export class BuildListOverlays {
       overlays,
       noteIssues: (issues) => this.#note(overlays, issues),
     };
+  }
+
+  /**
+   * #1880 — the shared lists' overlays of `variants`, asked before the build
+   * plans and kept for its batches (they then ask only their own contents
+   * and pages), as one digest per list that has overlay entries: the build
+   * record's facts (`list:<id>`). A Stage compares them with the last
+   * build's, so a list whose translations, hidden entries or linked
+   * versions changed builds the pages that show it, whatever of the
+   * plugin's or core's data it came from.
+   */
+  async listFacts(variants: Iterable<string>): Promise<Record<string, string>> {
+    const listIds = [...this.#data.lists.keys()].sort();
+    for (const variant of [...new Set(variants)].sort()) {
+      if (this.#listsAsked.has(variant) || listIds.length === 0) continue;
+      const answer = await this.#plugins.resolveListOverlays(
+        [variant],
+        { listIds, contentInstanceIds: [], pageIds: [] },
+        this.#passId,
+      );
+      this.#take(variant, answer, new Set(), new Map());
+      this.#listsAsked.add(variant);
+    }
+    // Null-prototype records: a plugin slug or a variant token is data,
+    // even one named like an object property ("__proto__", "constructor").
+    const record = <V>(): Record<string, V> => Object.create(null) as Record<string, V>;
+    const perList = new Map<string, Record<string, Record<string, VariantOverlay>>>();
+    const of = (address: string, slug: string, variant: string): VariantOverlay | null => {
+      const id = LIST_ADDRESS_RE.exec(address)?.[1];
+      if (id === undefined) return null;
+      const byPlugin = perList.get(id) ?? record<Record<string, VariantOverlay>>();
+      perList.set(id, byPlugin);
+      const byVariant = byPlugin[slug] ?? record<VariantOverlay>();
+      byPlugin[slug] = byVariant;
+      const o = byVariant[variant] ?? { values: record<unknown>(), hidden: [] };
+      byVariant[variant] = o;
+      return o;
+    };
+    for (const [slug, byVariant] of this.#kept) {
+      for (const [variant, o] of byVariant) {
+        for (const [address, value] of Object.entries(o.values)) {
+          const into = of(address, slug, variant);
+          if (into) into.values[address] = value;
+        }
+        for (const address of o.hidden) of(address, slug, variant)?.hidden.push(address);
+      }
+    }
+    const out: Record<string, string> = {};
+    for (const [id, byPlugin] of perList) {
+      for (const byVariant of Object.values(byPlugin))
+        for (const o of Object.values(byVariant)) o.hidden.sort();
+      out[readKey.list(id)] = createHash("sha256")
+        .update(stableJson(byPlugin))
+        .digest("base64url")
+        .slice(0, 32);
+    }
+    return out;
   }
 
   /**

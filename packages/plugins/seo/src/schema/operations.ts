@@ -9,6 +9,8 @@
 import {
   type PluginContextTier1,
   type PluginToolSpec,
+  renderOwnRowsArgs,
+  renderRowsQuery,
   type StructuredDataArgs,
   z,
 } from "@caelo-cms/plugin-sdk";
@@ -45,9 +47,14 @@ function cmsOf(ctx: Ctx) {
   return ctx.cms;
 }
 
-/** Every stored mapping, by page type slug, as the call's branch sees it. */
-export async function readMappings(ctx: Ctx): Promise<Map<string, SchemaMapping>> {
-  const rows = await adminQueryOf(ctx).list<typeof MAPPINGS_TABLE, MappingRow>(MAPPINGS_TABLE, {
+/**
+ * Every stored mapping, by page type slug, as the call's branch sees it. A
+ * render call reads the mappings that came with it (#1880,
+ * `renderOwnRows.structuredData`), which are every mapping.
+ */
+export async function readMappings(ctx: Ctx, args?: unknown): Promise<Map<string, SchemaMapping>> {
+  const q = args === undefined ? adminQueryOf(ctx) : renderRowsQuery(adminQueryOf(ctx), args);
+  const rows = await q.list<typeof MAPPINGS_TABLE, MappingRow>(MAPPINGS_TABLE, {
     limit: MAX_MAPPINGS,
   });
   return new Map(rows.map((r) => [r.page_type, mappingOfRow(r)]));
@@ -65,13 +72,15 @@ const structuredDataArgs = z
       }),
     ),
     site: z.object({ organization: z.boolean(), name: z.string().nullable() }).strict(),
+    // #1880 — the mappings, as renderOwnRows declares them.
+    ...renderOwnRowsArgs,
   })
   .strict();
 
 /** The structured-data answer for one call. */
 export async function structuredData(ctx: Ctx, raw: unknown) {
   const args = structuredDataArgs.parse(raw) as unknown as StructuredDataArgs;
-  const mappings = await readMappings(ctx);
+  const mappings = await readMappings(ctx, raw);
   return structuredDataAnswer({ args, mappings });
 }
 
@@ -81,7 +90,7 @@ export const SITEMAP_ENTRIES_OPERATION = "sitemap_entries";
 /** The news and video sitemap entries for one call (#1761). */
 export async function sitemapEntries(ctx: Ctx, raw: unknown) {
   const args = structuredDataArgs.parse(raw) as unknown as StructuredDataArgs;
-  const mappings = await readMappings(ctx);
+  const mappings = await readMappings(ctx, raw);
   return sitemapEntriesAnswer({ args, mappings }, new Date());
 }
 

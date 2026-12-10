@@ -46,6 +46,12 @@ export interface PageFace {
   readonly group: string | null;
   /** `pages_seo.canonical_url`: part of its public URL (breadcrumb JSON-LD). */
   readonly canonical: string | null;
+  /**
+   * #1880 — `pages_seo.noindex`: a language version's hreflang names the
+   * other versions only while they are indexable (international-site's
+   * `pages.list_statuses` read, which its declaration follows by face).
+   */
+  readonly noindex: boolean;
   /** What the live record holds for it (its live date shows on other pages); null: never live. */
   readonly live: unknown;
 }
