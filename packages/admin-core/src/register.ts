@@ -670,6 +670,10 @@ import {
 } from "./ops/security/ai_providers.js";
 import { auditByRequestIdOp } from "./ops/security/audit_by_request.js";
 import {
+  getGoogleOrganisationOp,
+  recordGoogleOrganisationOp,
+} from "./ops/security/google_organisation.js";
+import {
   mcpExecuteToolOp,
   mcpGetApprovalOutcomeOp,
   mcpGetContextOp,
@@ -1237,6 +1241,10 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(setOperatorOAuthClientOp);
   registry.register(clearOperatorOAuthClientOp);
   registry.register(operatorOAuthClientForSyncOp);
+  // The organisation domain a verified IAP sign-in proved (migration 1191):
+  // the identity gate's source when the provisioner recorded none.
+  registry.register(getGoogleOrganisationOp);
+  registry.register(recordGoogleOrganisationOp);
   registry.register(mcpSendChatOp);
   registry.register(mcpAuthorizeUploadOp);
   registry.register(mcpGetVersionOp);

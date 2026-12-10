@@ -12,11 +12,12 @@ import {
   identityGateFromEnv,
   identityGateMessage,
   parseOrganisationDomains,
+  provenOrganisationDomain,
   setIdentityGateEnvForTests,
 } from "./identity-gate.js";
 
-const NO_CLIENT = { signInClientConfigured: false };
-const CLIENT = { signInClientConfigured: true };
+const NO_CLIENT = { signInClientConfigured: false, provenDomain: null };
+const CLIENT = { signInClientConfigured: true, provenDomain: null };
 
 afterEach(() => setIdentityGateEnvForTests(null));
 
@@ -60,18 +61,80 @@ describe("identityGateFromEnv", () => {
     expect(gate.check("katja@gmail.com", CLIENT)).toEqual({ ok: true });
   });
 
-  it("refuses loudly when the organisation is unknown or absent", () => {
+  it("refuses loudly when the organisation is unknown and there is no Owner, or absent", () => {
     const unknown = identityGateFromEnv({ CAELO_PROVIDER: "gcp" });
-    expect(unknown.check("anna@acme.com", NO_CLIENT)).toMatchObject({
-      ok: false,
-      code: "organisation-unknown",
-    });
+    const v = unknown.check("anna@acme.com", NO_CLIENT);
+    expect(v).toMatchObject({ ok: false, code: "organisation-unknown" });
+    // The next step is one the Owner takes in the product: never an
+    // organisation-level role or a terminal command.
+    if (v.ok) throw new Error("expected a refusal");
+    expect(identityGateMessage(v)).not.toMatch(/Organization Viewer|cms-provision|upgrade/);
+    expect(v.nextStep).toContain("/settings/google-sign-in");
     const none = identityGateFromEnv({ CAELO_PROVIDER: "gcp", CAELO_GOOGLE_ORG_DOMAIN: "none" });
     expect(none.check("anna@acme.com", NO_CLIENT)).toMatchObject({
       ok: false,
       code: "no-organisation",
     });
     expect(unknown.check("anna@acme.com", CLIENT)).toEqual({ ok: true });
+  });
+});
+
+describe("an install whose provisioner recorded no organisation (v0.12.29, #1979 review)", () => {
+  // The in-cloud jobs cannot read the organisation (that takes an
+  // organisation-level role, which Caelo never grants itself). The gate
+  // then goes by the domain a verified IAP sign-in proved
+  // (google_organisation_record, organisation-proof.ts), never by a typed
+  // address or a user row.
+  const unknown = identityGateFromEnv({ CAELO_PROVIDER: "gcp-firebase" });
+  const PROVEN = { signInClientConfigured: false, provenDomain: "acme.com" };
+
+  it("admits the proven domain without a sign-in client", () => {
+    expect(unknown.check("anna@acme.com", PROVEN)).toEqual({ ok: true });
+    expect(unknown.check("Bo@ACME.COM", PROVEN)).toEqual({ ok: true });
+  });
+
+  it("refuses another domain, naming the proven domain and the in-product step", () => {
+    const v = unknown.check("katja@gmail.com", PROVEN);
+    expect(v).toMatchObject({ ok: false, code: "outside-organisation" });
+    if (v.ok) throw new Error("expected a refusal");
+    expect(v.reason).toContain("acme.com, this project's Google organisation domain");
+    expect(identityGateMessage(v)).toContain("Next step: Set up Google sign-in first");
+    expect(identityGateMessage(v)).not.toMatch(/Organization Viewer|cms-provision/);
+  });
+
+  it("(b) never goes by a consumer or service-account domain, even if one were recorded", () => {
+    for (const provenDomain of ["gmail.com", "googlemail.com", "proj.iam.gserviceaccount.com"]) {
+      const v = unknown.check("bob@gmail.com", { signInClientConfigured: false, provenDomain });
+      expect(v).toMatchObject({ ok: false, code: "organisation-unknown" });
+    }
+    expect(provenOrganisationDomain("unknown", "gmail.com")).toBeNull();
+  });
+
+  it("goes by the provisioner's record when there is one, not the proof", () => {
+    const recorded = identityGateFromEnv({
+      CAELO_PROVIDER: "gcp",
+      CAELO_GOOGLE_ORG_DOMAIN: "acme.de",
+    });
+    expect(recorded.check("anna@acme.com", PROVEN)).toMatchObject({ ok: false });
+    expect(recorded.check("anna@acme.de", PROVEN)).toEqual({ ok: true });
+    expect(provenOrganisationDomain(["acme.de"], "acme.com")).toBeNull();
+    expect(provenOrganisationDomain("none", "acme.com")).toBeNull();
+    expect(provenOrganisationDomain("unknown", "Acme.com")).toBe("acme.com");
+    expect(provenOrganisationDomain("unknown", null)).toBeNull();
+  });
+
+  it("without a proof, refuses with the in-product steps (confirm or set up Google sign-in)", () => {
+    const v = unknown.check("anna@acme.com", NO_CLIENT);
+    expect(v).toMatchObject({ ok: false, code: "organisation-unknown" });
+    if (v.ok) throw new Error("expected a refusal");
+    expect(v.nextStep).toContain("confirms the organisation from their own Google sign-in");
+    expect(v.nextStep).toContain("/settings/google-sign-in");
+  });
+
+  it("lists who needs the client from the proven domain, with or without a client", () => {
+    const emails = ["anna@acme.com", "katja@gmail.com"];
+    expect(emailsNeedingSignInClient(unknown, emails, "acme.com")).toEqual(["katja@gmail.com"]);
+    expect(emailsNeedingSignInClient(unknown, emails, null)).toEqual(emails);
   });
 });
 
@@ -91,7 +154,7 @@ describe("helpers", () => {
       CAELO_GOOGLE_ORG_DOMAIN: "acme.com",
     });
     expect(
-      emailsNeedingSignInClient(gate, ["anna@acme.com", "katja@gmail.com", "bo@other.org"]),
+      emailsNeedingSignInClient(gate, ["anna@acme.com", "katja@gmail.com", "bo@other.org"], null),
     ).toEqual(["katja@gmail.com", "bo@other.org"]);
   });
 
