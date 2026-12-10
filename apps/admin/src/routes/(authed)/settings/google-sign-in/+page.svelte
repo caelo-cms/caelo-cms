@@ -60,7 +60,9 @@
   const preflightPassed = $derived(
     form?.action === "preflight" && form && "passed" in form && form.passed === true && !editedSinceCheck,
   );
-  const organisation = $derived(data.organisation);
+  const organisation = $derived(
+    data.availability.status === "available" ? data.availability.organisationDomains : "unknown",
+  );
   const brokenRedirects = $derived(data.redirectChecks.filter((c) => !c.ok));
 
   function submitting(action: string) {
@@ -133,40 +135,19 @@
             Signing in with Google OAuth client <code>{data.client.clientId}</code> since
             {data.client.configuredAt.slice(0, 10)}.
           {:else if organisation === "unknown"}
-            Not set up, and Caelo does not know this project's Google organisation yet — so it adds
-            no new users until you confirm the organisation from your own Google sign-in, or set
-            this up.
+            Not set up, and Caelo could not read which Google organisation this project belongs to —
+            so it adds no new users until this is set up.
           {:else if organisation === "none"}
             Not set up. This project belongs to no Google organisation, so nobody can sign in
             through Google's built-in client — set this up before adding users.
           {:else if data.outsideOrganisation.length === 0}
-            Not set up, and not needed right now: every user belongs to {organisation.join(", ")}{data.organisationProven
-              ? " (your organisation, as an Owner's Google sign-in proved it)"
-              : ""}. Set it up when you want remote MCP or a user outside your organisation.
+            Not set up, and not needed right now: every user belongs to {organisation.join(", ")}.
+            Set it up when you want remote MCP or a user outside your organisation.
           {:else}
-            Not set up. Only accounts of {organisation.join(", ")}{data.organisationProven
-              ? " (your organisation, as an Owner's Google sign-in proved it)"
-              : ""} can sign in.
+            Not set up. Only accounts of {organisation.join(", ")} can sign in.
           {/if}
         </CardDescription>
       </CardHeader>
-      {#if !data.client && organisation === "unknown" && data.availability.status === "available"}
-        <CardContent class="space-y-2">
-          <p class="text-sm text-muted-foreground">
-            Your Google account signed in through IAP's built-in sign-in, which admits only your
-            organisation's accounts. Caelo can take the organisation from that sign-in.
-          </p>
-          <form method="post" action="?/confirm_organisation" use:enhance={submitting("confirm_organisation")}>
-            <input type="hidden" name="_csrf" value={data.csrfToken} />
-            <Button type="submit" variant="outline" disabled={busy !== null} data-testid="google-sign-in-confirm-organisation">
-              {busy === "confirm_organisation" ? "Checking…" : "Use my Google sign-in's organisation"}
-            </Button>
-          </form>
-          {#if form?.action === "confirm_organisation" && form && "error" in form}
-            <p class="text-sm text-destructive" data-testid="google-sign-in-confirm-organisation-error">{form.error}</p>
-          {/if}
-        </CardContent>
-      {/if}
       {#if data.client && brokenRedirects.length > 0}
         <CardContent>
           <Alert variant="destructive" data-testid="google-sign-in-redirect-broken">

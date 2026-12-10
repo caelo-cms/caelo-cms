@@ -267,7 +267,7 @@ export const SIGN_IN_PICKUP_TIMEOUT_MS = 75_000;
 const POLL_INTERVAL_MS = 5_000;
 
 /** The `client_id` IAP sends a signed-out visitor to Google with, or why there is none. */
-export async function signInClientOf(
+async function signInClientOf(
   deps: SelfCheckDeps,
   adminUrl: string,
 ): Promise<{ ok: true; clientId: string } | { ok: false; error: string }> {

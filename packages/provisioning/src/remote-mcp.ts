@@ -100,13 +100,10 @@ function lines(stdout: string): string[] {
 /**
  * #914 — the project's Google organisation domain (the organisation's
  * `displayName`, which Cloud Resource Manager sets to its primary domain),
- * or `none` when the project sits in no organisation. `organizations
- * describe` needs `resourcemanager.organizations.get` on the organisation:
- * an operator who administers it often has that, while the install's own
- * accounts (the install and converge jobs run as the provisioner) never do,
- * because Caelo grants itself no organisation-level role. Without it the
- * admin goes by the domain an Owner's verified IAP sign-in proved (admin-core
- * security/organisation-proof.ts), so a failure here is no step for anyone.
+ * or `none` when the project sits in no organisation. Read as the
+ * operator's identity: `organizations describe` needs
+ * `resourcemanager.organizations.get` on the organisation, which project
+ * Owners often have and the admin's service account never does.
  */
 export async function resolveGoogleOrgDomain(
   projectId: string,
@@ -126,20 +123,10 @@ export async function resolveGoogleOrgDomain(
   if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) {
     return {
       ok: false,
-      error: `read organization ${org.id}: ${describe.stderr.trim() || `unexpected name "${domain}"`}`,
+      error: `read organization ${org.id}: ${describe.stderr.trim() || `unexpected name "${domain}"`} (needs the Organization Viewer role)`,
     };
   }
   return { ok: true, domain };
-}
-
-/**
- * What an update or install says when the organisation could not be read
- * (`error`, from {@link resolveGoogleOrgDomain}): information, not a step.
- * Reading it takes an organisation-level role, which Caelo never grants
- * itself, and the admin needs none of it (admin-core identity-gate.ts).
- */
-export function orgDomainNotReadNote(error: string): string {
-  return `This project's Google organisation was not read (${error}); that takes an organisation-level role, which Caelo does not grant itself. Nothing to do here: the admin keeps the organisation it has on record, and otherwise takes it from the Owner's verified Google sign-in (at setup, or when an Owner confirms it under Settings → Google sign-in). Settings → Google sign-in also admits anyone else.`;
 }
 
 /** `CAELO_GOOGLE_ORG_DOMAIN` value for a project outside any organisation (admin-core identity-gate.ts). */
@@ -152,8 +139,8 @@ export const NO_GOOGLE_ORGANISATION = "none";
  *
  * The organisation domain (#914) is best-effort: when it cannot be read,
  * `orgDomainError` says why and the identity carries none, so the admin's
- * var keeps its value. An admin without one goes by the domain an Owner's
- * verified sign-in proved ({@link orgDomainNotReadNote}).
+ * var keeps its value — the admin then reports the organisation as unknown
+ * and refuses user creation loudly until the Owner sets up Google sign-in.
  */
 export async function resolveRemoteMcpIdentity(
   target: RemoteMcpTarget,
@@ -323,9 +310,9 @@ export async function findRemoteMcpTarget(
  *
  * {@link resolveRemoteMcpIdentity}, except for the organisation domain when
  * it cannot be read: then the admin's live `CAELO_GOOGLE_ORG_DOMAIN` is
- * carried over (an earlier run by an account that could read the
- * organisation set it). The stack would otherwise remove it, where a gcloud
- * roll leaves it as it is. `orgDomainError` still says why it was not read.
+ * carried over (an earlier run as an account with the Organization Viewer
+ * role set it). The stack would otherwise remove it, where a gcloud roll
+ * leaves it as it is. `orgDomainError` still says why it was not read.
  */
 export async function resolveStackRemoteMcpIdentity(
   target: RemoteMcpTarget,

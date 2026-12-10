@@ -410,8 +410,6 @@ export {
   GOOGLE_SIGN_IN_SETTINGS_PATH,
   googleIapGate,
   type IdentityGate,
-  isConsumerEmailDomain,
-  provenOrganisationDomain,
   setIdentityGateEnvForTests,
 } from "./security/identity-gate.js";
 export type { OperatorAccessTrigger } from "./security/operator-access/gcp-job-trigger.js";
@@ -422,13 +420,6 @@ export {
   refusedMembersMessage,
   type SyncRunReport,
 } from "./security/operator-access/run-report.js";
-export {
-  type OrganisationProof,
-  type OrganisationProofDeps,
-  projectNumberOfAudience,
-  proveOrganisation,
-  proveOrganisationFromRequest,
-} from "./security/organisation-proof.js";
 export {
   ensureOwnerBootstrapToken,
   type OwnerBootstrapDeps,

@@ -215,7 +215,6 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   mcp_transport_sessions: SECURITY,
   mcp_unbound_work_sessions: SECURITY,
   operator_oauth_client: SECURITY,
-  google_organisation_record: SECURITY,
   credential_handoffs:
     "one-time credentials an approval left; delivered as the `credentials` topic",
   user_preferences: "one person's editor preferences, read only by that person's own requests",

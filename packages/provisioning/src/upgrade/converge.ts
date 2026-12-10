@@ -54,11 +54,7 @@ import type { InstallMetadata } from "../install-state.js";
 import { ensureMcpIapAccess, type IapResource } from "../mcp-iap.js";
 import { ensureOperatorAccessSync, resolveOperatorAccessTarget } from "../operator-access.js";
 import { revokePublicRoleMemberships } from "../public-role-isolation.js";
-import {
-  ensureRemoteMcpEdge,
-  orgDomainNotReadNote,
-  resolveRemoteMcpIdentity,
-} from "../remote-mcp.js";
+import { ensureRemoteMcpEdge, resolveRemoteMcpIdentity } from "../remote-mcp.js";
 import {
   REPORTING_JOB_CATALOG,
   type ReportingJobKindEntry,
@@ -655,9 +651,12 @@ export function startConverge(
         `Google sign-in and remote MCP can be set up under Settings → Google sign-in (${resolved.identity.mcpPublicUrl})`,
       );
       if (resolved.orgDomainError) {
-        // #914 — the converge job (the provisioner) never can read it, and
-        // the admin needs no step for it: an info line, not a warning.
-        r.info(orgDomainNotReadNote(resolved.orgDomainError));
+        // #914 — the admin then refuses new users until Google sign-in is
+        // set up (it cannot tell who IAP's built-in sign-in admits). Not a
+        // converge failure: the Owner's sign-in setup resolves it.
+        r.warn(
+          `Could not read this project's Google organisation (${resolved.orgDomainError}). Until Google sign-in is set up under Settings → Google sign-in, the admin refuses to add users; or re-run upgrade as an account with the Organization Viewer role.`,
+        );
       }
       return remoteMcpIdentityEnv(resolved.identity);
     }
