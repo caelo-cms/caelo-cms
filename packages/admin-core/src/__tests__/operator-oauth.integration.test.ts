@@ -487,6 +487,10 @@ describe("user creation asks the identity gate first (#914)", () => {
     });
     expect(recorded.ok && recorded.value).toEqual({ recorded: true });
     try {
+      const read = await execute(registry, adapter, OWNER, "google_organisation.get", {});
+      expect(read.ok && (read.value as { record: { domain: string } | null }).record?.domain).toBe(
+        "acme.com",
+      );
       expect((await create(OWNER, inOrg())).ok).toBe(true);
       const outside = gmail();
       for (const r of [await create(OWNER, outside), await propose(outside)]) {
