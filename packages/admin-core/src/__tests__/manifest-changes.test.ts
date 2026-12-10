@@ -24,6 +24,71 @@ describe("#1420 — what a plugin release changes", () => {
     ]);
   });
 
+  it("#1880 — shows what a render point reads, one line per read, so a new read is an added line", () => {
+    const before = {
+      renderOwnRows: {
+        contributions: {
+          byItem: [{ table: "page_variants", key: "page_id", group: "group_id" }],
+          tables: ["locales"],
+        },
+      },
+    };
+    const after = {
+      renderOwnRows: {
+        contributions: {
+          byItem: [{ table: "page_variants", key: "page_id", group: "group_id" }],
+          tables: ["locales"],
+          core: [{ operation: "pages.list_statuses", pages: "group" }],
+        },
+        contentVariants: { byLanguage: [{ table: "chrome_variants", column: "locale_code" }] },
+      },
+    };
+    expect(describeManifestChanges(before, after)).toEqual([
+      {
+        area: "What each page it helps render reads: its own data and the site's",
+        added: [
+          "Content variants: its chrome_variants rows of the page's language (locale_code)",
+          "Content variants: reads nothing it does not declare here",
+          "Page head and sitemap: site data through pages.list_statuses of the pages of the page's group",
+        ],
+        removed: [],
+        changed: [],
+      },
+    ]);
+    // A read taken away is a removed line.
+    expect(describeManifestChanges(after, before)[0]?.removed).toHaveLength(3);
+  });
+
+  it("#1880 — an empty declaration is shown too: dropping it lifts the point's gate", () => {
+    const gated = { renderOwnRows: { structuredData: {} } };
+    expect(describeManifestChanges(gated, {})).toEqual([
+      {
+        area: "What each page it helps render reads: its own data and the site's",
+        added: [],
+        removed: ["Structured data of your pages: reads nothing it does not declare here"],
+        changed: [],
+      },
+    ]);
+  });
+
+  it("#1880 — a distinct read whose predicate goes reads more, and shows as a changed read", () => {
+    const filtered = {
+      renderOwnRows: {
+        listSources: {
+          distinct: [{ table: "tags", column: "category", where: { visible: true } }],
+        },
+      },
+    };
+    const unfiltered = {
+      renderOwnRows: { listSources: { distinct: [{ table: "tags", column: "category" }] } },
+    };
+    const [change] = describeManifestChanges(filtered, unfiltered);
+    expect(change?.added).toEqual([expect.stringMatching(/tags\.category in use$/)]);
+    expect(change?.removed).toEqual([
+      expect.stringMatching(/tags\.category in use where visible = true$/),
+    ]);
+  });
+
   it("compares maps by key and treats a field that appears as added entries", () => {
     expect(describeManifestChanges({}, { mails: { notify: { description: "x" } } })).toEqual([
       { area: "Mails it sends, and to whom", added: ["notify"], removed: [], changed: [] },

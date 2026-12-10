@@ -325,7 +325,9 @@ export async function planStage(args: {
 
   // A plugin whose page output asked core for data shows what that data
   // is on every page it answered for: a change to it builds every page, and
-  // an operation of unknown reach counts as reading everything (#1880).
+  // an operation of unknown reach counts as reading everything. A render
+  // point that declares its reads (#1880) notes none of this: its pages
+  // record what they read, key by key.
   const allKeys = new Set([...keysOf.values()].flatMap((k) => [...k]));
   if (allKeys.size > 0) {
     const hits = Object.values(base.pluginReads)
@@ -346,7 +348,7 @@ export async function planStage(args: {
         cause: [...bySlug]
           .map(
             ([slug, ops]) =>
-              `the ${slug} plugin's page output reads site data that changed (through ${ops.join(", ")}), and it does not yet say which pages that data reaches (#1880)`,
+              `the ${slug} plugin's page output reads site data that changed (through ${ops.join(", ")}), and a render point of it does not declare what it reads (renderOwnRows), so a Stage cannot tell which pages that data reaches`,
           )
           .join("; "),
       };
@@ -532,7 +534,7 @@ function publicTableReads(base: PlanBase): string | null {
     )
     .sort();
   if (hits.length === 0) return null;
-  return `${hits.join("; ")}, which visitors write and the change journal does not see, so a Stage cannot tell which pages it changed (#1880)`;
+  return `${hits.join("; ")}, which visitors write and the change journal does not see, so a Stage cannot tell which pages it changed`;
 }
 
 /** Tables a plugin's settings live in: every render point reads them (`ctx.config`). */
@@ -558,5 +560,5 @@ function pluginTableHit(key: ReadKey, base: PlanBase): string | null {
   ) {
     return null;
   }
-  return `the ${reads.slug} plugin changed data its page output reads (${table}), and it does not yet say which pages that data reaches (#1880)`;
+  return `the ${reads.slug} plugin changed data its page output reads (${table}), and a render point of it does not declare what it reads (renderOwnRows), so a Stage cannot tell which pages that data reaches`;
 }

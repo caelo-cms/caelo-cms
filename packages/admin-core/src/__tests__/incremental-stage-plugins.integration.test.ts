@@ -12,6 +12,12 @@
  * A plugin's declared page data (epic #1893) is followed row by row: a
  * changed row reaches the pages that show it, by its key. The test logs
  * each plan, so its reach on a two-language site is visible.
+ *
+ * #1880 — each render-read kind's proof (`preciseRead`, named in
+ * `PRECISE_RENDER_READS`) changes a table read that way, builds exactly the
+ * pages the kind claims, and is checked against a negative control: with the
+ * kind's mapping switched off the same change reaches no page and the Stage
+ * no longer equals a build of every page.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -21,13 +27,22 @@ import authPlugin from "@caelo-cms/plugin-auth";
 import commentsPlugin from "@caelo-cms/plugin-comments";
 import consentPlugin from "@caelo-cms/plugin-consent-manager";
 import formsPlugin from "@caelo-cms/plugin-forms";
-import { bootstrap, resetPluginHost, runPluginOperation } from "@caelo-cms/plugin-host";
+import {
+  bootstrap,
+  loadedPlugins,
+  renderReadKindsByTable,
+  resetPluginHost,
+  runPluginOperation,
+  setRenderReadMappingOffForTest,
+  setUnseenColumnsOffForTest,
+} from "@caelo-cms/plugin-host";
 import intlPlugin from "@caelo-cms/plugin-international-site";
 import newsletterPlugin from "@caelo-cms/plugin-newsletter";
 import ratingsPlugin from "@caelo-cms/plugin-ratings";
 import seoPlugin from "@caelo-cms/plugin-seo";
 import siteAssistantPlugin from "@caelo-cms/plugin-site-assistant";
 import siteSearchPlugin from "@caelo-cms/plugin-site-search";
+import { pluginTableKey, type RenderReadKind, readKey } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { runDataImport } from "../data-imports/run.js";
 import { getMediaStorage } from "../media/storage.js";
@@ -38,6 +53,11 @@ import {
   OracleSite,
   type OracleStagePlan,
 } from "./fixtures/incremental-oracle.js";
+import {
+  RENDER_PROBE_SLUG,
+  RENDER_PROBE_SOURCE,
+  renderProbePlugin,
+} from "./fixtures/render-probe-plugin.js";
 
 const PFX = `t1881p-${Date.now().toString(36)}`;
 const PLUGINS = [
@@ -51,7 +71,14 @@ const PLUGINS = [
   seoPlugin,
   siteSearchPlugin,
   siteAssistantPlugin,
+  renderProbePlugin,
 ] as const;
+
+/** #1880 — the probe's pages (three show its source, one does not) and its groups. */
+const probe = { pages: [] as string[], quiet: "", group: "", otherGroup: "", joined: "" };
+/** #1880 — the German header's two candidate modules, and the content with a local list. */
+const chrome = { a: "", b: "" };
+const local = { instance: "", item: "" };
 
 let site: OracleSite;
 
@@ -224,6 +251,7 @@ beforeAll(async () => {
     ORACLE_HUMAN,
   );
   await site.run("plugin_config.execute_proposal", { proposalId: proposed.proposalId });
+  await seedRenderProbe();
   site.ids.popular = await site.sql(async (tx) => {
     // Live before the record began, like every page of the site.
     await tx`UPDATE pages SET first_published_at = now() - interval '2 days'
@@ -242,7 +270,119 @@ beforeAll(async () => {
   });
 }, 300_000);
 
+/** The plugin id of `slug`. */
+function pluginIdOf(slug: string): string {
+  return loadedPlugins.bySlug(slug)?.pluginId as string;
+}
+
+/** Write rows of a plugin's tables as the plugin (row security), on main. */
+async function asPlugin<T>(slug: string, fn: (tx: SQL) => Promise<T>): Promise<T> {
+  return site.sql(async (tx) => {
+    await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${pluginIdOf(slug)}', true)`);
+    return fn(tx);
+  });
+}
+
+/**
+ * #1880 — the probe's pages and rows (fixtures/render-probe-plugin.ts), the
+ * German header's two modules and a content with a local list on the about
+ * page and its German version.
+ */
+async function seedRenderProbe(): Promise<void> {
+  for (const n of [1, 2, 3]) {
+    const pageId = await site.page(`probe${n}`);
+    await site.run("pages.build_page", {
+      page: { pageId },
+      modules: [
+        {
+          blockName: "content",
+          displayName: `${PFX} probe ${n}`,
+          description: "What the render probe read for the page.",
+          kind: "content",
+          html: `<ul>{{#${RENDER_PROBE_SOURCE}}}<li>{{text}}</li>{{/${RENDER_PROBE_SOURCE}}}</ul>`,
+          fields: [],
+          content: { source: "inline", values: {} },
+        },
+      ],
+    });
+    probe.pages.push(pageId);
+  }
+  probe.quiet = await site.page("probe-quiet");
+  await site.body(probe.quiet, "No probe here", null);
+  probe.group = crypto.randomUUID();
+  probe.otherGroup = crypto.randomUUID();
+  const [p1, p2, p3] = probe.pages as [string, string, string];
+  await asPlugin(RENDER_PROBE_SLUG, async (tx) => {
+    await tx`UPDATE pages SET first_published_at = now() - interval '2 days'
+             WHERE id IN (${p1}::uuid, ${p2}::uuid, ${p3}::uuid, ${probe.quiet}::uuid)`;
+    for (const [pageId, code] of [
+      [p1, "a"],
+      [p2, "b"],
+      [p3, "a"],
+      [probe.quiet, "b"],
+    ] as const)
+      await tx`INSERT INTO plugin_render_probe.mine (page_id, text, label_code)
+               VALUES (${pageId}::uuid, ${`own ${pageId.slice(0, 4)}`}, ${code})`;
+    for (const [pageId, group] of [
+      [p1, probe.group],
+      [p2, probe.group],
+      [p3, probe.otherGroup],
+    ] as const)
+      await tx`INSERT INTO plugin_render_probe.grouped (page_id, group_id, text)
+               VALUES (${pageId}::uuid, ${group}::uuid, ${`member ${pageId.slice(0, 4)}`})`;
+    await tx`INSERT INTO plugin_render_probe.labels (code, text) VALUES ('a', 'Label A'), ('b', 'Label B')`;
+    await tx`INSERT INTO plugin_render_probe.fixed (key, text) VALUES ('banner', 'Banner'), ('other', 'Not read')`;
+    await tx`INSERT INTO plugin_render_probe.prefixed (key, text) VALUES ('tip:1', 'Tip one'), ('note:1', 'Not a tip')`;
+    await tx`INSERT INTO plugin_render_probe.whole (text) VALUES ('Every page')`;
+  });
+  for (const [k, text] of [
+    ["a", "Kopf A"],
+    ["b", "Kopf B"],
+  ] as const) {
+    const { moduleId } = await site.run<{ moduleId: string }>("modules.create", {
+      slug: `${PFX}-kopf-${k}`,
+      displayName: `${PFX} Kopf ${k}`,
+      description: "A German header.",
+      kind: "chrome",
+      html: `<p class="kopf">${text}</p>`,
+      fields: [],
+    });
+    chrome[k] = moduleId;
+  }
+  // A content whose local list both language versions of the about page show.
+  local.item = crypto.randomUUID();
+  const fields = JSON.stringify([
+    { name: "links", kind: "list", listType: "links", bind: "local", label: "Links" },
+  ]);
+  const values = JSON.stringify({
+    links: [
+      {
+        id: local.item,
+        node: "link",
+        // A page with a German version: the entry shows in German until hidden.
+        values: { label: "Local entry", link: { href: `caelo:page/${site.ids.about}` } },
+      },
+    ],
+  });
+  local.instance = await site.sql(async (tx) => {
+    const [mod] = (await tx`
+      INSERT INTO modules (slug, display_name, type, html, fields)
+      VALUES (${`${PFX}-local`}, ${`${PFX} local`}, ${`${PFX}-local`},
+              '<ul class="local">{{#links}}<li>{{label}}</li>{{/links}}</ul>', (${fields}::text)::jsonb)
+      RETURNING id::text AS id`) as { id: string }[];
+    const [ci] = (await tx`
+      INSERT INTO content_instances (module_id, "values")
+      VALUES (${mod?.id}::uuid, (${values}::text)::jsonb)
+      RETURNING id::text AS id`) as { id: string }[];
+    for (const pageId of [site.ids.about, site.ids.ueber])
+      await tx`INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
+               VALUES (${pageId}::uuid, 'content', 5, ${mod?.id}::uuid, ${ci?.id}::uuid, 'synced')`;
+    return ci?.id as string;
+  });
+}
+
 afterAll(async () => {
+  setRenderReadMappingOffForTest(null);
   resetPluginHost();
   await site.close();
   await dropPluginSchemas();
@@ -264,6 +404,101 @@ async function unsampled(mutate: () => Promise<unknown>): Promise<OracleStagePla
   } finally {
     delete process.env.CAELO_STAGE_SAMPLE_PAGES;
   }
+}
+
+/** The plugin tables written since `mark`, by physical name. */
+async function writtenTables(mark: string): Promise<string[]> {
+  const rows = (await site.sql(
+    (tx) => tx`
+      SELECT DISTINCT table_name FROM entity_changes
+      WHERE created_at > ${mark}::timestamptz AND chat_branch_id IS NULL
+        AND kind = 'plugin_storage'
+      ORDER BY 1`,
+  )) as { table_name: string }[];
+  return rows.map((r) => r.table_name);
+}
+
+/** One render-read kind's proof (see {@link preciseRead}). */
+interface Proof {
+  /** The plugin tables the change writes (`plugin_<slug>.<table>`), each read the proven way. */
+  readonly tables: readonly string[];
+  /** The change; each round changes what the pages show again. */
+  readonly mutate: (round: 1 | 2 | 3) => Promise<unknown>;
+  /** The pages the kind claims the change reaches, read before it. */
+  readonly reach: () => Promise<string[]>;
+}
+
+/**
+ * #1880 — a render-read kind's proof (`PRECISE_RENDER_READS` names it):
+ *
+ * 1. the change writes exactly `tables`, each read the proven way;
+ * 2. its Stage builds exactly the pages the kind claims (`reach`), with no
+ *    sample, and equals a build of every page;
+ * 3. the negative control: the same kind of change again, with the kind's
+ *    mapping switched off (`setRenderReadMappingOffForTest`), builds none of
+ *    those pages and no longer equals a build of every page. So the proof
+ *    reaches its pages by this kind and no other.
+ *
+ * A third change, with the mapping back, builds the same pages again and so
+ * puts the site and its record right (the next proof's Stage is compared
+ * with a build of every page).
+ */
+function preciseRead(name: string, kind: RenderReadKind, proof: Proof, timeout = 600_000): void {
+  it(
+    name,
+    async () => {
+      const kinds = renderReadKindsByTable();
+      for (const t of proof.tables)
+        expect({ t, read: kinds.get(t)?.includes(kind) }).toEqual({ t, read: true });
+      const reach = (await proof.reach()).sort();
+      expect(reach.length).toBeGreaterThan(0);
+      process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+      try {
+        const mark = await site.journalMark();
+        await proof.mutate(1);
+        expect(await writtenTables(mark)).toEqual([...proof.tables].sort());
+        const staged = await site.stage();
+        console.log(`[t1881p] ${kind}: ${JSON.stringify(staged.plan)}`);
+        expect(staged.plan.kind).toBe("incremental");
+        expect(await site.builtPages(staged.runId)).toEqual(reach);
+        await site.expectOracleEquals(staged);
+        setRenderReadMappingOffForTest(kind);
+        try {
+          await proof.mutate(2);
+          const blind = await site.stage();
+          const built = await site.builtPages(blind.runId);
+          expect({ kind, reached: reach.filter((p) => built.includes(p)) }).toEqual({
+            kind,
+            reached: [],
+          });
+          expect({ kind, differs: await site.oracleDiffers(blind) }).toEqual({
+            kind,
+            differs: true,
+          });
+        } finally {
+          setRenderReadMappingOffForTest(null);
+        }
+        await proof.mutate(3);
+        const healed = await site.stage();
+        expect(await site.builtPages(healed.runId)).toEqual(reach);
+      } finally {
+        delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+      }
+    },
+    timeout,
+  );
+}
+
+/** Run a plugin operation as the Owner panel would; throws on refusal. */
+async function plugin(slug: string, operationName: string, args: unknown): Promise<unknown> {
+  const r = await runPluginOperation({
+    invocation: { origin: "system", actorId: ORACLE_SYS.actorId },
+    pluginSlug: slug,
+    operationName,
+    args,
+  });
+  if (!r.ok) throw new Error(`${slug}.${operationName}: ${r.error.message}`);
+  return r.value;
 }
 
 /** Stage after `mutate` and compare the Stage with the oracle; returns the plan. */
@@ -307,6 +542,214 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
     // The kept story's image is part of the build (the oracle also
     // compared the file lists).
     expect(existsSync(join(site.root, "output/staging/current", image as string))).toBe(true);
+  }, 300_000);
+
+  // #1880 — one proof per render-read kind (PRECISE_RENDER_READS), each on
+  // a table read that way, each with its negative control.
+  const PROBE = "plugin_render_probe";
+  const INTL = "plugin_international_site";
+  const probed = (sqlText: (tx: SQL) => Promise<unknown>) => asPlugin(RENDER_PROBE_SLUG, sqlText);
+
+  preciseRead("a page's own row: that page only", "page", {
+    tables: [`${PROBE}.mine`],
+    mutate: (round) =>
+      probed(
+        (tx) => tx`UPDATE plugin_render_probe.mine SET text = ${`own, edit ${round}`}
+                   WHERE page_id = ${probe.pages[0]}::uuid`,
+      ),
+    reach: async () => {
+      const key = readKey.pluginRow(
+        pluginIdOf(RENDER_PROBE_SLUG),
+        "mine",
+        "page_id",
+        probe.pages[0] as string,
+      );
+      expect(await site.recording(key)).toEqual([probe.pages[0]]);
+      return [probe.pages[0] as string];
+    },
+  });
+
+  preciseRead("a row joins a page group: the group's pages only", "group", {
+    tables: [`${PROBE}.grouped`],
+    // A row of a page no page shows: only its group reaches pages.
+    mutate: (round) =>
+      probed((tx) =>
+        round === 1
+          ? tx`INSERT INTO plugin_render_probe.grouped (page_id, group_id, text)
+               VALUES (gen_random_uuid(), ${probe.group}::uuid, 'joined')`
+          : tx`UPDATE plugin_render_probe.grouped SET text = ${`joined, edit ${round}`}
+               WHERE text LIKE 'joined%'`,
+      ),
+    reach: async () => {
+      const group = [probe.pages[0], probe.pages[1]].sort() as string[];
+      const key = readKey.pluginRow(
+        pluginIdOf(RENDER_PROBE_SLUG),
+        "grouped",
+        "group_id",
+        probe.group,
+      );
+      expect(await site.recording(key)).toEqual(group);
+      return group;
+    },
+  });
+
+  const showsProbe = async (key: string) => {
+    expect(await site.recording(key)).toEqual([...probe.pages].sort());
+    return [...probe.pages].sort();
+  };
+  preciseRead("a row of a fixed key: the pages that read it", "value", {
+    tables: [`${PROBE}.fixed`],
+    mutate: (round) =>
+      probed(
+        (tx) =>
+          tx`UPDATE plugin_render_probe.fixed SET text = ${`Banner, edit ${round}`} WHERE key = 'banner'`,
+      ),
+    reach: () =>
+      showsProbe(readKey.pluginRow(pluginIdOf(RENDER_PROBE_SLUG), "fixed", "key", "banner")),
+  });
+
+  preciseRead("a row of a key prefix: the pages that read the prefix", "prefix", {
+    tables: [`${PROBE}.prefixed`],
+    mutate: (round) =>
+      probed(
+        (tx) =>
+          tx`UPDATE plugin_render_probe.prefixed SET text = ${`Tip one, edit ${round}`} WHERE key = 'tip:1'`,
+      ),
+    reach: () =>
+      showsProbe(readKey.pluginRowPrefix(pluginIdOf(RENDER_PROBE_SLUG), "prefixed", "key", "tip:")),
+  });
+
+  preciseRead("a row of a table read whole: the pages that read the table", "table", {
+    tables: [`${PROBE}.whole`],
+    mutate: (round) =>
+      probed(
+        (tx) => tx`UPDATE plugin_render_probe.whole SET text = ${`Every page, edit ${round}`}`,
+      ),
+    reach: () => showsProbe(pluginTableKey(pluginIdOf(RENDER_PROBE_SLUG), "whole")),
+  });
+
+  preciseRead("a language's own header: that language's pages", "language", {
+    tables: [`${INTL}.chrome_variants`],
+    mutate: (round) =>
+      plugin("international-site", "set_chrome_variants", {
+        variants: [
+          {
+            targetKey: `layout:${site.layoutId}:header:0`,
+            localeCode: "de",
+            moduleId: round === 2 ? chrome.b : chrome.a,
+          },
+        ],
+      }),
+    reach: async () => {
+      // Every page of the language, and only those: the German version.
+      const key = readKey.pluginRow(
+        pluginIdOf("international-site"),
+        "chrome_variants",
+        "locale_code",
+        "de",
+      );
+      expect(await site.recording(key)).toEqual([site.ids.ueber]);
+      return [site.ids.ueber as string];
+    },
+  });
+
+  preciseRead(
+    "a content's local list entry translated into German: the pages that show the content",
+    "address",
+    {
+      tables: [`${INTL}.list_value_translations`],
+      mutate: (round) =>
+        asPlugin("international-site", (tx) =>
+          round === 1
+            ? tx`INSERT INTO plugin_international_site.list_value_translations
+                   (locale_code, address, target, value, source_hash, status)
+                 VALUES ('de', ${`instance/${local.instance}/links/item/${local.item}/label`},
+                         ${`instance:${local.instance}`}, 'Lokaler Eintrag', '', 'translated')`
+            : tx`UPDATE plugin_international_site.list_value_translations SET value = ${`Eintrag ${round}`}
+                 WHERE address = ${`instance/${local.instance}/links/item/${local.item}/label`}`,
+        ),
+      reach: async () => {
+        // The German version: the default language asks no overlay.
+        const pages = [site.ids.ueber as string];
+        const key = readKey.pluginRowUnit(
+          pluginIdOf("international-site"),
+          "list_value_translations",
+          "address",
+          `instance/${local.instance}`,
+        );
+        expect(await site.recording(key)).toEqual(pages);
+        return pages;
+      },
+    },
+  );
+
+  it("a column no point reads: no page is built, and no point sees it", async () => {
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+    try {
+      const mark = await site.journalMark();
+      await asPlugin(
+        RENDER_PROBE_SLUG,
+        (tx) =>
+          tx`UPDATE plugin_render_probe.mine SET secret = 'changed' WHERE page_id = ${probe.pages[0]}::uuid`,
+      );
+      expect(await writtenTables(mark)).toEqual(["plugin_render_probe.mine"]);
+      const staged = await site.stage();
+      expect(staged.plan).toMatchObject({ kind: "incremental", rendered: 0 });
+      await site.expectOracleEquals(staged);
+    } finally {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    }
+    const html = readFileSync(
+      join(site.root, "output/staging/current", `${PFX}-probe1`, "index.html"),
+      "utf8",
+    );
+    expect(html).toContain("columns: created_at,id,label_code,page_id,text");
+    expect(html).not.toContain("secret");
+  }, 300_000);
+
+  // Review of #1880 — a translation's status (or fingerprint) is no column
+  // a render point sees nor one the language switcher reads: the draft
+  // feed marking a version needs_update (draft-feed.ts) builds no page.
+  // The about page and its German version show the switcher, so each
+  // records the other's address, which reads page_variants by group and
+  // is recorded as the whole table (render-own-rows.ts addressKeyTemplate):
+  // its table key, which every change names, is what the rule holds back.
+  it("a translation's status only: no page is built, though the switcher's pages read the table", async () => {
+    const intl = pluginIdOf("international-site");
+    expect(await site.recording(pluginTableKey(intl, "page_variants"))).toEqual(
+      expect.arrayContaining([site.ids.about, site.ids.ueber]),
+    );
+    const status = (value: string) =>
+      asPlugin(
+        "international-site",
+        (tx) =>
+          tx`UPDATE plugin_international_site.page_variants
+             SET translation_status = ${value} WHERE page_id = ${site.ids.ueber}::uuid`,
+      );
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+    try {
+      const mark = await site.journalMark();
+      await status("needs_update");
+      expect(await writtenTables(mark)).toEqual(["plugin_international_site.page_variants"]);
+      const staged = await site.stage();
+      expect(staged.plan).toMatchObject({ kind: "incremental", rendered: 0 });
+      expect(await site.builtPages(staged.runId)).toEqual([]);
+      await site.expectOracleEquals(staged);
+      // The negative control: with the rule off (as before it), the same
+      // kind of update builds the pages that show the switcher.
+      setUnseenColumnsOffForTest(true);
+      try {
+        await status("up_to_date");
+        const blind = await site.stage();
+        expect(await site.builtPages(blind.runId)).toEqual(
+          expect.arrayContaining([site.ids.about, site.ids.ueber]),
+        );
+      } finally {
+        setUnseenColumnsOffForTest(false);
+      }
+    } finally {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    }
   }, 300_000);
 
   // Epic #1893 — a declared source's changed row reaches the pages that
@@ -455,21 +898,15 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
     for (const name of ["talk1", "talk2"] as const) expect(talk(name)).toContain("opening hours");
   }, 300_000);
 
-  it("a consent category reworded: the page listing the categories shows the new words", async () => {
-    // Its render reads the plugin's categories through a bulk read
-    // (render own-rows): the read is noted, so the change reaches the page.
-    const plan = await unsampled(async () => {
-      const r = await runPluginOperation({
-        invocation: { origin: "owner-panel", actorId: ORACLE_SYS.actorId },
-        pluginSlug: "consent-manager",
-        operationName: "describe_categories",
-        args: {
-          categories: [{ key: "necessary", description: "Reworded: what the site needs to run." }],
-        },
-      });
-      if (!r.ok) throw new Error(`describe_categories: ${r.error.message}`);
-    });
-    expect(plan.kind === "full" && plan.cause).toContain("consent-manager plugin changed data");
+  it("a consent category reworded: the page listing the categories", async () => {
+    // Its list source reads the categories whole (renderOwnRows): only the
+    // page that shows the source is built again.
+    const plan = await unsampled(() =>
+      plugin("consent-manager", "describe_categories", {
+        categories: [{ key: "necessary", description: "Reworded: what the site needs to run." }],
+      }),
+    );
+    expect(plan).toMatchObject({ kind: "incremental", rendered: 1 });
     expect(
       readFileSync(
         join(site.root, "output/staging/current", `${PFX}-privacy`, "index.html"),
@@ -500,5 +937,125 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
         lists: [site.menu([["Start", site.ids.home as string]])],
       }),
     );
+  }, 300_000);
+
+  it("a German version's text: the version and the pages that show it, not the site", async () => {
+    // A translation edit: the German page's copy and title, and its
+    // translation's state (a column no render point reads).
+    const plan = await mutateAndCompare(async () => {
+      await site.body(site.ids.ueber as string, "Über die Firma", site.ids.team ?? null);
+      await site.run("pages.update", { pageId: site.ids.ueber, title: "Über die Firma" });
+      await site.sql(async (tx) => {
+        const [p] =
+          (await tx`SELECT id::text AS id FROM plugins WHERE slug = 'international-site'`) as {
+            id: string;
+          }[];
+        await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${p?.id}', true)`);
+        await tx`UPDATE plugin_international_site.page_variants
+                 SET translation_status = 'up_to_date' WHERE page_id = ${site.ids.ueber}::uuid`;
+      });
+    });
+    expect(plan.kind).toBe("incremental");
+    // The pages the plan keeps: the sample check rebuilds a random part of
+    // them (`sampled`), which may be all of them on a site this small.
+    if (plan.kind === "incremental") expect(plan.kept + plan.sampled).toBeGreaterThan(0);
+  }, 300_000);
+
+  it("a page joins a language group: its group's versions and the pages that show them", async () => {
+    // The team page gets a German version: a new page first (its own
+    // Stage), then it joins the team page's group.
+    site.ids.teamDe = await site.page("team-de");
+    await site.sql(
+      (tx) =>
+        tx`UPDATE pages SET first_published_at = now() - interval '2 days' WHERE id = ${site.ids.teamDe}::uuid`,
+    );
+    await mutateAndCompare(async () => {});
+    const plan = await mutateAndCompare(() =>
+      plugin("international-site", "link_page_variants", {
+        groupPageId: site.ids.team,
+        pageId: site.ids.teamDe,
+        localeCode: "de",
+      }),
+    );
+    expect(plan.kind).toBe("incremental");
+    // Kept or sampled: the plan did not build the site (see above).
+    if (plan.kind === "incremental") expect(plan.kept + plan.sampled).toBeGreaterThan(0);
+  }, 300_000);
+
+  it("the German header made the language's own: the German pages only", async () => {
+    const plan = await unsampled(() =>
+      plugin("international-site", "set_chrome_variants", {
+        variants: [{ targetKey: `layout:${site.layoutId}:header:0`, localeCode: "de" }],
+      }),
+    );
+    // The two German versions (the about page's and the team page's), and
+    // the three pages that show the never-published news page, whose face
+    // moves with every Stage's start (`firstPublishedAt`, faces.ts). No
+    // English page reads the German chrome.
+    expect(plan).toMatchObject({ kind: "incremental", rendered: 5 });
+  }, 300_000);
+
+  it("a language's share image: the pages that ask for one", async () => {
+    // The image first: a new media file, and its renditions at the next
+    // Stage, are kinds a Stage does not follow page by page yet.
+    const image = await site.media("share-de");
+    await mutateAndCompare(async () => {});
+    await mutateAndCompare(async () => {});
+    const plan = await mutateAndCompare(() =>
+      plugin("international-site", "set_locale_share_image", { localeCode: "de", mediaId: image }),
+    );
+    expect(plan.kind).toBe("incremental");
+  }, 300_000);
+
+  it("the default language gets its prefix: every page that reads the setting", async () => {
+    // The URL shape of the default language (`prefix_default_locale`): the
+    // addresses move with the Owner's URL migration; every page's
+    // annotations read the setting.
+    // The share image's renditions, made by the last Stage, first.
+    await mutateAndCompare(async () => {});
+    const plan = await mutateAndCompare(() =>
+      plugin("international-site", "set_locales", {
+        locales: [
+          { code: "en", displayName: "English", urlStrategy: "subdirectory", isDefault: true },
+          { code: "de", displayName: "Deutsch", urlStrategy: "subdirectory", isDefault: false },
+        ],
+        prefixDefaultLocale: true,
+      }),
+    );
+    expect(plan.kind).toBe("incremental");
+  }, 300_000);
+
+  it("a language renamed: every page", async () => {
+    const plan = await mutateAndCompare(() =>
+      plugin("international-site", "set_locales", {
+        locales: [
+          { code: "en", displayName: "English", urlStrategy: "subdirectory", isDefault: true },
+          { code: "de", displayName: "German", urlStrategy: "subdirectory", isDefault: false },
+        ],
+      }),
+    );
+    expect(plan.kind).toBe("incremental");
+  }, 300_000);
+
+  it("a menu entry hidden in German: the pages that show the menu", async () => {
+    const [list] = (await site.sql(
+      (tx) => tx`SELECT items FROM lists WHERE id = ${site.menuListId}::uuid`,
+    )) as { items: { id: string }[] }[];
+    const item = list?.items[0]?.id as string;
+    const plan = await mutateAndCompare(() =>
+      plugin("international-site", "set_list_item_visibility", {
+        items: [
+          { localeCode: "de", address: `list/${site.menuListId}/item/${item}`, hidden: true },
+        ],
+      }),
+    );
+    expect(plan.kind).toBe("incremental");
+  }, 300_000);
+
+  it("a German version leaves its group: every page that read the groups", async () => {
+    const plan = await mutateAndCompare(() =>
+      plugin("international-site", "unlink_page_variants", { pageId: site.ids.teamDe }),
+    );
+    expect(plan.kind).toBe("incremental");
   }, 300_000);
 });

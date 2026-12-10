@@ -261,6 +261,10 @@ export function mediaIn(value: unknown, out: Set<string>): void {
 export async function prepareStructuredDataPass(args: {
   readonly tx: TransactionRunner;
   readonly plugins: BuildPluginServices;
+  /** #1880 — the address keys of named pages, asked of the plugin host once per build (generate.ts). */
+  readonly addressKeysOf: (
+    ids: Iterable<string>,
+  ) => Promise<ReadonlyMap<string, readonly string[]>>;
   readonly media: MediaPass;
   readonly siteBaseUrl: string;
   readonly pageUrlStyle: PageUrlStyle;
@@ -281,6 +285,7 @@ export async function prepareStructuredDataPass(args: {
   const urlContext = { siteBaseUrl: args.siteBaseUrl, pageUrlStyle: args.pageUrlStyle };
   const base = args.siteBaseUrl.replace(/\/$/, "");
   const mediaUrls = new Map<string, string | null>();
+  const addressKeysOf = args.addressKeysOf;
 
   return {
     async forBatch(batch) {
@@ -324,6 +329,11 @@ export async function prepareStructuredDataPass(args: {
       const relatedTerms = await termsOf(args.tx, relatedRows);
       const listsOf = (id: string) => terms.lists.get(id) ?? relatedTerms.lists.get(id) ?? [];
       const readsOf = new Map<string, string[]>();
+      // #1880 — a named page's URL comes with its host, which no face holds:
+      // what composing its address reads of the URL plugins' rows.
+      const addressOf = await addressKeysOf(
+        pages.filter((p) => byId.has(p.pageId)).flatMap((p) => namedPageIds(p.properties, p.terms)),
+      );
       for (const p of pages) {
         if (!byId.has(p.pageId)) continue;
         const named = namedPageIds(p.properties, p.terms);
@@ -331,6 +341,7 @@ export async function prepareStructuredDataPass(args: {
         const lists = new Set([p.pageId, ...named].flatMap((id) => [...listsOf(id)]));
         readsOf.set(p.pageId, [
           ...named.map((id) => readKey.entry(id)),
+          ...named.flatMap((id) => addressOf.get(id) ?? []),
           ...[p.pageId, ...named].flatMap((id) => {
             const type = typeOf.get(id);
             return type === undefined ? [] : [readKey.pageType(type)];
@@ -364,6 +375,15 @@ export async function prepareStructuredDataPass(args: {
         if (mediaUrls.has(id)) continue;
         const outcome = await args.media.publishOgImage(id);
         mediaUrls.set(id, outcome.kind === "published" ? `${base}/${outcome.path}` : null);
+      }
+      // #1880 — the pages a plugin's answer names beyond what the page's own
+      // record named: their entry and address keys count for the page too.
+      const answerNamed = collected?.named ?? new Map<string, string[]>();
+      const answerAddress = await addressKeysOf([...answerNamed.values()].flat());
+      for (const [pageId, named] of answerNamed) {
+        const reads = readsOf.get(pageId);
+        if (reads === undefined) continue;
+        for (const id of named) reads.push(readKey.entry(id), ...(answerAddress.get(id) ?? []));
       }
       const refused = new Map<string, string[]>();
       for (const source of [collected?.refused, sitemap?.refused]) {

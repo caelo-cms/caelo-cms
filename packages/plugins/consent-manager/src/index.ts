@@ -44,6 +44,7 @@ import {
   type PluginContextTier1,
   type RenderOwnRows,
   renderDistinctKey,
+  renderRowsQuery,
   VISITOR_CONSENT_HEADER,
   z,
 } from "@caelo-cms/plugin-sdk";
@@ -189,7 +190,11 @@ const deferralsArgs = z.object({
 const listSourcesArgs = z.object({ pageIds: z.array(z.string()), ...ownRowsArgs });
 
 /** The key of the gated categories in a list-sources call's `distinct`. */
-const GATED = renderDistinctKey({ table: "module_guards", column: "category_key" });
+const GATED = renderDistinctKey({
+  table: "module_guards",
+  column: "category_key",
+  where: { status: "gated" },
+});
 
 /**
  * The one settings row and the categories in display order, from a render
@@ -716,9 +721,12 @@ export default definePlugin<PluginContextTier1>({
      * editor preview shows a notice in its place, and the Stage audit
      * blocks Publish live until it is resolved (`site_audit`).
      */
-    consent_deferrals: async (_ctx, args) => {
+    consent_deferrals: async (ctx, args) => {
       // The chunk's verdicts, settings and categories come with the call
       // (renderOwnRows.deferrals): read once per chunk by the host (#1843).
+      // #1880 — the verdicts through renderRowsQuery: answered from the
+      // rows that came, or read by the chunk's modules when a sandboxed
+      // call's rows were too large for its one message.
       const { modules, ownRows } = deferralsArgs.parse(args);
       const { settings, categories } = seededFrom(ownRows);
       const labelOf = new Map(categories.map((c) => [c.key, c.display_name]));
@@ -726,9 +734,15 @@ export default definePlugin<PluginContextTier1>({
       const reaching = modules
         .map((m) => ({ moduleId: m.moduleId, hosts: moduleHosts(m) }))
         .filter((m) => m.hosts.length > 0);
-      const guards = new Map(
-        ((ownRows.module_guards ?? []) as unknown as GuardRow[]).map((g) => [g.module_id, g]),
-      );
+      const guardRows =
+        reaching.length === 0
+          ? []
+          : await renderRowsQuery(adminQueryOf(ctx), args).readByKeys<string, GuardRow>(
+              "module_guards",
+              "module_id",
+              reaching.map((m) => m.moduleId),
+            );
+      const guards = new Map(guardRows.map((g) => [g.module_id, g]));
       for (const { moduleId, hosts } of reaching) {
         const reason = deferralReason(hosts, guards.get(moduleId), classifyHosts);
         if (reason === null) continue;

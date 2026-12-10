@@ -82,7 +82,7 @@ const AREAS: Readonly<Record<Exclude<keyof PluginManifest, NotCompared>, string>
   collectionOperations: "What visitors can search and read",
   aiChatOperations: "What visitors can ask its AI, and which searches it may use to answer",
   contentFeed: "What it reads from your pages at each Stage and from your edits as you make them",
-  renderOwnRows: "Which of its own data comes with each page it helps render",
+  renderOwnRows: "What each page it helps render reads: its own data and the site's",
   batchOperations: "Long-running tasks it runs",
   imports: "Data it can import from another system",
   // Epic #1893 — manifest format 2.
@@ -114,6 +114,99 @@ function approvedWriteTablesOf(manifest: Record<string, unknown>): string[] {
     )
     .map(([name]) => name);
 }
+
+/**
+ * #1880 — the render points by the names the Owner reads elsewhere in the
+ * dialog ({@link AREAS}).
+ */
+const RENDER_POINT_NAMES: Readonly<Record<string, string>> = {
+  deferrals: "Withheld page modules",
+  listSources: "List data",
+  contributions: "Page head and sitemap",
+  contentVariants: "Content variants",
+  linkResolve: "Internal link handling",
+  listResolve: "List rendering",
+  shareImages: "Default social-share images",
+  structuredData: "Structured data of your pages",
+  sitemapEntries: "Entries of the news and video sitemaps",
+  urlAnnotations: "Page addresses",
+};
+
+/** The page relations of a declared core read, in words. */
+const CORE_PAGES: Readonly<Record<string, string>> = {
+  item: "of the page",
+  group: "of the pages of the page's group",
+  scope: "of what the pages show",
+  site: "",
+};
+
+/**
+ * #1880 — what a plugin declares each render point reads
+ * (`renderOwnRows`), one readable line per read, so the approval shows
+ * which of its data and which site data a page it renders depends on, and
+ * what a new version reads more or less than the approved one.
+ */
+export function renderReadLines(value: unknown): string[] {
+  if (value === null || typeof value !== "object") return [];
+  const lines: string[] = [];
+  for (const [point, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (raw === null || typeof raw !== "object") continue;
+    const spec = raw as {
+      byItem?: { table: string; key: string; group?: string }[];
+      byLanguage?: { table: string; column: string }[];
+      byValue?: { table: string; column: string; equals?: unknown[]; prefix?: string }[];
+      tables?: string[];
+      distinct?: { table: string; column: string; where?: Record<string, unknown> }[];
+      byKey?: { table: string; column: string; as?: string }[];
+      columns?: Record<string, string[]>;
+      core?: { operation: string; pages?: string }[];
+    };
+    const name = RENDER_POINT_NAMES[point] ?? point;
+    // The declaration itself, empty or not: with it the host refuses every
+    // read it does not name; without it the point reads as before (opaque).
+    lines.push(`${name}: reads nothing it does not declare here`);
+    const cols = (table: string) =>
+      spec.columns?.[table] ? ` (columns ${spec.columns[table].join(", ")})` : "";
+    for (const b of spec.byItem ?? [])
+      lines.push(
+        `${name}: its ${b.table} rows of the item (${b.key})${b.group ? ` and of the item's group (${b.group})` : ""}${cols(b.table)}`,
+      );
+    for (const b of spec.byLanguage ?? [])
+      lines.push(
+        `${name}: its ${b.table} rows of the page's language (${b.column})${cols(b.table)}`,
+      );
+    for (const v of spec.byValue ?? [])
+      lines.push(
+        `${name}: its ${v.table} rows whose ${v.column} ${v.prefix !== undefined ? `starts with "${v.prefix}"` : `is ${(v.equals ?? []).map((e) => JSON.stringify(e)).join(" or ")}`}${cols(v.table)}`,
+      );
+    for (const t of spec.tables ?? []) lines.push(`${name}: its whole ${t} table${cols(t)}`);
+    // The predicate is part of what is read: a release that drops it reads more.
+    for (const d of spec.distinct ?? []) {
+      const where = Object.entries(d.where ?? {})
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k} = ${JSON.stringify(v)}`);
+      lines.push(
+        `${name}: the values of ${d.table}.${d.column} in use${where.length > 0 ? ` where ${where.join(" and ")}` : ""}`,
+      );
+    }
+    for (const b of spec.byKey ?? [])
+      lines.push(
+        `${name}: its ${b.table} rows it finds by ${b.column}${b.as === "address" ? " (list addresses)" : ""}${cols(b.table)}`,
+      );
+    for (const c of spec.core ?? []) {
+      const pages = c.pages ? CORE_PAGES[c.pages] : "";
+      lines.push(`${name}: site data through ${c.operation}${pages ? ` ${pages}` : ""}`);
+    }
+  }
+  return lines.sort();
+}
+
+/**
+ * Fields whose value the dialog reads as lines rather than by its raw keys.
+ */
+const READABLE: Readonly<Record<string, (value: unknown) => unknown>> = {
+  renderOwnRows: renderReadLines,
+};
 
 /** Stable JSON: two values compare equal whatever their key order in jsonb. */
 function canonical(value: unknown): string {
@@ -208,7 +301,10 @@ export function describeManifestChanges(previous: unknown, next: unknown): Manif
   const before = (previous ?? {}) as Record<string, unknown>;
   const after = (next ?? {}) as Record<string, unknown>;
   const known = Object.entries(AREAS).flatMap(([field, area]) => {
-    const change = compare(area, before[field], after[field]);
+    const readable = READABLE[field];
+    const change = readable
+      ? compare(area, readable(before[field]), readable(after[field]))
+      : compare(area, before[field], after[field]);
     return change ? [change] : [];
   });
   const approval = compare(

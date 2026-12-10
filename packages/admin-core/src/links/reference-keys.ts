@@ -112,6 +112,13 @@ const KINDS_OF_PREFIX: ReadonlyMap<string, ReadonlySet<JournalKind>> = (() => {
   return out;
 })();
 
+/** Key prefixes that name a plugin's own data (`<prefix>:<plugin id>/<table>…`). */
+const PLUGIN_DATA_PREFIXES: ReadonlySet<string> = new Set([
+  "pluginTable",
+  "pluginRow",
+  "pluginReaders",
+]);
+
 /** What one changed key asks of the reference check. */
 export type ReferenceKeyReach =
   | { readonly reach: "pages" }
@@ -141,9 +148,11 @@ export function referenceKeyReach(
 ): ReferenceKeyReach {
   if (key.startsWith("full:")) return { reach: "every-page", cause: key.slice("full:".length) };
   const prefix = keyPrefix(key);
-  if (prefix === "pluginTable" || prefix === "placeholder") {
+  // A plugin's table, whole or a row of it as its render points read it
+  // (#1880: `pluginRow:`, `pluginReaders:`): the plugin's data.
+  if (PLUGIN_DATA_PREFIXES.has(prefix) || prefix === "placeholder") {
     const rest = key.slice(prefix.length + 1);
-    const pluginId = prefix === "pluginTable" ? rest.slice(0, rest.indexOf("/")) : rest;
+    const pluginId = prefix === "placeholder" ? rest : rest.slice(0, rest.indexOf("/"));
     return referencePlugins.has(pluginId) ? { reach: "plugin" } : { reach: "none" };
   }
   const kinds = KINDS_OF_PREFIX.get(prefix);

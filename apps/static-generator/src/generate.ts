@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { fontReader } from "@caelo-cms/font-service";
-import { type ComposedModuleRef, type FeedStageFinish, placementKey } from "@caelo-cms/plugin-host";
+import {
+  type ComposedModuleRef,
+  type FeedStageFinish,
+  type ListOverlayUnitReads,
+  placementKey,
+} from "@caelo-cms/plugin-host";
 import {
   MissingMetaDescriptionRefusal,
   pagesMissingMetaDescription,
@@ -52,10 +57,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
+  type AddressKeyTemplate,
+  addressKeysFrom,
   type BuildPluginServices,
   injectPluginAssets,
   PLUGIN_ASSETS_LEFT_OUT,
   stampedImportKeys,
+  stampedImportsOf,
   withAssetContent,
 } from "@caelo-cms/plugin-host";
 import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
@@ -1291,10 +1299,24 @@ async function buildSite(
   // Epic #1893 — declared sources: read with each batch from the plugins'
   // tables (page-data-pass.ts); null when no running plugin declares one.
   const declaredUses = await args.plugins.declaredPageSources();
+  // #1880 — what composing a page's address reads of the URL plugins' rows,
+  // for the pages that show another page's URL (a declared source's page
+  // link, structured data naming a page): the template is asked of the
+  // admin's plugin host once per build (a build plugin call is a
+  // transaction), and only when some page shows another page's URL.
+  let addressTemplate: Promise<AddressKeyTemplate> | null = null;
+  const addressKeysOf = async (ids: Iterable<string>): Promise<Map<string, string[]>> => {
+    const wanted = [...new Set(ids)];
+    if (wanted.length === 0) return new Map();
+    addressTemplate ??= args.plugins.addressKeyTemplate();
+    const template = await addressTemplate;
+    return new Map(wanted.map((id) => [id, addressKeysFrom(template, id)]));
+  };
   const pageData: BuildPageData | null =
     declaredUses.length === 0
       ? null
       : {
+          addressKeysOf,
           uses: declaredUses,
           view: { kind: "build", runId },
           pageUrls: buildPageUrls(tx, target.env, pageUrlStyle, notFoundPageId),
@@ -1351,7 +1373,11 @@ async function buildSite(
       },
       media: mediaSettings,
     });
-    keyFacts = keyFactsOf(deferredModules, pageOutput?.counts() ?? null);
+    keyFacts = {
+      ...keyFactsOf(deferredModules, pageOutput?.counts() ?? null),
+      // #1880 — the shared lists' overlays, compared with the last build's.
+      ...(listOverlays ? await listOverlays.listFacts(renderVariants(listData.pageVariants)) : {}),
+    };
     buildPlan = await planBuild(tx, {
       targetId: recording.targetId,
       force: recording.force,
@@ -1366,7 +1392,15 @@ async function buildSite(
       // change what the plugin's declared sources show, though no row of
       // them changed since the last Stage (docs/data-imports.md).
       runId,
-      importKeysOf: (id) => stampedImportKeys(tx, id, declaredUses),
+      importKeysOf: async (id) => {
+        const stamped = await stampedImportsOf(tx, id);
+        return [
+          ...(await stampedImportKeys(tx, id, declaredUses, stamped)),
+          // #1880 — and in the tables the plugins' render points read,
+          // which the admin's plugin host knows (asked only when there is one).
+          ...(stamped.length === 0 ? [] : await args.plugins.stampedImportRenderKeys(stamped)),
+        ];
+      },
       canKeepFrom: async (runId) =>
         output.keep !== undefined && output.canKeepFrom !== undefined
           ? output.canKeepFrom(runId)
@@ -1499,6 +1533,7 @@ async function buildSite(
   const seo = await prepareSeoPass({
     tx,
     plugins: args.plugins,
+    addressKeysOf,
     media,
     pageIds: renderRows.map((p) => p.page_id),
     settings: seoSettings,
@@ -1855,6 +1890,8 @@ async function buildSite(
   };
 
   /** Run every per-page pass over the chunk's pages and write them. */
+  /** #1880 — the list-resolve plugins' declared reads, asked once a build. */
+  let overlayUnitReads: ListOverlayUnitReads[] | null = null;
   const finishChunk = async (chunk: PageChunk): Promise<void> => {
     const { pages, paginatedOverviews } = chunk;
     pagesDone += chunk.pageCount;
@@ -2012,6 +2049,14 @@ async function buildSite(
     }
     await timer.measure(parts, "record", async () => {
       const failuresOf = groupBy(renderFailures, (f) => f.pageId);
+      // #1880 — what the plugins' declared render points read for these
+      // pages (their own rows by key, the core data they declared).
+      const pluginReadsOf =
+        recording !== null && buildPlan
+          ? await args.plugins.pluginPageReads([...new Set(pages.map((p) => p.pageId))])
+          : {};
+      overlayUnitReads ??=
+        recording !== null && listOverlays ? await args.plugins.listOverlayUnitReads() : [];
       for (const [pageId, files] of groupBy(pages, (p) => p.pageId)) {
         const first = files.find((p) => !p.followUp) ?? files[0];
         const row = rowOf.get(pageId);
@@ -2076,6 +2121,23 @@ async function buildSite(
           // Review of #1927 — what the page-output observers were told of
           // it beyond its row: the lists its terms come from.
           for (const key of pageOutput?.readsOf(pageId) ?? []) reads.key(key);
+          // #1880 — what its plugins' declared render points read for it; a
+          // list source's only when the page shows one of the plugin's sources.
+          for (const read of pluginReadsOf[pageId] ?? []) {
+            if (read.shows && !read.shows.some((n) => reads.has(readKey.listSource(n)))) continue;
+            for (const key of read.keys) reads.key(key);
+          }
+          // #1880 — the list-resolve plugins' reads of the overlays it showed
+          // of a content's local list or a plugin source (`overlayUnit:`).
+          for (const key of reads.keys()) {
+            if (!key.startsWith("overlayUnit:")) continue;
+            const unit = key.slice("overlayUnit:".length);
+            for (const u of overlayUnitReads ?? []) {
+              for (const k of u.keys) reads.key(k);
+              for (const a of u.address)
+                reads.key(readKey.pluginRowUnit(u.pluginId, a.table, a.column, unit));
+            }
+          }
           // Review of #1927 — a news sitemap entry holds while the article
           // is in the news window, which the plugin reads off the clock: the
           // page is built at every Stage until its entry leaves the window.

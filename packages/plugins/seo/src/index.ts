@@ -112,6 +112,13 @@ export default definePlugin<PluginContextTier1>({
   config: SEO_CONFIG,
   structuredDataOperation: STRUCTURED_DATA_OPERATION,
   sitemapEntriesOperation: SITEMAP_ENTRIES_OPERATION,
+  // #1880 — both points read the mappings, whole (a mapping per page type):
+  // a changed mapping builds the pages that got structured data or sitemap
+  // entries; nothing else the plugin stores reaches a page.
+  renderOwnRows: {
+    structuredData: { tables: [MAPPINGS_TABLE] },
+    sitemapEntries: { tables: [MAPPINGS_TABLE] },
+  },
   // #1843 — every staged page with its audit facts and stored rows; the
   // handler answers the index rows that changed and each page's audit
   // findings, and core stores them in bulk. The mappings and the

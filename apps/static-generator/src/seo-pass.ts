@@ -318,6 +318,8 @@ export async function prepareSeoPass(args: {
   tx: TransactionRunner;
   /** #605 — the plugin host answering head contributions and URLs. */
   plugins: BuildPluginServices;
+  /** #1880 — the address keys of pages another page's structured data names (generate.ts). */
+  addressKeysOf: (ids: Iterable<string>) => Promise<ReadonlyMap<string, readonly string[]>>;
   /** The build's media pass: og:images are published through it (#667, #1271). */
   media: MediaPass;
   /** Every page this build renders (page 1 of each paginated overview). */
@@ -580,6 +582,7 @@ export async function prepareSeoPass(args: {
   const structured = await prepareStructuredDataPass({
     tx,
     plugins,
+    addressKeysOf: args.addressKeysOf,
     media: args.media,
     siteBaseUrl: settings.siteBaseUrl,
     pageUrlStyle,

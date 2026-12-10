@@ -447,7 +447,25 @@ export {
   reportPluginRenderFailure,
 } from "./render-failures.js";
 // #1878 — what a build's per-page plugin calls read (the Stage's build record).
-export { PluginRenderReads } from "./render-reads.js";
+export { renderGateOf } from "./render-gate.js";
+export {
+  type AddressKeyTemplate,
+  addressKeysFrom,
+  type ListOverlayUnitReads,
+  listOverlayUnitReads,
+  renderOwnRowsFor,
+} from "./render-own-rows.js";
+export {
+  renderReadChangeKeys,
+  renderReadKindsByTable,
+  renderUnseenChanges,
+  type StampedImport,
+  setRenderReadMappingOffForTest,
+  setUnseenColumnsOffForTest,
+  stampedImportRenderKeys,
+  withoutRenderReadMappingOff,
+} from "./render-read-changes.js";
+export { type PluginPageRead, PluginRenderReads } from "./render-reads.js";
 // #1361 — the plugin host's part of every admin request's start.
 export { pluginHostRequestStart } from "./request-start.js";
 export {

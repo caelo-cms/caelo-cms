@@ -21,7 +21,10 @@
  *   of a key column, a statement the journal records as whole rows) names
  *   `pluginSource:` instead, which reaches every page that shows the source;
  *   so does every change of a site-keyed source. A row of the staging
- *   environment names nothing: a build reads live rows only.
+ *   environment names nothing: a build reads live rows only. An update of
+ *   only columns no source of the table reads (#1880: not its key, filter,
+ *   order or fields) names nothing either: a translation's status changes
+ *   no language switcher.
  * - **What an import's release names** ({@link stampedImportKeys}): a Stage
  *   that stamps an import, or its undo, shows its rows from then on, or no
  *   longer, though no row of them changed since the last Stage
@@ -36,6 +39,7 @@ import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import { pluginTableKey, type ReadKey, readKey } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { loadedPlugins } from "../dispatch.js";
+import { unseenColumnsOffForTest } from "../render-read-changes.js";
 import { type DeclaredSourceBinding, needsConfig } from "./declarations.js";
 import type { DeclaredSourcesRead } from "./read.js";
 import { pluginTableSchema } from "./read.js";
@@ -97,6 +101,32 @@ function tableSources(): Map<string, DeclaredSourceBinding[]> {
   return out;
 }
 
+/** Host columns that decide whether a row is read at all (private-storage.ts). */
+const SOURCE_HOST_COLUMNS = ["caelo_deleted_at", "caelo_chat_branch_id", "caelo_import_id"];
+
+/**
+ * The columns a declared source reads of its table: its key, filter, order
+ * and field columns, the host's `id` (the last tie-break), `environment`
+ * (a build reads live rows) and the host's visibility columns.
+ */
+function sourceColumns(b: DeclaredSourceBinding): Set<string> {
+  const out = new Set<string>(["id", "environment", ...SOURCE_HOST_COLUMNS]);
+  const from = b.source.from;
+  if (!("table" in from)) return out;
+  if (from.key !== "site") {
+    out.add(from.key.page);
+    if ("group" in from.key) out.add(from.key.group);
+  }
+  for (const c of Object.keys(from.where ?? {})) out.add(c);
+  for (const o of from.order) out.add(o.column);
+  for (const f of Object.values(b.source.fields)) {
+    if ("column" in f) out.add(f.column);
+    else if ("pageLink" in f) out.add(f.pageLink);
+    else out.add(f.isCurrentPage);
+  }
+  return out;
+}
+
 /** The key columns of a page- or group-keyed source. */
 function keyColumnsOf(b: DeclaredSourceBinding): { page: string; group: string | null } | null {
   const from = b.source.from;
@@ -145,8 +175,19 @@ export async function declaredSourceChangeKeys(
     if (!sources.has(c.table)) continue;
     byTable.set(c.table, [...(byTable.get(c.table) ?? []), c]);
   }
-  for (const [table, list] of byTable) {
+  for (const [table, all] of byTable) {
     const bindings = sources.get(table) ?? [];
+    // #1880 — an update of columns no source of the table reads shows on no page.
+    const read = new Set(bindings.flatMap((b) => [...sourceColumns(b)]));
+    const list = unseenColumnsOffForTest()
+      ? all
+      : all.filter(
+          (c) =>
+            c.op !== "update" ||
+            c.changedColumns === null ||
+            c.changedColumns.some((col) => read.has(col)),
+        );
+    if (list.length === 0) continue;
     const keyed = bindings.flatMap((b) => {
       const cols = keyColumnsOf(b);
       return cols === null ? [] : [{ b, cols }];
@@ -200,6 +241,17 @@ export async function declaredSourceChangeKeys(
   return [...out].sort();
 }
 
+/** The imports run `runId` stamped or stamped undone, with their owning plugin's slug. */
+export async function stampedImportsOf(
+  tx: TransactionRunner,
+  runId: string,
+): Promise<{ id: string; owner: string }[]> {
+  return (await tx.execute(sql`
+    SELECT id::text AS id, owner FROM data_imports
+    WHERE staged_run_id = ${runId}::uuid OR undo_staged_run_id = ${runId}::uuid
+  `)) as unknown as { id: string; owner: string }[];
+}
+
 /**
  * The read keys of the imports run `runId` stamped or stamped undone (at
  * the run's start, admin-core `data-imports/release.ts`): the keys their
@@ -210,12 +262,11 @@ export async function stampedImportKeys(
   tx: TransactionRunner,
   runId: string,
   uses: readonly DeclaredSourceBinding[],
+  /** The run's stamped imports, when the caller read them ({@link stampedImportsOf}). */
+  known?: readonly { id: string; owner: string }[],
 ): Promise<ReadKey[]> {
   if (uses.length === 0) return [];
-  const stamped = (await tx.execute(sql`
-    SELECT id::text AS id, owner FROM data_imports
-    WHERE staged_run_id = ${runId}::uuid OR undo_staged_run_id = ${runId}::uuid
-  `)) as unknown as { id: string; owner: string }[];
+  const stamped = known ?? (await stampedImportsOf(tx, runId));
   if (stamped.length === 0) return [];
   const out = new Set<ReadKey>();
   for (const b of uses) {

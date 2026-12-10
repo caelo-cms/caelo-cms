@@ -30,17 +30,18 @@ import {
   pluginValueRefusedMarker,
   RECORD_TOO_LARGE_RULE,
 } from "@caelo-cms/shared";
+import { DECLARED_ROWS_WIRE_BYTES, PLUGIN_CALL_ARGS_BYTES } from "./call-wire-budget.js";
 import { compositionCalls } from "./composition-calls.js";
 import {
   isPluginDisabled,
   loadedPlugins,
   type RenderScope,
-  renderInvocation,
   runPluginOperation,
 } from "./dispatch.js";
 import { checkPluginMedia, describePluginMedia } from "./plugin-values.js";
 import type { PublicUrlContext } from "./public-urls.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
+import { runRenderCall } from "./render-own-rows.js";
 import type { StructuredDataInput } from "./structured-data.js";
 
 /** One video entry core writes; `thumbnail` is the library image's id. */
@@ -180,20 +181,34 @@ export async function collectSitemapEntries(
   const thumbnails: { slug: string; pageId: string; video: ResolvedVideoEntry }[] = [];
 
   // The structured-data point's calls: the same records, the same budget.
-  const { calls, oversized } = compositionCalls(input);
+  const full = compositionCalls(input);
+  // #1880 — a sandboxed plugin that declares its reads gets them in the same
+  // one message: its calls keep room for them (call-wire-budget.ts).
+  const roomy = compositionCalls(input, PLUGIN_CALL_ARGS_BYTES - DECLARED_ROWS_WIRE_BYTES);
   for (const lp of plugins) {
+    const { calls, oversized } =
+      lp.tier === 2 && lp.definition.renderOwnRows?.sitemapEntries !== undefined ? roomy : full;
     const operationName = lp.definition.sitemapEntriesOperation as string;
     const label = `sitemap-entries: ${lp.slug}.${operationName}`;
     for (const page of oversized) refuse(lp.slug, page.pageId, "page", RECORD_TOO_LARGE_RULE);
     for (const call of calls) {
       const asked = new Set(call.pages.map((p) => p.pageId));
-      const r = await runPluginOperation({
-        invocation: renderInvocation(opts),
-        pluginSlug: lp.slug,
-        operationName,
-        args: call.args,
-        maxAnswerBytes: SITEMAP_ANSWER_MAX_BYTES,
-      });
+      // #1880 — under the point's declared reads, when it declares them.
+      const r = await runRenderCall(
+        lp,
+        "sitemapEntries",
+        [...asked],
+        opts,
+        (declared) =>
+          runPluginOperation({
+            invocation: declared.invocation,
+            pluginSlug: lp.slug,
+            operationName,
+            args: { ...(call.args as object), ...declared.args },
+            maxAnswerBytes: SITEMAP_ANSWER_MAX_BYTES,
+          }),
+        { callArgs: call.args },
+      );
       const tooLarge = r.ok
         ? Buffer.byteLength(JSON.stringify(r.value ?? null)) > SITEMAP_ANSWER_MAX_BYTES
         : r.error.message.includes("SandboxAnswerTooLarge");

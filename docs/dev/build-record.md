@@ -231,9 +231,24 @@ shows, `pluginSource:<plugin>/<source>` and the key its rows were read by
 (`pluginSourceKey:…/page:<page>`, and `…/group:<group>` for a language
 group), the plugin's settings when the source depends on them
 (`pluginTable:<plugin>/caelo_config`), and every page its entries link
-(`target:`); a core
-operation the planner cannot map to read keys (`core-op-reads.ts`) makes any
-change build every page.
+(`target:`). A plugin's code render points (head and sitemap entries, code
+list sources, content variants, share images, structured data, sitemap
+entries, URL annotations, list resolve) declare what they read
+(`renderOwnRows`, #1880, [content-feed.md](../content-feed.md) "Own rows with a
+render chunk"): the host reads the declared rows with each call, refuses every
+other read, and records per page the keys of what the page's answer read —
+`pluginRow:<plugin>/<table>/<column>=<value>` for the rows read by the page,
+its group, its language or a fixed key (`^<prefix>` for a key prefix,
+`@<list unit>` for list addresses), `pluginReaders:<plugin>/<table>` beside
+them, `pluginTable:<plugin>/<table>` for a table read whole, each group page's
+face (`entry:`) for a core read of the group, the kind's catch-all for a
+site-wide core read. A shared list's list-resolve overlays are compared from
+build to build instead (`list:<id>` facts, one digest per list and every
+language, `list-overlay-batches.ts`). A point without a declaration notes the
+tables and core operations it read for its plugin as a whole
+(`packages/plugin-host/src/render-reads.ts`), which makes the plugin opaque;
+a core operation the planner cannot map to read keys (`core-op-reads.ts`)
+makes any change build every page.
 
 ## The planner
 
@@ -324,8 +339,59 @@ each named test checks that its mutation wrote the kind.
 | `page_terms`, `page_module_content`, `template`, `template_blocks`, `layout`, `layout_blocks`, `layout_module`, `list_type`, `page_type`, `site_defaults` | every page, the kind named | — (not yet proven) |
 | `theme`, `font` | every page (the site key moves) | site key unit test |
 | `plugin`, `plugin_installation`, `plugin_grant` | every page | — |
-| `plugin_row`, `plugin_storage`, `plugin_file` | a row of a declared source's table: the pages that show it, by the key the row holds now (the drain reads the changed rows' key columns, `declaredSourceChangeKeys`); every page that shows the source when the row's earlier key is unknown (a row deleted for good, a changed key column) or the source is keyed by site; every page when a per-page render point read the table (any read operation: `list`, the bulk reads, `distinct`; `storage-read-notes.ts`, its test fails on an unclassified storage operation) | plugin oracle (an approved comment, an imported comment, an approved popular query; a reworded consent category on a privacy page) |
+| `plugin_row`, `plugin_storage`, `plugin_file` | a row of a declared source's table: the pages that show it, by the key the row holds now (the drain reads the changed rows' key columns, `declaredSourceChangeKeys`); every page that shows the source when the row's earlier key is unknown (a row deleted for good, a changed key column) or the source is keyed by site. A row of a table a render point declares it reads: the pages that read it, by the render-read kind (below, `render-read-changes.ts`). Every page when an undeclared per-page render point read the table (any read operation: `list`, the bulk reads, `distinct`; `storage-read-notes.ts`, its test fails on an unclassified storage operation) | plugin oracle (an approved comment, an imported comment, an approved popular query, and the render-read kinds below) |
 | `redirect`, `pending_redirect`, `static_file`, `site_settings` | none: site files every Stage writes | oracle (files compared) |
+
+A plugin table a render point declares it reads is followed by how the
+point reads it (`PRECISE_RENDER_READS`, `journal-keys.ts`; the plugin oracle
+proves each kind with `preciseRead`, and a kind without a proof builds every
+page and names it, `renderReadChangeKeys`'s `proofs` argument, tested in
+plugin-host `render-reads.integration.test.ts`). A proof changes a table read
+that way only (the render probe, `fixtures/render-probe-plugin.ts`, reads
+one table per kind; international-site's chrome variants and list
+translations for language and address), asserts exactly which pages the
+Stage builds, and runs a negative control: the same change again with that
+kind's mapping switched off (`setRenderReadMappingOffForTest`) must build
+none of those pages and leave the Stage different from a build of every
+page. The drain reads a changed row's key columns as they are
+now: an insert, or an update of no key column, names the keys the row holds;
+an update of only columns no point sees (`renderVisibleColumns`: the
+declared `columns`, the point's key columns, `id`, `created_at`) names
+nothing; a delete, an update of a key column or a truncate names every page
+that read the table by a key (`pluginReaders:`); every other change names
+the table (`pluginTable:`), which the pages that read it whole hold. An
+update of unseen columns names not even the table when every render point
+the plugin answers declares its reads (`renderUnseenChanges`, applied by
+the drain; an undeclared point sees every column), and a declared page-data
+source likewise names nothing for an update of columns it does not read
+(`declaredSourceChangeKeys`): a translation's status or fingerprint, which
+the draft feed rewrites on every source edit, builds no page. The oracle's
+negative control for it switches the rule off (`setUnseenColumnsOffForTest`)
+and sees the language switcher's pages built.
+
+| Render-read kind | Declared as | A changed row reaches | Proof (plugin oracle) |
+|---|---|---|---|
+| `page` | `byItem.key` | the page it names | a page's own row (the probe page only) |
+| `group` | `byItem.group` | every page of the group it names | a row joins a page group (a row of no shown page: the group's two pages only) |
+| `language` | `byLanguage` | every page of the language it names | a language's own header (the German version only) |
+| `value` | `byValue.equals` | every page that read that key | a row of a fixed key (the three pages showing the probe) |
+| `prefix` | `byValue.prefix` | every page that read keys of that prefix | a row of a key prefix (the same three) |
+| `table` | `tables`, `distinct`, `byKey` | every page that read the table | a row of a table read whole (the same three) |
+| `address` | `byKey` with `as: "address"` (list resolve) | the pages that show the list, content or source the address names | a content's local list entry translated into German (the German version) |
+
+A build's render pass (plugin-host `render-pass.ts`) hands every chunk the
+plugin rows its first read found, though the build's plugin calls each run
+in a transaction of their own, and its chunks commit one by one (#1883).
+That is safe for the record: every read the pass keeps is made after its
+run's drain mark, a page records the keys of the rows it was handed, and a
+change made after the mark stays noted for the next Stage (`loadChanges`
+clears only keys first noted up to the mark), which plans every page by
+the keys its own build did not see.
+
+A `byKey` read (plain) is recorded whole: which keys a call reads depends on
+every page it is asked about, so a key-by-key record would differ between a
+Stage that builds one page and a build of every page (the oracle compares
+records too).
 
 Beyond the journal:
 
@@ -333,12 +399,14 @@ Beyond the journal:
   import, or its undo, shows its rows from then on, or no longer, though no
   row changed since the last Stage. The generator reads the keys of the
   stamped imports' rows in their plugin's declared sources
-  (`stampedImportKeys`) and plans from them with the journal's keys. Proof:
-  the plugin oracle's imported comment. A run that fails takes its stamps
-  back (#1959, `unstampImportsOfFailedRun`, from `deploy.fail_run` and the
-  sweep of a run whose process died), so the next run stamps the import
-  again and plans its pages, whether or not it continues the failed build
-  (`incremental-stage-imports.integration.test.ts`).
+  (`stampedImportKeys`) and, through the admin's plugin host, in the tables
+  render points read (`stampedImportRenderKeys`, #1880), and plans from them
+  with the journal's keys. Proof: the plugin oracle's imported comment;
+  plugin-host `render-reads.integration.test.ts` for the render-read tables.
+  A run that fails takes its stamps back (#1959, `unstampImportsOfFailedRun`,
+  from `deploy.fail_run` and the sweep of a run whose process died), so the
+  next run stamps the import again and plans its pages, whether or not it
+  continues the failed build (`incremental-stage-imports.integration.test.ts`).
 - **Page-data regions of kept pages** stay with the run: a Stage copies the
   base build's regions and templates of the pages it keeps into its own run
   (`page-data-regions.ts`), so Publish live hands the plugin-data build every
@@ -349,9 +417,18 @@ Beyond the journal:
   assumes. Proof: the oracle compares the run's regions with those of a
   build of every page.
 - **A plugin's public tables** (`ctx.query`), which visitors write and the
-  journal does not see: while a per-page render point read one, every Stage
-  builds every page and names it. A render point gets no private-files
-  handle.
+  journal does not see: while an undeclared per-page render point read one,
+  every Stage builds every page and names it; a declared point may not read
+  one (its gate refuses it). A render point gets no private-files handle.
+- **A list's overlays** (list resolve): a Stage asks the list-resolve
+  plugins for the overlays of every shared list in every language before it
+  plans, and keeps one digest per list in the build's facts (`list:<id>`): a
+  list whose translations, hidden entries or linked versions changed builds
+  the pages that show it, whichever data it came from. Proof: the plugin
+  oracle's menu entry hidden in German.
+- **A page's alternates** show other pages' addresses: the head point's host
+  records each named page's face (`entry:`) for the page that names it, and
+  the URL annotations' reads every page makes for its own address.
 - **A Stage built while an active plugin did not run** (`deploy_runs.plugin_problems`,
   #1008), or whose run is gone, is never kept from: the next Stage builds
   every page.
@@ -535,10 +612,14 @@ shows it.
 
 ## Not yet
 
-- A plugin's code render points say which pages their data reaches (#1880);
-  until then a change to data a plugin's page output read builds every page
-  (international-site's head and link variants read the shared content).
-  Declared page data is followed by its keys already (epic #1893).
+- A page that shows, in a language other than the default, a plugin source
+  (the language switcher), a content's local list or page properties follows
+  the list-resolve plugin's reads by unit: its translations by address, but
+  every page's placements (`placements:*`) and link faces (`targets:*`) too,
+  so a content edit anywhere builds it again (#1970).
+- A page's placement count is a fact of every module it shows (what the
+  content feed's observers are told): a new page builds every page that
+  shows the site's header (#1872).
 - The whole-site reads outside the page loop (#1882): the missing-description
   gate and the render fingerprint still read the site; the reference check
   keeps per-page records (#1926).

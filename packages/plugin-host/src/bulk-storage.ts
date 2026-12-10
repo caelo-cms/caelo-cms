@@ -70,8 +70,9 @@ import { lockStagedKeys } from "./upsert-key-locks.js";
 
 export { BULK_KEYS_MAX, BULK_READ_MAX_ROWS, BULK_WRITE_MAX };
 
-/** Rows per statement of a bulk read: one `list` page. */
-const PAGE = 1000;
+/** Rows per statement of a bulk read: one `list` page, and the key values one statement of `readByKeys` takes. */
+export const BULK_READ_PAGE = 1000;
+const PAGE = BULK_READ_PAGE;
 
 /** The bulk operations' names, for the host broker. */
 export const BULK_STORAGE_OPS = {

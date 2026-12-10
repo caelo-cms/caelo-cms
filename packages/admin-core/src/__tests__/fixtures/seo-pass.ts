@@ -8,7 +8,7 @@
 
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { BuildPluginServices } from "@caelo-cms/plugin-host";
+import { addressKeysFrom, type BuildPluginServices } from "@caelo-cms/plugin-host";
 import type { TransactionRunner } from "@caelo-cms/query-api";
 import { makeDateFormatter, type PageUrlStyle, type SiteSeoSettings } from "@caelo-cms/shared";
 import {
@@ -67,6 +67,11 @@ export async function runSeoPass(args: {
   const seo = await prepareSeoPass({
     tx: args.tx,
     plugins: args.plugins,
+    // A test build's named pages: what composing their addresses reads.
+    addressKeysOf: async (ids) => {
+      const template = await args.plugins.addressKeyTemplate();
+      return new Map([...new Set(ids)].map((id) => [id, addressKeysFrom(template, id)]));
+    },
     media,
     pageIds: [...new Set(args.pages.map((p) => p.pageId))],
     settings: { titleTemplate: "{page_title}", siteName: null, ...args.settings },

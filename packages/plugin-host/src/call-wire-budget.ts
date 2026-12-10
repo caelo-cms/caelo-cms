@@ -18,6 +18,14 @@ import { SANDBOX_MESSAGE_BYTES } from "./sandbox-protocol.js";
  */
 export const PLUGIN_CALL_ARGS_BYTES = SANDBOX_MESSAGE_BYTES - 64 * 1024;
 
+/**
+ * #1880 — what a sandboxed call's declared rows (`renderOwnRows`) may take
+ * of its arguments: half. Past it, the rows keyed to its items stay behind
+ * (render-own-rows.ts); the call's own arguments keep the other half
+ * (`compositionCalls` sizes its calls to it for a plugin that declares).
+ */
+export const DECLARED_ROWS_WIRE_BYTES = Math.floor(PLUGIN_CALL_ARGS_BYTES / 2);
+
 const encoder = new TextEncoder();
 
 /** The bytes `value` takes as JSON on the wire. */

@@ -34,6 +34,7 @@ import type {
   PublicOperationDef,
 } from "@caelo-cms/plugin-sdk";
 import { admitsPlugins, execute, joinHeldTransaction, pluginAccessOf } from "@caelo-cms/query-api";
+import { RENDER_CORE_READS } from "@caelo-cms/shared";
 import { BULK_KEYS_MAX, BULK_STORAGE_OPS, BULK_WRITE_MAX } from "./bulk-storage.js";
 import { registerPluginChangeOps } from "./change-consumers.js";
 import { makePluginChatTools, makePluginCollections } from "./collections-host.js";
@@ -63,12 +64,14 @@ import { makePluginPrivateFiles } from "./private-files.js";
 import { validatePublicRows } from "./public-row-schema.js";
 import type { PublicRunContext } from "./public-run-context.js";
 import { isPublicSideHost, makeProjectedAdminQuery } from "./published-state.js";
+import { type RenderGate, renderGateOf } from "./render-gate.js";
+import { passCoreRead } from "./render-pass.js";
 import { invocationReads } from "./render-reads.js";
 import type { SandboxKind } from "./sandbox-kind.js";
 import { makePluginSiteMedia } from "./site-media.js";
 import { upsertKeyOf } from "./storage-columns.js";
 import { registerPluginStorageOps, STORAGE_OPS, UPDATE_MANY_MAX } from "./storage-ops.js";
-import { storageReadOf } from "./storage-read-notes.js";
+import { STORAGE_READ_OPS, storageReadOf } from "./storage-read-notes.js";
 import { approvedWriteRefusal } from "./tables/approved-writes.js";
 import {
   collectBeforeRead,
@@ -189,6 +192,12 @@ export async function makePluginContext(
     invocation.origin !== "feed"
       ? { feed: makePluginFeed(plugin, infra) }
       : {};
+  // #1880 — a render call of a point that declares its reads reads only
+  // what it declares: a collection's index, a conversation's tools and an
+  // import's rows are none of it, so no key of its pages would follow them.
+  const gate = renderGateOf(invocation);
+  const inRender = <T extends object>(handle: T): T =>
+    gate ? refusedInDeclaredRender(handle, gate) : handle;
   const baseCtx: PluginContext = {
     api: makePluginApi(plugin, infra),
     theme: makePluginTheme(),
@@ -196,11 +205,11 @@ export async function makePluginContext(
     captcha: makePluginCaptcha(visitorContext),
     invocation: Object.freeze({ ...invocation }),
     ...configHandle,
-    ...collectionsHandle,
-    ...chatToolsHandle,
+    ...inRender(collectionsHandle),
+    ...inRender(chatToolsHandle),
     ...feedHandle,
     ...(!isPublicSideHost(infra) && invocation.origin !== "visitor"
-      ? importsHandle(plugin, infra, importViewOf(invocation))
+      ? inRender(importsHandle(plugin, infra, importViewOf(invocation)))
       : {}),
   };
 
@@ -758,6 +767,10 @@ function makeScopedQuery(
     // must not touch the registry (the handles are lazy by design).
     registerPluginStorageOps(infra.registry, { lockPluginRow: infra.lockPluginRow });
     const input = withImports(opName, rawInput);
+    // #1880 — a render call of a point that declares its reads reads only
+    // what the declaration allows (render-gate.ts).
+    const gate = STORAGE_READ_OPS.has(opName) ? renderGateOf(invocation) : undefined;
+    gate?.storageRead(opName, input);
     // #1878 — a build's per-page render call notes the tables it read,
     // through whichever read operation (storage-read-notes.ts).
     const reads = invocationReads(invocation);
@@ -769,7 +782,8 @@ function makeScopedQuery(
     if (!r.ok) {
       throw new Error("message" in r.error ? String(r.error.message) : r.error.kind);
     }
-    return r.value as T;
+    // #1880 — the rows as the declared point may see them (its `columns`).
+    return (gate ? gate.storageAnswer(opName, input, r.value) : r.value) as T;
   }
 
   /**
@@ -1424,6 +1438,33 @@ function makePluginTheme(): PluginTheme {
  * `ctx.imports` (docs/data-imports.md): a shipped plugin that declares
  * import kinds reads their rows. Its own rows, nothing to grant.
  */
+/**
+ * #1880 — `handles` (`{ collections }`, `{ chatTools }`, `{ imports }`) as a
+ * render call of a point that declares its reads gets them: the same names
+ * (a sandboxed plugin sees the same methods), every method refusing. What
+ * they answer is no row the declaration names, so a page built from it
+ * would not follow its change; the refusal fails the call even when the
+ * plugin catches it (render-gate.ts `refusals`).
+ */
+export function refusedInDeclaredRender<T extends object>(handles: T, gate: RenderGate): T {
+  const wrap = (value: unknown, path: string): unknown => {
+    if (typeof value === "function")
+      return () => {
+        throw gate.refuse(
+          `render point ${gate.point} of plugin "${gate.pluginSlug}": ctx.${path}() is not read in a render that declares its reads — what it answers is no row renderOwnRows declares, so no page would follow its change; read it in a tool or worker and keep the result in a declared table`,
+        );
+      };
+    if (value !== null && typeof value === "object")
+      return Object.freeze(
+        Object.fromEntries(
+          Object.entries(value).map(([k, v]) => [k, wrap(v, path ? `${path}.${k}` : k)]),
+        ),
+      );
+    return value;
+  };
+  return Object.fromEntries(Object.entries(handles).map(([k, v]) => [k, wrap(v, k)])) as T;
+}
+
 function importsHandle(
   plugin: LoadedPlugin,
   infra: PluginHostInfra,
@@ -1568,34 +1609,44 @@ function makePluginCms(
       registerPluginChangeOps(infra.registry);
       const refused = pluginCmsRefusal(infra.registry, plugin.slug, opName, invocation, options);
       if (refused) throw new Error(refused);
+      // #1880 — a declared render point asks core only what it declares.
+      const gate = renderGateOf(invocation);
+      gate?.coreRead(opName, input);
       // #1878 — a build's per-page render call that asks core for data.
       invocationReads(invocation)?.coreOp(plugin.pluginId, plugin.slug, opName);
-      // #1390 — counted per plugin and operation for plugin health; never acted on.
-      const r = await timedPluginOpCall(plugin.slug, opName, () =>
-        execute(
-          infra.registry,
-          infra.adapter,
-          {
-            actorId: plugin.pluginActorId,
-            actorKind: "plugin",
-            requestId: `plugin-${plugin.slug}`,
-            pluginId: plugin.pluginId,
-            ...branch,
-            ...(invocation.origin === "render" && invocation.siteBaseUrl
-              ? { renderSiteBaseUrl: invocation.siteBaseUrl }
-              : {}),
-          },
-          opName,
-          input as unknown,
-        ),
-      );
-      if (!r.ok) {
-        const reason = "message" in r.error ? (r.error as { message: string }).message : "";
-        throw new Error(
-          `ctx.cms.call("${opName}") failed: ${r.error.kind}${reason ? `: ${reason}` : ""}`,
+      const run = async (): Promise<Output> => {
+        // #1390 — counted per plugin and operation for plugin health; never acted on.
+        const r = await timedPluginOpCall(plugin.slug, opName, () =>
+          execute(
+            infra.registry,
+            infra.adapter,
+            {
+              actorId: plugin.pluginActorId,
+              actorKind: "plugin",
+              requestId: `plugin-${plugin.slug}`,
+              pluginId: plugin.pluginId,
+              ...branch,
+              ...(invocation.origin === "render" && invocation.siteBaseUrl
+                ? { renderSiteBaseUrl: invocation.siteBaseUrl }
+                : {}),
+            },
+            opName,
+            input as unknown,
+          ),
         );
-      }
-      return r.value as Output;
+        if (!r.ok) {
+          const reason = "message" in r.error ? (r.error as { message: string }).message : "";
+          throw new Error(
+            `ctx.cms.call("${opName}") failed: ${r.error.kind}${reason ? `: ${reason}` : ""}`,
+          );
+        }
+        return r.value as Output;
+      };
+      // #1880 — a declared render call's site-wide core read is read once per pass.
+      if (!gate) return run();
+      const answer = async (): Promise<Output> => gate.coreAnswer(opName, await run());
+      const siteWide = RENDER_CORE_READS[opName]?.site !== undefined;
+      return passCoreRead(invocation, plugin.pluginId, siteWide, opName, input, answer);
     },
   };
 }
