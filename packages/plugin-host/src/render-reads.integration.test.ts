@@ -18,7 +18,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { registerAdminOps } from "@caelo-cms/admin-core";
-import { definePlugin, renderRowsQuery } from "@caelo-cms/plugin-sdk";
+import { definePlugin, RENDER_OWN_ROWS_BYTES, renderRowsQuery } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { PRECISE_RENDER_READS, pluginTableKey, readKey } from "@caelo-cms/shared";
 import { SQL } from "bun";
@@ -79,7 +79,8 @@ const probe = definePlugin({
     },
     langs: {
       description: "The languages.",
-      columns: { code: "string" },
+      // `blurb`: what a point that sees only `code` never takes (#1880).
+      columns: { code: "string", blurb: "text" },
       direction: { adminOnly: { draft: true } },
     },
     settings: {
@@ -584,6 +585,41 @@ describe("#1880 — a declared render point", () => {
       readKey.pluginRow(pid, "settings", "key", "mode"),
     ]);
     expect(await settingKeys(keyOf("other"))).toEqual([]);
+  });
+
+  it("counts what travels as the point sees it: a hidden column's size moves no read across the limit (#1880)", async () => {
+    const plugin = loadedPlugins.bySlug(SLUG) as LoadedPlugin;
+    const [row] = (await asPlugin(
+      (tx) => tx`INSERT INTO ${tx(SCHEMA)}.langs (code, blurb)
+                 VALUES ('xx', ${"x".repeat(300 * 1024)}) RETURNING id::text AS id`,
+    )) as { id: string }[];
+    try {
+      const readWith = (columns?: Record<string, string[]>) =>
+        renderOwnRowsFor(
+          {
+            ...plugin,
+            definition: {
+              ...plugin.definition,
+              renderOwnRows: {
+                contributions: { tables: ["langs"], ...(columns ? { columns } : {}) },
+              },
+            },
+          } as LoadedPlugin,
+          "contributions",
+          [page.a],
+          renderInvocation(MAIN_RENDER),
+        );
+      // The point sees `code` only: the 300 KB in `blurb` neither travel nor count.
+      const narrow = await readWith({ langs: ["code"] });
+      expect(narrow?.args.ownRows.langs?.map((r) => r.code)).toEqual(
+        expect.arrayContaining(["en", "de", "xx"]),
+      );
+      expect(narrow?.args.ownRows.langs?.some((r) => "blurb" in r)).toBe(false);
+      // The negative control: a point that sees every column takes them, past the limit.
+      await expect(readWith()).rejects.toThrow(`more than the ${RENDER_OWN_ROWS_BYTES} bytes`);
+    } finally {
+      await asPlugin((tx) => tx`DELETE FROM ${tx(SCHEMA)}.langs WHERE id = ${row?.id}::uuid`);
+    }
   });
 
   it("holds back even the table key of an update of columns no point sees (#1880)", () => {

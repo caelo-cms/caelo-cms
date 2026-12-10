@@ -167,6 +167,15 @@ export async function renderOwnRowsFor(
     common.add(key);
   };
   const forItem = (id: string, key: ReadKey) => itemKeys.get(id)?.add(key);
+  /** A row as the point sees it ({@link renderVisibleColumns}), and the cache name of that view. */
+  const seen = (table: string) => {
+    const visible = renderVisibleColumns(spec, table);
+    return {
+      row: (r: ContentFeedRow): ContentFeedRow => (visible ? renderVisibleRow(r, visible) : r),
+      // Points that see different columns of a table keep different views.
+      key: visible ? `${table}|${[...visible].sort().join(",")}` : table,
+    };
+  };
   const add = (table: string, rows: readonly ContentFeedRow[], c: RenderRowsCover) => {
     const have = ownRows[table] ?? [];
     const seen = new Set(have.map((r) => String(r.id)));
@@ -210,7 +219,8 @@ export async function renderOwnRowsFor(
     // of its rows, not one per 1000 asked items that mostly have none:
     // variant rows exist for the translated pages only (#1212 cost test).
     // That is how international-site read them before it declared its reads.
-    let all = readWhole.get(table) ?? pass?.whole.get(table) ?? pass?.complete.get(table);
+    const view = seen(table).key;
+    let all = readWhole.get(view) ?? pass?.whole.get(view) ?? pass?.complete.get(table);
     if (all === undefined && wanted.length > BULK_READ_PAGE) {
       // Whole only while the table is not much larger than the keys asked:
       // past that, reading by key costs less (and a table past the bulk
@@ -218,7 +228,7 @@ export async function renderOwnRowsFor(
       const whole = await readWholeUpTo(table, Math.max(2 * wanted.length, BULK_READ_PAGE));
       if (whole !== null) {
         all = whole;
-        readWhole.set(table, whole);
+        readWhole.set(view, whole);
         if (pass) {
           pass.complete.set(table, whole);
           pass.size += whole.length;
@@ -254,19 +264,27 @@ export async function renderOwnRowsFor(
     new Error(
       `plugin "${plugin.slug}": its renderOwnRows.${point} whole tables, value reads and distinct values take more than the ${RENDER_OWN_ROWS_BYTES} bytes that travel with every render call — key the rows to the chunk's items (renderOwnRows.${point}.byItem) instead of reading whole tables`,
     );
+  // What travels counts as the point sees it: a change of a column it does
+  // not see must not move a read across the limit (it reaches no page).
   const weigh = (value: unknown) => {
     wholeBytes += Buffer.byteLength(JSON.stringify(value));
     if (wholeBytes > RENDER_OWN_ROWS_BYTES) throw tooLarge();
   };
-  /** A table read whole (only up to what the call may take), through the pass's cache. */
+  const weighRows = (table: string, rows: readonly ContentFeedRow[]) =>
+    weigh(rows.map(seen(table).row));
+  /**
+   * A table read whole as the point sees it (only up to what the call may
+   * take), through the pass's cache.
+   */
   const whole = async (table: string): Promise<ContentFeedRow[]> => {
-    const cached = readWhole.get(table) ?? pass?.whole.get(table);
+    const view = seen(table);
+    const cached = readWhole.get(view.key) ?? pass?.whole.get(view.key);
     if (cached) return cached;
-    const read = await readAllWithin(q, table, RENDER_OWN_ROWS_BYTES - wholeBytes);
+    const read = await readAllWithin(q, table, RENDER_OWN_ROWS_BYTES - wholeBytes, view.row);
     if (read.over) throw tooLarge();
     const rows = frozen(read.rows);
-    readWhole.set(table, rows);
-    pass?.whole.set(table, rows);
+    readWhole.set(view.key, rows);
+    pass?.whole.set(view.key, rows);
     return rows;
   };
   // The small tables read whole first: a fixed key of one of them is then
@@ -290,7 +308,8 @@ export async function renderOwnRowsFor(
           ? String(x).startsWith(v.prefix)
           : (v.equals ?? []).some((e) => renderKeyText(kind, e) === renderKeyText(kind, x));
       });
-    const cacheKey = `scan:${table}:${JSON.stringify(decls)}`;
+    const view = seen(table);
+    const cacheKey = `scan:${view.key}:${JSON.stringify(decls)}`;
     let rows = pass?.whole.get(cacheKey);
     if (rows === undefined) {
       rows = [];
@@ -301,8 +320,9 @@ export async function renderOwnRowsFor(
           await q.readAllPage<ContentFeedRow>(table, undefined, after, WHOLE_PAGE_BYTES);
         for (const r of page.rows) {
           if (!matches(r)) continue;
-          rows.push(r);
-          kept += Buffer.byteLength(JSON.stringify(r));
+          const row = view.row(r);
+          rows.push(row);
+          kept += Buffer.byteLength(JSON.stringify(row));
           if (kept > RENDER_OWN_ROWS_BYTES - wholeBytes) throw tooLarge();
         }
         if (page.next === null) break;
@@ -377,7 +397,7 @@ export async function renderOwnRowsFor(
         fromScan !== undefined
           ? fromScan.filter((r) => values.includes(String(r[v.column])))
           : await keyed(v.table, v.column, values);
-      weigh(rows);
+      weighRows(v.table, rows);
       add(v.table, rows, { column: v.column, values });
       for (const value of values) forEvery(readKey.pluginRow(pid, v.table, v.column, value));
     } else if (v.prefix !== undefined) {
@@ -385,7 +405,7 @@ export async function renderOwnRowsFor(
       const rows = (scanned.get(v.table) ?? []).filter(
         (r) => typeof r[v.column] === "string" && (r[v.column] as string).startsWith(prefix),
       );
-      weigh(rows);
+      weighRows(v.table, rows);
       add(v.table, rows, { column: v.column, prefix });
       forEvery(readKey.pluginRowPrefix(pid, v.table, v.column, prefix));
     }
@@ -405,7 +425,7 @@ export async function renderOwnRowsFor(
   // Small tables whole.
   for (const table of spec.tables ?? []) {
     const rows = await whole(table);
-    weigh(rows);
+    weighRows(table, rows);
     add(table, rows, { all: true });
     forEvery(pluginTableKey(pid, table));
     forEvery(readKey.pluginReaders(pid, table));
