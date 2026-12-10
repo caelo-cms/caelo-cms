@@ -82,7 +82,9 @@ export async function writeProvenOrganisation(
 export const getGoogleOrganisationOp = defineOperation({
   name: "google_organisation.get",
   readScope: "request",
-  actorScope: ["human", "ai", "system"],
+  // Why human-only: backs the Owner's Settings → Google sign-in page; the
+  // gate reads the record inside its own op, so the agent needs no tool.
+  actorScope: ["human", "system"],
   database: "cms_admin",
   input: z.object({}).strict(),
   output: z.object({
