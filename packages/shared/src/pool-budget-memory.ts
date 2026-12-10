@@ -31,10 +31,14 @@
  * docs/dev/connection-budget.md, "The memory half"). `idle`, `schemaWork`
  * and `small` were set from measurements on PostgreSQL 16 and 17
  * ({@link MEASURED_POSTGRES_MAJORS}), which agreed within half a MB on
- * each (2026-12-01). The numbers since manifest format 2, which set
- * `adminPool`, are PostgreSQL 17 only: 16 has not been measured with
- * format 2. The comments below give the PostgreSQL 17.11 numbers at
- * migration 1125. admin-core's
+ * each (2026-12-01). Since #1971 the test measures on a seeded site whose
+ * tables are analyzed, as production's are, and counts the catalog cache
+ * by what it uses, not by the 8 MB block it grows in. With manifest format
+ * 2 and migration 1188 it was measured on both majors again (2026-12-10):
+ * PostgreSQL 16.16 (`postgres:16`, the release gate's image) read 0.2 MB
+ * or less below 17.12 on every row (adminPool 33.85 MB against 34.01).
+ * The comments below give the 17.12 numbers, `held` with the plain sum of
+ * the contexts in brackets. admin-core's
  * `backend-memory.integration.test.ts` measures the schema's share again
  * on every run and fails when it outgrows these.
  */
@@ -43,25 +47,31 @@ export const BACKEND_MEMORY_MB = {
    * A pooled cms_admin connection of the admin: one that has read every
    * table and fired every trigger of the largest schema a release has, the
    * core schema with every shipped plugin active as the plugin-host loader
-   * provisions it (36.27 MB in PR CI: 293 tables, 571 triggers, with the
-   * incremental Stage's record tables of #1927; 35.5–35.6 MB at 286
-   * tables before them; the core schema alone 26.5 MB). Not its ceiling:
-   * the driver's cache of prepared statements (Bun.SQL keeps up to 1,024
-   * per connection) adds up to 28.6 MB for a connection that has run
-   * everything, about 65 MB in all.
+   * provisions it: 34.0 MB (34.3) at 305 tables and 571 triggers, on a
+   * seeded and analyzed site (#1971). It was 36.6 MB (36.9) before
+   * migration 1188 dropped the plan every journal and draft-head trigger
+   * copy kept for its `RETURN NULL`; PR CI had measured 36.27 MB without
+   * statistics at 293 tables. Not its ceiling: the driver's cache of
+   * prepared statements (Bun.SQL keeps up to 1,024 per connection) adds up
+   * to 28.6 MB for a connection that has run everything, about 65 MB in
+   * all. Since #1971 a pooled connection lives at most five minutes
+   * (query-api's POOL_MAX_LIFETIME_SECONDS), so it holds what five minutes
+   * of work brought it.
    * A connection holds part of each. Before format 2, production put the
    * average of a pooled connection at 30–33 MB (searchVIU, 2026-12-01: swap
    * against backend count), and a load run measured 37.5–39.7 MB in each of
    * the four pooled connections after ten minutes of 15 MCP agents, an
    * editor and Stages in a row (docs/dev/connection-budget.md, "What the
-   * default install's pools carry").
+   * default install's pools carry"). The real admin, every flow of a
+   * working day for eight minutes on a seeded site of 362 pages: 31–34 MB
+   * with connections that lived as long as the instance, at most 23 MB
+   * with the lifetime and 1188 ("What a pooled connection holds at work").
    *
-   * 37 is the measured 36.27 MB rounded up to the next whole MB (the
-   * maintainer's rule of 2026-12-04, "adminPool = the measured value,
-   * rounded up": format 2 puts every active plugin's visitor tables in
-   * cms_admin, and #1927 added the Stage's build record). It was 36 at
-   * 286 tables, and 32 by the decision of 2026-12-01, when the plugins'
-   * tables brought the schema's share to 30.3 MB. The headroom
+   * 37 is the schema's share rounded up (the maintainer's rule of
+   * 2026-12-04, "adminPool = the measured value, rounded up"; 36.27 MB in
+   * PR CI then), and holds with 3 MB to spare since 1188. It was 36 at 286
+   * tables, and 32 by the decision of 2026-12-01, when the plugins' tables
+   * brought the schema's share to 30.3 MB. The headroom
    * (`SERVER_MEMORY_HEADROOM_SHARE`) carries the difference to what a
    * pooled connection holds: on the default db-f1-micro's pool of 4 that
    * is 11 MB at the load run's 39.7 MB and 112 MB at the ceiling, of
@@ -73,21 +83,21 @@ export const BACKEND_MEMORY_MB = {
   /**
    * A short-lived cms_admin connection that walks the schema once and
    * closes: a migration run, a static-generator build. Reading every table
-   * once: 12.7 MB with every shipped plugin active (11.8–11.9 MB for the
-   * core schema alone).
+   * once: 11.5 MB (12.7) with every shipped plugin active, 9.7 MB (11.9)
+   * for the core schema alone.
    */
   schemaWork: 13,
   /**
    * A connection that works on a few tables: every connection on
    * cms_public or cms_public_staging (the admin's and the gateways'), and a
    * job's serial query stream. Reading every table of cms_public or
-   * cms_public_staging with every shipped plugin active: 3.3 MB as the
-   * admin, 3.1 MB as a gateway's login.
+   * cms_public_staging with every shipped plugin active: 2.4 MB (3.2) as
+   * the admin, 2.1 MB (3.0) as a gateway's login.
    */
   small: 4,
   /**
    * A connection that runs no queries of its own: LISTEN, the provider's
-   * agents. 1.4 MB.
+   * agents. 1.3 MB.
    */
   idle: 2,
 } as const;
@@ -96,8 +106,8 @@ export const BACKEND_MEMORY_MB = {
  * The PostgreSQL majors {@link BACKEND_MEMORY_MB} was measured on: 16,
  * which every adapter deploys and the release gate runs, and 17, which PR
  * CI and the dev stack run (2026-12-01: 16.16 and 17.12 agree within
- * 0.5 MB on every number; manifest format 2's numbers, which raised
- * `adminPool` on 2026-12-04, are measured on 17 only).
+ * 0.5 MB on every number; 2026-12-10, with manifest format 2 and the
+ * method of #1971: within 0.2 MB).
  *
  * What a backend keeps per table and per trigger is the server's own
  * bookkeeping, so another major has to be measured before the constants

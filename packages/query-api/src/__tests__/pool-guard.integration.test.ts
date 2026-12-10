@@ -455,8 +455,9 @@ describe("#1772 — a pool is at its cap whenever it is used", () => {
     // next connection in turn and opens a new one until the pool is full,
     // so a pool never follows its load down. If this fails, Bun changed
     // how it picks a connection: read that section again, the adapter's
-    // POOL_IDLE_TIMEOUT_SECONDS and what BACKEND_MEMORY_MB.adminPool
-    // assumes about the age of pooled connections.
+    // POOL_IDLE_TIMEOUT_SECONDS and POOL_MAX_LIFETIME_SECONDS, and what
+    // BACKEND_MEMORY_MB.adminPool assumes about the age of pooled
+    // connections.
     const pooled = new DatabaseAdapter({
       adminDatabaseUrl: ADMIN_URL,
       publicDatabaseUrl: PUBLIC_URL,
@@ -503,6 +504,45 @@ describe("#1772 — a pool is at its cap whenever it is used", () => {
       await one.end();
     }
   }, 60_000);
+});
+
+describe("#1971 — a pooled connection lives at most POOL_MAX_LIFETIME_SECONDS", () => {
+  it("a transaction finishes on its connection past the lifetime, and later checkouts get new ones", async () => {
+    // The lifetime bounds what a pooled connection holds (the adapter's
+    // POOL_MAX_LIFETIME_SECONDS). It must never cut a transaction short:
+    // the adapter's transactions run on a reserved connection, which Bun
+    // replaces only after the reservation ends. If this fails, Bun changed
+    // what maxLifetime does to a busy connection: read that constant again.
+    const aging = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+      poolMax: POOL_MAX,
+      poolMaxLifetimeSeconds: 1,
+    });
+    const PID = sql`SELECT pg_backend_pid() AS pid`;
+    try {
+      await aging.verifyRoles();
+      const long = await aging.withAdminTransaction(ctx, async (tx) => {
+        const before = (await tx.execute(PID)) as unknown as { pid: number }[];
+        await tx.execute(sql`SELECT pg_sleep(1.5)`);
+        const after = (await tx.execute(PID)) as unknown as { pid: number }[];
+        return { before: before[0]?.pid ?? 0, after: after[0]?.pid ?? -1 };
+      });
+      expect(long.after).toBe(long.before);
+      await Bun.sleep(1_200);
+      const later = new Set<number>();
+      for (let i = 0; i < POOL_MAX * 2; i++) {
+        const rows = await aging.withAdminTransaction(
+          ctx,
+          async (tx) => (await tx.execute(PID)) as unknown as { pid: number }[],
+        );
+        later.add(rows[0]?.pid ?? 0);
+      }
+      expect(later.has(long.before)).toBe(false);
+    } finally {
+      await aging.close();
+    }
+  }, 30_000);
 });
 
 describe("pool acquire deadline", () => {

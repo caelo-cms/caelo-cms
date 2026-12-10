@@ -13,7 +13,13 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { resolvePoolMax, resolvePublicPoolMax } from "../adapter.js";
+import {
+  DB_POOL_MAX_LIFETIME_ENV,
+  POOL_MAX_LIFETIME_SECONDS,
+  resolvePoolMax,
+  resolvePoolMaxLifetime,
+  resolvePublicPoolMax,
+} from "../adapter.js";
 
 const ENV_KEY = "CAELO_DB_POOL_MAX";
 
@@ -111,5 +117,37 @@ describe("resolvePublicPoolMax", () => {
     process.env[PUBLIC_KEY] = "1";
     process.env[ENV_KEY] = "9";
     expect(() => resolvePublicPoolMax(undefined, undefined)).toThrow(/CAELO_DB_PUBLIC_POOL_MAX/);
+  });
+});
+
+describe("#1971 — resolvePoolMaxLifetime", () => {
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    saved = process.env[DB_POOL_MAX_LIFETIME_ENV];
+    delete process.env[DB_POOL_MAX_LIFETIME_ENV];
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env[DB_POOL_MAX_LIFETIME_ENV];
+    else process.env[DB_POOL_MAX_LIFETIME_ENV] = saved;
+  });
+
+  it("is the five-minute lifetime when nothing sets one", () => {
+    expect(POOL_MAX_LIFETIME_SECONDS).toBe(300);
+    expect(resolvePoolMaxLifetime(undefined)).toBe(300);
+  });
+
+  it("prefers the option, then the env; 0 means no lifetime", () => {
+    process.env[DB_POOL_MAX_LIFETIME_ENV] = "0";
+    expect(resolvePoolMaxLifetime(undefined)).toBe(0);
+    expect(resolvePoolMaxLifetime(1)).toBe(1);
+  });
+
+  it("throws on a malformed value instead of using the default", () => {
+    process.env[DB_POOL_MAX_LIFETIME_ENV] = "five minutes";
+    expect(() => resolvePoolMaxLifetime(undefined)).toThrow(/CAELO_DB_POOL_MAX_LIFETIME_SECONDS/);
+    delete process.env[DB_POOL_MAX_LIFETIME_ENV];
+    expect(() => resolvePoolMaxLifetime(-1)).toThrow(/poolMaxLifetimeSeconds option/);
   });
 });
