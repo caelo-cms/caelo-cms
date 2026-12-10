@@ -6,10 +6,11 @@
  * build lost, never touches the served slot, and writes the manifest last.
  */
 
+import { heapStats } from "bun:jsc";
 import { describe, expect, it } from "bun:test";
 import { stagedManifestKey, stagingSlotLocation } from "@caelo-cms/shared";
 import type { Bucket, File } from "@google-cloud/storage";
-import { GcsSlotSync } from "../staging-slots.js";
+import { GcsSlotSync, SLOT_PARALLEL_WRITES } from "../staging-slots.js";
 
 const RUN_A = "0b7c0d6e-1111-4111-8111-111111111111";
 const RUN_B = "0b7c0d6e-2222-4222-8222-222222222222";
@@ -124,6 +125,51 @@ describe("#1330 GcsSlotSync", () => {
     });
     await expect(sync.finish({ runId: RUN_A, pageUrlStyle: "directory" })).rejects.toThrow(/quota/);
     expect(b.objects.has(stagedManifestKey("_slots/a"))).toBe(false);
+  });
+});
+
+/** Promise reactions alive now, after a full collection. */
+function liveReactions(): number {
+  Bun.gc(true);
+  const counts = heapStats().objectTypeCounts as Record<string, number>;
+  return (counts.SlimPromiseReaction ?? 0) + (counts.FullPromiseReaction ?? 0);
+}
+
+describe("#1971 GcsSlotSync's write window", () => {
+  it("a take waiting for a write to end leaves nothing on the writes in flight", async () => {
+    const WAITING = 300;
+    // The metric sees what the window used to do: a race over every write
+    // in flight leaves a reaction on each until it settles.
+    const pending = Array.from({ length: SLOT_PARALLEL_WRITES }, () => new Promise<void>(() => {}));
+    const raceBefore = liveReactions();
+    for (let i = 0; i < WAITING; i++) void Promise.race(pending);
+    expect(liveReactions() - raceBefore).toBeGreaterThan(WAITING * SLOT_PARALLEL_WRITES * 0.9);
+
+    const b = fakeBucket();
+    const sync = await GcsSlotSync.open(b.bucket, null);
+    const release: (() => void)[] = [];
+    const held = async (dest: File) => {
+      await new Promise<void>((resolve) => release.push(resolve));
+      await dest.save("held");
+    };
+    for (let i = 0; i < SLOT_PARALLEL_WRITES; i++) {
+      await sync.take(`held-${i}.html`, { type: "text/html", hash: `h${i}` }, held);
+    }
+    const before = liveReactions();
+    const waiting = Array.from({ length: WAITING }, (_, i) =>
+      sync.take(`waiting-${i}.html`, { type: "text/html", hash: `w${i}` }, async (dest) => {
+        await dest.save("w");
+      }),
+    );
+    await Bun.sleep(10);
+    // One waiter each, not one reaction per write in flight per waiter.
+    expect(liveReactions() - before).toBeLessThan(WAITING * 10);
+    // Every write that ends lets one waiting take start, until all are written.
+    while (release.length < SLOT_PARALLEL_WRITES) await Bun.sleep(1);
+    for (const go of release.splice(0)) go();
+    await Promise.all(waiting);
+    const summary = await sync.finish({ runId: RUN_A, pageUrlStyle: "directory" });
+    expect(summary.written).toBe(SLOT_PARALLEL_WRITES + WAITING);
   });
 });
 

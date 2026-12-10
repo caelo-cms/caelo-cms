@@ -103,6 +103,15 @@ export class GcsSlotSync {
   }[] = [];
   /** #1883 — writes in flight, with the chunk they were taken in. */
   readonly #inflight = new Map<Promise<void>, number>();
+  /**
+   * #1971 — the takes waiting for a write to end, woken one per write that
+   * ends. Not `Promise.race` over the writes in flight: every race leaves a
+   * reaction on each of the 200 writes until that write settles, so a write
+   * that stays in flight while thousands of others end holds thousands of
+   * them (379,306 reactions, 13 MB, after a 1,000-page Stage in the
+   * build-memory test).
+   */
+  readonly #slotWaiters: (() => void)[] = [];
   /** #1883 — the chunk takes belong to now ({@link checkpoint} closes it). */
   #epoch = 0;
   /** #1883 — the one writer of checkpoint objects: each waits for the one before. */
@@ -346,7 +355,8 @@ export class GcsSlotSync {
     // stop naming it before its bytes may change (one object for all the
     // retractions that wait together).
     const retracted = this.#known.delete(path) ? this.#retract(path) : null;
-    while (this.#inflight.size >= SLOT_PARALLEL_WRITES) await Promise.race(this.#inflight.keys());
+    while (this.#inflight.size >= SLOT_PARALLEL_WRITES)
+      await new Promise<void>((resolve) => this.#slotWaiters.push(resolve));
     // Again after the wait: the sync may have been given up meanwhile, and a
     // write started now would land after abort() returned.
     if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
@@ -364,7 +374,10 @@ export class GcsSlotSync {
           this.#failure ??= e instanceof Error ? e : new Error(String(e));
         },
       )
-      .finally(() => this.#inflight.delete(running));
+      .finally(() => {
+        this.#inflight.delete(running);
+        this.#slotWaiters.shift()?.();
+      });
     this.#inflight.set(running, epoch);
   }
 

@@ -34,6 +34,15 @@
  * Stage moves a media byte. The media's first upload, in the 1k Stage only,
  * read as up to 14 MB while it ran, and a sample that hit it took that much
  * off the growth (CI read the 1k peak anywhere from 0 to 18 MB).
+ *
+ * #1971 — two more things made the growth swing, between 20 and 45 MB in
+ * CI against the 35 MB allowed. The clones' media were paths the link check
+ * reports, two findings on every page that the Stage's link check holds for
+ * the whole site (see `mediaIds`); and the staging slot's write window raced
+ * every write in flight on every file, leaving up to 13 MB of promise
+ * reactions alive for a moment of the build (deploy/staging-slots.ts). With
+ * both gone the growth reads 8–12 MB, the link check's chunk of 4,000 pages
+ * at 10k; the log line gives the peak of each part of both Stages.
  */
 
 import { heapStats } from "bun:jsc";
@@ -118,7 +127,16 @@ let templateId = "";
 let heroId = "";
 let headerId = "";
 let headerContent = "";
-const mediaSlugs: string[] = [];
+/**
+ * The media library's ids. The pages reference them as `caelo:media/<id>`,
+ * which is what the write ops store (#724): a cloned page must hold what
+ * its op-built original holds. #1971 — the clones held `/_caelo/media/<slug>`
+ * paths, which the link check reports as literal links: two findings on
+ * every page, which the Stage's link check (#1882, #1926) keeps in memory
+ * for the whole site, about 3.7 KB per page, and which made the growth read
+ * up to 37 MB against the 35 MB this test allows.
+ */
+const mediaIds: string[] = [];
 const restore: (() => Promise<void>)[] = [];
 let seeded = 0;
 
@@ -177,7 +195,7 @@ async function photo(seed: number): Promise<Uint8Array> {
 async function seedTo(n: number): Promise<void> {
   const from = seeded + 1;
   if (n < from) return;
-  const slugs = JSON.stringify(mediaSlugs);
+  const ids = JSON.stringify(mediaIds);
   await system(async (tx) => {
     await tx`
       INSERT INTO pages (slug, title, template_id, status)
@@ -192,8 +210,8 @@ async function seedTo(n: number): Promise<void> {
       SELECT ${heroId}::uuid, 'mem-hero-' || g,
              jsonb_build_object(
                'hero_title', 'Memory page ' || g,
-               'hero_image', '/_caelo/media/' || ((${slugs}::text)::jsonb ->> (g % ${MEDIA})),
-               'inline_image', '/_caelo/media/' || ((${slugs}::text)::jsonb ->> ((g + 7) % ${MEDIA})),
+               'hero_image', 'caelo:media/' || ((${ids}::text)::jsonb ->> (g % ${MEDIA})),
+               'inline_image', 'caelo:media/' || ((${ids}::text)::jsonb ->> ((g + 7) % ${MEDIA})),
                'body', repeat('Copy of page ' || g || ' about crawling, rendering and indexing. ', 40))
       FROM generate_series(${from}::int, ${n}::int) g`;
     await tx`
@@ -230,6 +248,8 @@ interface StageResult {
   adminLiveSamples: number;
   /** Where in the Stage the peak was read ({@link stagePart}). */
   adminLivePeakIn: string;
+  /** #1971 — the peak of each part of the Stage, so a failure says which part grew. */
+  adminLiveByPart: Readonly<Record<string, number>>;
   /** Media files (by gzip hash) this Stage uploaded. */
   mediaUploaded: number;
   /** Media files this Stage wrote into the staging slot (#1330). */
@@ -291,6 +311,8 @@ interface LivePeak {
   /** `performance.now()` of the sample that read it. */
   readonly at: number;
   readonly samples: number;
+  /** #1971 — the most it added in each part of the Stage ({@link stagePart}). */
+  readonly byPart: Readonly<Record<string, number>>;
 }
 
 /**
@@ -303,21 +325,25 @@ async function peakLive<T>(run: () => Promise<T>): Promise<[T, LivePeak]> {
   let peak = start;
   let at = performance.now();
   let samples = 0;
+  const byPart: Record<string, number> = {};
   let running = true;
   const loop = (async () => {
     while (running) {
       await Bun.sleep(LIVE_SAMPLE_MS);
       const mb = liveMb();
+      const now = performance.now();
+      const part = stagePart(now);
+      byPart[part] = Math.max(byPart[part] ?? 0, mb - start);
       if (mb > peak) {
         peak = mb;
-        at = performance.now();
+        at = now;
       }
       samples += 1;
     }
   })();
   try {
     const out = await run();
-    return [out, { mb: peak - start, at, samples }];
+    return [out, { mb: peak - start, at, samples, byPart }];
   } finally {
     running = false;
     await loop;
@@ -391,6 +417,7 @@ async function stage(): Promise<StageResult> {
     adminLivePeakMb: live.mb,
     adminLiveSamples: live.samples,
     adminLivePeakIn: stagePart(live.at),
+    adminLiveByPart: live.byPart,
     mediaUploaded: (await mediaHashes()).filter((h) => hosting.uploaded.slice(before).includes(h))
       .length,
     slotMediaWrites: slots.writes
@@ -433,7 +460,7 @@ beforeAll(async () => {
     const sha = new Bun.CryptoHasher("sha256").update(body).digest("hex");
     const result = await runMediaPipeline(sha, "image/jpeg", body);
     for (const v of result.variants) await storage.put(v.storageKey, v.body, v.contentType);
-    const up = await ok<{ slug: string }>("media.upload", {
+    const up = await ok<{ assetId: string }>("media.upload", {
       sha256: sha,
       originalName: `memory-${i}.jpg`,
       name: `memory-photo-${i}`,
@@ -453,7 +480,7 @@ beforeAll(async () => {
         digest: v.digest,
       })),
     });
-    mediaSlugs.push(up.slug);
+    mediaIds.push(up.assetId);
   }
 
   templateId = (
@@ -563,8 +590,16 @@ describe("#1271 Stage memory is flat in the site's size", () => {
       ).toBeLessThan(MAX_GROWTH_MB);
       // What the admin keeps alive grows by a small record per page.
       const liveGrowthMb = large.adminLivePeakMb - small.adminLivePeakMb;
+      const parts = [
+        ...new Set([...Object.keys(small.adminLiveByPart), ...Object.keys(large.adminLiveByPart)]),
+      ]
+        .map(
+          (part) =>
+            `${part} ${(small.adminLiveByPart[part] ?? 0).toFixed(1)} / ${(large.adminLiveByPart[part] ?? 0).toFixed(1)} MB`,
+        )
+        .join("; ");
       console.info(
-        `[build-memory] admin live growth ${liveGrowthMb.toFixed(1)} MB; peaks: 1k ${small.adminLivePeakMb.toFixed(1)} MB in ${small.adminLivePeakIn}, 10k ${large.adminLivePeakMb.toFixed(1)} MB in ${large.adminLivePeakIn}`,
+        `[build-memory] admin live growth ${liveGrowthMb.toFixed(1)} MB; peaks: 1k ${small.adminLivePeakMb.toFixed(1)} MB in ${small.adminLivePeakIn}, 10k ${large.adminLivePeakMb.toFixed(1)} MB in ${large.adminLivePeakIn}; by part, 1k / 10k: ${parts}`,
       );
       expect(large.adminLiveSamples).toBeGreaterThan(10);
       expect(liveGrowthMb * 1048576).toBeLessThan(
