@@ -105,11 +105,14 @@ export class GcsSlotSync {
   readonly #inflight = new Map<Promise<void>, number>();
   /**
    * #1971 — the takes waiting for a write to end, woken one per write that
-   * ends. Not `Promise.race` over the writes in flight: every race leaves a
-   * reaction on each of the 200 writes until that write settles, so a write
-   * that stays in flight while thousands of others end holds thousands of
-   * them (379,306 reactions, 13 MB, after a 1,000-page Stage in the
-   * build-memory test).
+   * ends, and all at once when no write may start any more (a write failed,
+   * the sync was given up or finished: {@link #wakeAllWaiters}). Not
+   * `Promise.race` over the writes in flight: every race leaves a reaction
+   * on each of the 200 writes until that write settles, so a write that
+   * stays in flight while thousands of others end holds thousands of them
+   * (379,306 reactions, 13 MB, after a 1,000-page Stage in the build-memory
+   * test), and each write that ended woke every waiting take to race again
+   * (about 1.8 ms of CPU per write with 200 takes waiting).
    */
   readonly #slotWaiters: (() => void)[] = [];
   /** #1883 — the chunk takes belong to now ({@link checkpoint} closes it). */
@@ -355,7 +358,15 @@ export class GcsSlotSync {
     // stop naming it before its bytes may change (one object for all the
     // retractions that wait together).
     const retracted = this.#known.delete(path) ? this.#retract(path) : null;
-    while (this.#inflight.size >= SLOT_PARALLEL_WRITES)
+    // #1971 review — this take may stop below before its write chains on the
+    // retraction, and a retraction that fails must still fail the sync, not
+    // go unhandled.
+    retracted?.catch((e: unknown) => this.#fail(e));
+    while (
+      this.#inflight.size >= SLOT_PARALLEL_WRITES &&
+      this.#state === "open" &&
+      this.#failure === null
+    )
       await new Promise<void>((resolve) => this.#slotWaiters.push(resolve));
     // Again after the wait: the sync may have been given up meanwhile, and a
     // write started now would land after abort() returned.
@@ -370,15 +381,29 @@ export class GcsSlotSync {
           this.#written += 1;
           recorded();
         },
-        (e: unknown) => {
-          this.#failure ??= e instanceof Error ? e : new Error(String(e));
-        },
+        (e: unknown) => this.#fail(e),
       )
       .finally(() => {
         this.#inflight.delete(running);
         this.#slotWaiters.shift()?.();
       });
     this.#inflight.set(running, epoch);
+  }
+
+  /** A write failed: the sync fails, and no waiting take may start one. */
+  #fail(e: unknown): void {
+    this.#failure ??= e instanceof Error ? e : new Error(String(e));
+    this.#wakeAllWaiters();
+  }
+
+  /**
+   * #1971 review — wake every waiting take once no write may start any more.
+   * A write that ends wakes one take; a take that then stops (the sync
+   * failed, was given up or finished) would not pass that on, and with more
+   * takes waiting than writes in flight the rest would wait for good.
+   */
+  #wakeAllWaiters(): void {
+    for (const wake of this.#slotWaiters.splice(0)) wake();
   }
 
   /**
@@ -392,6 +417,7 @@ export class GcsSlotSync {
   async abort(): Promise<void> {
     if (this.#state === "finished") return;
     this.#state = "aborted";
+    this.#wakeAllWaiters();
     await Promise.allSettled(this.#inflight.keys());
     await this.#writer;
   }
@@ -408,6 +434,7 @@ export class GcsSlotSync {
   }): Promise<SlotSyncSummary> {
     if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
     this.#state = "finished";
+    this.#wakeAllWaiters();
     await Promise.all(this.#inflight.keys());
     await this.#writer;
     if (this.#failure) {
