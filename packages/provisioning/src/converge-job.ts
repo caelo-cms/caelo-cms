@@ -16,7 +16,9 @@
  *     verifies its signature (release-manifest.ts), and decides
  *     (upgrader-assess.ts, `route: "converge"`): no downgrade, nothing
  *     below minFromVersion, no automatic converge unless the policy allows
- *     it; then it checks its own IAM access (converge-job-preflight.ts) and
+ *     it. The direct floor is not stage 1's to judge: the target's code
+ *     installs a stepping stone where one is needed (#HOP). Then it checks
+ *     its own IAM access (converge-job-preflight.ts) and
  *     stops on anything missing — except a role of the self-grant
  *     allowlist, which it leaves to stage 2.
  *     Then it verifies the target's ops image, points this job at it BY DIGEST and starts a new
@@ -24,7 +26,12 @@
  *     the converge logic always comes from the release it installs.
  *
  *   Stage 2 — the job runs the TARGET release's ops image (its own
- *     version is the request's). It verifies the manifest again, checks
+ *     version is the request's). Below the target's direct floor (#HOP)
+ *     it first installs the stepping stones the signed manifests name
+ *     (upgrader-assess.ts `assessUpgradePath`): a stone with the contract
+ *     the services run rolls only its images (upgrade/stone-roll.ts), one
+ *     with the target's contract gets the whole upgrade below; then the
+ *     target. For the target it verifies the manifest again, checks
  *     that the image it runs is the one the manifest signs, takes the
  *     install's state lock (#815; the upgrader job and the terminal
  *     `upgrade` take the same one, so they exclude each other), grants its
@@ -35,20 +42,27 @@
  *     install.json + the infrastructure contract → the request's end.
  *
  * Resume. Every stage-2 fact a successor must not recompute (the backup,
- * the revisions that served before, the release it judges from) is in the
- * checkpoint (converge-checkpoint.ts). A killed execution leaves its
+ * the revisions that served before, the release it judges from, the
+ * stepping stone it was installing) is in the checkpoint
+ * (converge-checkpoint.ts). A killed execution leaves its
  * request `running`; starting the job again (the page's "Continue", or
  * any new request for the same release) adopts it once Cloud Run says the
  * old execution has ended, and resumes from the checkpoint.
  *
  * Inputs. The job takes no argument and no env: the request row (a
  * version), install.json in the ops bucket (which the admin cannot write)
- * and the signed manifest decide everything. All side effects come in
+ * and the signed manifests (the target's, and the stepping stones' the
+ * fixed registry lists) decide everything. All side effects come in
  * through {@link ConvergeJobDeps}, so the run is tested against fakes;
  * converge-job-gcp.ts wires the real ones and `@caelo-cms/platform-updater`
  * the database (`caelo-ops converge-job`).
  */
 
+import {
+  type ReleaseVersionsResult,
+  releaseDirectFromVersion,
+  updatePathText,
+} from "@caelo-cms/shared";
 import type { ConvergeCheckpoint } from "./converge-checkpoint.js";
 import {
   CONVERGE_PREFLIGHT_VOICE,
@@ -69,11 +83,23 @@ import {
   type SelfHandoverDeps,
 } from "./job-handover.js";
 import { provisionerServiceAccountEmail } from "./provisioner-identity.js";
-import type { ReleaseManifest, ReleaseManifestResult } from "./release-manifest.js";
+import {
+  compareSemver,
+  type ReleaseManifest,
+  type ReleaseManifestResult,
+} from "./release-manifest.js";
 import { OPS_INSTALL_PREFIX, opsBucketName } from "./state-backend.js";
 import { StateLockHeldError } from "./state-store.js";
+import { type PathInputs, resolvePathInputs } from "./update-path-resolve.js";
 import type { UpgradeCheckpoint } from "./upgrade/upgrade.js";
-import { assessUpgradeRequest } from "./upgrader-assess.js";
+import {
+  assessUpgradePath,
+  assessUpgradeRequest,
+  type PathDecision,
+  type RequestDecision,
+  type UpdateStep,
+  updateStepText,
+} from "./upgrader-assess.js";
 import {
   type IamTester,
   missingAccessText,
@@ -119,6 +145,8 @@ export type ConvergeUpgradeOutcome =
        * work dir dies with its container (converge-job-gcp.ts).
        */
       readonly unrecorded: string | null;
+      /** #1373 — why the database's TLS step failed, before anything rolled. */
+      readonly databaseTls?: string;
     };
 
 /**
@@ -140,6 +168,14 @@ function unrecordedReason(version: string, projectId: string, why: string): stri
  */
 export const SELF_GRANT_RECHECK_INTERVAL_MS = 15_000;
 export const SELF_GRANT_RECHECK_ATTEMPTS = 32;
+
+/** What one step's install gets: the release, the timeline, and what a killed run left. */
+export interface StepInstallInput {
+  readonly manifest: ReleaseManifest;
+  readonly reporter: EventReporter;
+  readonly resume: UpgradeCheckpoint | undefined;
+  readonly onCheckpoint: (checkpoint: UpgradeCheckpoint) => void;
+}
 
 /** How {@link ConvergeJobDeps.secureDatabase} ended. */
 export type SecureDatabaseResult =
@@ -185,13 +221,25 @@ export interface ConvergeJobDeps extends SelfHandoverDeps {
   readonly lockState: (onBreak: (message: string) => void) => () => void;
   readonly readCheckpoint: () => ConvergeCheckpoint | null;
   readonly writeCheckpoint: (checkpoint: ConvergeCheckpoint) => void;
-  /** Stage 2: the terminal's upgrade (upgrade/upgrade.ts) to `manifest`, as this account. */
-  readonly upgrade: (input: {
-    readonly manifest: ReleaseManifest;
-    readonly reporter: EventReporter;
-    readonly resume: UpgradeCheckpoint | undefined;
-    readonly onCheckpoint: (checkpoint: UpgradeCheckpoint) => void;
-  }) => Promise<ConvergeUpgradeOutcome>;
+  /**
+   * Stage 2: the terminal's upgrade (upgrade/upgrade.ts) to `manifest`, as
+   * this account — the target, and a stepping stone with the target's
+   * infrastructure contract (#HOP), whose install is the target's own.
+   */
+  readonly upgrade: (input: StepInstallInput) => Promise<ConvergeUpgradeOutcome>;
+  /**
+   * #HOP — a stepping stone with the infrastructure contract the services
+   * were configured for: backup, migrations with its admin image, its
+   * images rolled with every service keeping its configuration, the deep
+   * health check (rollback on failure), install.json. No converge.
+   */
+  readonly rollKeepingConfiguration: (input: StepInstallInput) => Promise<ConvergeUpgradeOutcome>;
+  /**
+   * #HOP — the stable releases the fixed registry has manifests for, read
+   * when the install is below the target's direct floor; each one used is
+   * verified with {@link fetchManifest}.
+   */
+  readonly listReleases: () => Promise<ReleaseVersionsResult>;
   readonly now: () => Date;
   readonly log: JobLog;
 }
@@ -288,25 +336,64 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
     const checkpoint = deps.readCheckpoint();
     const mine = checkpoint !== null && checkpoint.targetVersion === request.targetVersion;
     // An interrupted run may already have recorded the new release in
-    // install.json; it is judged from the release it started from.
+    // install.json; it is judged from the release it started from. A
+    // stepping stone it recorded (#HOP) is installed: the run goes on
+    // from there.
     const fromVersion =
       mine && checkpoint.state !== "succeeded"
-        ? checkpoint.fromVersion
+        ? checkpoint.stepVersion !== undefined && meta.releaseVersion === checkpoint.stepVersion
+          ? checkpoint.stepVersion
+          : checkpoint.fromVersion
         : (meta.releaseVersion ?? null);
     if (mine && checkpoint.state === "succeeded" && meta.releaseVersion === request.targetVersion) {
       r.info(`An earlier run already finished installing ${request.targetVersion}.`);
       return finish({ status: "succeeded", reason: null, codes: [], pauseAutoUpdates: false });
     }
 
+    // Stage 1 hands over to the target's own installer, which judges the
+    // whole way (stepping stones included); this release's code only
+    // judges what must hold before that code runs (#HOP).
+    const stage1 = isStageOne(deps.ownVersion, request.targetVersion);
     const manifestResult = await deps.fetchManifest(request.targetVersion);
-    const decision = assessUpgradeRequest({
+    const installed = {
+      version: fromVersion,
+      infraContractVersion: meta.infraContractVersion ?? 0,
+    };
+    const assessed = {
       request,
       manifest: manifestResult,
-      installed: { version: fromVersion, infraContractVersion: meta.infraContractVersion ?? 0 },
+      installed,
       policy: request.policy,
       now: deps.now(),
-      route: "converge",
-    });
+      route: "converge" as const,
+    };
+    let inputs: PathInputs = { ok: true, candidates: [], installedManifest: null, notes: [] };
+    if (
+      !stage1 &&
+      manifestResult.ok &&
+      fromVersion !== null &&
+      compareSemver(request.targetVersion, fromVersion) > 0
+    ) {
+      inputs = await resolvePathInputs(fromVersion, manifestResult.manifest, {
+        listReleases: deps.listReleases,
+        fetchManifest: deps.fetchManifest,
+      });
+    }
+    const decision: PathDecision = stage1
+      ? asPath(assessUpgradeRequest(assessed, { requireDirect: false }))
+      : inputs.ok
+        ? assessUpgradePath({
+            ...assessed,
+            candidates: inputs.candidates,
+            installedManifest: inputs.installedManifest,
+          })
+        : {
+            kind: "stop",
+            status: "failed",
+            codes: ["registry"],
+            reason: inputs.reason,
+            ...(manifestResult.ok ? { manifest: manifestResult.manifest } : {}),
+          };
     if (decision.manifest) {
       r.success(
         `Release information of ${decision.manifest.version} verified: signed by Caelo's release workflow.`,
@@ -321,19 +408,27 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
         opsDigest: decision.manifest.digests.ops,
       });
     }
+    if (inputs.ok) for (const note of inputs.notes) r.info(note);
     r.phase("assess");
     if (decision.kind === "stop") {
       return stopWith(decision.status, decision.codes, decision.reason);
     }
     for (const w of decision.warnings) r.warn(w);
     const m = decision.manifest;
+    if (!stage1 && decision.steps.length > 1) {
+      r.info(
+        `${fromVersion} → ${m.version}: v${m.version} installs only over v${releaseDirectFromVersion(m)} or newer, so this update installs ${updatePathText(
+          decision.steps.slice(0, -1).map((s) => s.manifest.version),
+          m.version,
+        )}, one after the other.`,
+      );
+    }
 
     // #884 — decided to run: ask IAM for what the rest needs before the
     // lock, the hand-over or the backup (converge-job-preflight.ts). Both
     // stages ask; stage 2's list is the target release's own. A missing
     // role of the self-grant allowlist does not stop the run: stage 2
     // grants it once it has verified its own image and holds the lock.
-    const stage1 = isStageOne(deps.ownVersion, m.version);
     const access = await askIam();
     if (access.kind === "error") {
       return stopWith(
@@ -367,6 +462,7 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
     }
     return await convergeHere(
       m,
+      decision.steps,
       fromVersion ?? (meta.releaseVersion as string),
       checkpoint,
       meta,
@@ -399,9 +495,13 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
     });
   }
 
-  /** Stage 2: this image is the release's own installer; converge + roll. */
+  /**
+   * Stage 2: this image is the release's own installer. Installs each step
+   * — the stepping stones (#HOP), then the target with converge + roll.
+   */
   async function convergeHere(
     m: ReleaseManifest,
+    steps: readonly UpdateStep[],
     fromVersion: string,
     checkpoint: ConvergeCheckpoint | null,
     judged: InstallMetadata,
@@ -421,12 +521,16 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
         `execution ${decided.status.execution} is still converging; this run does nothing`,
       );
     }
-    const resumeFrom =
+    // The step the checkpoint was on, when it is one of this run's: its
+    // backup and rollback targets are reused, never taken again.
+    const resumable =
       checkpoint && checkpoint.targetVersion === m.version && checkpoint.state !== "succeeded"
         ? checkpoint
         : null;
+    const resumeFor = (version: string) =>
+      resumable && (resumable.stepVersion ?? m.version) === version ? resumable : null;
 
-    const changed = resumeFrom?.backup !== undefined;
+    const changed = resumable?.backup !== undefined;
     const locked = lockOrBlock(changed);
     if (locked) return stopWith(locked.status, locked.codes, locked.reason);
     // #815 — everything above was judged against install.json read without
@@ -443,28 +547,110 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
     }
 
     const startedAt = deps.now().toISOString();
-    let current: ConvergeCheckpoint = {
-      statusVersion: 1,
-      installId,
-      execution: deps.execution ?? "local-run",
-      state: "running",
-      phase: "converge",
-      caeloVersion: deps.ownVersion,
-      startedAt: resumeFrom?.startedAt ?? startedAt,
-      updatedAt: startedAt,
-      targetVersion: m.version,
-      fromVersion,
-      requestId: request.id,
-      ...(resumeFrom?.backup ? { backup: resumeFrom.backup } : {}),
-      ...(resumeFrom?.priorRevisions ? { priorRevisions: resumeFrom.priorRevisions } : {}),
+    /** The checkpoint of a step: which one, judged from where, and what it may reuse. */
+    const stepCheckpoint = (step: UpdateStep, from: string): ConvergeCheckpoint => {
+      const resume = resumeFor(step.manifest.version);
+      return {
+        statusVersion: 1,
+        installId,
+        execution: deps.execution ?? "local-run",
+        state: "running",
+        phase: "converge",
+        caeloVersion: deps.ownVersion,
+        startedAt: resumable?.startedAt ?? startedAt,
+        updatedAt: deps.now().toISOString(),
+        targetVersion: m.version,
+        ...(step.roll === "target" ? {} : { stepVersion: step.manifest.version }),
+        fromVersion: from,
+        requestId: request.id,
+        ...(resume?.backup ? { backup: resume.backup } : {}),
+        ...(resume?.priorRevisions ? { priorRevisions: resume.priorRevisions } : {}),
+      };
     };
+    let current: ConvergeCheckpoint = stepCheckpoint(steps[0] as UpdateStep, fromVersion);
     const save = (patch: Partial<ConvergeCheckpoint>) => {
       current = { ...current, ...patch, updatedAt: deps.now().toISOString() };
       deps.writeCheckpoint(current);
     };
-    // Written before any change: a run killed from here on is resumable.
-    save({});
+    const onCheckpoint = (c: UpgradeCheckpoint) => {
+      if (c.backup) {
+        save({ backup: c.backup });
+        queue.record(request.id, { backupId: c.backup.backupId }).catch((e: unknown) =>
+          log({
+            severity: "WARNING",
+            message: `could not record the backup id on the request: ${errorText(e)}`,
+            requestId: request.id,
+          }),
+        );
+      }
+      if (c.priorRevisions) save({ priorRevisions: { ...c.priorRevisions } });
+    };
+    const resumeOf = (c: ConvergeCheckpoint | null): UpgradeCheckpoint | undefined =>
+      c
+        ? {
+            ...(c.backup ? { backup: c.backup } : {}),
+            ...(c.priorRevisions ? { priorRevisions: c.priorRevisions } : {}),
+          }
+        : undefined;
 
+    /** The stepping stone this run installed last. */
+    let onTheWay: string | null = null;
+    let from = fromVersion;
+    for (const [i, step] of steps.entries()) {
+      const isTarget = step.roll === "target";
+      const resume = resumeFor(step.manifest.version);
+      // Written before any change of this step: a run killed from here on
+      // resumes it, with its backup and rollback targets once it has them.
+      current = stepCheckpoint(step, from);
+      save({});
+      if (steps.length > 1) {
+        r.phase("converge");
+        r.info(`Step ${i + 1} of ${steps.length}: ${updateStepText(step, m.version)}`);
+      }
+      const outcome = isTarget
+        ? await installTarget(m, resumeOf(resume), onCheckpoint)
+        : step.roll === "keep-config"
+          ? await deps.rollKeepingConfiguration({
+              manifest: step.manifest,
+              reporter: r,
+              resume: resumeOf(resume),
+              onCheckpoint,
+            })
+          : // Its contract is the target's: the target's own install.
+            await deps.upgrade({
+              manifest: step.manifest,
+              reporter: r,
+              resume: resumeOf(resume),
+              onCheckpoint,
+            });
+      if (!outcome.ok) {
+        save({ state: "failed", phase: outcome.rolledBack ? "rolled back" : "stopped" });
+        return stepFailed(step.manifest.version, outcome, onTheWay);
+      }
+      if (!isTarget) {
+        r.success(
+          `Caelo ${step.manifest.version} is installed and healthy; continuing with ${m.version}.`,
+        );
+        onTheWay = step.manifest.version;
+        from = step.manifest.version;
+        continue;
+      }
+      save({ state: "succeeded", phase: "Done" });
+      if (!outcome.converged) {
+        r.warn(
+          "The new release serves, but some cloud-setup steps did not finish (see above); the next update repeats them.",
+        );
+      }
+    }
+    return finish({ status: "succeeded", reason: null, codes: [], pauseAutoUpdates: false });
+  }
+
+  /** The target's step: the database TLS step (#1373), then the terminal's upgrade. */
+  async function installTarget(
+    m: ReleaseManifest,
+    resume: UpgradeCheckpoint | undefined,
+    onCheckpoint: (c: UpgradeCheckpoint) => void,
+  ): Promise<ConvergeUpgradeOutcome> {
     r.phase("converge");
     // #1373 — stage 2 only, under the lock and after every check: it
     // changes the database instance, its DNS and the services' URLs.
@@ -475,67 +661,48 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
       await r.flush();
       const secured = await deps.secureDatabase();
       if (!secured.ok) {
-        save({ state: "failed", phase: "stopped" });
-        return stopWith(
-          "failed",
-          ["database-tls"],
-          `The update to ${m.version} stopped at the database's TLS step, before it rolled anything: ${secured.error}. The previous release keeps serving. Fix what it names and start the update again; it continues where it stopped.`,
-        );
+        return { ok: false, rolledBack: false, unrecorded: null, databaseTls: secured.error };
       }
       r.success(`The database connection is verified (${secured.host}).`);
     }
-    const outcome = await deps.upgrade({
-      manifest: m,
-      reporter: r,
-      resume: resumeFrom
-        ? {
-            ...(resumeFrom.backup ? { backup: resumeFrom.backup } : {}),
-            ...(resumeFrom.priorRevisions ? { priorRevisions: resumeFrom.priorRevisions } : {}),
-          }
-        : undefined,
-      onCheckpoint: (c) => {
-        if (c.backup) {
-          save({ backup: c.backup });
-          queue.record(request.id, { backupId: c.backup.backupId }).catch((e: unknown) =>
-            log({
-              severity: "WARNING",
-              message: `could not record the backup id on the request: ${errorText(e)}`,
-              requestId: request.id,
-            }),
-          );
-        }
-        if (c.priorRevisions) save({ priorRevisions: { ...c.priorRevisions } });
-      },
-    });
+    return deps.upgrade({ manifest: m, reporter: r, resume, onCheckpoint });
+  }
 
-    if (outcome.ok) {
-      save({ state: "succeeded", phase: "Done" });
-      if (!outcome.converged) {
-        r.warn(
-          "The new release serves, but some cloud-setup steps did not finish (see above); the next update repeats them.",
-        );
-      }
-      return finish({ status: "succeeded", reason: null, codes: [], pauseAutoUpdates: false });
+  /** How the request ends when step `version` did not install. */
+  function stepFailed(
+    version: string,
+    outcome: Extract<ConvergeUpgradeOutcome, { ok: false }>,
+    onTheWay: string | null,
+  ): Promise<UpgraderRunResult> {
+    const previous = onTheWay ? `Caelo ${onTheWay} (installed on the way)` : "the previous release";
+    const again = onTheWay
+      ? ` Start the update again from Settings → Updates; it continues from ${onTheWay}.`
+      : "";
+    if (outcome.databaseTls !== undefined) {
+      return stopWith(
+        "failed",
+        ["database-tls"],
+        `The update to ${version} stopped at the database's TLS step, before it rolled anything: ${outcome.databaseTls}. ${onTheWay ? `Caelo ${onTheWay} was installed on the way and keeps serving` : "The previous release keeps serving"}. Fix what it names and start the update again; it continues where it stopped.`,
+      );
     }
-    save({ state: "failed", phase: outcome.rolledBack ? "rolled back" : "stopped" });
     if (outcome.unrecorded !== null) {
       return stopWith(
         "failed",
         ["record"],
-        unrecordedReason(m.version, deps.projectId, outcome.unrecorded),
+        unrecordedReason(version, deps.projectId, outcome.unrecorded),
       );
     }
     if (outcome.rolledBack) {
       return stopWith(
         "rolled_back",
         ["health"],
-        `Caelo ${m.version} did not pass its checks, so the previous release serves again. The timeline above says which step failed.`,
+        `Caelo ${version} did not pass its checks, so ${previous} serves again. The timeline above says which step failed.${again}`,
       );
     }
     return stopWith(
       "failed",
       ["converge"],
-      `The update to ${m.version} stopped before it finished (see the timeline above); the previous release keeps serving. Fix what it names and start the update again; it continues where it stopped.`,
+      `The update to ${version} stopped before it finished (see the timeline above); ${previous} keeps serving. Fix what it names and start the update again; it continues where it stopped.`,
     );
   }
 
@@ -666,6 +833,18 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
       };
     }
   }
+}
+
+/** A one-step decision (stage 1's) as a path of one step. */
+function asPath(d: RequestDecision): PathDecision {
+  return d.kind === "stop"
+    ? d
+    : {
+        kind: "proceed",
+        manifest: d.manifest,
+        steps: [{ manifest: d.manifest, roll: "target" }],
+        warnings: d.warnings,
+      };
 }
 
 function errorText(e: unknown): string {

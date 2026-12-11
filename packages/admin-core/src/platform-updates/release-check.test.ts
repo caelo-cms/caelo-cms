@@ -202,6 +202,7 @@ describe("predictReleaseRoute (#817)", () => {
       infraChange: null,
       ownerAction: null,
       plugins: null,
+      updatePath: null,
     });
     expect(reads).toBe(0);
   });
@@ -212,6 +213,7 @@ describe("predictReleaseRoute (#817)", () => {
       infraChange: null,
       ownerAction: null,
       plugins: null,
+      updatePath: null,
     });
   });
 
@@ -247,6 +249,9 @@ describe("predictReleaseRoute (#817)", () => {
       infraChange: false,
       ownerAction: "Re-enter the SMTP password.",
       plugins: null,
+      // Code from main runs 0.0.0, below the release's 0.1.0, and the list
+      // does not reach back that far: the way is not known here.
+      updatePath: null,
     });
 
     // #1894 — and its shipped plugins, as the manifest names them.
@@ -265,6 +270,49 @@ describe("predictReleaseRoute (#817)", () => {
         manifest: version === "99.0.0" ? manifest(version, { plugins }) : manifest(version),
       }),
     });
-    expect(withPlugins).toEqual({ ...found, infraChange: false, ownerAction: null, plugins });
+    expect(withPlugins).toEqual({
+      ...found,
+      infraChange: false,
+      ownerAction: null,
+      plugins,
+      updatePath: null,
+    });
+  });
+
+  it("#HOP: names the stepping stone from the releases GitHub listed", async () => {
+    const D = (c: string) => `sha256:${c.repeat(64)}`;
+    const m = (version: string, over: Partial<ReleaseManifest> = {}): ReleaseManifest => ({
+      manifestVersion: 1,
+      version,
+      channel: "stable",
+      digests: { admin: D("a"), gateway: D("b"), ops: D("c"), "mcp-auth-proxy": D("d") },
+      minFromVersion: "0.0.0",
+      infraContractVersion: 9,
+      migrations: { contract: false, lastContractVersion: null, head: "0332_x" },
+      security: false,
+      advisories: [],
+      ...over,
+    });
+    const r = await predictReleaseRoute(
+      {
+        ...found,
+        recentReleases: [
+          { version: "99.0.0", publishedAt: null },
+          { version: "98.0.0", publishedAt: null },
+          { version: "0.0.0", publishedAt: null },
+        ],
+      },
+      {
+        provider: "gcp",
+        readManifest: async (version) => ({
+          ok: true,
+          manifest:
+            version === "99.0.0"
+              ? m(version, { minFromVersion: "0.0.0", directFromVersion: "98.0.0" })
+              : m(version),
+        }),
+      },
+    );
+    expect(r.reached && r.updatePath).toEqual({ via: ["98.0.0"] });
   });
 });

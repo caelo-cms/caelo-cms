@@ -153,6 +153,14 @@ function harness(
     secureDatabase?: SecureDatabaseResult | null;
     /** What a self-grant answers; ok by default. */
     grant?: (role: string) => { ok: true } | { ok: false; error: string };
+    /** #HOP — manifests of other releases than the target, by version. */
+    manifests?: Record<string, ReleaseManifestResult>;
+    /** #HOP — the stable releases the registry lists. */
+    releases?: readonly string[];
+    /** #HOP — how a stone that keeps the configuration ends; ok by default. */
+    stoneOutcome?: ConvergeUpgradeOutcome;
+    /** Per call of `upgrade`, in turn; `outcome` for the rest. */
+    upgradeOutcomes?: ConvergeUpgradeOutcome[];
   } = {},
 ): Harness {
   const calls: string[] = [];
@@ -185,7 +193,20 @@ function harness(
     ownVersion: opts.ownVersion ?? "0.11.0",
     fetchManifest: async (v) => {
       calls.push(`manifest ${v}`);
+      const other = opts.manifests?.[v];
+      if (other) return other;
       return opts.manifest ?? { ok: true, manifest: MANIFEST };
+    },
+    listReleases: async () => {
+      calls.push("list releases");
+      return { ok: true, versions: opts.releases ?? [] };
+    },
+    rollKeepingConfiguration: async ({ manifest, resume, onCheckpoint }) => {
+      calls.push(`roll keeping configuration ${manifest.version}`);
+      upgrades.push({ resume });
+      if (!resume?.priorRevisions) onCheckpoint({ priorRevisions: PRIOR });
+      if (!resume?.backup) onCheckpoint({ backup: BACKUP });
+      return opts.stoneOutcome ?? { ok: true, converged: false };
     },
     readInstall: () => (opts.install === undefined ? META : opts.install),
     verifyImage: async (slug, digest) => {
@@ -219,12 +240,12 @@ function harness(
       checkpoints.push(c);
       stored = c;
     },
-    upgrade: async ({ resume, onCheckpoint }) => {
-      calls.push("upgrade");
+    upgrade: async ({ manifest, resume, onCheckpoint }) => {
+      calls.push(manifest.version === MANIFEST.version ? "upgrade" : `upgrade ${manifest.version}`);
       upgrades.push({ resume });
       if (!resume?.priorRevisions) onCheckpoint({ priorRevisions: PRIOR });
       if (!resume?.backup) onCheckpoint({ backup: BACKUP });
-      return opts.outcome ?? { ok: true, converged: true };
+      return opts.upgradeOutcomes?.shift() ?? opts.outcome ?? { ok: true, converged: true };
     },
     now: () => new Date("2026-10-19T12:00:00Z"),
     log: () => {},
@@ -791,5 +812,168 @@ describe("runConvergeJob — nothing to do", () => {
   it("exits cleanly without a converge request", async () => {
     const h = harness({ claim: null });
     expect(await runConvergeJob(h.deps)).toEqual({ exitCode: 0, requestId: null, status: null });
+  });
+});
+
+/**
+ * #HOP — the v0.12.29 dead end on the converge route: an install on v0.12.22
+ * (contract 32) asks for v0.12.33 (contract 33), which applies directly only
+ * over v0.12.25. The target's installer (stage 2) installs v0.12.28 first,
+ * keeping the services' configuration, then v0.12.33 with its converge.
+ */
+describe("runConvergeJob — stepping stones (#HOP)", () => {
+  const release = (
+    version: string,
+    over: Partial<ReleaseManifest> = {},
+  ): ReleaseManifestResult => ({
+    ok: true,
+    manifest: {
+      ...MANIFEST,
+      version,
+      digests: { ...MANIFEST.digests, "mcp-auth-proxy": D("d") },
+      minFromVersion: "0.10.0",
+      infraContractVersion: 32,
+      ...over,
+    },
+  });
+  const TARGET = release("0.12.33", { directFromVersion: "0.12.25", infraContractVersion: 33 });
+  const MANIFESTS: Record<string, ReleaseManifestResult> = {
+    "0.12.22": release("0.12.22"),
+    "0.12.28": release("0.12.28", {
+      digests: { admin: D("4"), gateway: D("5"), ops: D("9"), "mcp-auth-proxy": D("6") },
+    }),
+    "0.12.29": release("0.12.29", { minFromVersion: "0.12.25", infraContractVersion: 33 }),
+  };
+  const ON = (version: string): InstallMetadata => ({
+    ...META,
+    releaseVersion: version,
+    infraContractVersion: 32,
+  });
+  const claim = claimOf({}, "manual");
+  const hop = (over: Parameters<typeof harness>[0] = {}) =>
+    harness({
+      claim: { ...claim, request: { ...claim.request, targetVersion: "0.12.33" } },
+      ownVersion: "0.12.33",
+      // Stage 2: the target's own signed installer image.
+      ownDigest: D("c"),
+      manifest: TARGET,
+      manifests: MANIFESTS,
+      install: ON("0.12.22"),
+      releases: ["0.12.22", "0.12.28", "0.12.29", "0.12.33"],
+      ...over,
+    });
+
+  it("installs v0.12.28 keeping the configuration, then v0.12.33 with its converge", async () => {
+    const h = hop();
+    const r = await runConvergeJob(h.deps);
+    expect(r.status).toBe("succeeded");
+    const work = h.calls.filter((c) => c.startsWith("roll keeping") || c.startsWith("upgrade"));
+    expect(work).toEqual(["roll keeping configuration 0.12.28", "upgrade 0.12.33"]);
+    // Each step its own checkpoint: the stone's names it and starts from
+    // v0.12.22; the target's starts from the stone and names none.
+    const stone = h.checkpoints.find((c) => c.stepVersion === "0.12.28");
+    expect(stone).toMatchObject({ targetVersion: "0.12.33", fromVersion: "0.12.22" });
+    const last = h.checkpoints.at(-1);
+    expect(last).toMatchObject({ state: "succeeded", fromVersion: "0.12.28" });
+    expect(last?.stepVersion).toBeUndefined();
+    // The target's step takes its own backup, not the stone's.
+    expect(h.upgrades.map((u) => u.resume)).toEqual([undefined, undefined]);
+    const messages = h.q.events.map((e) => e.message);
+    expect(messages).toContainEqual(expect.stringContaining("v0.12.28 first, then v0.12.33"));
+    expect(messages).toContainEqual(expect.stringContaining("Step 1 of 2"));
+    expect(h.q.ends.at(-1)?.status).toBe("succeeded");
+  });
+
+  it("a stone with the target's contract is installed like the target: its converge included", async () => {
+    const h = hop({
+      manifests: {
+        ...MANIFESTS,
+        "0.12.28": release("0.12.28", { infraContractVersion: 33 }),
+      },
+    });
+    const r = await runConvergeJob(h.deps);
+    expect(r.status).toBe("succeeded");
+    expect(h.calls.filter((c) => c.startsWith("upgrade") || c.startsWith("roll"))).toEqual([
+      "upgrade 0.12.28",
+      "upgrade 0.12.33",
+    ]);
+  });
+
+  it("failure in the middle: the target rolls back, the stone serves, and the request says so", async () => {
+    const h = hop({ upgradeOutcomes: [{ ok: false, rolledBack: true, unrecorded: null }] });
+    const r = await runConvergeJob(h.deps);
+    expect(r.status).toBe("rolled_back");
+    const end = h.q.ends.at(-1);
+    expect(end?.reason).toContain("Caelo 0.12.33 did not pass its checks");
+    expect(end?.reason).toContain("Caelo 0.12.28 (installed on the way) serves again");
+    expect(end?.reason).toContain("continues from 0.12.28");
+    expect(h.checkpoints.at(-1)).toMatchObject({ state: "failed", fromVersion: "0.12.28" });
+  });
+
+  it("the stone fails: nothing else is tried and the installed release serves again", async () => {
+    const h = hop({ stoneOutcome: { ok: false, rolledBack: true, unrecorded: null } });
+    const r = await runConvergeJob(h.deps);
+    expect(r.status).toBe("rolled_back");
+    expect(h.calls).not.toContain("upgrade 0.12.33");
+    expect(h.q.ends.at(-1)?.reason).toContain(
+      "Caelo 0.12.28 did not pass its checks, so the previous release serves again",
+    );
+  });
+
+  it("resume, killed inside the stone: the stone again with its backup, then the target", async () => {
+    const h = hop({
+      checkpoint: checkpointOf({
+        targetVersion: "0.12.33",
+        stepVersion: "0.12.28",
+        fromVersion: "0.12.22",
+      }),
+      executions: { "caelo-production-converge-run0": "failed" },
+    });
+    const r = await runConvergeJob(h.deps);
+    expect(r.status).toBe("succeeded");
+    expect(h.upgrades[0]?.resume).toEqual({ backup: BACKUP, priorRevisions: PRIOR });
+    expect(h.upgrades[1]?.resume).toBeUndefined();
+  });
+
+  it("resume, killed after the stone was recorded: only the target, judged from the stone", async () => {
+    const h = hop({
+      install: ON("0.12.28"),
+      checkpoint: checkpointOf({
+        targetVersion: "0.12.33",
+        stepVersion: "0.12.28",
+        fromVersion: "0.12.22",
+      }),
+      executions: { "caelo-production-converge-run0": "failed" },
+    });
+    const r = await runConvergeJob(h.deps);
+    expect(r.status).toBe("succeeded");
+    expect(h.calls).not.toContain("list releases");
+    expect(h.calls.filter((c) => c.startsWith("upgrade") || c.startsWith("roll"))).toEqual([
+      "upgrade 0.12.33",
+    ]);
+    // The stone's backup belongs to the stone: the target takes its own.
+    expect(h.upgrades[0]?.resume).toBeUndefined();
+  });
+
+  it("resume, killed inside the target's step after the stone: the target with its backup", async () => {
+    const h = hop({
+      install: ON("0.12.28"),
+      checkpoint: checkpointOf({ targetVersion: "0.12.33", fromVersion: "0.12.28" }),
+      executions: { "caelo-production-converge-run0": "failed" },
+    });
+    const r = await runConvergeJob(h.deps);
+    expect(r.status).toBe("succeeded");
+    expect(h.calls.filter((c) => c.startsWith("upgrade") || c.startsWith("roll"))).toEqual([
+      "upgrade 0.12.33",
+    ]);
+    expect(h.upgrades[0]?.resume).toEqual({ backup: BACKUP, priorRevisions: PRIOR });
+  });
+
+  it("stage 1 of an older installer hands over below the direct floor: the target decides", async () => {
+    const h = hop({ ownVersion: "0.12.22", ownDigest: D("e") });
+    const r = await runConvergeJob(h.deps);
+    expect(r.status).toBeNull();
+    expect(h.calls).toContain(`point ${D("c")}`);
+    expect(h.calls).not.toContain("list releases");
   });
 });

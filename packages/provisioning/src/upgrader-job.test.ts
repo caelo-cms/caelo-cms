@@ -301,6 +301,8 @@ function setup(
     pointError?: string;
     startError?: string;
     executionState?: "running" | "ended" | "unreadable";
+    /** #HOP — the stable releases the registry lists; empty by default. */
+    releases?: readonly string[] | "down";
   } = {},
 ) {
   const order: string[] = [];
@@ -351,6 +353,12 @@ function setup(
         return { ok: false, error: { code: "registry", message: `no release manifest for v${v}` } };
       }
       return opts.manifest ?? { ok: true, manifest: MANIFEST };
+    },
+    listReleases: async () => {
+      order.push("list releases");
+      return opts.releases === "down"
+        ? { ok: false, error: { code: "registry", message: "HTTP 503", transient: true } }
+        : { ok: true, versions: opts.releases ?? [] };
     },
     imageForms:
       typeof opts.imageForms === "object"
@@ -1657,5 +1665,173 @@ describe("runUpgraderJob — a run that died (#1029)", () => {
     const r = await runUpgraderJob({ ...deps, execution: null });
     expect(r).toMatchObject({ exitCode: 0, status: null });
     expect(q.handovers).toEqual([]);
+  });
+});
+
+/**
+ * #HOP — the v0.12.29 dead end: an install on v0.12.22 asks for v0.12.33,
+ * which applies directly only over v0.12.25. The target's upgrader installs
+ * v0.12.28 first (keeping the services' configuration: same contract as
+ * v0.12.22's) and then v0.12.33, in one run.
+ */
+describe("runUpgraderJob — stepping stones (#HOP)", () => {
+  const release = (
+    version: string,
+    digests: { admin: string; gateway: string; proxy: string },
+    over: Partial<ReleaseManifest> = {},
+  ): ReleaseManifestResult => ({
+    ok: true,
+    manifest: {
+      ...MANIFEST,
+      version,
+      security: false,
+      advisories: [],
+      digests: {
+        admin: digests.admin,
+        gateway: digests.gateway,
+        ops: version === "0.12.33" ? D("c") : D("9"),
+        "mcp-auth-proxy": digests.proxy,
+      },
+      minFromVersion: "0.10.0",
+      infraContractVersion: 2,
+      ...over,
+    },
+  });
+  const MANIFESTS: Record<string, ReleaseManifestResult> = {
+    "0.12.22": release("0.12.22", { admin: D("1"), gateway: D("2"), proxy: D("3") }),
+    "0.12.28": release("0.12.28", { admin: D("4"), gateway: D("5"), proxy: D("6") }),
+    "0.12.29": release(
+      "0.12.29",
+      { admin: D("7"), gateway: D("8"), proxy: D("0") },
+      { minFromVersion: "0.12.25" },
+    ),
+    "0.12.33": release(
+      "0.12.33",
+      { admin: D("a"), gateway: D("b"), proxy: D("d") },
+      { directFromVersion: "0.12.25" },
+    ),
+  };
+  const RELEASES = ["0.12.20", "0.12.22", "0.12.28", "0.12.29", "0.12.33"];
+  const ON_22: InstallMetadata = { ...META, releaseVersion: "0.12.22" };
+  const hop = (over: Parameters<typeof setup>[0] = {}) =>
+    setup({
+      request: { targetVersion: "0.12.33" },
+      manifests: MANIFESTS,
+      meta: ON_22,
+      releases: RELEASES,
+      ...over,
+    });
+  const ref = (slug: string, digest: string) =>
+    `europe-west1-docker.pkg.dev/caelo-website/caelo-cms-images/${slug}@${digest}`;
+
+  it("installs the stepping stone, then the target: one click, one run", async () => {
+    const { deps, order, q, written } = hop();
+    const r = await runUpgraderJob(deps);
+    expect(r.status).toBe("succeeded");
+    expect(q.end()?.status).toBe("succeeded");
+    // Each step: its own backup, its own admin image running its migrations.
+    const steps = order.filter(
+      (l) => l.startsWith("migrate ") || l.startsWith("gcloud sql backups create"),
+    );
+    expect(steps).toEqual([
+      expect.stringContaining("gcloud sql backups create"),
+      `migrate ${ref("admin", D("4"))}`,
+      expect.stringContaining("gcloud sql backups create"),
+      `migrate ${ref("admin", D("a"))}`,
+    ]);
+    // install.json moves through the stone: a killed run continues from it.
+    expect(written.map((w) => w.releaseVersion)).toEqual(["0.12.28", "0.12.33"]);
+    const messages = q.events.map((e) => e.message);
+    expect(messages).toContainEqual(expect.stringContaining("v0.12.28 first, then v0.12.33"));
+    expect(messages).toContainEqual(
+      expect.stringContaining("Step 1 of 2: installing Caelo 0.12.28"),
+    );
+    expect(messages).toContainEqual(
+      expect.stringContaining("Step 2 of 2: installing Caelo 0.12.33"),
+    );
+    expect(messages).toContainEqual(
+      "Caelo 0.12.28 is installed and healthy; continuing with 0.12.33.",
+    );
+    // Taken once, before the first write; held through both steps.
+    expect(order.filter((l) => l === "lock")).toHaveLength(1);
+  });
+
+  it("rolls the stone's images only: every service keeps its configuration", async () => {
+    const { deps, order } = hop();
+    await runUpgraderJob(deps);
+    const stoneRolls = order.filter(
+      (l) => l.startsWith("gcloud run services update ") && l.includes(D("4")),
+    );
+    expect(stoneRolls).toHaveLength(1);
+    expect(stoneRolls[0]).toMatch(/--service-account=\S+ --quiet$/);
+  });
+
+  it("failure in the middle: the target rolls back onto the stone, which keeps serving", async () => {
+    const { deps, q, written } = hop();
+    // The probe of each step answers in turn: the stone's passes, the target's not.
+    let deepChecks = 0;
+    const probeFor = async () => ({
+      ok: true as const,
+      probe: {
+        baseline: async () => ({ ok: true as const, detail: "reachable" }),
+        deep: async () =>
+          ++deepChecks === 1
+            ? { ok: true as const, detail: "fine" }
+            : { ok: false as const, error: "admin answered 503" },
+      },
+    });
+    const r = await runUpgraderJob({ ...deps, healthProbe: probeFor });
+    expect(r.status).toBe("rolled_back");
+    expect(written.map((w) => w.releaseVersion)).toEqual(["0.12.28"]);
+    const reason = q.end()?.reason ?? "";
+    expect(reason).toContain("Caelo 0.12.33 did not pass its checks");
+    expect(reason).toContain("Caelo 0.12.28 (installed on the way) serves again");
+    expect(reason).toContain("Start the update again from Settings → Updates");
+  });
+
+  it("resume: a run after the stone was recorded installs only the target", async () => {
+    const { deps, order, written } = hop({ meta: { ...META, releaseVersion: "0.12.28" } });
+    const r = await runUpgraderJob(deps);
+    expect(r.status).toBe("succeeded");
+    expect(order).not.toContain("list releases");
+    expect(order.filter((l) => l.startsWith("migrate "))).toEqual([
+      `migrate ${ref("admin", D("a"))}`,
+    ]);
+    expect(written.map((w) => w.releaseVersion)).toEqual(["0.12.33"]);
+  });
+
+  it("a release list it cannot read changes nothing and can be retried", async () => {
+    const { deps, order, q } = hop({ releases: "down" });
+    const r = await runUpgraderJob(deps);
+    expect(r.status).toBe("failed");
+    expect(q.end()?.codes).toEqual(["registry"]);
+    expect(order.some((l) => l.includes("sql backups create"))).toBe(false);
+  });
+
+  it("no stepping stone: refused before any change, without a step the Owner has no button for", async () => {
+    const { deps, order, q } = hop({ releases: ["0.12.29", "0.12.33"] });
+    const r = await runUpgraderJob(deps);
+    expect(r.status).toBe("refused");
+    expect(q.end()?.codes).toEqual(["min-from-version"]);
+    expect(q.end()?.reason).not.toMatch(/Install v\d+\.\d+\.\d+ first/);
+    expect(order.some((l) => l.includes("sql backups create"))).toBe(false);
+  });
+
+  it("an automatic run judges each step against the policy", async () => {
+    const auto = { ...POLICY, mode: "auto" as const, autoPatch: false, autoSecurity: true };
+    const { deps, q } = hop({
+      request: { targetVersion: "0.12.33", trigger: "auto", policy: auto },
+      manifests: {
+        ...MANIFESTS,
+        "0.12.33": release(
+          "0.12.33",
+          { admin: D("a"), gateway: D("b"), proxy: D("d") },
+          { directFromVersion: "0.12.25", security: true, advisories: ["GHSA-abcd-efgh-ijkm"] },
+        ),
+      },
+    });
+    const r = await runUpgraderJob(deps);
+    expect(r.status).toBe("refused");
+    expect(q.end()?.reason).toContain("0.12.28, which this update installs on the way");
   });
 });

@@ -424,6 +424,7 @@ Every release ships one signed `release-manifest.json` (epic #696):
   "digests": { "admin": "sha256:…", "gateway": "sha256:…", "ops": "sha256:…", "mcp-auth-proxy": "sha256:…" },
   "platformDigests": { "admin": "sha256:…", "gateway": "sha256:…", "ops": "sha256:…", "mcp-auth-proxy": "sha256:…" },
   "minFromVersion": "0.10.0",
+  "directFromVersion": "0.12.25",
   "infraContractVersion": 1,
   "migrations": { "contract": false, "head": "0262_tool_approval_branch", "lastContractVersion": "0.10.42" },
   "security": false,
@@ -633,8 +634,37 @@ names what the older release needs back; the GCP install page in the docs
 at caelo-cms.com/docs/ ("Rolling back to an earlier release") carries the
 procedure.
 
-`minFromVersion` comes from `RELEASE_MIN_FROM_VERSION` in `release-contract.ts`;
-raise it when a release needs an intermediate stop.
+### Intermediate stops (stepping stones)
+
+`directFromVersion` comes from `RELEASE_DIRECT_FROM_VERSION` in
+`release-contract.ts`: the oldest installed release the new one applies
+to directly. **Raise it** when a release depends on a migration or a
+runtime change an older install has not been through (expand/contract
+only guarantees N-1 → N). An older install then still updates with one
+click: the release's own update job installs the newest earlier release
+that applies to the install first (a stepping stone), then the release,
+in one run, each with its own backup, migrations, health check and
+rollback. Settings → Updates names the stone before the click ("installs
+v0.12.28 first, then v0.12.33"). Details, and when a stone cannot be
+installed that way: [`docs/dev/release-manifest.md`](docs/dev/release-manifest.md#stepping-stones-directfromversion-hop).
+
+`minFromVersion` comes from `RELEASE_MIN_FROM_VERSION`: the oldest
+installed release whose update job takes a request at all. **Never raise
+it towards the direct floor.** Every job's stage 1 judges it, also the
+stage 1 of releases from before stepping stones, which reads it as "apply
+directly from here" and refuses below it before the new release's code
+runs; the Owner then has no button for the step the refusal names
+(v0.12.29 to v0.12.32 signed 0.12.25 here and stranded every install
+below it). It stays at 0.10.0, the first release with in-product
+updates; the manifest build (`scripts/release-manifest.ts`) refuses a
+direct floor below it.
+
+Before raising the direct floor, check that a stone exists for the
+installs out there: a stable release at or above the new floor whose own
+direct floor is at or below theirs, and whose infrastructure contract is
+either theirs or the new release's (otherwise the update stops and names
+the stone's own installer). A release that raises the infrastructure
+contract right after a contract-raising stone is the case to avoid.
 
 ---
 

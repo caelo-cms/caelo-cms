@@ -28,6 +28,7 @@ import {
   recentReleasesSchema,
   releaseCheckCooldownMessage,
   releaseCheckOutcomeSchema,
+  updatePathSchema,
   writeReleaseCheck,
 } from "../platform-updates/release-check.js";
 import { missingPermissions } from "./_approver-permission.js";
@@ -66,6 +67,14 @@ const platformUpdateStatus = z.object({
    * declares none, it is not known, or there is no newer release.
    */
   ownerAction: z.string().nullable(),
+  /**
+   * #HOP — the way from the running release to the newest one: the
+   * stepping stones the update installs first (`via`, empty when it applies
+   * directly), or why there is none (`blocked`). null = not known, or no
+   * newer release. Display only: the update job decides from the signed
+   * manifests.
+   */
+  updatePath: updatePathSchema.nullable(),
   /** Admin path where the Owner installs updates. */
   updatesPath: z.literal(UPDATES_PATH),
 });
@@ -93,7 +102,8 @@ export const platformUpdateStatusOp = defineOperation({
              latest_infra_change,
              infra_change_from,
              latest_owner_action,
-             recent_releases
+             recent_releases,
+             latest_update_path
         FROM release_check_cache
        WHERE id = 1
     `)) as unknown as {
@@ -106,6 +116,7 @@ export const platformUpdateStatusOp = defineOperation({
       infra_change_from: string | null;
       latest_owner_action: string | null;
       recent_releases: unknown;
+      latest_update_path: unknown;
     }[];
     const r = rows[0];
     if (!r) {
@@ -129,6 +140,15 @@ export const platformUpdateStatusOp = defineOperation({
         message: `release_check_cache.recent_releases does not parse (${recent.error.issues[0]?.message ?? "invalid"}); "Check now" on Settings → Updates rewrites it.`,
       });
     }
+    const path =
+      r.latest_update_path === null ? null : updatePathSchema.safeParse(r.latest_update_path);
+    if (path !== null && !path.success) {
+      return err({
+        kind: "HandlerError",
+        operation: "platform_updates.status",
+        message: `release_check_cache.latest_update_path does not parse (${path.error.issues[0]?.message ?? "invalid"}); "Check now" on Settings → Updates rewrites it.`,
+      });
+    }
     return ok({
       installedVersion: CAELO_VERSION,
       latestVersion: r.latest_version,
@@ -143,6 +163,12 @@ export const platformUpdateStatusOp = defineOperation({
       infraChange:
         upgradeAvailable && r.infra_change_from === CAELO_VERSION ? r.latest_infra_change : null,
       ownerAction: upgradeAvailable ? r.latest_owner_action : null,
+      // Judged from another release (the install was upgraded since the
+      // check): not known for this one until the next check.
+      updatePath:
+        upgradeAvailable && r.infra_change_from === CAELO_VERSION && path !== null
+          ? path.data
+          : null,
       updatesPath: UPDATES_PATH,
     });
   },

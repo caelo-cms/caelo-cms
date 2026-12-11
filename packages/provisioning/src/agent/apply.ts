@@ -32,6 +32,13 @@ export interface AgentApplyDeps {
   readonly upgrade: (log: UpgradeLog) => Promise<SelfHostedUpgradeResult>;
   /** Re-pin the agent's service to this release (agent/systemd.ts). */
   readonly selfUpdate: () => Promise<{ ok: true } | { ok: false; error: string }>;
+  /**
+   * #HOP — why this release cannot be installed directly over the server's
+   * release (it is below the release's `directFromVersion`), or null. The
+   * agent that started this run may be older than stepping stones and
+   * judged only `minFromVersion`, so this release's own code checks it.
+   */
+  readonly belowDirectFloor: () => Promise<string | null>;
   readonly log: JobLog;
   readonly sleep?: (ms: number) => Promise<void>;
 }
@@ -83,6 +90,21 @@ export async function applyAgentUpdate(deps: AgentApplyDeps): Promise<{ exitCode
       pauseAutoUpdates: request.trigger === "auto",
     });
   }
+  r.phase("verify");
+  const below = await deps
+    .belowDirectFloor()
+    .catch(
+      (e: unknown) =>
+        `Nothing was changed: whether Caelo ${request.targetVersion} installs directly over this server's release could not be checked (${e instanceof Error ? e.message : String(e)}). Try again later.`,
+    );
+  if (below !== null) {
+    return finish({
+      status: "refused",
+      reason: below,
+      codes: ["min-from-version"],
+      pauseAutoUpdates: false,
+    });
+  }
   let result: SelfHostedUpgradeResult;
   try {
     r.phase("start");
@@ -121,4 +143,23 @@ export async function applyAgentUpdate(deps: AgentApplyDeps): Promise<{ exitCode
     }
   }
   return finish(endForResult(result, request.trigger));
+}
+
+/**
+ * #HOP — the refusal for a self-hosted server below the target's direct
+ * floor. Self-hosted installs no stepping stone by itself (the target's
+ * CLI renders the target's Compose file, which no contract number ties to
+ * the stone's), so it names the one step on the server that does: the
+ * stone's own upgrade command. `stone`: null when none could be found.
+ */
+export function steppingStoneRefusal(
+  target: string,
+  direct: string,
+  installed: string,
+  stone: string | null,
+): string {
+  const first = stone
+    ? `On the server, install v${stone} first: \`bunx @caelo-cms/provisioning@${stone} upgrade --version ${stone}\`. Then update again from Settings → Updates.`
+    : `No release between v${installed} and v${target} installs over v${installed}; the next Caelo release check offers one when Caelo publishes it.`;
+  return `Caelo ${target} installs only over v${direct} or newer; this server runs v${installed}. Nothing was changed. ${first}`;
 }

@@ -15,6 +15,7 @@ import {
   type PlatformUpdatePhase,
   type PlatformUpdateStatusValue,
   type UpdatePolicyMode,
+  updatePathText,
 } from "@caelo-cms/shared";
 
 /**
@@ -278,6 +279,12 @@ export interface UpdatePageInput {
     readonly checkedAt: string | null;
     /** The newest release raises the infrastructure contract (#817); null = not known. */
     readonly infraChange: boolean | null;
+    /**
+     * #HOP — the way to the newest release: the stepping stones the update
+     * installs first (`via`), or why there is none (`blocked`); null (or
+     * absent) = not known.
+     */
+    readonly updatePath?: { readonly via: readonly string[] } | { readonly blocked: string } | null;
   };
   /** The most recent update request, or null. */
   readonly request: {
@@ -484,6 +491,25 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
     };
   }
 
+  // #HOP — no way from here to the newest release: no Install button that
+  // would only be refused. The reason names the step that exists (the
+  // stepping stone's own installer), or says that none does yet.
+  const path = status.updatePath ?? null;
+  if (latest !== null && path !== null && "blocked" in path) {
+    return {
+      kind: "update_available",
+      badge: { label: "Update available", tone: "warning" },
+      sentence: `v${latest} is available, but Caelo can't install it on this site yet.`,
+      detail: path.blocked,
+      action: { kind: "none" },
+    };
+  }
+  // "It installs v0.12.28 first, then v0.12.32, one after the other." — one click.
+  const pathLine =
+    path !== null && "via" in path && path.via.length > 0 && latest !== null
+      ? `This site runs a release too old to take v${latest} directly, so the update installs ${updatePathText(path.via, latest)}, one after the other: one click, one password.`
+      : null;
+
   // 5. Only the Owner's own account can do it: Cloud Shell (or, self-hosted,
   //    the server). Never next to an Install button for the same release.
   // #819 — a cloud-setup change the upgrader handed back is no step by hand
@@ -554,6 +580,7 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
             input.scheduler.skippedVersion === latest
               ? "You skipped its automatic install: it waits for you here, and the next newer release installs automatically again."
               : null,
+            pathLine,
             status.infraChange === true
               ? "This update also changes settings in your Google Cloud project, so it takes a little longer."
               : null,
@@ -569,9 +596,15 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
       kind: "scheduled",
       badge: { label: "Scheduled", tone: "secondary" },
       sentence: `v${scheduled.version} installs automatically on ${utcDayTime(scheduled.at)}.`,
-      detail: older
-        ? `It has been out longest without problems. v${latest} is the newest release; you can install it now.`
-        : null,
+      detail:
+        [
+          older
+            ? `It has been out longest without problems. v${latest} is the newest release; you can install it now.`
+            : null,
+          older ? null : pathLine,
+        ]
+          .filter((line): line is string => line !== null)
+          .join(" ") || null,
       action: installAction(input, latest, older ? `Install v${latest} now…` : "Install now…"),
       // Skipping changes what installs unattended: the Owner's permission.
       ...(input.canInstall

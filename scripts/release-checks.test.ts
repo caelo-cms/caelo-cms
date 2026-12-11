@@ -4,6 +4,11 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  RELEASE_DIRECT_FROM_VERSION,
+  RELEASE_MIN_FROM_VERSION,
+} from "../packages/provisioning/src/release-contract.ts";
+import { compareSemver } from "../packages/provisioning/src/release-manifest.ts";
 import { gitFixture } from "./git-fixture.test-helpers.ts";
 import {
   BREAKING_SUBJECT,
@@ -340,6 +345,26 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
     expect(m.manifestVersion).toBe(1);
     // No breaking change declared: no ownerAction key at all.
     expect("ownerAction" in m).toBe(false);
+  });
+
+  it("signs both floors: the one every stage 1 judges, and the direct one stage 2 steps over", () => {
+    const m = buildReleaseManifest({
+      meta: META,
+      digests,
+      platformDigests,
+      contractMigrations: false,
+      migrationHead: "0262_x",
+      plugins: [],
+      withdrawn: [],
+    });
+    expect(m.minFromVersion).toBe(RELEASE_MIN_FROM_VERSION);
+    expect(m.directFromVersion).toBe(RELEASE_DIRECT_FROM_VERSION);
+    // The v0.12.29 dead end: an older install's stage 1 refuses below
+    // minFromVersion before this release's code (which installs the
+    // stepping stone) runs. The floor every stage 1 sees stays at the
+    // first release with in-product updates.
+    expect(compareSemver(RELEASE_MIN_FROM_VERSION, RELEASE_DIRECT_FROM_VERSION)).toBeLessThan(1);
+    expect(RELEASE_MIN_FROM_VERSION).toBe("0.10.0");
   });
 
   it("#868: signs the owner action into the manifest when declared", () => {

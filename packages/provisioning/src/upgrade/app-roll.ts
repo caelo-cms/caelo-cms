@@ -211,8 +211,12 @@ export interface AppRollPlan {
   readonly install: AppRollInstall;
   /** In {@link ROLL_ORDER}. */
   readonly services: readonly RollPlan[];
-  /** #1772 — what sized the admin's pools and every service's scale-out. */
-  readonly budget: AppRollBudget;
+  /**
+   * #1772 — what sized the admin's pools and every service's scale-out.
+   * Null for a roll that keeps the services' configuration (a stepping
+   * stone, #HOP): it applies no budget.
+   */
+  readonly budget: AppRollBudget | null;
   /** Notes for the operator (e.g. a memory limit left as is). */
   readonly warnings: readonly string[];
   /**
@@ -402,6 +406,15 @@ export async function planAppRoll(
      * plan reads it.
      */
     readonly database?: LiveDatabase;
+    /**
+     * #HOP — roll only the images and keep every service's configuration
+     * (env, secret files, volumes, resources, scale-out) as it is: a
+     * stepping stone whose infrastructure contract is the one the services
+     * were configured for, so this code's own contract (a newer release's)
+     * must not be applied to it. Nothing of the contract is planned or
+     * checked then: the services run on what they run on now.
+     */
+    readonly keepConfiguration?: boolean;
   },
 ): Promise<PlanResult> {
   const services: ServicePlan[] = [];
@@ -436,6 +449,25 @@ export async function planAppRoll(
       liveMinInstances: liveMinInstances(json),
       liveLabels: liveLabels(json),
     });
+  }
+  if (checks.keepConfiguration) {
+    return {
+      ok: true,
+      plan: {
+        install,
+        services: services.map((s) => ({
+          ...s,
+          envFlags: [],
+          envChanges: [],
+          resourceFlags: [],
+          resourceChanges: [],
+          volumeFlags: [],
+          volumeChanges: [],
+        })),
+        budget: null,
+        warnings: [],
+      },
+    };
   }
   const server: BudgetServerResult = checks.database
     ? { ok: true, database: checks.database }
@@ -749,6 +781,8 @@ function planEnv(
 export function adjustingEnv(plan: AppRollPlan, adjust: EnvAdjustments): AppRollPlan {
   const extra = Object.values(adjust.extraEnv ?? {}).some((v) => (v?.length ?? 0) > 0);
   if ((adjust.leaveUntouched?.length ?? 0) === 0 && !extra && !adjust.databaseHost) return plan;
+  // A roll that keeps the configuration (a stepping stone) adjusts none.
+  if (plan.budget === null) return plan;
   const env = planEnv(plan.install, plan.services, adjust, plan.budget);
   if (!env.ok) return plan;
   return {

@@ -12,8 +12,10 @@ import type { ReleaseManifest, ReleaseManifestResult } from "./release-manifest.
 import {
   type AssessmentInput,
   assessHandover,
+  assessUpgradePath,
   assessUpgradeRequest,
   type InstalledState,
+  type PathAssessmentInput,
 } from "./upgrader-assess.js";
 
 const D = (c: string) => `sha256:${c.repeat(64)}`;
@@ -120,10 +122,19 @@ const ROWS: readonly Row[] = [
     reasonContains: "never installs an older release",
   },
   {
-    name: "below minFromVersion",
+    name: "below minFromVersion (the floor every job takes requests from)",
     manifest: verified({ minFromVersion: "0.10.50" }),
     expect: "refused/min-from-version",
-    reasonContains: "Install v0.10.50 first",
+    reasonContains: "Caelo's update jobs take over installs from v0.10.50 on",
+  },
+  {
+    // #HOP — one step only: the release in between is the update job's
+    // (assessUpgradePath); this verdict never names a step the Owner has
+    // no button for.
+    name: "below directFromVersion, one step",
+    manifest: verified({ directFromVersion: "0.10.50" }),
+    expect: "refused/min-from-version",
+    reasonContains: "installs the release in between first",
   },
   {
     name: "infrastructure contract raised",
@@ -488,5 +499,276 @@ describe("assessHandover (#1029: stage 1, only what must hold before the target'
       policy: { ...POLICY, mode: "notify" },
     });
     expect(assessHandover(auto)).toMatchObject({ kind: "stop", codes: ["policy"] });
+  });
+});
+
+describe("assessHandover — stepping stones (#HOP)", () => {
+  it("an automatic request below the direct floor still moves: the target's job installs the stone", () => {
+    const d = assessHandover({
+      request: { targetVersion: "0.11.0", trigger: "auto" },
+      manifest: verified({ directFromVersion: "0.10.50" }),
+      installed: INSTALLED,
+      policy: POLICY,
+      now: NOW,
+    });
+    expect(d.kind).toBe("proceed");
+  });
+
+  it("an older stage 1 reads only minFromVersion, so the target keeps it at the old floor", () => {
+    // What every stage 1 before #HOP runs: the one-step judgement on the
+    // signed manifest. With minFromVersion at the floor it lets the request
+    // through to the target's code; with 0.12.25 it was the dead end.
+    const oldStageOne = (minFromVersion: string) =>
+      assessUpgradeRequest(
+        {
+          request: { targetVersion: "0.12.33", trigger: "manual" },
+          manifest: verified({ version: "0.12.33", minFromVersion, infraContractVersion: 33 }),
+          installed: { version: "0.12.22", infraContractVersion: 32 },
+          policy: POLICY,
+          now: NOW,
+          route: "converge",
+        },
+        { requireDirect: false },
+      ).kind;
+    expect(oldStageOne("0.10.0")).toBe("proceed");
+    expect(oldStageOne("0.12.25")).toBe("stop");
+  });
+});
+
+/**
+ * #HOP — the whole way to the target, table-driven. The releases mirror the
+ * real dead end: v0.12.22 installed (contract 32); v0.12.25–0.12.28 apply
+ * over anything from 0.10.0 (contract 32); v0.12.29–0.12.32 only over
+ * 0.12.25 (contract 33); the target v0.12.33 applies directly over 0.12.25
+ * and takes requests from 0.10.0.
+ */
+describe("assessUpgradePath — stepping stones (#HOP)", () => {
+  const release = (version: string, over: Partial<ReleaseManifest> = {}): ReleaseManifest => ({
+    ...MANIFEST,
+    version,
+    digests: { ...MANIFEST.digests, "mcp-auth-proxy": D("e") },
+    minFromVersion: "0.10.0",
+    infraContractVersion: 32,
+    ...over,
+  });
+  const range = (from: number, to: number, over: Partial<ReleaseManifest> = {}) =>
+    Array.from({ length: to - from + 1 }, (_, i) => release(`0.12.${from + i}`, over));
+  const RELEASES: readonly ReleaseManifest[] = [
+    ...range(25, 28),
+    ...range(29, 32, { minFromVersion: "0.12.25", infraContractVersion: 33 }),
+  ];
+  const TARGET = release("0.12.33", { directFromVersion: "0.12.25", infraContractVersion: 33 });
+  const INSTALLED_22 = release("0.12.22");
+
+  interface PathRow {
+    readonly name: string;
+    readonly target?: ReleaseManifest;
+    readonly candidates?: readonly ReleaseManifest[];
+    readonly installed?: InstalledState;
+    readonly installedManifest?: ReleaseManifest | null;
+    readonly route?: "app_roll" | "converge";
+    readonly trigger?: "manual" | "auto";
+    readonly policy?: Partial<StoredUpdatePolicy>;
+    /** "v@roll,v@roll" for a proceed, or `<status>/<code>`. */
+    readonly expect: string;
+    readonly reasonContains?: string;
+  }
+
+  const PATH_ROWS: readonly PathRow[] = [
+    {
+      name: "the dead end of v0.12.29: v0.12.28 first, keeping the services' configuration",
+      route: "converge",
+      expect: "0.12.28@keep-config,0.12.33@target",
+    },
+    {
+      name: "same, on the upgrader route: the target changes the cloud setup, nothing is done",
+      route: "app_roll",
+      expect: "needs_cloud_shell/infra-contract",
+    },
+    {
+      name: "target needs no converge: both steps on the upgrader route",
+      target: release("0.12.33", { directFromVersion: "0.12.25" }),
+      candidates: range(25, 28),
+      route: "app_roll",
+      expect: "0.12.28@keep-config,0.12.33@target",
+    },
+    {
+      name: "already above the direct floor: one step",
+      installed: { version: "0.12.30", infraContractVersion: 33 },
+      installedManifest: release("0.12.30", { infraContractVersion: 33 }),
+      route: "app_roll",
+      expect: "0.12.33@target",
+    },
+    {
+      name: "R withdrawn: the newest one that is not",
+      target: { ...TARGET, withdrawn: [{ version: "0.12.28", reason: "broken" }] },
+      route: "converge",
+      expect: "0.12.27@keep-config,0.12.33@target",
+    },
+    {
+      name: "every R withdrawn: no way, and no step the Owner has no button for",
+      target: {
+        ...TARGET,
+        withdrawn: ["0.12.25", "0.12.26", "0.12.27", "0.12.28"].map((version) => ({
+          version,
+          reason: "broken",
+        })),
+      },
+      route: "converge",
+      expect: "refused/min-from-version",
+      reasonContains: "without being withdrawn",
+    },
+    {
+      name: "no R exists: nothing between applies to the install",
+      candidates: range(29, 32, { minFromVersion: "0.12.25", infraContractVersion: 33 }),
+      route: "converge",
+      expect: "refused/min-from-version",
+      reasonContains: "no release between v0.12.22 and v0.12.33 applies over v0.12.22",
+    },
+    {
+      name: "R needs a converge to a contract the target does not have: its own installer",
+      candidates: [release("0.12.28", { infraContractVersion: 33 })],
+      target: release("0.12.33", { directFromVersion: "0.12.25", infraContractVersion: 34 }),
+      route: "converge",
+      expect: "needs_cloud_shell/stepping-stone",
+      reasonContains: "bunx @caelo-cms/provisioning@0.12.28 upgrade --version 0.12.28",
+    },
+    {
+      name: "R needs a converge to the target's contract: the converge job installs it like the target",
+      candidates: [release("0.12.28", { infraContractVersion: 33 })],
+      route: "converge",
+      expect: "0.12.28@release-contract,0.12.33@target",
+    },
+    {
+      name: "R needs a converge, upgrader route: the converge job's work",
+      candidates: [release("0.12.28", { infraContractVersion: 33 })],
+      route: "app_roll",
+      expect: "needs_cloud_shell/infra-contract",
+    },
+    {
+      name: "an older R whose contract the services run is taken over a newer one that fits neither",
+      candidates: [release("0.12.27"), release("0.12.28", { infraContractVersion: 34 })],
+      target: release("0.12.33", { directFromVersion: "0.12.25", infraContractVersion: 35 }),
+      route: "converge",
+      expect: "0.12.27@keep-config,0.12.33@target",
+    },
+    {
+      name: "the installed release's manifest is unknown: only the target's contract qualifies",
+      installedManifest: null,
+      route: "converge",
+      expect: "needs_cloud_shell/stepping-stone",
+    },
+    {
+      name: "two stones when one is not enough",
+      installed: { version: "0.10.5", infraContractVersion: 32 },
+      installedManifest: release("0.10.5"),
+      candidates: [release("0.11.0"), release("0.12.28", { minFromVersion: "0.11.0" })],
+      route: "converge",
+      expect: "0.11.0@keep-config,0.12.28@keep-config,0.12.33@target",
+    },
+    {
+      name: "below the floor every job takes requests from",
+      installed: { version: "0.9.9", infraContractVersion: 32 },
+      installedManifest: null,
+      route: "converge",
+      expect: "refused/min-from-version",
+    },
+    {
+      name: "automatic: each step meets the policy",
+      route: "converge",
+      trigger: "auto",
+      policy: { autoConverge: true },
+      expect: "0.12.28@keep-config,0.12.33@target",
+    },
+    {
+      name: "automatic: a stone the policy does not install",
+      route: "converge",
+      trigger: "auto",
+      policy: { autoConverge: true, autoPatch: false, autoSecurity: true },
+      target: release("0.12.33", {
+        directFromVersion: "0.12.25",
+        infraContractVersion: 33,
+        security: true,
+        advisories: ["GHSA-abcd-efgh-ijkm"],
+      }),
+      expect: "refused/policy",
+      reasonContains: "which this update installs on the way",
+    },
+    {
+      name: "automatic: a stone with destructive migrations",
+      route: "converge",
+      trigger: "auto",
+      policy: { autoConverge: true },
+      candidates: [
+        release("0.12.28", {
+          migrations: { contract: true, lastContractVersion: "0.12.28", head: "x" },
+        }),
+      ],
+      expect: "refused/contract-migrations",
+    },
+    {
+      name: "automatic converge without the Owner's autoConverge",
+      route: "converge",
+      trigger: "auto",
+      expect: "refused/policy",
+    },
+  ];
+
+  const run = (row: PathRow) => {
+    const input: PathAssessmentInput = {
+      request: { targetVersion: (row.target ?? TARGET).version, trigger: row.trigger ?? "manual" },
+      manifest: { ok: true, manifest: row.target ?? TARGET },
+      installed: row.installed ?? { version: "0.12.22", infraContractVersion: 32 },
+      policy: { ...POLICY, ...row.policy },
+      now: NOW,
+      route: row.route ?? "app_roll",
+      candidates: row.candidates ?? RELEASES,
+      installedManifest: row.installedManifest === undefined ? INSTALLED_22 : row.installedManifest,
+    };
+    return assessUpgradePath(input);
+  };
+
+  it.each(PATH_ROWS.map((r) => [r.name, r] as const))("%s", (_name, row) => {
+    const d = run(row);
+    const got =
+      d.kind === "proceed"
+        ? d.steps.map((s) => `${s.manifest.version}@${s.roll}`).join(",")
+        : `${d.status}/${d.codes.join(",")}`;
+    expect(got).toBe(row.expect);
+    if (row.reasonContains) expect(d.kind === "stop" ? d.reason : "").toContain(row.reasonContains);
+    // Never the v0.12.29 message: an Owner has no button for "install v0.12.25 first".
+    if (d.kind === "stop") expect(d.reason).not.toMatch(/Install v\d+\.\d+\.\d+ first/);
+  });
+
+  it("names each step's destructive migrations for the Owner's click", () => {
+    const d = run({
+      name: "warnings",
+      route: "converge",
+      candidates: [
+        release("0.12.28", {
+          migrations: { contract: true, lastContractVersion: "0.12.28", head: "x" },
+        }),
+      ],
+      expect: "",
+    });
+    expect(d.kind === "proceed" ? d.warnings.join(" ") : "").toContain(
+      "v0.12.28: This release makes database changes",
+    );
+  });
+
+  it("keeps the target's manifest as the request's facts when a stone stops it", () => {
+    const d = run({
+      name: "facts",
+      route: "converge",
+      trigger: "auto",
+      policy: { autoConverge: true },
+      candidates: [
+        release("0.12.28", {
+          migrations: { contract: true, lastContractVersion: "0.12.28", head: "x" },
+        }),
+      ],
+      expect: "",
+    });
+    expect(d.kind === "stop" ? d.manifest?.version : null).toBe("0.12.33");
   });
 });

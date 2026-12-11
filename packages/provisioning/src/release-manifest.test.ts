@@ -4,7 +4,11 @@ import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { INFRA_CONTRACT_VERSION } from "./infra-contract.js";
-import { isInfraContractPath, RELEASE_MIN_FROM_VERSION } from "./release-contract.js";
+import {
+  isInfraContractPath,
+  RELEASE_DIRECT_FROM_VERSION,
+  RELEASE_MIN_FROM_VERSION,
+} from "./release-contract.js";
 import {
   assessAutoInstall,
   channelForVersion,
@@ -420,11 +424,18 @@ describe("release-contract", () => {
     expect(isInfraContractPath("packages/provisioning/src/cli.ts")).toBe(false);
   });
 
-  it("installs only from the release with the plugin pre-approval (epic #1893, #1894)", () => {
+  it("installs directly only from the release with the plugin pre-approval (epic #1893, #1894)", () => {
     // Every shipped plugin's manifest changes with manifest format 2; an
     // install below 0.12.25 cannot approve them before the update and would
-    // stop those plugins on the live site.
-    expect(RELEASE_MIN_FROM_VERSION).toBe("0.12.25");
+    // stop those plugins on the live site. It passes through a stepping
+    // stone first (#HOP).
+    expect(RELEASE_DIRECT_FROM_VERSION).toBe("0.12.25");
+  });
+
+  it("every job's stage 1 takes the request from the first in-product release (#HOP)", () => {
+    // Older stage 1s read minFromVersion as the direct floor and refuse
+    // below it before this release's code runs: the v0.12.29 dead end.
+    expect(RELEASE_MIN_FROM_VERSION).toBe("0.10.0");
   });
 
   it("keeps INFRA_CONTRACT_VERSION a literal the release scripts can read from a past tag", () => {

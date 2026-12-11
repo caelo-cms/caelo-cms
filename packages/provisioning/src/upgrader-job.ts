@@ -46,10 +46,14 @@
  *      signature (release-manifest.ts) — no registry, identity or digest
  *      ever comes from the request, the env or argv — and check that the
  *      image this run executes is the one that manifest signs;
- *   4. decide (upgrader-assess.ts): refuse a bad signature, a downgrade, a
- *      release below its minFromVersion, an automatic run the policy does
- *      not allow; hand an infrastructure change back (the admin routes
- *      it to the converge job, #819; Cloud Shell on installs without one);
+ *   4. decide (upgrader-assess.ts `assessUpgradePath`): refuse a bad
+ *      signature, a downgrade, a release below its minFromVersion, an
+ *      automatic run the policy does not allow; hand an infrastructure
+ *      change back (the admin routes it to the converge job, #819; Cloud
+ *      Shell on installs without one). Below the target's direct floor
+ *      (#HOP) the way runs through a stepping stone: the releases the
+ *      fixed registry lists, each verified (update-path-resolve.ts), and
+ *      every step judged like a request of its own;
  *   -- ask IAM whether the job's account holds every permission the rest
  *      of the run needs (upgrader-iam-preflight.ts, #818); any missing one
  *      ends the run as needs-Cloud-Shell, all of them named, nothing changed;
@@ -61,17 +65,23 @@
  *      serving images were read without it, and a run that holds it may be
  *      half-way through its own roll — then the answer is "another install
  *      operation is running", never a drift or Cloud Shell verdict;
+ *   5.–7. per step — the stepping stones first, then the target:
  *   5. take a Cloud SQL backup — no backup, no change;
  *   6. app-roll (upgrade/app-roll.ts) with no converge hooks: migrations
- *      with the new admin image, admin then gateway, deep health check,
- *      traffic back onto the previous revisions on any failure;
+ *      with the step's admin image, admin then gateway, deep health check,
+ *      traffic back onto the previous revisions on any failure. A stone
+ *      with the contract the services run rolls only its images
+ *      (`keepConfiguration`); one with the target's is rolled like it;
  *   7. record the new digests + version in install.json (a failed write
- *      ends the run as failed, never as succeeded).
+ *      ends the run as failed, never as succeeded). A later step that
+ *      fails rolls back onto the stone, which keeps serving; the request
+ *      says so, and the next update continues from it.
  *
  * A run that dies leaves its request `running`. Starting the job again (the
  * page's "Continue") adopts it once Cloud Run says that run has ended; the
  * new run starts over from step 1, which is safe because each step reads
- * what the last one left. There is no checkpoint: a roll killed half-way
+ * what the last one left; a stepping stone recorded in install.json is
+ * where the new run starts. There is no checkpoint: a roll killed half-way
  * rolls nothing back by itself, and step 2 then reports the mixed install.
  *
  * Every step is narrated into `platform_update_events` (upgrader-reporter.ts).
@@ -80,12 +90,15 @@
  * `@caelo-cms/platform-updater` package (`caelo-ops upgrader`).
  */
 
-import type {
-  AutoUpdateBasis,
-  PlatformUpdateEventLevel,
-  PlatformUpdatePhase,
-  PlatformUpdateTrigger,
-  StoredUpdatePolicy,
+import {
+  type AutoUpdateBasis,
+  type PlatformUpdateEventLevel,
+  type PlatformUpdatePhase,
+  type PlatformUpdateTrigger,
+  type ReleaseVersionsResult,
+  releaseDirectFromVersion,
+  type StoredUpdatePolicy,
+  updatePathText,
 } from "@caelo-cms/shared";
 import type { GcloudRunner, Sleep } from "./gcloud-retry.js";
 import type { InstallMetadata } from "./install-state.js";
@@ -100,6 +113,7 @@ import {
   type SelfHandoverDeps,
 } from "./job-handover.js";
 import {
+  compareSemver,
   manifestServiceImages,
   type ReleaseManifest,
   type ReleaseManifestResult,
@@ -110,6 +124,7 @@ import {
   type ServiceImageName,
 } from "./stack-contract.js";
 import { StateLockHeldError } from "./state-store.js";
+import { type PathInputs, resolvePathInputs } from "./update-path-resolve.js";
 import {
   type AppRollPlan,
   executeAppRoll,
@@ -127,7 +142,13 @@ import {
 } from "./upgrade/gcp-lookup.js";
 import type { HealthProbe } from "./upgrade/health.js";
 import { platformDigestsOf, type ReleaseImageForms } from "./upgrade/image-forms.js";
-import { assessHandover, assessUpgradeRequest, type RefusalCode } from "./upgrader-assess.js";
+import {
+  assessHandover,
+  assessUpgradePath,
+  type PathDecision,
+  type RefusalCode,
+  updateStepText as stepText,
+} from "./upgrader-assess.js";
 import {
   type IamTester,
   preflightErrorReason,
@@ -228,6 +249,12 @@ export interface UpgraderJobDeps extends SelfHandoverDeps {
   readonly iam: IamTester;
   /** fetchVerifiedReleaseManifest against the fixed registry. */
   readonly fetchManifest: (version: string) => Promise<ReleaseManifestResult>;
+  /**
+   * #HOP — the stable releases the fixed registry has manifests for
+   * (`fetchReleaseVersions`), read only when the install is below the
+   * target's direct floor; each one used is verified with fetchManifest.
+   */
+  readonly listReleases: () => Promise<ReleaseVersionsResult>;
   /**
    * Every digest a release image is known by (#1025): the signed platform
    * digests, else the content-checked index from the fixed mirror
@@ -525,16 +552,38 @@ export async function runUpgraderJob(deps: UpgraderJobDeps): Promise<UpgraderRun
       );
       if (wrongImage) return stopWith(wrongImage.status, wrongImage.codes, wrongImage.reason);
     }
-    const decision = assessUpgradeRequest({
-      request,
-      manifest,
-      installed: {
-        version: meta.releaseVersion ?? null,
-        infraContractVersion: meta.infraContractVersion ?? 0,
-      },
-      policy: request.policy,
-      now: deps.now(),
-    });
+    const installed = {
+      version: meta.releaseVersion ?? null,
+      infraContractVersion: meta.infraContractVersion ?? 0,
+    };
+    // #HOP — an install below the target's direct floor: the releases in
+    // between, each one verified, for the path the assessment picks.
+    const inputs: PathInputs =
+      manifest.ok &&
+      installed.version !== null &&
+      compareSemver(request.targetVersion, installed.version) > 0
+        ? await resolvePathInputs(installed.version, manifest.manifest, {
+            listReleases: deps.listReleases,
+            fetchManifest: deps.fetchManifest,
+          })
+        : { ok: true, candidates: [], installedManifest: null, notes: [] };
+    const decision: PathDecision = inputs.ok
+      ? assessUpgradePath({
+          request,
+          manifest,
+          installed,
+          policy: request.policy,
+          now: deps.now(),
+          candidates: inputs.candidates,
+          installedManifest: inputs.installedManifest,
+        })
+      : {
+          kind: "stop",
+          status: "failed",
+          codes: ["registry"],
+          reason: inputs.reason,
+          ...(manifest.ok ? { manifest: manifest.manifest } : {}),
+        };
     const verified = decision.manifest;
     if (verified) {
       r.success(
@@ -542,6 +591,7 @@ export async function runUpgraderJob(deps: UpgraderJobDeps): Promise<UpgraderRun
       );
       await recordFacts(queue, request.id, verified, meta);
     }
+    if (inputs.ok) for (const note of inputs.notes) r.info(note);
     if (decision.kind === "stop") {
       r.phase("assess");
       if (heal) {
@@ -563,9 +613,20 @@ export async function runUpgraderJob(deps: UpgraderJobDeps): Promise<UpgraderRun
     }
     r.phase("assess");
     for (const w of decision.warnings) r.warn(w);
-    r.info(
-      `${meta.releaseVersion} → ${decision.manifest.version}: no cloud-setup change needed; installing.`,
-    );
+    const { steps } = decision;
+    const target = decision.manifest;
+    if (steps.length > 1) {
+      r.info(
+        `${meta.releaseVersion} → ${target.version}: v${target.version} installs only over v${releaseDirectFromVersion(target)} or newer, so this update installs ${updatePathText(
+          steps.slice(0, -1).map((s) => s.manifest.version),
+          target.version,
+        )}, one after the other. No cloud-setup change needed.`,
+      );
+    } else {
+      r.info(
+        `${meta.releaseVersion} → ${target.version}: no cloud-setup change needed; installing.`,
+      );
+    }
 
     // #818 — decided to run: ask IAM for every permission the rest needs
     // before the lock, the backup or the roll. A grant that looks right but
@@ -590,137 +651,168 @@ export async function runUpgraderJob(deps: UpgraderJobDeps): Promise<UpgraderRun
     }
     r.info("The upgrader has every permission this update needs.");
 
-    const m = decision.manifest;
-    const resolved = manifestServiceImages(m);
-    if (!resolved.ok)
-      return stopWith("failed", ["manifest"], `Nothing was changed: ${resolved.error}.`);
-    const images: Record<RollSlug, ReleaseImage> = resolved.images;
-    const planned = await planAppRoll(
-      {
-        provider: meta.provider,
-        projectId: deps.projectId,
-        region: deps.region,
-        env: deps.env,
-        domain: meta.domain,
-        stagingHost: meta.stagingDomain ?? `staging.${meta.domain}`,
-        credentials: "job",
-      },
-      images,
-      deps.run,
-      // Holds no Secret Manager permission (upgrader-setup.ts); the
-      // converge — operator or converge job — runs the #954 volume check.
-      { secretVolumes: false },
-    );
-    if (!planned.ok) {
-      return stopWith("failed", ["plan"], `Nothing was changed: ${planned.error}.`);
-    }
-    for (const w of planned.plan.warnings) r.warn(w);
-
-    // Decided, planned: the backup (or the records correction) is the first
-    // write. Held through the roll and install.json.
-    const blocked = lockAndHeal();
-    if (blocked) return stopWith(blocked.status, blocked.codes, blocked.reason);
-
-    // 5. No backup, no change.
-    r.phase("backup");
-    const sBak = r.step("Backing up the database before anything changes...");
-    const backup = await takeSqlBackup(
-      deps.run,
-      { projectId: deps.projectId, env: deps.env, credentials: "job" },
-      `pre-upgrade to ${m.version}`,
-      deps.now,
-    );
-    if (!backup.ok) {
-      sBak.failed(`Backup failed: ${backup.error}`);
-      return stopWith(
-        "failed",
-        ["backup"],
-        `The pre-upgrade database backup failed, so nothing was changed (${backup.error}). Try again later.`,
-      );
-    }
-    sBak.done(`Backup ${backup.backup.backupId} taken.`);
-    await queue.record(request.id, { backupId: backup.backup.backupId });
-
-    const probe = await deps.healthProbe(planned.plan);
-    if (!probe.ok) {
-      return stopWith(
-        "failed",
-        ["health-check"],
-        `The health check could not be prepared, so nothing was changed: ${probe.error}`,
-      );
-    }
-
-    // 6 + 7. The roll; it rolls back by itself on failure.
-    let recordError: string | null = null;
-    const rolled = await executeAppRoll(
-      {
-        plan: planned.plan,
-        backup: backup.backup,
-        targetVersion: m.version,
-        migrationsContract: m.migrations.contract,
-      },
-      {},
-      {
-        run: deps.run,
-        ...(deps.sleep ? { sleep: deps.sleep } : {}),
-        reporter: r,
-        migrate: deps.migrate,
-        health: probe.probe,
-        // The roll already succeeded, so a failed write must not undo it;
-        // it is held here and ends the run as failed below (no fallbacks:
-        // never "succeeded" while the records name the previous release).
-        recordDigests: async (digests) => {
-          r.phase("record");
-          // #1025 — both forms, so the next run recognises what Cloud Run
-          // records without a registry lookup. Not knowing the platform form
-          // is no failure: the next run then reads the index itself.
-          const platform = await platformDigestsOf(digests, deps.imageForms, m);
-          if (!platform.ok) {
-            r.warn(
-              `install.json records ${m.version} by its image indexes only; their linux/amd64 forms could not be read (${platform.message}). The next update reads them from the release registry.`,
-            );
-          }
-          try {
-            const { platformDigests: _previous, ...fresh } = deps.readInstall() ?? meta;
-            deps.writeInstall({
-              ...fresh,
-              imageDigests: digests,
-              ...(platform.ok ? { platformDigests: platform.platformDigests } : {}),
-              releaseVersion: m.version,
-            });
-            r.info(`Recorded ${m.version} as this install's release.`);
-          } catch (e) {
-            recordError = errorText(e);
-            r.error(
-              `The new release serves, but install.json could not be updated (${recordError}).`,
-            );
-          }
-        },
-      },
-    );
-    if (!rolled.ok) {
-      const restore = rolled.migrated
-        ? ` The database backup ${backup.backup.backupId} is there if you need it (${restoreCommand(backup.backup)}).`
+    let locked = false;
+    /** The stepping stone this run installed last, once one serves. */
+    let onTheWay: string | null = null;
+    for (const [i, step] of steps.entries()) {
+      const m = step.manifest;
+      // What already holds when this step stops: nothing changed, or the
+      // stepping stone installed before it serves.
+      const before = onTheWay
+        ? `Caelo ${onTheWay} was installed on the way and serves. `
+        : "Nothing was changed: ";
+      const again = onTheWay
+        ? ` Start the update again from Settings → Updates; it continues from ${onTheWay}.`
         : "";
-      if (ROLLED_PHASES.has(rolled.phase)) {
+      if (steps.length > 1) {
+        r.phase("assess");
+        r.info(`Step ${i + 1} of ${steps.length}: ${stepText(step, target.version)}`);
+      }
+      const resolved = manifestServiceImages(m);
+      if (!resolved.ok)
+        return stopWith("failed", ["manifest"], `${before}${resolved.error}.${again}`);
+      const images: Record<RollSlug, ReleaseImage> = resolved.images;
+      const planned = await planAppRoll(
+        {
+          provider: meta.provider,
+          projectId: deps.projectId,
+          region: deps.region,
+          env: deps.env,
+          domain: meta.domain,
+          stagingHost: meta.stagingDomain ?? `staging.${meta.domain}`,
+          credentials: "job",
+        },
+        images,
+        deps.run,
+        // Holds no Secret Manager permission (upgrader-setup.ts); the
+        // converge — operator or converge job — runs the #954 volume check.
+        { secretVolumes: false, keepConfiguration: step.roll === "keep-config" },
+      );
+      if (!planned.ok) {
+        return stopWith("failed", ["plan"], `${before}${planned.error}.${again}`);
+      }
+      for (const w of planned.plan.warnings) r.warn(w);
+
+      // Decided, planned: the backup (or the records correction) is the
+      // first write. Held through every step's roll and install.json.
+      if (!locked) {
+        const blocked = lockAndHeal();
+        if (blocked) return stopWith(blocked.status, blocked.codes, blocked.reason);
+        locked = true;
+      }
+
+      // 5. No backup, no change.
+      r.phase("backup");
+      const sBak = r.step("Backing up the database before anything changes...");
+      const backup = await takeSqlBackup(
+        deps.run,
+        { projectId: deps.projectId, env: deps.env, credentials: "job" },
+        `pre-upgrade to ${m.version}`,
+        deps.now,
+      );
+      if (!backup.ok) {
+        sBak.failed(`Backup failed: ${backup.error}`);
         return stopWith(
-          "rolled_back",
-          [rolled.phase],
-          `Caelo ${m.version} did not pass its checks, so the previous release serves again.${restore}`,
+          "failed",
+          ["backup"],
+          onTheWay
+            ? `${before}The database backup before v${m.version} failed, so nothing more was changed (${backup.error}).${again}`
+            : `The pre-upgrade database backup failed, so nothing was changed (${backup.error}). Try again later.`,
         );
       }
-      return stopWith(
-        "failed",
-        [rolled.phase],
-        `Stopped during ${rolled.phase === "migrations" ? "the database migrations" : "the pre-check"}; the previous release keeps serving.${restore}`,
+      sBak.done(`Backup ${backup.backup.backupId} taken.`);
+      await queue.record(request.id, { backupId: backup.backup.backupId });
+
+      const probe = await deps.healthProbe(planned.plan);
+      if (!probe.ok) {
+        return stopWith(
+          "failed",
+          ["health-check"],
+          `${onTheWay ? before : ""}The health check could not be prepared, so ${onTheWay ? `v${m.version} was not installed` : "nothing was changed"}: ${probe.error}${again}`,
+        );
+      }
+
+      // 6 + 7. The roll; it rolls back by itself on failure.
+      let recordError: string | null = null;
+      const rolled = await executeAppRoll(
+        {
+          plan: planned.plan,
+          backup: backup.backup,
+          targetVersion: m.version,
+          migrationsContract: m.migrations.contract,
+        },
+        {},
+        {
+          run: deps.run,
+          ...(deps.sleep ? { sleep: deps.sleep } : {}),
+          reporter: r,
+          migrate: deps.migrate,
+          health: probe.probe,
+          // The roll already succeeded, so a failed write must not undo it;
+          // it is held here and ends the run as failed below (no fallbacks:
+          // never "succeeded" while the records name the previous release).
+          recordDigests: async (digests) => {
+            r.phase("record");
+            // #1025 — both forms, so the next run recognises what Cloud Run
+            // records without a registry lookup. Not knowing the platform
+            // form is no failure: the next run then reads the index itself.
+            const platform = await platformDigestsOf(digests, deps.imageForms, m);
+            if (!platform.ok) {
+              r.warn(
+                `install.json records ${m.version} by its image indexes only; their linux/amd64 forms could not be read (${platform.message}). The next update reads them from the release registry.`,
+              );
+            }
+            try {
+              const { platformDigests: _previous, ...fresh } = deps.readInstall() ?? meta;
+              deps.writeInstall({
+                ...fresh,
+                imageDigests: digests,
+                ...(platform.ok ? { platformDigests: platform.platformDigests } : {}),
+                releaseVersion: m.version,
+              });
+              r.info(`Recorded ${m.version} as this install's release.`);
+            } catch (e) {
+              recordError = errorText(e);
+              r.error(
+                `The new release serves, but install.json could not be updated (${recordError}).`,
+              );
+            }
+          },
+        },
       );
-    }
-    if (recordError !== null) {
-      return stopWith(
-        "failed",
-        ["record"],
-        `Caelo ${m.version} serves and passed its checks, but the install's records (install.json) could not be updated (${recordError}), so they still name the previous release. The next update corrects them by itself once the upgrader can write its ops bucket again; check the upgrader's access to it.`,
-      );
+      if (!rolled.ok) {
+        const restore = rolled.migrated
+          ? ` The database backup ${backup.backup.backupId} is there if you need it (${restoreCommand(backup.backup)}).`
+          : "";
+        const previous = onTheWay
+          ? `Caelo ${onTheWay} (installed on the way)`
+          : "the previous release";
+        if (ROLLED_PHASES.has(rolled.phase)) {
+          return stopWith(
+            "rolled_back",
+            [rolled.phase],
+            `Caelo ${m.version} did not pass its checks, so ${previous} serves again.${restore}${again}`,
+          );
+        }
+        return stopWith(
+          "failed",
+          [rolled.phase],
+          `Stopped during ${rolled.phase === "migrations" ? "the database migrations" : "the pre-check"} of ${m.version}; ${previous} keeps serving.${restore}${again}`,
+        );
+      }
+      if (recordError !== null) {
+        return stopWith(
+          "failed",
+          ["record"],
+          `Caelo ${m.version} serves and passed its checks, but the install's records (install.json) could not be updated (${recordError}), so they still name the previous release. The next update corrects them by itself once the upgrader can write its ops bucket again; check the upgrader's access to it.`,
+        );
+      }
+      if (step.roll !== "target") {
+        r.success(
+          `Caelo ${m.version} is installed and healthy; continuing with ${target.version}.`,
+        );
+        onTheWay = m.version;
+      }
     }
 
     return finish({ status: "succeeded", reason: null, codes: [], pauseAutoUpdates: false });
