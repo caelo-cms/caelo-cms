@@ -200,8 +200,12 @@ describe("#1971 GcsSlotSync's write window", () => {
           await dest.save("w");
         })
         .then(
-          () => void (settled += 1),
-          () => void (settled += 1),
+          () => {
+            settled += 1;
+          },
+          () => {
+            settled += 1;
+          },
         ),
     );
     while (release.length < SLOT_PARALLEL_WRITES) await Bun.sleep(1);
