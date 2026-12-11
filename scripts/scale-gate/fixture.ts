@@ -43,7 +43,9 @@ import {
   seedHistoryShape,
 } from "../../packages/admin-core/src/__tests__/rows-read/history-shape.ts";
 import { registerAdminOps } from "../../packages/admin-core/src/register.ts";
+import { articleBodySql, moduleCss } from "./page-weight.ts";
 import { COMPONENT_PLUGIN_SLUGS, SHIPPED_PLUGINS } from "./plugins.ts";
+import { HEADER_MENU_LIST } from "./stage-client.ts";
 
 /** What the runner needs to drive the seeded site. */
 export interface ScaleGateFixture {
@@ -101,6 +103,145 @@ function argValue(flag: string, fallback: string): string {
   return i >= 0 && process.argv[i + 1] ? (process.argv[i + 1] as string) : fallback;
 }
 
+/** Runs one Query API operation; throws with its error. */
+type RunOp = <T>(ctx: ExecutionContext, name: string, input: unknown) => Promise<T>;
+
+const HEADER_MENU_ENTRIES = 8;
+/** Second-level entries under each header menu entry (searchVIU's header is a mega menu). */
+const HEADER_MENU_CHILDREN = 7;
+const FOOTER_LINKS = 24;
+
+/**
+ * `--header-menu`: the chrome of searchVIU's pages on the site-default
+ * layout every template of the fixture binds. Header: a module showing the
+ * shared menu (a mega menu, entries with children), then
+ * international-site's language switcher with its German label (as
+ * `translate_chrome` writes it). Footer: a module showing a shared list of
+ * links. Each with its own stylesheet. Through the real operations, like
+ * the rest of the structure.
+ */
+async function seedChrome(
+  op: RunOp,
+  ownerCtx: ExecutionContext,
+  pages: ReadonlyArray<{ readonly id: string }>,
+): Promise<void> {
+  const linkTo = (i: number) => {
+    const page = pages[i];
+    if (!page) throw new Error(`--header-menu needs at least ${i + 1} pages to link`);
+    return { href: `caelo:page/${page.id}` };
+  };
+  const children = HEADER_MENU_ENTRIES * HEADER_MENU_CHILDREN;
+  const { lists } = await op<{ lists: { id: string; slug: string }[] }>(SYS, "lists.upsert_many", {
+    lists: [
+      {
+        slug: HEADER_MENU_LIST,
+        name: "Main menu",
+        purpose: "Main navigation in the site header",
+        type: "menu",
+        items: Array.from({ length: HEADER_MENU_ENTRIES }, (_, i) => ({
+          node: "entry",
+          values: { label: `Topic ${i + 1}`, link: linkTo(10 + i) },
+          children: Array.from({ length: HEADER_MENU_CHILDREN }, (_, j) => ({
+            node: "entry",
+            values: {
+              label: `Topic ${i + 1}, subject ${j + 1}`,
+              link: linkTo(10 + HEADER_MENU_ENTRIES + i * HEADER_MENU_CHILDREN + j),
+            },
+          })),
+        })),
+      },
+      {
+        slug: "sg-footer-links",
+        name: "Footer links",
+        purpose: "Links in the site footer",
+        type: "links",
+        items: Array.from({ length: FOOTER_LINKS }, (_, i) => ({
+          node: "link",
+          values: { label: `Link ${i + 1}`, link: linkTo(10 + HEADER_MENU_ENTRIES + children + i) },
+        })),
+      },
+    ],
+  });
+  const listRef = (slug: string) => {
+    const id = lists.find((l) => l.slug === slug)?.id;
+    if (!id) throw new Error(`lists.upsert_many did not return ${slug}`);
+    return `caelo:list/${id}`;
+  };
+  const nav = await op<{ moduleId: string }>(SYS, "modules.create", {
+    slug: "sg-main-nav",
+    displayName: "Main navigation",
+    description: "The site header's navigation: the main menu.",
+    kind: "chrome",
+    html:
+      '<nav class="main-menu"><a class="main-menu-logo" href="/">Scale gate</a><ul>{{#menu}}<li class="main-menu-entry"><a href="{{link}}">{{label}}</a>' +
+      '<ul class="main-menu-panel">{{#children}}<li><a href="{{link}}">{{label}}</a></li>{{/children}}</ul></li>{{/menu}}</ul>' +
+      '<a class="main-menu-cta" href="/news-1/">Book a demo</a></nav>',
+    css: moduleCss("main-menu", 12),
+    fields: [
+      {
+        name: "menu",
+        kind: "list",
+        label: "Menu",
+        listType: "menu",
+        bind: "shared",
+        list: listRef(HEADER_MENU_LIST),
+      },
+    ],
+  });
+  const footer = await op<{ moduleId: string }>(SYS, "modules.create", {
+    slug: "sg-footer",
+    displayName: "Footer",
+    description: "The site footer: links and the copyright line.",
+    kind: "chrome",
+    html: '<nav class="footer-links">{{#links}}<a href="{{link}}">{{label}}</a>{{/links}}</nav><p>All rights reserved</p>',
+    css: moduleCss("footer-links", 4),
+    fields: [
+      {
+        name: "links",
+        kind: "list",
+        label: "Links",
+        listType: "links",
+        bind: "shared",
+        list: listRef("sg-footer-links"),
+      },
+    ],
+  });
+  const { defaults } = await op<{ defaults: { defaultLayoutId: string } | null }>(
+    SYS,
+    "site_defaults.get",
+    {},
+  );
+  if (!defaults) throw new Error("site_defaults has no row: migrate the database first");
+  const layoutId = defaults.defaultLayoutId;
+  await op(SYS, "layout_modules.set", { layoutId, blockName: "header", moduleIds: [nav.moduleId] });
+  await op(SYS, "layout_modules.set", {
+    layoutId,
+    blockName: "footer",
+    moduleIds: [footer.moduleId],
+  });
+  await op(ownerCtx, "modules.insert_from_plugin_template", {
+    plugin: "international-site",
+    template: "language-switcher",
+    displayName: "Language switcher",
+    place: { target: { kind: "layout", layoutId }, blockName: "header", position: "bottom" },
+  });
+  const variants = await runPluginOperation({
+    invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+    pluginSlug: "international-site",
+    operationName: "set_chrome_variants",
+    args: {
+      variants: [
+        {
+          targetKey: `layout:${layoutId}:header:1`,
+          localeCode: "de",
+          values: { nav_label: "Sprache" },
+        },
+      ],
+    },
+  });
+  if (!variants.ok) throw new Error(`set_chrome_variants: ${variants.error.message}`);
+}
+
 async function main(): Promise<void> {
   if (process.env.CAELO_SCALE_GATE_THROWAWAY_DB !== "1") {
     throw new Error(
@@ -130,6 +271,14 @@ async function main(): Promise<void> {
   const historyFactor = Number.parseFloat(argValue("--history-factor", "1"));
   if (!Number.isFinite(historyFactor) || historyFactor <= 0)
     throw new Error("--history-factor must be a positive number");
+  const headerMenu = process.argv.includes("--header-menu");
+  // Epic #1872 — the article's text per page, in KB (default: 0.6 KB of
+  // lorem ipsum, what the flow budget's sites are recorded with).
+  const articleKbArg = argValue("--article-kb", "");
+  const articleKb = articleKbArg === "" ? null : Number.parseFloat(articleKbArg);
+  if (articleKb !== null && (!Number.isFinite(articleKb) || articleKb <= 0 || articleKb > 200)) {
+    throw new Error("--article-kb must be a number of KB between 0 and 200");
+  }
   const sources = Math.round(n * 0.7);
   const variants = n - sources;
   const started = Date.now();
@@ -288,6 +437,7 @@ async function main(): Promise<void> {
       displayName: "Article",
       description: "The body of a news article: heading and text.",
       html: '<article><h1>{{heading}}</h1><div class="body">{{body}}</div></article>',
+      ...(headerMenu ? { css: moduleCss("article", 10) } : {}),
       fields: [
         { name: "heading", kind: "text", label: "Heading", default: "Heading" },
         { name: "body", kind: "richtext", label: "Body", default: "<p>Body</p>" },
@@ -397,6 +547,14 @@ async function main(): Promise<void> {
                '/de/nachricht-' || i, 'published',
                now() - (i || ' minutes')::interval, now() - (i || ' minutes')::interval, now()
         FROM generate_series(1, ${variants}) i`);
+      // The pages the articles link (`--article-kb`), read once: a lookup
+      // per paragraph and page would read the pages table 2.9 million
+      // times at 50,000 pages.
+      const linked = (
+        (await tx.unsafe(`SELECT id::text AS id FROM pages
+                  WHERE slug IN (${Array.from({ length: 50 }, (_, i) => `'news-${i + 1}'`).join(", ")})
+                  ORDER BY substring(slug from 6)::int`)) as unknown as { id: string }[]
+      ).map((r) => r.id);
       // One article placement per page, each with its own content instance.
       await tx.unsafe(`
         WITH p AS MATERIALIZED (
@@ -405,7 +563,7 @@ async function main(): Promise<void> {
                INSERT INTO content_instances (id, module_id, "values")
                SELECT p.ci_id, '${article.moduleId}',
                       jsonb_build_object('heading', p.title,
-                                         'body', '<p>' || repeat('Lorem ipsum dolor sit amet. ', 20) || '</p>')
+                                         'body', ${articleBodySql(articleKb, linked)})
                FROM p RETURNING id)
         INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
         SELECT p.id, 'content', 0, '${article.moduleId}', p.ci_id, 'unsynced'
@@ -725,6 +883,18 @@ async function main(): Promise<void> {
         }
       });
       step(`history: ${staged} staged + ${pending} pending snapshots`);
+    }
+
+    if (headerMenu) {
+      // Epic #1872 — searchVIU's chrome on every page: the site-default
+      // layout's header shows a shared menu and the language switcher, its
+      // footer a shared list of links. Each list entry links a page, so
+      // every page marks its own entry and every page's header differs. A
+      // changed menu entry then reaches every page (stage-time.ts
+      // `--scenarios`). Off by default: the flow budget's sites have no
+      // chrome, and their recorded numbers stay comparable.
+      await seedChrome(op, ownerCtx, editorPages);
+      step("header menu, language switcher, footer links");
     }
 
     // --- MCP tokens for the agents (scope `power`: Power-MCP tool calls).

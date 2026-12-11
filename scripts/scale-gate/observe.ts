@@ -140,7 +140,8 @@ export function summariseCpu(
   };
 }
 
-function dockerExec(container: string, args: readonly string[]): Promise<string> {
+/** Run `args` in `container` and answer its stdout; throws on a non-zero exit. */
+export function dockerExec(container: string, args: readonly string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn("docker", ["exec", container, ...args], {
       stdio: ["ignore", "pipe", "pipe"],
