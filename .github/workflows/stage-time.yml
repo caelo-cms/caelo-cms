@@ -38,6 +38,10 @@ on:
         description: "Measure at the smallest install's caps (Postgres 0.2 vCPU / 614 MB, admin 1 vCPU / 2 GiB): cold, header menu and one-page Stages"
         type: boolean
         default: false
+      cpu_profile:
+        description: "With the scenarios: CPU profiles of the admin and of each generator run (Bun --cpu-prof-md, in the artifact). Slows the run; time it without."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -84,6 +88,7 @@ jobs:
       # "1": the scenarios (stage-time.ts --scenarios); "": the nightly run.
       STAGE_SCENARIOS: ${{ (inputs.smallest_install || (inputs.pages || '3620') != '3620') && '1' || '' }}
       SMALLEST_INSTALL: ${{ inputs.smallest_install && '1' || '' }}
+      CPU_PROFILE: ${{ inputs.cpu_profile && '1' || '' }}
       ORIGIN: http://localhost:4391
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -203,7 +208,13 @@ jobs:
           set -o pipefail
           limits=""
           if [ "$SMALLEST_INSTALL" = "1" ]; then limits="--cpus=1 --memory=2g"; fi
-          docker run -d --name stage-time-admin --network host $limits \
+          # Bun reads BUN_OPTIONS in the admin and in every generator it spawns:
+          # one profile per process, written when it exits. Unset, `-e` passes nothing.
+          if [ "$CPU_PROFILE" = "1" ]; then
+            mkdir -p stage-time/profiles
+            export BUN_OPTIONS="--cpu-prof-md --cpu-prof-dir=/workspace/stage-time/profiles"
+          fi
+          docker run -d --name stage-time-admin --network host $limits -e BUN_OPTIONS \
             -v "$PWD":/workspace -w /workspace/apps/admin \
             -e ADMIN_DATABASE_URL -e PUBLIC_ADMIN_DATABASE_URL -e PUBLIC_DATABASE_URL \
             -e PUBLIC_STAGING_ADMIN_DATABASE_URL \
@@ -215,6 +226,7 @@ jobs:
             -e CAELO_RELEASE_CHECK=off -e CAELO_UPDATE_SCHEDULER=off -e CAELO_SCHEDULER_CLOCK=off \
             -e CAELO_SEARCH_NOTIFY=off \
             oven/bun:1.4.5 bun run build/index.js
+          unset BUN_OPTIONS
           docker logs -f stage-time-admin > stage-time/admin.log 2>&1 &
           for i in $(seq 1 180); do
             curl -sf -o /dev/null "$ORIGIN/login" && break
@@ -228,14 +240,18 @@ jobs:
             --audit-timeout-minutes 30 \
             2>&1 | tee stage-time/verdict.txt || status=$?
           served="stage-time/site/output/staging/current"
+          size=""
+          if [ -d "$served" ]; then
+            size="Served build: $(find "$served" -name index.html | wc -l) pages, $(find "$served" -name index.html -printf '%s\n' | awk '{s+=$1} END {printf "%.1f KB a page", s/NR/1024}'), $(du -sh "$served" | cut -f1) in all."
+            echo "$size"
+          fi
           {
             echo "### Stage scenarios ($SCALE_GATE_PAGES pages${SMALLEST_INSTALL:+, smallest install})"
-            if [ -d "$served" ]; then
-              echo "Served build: $(find "$served" -name index.html | wc -l) pages, $(find "$served" -name index.html -printf '%s\n' | awk '{s+=$1} END {printf "%.1f KB a page", s/NR/1024}'), $(du -sh "$served" | cut -f1) in all."
-            fi
+            echo "$size"
             sed -n '/^[0-9]* pages, /,$p' stage-time/verdict.txt
           } >> "$GITHUB_STEP_SUMMARY"
-          docker stop stage-time-admin || true
+          # Time for a graceful exit, in which Bun writes the admin's profile.
+          docker stop -t 120 stage-time-admin || true
           df -h /
           exit "$status"
 
@@ -279,6 +295,7 @@ jobs:
           path: |
             stage-time/result.json
             stage-time/scenarios.json
+            stage-time/profiles
             stage-time/verdict.txt
             stage-time/admin.log
           if-no-files-found: warn

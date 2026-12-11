@@ -229,7 +229,7 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
 
   it("takes the page count and the caps as inputs; the nightly stays at 3,620 pages", () => {
     const inputs = workflow.on.workflow_dispatch?.inputs ?? {};
-    expect(Object.keys(inputs).sort()).toEqual(["pages", "smallest_install"]);
+    expect(Object.keys(inputs).sort()).toEqual(["cpu_profile", "pages", "smallest_install"]);
     expect(job?.env?.SCALE_GATE_PAGES).toBe("${{ inputs.pages || '3620' }}");
     // The nightly path is the budget-held run, unchanged.
     expect(step("Stage four times and hold the time per page")?.if).toBe(
