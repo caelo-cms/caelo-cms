@@ -394,6 +394,34 @@ describe("#1926 — the reference check kept per page", () => {
     );
   });
 
+  it("review of #1972 — negative control: without its image keys, a page whose linked image is deleted is not checked again, and its record misses the broken link", async () => {
+    const picture = await site.media("control-picture");
+    const linker = await site.page("control-linker");
+    await mediaLinkBody(linker, picture);
+    await check();
+    // The page's image keys taken from its record: arrays and rows alike,
+    // so the rows stay in step with the arrays.
+    const taken = (await site.sql(async (tx) => {
+      await tx`UPDATE stage_reference_pages
+               SET keys = ARRAY(SELECT k FROM unnest(keys) AS k WHERE k NOT LIKE 'media%')
+               WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${linker}::uuid`;
+      return tx`DELETE FROM stage_reference_keys
+                WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${linker}::uuid
+                  AND key LIKE 'media%'
+                RETURNING key`;
+    })) as { key: string }[];
+    expect(taken.map((t) => t.key)).toContain(`media:${picture}`);
+    await site.run("media.delete", { assetId: picture, force: true }, ORACLE_HUMAN);
+    const blind = await check();
+    // Nothing else reaches the page: it keeps a record without the finding.
+    expect(blind).toMatchObject({ everyPage: null, checked: 0 });
+    expect(JSON.stringify(blind.record)).not.toContain(picture);
+    expect(JSON.stringify(await wholeSite())).toContain(picture);
+    // A rebuild of every page's record restores it.
+    const rebuilt = await check("after a negative control");
+    expect(rebuilt.record).toEqual(await wholeSite());
+  }, 300_000);
+
   it("a page created where a redirect sends a literal path: the content naming the old path is checked again (review of #1926)", async () => {
     await mutateAndCheck(
       () =>

@@ -230,6 +230,116 @@ async function stageKilledAtItsStart(): Promise<string> {
   }
 }
 
+/** The run an environment's release pointer names, or null. */
+async function pointerOf(environment: "live" | "staging"): Promise<string | null> {
+  const [row] = (await site.sql(
+    (tx) => tx`SELECT run_id::text AS run FROM projection_release_pointers
+               WHERE environment = ${environment}`,
+  )) as { run: string }[];
+  return row?.run ?? null;
+}
+
+/** Point live at `runId`'s frozen release (null: no live release). */
+async function pointLive(runId: string | null): Promise<void> {
+  await site.sql((tx) =>
+    runId === null
+      ? tx`DELETE FROM projection_release_pointers WHERE environment = 'live'`
+      : tx`INSERT INTO projection_release_pointers (environment, run_id)
+           VALUES ('live', ${runId}::uuid)
+           ON CONFLICT (environment) DO UPDATE SET run_id = EXCLUDED.run_id`,
+  );
+}
+
+/**
+ * A run of the staging target that has begun (it started now, after every
+ * run before it) and built nothing; `alive` gives it a running lease, so a
+ * Stage that starts meanwhile does not take it for a dead one.
+ */
+async function fakeStagingRun(
+  opts: { readonly alive?: boolean } = {},
+): Promise<{ id: string; startedAt: Date }> {
+  const [row] = (await site.sql(
+    (tx) => tx`INSERT INTO deploy_runs (target_id, actor_id, status, started_at, lease_expires_at)
+               VALUES (${site.stagingTargetId}::uuid, ${ORACLE_SYS.actorId}::uuid, 'running',
+                       clock_timestamp(),
+                       ${opts.alive ? new Date(Date.now() + 3_600_000) : null})
+               RETURNING id::text AS id, started_at`,
+  )) as { id: string; started_at: Date }[];
+  if (!row) throw new Error("no run");
+  return { id: row.id, startedAt: row.started_at };
+}
+
+/** A succeeded run of the production target that started a minute after `after`. */
+async function fakeProductionRun(after: Date): Promise<string> {
+  const [row] = (await site.sql(
+    (tx) => tx`INSERT INTO deploy_runs (target_id, actor_id, status, started_at, finished_at)
+               SELECT id, ${ORACLE_SYS.actorId}::uuid, 'succeeded',
+                      ${after}::timestamptz + interval '60 seconds', now()
+               FROM deploy_targets WHERE env = 'production' LIMIT 1
+               RETURNING id::text AS id`,
+  )) as { id: string }[];
+  if (!row) throw new Error("no production target");
+  return row.id;
+}
+
+/** The import stamped by `run`, as its start would have stamped it. */
+async function stampWith(importId: string, run: { id: string; startedAt: Date }): Promise<void> {
+  await site.sql(
+    (tx) => tx`UPDATE data_imports
+               SET merged_at = COALESCE(merged_at, now()), staged_run_id = ${run.id}::uuid,
+                   staged_since = ${run.startedAt}::timestamptz
+               WHERE id = ${importId}::uuid`,
+  );
+}
+
+/**
+ * As if a Stage had planned from every change so far and ended while the
+ * import was not stamped yet (made in a chat no Stage had shipped): the
+ * import's row writes reach no later Stage, only its stamp does.
+ */
+async function consumeChanges(): Promise<void> {
+  const { mark } = await site.run<{ mark: string | null }>("stage_build.drain_changes", {
+    targetId: site.stagingTargetId,
+  });
+  if (mark !== null)
+    await site.sql(
+      (tx) => tx`DELETE FROM stage_changed_keys
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND last_seq <= ${mark}::bigint`,
+    );
+}
+
+/** The run fails (deploy.fail_run, as its process reports it). */
+async function failRun(runId: string): Promise<void> {
+  await site.run(
+    "deploy.fail_run",
+    { runId, message: "the Stage failed", phaseTimings: [] },
+    ORACLE_SYS,
+  );
+}
+
+/** Publish live of a Stage whose quality audit passed. */
+async function publishLive(stagedRunId: string): Promise<void> {
+  await site.sql(
+    (tx) => tx`INSERT INTO quality_audit_runs
+                 (deploy_run_id, requested_by, status, classification, finished_at)
+               VALUES (${stagedRunId}::uuid, ${ORACLE_SYS.actorId}::uuid, 'passed',
+                       '{"auditNeeded":true,"reasons":[],"skipped":[]}'::jsonb, now())`,
+  );
+  await site.run(
+    "deploy.promote",
+    { fromTarget: "staging", toTarget: "production", repoRoot: site.root },
+    ORACLE_HUMAN,
+  );
+}
+
+/** The talk page's file as production serves it. */
+function livePage(name: "talk1" | "talk2"): string {
+  return readFileSync(
+    join(site.root, "output/production/current", `${PFX}-${name}`, "index.html"),
+    "utf8",
+  );
+}
+
 describe("#1959 — an import whose stamping run failed reaches its pages with the next Stage", () => {
   it("not continued: the run that stamped it died at its start; the next Stage stamps it and builds its page", async () => {
     const importId = await importComment("talk2", "Imported Ida");
@@ -270,97 +380,92 @@ describe("#1959 — an import whose stamping run failed reaches its pages with t
     expect(await stampOf(importId)).toBe(next.runId);
   }, 600_000);
 
-  it("review of #1972 — the stamp stays only while a release pointer names a run that started after it: a Publish live of the Stage before does not keep it", async () => {
+  it("review of #1972 — the stamp goes when no environment shows the import: a Publish live of the Stage before does not keep it", async () => {
     const importId = await importComment("talk2", "Imported Ina");
-    const [production] = (await site.sql(
-      (tx) => tx`SELECT id::text AS id FROM deploy_targets WHERE env = 'production' LIMIT 1`,
-    )) as { id: string }[];
-    if (!production) throw new Error("no production target");
-    // The Stage before: it succeeded and froze its release.
     const previous = await lastRun();
     expect(previous.status).toBe("succeeded");
-    const pointers = (await site.sql(
-      (tx) => tx`SELECT environment, run_id::text AS run FROM projection_release_pointers`,
-    )) as { environment: string; run: string }[];
-    expect(pointers.find((p) => p.environment === "staging")?.run).toBe(previous.id);
-    const pointLive = async (runId: string | null) => {
-      await site.sql((tx) =>
-        runId === null
-          ? tx`DELETE FROM projection_release_pointers WHERE environment = 'live'`
-          : tx`INSERT INTO projection_release_pointers (environment, run_id)
-               VALUES ('live', ${runId}::uuid)
-               ON CONFLICT (environment) DO UPDATE SET run_id = EXCLUDED.run_id`,
-      );
-    };
-    /**
-     * Stage S2 stamps the import and still runs; a production run starts a
-     * minute later and succeeds, and the live pointer then names the Stage
-     * before (`previous-stage`) or that run's own frozen release
-     * (`production`); then S2 fails. Returns whether the stamp stayed.
-     */
-    const scenario = async (live: "previous-stage" | "production"): Promise<boolean> => {
-      const [stage] = (await site.sql(
-        (tx) => tx`INSERT INTO deploy_runs (target_id, actor_id, status, started_at)
-                   VALUES (${site.stagingTargetId}::uuid, ${ORACLE_SYS.actorId}::uuid, 'running',
-                           clock_timestamp())
-                   RETURNING id::text AS id, started_at`,
-      )) as { id: string; started_at: Date }[];
-      if (!stage) throw new Error("no run");
-      const [prod] = (await site.sql(
-        (tx) => tx`INSERT INTO deploy_runs (target_id, actor_id, status, started_at, finished_at)
-                   VALUES (${production.id}::uuid, ${ORACLE_SYS.actorId}::uuid, 'succeeded',
-                           ${stage.started_at}::timestamptz + interval '60 seconds', now())
-                   RETURNING id::text AS id`,
-      )) as { id: string }[];
-      if (!prod) throw new Error("no production run");
-      await site.sql(
-        (tx) => tx`UPDATE data_imports
-                   SET merged_at = COALESCE(merged_at, now()), staged_run_id = ${stage.id}::uuid,
-                       staged_since = ${stage.started_at}::timestamptz
-                   WHERE id = ${importId}::uuid`,
-      );
-      if (live === "production") {
-        // An Owner's production build froze its own release (a copy of the
-        // Stage's), and live serves it: live shows the import by the stamp.
-        await site.sql(
-          (tx) => tx`INSERT INTO projection_releases (run_id, reason, state)
-                     SELECT ${prod.id}::uuid, 'production-build', state
-                     FROM projection_releases WHERE run_id = ${previous.id}::uuid`,
-        );
-        await pointLive(prod.id);
-      } else {
-        // The production run is the Publish live of the Stage before: live
-        // serves that Stage's release, which started before the stamp.
-        await pointLive(previous.id);
-      }
-      await site.run(
-        "deploy.fail_run",
-        { runId: stage.id, message: "the Stage failed after the Publish live", phaseTimings: [] },
-        ORACLE_SYS,
-      );
-      const stamp = await stampOf(importId);
-      await pointLive(pointers.find((p) => p.environment === "live")?.run ?? null);
-      await site.sql(
-        (tx) => tx`UPDATE data_imports SET staged_run_id = NULL, staged_since = NULL
-                   WHERE id = ${importId}::uuid`,
-      );
-      await site.sql((tx) => tx`DELETE FROM projection_releases WHERE run_id = ${prod.id}::uuid`);
-      await site.sql(
-        (tx) => tx`DELETE FROM deploy_runs WHERE id IN (${stage.id}::uuid, ${prod.id}::uuid)`,
-      );
-      return stamp !== null;
-    };
-    // The reviewer's case: the Publish live of the Stage before succeeded
-    // after S2 stamped the import, but no environment shows the import, so
-    // S2's failure takes the stamp back (before, any succeeded run that
-    // started after the stamp kept it, and #1959 came back).
-    expect(await scenario("previous-stage")).toBe(false);
-    // Live serves a release that started after the stamp: live shows the
-    // import by it, so it stays.
-    expect(await scenario("production")).toBe(true);
+    const livePointer = await pointerOf("live");
+    const stage = await fakeStagingRun();
+    // The Publish live of the Stage before succeeds after S2 stamped the
+    // import: live serves that older Stage's release.
+    const publish = await fakeProductionRun(stage.startedAt);
+    await stampWith(importId, stage);
+    await pointLive(previous.id);
+    await failRun(stage.id);
+    // Before, any succeeded run that started after the stamp kept it, and
+    // #1959 came back: no Stage would have planned the page.
+    expect(await stampOf(importId)).toBeNull();
+    await pointLive(livePointer);
+    await site.sql(
+      (tx) => tx`DELETE FROM deploy_runs WHERE id IN (${stage.id}::uuid, ${publish}::uuid)`,
+    );
     // A Stage then ships it as before.
     const next = await nextStage();
     expect(await stampOf(importId)).toBe(next.runId);
     expect(talk("talk2")).toContain("Imported Ina");
+  }, 600_000);
+
+  it("review of #1972 — a stamp kept because live shows the import is taken over by the next Stage, which builds its page; Publish live keeps it, and the Stage after plans nothing for it", async () => {
+    const importId = await importComment("talk2", "Imported Iris");
+    await consumeChanges();
+    const stage = await fakeStagingRun();
+    // An Owner's production build starts a minute after S2 stamped the
+    // import, freezes its release, succeeds: live shows the import by the stamp.
+    const production = await fakeProductionRun(stage.startedAt);
+    await stampWith(importId, stage);
+    const staged = await pointerOf("staging");
+    await site.sql(
+      (tx) => tx`INSERT INTO projection_releases (run_id, reason, state)
+                 SELECT ${production}::uuid, 'production-build', state
+                 FROM projection_releases WHERE run_id = ${staged}::uuid`,
+    );
+    await pointLive(production);
+    await failRun(stage.id);
+    // Kept: an environment shows the import by it.
+    expect(await stampOf(importId)).toBe(stage.id);
+    // The next Stage does not continue S2 (it built nothing). It takes the
+    // stamp over and builds the import's page; before, it planned nothing
+    // and staging kept the page without the comment.
+    expect(await progressLeft()).toBe(false);
+    const next = await nextStage();
+    expect(await stampOf(importId)).toBe(next.runId);
+    expect(await site.builtPages(next.runId)).toContain(site.ids.talk2 as string);
+    expect(talk("talk2")).toContain("Imported Iris");
+    // The Stage after plans nothing for it: it is planned once.
+    const after = await nextStage();
+    expect(after.plan).toMatchObject({ kind: "incremental", rendered: 0 });
+    expect(await stampOf(importId)).toBe(next.runId);
+    // Publish live ships it: live keeps the comment.
+    await publishLive(after.runId);
+    expect(livePage("talk2")).toContain("Imported Iris");
+  }, 600_000);
+
+  it("review of #1972 — overlapping Stages: S2 stages without the import S1 stamped, S1 fails; the next Stage takes the stamp over and builds its page, once", async () => {
+    // The Publish live before moved every page's live date: built first.
+    await nextStage();
+    const importId = await importComment("talk1", "Imported Ivy");
+    await consumeChanges();
+    // S1 stamps the import and waits, alive (its lease runs), while S2
+    // takes the turn and stages without it (S2 does not plan S1's stamps).
+    const s1 = await fakeStagingRun({ alive: true });
+    await stampWith(importId, s1);
+    const s2 = await site.stage({});
+    expect(await site.builtPages(s2.runId)).not.toContain(site.ids.talk1 as string);
+    expect(talk("talk1")).not.toContain("Imported Ivy");
+    expect(await pointerOf("staging")).toBe(s2.runId);
+    await failRun(s1.id);
+    // Staging's pointer names S2, which started after the stamp: kept.
+    expect(await stampOf(importId)).toBe(s1.id);
+    const next = await nextStage();
+    expect(await stampOf(importId)).toBe(next.runId);
+    expect(await site.builtPages(next.runId)).toContain(site.ids.talk1 as string);
+    expect(talk("talk1")).toContain("Imported Ivy");
+    // The Stage after plans no key for it again. (Since the Publish live
+    // before, the comment is a change of the page against live that no
+    // dated row explains, so the page is a clock page until the next
+    // Publish live: that is the run start's rule, not the import.)
+    const after = await nextStage();
+    expect(after.plan).toMatchObject({ kind: "incremental", reasons: { keys: 0 } });
+    expect(await stampOf(importId)).toBe(next.runId);
   }, 600_000);
 });

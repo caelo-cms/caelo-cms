@@ -26,8 +26,34 @@ import { type SQL, sql } from "drizzle-orm";
  * import made outside a chat, not stamped yet; and likewise their undos.
  * Runs in the transaction that creates the run, so the build reads exactly
  * the imports stamped here.
+ *
+ * Review of #1972 — a Stage also takes over every stamp a failed run kept
+ * ({@link unstampImportsOfFailedRun}: an environment shows the import by
+ * it). A Stage plans an import's pages only by the stamps of its own runs
+ * (`stampedImportKeys`), and nothing re-stamps a stamped import, so
+ * without this no Stage that does not continue the failed run would build
+ * them: staging, and with its Publish live production, would keep files
+ * without the import while the import reads as live. The stamp keeps its
+ * time (`staged_since`), so every environment that showed the import still
+ * does. Once this Stage succeeds the stamp names a run that did, and no
+ * later Stage plans the pages again; if it fails too, the next Stage takes
+ * the stamp over in turn. Only a Stage: an Owner's production build shows
+ * the import anyway and leaves staging's files as they are.
  */
 export async function stampImportsForRun(tx: TransactionRunner, runId: string): Promise<void> {
+  for (const [run, since] of [
+    [sql.raw("staged_run_id"), sql.raw("staged_since")],
+    [sql.raw("undo_staged_run_id"), sql.raw("undo_staged_since")],
+  ] as const) {
+    await tx.execute(sql`
+      UPDATE data_imports di
+      SET ${run} = r.id, updated_at = now()
+      FROM deploy_runs r JOIN deploy_targets t ON t.id = r.target_id
+      WHERE r.id = ${runId}::uuid AND t.env = 'staging'
+        AND di.release = 'stage' AND di.${since} IS NOT NULL
+        AND EXISTS (SELECT 1 FROM deploy_runs f WHERE f.id = di.${run} AND f.status = 'failed')
+    `);
+  }
   await tx.execute(sql`
     UPDATE data_imports di
     SET merged_at = COALESCE(di.merged_at, now()),
@@ -67,7 +93,9 @@ export async function stampImportsForRun(tx: TransactionRunner, runId: string): 
  * stamped an import and froze its release still shows the import when that
  * Stage fails afterwards. A run that succeeded without moving a pointer to
  * such a run shows nothing of it: a Publish live of the Stage before (its
- * pointer names that older Stage), a rollback, a plugin-data build.
+ * pointer names that older Stage), a rollback, a plugin-data build. A
+ * stamp kept this way is taken over by the next Stage, which builds the
+ * import's pages ({@link stampImportsForRun}).
  */
 export async function unstampImportsOfFailedRun(
   tx: TransactionRunner,

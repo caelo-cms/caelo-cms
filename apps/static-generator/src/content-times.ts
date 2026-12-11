@@ -19,10 +19,13 @@
  * included, and their content instances (page-batch.ts,
  * nested-modules-pass.ts, content-variants-pass.ts); the images it shows
  * (`media_assets.updated_at`, which moves with what a page shows of an
- * image: its alt text, size, focal point, visibility, source).
+ * image: its alt text, size, focal point, visibility, source), by the
+ * media keys its render read (list data, a field's `{{f.alt}}`) and by the
+ * images its own HTML shows, as the media pass names them (generate.ts).
  * Not dated: another page's address or title as a link or a teaser shows
- * it, and what plugins render into the page. A change that only they made
- * takes the run's start (content-states.ts).
+ * it, a new rendition of an image (a `media_variants` row), and what
+ * plugins render into the page. A change that only they made takes the
+ * run's start (content-states.ts).
  *
  * The dates are read with what they date, never in a statement of their
  * own while a batch is written: the site's rows once per build

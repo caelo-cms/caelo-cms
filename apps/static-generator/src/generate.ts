@@ -104,6 +104,7 @@ import {
   type PluginCspSources,
   pagedPath,
   pluginCspSourcesSchema,
+  type ReadKey,
   RenderReads,
   type RobotsRules,
   readKey,
@@ -1957,13 +1958,24 @@ async function buildSite(
     // #1753 — what the batch's structured data could not carry as given.
     renderFailures.push(...(await timer.measure(parts, "seo", () => seo.apply(pages))));
     // docs/dev/search-engine-feed.md — the live comparison reads the final
-    // page, plugin regions included.
-    seo.recordStates(pages, (pageId, updatedAt) =>
-      contentTimeOf(updatedAt, pageReads.get(pageId)?.keys() ?? [], [
-        siteContentTimes,
-        layoutModuleTimes,
-        batchContentTimes,
-      ]),
+    // page, plugin regions included. Review of #1972 — the images its own
+    // HTML shows (the media pass just named them) date it too, as the rows
+    // its render read do: an alt text edit moves its image's `updated_at`.
+    const imagesOf = new Map<string, ReadKey[]>();
+    for (const p of pages) {
+      const keys = imagesOf.get(p.pageId) ?? [];
+      for (const r of p.mediaRefs ?? []) {
+        const asset = r.isSlug ? media.assetIdOf(r.ref) : r.ref;
+        if (asset !== null) keys.push(readKey.media(asset));
+      }
+      imagesOf.set(p.pageId, keys);
+    }
+    seo.recordStates(pages, (pageId, ownRowsAt) =>
+      contentTimeOf(
+        ownRowsAt,
+        [...(pageReads.get(pageId)?.keys() ?? []), ...(imagesOf.get(pageId) ?? [])],
+        [siteContentTimes, layoutModuleTimes, batchContentTimes],
+      ),
     );
     // #1879 — what each page gives the site files, now that it is dated.
     const seoEntries = await seo.entriesOf(pages);

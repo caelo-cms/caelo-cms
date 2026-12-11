@@ -490,16 +490,17 @@ Beyond the journal:
   | the page's row, its SEO row (`pages_seo.updated_at`: an SEO title or description) and its page type (its SEO defaults) | `seo-pass.ts`, the SEO bundle read (`ownRowsAt`) |
   | its template and layout | `readSiteContentTimes`, once per build |
   | every list it renders, by id, by slug and by type (the site texts: `listsOfType:`), and the list and page types it looks up | `readSiteContentTimes` |
-  | the images it shows (`media_assets.updated_at`, migration 1193: the alt text, size, focal point, visibility and source writes set it; the use counter does not) | `readSiteContentTimes` |
+  | the images it shows (`media_assets.updated_at`, migration 1193: the alt text, size, focal point, visibility and source writes set it; the use counter does not), by the media keys its render read (list data, a field's `{{f.alt}}`) and by the images its own HTML shows (the media pass's refs, `generate.ts`) | `readSiteContentTimes` |
   | the modules it renders, the chrome's, nested ones and a content variant's override module, and their content instances | `page-batch.ts`, `nested-modules-pass.ts`, `content-variants-pass.ts`, the layout modules' read in `generate.ts` |
 
   A change only these make takes the run's start, a clock page until
   Publish live: another page's address or title as a link, a teaser or a
   breadcrumb shows it (`target:`, `entry:`, `path:`, `group:`), what
   plugins render into the page (`plugin:`, `pluginSource:`,
-  `pluginTable:`, …), an image edited before migration 1193 and untouched
-  since (its date is NULL) and a list or page type removed (the rest of
-  its kind does not move).
+  `pluginTable:`, …), a new rendition of an image (a `media_variants`
+  row), an image edited before migration 1193 and untouched since (its
+  date is NULL) and a list or page type removed (the rest of its kind does
+  not move).
 - **The site key** carries Caelo's release and a digest of the code that
   renders (`code-identity.ts`: the `.ts` and `.js` files of the generator
   and of every package it renders with): an update builds every page once,
