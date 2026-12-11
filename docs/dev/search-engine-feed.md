@@ -114,17 +114,19 @@ append, in the transaction that records the run:
   to the next: a page that is not live yet is built again only when it
   changes (epic #1872). A changed live page is dated with its content time
   (review of #1972, static-generator `content-times.ts`): the latest
-  `updated_at` of its row and of the rows its render read that make up what
-  it shows (its template and layout, the modules it renders, nested ones
-  included, their content instances, the lists it renders), never later
-  than the run's start. So a change made in a content instance or a module
-  is dated when it was made, the same at every Stage. A date never goes
-  back: a change no dated row made (a linked page's address, an image's alt
-  text, a plugin's data) is dated with the date the page has live and one
-  millisecond, also the same at every Stage until Publish live moves the
-  live date. Neither is a clock page. A page's date in the feed and the
-  sitemap is therefore its edit time, not the time it went live
-  (maintainer decision on #1954). A full
+  `updated_at` of the rows its render read that make up what it shows (its
+  row, its SEO row and page type, its template and layout, the modules it
+  renders with nested and override modules, their content instances, the
+  lists it renders, the images it shows), never later than the run's
+  start. So a change made in a content instance, a module, an SEO title or
+  an alt text is dated when it was made, the same at every Stage. When no
+  such row moved since the date the page has live (a linked page's
+  address, a plugin's data: docs/dev/build-record.md lists what is not
+  dated), Caelo cannot tell when it changed: the page is dated with the
+  run's start, as before #1954, and moves with every Stage until Publish
+  live (a clock page). A page's date in the feed and the sitemap is
+  therefore its edit time, not the time it went live (maintainer decision
+  on #1954). A full
   build also knows which live pages it no longer ships (`removed`). The Stage
   keeps this delta in `staged_page_changes`, with the record's head it was
   computed against (`deploy_runs.live_versions_base`). The two newest Stages
@@ -183,15 +185,30 @@ change, the removed pages included.
 
 ## The feed
 
-`/feed.xml` lists up to 100 pages: first every page the build adds, newest
-first, whatever the dates of the pages it changes, then the pages that
-changed last, newest first. So a run that changes more pages than the feed
-holds never leaves its new pages out (#1900; review of #1972: a module edit
-that changes many live pages dates them after a new page that was written
-earlier). On the same date a page first published then comes before a
-changed one (a page first published by the build carries the same date as
-published and as updated, #1954), which is how an update of the live feed
-(the plugin-data build, `updateAtomFeed`) orders them. Each entry
+`/feed.xml` lists up to 100 pages: those whose version went live last,
+newest first, whatever their content dates say (review of #1972). An
+entry's `updated` is its content date, but the feed is chosen and ordered
+by when that version went live: the time its run began recording in the
+live record (`live_page_versions.recorded_at`, the first of the run's rows,
+so one run's pages share it), and a baseline's date. A page that goes live
+today is in the feed today, though it was drafted last week and a hundred
+pages edited since went live with it. Among the pages of one go-live, a
+page first published then comes first (its publication and change dates
+are one, #1954), so a run that changes more pages than the feed holds never
+leaves its new pages out (#1900); then the newest content date; then the
+URL.
+
+Every writer keeps that order. A Stage ranks the pages it changes as going
+live with it, after every run the record holds (its start, or just after
+the record's newest run if that recorded after the Stage began), and the
+rest by the record. A plugin-data release puts the pages it changes first
+and leaves every other entry where it was (`updateAtomFeed`); the next
+Stage, reading the record that release wrote, gives the same order. The
+feed's own `<updated>` is the latest go-live it reflects: the Stage's when
+it changes anything (a removal too), else the record's newest run, and the
+release's when that is later. So it never goes back from one Publish live
+or release to the next; a rollback serves the restored build's feed as it
+was. Each entry
 carries `urn:uuid:<page id>` (permanent across URL changes), the canonical URL
 (made absolute against the site address when an override is relative),
 `published` (first publication) and `updated` (the change date), the `<title>`

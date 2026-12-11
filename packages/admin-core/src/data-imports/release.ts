@@ -60,11 +60,14 @@ export async function stampImportsForRun(tx: TransactionRunner, runId: string): 
  * whether it continues the failed build or not, and plans its pages. An
  * undo a later run stamped keeps the import's own stamp.
  *
- * Review of #1972 — only while no run of any target that started at or
- * after the stamp succeeded: such a run's environment shows the import by
- * the stamp (the rule above), so it keeps it. A production build that
- * started after a Stage stamped an import, and succeeded, still shows the
- * import when that Stage fails afterwards.
+ * Review of #1972 — only while no environment shows the import by that
+ * stamp: an environment shows it while its release pointer names a run
+ * that started at or after the stamp (the rule above, `importShownSql`),
+ * so then the stamp stays. A production build that started after a Stage
+ * stamped an import and froze its release still shows the import when that
+ * Stage fails afterwards. A run that succeeded without moving a pointer to
+ * such a run shows nothing of it: a Publish live of the Stage before (its
+ * pointer names that older Stage), a rollback, a plugin-data build.
  */
 export async function unstampImportsOfFailedRun(
   tx: TransactionRunner,
@@ -75,8 +78,8 @@ export async function unstampImportsOfFailedRun(
     SET undo_staged_run_id = NULL, undo_staged_since = NULL, updated_at = now()
     WHERE di.undo_staged_run_id = ${runId}::uuid
       AND NOT EXISTS (
-        SELECT 1 FROM deploy_runs r
-        WHERE r.status = 'succeeded' AND r.started_at >= di.undo_staged_since
+        SELECT 1 FROM projection_release_pointers p JOIN deploy_runs r ON r.id = p.run_id
+        WHERE r.started_at >= di.undo_staged_since
       )
   `);
   await tx.execute(sql`
@@ -84,8 +87,8 @@ export async function unstampImportsOfFailedRun(
     SET staged_run_id = NULL, staged_since = NULL, updated_at = now()
     WHERE di.staged_run_id = ${runId}::uuid AND di.undo_staged_since IS NULL
       AND NOT EXISTS (
-        SELECT 1 FROM deploy_runs r
-        WHERE r.status = 'succeeded' AND r.started_at >= di.staged_since
+        SELECT 1 FROM projection_release_pointers p JOIN deploy_runs r ON r.id = p.run_id
+        WHERE r.started_at >= di.staged_since
       )
   `);
 }

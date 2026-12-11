@@ -20,7 +20,7 @@ function feed(entries: (typeof ENTRY)[]) {
     language: "de",
     hubUrl: "https://pubsubhubbub.appspot.com/",
     entries,
-    emptyUpdated: "2026-11-21T00:00:00.000Z",
+    updated: "2026-11-21T00:00:00.000Z",
   });
 }
 
@@ -50,8 +50,8 @@ describe("renderAtomFeed", () => {
     expect(xml).toContain("<summary>What is new</summary>");
   });
 
-  it("dates the feed by its newest entry, or the build when it has none", () => {
-    expect(feed([ENTRY])).toContain("  <updated>2026-11-20T10:00:00.000Z</updated>\n  <author>");
+  it("dates the feed by the go-live it is given, not by an entry's content date (review of #1972)", () => {
+    expect(feed([ENTRY])).toContain("  <updated>2026-11-21T00:00:00.000Z</updated>\n  <author>");
     expect(feed([])).toContain("  <updated>2026-11-21T00:00:00.000Z</updated>");
     expect(feed([])).not.toContain("<entry>");
   });

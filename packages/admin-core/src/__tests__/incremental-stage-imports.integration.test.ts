@@ -270,19 +270,35 @@ describe("#1959 — an import whose stamping run failed reaches its pages with t
     expect(await stampOf(importId)).toBe(next.runId);
   }, 600_000);
 
-  it("review of #1972 — a run of another target that started after the stamp and succeeded keeps it when the stamping run fails", async () => {
+  it("review of #1972 — the stamp stays only while a release pointer names a run that started after it: a Publish live of the Stage before does not keep it", async () => {
     const importId = await importComment("talk2", "Imported Ina");
     const [production] = (await site.sql(
       (tx) => tx`SELECT id::text AS id FROM deploy_targets WHERE env = 'production' LIMIT 1`,
     )) as { id: string }[];
     if (!production) throw new Error("no production target");
+    // The Stage before: it succeeded and froze its release.
+    const previous = await lastRun();
+    expect(previous.status).toBe("succeeded");
+    const pointers = (await site.sql(
+      (tx) => tx`SELECT environment, run_id::text AS run FROM projection_release_pointers`,
+    )) as { environment: string; run: string }[];
+    expect(pointers.find((p) => p.environment === "staging")?.run).toBe(previous.id);
+    const pointLive = async (runId: string | null) => {
+      await site.sql((tx) =>
+        runId === null
+          ? tx`DELETE FROM projection_release_pointers WHERE environment = 'live'`
+          : tx`INSERT INTO projection_release_pointers (environment, run_id)
+               VALUES ('live', ${runId}::uuid)
+               ON CONFLICT (environment) DO UPDATE SET run_id = EXCLUDED.run_id`,
+      );
+    };
     /**
-     * A Stage run that stamped the import and still runs (it started now,
-     * after every run before it), and a run of the production target that
-     * started `productionAfter` seconds later and succeeded; then the Stage
-     * run fails.
+     * Stage S2 stamps the import and still runs; a production run starts a
+     * minute later and succeeds, and the live pointer then names the Stage
+     * before (`previous-stage`) or that run's own frozen release
+     * (`production`); then S2 fails. Returns whether the stamp stayed.
      */
-    const scenario = async (productionAfter: number): Promise<string | null> => {
+    const scenario = async (live: "previous-stage" | "production"): Promise<boolean> => {
       const [stage] = (await site.sql(
         (tx) => tx`INSERT INTO deploy_runs (target_id, actor_id, status, started_at)
                    VALUES (${site.stagingTargetId}::uuid, ${ORACLE_SYS.actorId}::uuid, 'running',
@@ -293,36 +309,55 @@ describe("#1959 — an import whose stamping run failed reaches its pages with t
       const [prod] = (await site.sql(
         (tx) => tx`INSERT INTO deploy_runs (target_id, actor_id, status, started_at, finished_at)
                    VALUES (${production.id}::uuid, ${ORACLE_SYS.actorId}::uuid, 'succeeded',
-                           ${stage.started_at}::timestamptz + make_interval(secs => ${productionAfter}),
-                           now())
+                           ${stage.started_at}::timestamptz + interval '60 seconds', now())
                    RETURNING id::text AS id`,
       )) as { id: string }[];
+      if (!prod) throw new Error("no production run");
       await site.sql(
         (tx) => tx`UPDATE data_imports
                    SET merged_at = COALESCE(merged_at, now()), staged_run_id = ${stage.id}::uuid,
                        staged_since = ${stage.started_at}::timestamptz
                    WHERE id = ${importId}::uuid`,
       );
+      if (live === "production") {
+        // An Owner's production build froze its own release (a copy of the
+        // Stage's), and live serves it: live shows the import by the stamp.
+        await site.sql(
+          (tx) => tx`INSERT INTO projection_releases (run_id, reason, state)
+                     SELECT ${prod.id}::uuid, 'production-build', state
+                     FROM projection_releases WHERE run_id = ${previous.id}::uuid`,
+        );
+        await pointLive(prod.id);
+      } else {
+        // The production run is the Publish live of the Stage before: live
+        // serves that Stage's release, which started before the stamp.
+        await pointLive(previous.id);
+      }
       await site.run(
         "deploy.fail_run",
-        { runId: stage.id, message: "the Stage failed after production built", phaseTimings: [] },
+        { runId: stage.id, message: "the Stage failed after the Publish live", phaseTimings: [] },
         ORACLE_SYS,
       );
       const stamp = await stampOf(importId);
+      await pointLive(pointers.find((p) => p.environment === "live")?.run ?? null);
       await site.sql(
         (tx) => tx`UPDATE data_imports SET staged_run_id = NULL, staged_since = NULL
                    WHERE id = ${importId}::uuid`,
       );
+      await site.sql((tx) => tx`DELETE FROM projection_releases WHERE run_id = ${prod.id}::uuid`);
       await site.sql(
-        (tx) =>
-          tx`DELETE FROM deploy_runs WHERE id IN (${stage.id}::uuid, ${prod?.id as string}::uuid)`,
+        (tx) => tx`DELETE FROM deploy_runs WHERE id IN (${stage.id}::uuid, ${prod.id}::uuid)`,
       );
-      return stamp === null ? null : "kept";
+      return stamp !== null;
     };
-    // Production built it after the stamp: production shows it, so it stays.
-    expect(await scenario(60)).toBe("kept");
-    // Production built before the stamp: nothing shows it, so it goes.
-    expect(await scenario(-60)).toBeNull();
+    // The reviewer's case: the Publish live of the Stage before succeeded
+    // after S2 stamped the import, but no environment shows the import, so
+    // S2's failure takes the stamp back (before, any succeeded run that
+    // started after the stamp kept it, and #1959 came back).
+    expect(await scenario("previous-stage")).toBe(false);
+    // Live serves a release that started after the stamp: live shows the
+    // import by it, so it stays.
+    expect(await scenario("production")).toBe(true);
     // A Stage then ships it as before.
     const next = await nextStage();
     expect(await stampOf(importId)).toBe(next.runId);

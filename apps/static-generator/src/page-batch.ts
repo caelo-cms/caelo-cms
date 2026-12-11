@@ -301,8 +301,9 @@ export interface LoadedBatch {
   /** #1878 — per page, the read keys of the declared sources it shows (a Stage's record). */
   readonly pageDataReads: ReadonlyMap<string, readonly string[]>;
   /**
-   * Review of #1972 — the dates of the placed and nested modules and
-   * content instances the batch renders, read with them (content-times.ts).
+   * Review of #1972 — the dates of the placed, nested and override modules
+   * and the content instances the batch renders, read with them
+   * (content-times.ts).
    */
   readonly contentTimes: ContentTimes;
 }
@@ -409,6 +410,7 @@ export async function loadBatch(args: {
     args.listModuleRefs,
   );
   const contentTimes = new Map<ReadKey, number>(nestedModules.contentTimes);
+  for (const [id, at] of variants.overrideTimes) contentTimes.set(readKey.module(id), at);
   for (const r of modRows) {
     contentTimes.set(readKey.module(r.module_id), r.module.updatedAt);
     contentTimes.set(

@@ -53,7 +53,8 @@ function check(values: Record<string, unknown>) {
   });
 }
 
-const rule = (v: unknown) => refusedPluginValueMarker(v)?.split(":").at(-1) ?? null;
+/** The rule a refused value broke (a media rule's marker also names the image). */
+const rule = (v: unknown) => refusedPluginValueMarker(v)?.split(":").at(-1)?.split("@")[0] ?? null;
 
 describe("content-variant values (#1729, §4.5)", () => {
   it("keeps core's own values and passes checked translations", () => {
@@ -117,6 +118,8 @@ describe("content-variant values (#1729, §4.5)", () => {
       teaser: "structural-field",
       ghost: "undeclared-field",
     });
+    // Review of #1972 — the refused image is named, so a Stage reads it.
+    expect(refusedPluginValueMarker(out.logo)).toEndWith(`:media-reference@${REFERENCE}`);
     // A local list's entries are checked where the list renders, against
     // its list type (shared lists/plugin-local-list.test.ts).
     expect(pluginLocalListOf(out.links)).toEqual({

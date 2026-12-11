@@ -157,8 +157,10 @@ export async function resolveBuildContentVariants(
 ): Promise<{
   resolutions: ResolvedContentVariants;
   overrideModules: ReadonlyMap<string, VariantComposeModule>;
+  /** Review of #1972 — each override module's `updated_at` (content-times.ts). */
+  overrideTimes: ReadonlyMap<string, number>;
 }> {
-  const empty = { resolutions: new Map(), overrideModules: new Map() };
+  const empty = { resolutions: new Map(), overrideModules: new Map(), overrideTimes: new Map() };
   if (pages.length === 0 || !(await plugins.hasContentVariantContributors())) return empty;
   const resolutions = await plugins.resolveContentVariants(
     pages.map((p) => ({ pageId: p.pageId, placements: variantPlacementsOf(p) })),
@@ -184,10 +186,12 @@ export async function resolveBuildContentVariants(
   }
 
   const overrideModules = new Map<string, VariantComposeModule>();
+  const overrideTimes = new Map<string, number>();
   if (overrideIds.size > 0) {
     // #1876 S3 — current versions, the code read only where the cache does not hold it.
     for (const [id, def] of await modules.current(tx, overrideIds)) {
       overrideModules.set(id, overrideModuleOf(def));
+      overrideTimes.set(id, def.updatedAt);
     }
     const missing = [...overrideIds].filter((id) => !overrideModules.has(id));
     if (missing.length > 0) {
@@ -196,7 +200,11 @@ export async function resolveBuildContentVariants(
       );
     }
   }
-  return { resolutions: checkedResolutions(pages, resolutions, overrideModules), overrideModules };
+  return {
+    resolutions: checkedResolutions(pages, resolutions, overrideModules),
+    overrideModules,
+    overrideTimes,
+  };
 }
 
 /**

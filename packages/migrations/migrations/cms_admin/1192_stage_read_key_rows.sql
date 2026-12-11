@@ -111,7 +111,8 @@ AS $fn$
 BEGIN
   DELETE FROM stage_page_dep_keys k USING old_rows o WHERE k.target_id = o.id;
   DELETE FROM stage_reference_keys k USING old_rows o WHERE k.target_id = o.id;
-  RETURN NULL;
+  -- A statement trigger's result is ignored; NEW costs no cached plan (1188).
+  RETURN NEW;
 END
 $fn$;
 

@@ -341,14 +341,23 @@ export const PLUGIN_MEDIA_RULES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Whether a render failure's reason is a plugin's media value the host
- * refused for what the media table says of it (missing, a reference
- * image, not an image): a change of the media can lift it.
+ * Review of #1972 — the image a render failure names when the host refused
+ * a plugin's value because it is a reference image: making that image a
+ * library image lifts the failure, so the page reads it (`media:<id>`).
+ * Null for any other failure. A missing image or one that is no image is
+ * not counted: no operation brings a deleted image back or changes its
+ * type, so nothing but the plugin's answer can lift those.
  */
-export function isRefusedPluginMedia(reason: string): boolean {
-  if (!reason.startsWith(`${PLUGIN_VALUE_REFUSED}:`)) return false;
-  const rule = reason.slice(reason.lastIndexOf(":") + 1);
-  return PLUGIN_MEDIA_RULES.has(rule);
+export function refusedReferenceImage(reason: string): string | null {
+  if (!reason.startsWith(`${PLUGIN_VALUE_REFUSED}:`)) return null;
+  const { rule, mediaId } = parsePluginValueRefused(reason.slice(PLUGIN_VALUE_REFUSED.length + 1));
+  if (rule !== "media-reference") return null;
+  if (mediaId === null) {
+    throw new Error(
+      `plugin-values: the refusal "${reason}" names no image; every refusal of a media value carries its id (pluginValueRefusedMarker)`,
+    );
+  }
+  return mediaId;
 }
 
 /**
@@ -364,13 +373,29 @@ export const PLUGIN_SHARE_IMAGES_POINT = "share-images";
 /** The key of a refused value's stand-in; a plugin entry value can never be an object with it. */
 const REFUSED_KEY = "$caeloRefused";
 
-/** The marker of a refused value: which plugin, source and field, and the rule it broke. */
+/**
+ * The marker of a refused value: which plugin, source and field, and the
+ * rule it broke. A media rule ({@link PLUGIN_MEDIA_RULES}) also names the
+ * image (`<rule>@<media id>`, review of #1972), so a Stage knows which
+ * image a page waits for ({@link refusedReferenceImage}).
+ *
+ * @param mediaId the refused image's id; required with a media rule.
+ */
 export function pluginValueRefusedMarker(
   plugin: string,
   source: string,
   field: string,
   rule: string,
+  mediaId: string | null = null,
 ): string {
+  if (PLUGIN_MEDIA_RULES.has(rule)) {
+    if (mediaId === null) {
+      throw new Error(
+        `plugin-values: a ${rule} refusal of ${plugin}.${source}.${field} must name its image`,
+      );
+    }
+    return `${PLUGIN_VALUE_REFUSED}:${plugin}.${source}.${field}:${rule}@${mediaId}`;
+  }
   return `${PLUGIN_VALUE_REFUSED}:${plugin}.${source}.${field}:${rule}`;
 }
 
@@ -392,11 +417,21 @@ export function parsePluginValueRefused(body: string): {
   readonly source: string;
   readonly field: string;
   readonly rule: string;
+  /** The refused image of a media rule; null for any other rule. */
+  readonly mediaId: string | null;
 } {
   const at = body.lastIndexOf(":");
   const where = at < 0 ? body : body.slice(0, at);
   const [plugin = "", source = "", field = ""] = where.split(".");
-  return { plugin, source, field, rule: at < 0 ? "" : body.slice(at + 1) };
+  const ruled = at < 0 ? "" : body.slice(at + 1);
+  const image = ruled.indexOf("@");
+  return {
+    plugin,
+    source,
+    field,
+    rule: image < 0 ? ruled : ruled.slice(0, image),
+    mediaId: image < 0 ? null : ruled.slice(image + 1),
+  };
 }
 
 /** The key of a plugin-owned local list (see {@link pluginLocalList}). */
@@ -455,6 +490,7 @@ export function checkPluginListEntries(
             "content-variants",
             `${owner.address}/item/${item.id}/${name}`,
             rule,
+            pluginMediaId(value),
           ),
         );
       if (field === undefined) {

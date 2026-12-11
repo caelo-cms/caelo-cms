@@ -237,7 +237,13 @@ async function checkSourceValues(resolved: ResolvedListSources): Promise<Resolve
                 checked.value,
               )
             : refusedPluginValue(
-                pluginValueRefusedMarker(owner.pluginSlug, name, key, checked.rule),
+                pluginValueRefusedMarker(
+                  owner.pluginSlug,
+                  name,
+                  key,
+                  checked.rule,
+                  pluginMediaId(value),
+                ),
               );
         }
         return { id: entry.id, plugin: owner.pluginSlug, values };

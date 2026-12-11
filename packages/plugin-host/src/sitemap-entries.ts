@@ -172,8 +172,20 @@ export async function collectSitemapEntries(
   const plugins = contributors();
   if (plugins.length === 0) return out;
   const ownHosts = new Set([new URL(opts.siteBaseUrl).host]);
-  const refuse = (slug: string, pageId: string, field: string, rule: string) => {
-    const marker = pluginValueRefusedMarker(slug, PLUGIN_SITEMAP_ENTRIES_POINT, field, rule);
+  const refuse = (
+    slug: string,
+    pageId: string,
+    field: string,
+    rule: string,
+    mediaId: string | null = null,
+  ) => {
+    const marker = pluginValueRefusedMarker(
+      slug,
+      PLUGIN_SITEMAP_ENTRIES_POINT,
+      field,
+      rule,
+      mediaId,
+    );
     const list = out.refused.get(pageId) ?? [];
     if (!list.includes(marker)) list.push(marker);
     out.refused.set(pageId, list);
@@ -287,7 +299,7 @@ export async function collectSitemapEntries(
   for (const { slug, pageId, video } of thumbnails) {
     const rule = checkPluginMedia(`caelo:media/${video.thumbnail}`, facts);
     if (rule) {
-      refuse(slug, pageId, "thumbnail", rule);
+      refuse(slug, pageId, "thumbnail", rule, video.thumbnail);
       continue;
     }
     const list = out.videos.get(pageId) ?? [];

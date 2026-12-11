@@ -1068,6 +1068,104 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
     }
   }, 600_000);
 
+  it("review of #1972 — the German header's own image made a reference image fails the German pages; made a library image again, they read exactly that image (negative control: without each page's media key they keep the failure)", async () => {
+    const image = await site.media("header-de-logo");
+    const target = `layout:${site.layoutId}:header:0`;
+    const { moduleId } = await site.run<{ moduleId: string }>("modules.create", {
+      slug: `${PFX}-header-de-logo`,
+      displayName: `${PFX} German header with a logo`,
+      description: "The German header: the logo.",
+      kind: "chrome",
+      html: '<div class="logo-de"><img src="{{logo}}" alt="Logo"></div>',
+      fields: [{ name: "logo", kind: "image", label: "Logo" }],
+    });
+    const saved = (
+      (await asPlugin(
+        "international-site",
+        (tx) =>
+          tx`SELECT values FROM plugin_international_site.chrome_variants
+           WHERE target_key = ${target} AND locale_code = 'de'`,
+      )) as { values: Record<string, unknown> }[]
+    )[0]?.values;
+    if (!saved) throw new Error("the German header is not the language's own");
+    const visibility = (v: "library" | "reference") =>
+      site.run("media.set_visibility", { assetId: image, visibility: v }, ORACLE_HUMAN);
+    /** The pages whose record holds the German header's refused image. */
+    const refusing = async (): Promise<string[]> =>
+      (
+        (await site.sql(
+          (tx) => tx`SELECT page_id::text AS id FROM stage_page_records
+                     WHERE target_id = ${site.stagingTargetId}::uuid
+                       AND entries::text LIKE ${`%content-variants.layout:header:0/logo:media-reference@${image}%`}
+                     ORDER BY 1`,
+        )) as { id: string }[]
+      ).map((r) => r.id);
+    // The German header swapped for the logo module, its renditions made.
+    await mutateAndCompare(() =>
+      plugin("international-site", "set_chrome_variants", {
+        variants: [
+          {
+            targetKey: target,
+            localeCode: "de",
+            moduleId,
+            values: { logo: `caelo:media/${image}` },
+          },
+        ],
+      }),
+    );
+    await mutateAndCompare(async () => {});
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+    try {
+      await visibility("reference");
+      await site.expectOracleEquals(await site.stage());
+      const failing = await refusing();
+      expect(failing.length).toBeGreaterThan(0);
+      // Each reads that image, by its id: no other media key.
+      for (const pageId of failing) {
+        expect(await site.recording(readKey.media(image))).toContain(pageId);
+        expect(await site.recording("media:*")).not.toContain(pageId);
+      }
+      await visibility("library");
+      const healed = await site.stage();
+      expect(healed.plan.kind).toBe("incremental");
+      expect({ built: await site.builtPages(healed.runId) }).toEqual({ built: failing });
+      await site.expectOracleEquals(healed);
+      expect(await refusing()).toEqual([]);
+      // The negative control: the same round trip with only those pages'
+      // key of that image taken from their record.
+      await visibility("reference");
+      await site.expectOracleEquals(await site.stage());
+      expect(await refusing()).toEqual(failing);
+      await site.sql(async (tx) => {
+        await tx`UPDATE stage_page_deps SET deps = array_remove(deps, ${readKey.media(image)})
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ANY(${failing}::uuid[])`;
+        await tx`DELETE FROM stage_page_dep_keys
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND key = ${readKey.media(image)}
+                   AND page_id = ANY(${failing}::uuid[])`;
+      });
+      expect((await site.keyRowsDrift()).deps).toEqual([0, 0]);
+      await visibility("library");
+      const blind = await site.stage();
+      const blindBuilt = await site.builtPages(blind.runId);
+      expect({ reached: failing.filter((p) => blindBuilt.includes(p)) }).toEqual({ reached: [] });
+      expect(await refusing()).toEqual(failing);
+      expect(await site.oracleDiffers(blind)).toBe(true);
+      await site.expectOracleEquals(
+        await site.stage({
+          rebuildAll: { reason: "after a content-variant image negative control" },
+        }),
+      );
+    } finally {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    }
+    // The German header as it was, for the tests after this one.
+    await mutateAndCompare(() =>
+      plugin("international-site", "set_chrome_variants", {
+        variants: [{ targetKey: target, localeCode: "de", values: saved }],
+      }),
+    );
+  }, 600_000);
+
   it("the default language gets its prefix: every page that reads the setting", async () => {
     // The URL shape of the default language (`prefix_default_locale`): the
     // addresses move with the Owner's URL migration; every page's

@@ -303,8 +303,9 @@ const input = (ids: string[]) => ({
   site: { organization: false, name: "Example Blog" },
 });
 
-const refused = (point: string, field: string, rule: string) =>
-  `plugin-value-refused:${SLUG}.${point}.${field}:${rule}`;
+/** A refusal's marker; a media rule names the image (review of #1972). */
+const refused = (point: string, field: string, rule: string, mediaId?: string) =>
+  `plugin-value-refused:${SLUG}.${point}.${field}:${rule}${mediaId ? `@${mediaId}` : ""}`;
 
 it("checks every node: URLs and ids built by core, what is outside the vocabulary refused", async () => {
   const started = performance.now();
@@ -339,7 +340,7 @@ it("checks every node: URLs and ids built by core, what is outside the vocabular
   expect([...(collected.refused.get(page.article) ?? [])].sort()).toEqual(
     [
       refused("structured-data", "url", "property-not-allowed"),
-      refused("structured-data", "thumbnailUrl", "media-reference"),
+      refused("structured-data", "thumbnailUrl", "media-reference", asset.reference),
       refused("structured-data", "url", "text-url"),
       refused("structured-data", "discussionUrl", "url-own-site"),
       refused("structured-data", "sameAs", "url-scheme"),
@@ -410,7 +411,7 @@ it("checks every sitemap entry: no markup, no address of this site, library thum
     [
       refused("sitemap-entries", "news", "text-markup"),
       refused("sitemap-entries", "contentUrl", "url-own-site"),
-      refused("sitemap-entries", "thumbnail", "media-reference"),
+      refused("sitemap-entries", "thumbnail", "media-reference", asset.reference),
     ].sort(),
   );
 }, 120_000);

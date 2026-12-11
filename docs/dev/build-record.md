@@ -457,13 +457,31 @@ Beyond the journal:
   get) and list data's `first_published_at`, which is part of their face. The
   date moves only with the page, so such a page is built again only when
   something it reads changed. A changed live page shows its content time
-  (review of #1972, `content-times.ts`: the latest `updated_at` of its row
-  and of the template, layout, modules, content instances and lists its
-  render read), or the date it has live and one millisecond when no dated
-  row moved since then; neither moves between Stages. Only a page edited
-  while the build ran still shows the run's start, and is a clock page
-  (built at every Stage) until a Stage starts after the edit. Publish live
-  stamps the date the build showed (docs/dev/search-engine-feed.md).
+  (review of #1972, `content-times.ts`): the latest `updated_at` of the
+  dated rows its render read, which does not move between Stages. When no
+  dated row moved since the date it has live, Caelo cannot tell when the
+  change happened: the page shows the run's start and is a clock page
+  (built at every Stage) until Publish live. So is a page edited while the
+  build ran, until a Stage starts after the edit. Publish live stamps the
+  date the build showed (docs/dev/search-engine-feed.md).
+- **Which rows date a change** (review of #1972), each read with what it
+  dates, so a batch pays no statement of its own for them:
+
+  | Dated by | Where it is read |
+  |---|---|
+  | the page's row, its SEO row (`pages_seo.updated_at`: an SEO title or description) and its page type (its SEO defaults) | `seo-pass.ts`, the SEO bundle read (`ownRowsAt`) |
+  | its template and layout | `readSiteContentTimes`, once per build |
+  | every list it renders, by id, by slug and by type (the site texts: `listsOfType:`), and the list and page types it looks up | `readSiteContentTimes` |
+  | the images it shows (`media_assets.updated_at`, migration 1193: the alt text, size, focal point, visibility and source writes set it; the use counter does not) | `readSiteContentTimes` |
+  | the modules it renders, the chrome's, nested ones and a content variant's override module, and their content instances | `page-batch.ts`, `nested-modules-pass.ts`, `content-variants-pass.ts`, the layout modules' read in `generate.ts` |
+
+  A change only these make takes the run's start, a clock page until
+  Publish live: another page's address or title as a link, a teaser or a
+  breadcrumb shows it (`target:`, `entry:`, `path:`, `group:`), what
+  plugins render into the page (`plugin:`, `pluginSource:`,
+  `pluginTable:`, …), an image edited before migration 1193 and untouched
+  since (its date is NULL) and a list or page type removed (the rest of
+  its kind does not move).
 - **The site key** carries Caelo's release and a digest of the code that
   renders (`code-identity.ts`: the `.ts` and `.js` files of the generator
   and of every package it renders with): an update builds every page once,

@@ -311,8 +311,9 @@ async function buildServices(pageIds: string[]): Promise<BuildPluginServices> {
   };
 }
 
-const refused = (point: string, field: string, rule: string) =>
-  `plugin-value-refused:${SLUG}.${point}.${field}:${rule}`;
+/** A refusal's marker; a media rule names the image (review of #1972). */
+const refused = (point: string, field: string, rule: string, mediaId?: string) =>
+  `plugin-value-refused:${SLUG}.${point}.${field}:${rule}${mediaId ? `@${mediaId}` : ""}`;
 
 it("preview and build emit the same checked head, URLs built by core, refusals recorded", async () => {
   const started = performance.now();
@@ -391,16 +392,16 @@ it("more than 20 entries on a page, or an answer over 1 MB, contributes nothing 
 }, 120_000);
 
 it("a share image must be an existing library image; any other shows none and is recorded", async () => {
-  const cases: [string, string][] = [
-    [page.reference, "media-reference"],
-    [page.pdf, "media-not-image"],
-    [page.gone, "media-missing"],
+  const cases: [string, string, string][] = [
+    [page.reference, "media-reference", asset.reference],
+    [page.pdf, "media-not-image", asset.pdf],
+    [page.gone, "media-missing", NOWHERE],
   ];
-  for (const [pageId, rule] of cases) {
+  for (const [pageId, rule, mediaId] of cases) {
     const p = await preview(pageId);
     // Not the site default either: the page shows no share image.
     expect(p.html).not.toContain("og:image");
-    expect(p.missingSlots).toContain(refused("share-images", "image", rule));
+    expect(p.missingSlots).toContain(refused("share-images", "image", rule, mediaId));
   }
   const { pages: reads } = (await call("pages_seo.get_many", {
     pageIds: [page.reference],
@@ -409,7 +410,7 @@ it("a share image must be an existing library image; any other shows none and is
     source: "language",
     assetId: asset.reference,
     url: null,
-    refused: refused("share-images", "image", "media-reference"),
+    refused: refused("share-images", "image", "media-reference", asset.reference),
   });
 
   const built = cases.map(([pageId]) => ({
@@ -433,6 +434,6 @@ it("a share image must be an existing library image; any other shows none and is
   );
   for (const b of built) expect(b.html).not.toContain("og:image");
   expect(renderFailures.map((f) => f.reason).sort()).toEqual(
-    cases.map(([, rule]) => refused("share-images", "image", rule)).sort(),
+    cases.map(([, rule, mediaId]) => refused("share-images", "image", rule, mediaId)).sort(),
   );
 }, 120_000);

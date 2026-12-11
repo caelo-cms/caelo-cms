@@ -68,7 +68,6 @@ import {
 } from "@caelo-cms/plugin-host";
 import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
 import {
-  ALL_MEDIA_KEY,
   assertNoPageParts,
   type BuildSearchFeed,
   buildMediaUrl,
@@ -89,7 +88,6 @@ import {
   hasPageUpdatedToken,
   indexNowKeyFile,
   isRasterImageMime,
-  isRefusedPluginMedia,
   LIST_QUERY_MAX_LIMIT,
   type ListRenderContext,
   linkMarkersOf,
@@ -108,6 +106,7 @@ import {
   RenderReads,
   type RobotsRules,
   readKey,
+  refusedReferenceImage,
   renderEveryPage,
   runBatched,
   SECURITY_HEADERS_BUILD_FILE,
@@ -2140,13 +2139,14 @@ async function buildSite(
           // (repairing one builds the page), its page type's SEO defaults,
           // and the pages and page types its structured data was handed.
           for (const key of seoEntry?.readKeys ?? []) reads.key(key);
-          // Review of #1972 — a plugin's media value the host refused for
-          // what the media table says of it (a reference image, one gone,
-          // not an image) leaves a stand-in that names no media: a change
-          // of the media lifts the refusal, so the page reads every media
-          // item until it shows the image (it fails Publish live till then).
-          if ((failuresOf.get(pageId) ?? []).some((f) => isRefusedPluginMedia(f.reason)))
-            reads.key(ALL_MEDIA_KEY);
+          // Review of #1972 — a plugin's image the host refused as a
+          // reference image leaves a stand-in, not the image: making it a
+          // library image lifts the refusal, so the page reads that image,
+          // which its refusal names (it fails Publish live till then).
+          for (const f of failuresOf.get(pageId) ?? []) {
+            const image = refusedReferenceImage(f.reason);
+            if (image !== null) reads.key(readKey.media(image));
+          }
           // Review of #1927 — what the page-output observers were told of
           // it beyond its row: the lists its terms come from.
           for (const key of pageOutput?.readsOf(pageId) ?? []) reads.key(key);
@@ -2574,7 +2574,7 @@ async function buildSite(
         language: seoSettings.siteLanguage,
         hubUrl: WEBSUB_HUB_URL,
         entries: states.feed,
-        emptyUpdated: new Date(args.publishAt).toISOString(),
+        updated: states.feedUpdated,
       }),
       FEED_CONTENT_TYPE,
     );
