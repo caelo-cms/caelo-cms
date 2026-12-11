@@ -12,11 +12,8 @@
 import { describe, expect, it } from "bun:test";
 import type { IapVerificationResult } from "./iap-assertion.js";
 import { identityGateFromEnv } from "./identity-gate.js";
-import {
-  GOOGLE_MANAGED_IAP_CLIENT_IDS,
-  type OrganisationProofDeps,
-  proveOrganisation,
-} from "./organisation-proof.js";
+import { GOOGLE_MANAGED_IAP_CLIENT_IDS } from "./managed-iap-clients.js";
+import { type OrganisationProofDeps, proveOrganisation } from "./organisation-proof.js";
 
 /**
  * A stand-in for a managed client ID: the real ones are pinned only from a

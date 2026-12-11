@@ -132,10 +132,13 @@
           {#if data.client}
             Signing in with Google OAuth client <code>{data.client.clientId}</code> since
             {data.client.configuredAt.slice(0, 10)}.
-          {:else if organisation === "unknown"}
+          {:else if organisation === "unknown" && data.organisationProofEnabled}
             Not set up, and Caelo does not know this project's Google organisation yet — so it adds
             no new users until you confirm the organisation from your own Google sign-in, or set
             this up.
+          {:else if organisation === "unknown"}
+            Not set up, and Caelo could not read which Google organisation this project belongs to —
+            so it adds no new users until this is set up.
           {:else if organisation === "none"}
             Not set up. This project belongs to no Google organisation, so nobody can sign in
             through Google's built-in client — set this up before adding users.
@@ -150,7 +153,7 @@
           {/if}
         </CardDescription>
       </CardHeader>
-      {#if !data.client && data.availability.status === "available" && (organisation === "unknown" || data.organisationProven)}
+      {#if data.offerOrganisationConfirmation}
         <CardContent class="space-y-2">
           <p class="text-sm text-muted-foreground">
             {#if data.organisationProven}

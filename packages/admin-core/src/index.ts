@@ -414,6 +414,11 @@ export {
   provenOrganisationDomain,
   setIdentityGateEnvForTests,
 } from "./security/identity-gate.js";
+export {
+  GOOGLE_MANAGED_IAP_CLIENT_IDS,
+  offerOrganisationConfirmation,
+  organisationProofEnabled,
+} from "./security/managed-iap-clients.js";
 export type { OperatorAccessTrigger } from "./security/operator-access/gcp-job-trigger.js";
 // #970 — the sync job's per-run report (refused members = done with warnings).
 export {
@@ -423,7 +428,6 @@ export {
   type SyncRunReport,
 } from "./security/operator-access/run-report.js";
 export {
-  GOOGLE_MANAGED_IAP_CLIENT_IDS,
   type OrganisationProof,
   type OrganisationProofDeps,
   proveOrganisation,

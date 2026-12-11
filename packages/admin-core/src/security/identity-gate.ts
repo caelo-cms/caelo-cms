@@ -33,6 +33,8 @@
  *     themselves once it does.
  */
 
+import { organisationProofEnabled } from "./managed-iap-clients.js";
+
 /** Env var naming the project's Google organisation domain(s), or {@link NO_GOOGLE_ORGANISATION}. */
 export const GOOGLE_ORG_DOMAIN_ENV = "CAELO_GOOGLE_ORG_DOMAIN";
 
@@ -81,6 +83,12 @@ const PASS: IdentityGateVerdict = { ok: true };
 
 const SET_UP_SIGN_IN = `Set up Google sign-in first: Settings → Google sign-in (${GOOGLE_SIGN_IN_SETTINGS_PATH}). With it, any Google account (Gmail or another company's Workspace) that is a user here can sign in. Then create the user again.`;
 
+/**
+ * The next step for `organisation-unknown` once the organisation proof is
+ * on (managed-iap-clients.ts): confirm it, or set up Google sign-in. While
+ * it is off the step is {@link SET_UP_SIGN_IN}, as on main: a step that
+ * cannot work is never offered (to the Owner or, through tool errors, the AI).
+ */
 const SET_UP_SIGN_IN_OR_CONFIRM = `An Owner opens Settings → Google sign-in (${GOOGLE_SIGN_IN_SETTINGS_PATH}) and confirms the organisation from their own Google sign-in, which admits the organisation's accounts; or sets up Google sign-in there, which admits any Google account that is a user here. Then create the user again.`;
 
 /** Lower-cased domain part of an email address ('' when there is none). */
@@ -195,7 +203,7 @@ export function googleIapGate(
             ok: false,
             code: "organisation-unknown",
             reason: `Caelo cannot tell whether ${email} can pass Google IAP: it knows no domain of this project's Google organisation yet. IAP's built-in sign-in admits only that organisation's accounts.`,
-            nextStep: SET_UP_SIGN_IN_OR_CONFIRM,
+            nextStep: organisationProofEnabled() ? SET_UP_SIGN_IN_OR_CONFIRM : SET_UP_SIGN_IN,
           };
         }
         if (emailDomain(email) === domain) return PASS;

@@ -41,26 +41,7 @@ import {
   GOOGLE_IAP_PROVIDERS,
   isNonOrganisationEmailDomain,
 } from "./identity-gate.js";
-
-/**
- * The client IDs of IAP's Google-managed OAuth client: the only clients
- * whose sign-in proves the organisation (rule 3 above).
- *
- * Pinned only from a live, read-only probe (`signInClientOf` against an
- * IAP-protected service) of an install verified to have no custom OAuth
- * client at any level: service, project, folder and organisation
- * (`gcloud iap settings get` at each). Google does not document the
- * managed client's ID, and an inherited organisation or folder client
- * looks the same from the browser, so an unverified ID never goes here.
- *
- * Empty until such a probe is recorded: then no sign-in proves the
- * organisation, nothing is recorded, and the gate keeps refusing with its
- * in-product next step. `369001918367-t5qrah…` (seen on caelo-cms.com and
- * quolity-caelo-website, and in recorded-google-oauth.json) is NOT pinned:
- * both projects sit in an organisation whose IAP settings could not be
- * read, so it may be that organisation's custom client.
- */
-export const GOOGLE_MANAGED_IAP_CLIENT_IDS: ReadonlySet<string> = new Set<string>();
+import { GOOGLE_MANAGED_IAP_CLIENT_IDS } from "./managed-iap-clients.js";
 
 /** What a sign-in proves about the organisation. */
 export type OrganisationProof =

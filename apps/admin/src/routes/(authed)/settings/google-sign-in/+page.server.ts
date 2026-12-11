@@ -26,6 +26,8 @@ import {
   type GoogleSignInConfigureResult,
   googleIapGate,
   googleSignInClientInputSchema,
+  offerOrganisationConfirmation,
+  organisationProofEnabled,
   preflightGoogleSignInClient,
   provenOrganisationDomain,
   proveOrganisationFromRequest,
@@ -83,6 +85,8 @@ export const load: PageServerLoad = async ({ locals }) => {
       client: null,
       organisation: "unknown" as readonly string[] | "none" | "unknown",
       organisationProven: false,
+      organisationProofEnabled: organisationProofEnabled(),
+      offerOrganisationConfirmation: false,
       outsideOrganisation: [] as string[],
       redirectChecks: [] as SelfCheckLine[],
     };
@@ -118,6 +122,12 @@ export const load: PageServerLoad = async ({ locals }) => {
     client,
     organisation,
     organisationProven: proven !== null,
+    organisationProofEnabled: organisationProofEnabled(),
+    offerOrganisationConfirmation: offerOrganisationConfirmation({
+      signInClientConfigured: client !== null,
+      organisation,
+      proven: proven !== null,
+    }),
     outsideOrganisation,
     redirectChecks,
   };
@@ -271,6 +281,15 @@ export const actions: Actions = {
     await assertCsrfToken(form, locals);
     const user = locals.user;
     if (!user) return fail(401, { action: "confirm_organisation", error: "Sign in again." });
+    // Until #1983 pins IAP's managed client, no sign-in can prove it; the
+    // page offers no button then, and a crafted POST changes nothing.
+    if (!organisationProofEnabled()) {
+      return fail(409, {
+        action: "confirm_organisation",
+        error:
+          "Caelo cannot take the organisation from a Google sign-in on this release. Set up Google sign-in below to add new users.",
+      });
+    }
     const proof = await proveOrganisationFromRequest(request, user.email);
     if (proof.kind !== "proven") {
       return fail(400, {

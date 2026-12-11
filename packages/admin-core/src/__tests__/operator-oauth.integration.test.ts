@@ -558,12 +558,16 @@ describe("user creation asks the identity gate first (#914)", () => {
     expect(human.ok).toBe(false);
   });
 
-  it("without the provisioner's record or a proof, refuses with the in-product steps", async () => {
+  it("without the provisioner's record or a proof, refuses with main's step (Google sign-in)", async () => {
+    // The proof is off until #1983 pins IAP's managed client: the refusal
+    // names only a step that works, for the Owner and the AI alike.
     setIdentityGateEnvForTests({ CAELO_PROVIDER: "gcp" });
-    const r = await create(OWNER, inOrg());
-    expect(r.ok === false && r.error.kind === "HandlerError" && r.error.message).toContain(
-      "confirms the organisation from their own Google sign-in",
-    );
+    for (const r of [await create(OWNER, inOrg()), await propose(inOrg())]) {
+      expect(r.ok).toBe(false);
+      if (r.ok || r.error.kind !== "HandlerError") throw new Error("expected a HandlerError");
+      expect(r.error.message).toContain("Next step: Set up Google sign-in first");
+      expect(r.error.message).not.toContain("confirms the organisation");
+    }
   });
 
   it("passes through on providers whose gate Caelo does not manage", async () => {

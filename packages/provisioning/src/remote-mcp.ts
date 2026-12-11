@@ -105,7 +105,8 @@ function lines(stdout: string): string[] {
  * an operator who administers it often has that, while the install's own
  * accounts (the install and converge jobs run as the provisioner) never do,
  * because Caelo grants itself no organisation-level role. Without it the
- * admin goes by the domain an Owner's verified IAP sign-in proved (admin-core
+ * admin adds new users once Google sign-in is set up (or, once #1983 pins
+ * IAP's managed client, from an Owner's verified sign-in: admin-core
  * security/organisation-proof.ts), so a failure here is no step for anyone.
  */
 export async function resolveGoogleOrgDomain(
@@ -136,10 +137,11 @@ export async function resolveGoogleOrgDomain(
  * What an update or install says when the organisation could not be read
  * (`error`, from {@link resolveGoogleOrgDomain}): information, not a step.
  * Reading it takes an organisation-level role, which Caelo never grants
- * itself, and the admin needs none of it (admin-core identity-gate.ts).
+ * itself. The note promises only what the admin offers whatever #1983's
+ * state: Settings → Google sign-in (admin-core identity-gate.ts).
  */
 export function orgDomainNotReadNote(error: string): string {
-  return `This project's Google organisation was not read (${error}); that takes an organisation-level role, which Caelo does not grant itself. Nothing to do here: the admin keeps the organisation it has on record, and otherwise takes it from the Owner's verified Google sign-in (at setup, or when an Owner confirms it under Settings → Google sign-in). Settings → Google sign-in also admits anyone else.`;
+  return `This project's Google organisation was not read (${error}); that takes an organisation-level role, which Caelo does not grant itself. Nothing to change here: the admin keeps the organisation it has on record. Without one, it adds new users once Google sign-in is set up under Settings → Google sign-in, which shows what is needed.`;
 }
 
 /** `CAELO_GOOGLE_ORG_DOMAIN` value for a project outside any organisation (admin-core identity-gate.ts). */

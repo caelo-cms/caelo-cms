@@ -123,12 +123,13 @@ describe("an install whose provisioner recorded no organisation (v0.12.29, #1979
     expect(provenOrganisationDomain("unknown", null)).toBeNull();
   });
 
-  it("without a proof, refuses with the in-product steps (confirm or set up Google sign-in)", () => {
+  it("without a proof, refuses with main's step while the proof is off (managed-iap-clients.ts)", () => {
     const v = unknown.check("anna@acme.com", NO_CLIENT);
     expect(v).toMatchObject({ ok: false, code: "organisation-unknown" });
     if (v.ok) throw new Error("expected a refusal");
-    expect(v.nextStep).toContain("confirms the organisation from their own Google sign-in");
+    expect(v.nextStep).toContain("Set up Google sign-in first");
     expect(v.nextStep).toContain("/settings/google-sign-in");
+    expect(v.nextStep).not.toContain("confirms the organisation");
   });
 
   it("lists who needs the client from the proven domain, with or without a client", () => {
