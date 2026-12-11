@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: MPL-2.0
+#
+# Caelo CMS — moves the image tags that move.
+#
+# release-images.yml pushes only the tags that never move (the version, a
+# candidate's rc- marker, main-<sha7>), signs and verifies each image, and
+# hands each service's signed digest on as an artifact. This workflow then
+# points the moving tags at those digests, all services together:
+#
+#   main build       :main                 GHCR
+#   stable release   :<major>.<minor>       GHCR + GCP Artifact Registry
+#                    :latest
+#   pre-release      nothing
+#
+# Callers start it only once every image leg succeeded: release-images.yml's
+# `tags` job (needs: build) for a main build, release.yml's `image-tags`
+# job (needs: docker + github-release) for a release. So a moving tag never
+# points at an unsigned image, and never at a mix of releases across the
+# services: `resolveImageDigests` (packages/provisioning/src/wizards/gcp.ts)
+# reads `:latest` of every service in the AR for a fresh install.
+#
+# `:latest` and `:X.Y` never go backwards: scripts/image-tags-to-move.sh
+# moves them only for the newest stable `v*` git tag (spent releases
+# count). Every registry and git call retries a transient failure
+# (scripts/with-backoff.sh). A failure here fails this job loudly and can
+# be re-run on its own; it never holds back the release, since installs
+# and upgrades pin digests from the signed release manifest.
+
+name: image-tags
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  packages: write
+  # Workload Identity Federation for the AR.
+  id-token: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  GHCR_BASE: ghcr.io/caelo-cms
+
+jobs:
+  move:
+    name: point the moving tags at the signed images
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Fetch the signed digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-digest-*
+          merge-multiple: true
+          path: digests
+
+      - name: Decide the moving tags
+        id: decide
+        run: |
+          set -euo pipefail
+          if [ -z "$(ls -A digests)" ]; then
+            echo "::error::no signed image digests were handed over; no moving tag moves."
+            exit 1
+          fi
+          tags="$(bash scripts/image-tags-to-move.sh)"
+          echo "Moving tags: ${tags:-none}"
+          echo "tags=${tags}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install oras
+        if: steps.decide.outputs.tags != ''
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        if: steps.decide.outputs.tags != '' && startsWith(github.ref, 'refs/tags/v') && vars.GCP_PUBLIC_REGISTRY_WIF_PROVIDER != ''
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_PUBLIC_REGISTRY_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_PUBLIC_REGISTRY_SA_EMAIL }}
+
+      - name: Point the moving AR tags at the signed images
+        # Releases only, like the mirror (#1558); AR first, GHCR last.
+        if: steps.decide.outputs.tags != '' && startsWith(github.ref, 'refs/tags/v') && vars.GCP_PUBLIC_REGISTRY_WIF_PROVIDER != ''
+        env:
+          AR_REGION: ${{ vars.GCP_PUBLIC_REGISTRY_REGION || 'europe-west1' }}
+          AR_PROJECT: ${{ vars.GCP_PUBLIC_REGISTRY_PROJECT || 'caelo-website' }}
+          AR_REPO: ${{ vars.GCP_PUBLIC_REGISTRY_REPO || 'caelo-cms-images' }}
+          TAGS: ${{ steps.decide.outputs.tags }}
+        run: |
+          set -euo pipefail
+          AR_HOST="${AR_REGION}-docker.pkg.dev"
+          gcloud auth print-access-token \
+            | oras login "${AR_HOST}" -u oauth2accesstoken --password-stdin
+          for file in digests/*; do
+            # shellcheck disable=SC2086 # TAGS is a space-separated tag list.
+            bash scripts/move-image-tags.sh \
+              "${AR_HOST}/${AR_PROJECT}/${AR_REPO}/$(basename "${file}")" "$(cat "${file}")" ${TAGS}
+          done
+
+      - name: Point the moving GHCR tags at the signed images
+        if: steps.decide.outputs.tags != ''
+        env:
+          TAGS: ${{ steps.decide.outputs.tags }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "${GHCR_TOKEN}" | oras login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          for file in digests/*; do
+            # shellcheck disable=SC2086 # TAGS is a space-separated tag list.
+            bash scripts/move-image-tags.sh \
+              "${GHCR_BASE}/$(basename "${file}")" "$(cat "${file}")" ${TAGS}
+          done

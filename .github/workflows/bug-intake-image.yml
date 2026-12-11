@@ -376,25 +376,22 @@ jobs:
           cosign verify-attestation "${IMAGE}@${DIGEST}" --type spdxjson \
             --certificate-identity="${SIGNER_IDENTITY}" \
             --certificate-oidc-issuer="${OIDC_ISSUER}" > /dev/null
-          {
-            echo "### bug-intake image published"
-            echo
-            echo "- Image: \`${IMAGE}@${DIGEST}\`"
-            echo "- Tags: \`${GITHUB_SHA}\`, \`main\`"
-          } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Point :main at the signed image
-        # Last, after the verify: `oras tag` puts the manifest fetched by
-        # digest under `:main` byte for byte, and the tag is read back.
+        # Last, after the verify. scripts/move-image-tags.sh tags the signed
+        # digest byte for byte, reads the tag back, and retries a transient
+        # registry failure. If it still fails, the `:<sha>` image is
+        # published and signed; re-run this job to move `:main`.
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           echo "${GHCR_TOKEN}" | oras login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
-          oras tag "${IMAGE}@${DIGEST}" main
-          resolved="$(oras resolve "${IMAGE}:main")"
-          if [ "${resolved}" != "${DIGEST}" ]; then
-            echo "::error::${IMAGE}:main resolves to ${resolved}, not the signed ${DIGEST}"
-            exit 1
-          fi
+          bash scripts/move-image-tags.sh "${IMAGE}" "${DIGEST}" main
+          {
+            echo "### bug-intake image published"
+            echo
+            echo "- Image: \`${IMAGE}@${DIGEST}\`"
+            echo "- Tags: \`${GITHUB_SHA}\`, \`main\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

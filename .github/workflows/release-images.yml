@@ -29,13 +29,16 @@
 # second run prints their language-package findings without blocking
 # (#1932).
 #
-# Signing order: the build pushes only the tags that never move (the
-# version, a candidate's rc- marker, main-<sha7>), cosign signs the digest
+# Signing order: each leg pushes only the tags that never move (the
+# version, a candidate's rc- marker, main-<sha7>), signs the digest
 # (retrying a Sigstore outage for about 10 minutes, scripts/with-backoff.sh),
-# the image is verified and mirrored, and only then do the moving tags
-# (`latest`, `<major>.<minor>`, `main`) point at the signed digest, never
-# back at an older release. A moving tag never points at an unsigned image
-# (RELEASING.md, "A release that failed after the cut").
+# verifies it, mirrors it, and hands the digest on. The moving tags
+# (`latest`, `<major>.<minor>`, `main`) move in a job of their own
+# (image-tags.yml) once every leg signed and verified, so they never point
+# at an unsigned image and never at a mix of releases across the services:
+# the `tags` job below for a main build, release.yml's `image-tags` job,
+# after the GitHub Release, for a release (RELEASING.md, "A release that
+# failed after the cut").
 #
 # Also runs build-only on every pull_request against main + every
 # merge_group speculative run (issue #54) — catches Dockerfile
@@ -499,13 +502,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Two tag sets. The build pushes only the tags that never move (this
-      # step). The moving ones (`Compute moving tags`) are set on the
-      # digest at the end of the job, once the signature exists and
-      # verifies, so `:latest`, `:<major>.<minor>` and `:main` never point
-      # at an unsigned image. A release whose signing fails leaves only its
-      # version tag behind (spent, RELEASING.md) and `:latest` on the last
-      # good release.
+      # Only the tags that never move. `:latest`, `:<major>.<minor>` and
+      # `:main` move in image-tags.yml once every leg signed and verified,
+      # so a release whose signing fails leaves only its version tag behind
+      # (spent, RELEASING.md) and `:latest` on the last good release.
       - name: Compute tags + labels
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -532,21 +532,6 @@ jobs:
             org.opencontainers.image.licenses=MPL-2.0
             org.opencontainers.image.title=Caelo CMS — ${{ matrix.service }}
             org.opencontainers.image.description=AI-first, open-source CMS — ${{ matrix.service }} runtime image
-
-      - name: Compute moving tags
-        id: moving
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.service }}
-          flavor: |
-            latest=false
-          tags: |
-            # A stable release → 0.1 + latest. A pre-release gets none (the
-            # action would turn both patterns into its {{version}}).
-            type=semver,pattern={{major}}.{{minor}},enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
-            type=semver,pattern=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
-            # main-branch builds → :main
-            type=ref,event=branch
 
       - name: Refuse to publish without a tag that never moves
         # Publishing builds come from main or a v* tag. On any other ref
@@ -581,10 +566,6 @@ jobs:
       - name: Install cosign
         if: github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      - name: Install oras (registry copy + tags)
-        if: github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch'
-        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
 
       - name: Sign image with cosign (keyless / OIDC)
         if: github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch'
@@ -632,6 +613,10 @@ jobs:
         if: (github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') && vars.GCP_PUBLIC_REGISTRY_WIF_PROVIDER != ''
         run: gcloud auth configure-docker ${{ vars.GCP_PUBLIC_REGISTRY_REGION || 'europe-west1' }}-docker.pkg.dev --quiet
 
+      - name: Install oras (referrer-aware registry copy)
+        if: (github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') && vars.GCP_PUBLIC_REGISTRY_WIF_PROVIDER != ''
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+
       - name: Mirror image (+ signatures) to GCP public AR
         if: (github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') && vars.GCP_PUBLIC_REGISTRY_WIF_PROVIDER != ''
         env:
@@ -643,8 +628,8 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          # After signing, from the signed digest: the version tag (and a
-          # candidate's rc- marker) here, the moving tags at the end.
+          # After signing, from the signed digest: the tags that never move.
+          # The moving ones follow in image-tags.yml.
           # `oras copy -r` (NOT `cosign copy`, NOT `docker pull/tag/push`)
           # so the signature travels with the image. cosign 3.x attaches
           # signatures as OCI *referrers* rather than the legacy
@@ -683,100 +668,38 @@ jobs:
             --certificate-identity-regexp="https://github.com/${{ github.repository }}/.github/workflows/release-images.yml@.*" \
             --certificate-oidc-issuer="https://token.actions.githubusercontent.com"
 
-      # ──────────────────────────────────────────────────────────────
-      # Moving tags, last: every copy of the image now carries a signature
-      # that verified, so `:latest`, `:<major>.<minor>` and `:main` may
-      # point at it. `oras tag` puts the manifest it fetched by digest
-      # under the new tag, byte for byte, so the tag gets exactly the
-      # signed digest; each tag is read back and compared to make sure.
-      # (`docker buildx imagetools create` may assemble a new index with a
-      # new, unsigned digest.) AR first, GHCR last.
-      # ──────────────────────────────────────────────────────────────
-      - name: Keep the moving tags from going backwards
-        # A re-run of an older release, or a repair dispatch on an older
-        # v* tag, must not take `:latest` or `:<major>.<minor>` back to it
-        # (the rule release.yml keeps for release-latest). `latest` moves
-        # only for the newest stable release tag, `X.Y` only for the newest
-        # stable tag of its line; `main` always moves. A failed read of the
-        # tags stops here, so it can never let an older release take them.
-        id: forward
+      # The tag job reads every leg's digest from here, so it moves the
+      # tags only once all of them signed and verified (needs: build).
+      - name: Write the signed digest for the tag job
         if: github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch'
         env:
-          MOVING_TAGS: ${{ steps.moving.outputs.tags }}
-        run: |
-          set -euo pipefail
-          V="${GITHUB_REF_NAME#v}"
-          releases=""
-          kept=""
-          for ref in $(echo "${MOVING_TAGS}" | tr ',' ' '); do
-            tag="${ref##*:}"
-            if [ "${tag}" = latest ] || [[ "${tag}" =~ ^[0-9]+\.[0-9]+$ ]]; then
-              if [ -z "${releases}" ]; then
-                if ! listing="$(git ls-remote --tags --refs origin 'refs/tags/v*')"; then
-                  echo "::error::could not list the release tags; no moving tag was moved."
-                  exit 1
-                fi
-                releases="$(sed -n 's#^.*refs/tags/v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$#\1#p' <<<"${listing}")"
-                if ! grep -qxF "${V}" <<<"${releases}"; then
-                  echo "::error::v${V} is not among the stable release tags; no moving tag was moved."
-                  exit 1
-                fi
-              fi
-              if [ "${tag}" = latest ]; then
-                line="${releases}"
-              else
-                line="$(grep "^${tag//./\\.}\." <<<"${releases}")"
-              fi
-              newest="$(sort -V <<<"${line}" | tail -n 1)"
-              if [ "${newest}" != "${V}" ]; then
-                echo "::notice:::${tag} stays on v${newest}, newer than v${V}."
-                continue
-              fi
-            fi
-            kept="${kept} ${ref}"
-          done
-          echo "tags=${kept# }" >> "${GITHUB_OUTPUT}"
-
-      - name: Point the moving AR tags at the signed image
-        if: (github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') && vars.GCP_PUBLIC_REGISTRY_WIF_PROVIDER != ''
-        env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          AR_REGION: ${{ vars.GCP_PUBLIC_REGISTRY_REGION || 'europe-west1' }}
-          AR_PROJECT: ${{ vars.GCP_PUBLIC_REGISTRY_PROJECT || 'caelo-website' }}
-          AR_REPO: ${{ vars.GCP_PUBLIC_REGISTRY_REPO || 'caelo-cms-images' }}
           SERVICE: ${{ matrix.service }}
-          MOVING_TAGS: ${{ steps.forward.outputs.tags }}
         run: |
-          set -euo pipefail
-          AR_BASE="${AR_REGION}-docker.pkg.dev/${AR_PROJECT}/${AR_REPO}/${SERVICE}"
-          gcloud auth print-access-token \
-            | oras login "${AR_REGION}-docker.pkg.dev" -u oauth2accesstoken --password-stdin
-          for ref in $(echo "${MOVING_TAGS}" | tr ',' ' '); do
-            tag="${ref##*:}"
-            oras tag "${AR_BASE}@${DIGEST}" "${tag}"
-            resolved="$(oras resolve "${AR_BASE}:${tag}")"
-            if [ "${resolved}" != "${DIGEST}" ]; then
-              echo "::error::${AR_BASE}:${tag} resolves to ${resolved}, not the signed ${DIGEST}"
-              exit 1
-            fi
-          done
+          mkdir -p signed-digest
+          printf '%s\n' "${DIGEST}" > "signed-digest/${SERVICE}"
 
-      - name: Point the moving GHCR tags at the signed image
+      - name: Hand the signed digest to the tag job
         if: github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch'
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.service }}
-          MOVING_TAGS: ${{ steps.forward.outputs.tags }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          echo "${GHCR_TOKEN}" | oras login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
-          for ref in $(echo "${MOVING_TAGS}" | tr ',' ' '); do
-            tag="${ref##*:}"
-            oras tag "${IMAGE}@${DIGEST}" "${tag}"
-            resolved="$(oras resolve "${IMAGE}:${tag}")"
-            if [ "${resolved}" != "${DIGEST}" ]; then
-              echo "::error::${IMAGE}:${tag} resolves to ${resolved}, not the signed ${DIGEST}"
-              exit 1
-            fi
-          done
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-digest-${{ matrix.service }}
+          path: signed-digest/${{ matrix.service }}
+          if-no-files-found: error
+          # A re-run of a failed leg uploads its digest again.
+          overwrite: true
+          retention-days: 14
+
+  # ────────────────────────────────────────────────────────────────
+  # `:main` for a main build, once every leg signed and verified: a leg
+  # that failed fails `build`, and then no service's `:main` moves. A
+  # release's moving tags move in release.yml's `image-tags` job instead,
+  # after the GitHub Release, so a failed tag move can never hold back the
+  # release and `:latest` only ever names a published one. A manual
+  # dispatch on a v* tag (the re-mirror repair) moves no tag.
+  # ────────────────────────────────────────────────────────────────
+  tags:
+    name: move :main
+    needs: build
+    if: (github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/image-tags.yml
