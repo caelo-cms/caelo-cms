@@ -53,18 +53,22 @@ import { type SQL, sql } from "drizzle-orm";
  * planned its pages (their live record had not moved yet), and its Publish
  * live took the import off live again.
  *
- * Review of #1972 — a Stage also takes over every stamp no run of its
- * target holds alive: one a failed run kept ({@link
- * unstampImportsOfFailedRun}: an environment shows the import by it), and
- * one a run of another target holds (a production build stamped it before
- * production builds stopped stamping). A Stage plans an import's pages only
+ * Review of #1972 — a Stage also takes over every stamp no Stage holds
+ * alive: one a failed run kept ({@link unstampImportsOfFailedRun}: an
+ * environment shows the import by it), and one a run of a target that is
+ * not a staging target holds (a production build stamped it before
+ * production builds stopped stamping). A stamp another staging target's
+ * Stage holds stays its own: taking it would hand the stamp back and forth
+ * between the targets, and each Publish live would find its own build's
+ * stamp gone (the stamp names one Stage; which staging target built an
+ * import's pages is not recorded per target). A Stage plans an import's pages only
  * by the stamps of its own runs (`stampedImportKeys`), and nothing
  * re-stamps a stamped import, so without this no Stage would build them:
  * staging, and with its Publish live production, would keep files without
  * the import while the import reads as live. The stamp keeps its time
  * (`staged_since`), so every environment that showed the import still
- * does. Once this Stage succeeds the stamp names a run of the target that
- * did, and no later Stage plans the pages again; if it fails too, the next
+ * does. Once this Stage succeeds the stamp names a Stage that did, and no
+ * later Stage plans the pages again; if it fails too, the next
  * Stage takes the stamp over in turn. A stamp a running Stage holds stays
  * its own: that Stage builds the pages ({@link importsUnbuiltIn} keeps
  * Publish live from shipping a build that missed them meanwhile).
@@ -80,8 +84,8 @@ export async function stampImportsForRun(tx: TransactionRunner, runId: string): 
       FROM deploy_runs r
       WHERE r.id = ${runId}::uuid
         AND di.release = 'stage' AND di.${since} IS NOT NULL
-        AND EXISTS (SELECT 1 FROM deploy_runs h WHERE h.id = di.${run}
-                      AND (h.status = 'failed' OR h.target_id <> r.target_id))
+        AND EXISTS (SELECT 1 FROM deploy_runs h JOIN deploy_targets ht ON ht.id = h.target_id
+                    WHERE h.id = di.${run} AND (h.status = 'failed' OR ht.env <> 'staging'))
     `);
   }
   await tx.execute(sql`
@@ -164,11 +168,22 @@ export interface UnbuiltImport {
 /**
  * Review of #1972 — the imports, and undos, the staged build of `runId`
  * shows by the rule above although no Stage it keeps pages from planned
- * their pages. A stamp counts as built when a succeeded run of the build's
- * target that started at or before it holds the stamp (the build itself
- * included): the base build and the ones before it. Otherwise the stamp is
- * held by a Stage that failed, is still running, or took it over after
- * this build started.
+ * their pages. A stamp counts as built when a succeeded Stage that started
+ * at or before this build holds it (the build itself included): the base
+ * build and the ones before it. Otherwise the stamp is held by a Stage that
+ * failed, is still running, or took it over after this build started, or
+ * by a production build from before production builds stopped stamping.
+ * With several staging targets, a Stage of another one counts as well: the
+ * stamp names one Stage, not one per target (see {@link stampImportsForRun}).
+ *
+ * A succeeded Stage that started earlier counts as one this build keeps
+ * pages from because Stages plan in turn: each takes the staging-publication
+ * lease before it reads the record it plans from and holds it until its run
+ * is recorded (`deploy.acquire_staging_publication`), so a Stage that began
+ * while an earlier one ran plans after that one ended, on its record. Only
+ * when the later Stage takes the lease first does it plan without the
+ * earlier one's import (both started within moments); the earlier Stage
+ * then ends last, and the Stage after it carries the import.
  *
  * It happens when the Stage holding a stamp fails while this one runs:
  * this one started while the stamp was still that Stage's, so it planned
@@ -187,11 +202,11 @@ export async function importsUnbuiltIn(
   runId: string,
 ): Promise<UnbuiltImport[]> {
   const builtBy = (run: SQL): SQL => sql`EXISTS (
-    SELECT 1 FROM deploy_runs h
-    WHERE h.id = ${run} AND h.target_id = x.target_id
+    SELECT 1 FROM deploy_runs h JOIN deploy_targets ht ON ht.id = h.target_id
+    WHERE h.id = ${run} AND ht.env = 'staging'
       AND h.status = 'succeeded' AND h.started_at <= x.started_at)`;
   const rows = (await tx.execute(sql`
-    WITH x AS (SELECT target_id, started_at FROM deploy_runs WHERE id = ${runId}::uuid)
+    WITH x AS (SELECT started_at FROM deploy_runs WHERE id = ${runId}::uuid)
     SELECT di.id::text AS id, di.kind, di.source_label, false AS undo
     FROM data_imports di CROSS JOIN x
     WHERE di.release = 'stage' AND di.staged_since <= x.started_at

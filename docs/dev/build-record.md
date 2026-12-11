@@ -423,10 +423,11 @@ Beyond the journal:
   from `deploy.fail_run` and the sweep of a run whose process died), so the
   next Stage stamps the import again and plans its pages, whether or not it
   continues the failed build (`incremental-stage-imports.integration.test.ts`).
-  A stamp an environment still shows the import by stays; the next Stage
-  takes it over, as it takes over a stamp a production build made before
-  production builds stopped stamping, and plans the pages from it. Only a
-  Stage stamps, since no Stage plans from another target's runs.
+  A stamp stays while an environment still shows the import by it; the
+  next Stage takes it over, as it takes over a stamp a production build
+  made before production builds stopped stamping, and plans the pages from
+  it. Only a Stage stamps, since no Stage plans from a production run's
+  stamp.
 - **Page-data regions of kept pages** stay with the run: a Stage copies the
   base build's regions and templates of the pages it keeps into its own run
   (`page-data-regions.ts`), so Publish live hands the plugin-data build every

@@ -51,6 +51,8 @@ let staging: DatabaseAdapter;
 let registry: OperationRegistry;
 let pageId = "";
 let targetId = "";
+/** A second staging target (review of #1972: several staging targets). */
+let otherTargetId = "";
 
 /** A media store in memory: uploads never touch the disk here. */
 const files = new Map<string, Uint8Array>();
@@ -227,11 +229,11 @@ async function importOk(input: Parameters<typeof runDataImport>[2]) {
 }
 
 /** A finished deploy run started at `startedAt`, for the release pointers. */
-async function run(startedAt: string): Promise<string> {
+async function run(startedAt: string, target = targetId): Promise<string> {
   return admin(async (tx) => {
     const [r] = (await tx`
       INSERT INTO deploy_runs (target_id, actor_id, status, started_at, finished_at)
-      VALUES (${targetId}::uuid, ${SYSTEM.actorId}::uuid, 'succeeded', ${startedAt}::timestamptz, now())
+      VALUES (${target}::uuid, ${SYSTEM.actorId}::uuid, 'succeeded', ${startedAt}::timestamptz, now())
       RETURNING id::text AS id`) as { id: string }[];
     const empty = JSON.stringify({
       version: 1,
@@ -333,6 +335,10 @@ beforeAll(async () => {
       INSERT INTO deploy_targets (env, name, out_dir) VALUES ('staging', ${`${P}-target`}, '/tmp/tdi')
       RETURNING id::text AS id`) as { id: string }[];
     targetId = target?.id ?? "";
+    const [other] = (await tx`
+      INSERT INTO deploy_targets (env, name, out_dir) VALUES ('staging', ${`${P}-target-b`}, '/tmp/tdi-b')
+      RETURNING id::text AS id`) as { id: string }[];
+    otherTargetId = other?.id ?? "";
   });
   await wipe();
 });
@@ -340,9 +346,11 @@ beforeAll(async () => {
 afterAll(async () => {
   await wipe();
   await admin(async (tx) => {
-    await tx`DELETE FROM projection_releases WHERE run_id IN (SELECT id FROM deploy_runs WHERE target_id = ${targetId}::uuid)`;
-    await tx`DELETE FROM deploy_runs WHERE target_id = ${targetId}::uuid`;
-    await tx`DELETE FROM deploy_targets WHERE id = ${targetId}::uuid`;
+    for (const id of [targetId, otherTargetId]) {
+      await tx`DELETE FROM projection_releases WHERE run_id IN (SELECT id FROM deploy_runs WHERE target_id = ${id}::uuid)`;
+      await tx`DELETE FROM deploy_runs WHERE target_id = ${id}::uuid`;
+      await tx`DELETE FROM deploy_targets WHERE id = ${id}::uuid`;
+    }
     await tx`DELETE FROM redirects WHERE from_path LIKE ${`/${P}-%`}`;
     await tx`DELETE FROM pages WHERE id = ${pageId}::uuid`;
     await tx`DELETE FROM plugins WHERE id = ${PLUGIN_ID}::uuid`;
@@ -602,6 +610,43 @@ describe("a chat's import", () => {
 });
 
 describe("review findings", () => {
+  it("review of #1972 — a Stage of another staging target leaves the stamp to the Stage that built the import, and Publish live of that target's next Stage is not refused", async () => {
+    const report = await importOk({
+      kind: "comments",
+      rows: [
+        {
+          sourceKey: "st:1",
+          page: `/${P}-page`,
+          authorName: "Sam",
+          content: "Two staging targets",
+          submittedAt: "2019-05-04T10:00:00Z",
+        },
+      ],
+      sourceLabel: "two staging targets",
+    });
+    const a1 = await run("2026-11-20T10:00:00Z");
+    await stamp(a1);
+    const holder = async (): Promise<string | null> => {
+      const [row] = await admin(
+        (tx) => tx`SELECT staged_run_id::text AS run FROM data_imports
+                   WHERE id = ${report.importId ?? ""}::uuid`,
+      );
+      return (row as { run: string | null } | undefined)?.run ?? null;
+    };
+    // Before, the other target's Stage took the stamp over, and Publish
+    // live of this target's next Stage refused the import its own Stage had
+    // built; its Stage took the stamp back in turn.
+    const b1 = await run("2026-11-21T10:00:00Z", otherTargetId);
+    await stamp(b1);
+    expect(await holder()).toBe(a1);
+    const a2 = await run("2026-11-22T10:00:00Z");
+    await stamp(a2);
+    expect(await holder()).toBe(a1);
+    expect(await unbuilt(a2)).toEqual([]);
+    expect(await unbuilt(b1)).toEqual([]);
+    await undoDataImport(deps(), CALLER, report.importId ?? "");
+  });
+
   it("a reply in a new import keeps the parent an earlier import holds", async () => {
     const first = await importOk({
       kind: "comments",
