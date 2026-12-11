@@ -1,0 +1,2 @@
+{"totalMicrocents" : 236546042, "calls" : 18, "inputTokens" : 6542480, "outputTokens" : 67363, "cachedTokens" : 6135238, "unpricedCalls" : 0, "byModel" : [{"model":"claude-sonnet-5-5","calls":16,"microcents":228802080}, 
+ {"model":"gemini-2.5-flash-image","calls":2,"microcents":7743962}]}
