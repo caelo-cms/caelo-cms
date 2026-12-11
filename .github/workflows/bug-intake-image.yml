@@ -21,7 +21,10 @@
 #              packages:write and id-token:write.
 #
 # Tags: `ghcr.io/caelo-cms/bug-intake:<full commit sha>` (immutable, what
-# an operator pins) and `:main` (moves with every publish).
+# an operator pins) and `:main` (moves with every publish). The build
+# pushes only the sha tag; `:main` moves to the digest at the end, once the
+# signature and the SBOM attestation verified, so it never points at an
+# unsigned image.
 #
 # Trust chain, same approach as release-images.yml: keyless cosign via
 # GitHub OIDC -> Fulcio, so the signing certificate names this exact
@@ -307,9 +310,10 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
+          # `:main` is not here: it moves last (`Point :main at the signed
+          # image`).
           tags: |
             type=sha,format=long,prefix=
-            type=raw,value=main
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=MPL-2.0
@@ -334,12 +338,17 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
+      - name: Install oras (moves `:main`)
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+
       - name: Sign image with cosign (keyless / OIDC)
         # Every tag points at the same digest, so one signature over the
-        # digest covers `:<sha>` and `:main`.
+        # digest covers `:<sha>` and `:main`. with-backoff retries a
+        # Sigstore outage for about 10 minutes; signing the same digest
+        # again is safe.
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+        run: bash scripts/with-backoff.sh cosign sign --yes "${IMAGE}@${DIGEST}"
 
       - name: Attest the SBOM with cosign
         # BuildKit already generated an SPDX SBOM (`sbom: true`), but its
@@ -353,7 +362,8 @@ jobs:
           docker buildx imagetools inspect "${IMAGE}@${DIGEST}" --format '{{ json .SBOM.SPDX }}' > sbom.spdx.json
           jq -e '.spdxVersion' sbom.spdx.json >/dev/null \
             || { echo "::error::BuildKit SBOM missing or not SPDX for ${IMAGE}@${DIGEST}"; exit 1; }
-          cosign attest --yes --type spdxjson --predicate sbom.spdx.json "${IMAGE}@${DIGEST}"
+          bash scripts/with-backoff.sh \
+            cosign attest --yes --type spdxjson --predicate sbom.spdx.json "${IMAGE}@${DIGEST}"
 
       - name: Verify signature + SBOM attestation (the consumer's check)
         env:
@@ -366,6 +376,19 @@ jobs:
           cosign verify-attestation "${IMAGE}@${DIGEST}" --type spdxjson \
             --certificate-identity="${SIGNER_IDENTITY}" \
             --certificate-oidc-issuer="${OIDC_ISSUER}" > /dev/null
+
+      - name: Point :main at the signed image
+        # Last, after the verify. scripts/move-image-tags.sh tags the signed
+        # digest byte for byte, reads the tag back, and retries a transient
+        # registry failure. If it still fails, the `:<sha>` image is
+        # published and signed; re-run this job to move `:main`.
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "${GHCR_TOKEN}" | oras login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          bash scripts/move-image-tags.sh "${IMAGE}" "${DIGEST}" main
           {
             echo "### bug-intake image published"
             echo

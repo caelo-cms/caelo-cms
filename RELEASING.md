@@ -119,6 +119,27 @@ tag by hand: a moved tag publishes a commit that the real-AI gate never
 saw. Once npm or GHCR carry the version, it is spent; fix forward with
 the next patch.
 
+The image jobs push each image's version tag before they sign it, so a
+release that fails at signing is spent too. Signing retries a Sigstore
+outage (Fulcio or Rekor errors) for about 10 minutes before it gives up
+(`scripts/with-backoff.sh`, each failed attempt annotated with its
+error); when it still fails, check [status.sigstore.dev](https://status.sigstore.dev)
+and cut the next patch once Sigstore is healthy.
+
+The moving tags (`:latest`, `:X.Y`, in GHCR and the GCP Artifact
+Registry) move in `release.yml`'s `image-tags` job: after the GitHub
+Release, for all four services together, to the digests the image jobs
+signed and verified. A release that fails anywhere before that, signing
+included, leaves every service's `:latest` on the last published
+release. The job retries transient registry and git errors; when it still
+fails, the release is published all the same (installs and upgrades pin
+digests from the signed release manifest), and re-running the failed
+`image-tags` job moves the tags. They never go backwards: `:latest` moves
+only for the newest stable `v*` git tag, `:X.Y` only for the newest
+stable tag of its line, and spent tags count. While a spent v0.12.31 is
+the newest tag, a re-run of v0.12.29 leaves `:latest` alone, and only
+v0.12.32 moves it.
+
 **Local flow (still works):**
 
 ```
@@ -141,7 +162,7 @@ before the first tag.
 | Surface | Tags emitted |
 |---|---|
 | **npm** (`@caelo-cms/shared`, `@caelo-cms/mcp-server`, `@caelo-cms/provisioning`) | `0.2.1` published with the right [dist-tag](https://docs.npmjs.com/cli/dist-tag) — `latest` for stable, `rc` / `beta` for pre-releases. Auth via [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers) (OIDC) — no `NPM_TOKEN` secret, no 2FA bypass, short-lived credential exchanged from GitHub's OIDC token at publish time. Provenance attestation via the same OIDC. |
-| **GHCR** (`ghcr.io/caelo-cms/{admin,gateway,ops,mcp-auth-proxy}`) | `:0.2.1`, `:0.2`, `:latest` — a pre-release gets its version tag and the marker `:rc-<version>` only (no `:0.2`, no `:latest`). Each image is signed with cosign (keyless / OIDC) for verifiable provenance. Pushes to main add `:main` + `:main-<sha7>`, kept 7 days. |
+| **GHCR** (`ghcr.io/caelo-cms/{admin,gateway,ops,mcp-auth-proxy}`) | `:0.2.1`, `:0.2`, `:latest` — a pre-release gets its version tag and the marker `:rc-<version>` only (no `:0.2`, no `:latest`). Each image is signed with cosign (keyless / OIDC) for verifiable provenance. Pushes to main add `:main` + `:main-<sha7>`, kept 7 days. Only the tags that never move (`:0.2.1`, `:rc-<version>`, `:main-<sha7>`) are pushed before signing; `:0.2` and `:latest` move after the GitHub Release (job `image-tags`), `:main` once every image of the main build signed and verified. |
 | **GCP Artifact Registry** (`europe-west1-docker.pkg.dev/caelo-website/caelo-cms-images/{admin,gateway,ops,mcp-auth-proxy}`) | The release's GHCR tags, mirrored by `release-images.yml` for release builds only (#1558): releases and release candidates, never a push to main. A release candidate is deleted after 14 days by its `rc-` marker ([`docs/maintainer-public-registry-setup.md`](docs/maintainer-public-registry-setup.md), "Retention"). Cloud Run pulls from here (Cloud Run rejects `ghcr.io` directly). |
 | **GitHub Release** | `v0.2.1` with the `## v0.2.1` stanza from `CHANGELOG.md` as the body. Marked `prerelease: true` when the version contains a hyphen. Carries `release-manifest.json` + its Sigstore bundle. |
 | **Release manifest** (`ghcr.io/caelo-cms/release-manifest:0.2.1`, mirrored to the AR repo above; a release candidate's also as `:rc-<version>`) | OCI artifact: the signed manifest + its Sigstore bundle as two layers. See ["Release manifest"](#release-manifest). |
@@ -315,7 +336,11 @@ git push origin vX.Y.Z
   `@caelo-cms/*` package with provenance; creates the GitHub Release
   with the changelog stanza; moves `release-latest` to the tag.
 - **`release-images.yml`** — builds the admin, gateway, mcp-auth-proxy and ops images,
-  tags them, signs with cosign, mirrors GHCR → GCP Artifact Registry.
+  pushes their version tags, signs with cosign, mirrors GHCR → GCP Artifact
+  Registry, and hands the signed digests on.
+- **`image-tags`** (job in `release.yml`, `image-tags.yml`) — after the
+  GitHub Release, moves `:X.Y` and `:latest` of every image to the signed
+  digests. Nothing waits for it.
 - **`release-manifest`** (job in `release.yml`) — builds, signs and
   publishes the release manifest once the images exist.
 
@@ -630,8 +655,8 @@ The release pipeline:
   versionless installer keep the prior stable release; the candidate is
   `@caelo-cms/provisioning@0.6.0-rc.1`.
 - Tags the images `:0.6.0-rc.1` plus the marker `:rc-0.6.0-rc.1`, never
-  `:0.6` or `:latest` (docker/metadata-action writes only `{{version}}` for
-  a pre-release). The release manifest gets the same two tags.
+  `:0.6` or `:latest` (`scripts/image-tags-to-move.sh` moves no tag for a
+  pre-release). The release manifest gets the same two tags.
 - Mirrors images and manifest to the GCP Artifact Registry, whose cleanup
   policy deletes them by the `rc-` marker once they are 14 days old (a
   candidate still among the 10 newest versions of its package stays until
