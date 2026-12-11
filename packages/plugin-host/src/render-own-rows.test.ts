@@ -14,7 +14,11 @@ import {
 } from "@caelo-cms/plugin-sdk";
 import { CATCH_ALL } from "@caelo-cms/shared";
 import type { LoadedPlugin } from "./dispatch.js";
-import { listOverlayUnitReads, renderColumnKinds } from "./render-own-rows.js";
+import {
+  listOverlayUnitReads,
+  renderColumnKinds,
+  setListUnitReadsOffForTest,
+} from "./render-own-rows.js";
 
 const plugin = (listResolve: object) =>
   ({
@@ -44,6 +48,48 @@ describe("#1880 — list overlay unit reads", () => {
     expect(reads?.keys).toEqual(
       expect.arrayContaining(["pluginTable:p1/versions", "pluginReaders:p1/translations"]),
     );
+  });
+});
+
+describe("#1970 — what a kind of list unit's overlay reads", () => {
+  const declared = {
+    byKey: [
+      { table: "translations", column: "address", as: "address" },
+      { table: "versions", column: "page_id" },
+    ],
+    tables: ["locales"],
+    core: [
+      { operation: "pages.list", pages: "scope" },
+      { operation: "pages.list_shared_content", pages: "scope" },
+    ],
+    units: { source: { tables: ["locales"] } },
+  };
+
+  it("takes only what the declaration names for that kind: a source no page's face or placement", () => {
+    const reads = listOverlayUnitReads(plugin(declared));
+    expect(reads?.units.source).toEqual(
+      [
+        "pluginReaders:p1/locales",
+        "pluginReaders:p1/translations",
+        "pluginTable:p1/caelo_config",
+        "pluginTable:p1/caelo_entity_config",
+        "pluginTable:p1/locales",
+      ].sort(),
+    );
+    // A kind the declaration does not name takes everything, as before.
+    expect(reads?.units.instance).toBeUndefined();
+    expect(reads?.keys).toEqual(
+      expect.arrayContaining([CATCH_ALL.targets, CATCH_ALL.placements, "pluginTable:p1/versions"]),
+    );
+  });
+
+  it("takes everything with the per-unit reads off (the oracle's negative control)", () => {
+    setListUnitReadsOffForTest(true);
+    try {
+      expect(listOverlayUnitReads(plugin(declared))?.units).toEqual({});
+    } finally {
+      setListUnitReadsOffForTest(false);
+    }
   });
 });
 

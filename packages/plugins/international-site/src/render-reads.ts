@@ -100,6 +100,13 @@ export const RENDER_OWN_ROWS: RenderOwnRowsManifest = {
     tables: ["locales"],
     byValue: [PREFIX_SETTING],
     columns: { page_variants: VARIANT_COLUMNS },
+    // #1970 — a plugin source's entries carry texts only (no links, no
+    // terms): their overlay is their translations by address, not the
+    // pages and placements the batch names (list-translation.ts
+    // `collectSources`). Caelo asks them in a call of their own, held to
+    // this: the language registry (the languages and the prefix setting)
+    // and the list types every list_resolve call reads (chromeDepsOf).
+    units: { source: { tables: ["locales", "settings"], core: ["list_types.list"] } },
     core: [
       { operation: "list_types.list", pages: "site" },
       { operation: "lists.list", pages: "scope" },

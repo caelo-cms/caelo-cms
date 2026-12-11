@@ -453,6 +453,7 @@ export {
   type ListOverlayUnitReads,
   listOverlayUnitReads,
   renderOwnRowsFor,
+  setListUnitReadsOffForTest,
 } from "./render-own-rows.js";
 export {
   renderReadChangeKeys,

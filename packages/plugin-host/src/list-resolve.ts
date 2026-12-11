@@ -36,13 +36,23 @@
  */
 
 import { isDeepStrictEqual } from "node:util";
-import { type ListResolveScope, listResolveVariantOverlay } from "@caelo-cms/plugin-sdk";
-import type { ListOverlayIssue, ListVariantOverlay, PluginMediaFacts } from "@caelo-cms/shared";
+import {
+  type ListResolveScope,
+  type ListUnitKind,
+  listResolveVariantOverlay,
+} from "@caelo-cms/plugin-sdk";
+import {
+  type ListOverlayIssue,
+  type ListVariantOverlay,
+  listAddressUnit,
+  type PluginMediaFacts,
+} from "@caelo-cms/shared";
 import { z } from "zod";
 import {
   hostInfra,
   hostSystemActorId,
   isPluginDisabled,
+  type LoadedPlugin,
   loadedPlugins,
   type RenderScope,
   runPluginOperation,
@@ -205,7 +215,22 @@ export async function askListResolve(
     let failed = false;
     // #1729 — a scope too big for one wire line is asked in parts
     // (render-points.ts); a preview's scope is one page's and fits in one.
-    for (const pageScope of chunkListResolveScope(scopeFor(lp.slug))) {
+    // #1970 — a kind of unit the declaration says what its overlay reads is
+    // asked in calls of its own, held to that, and so is its answer.
+    const calls = listResolveCalls(lp, scopeFor(lp.slug));
+    // Every kind the plugin declares, split this time or not: a batch whose
+    // own pages were kept asks no page call, and the main call must still
+    // not answer a page's properties over the kept part.
+    const apart = new Set(
+      Object.keys(lp.definition.renderOwnRows?.listResolve?.units ?? {}) as ListUnitKind[],
+    );
+    /** A failed call: a preview renders the stored values and flags the plugin (#1087), a build stops. */
+    const fail = (reason: string): void => {
+      if (!reportPluginRenderFailure(scope, { slug: lp.slug, point: "list-resolve", reason }))
+        throw new Error(reason);
+      failed = true;
+    };
+    for (const { scope: pageScope, unit } of calls) {
       // #1880 — under the point's declared reads, when it declares them: its
       // core reads stay inside the scope. What a page that shows the overlay
       // records comes from the declaration (`listOverlayUnitReads`) and the
@@ -238,17 +263,13 @@ export async function askListResolve(
                 sourceNames: (pageScope.sources ?? []).map((s) => s.name),
               },
               callArgs: { variants, scope: pageScope },
+              ...(unit ? { unit } : {}),
             }
           : {},
       );
       if (!r.ok) {
-        const reason = `${label} failed: ${r.error.kind}: ${r.error.message}`;
-        // #1087 — a preview renders the stored values and flags the plugin.
-        if (reportPluginRenderFailure(scope, { slug: lp.slug, point: "list-resolve", reason })) {
-          failed = true;
-          break;
-        }
-        throw new Error(reason);
+        fail(`${label} failed: ${r.error.kind}: ${r.error.message}`);
+        break;
       }
       // A shipped plugin answers in-process: held to the cap a sandboxed
       // answer meets while its parts arrive.
@@ -258,6 +279,13 @@ export async function askListResolve(
         throw new Error(
           `${label}: expected { overlays: Record<variant, { values, hidden }> }: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
         );
+      }
+      const outside = answeredOutsideCall(parsed.data.overlays, { scope: pageScope, unit }, apart);
+      if (outside !== null) {
+        fail(
+          `${label} failed: RenderReadRefused: render point ${unit ? `listResolve.units.${unit}` : "listResolve"} of plugin "${lp.slug}" ${outside}`,
+        );
+        break;
       }
       mergeOverlayPart(overlays, parsed.data.overlays, asked, label);
     }
@@ -277,6 +305,90 @@ export async function askListResolve(
     plugins: answers,
     media: Object.fromEntries(await describePluginMedia(mediaIds)),
   };
+}
+
+/**
+ * #1970 — what of an answer its call was not asked about, or null. A call
+ * about one kind of list unit answers addresses of that kind in its part
+ * of the scope only (values and hidden entries alike): what a page that
+ * shows such a unit records is what that call may read
+ * (`renderOwnRows.listResolve.units`), so an address answered from wider
+ * reads would follow none of them. The call about the rest of the scope
+ * answers no address of a kind asked in calls of its own; any other
+ * address it may answer (an answer may be wider than its scope).
+ */
+export function answeredOutsideCall(
+  overlays: Readonly<
+    Record<string, { readonly values: Record<string, unknown>; readonly hidden: readonly string[] }>
+  >,
+  call: { readonly scope: ListResolveScope | undefined; readonly unit?: ListUnitKind },
+  apart: ReadonlySet<ListUnitKind>,
+): string | null {
+  const names = (part: ListResolveScope | undefined) => ({
+    instance: new Set(part?.contentInstanceIds ?? []),
+    page: new Set(part?.pageIds ?? []),
+    source: new Set((part?.sources ?? []).map((s) => s.name)),
+  });
+  const own = names(call.scope);
+  for (const overlay of Object.values(overlays)) {
+    for (const address of [...Object.keys(overlay.values), ...overlay.hidden]) {
+      const unit = listAddressUnit(address);
+      const slash = unit?.indexOf("/") ?? -1;
+      const kind = unit === null ? null : unit.slice(0, slash);
+      const id = unit === null ? "" : unit.slice(slash + 1);
+      if (call.unit !== undefined) {
+        if (kind !== call.unit || !own[call.unit].has(id))
+          return `answered "${address}", which its call about ${call.unit} units does not name — a call about ${call.unit} units answers the addresses of its own ${call.unit} units only (renderOwnRows.listResolve.units.${call.unit})`;
+      } else if (kind !== null && apart.has(kind as ListUnitKind))
+        return `answered "${address}" in the call about the rest of the scope, though ${kind} units are asked in calls of their own (renderOwnRows.listResolve.units.${kind}) — answer them there`;
+    }
+  }
+  return null;
+}
+
+/**
+ * #1970 — the calls one plugin's `list-resolve` answer for `scope` takes.
+ * A kind of list unit whose overlay the declaration says it reads
+ * (`renderOwnRows.listResolve.units`: `source` for the plugin sources,
+ * `instance` for the contents, `page` for the pages) is asked in calls of
+ * its own, which the gate holds to that kind's reads and addresses
+ * (render-own-rows.ts `unitRenderSpec`, the scope names that kind only);
+ * the rest of the scope in calls held to the whole declaration. Each part
+ * is split to fit a wire line ({@link chunkListResolveScope}).
+ */
+export function listResolveCalls(
+  plugin: Pick<LoadedPlugin, "definition">,
+  scope: ListResolveScope | undefined,
+): { readonly scope: ListResolveScope | undefined; readonly unit?: ListUnitKind }[] {
+  const units = plugin.definition.renderOwnRows?.listResolve?.units;
+  if (scope === undefined || units === undefined)
+    return chunkListResolveScope(scope).map((s) => ({ scope: s }));
+  const none = (): ListResolveScope => ({ listIds: [], contentInstanceIds: [], pageIds: [] });
+  const out: { scope: ListResolveScope | undefined; unit?: ListUnitKind }[] = [];
+  const rest: ListResolveScope = { ...scope };
+  const own = (unit: ListUnitKind, part: ListResolveScope) => {
+    for (const s of chunkListResolveScope(part)) out.push({ scope: s, unit });
+  };
+  if (units.source !== undefined && (scope.sources?.length ?? 0) > 0) {
+    own("source", { ...none(), sources: scope.sources });
+    delete (rest as { sources?: unknown }).sources;
+  }
+  if (units.instance !== undefined && scope.contentInstanceIds.length > 0) {
+    own("instance", { ...none(), contentInstanceIds: scope.contentInstanceIds });
+    rest.contentInstanceIds = [];
+  }
+  if (units.page !== undefined && scope.pageIds.length > 0) {
+    own("page", { ...none(), pageIds: scope.pageIds });
+    rest.pageIds = [];
+  }
+  const left =
+    rest.listIds.length +
+    rest.contentInstanceIds.length +
+    rest.pageIds.length +
+    (rest.sources?.length ?? 0);
+  // Nothing left: the unit calls are the answer.
+  const main = left > 0 || out.length === 0 ? chunkListResolveScope(rest) : [];
+  return [...main.map((s) => ({ scope: s })), ...out];
 }
 
 /**

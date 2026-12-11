@@ -178,17 +178,35 @@ export function rendersOnlyDeclared(plugin: LoadedPlugin): boolean {
     ["shareImages", def.shareImagesOperation !== undefined],
     ["structuredData", def.structuredDataOperation !== undefined],
     ["sitemapEntries", def.sitemapEntriesOperation !== undefined],
-    ["urlAnnotations", (def.urlContributions ?? []).length > 0],
+    // Annotated by the plugin's code; declared URL tables core reads itself
+    // (mayHoldBackTableKey).
+    ["urlAnnotations", def.urlAnnotationsOperation !== undefined],
   ];
   if (def.buildDataOperation !== undefined) return false;
   return answered.every(([point, answers]) => !answers || declared[point] !== undefined);
 }
 
 /**
+ * Whether the Stage may hold back the table key of `table` for an update
+ * of columns no render point sees: every render point of the plugin
+ * declares its reads ({@link rendersOnlyDeclared}), and core does not read
+ * the table itself outside a render point. Core reads a plugin's declared
+ * URL tables (`urlTables`, url-tables.ts) to compose every page's address,
+ * every column, noted for the plugin as a whole: a change of their host or
+ * path segment must reach every page through the table key.
+ */
+export function mayHoldBackTableKey(plugin: LoadedPlugin, table: string): boolean {
+  const url = plugin.definition.urlTables;
+  if (url !== undefined && (url.pages.table === table || url.values.table === table)) return false;
+  return rendersOnlyDeclared(plugin);
+}
+
+/**
  * #1880 — the plugin table changes whose table key (`pluginTable:`, what
  * `changeKeys` names for every change) reaches no page: updates of columns
- * no render point of the table sees, of a plugin whose every render point
- * declares its reads. The Stage's drain names nothing for them. (Declared
+ * no render point of the table sees, of a table only declared render
+ * points read ({@link mayHoldBackTableKey}). The Stage's drain names
+ * nothing for them. (Declared
  * page data follows its own columns, `declaredSourceChangeKeys`.)
  */
 export function renderUnseenChanges(
@@ -197,16 +215,16 @@ export function renderUnseenChanges(
   const out = new Set<DeclaredSourceChange>();
   if (unseenOffForTest) return out;
   const reads = declaredTableReads();
-  const complete = new Map<LoadedPlugin, boolean>();
+  const may = new Map<string, boolean>();
   for (const c of changes) {
     const t = reads.get(c.table);
     if (t === undefined || !unseenBy(t, c)) continue;
-    let only = complete.get(t.plugin);
-    if (only === undefined) {
-      only = rendersOnlyDeclared(t.plugin);
-      complete.set(t.plugin, only);
+    let held = may.get(c.table);
+    if (held === undefined) {
+      held = mayHoldBackTableKey(t.plugin, t.table);
+      may.set(c.table, held);
     }
-    if (only) out.add(c);
+    if (held) out.add(c);
   }
   return out;
 }

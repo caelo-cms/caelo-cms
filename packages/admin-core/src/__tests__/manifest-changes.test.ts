@@ -59,6 +59,27 @@ describe("#1420 — what a plugin release changes", () => {
     expect(describeManifestChanges(after, before)[0]?.removed).toHaveLength(3);
   });
 
+  it("#1970 — what a kind of list unit's overlay reads is a line of its own", () => {
+    const listResolve = {
+      byKey: [{ table: "list_value_translations", column: "address", as: "address" }],
+      tables: ["locales"],
+      core: [{ operation: "pages.list", pages: "scope" }],
+    };
+    const narrowed = {
+      renderOwnRows: {
+        listResolve: { ...listResolve, units: { source: { tables: ["locales"] } } },
+      },
+    };
+    const [change] = describeManifestChanges({ renderOwnRows: { listResolve } }, narrowed);
+    expect(change?.added).toEqual([
+      "List rendering: the overlay of a plugin's list source reads only its own translations, its locales rows",
+    ]);
+    // Taken back, the unit reads everything again: a removed line.
+    expect(
+      describeManifestChanges(narrowed, { renderOwnRows: { listResolve } })[0]?.removed,
+    ).toEqual(change?.added);
+  });
+
   it("#1880 — an empty declaration is shown too: dropping it lifts the point's gate", () => {
     const gated = { renderOwnRows: { structuredData: {} } };
     expect(describeManifestChanges(gated, {})).toEqual([
