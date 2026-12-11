@@ -280,7 +280,7 @@ export interface UpdatePageInput {
     /** The newest release raises the infrastructure contract (#817); null = not known. */
     readonly infraChange: boolean | null;
     /**
-     * #HOP — the way to the newest release: the stepping stones the update
+     * #1993 — the way to the newest release: the stepping stones the update
      * installs first (`via`), or why there is none (`blocked`); null (or
      * absent) = not known.
      */
@@ -491,7 +491,7 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
     };
   }
 
-  // #HOP — no way from here to the newest release: no Install button that
+  // #1993 — no way from here to the newest release: no Install button that
   // would only be refused. The reason names the step that exists (the
   // stepping stone's own installer), or says that none does yet.
   const path = status.updatePath ?? null;

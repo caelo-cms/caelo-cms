@@ -37,7 +37,7 @@ export interface ReleaseFactsInput {
    */
   readonly provider: string | undefined;
   /**
-   * #HOP — the stable releases the release check listed (any order). When
+   * #1993 — the stable releases the release check listed (any order). When
    * the install is below the target's direct floor, the update passes
    * through one of them first; without a way through, nothing is queued.
    * Omitted: the way is not judged here (the job judges it in any case).
@@ -107,7 +107,7 @@ export async function readReleaseFacts(
 }
 
 /**
- * #HOP — the way to a release as Settings → Updates and the scheduler see
+ * #1993 — the way to a release as Settings → Updates and the scheduler see
  * it: the stepping stones the update installs first (`via`, empty when it
  * applies directly), or why there is none (`blocked`, plain words with the
  * step the Owner can take). Same rule as the update jobs

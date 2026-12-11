@@ -109,7 +109,7 @@ const checkFailedSchema = z
   })
   .strict();
 
-/** #HOP — `release_check_cache.latest_update_path` and the status op's `updatePath`. */
+/** #1993 — `release_check_cache.latest_update_path` and the status op's `updatePath`. */
 export const updatePathSchema = z.union([
   z.object({ via: z.array(z.string().max(64)).max(RECENT_RELEASES_MAX) }).strict(),
   z.object({ blocked: z.string().min(1).max(2000) }).strict(),
@@ -150,7 +150,7 @@ export const releaseCheckOutcomeSchema = z.discriminatedUnion("reached", [
        */
       plugins: z.array(ReleasePluginSchema).max(RELEASE_PLUGINS_MAX).nullable(),
       /**
-       * #HOP — the way to the release from the running one (release-facts.ts
+       * #1993 — the way to the release from the running one (release-facts.ts
        * `readUpdatePath`): the stepping stones the update installs first,
        * or why there is none. null = not known, or nothing to install.
        * Display only: the update job decides from the signed manifests.
@@ -325,7 +325,7 @@ export async function predictReleaseRoute(
   );
   // The reader caches manifests, so this is the one readReleaseFacts fetched.
   const target = await opts.readManifest(outcome.latestVersion);
-  // #HOP — which releases the update installs on the way, from the list
+  // #1993 — which releases the update installs on the way, from the list
   // GitHub just answered.
   const updatePath = await readUpdatePath(
     {

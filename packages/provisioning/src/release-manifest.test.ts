@@ -428,11 +428,11 @@ describe("release-contract", () => {
     // Every shipped plugin's manifest changes with manifest format 2; an
     // install below 0.12.25 cannot approve them before the update and would
     // stop those plugins on the live site. It passes through a stepping
-    // stone first (#HOP).
+    // stone first (#1993).
     expect(RELEASE_DIRECT_FROM_VERSION).toBe("0.12.25");
   });
 
-  it("every job's stage 1 takes the request from the first in-product release (#HOP)", () => {
+  it("every job's stage 1 takes the request from the first in-product release (#1993)", () => {
     // Older stage 1s read minFromVersion as the direct floor and refuse
     // below it before this release's code runs: the v0.12.29 dead end.
     expect(RELEASE_MIN_FROM_VERSION).toBe("0.10.0");

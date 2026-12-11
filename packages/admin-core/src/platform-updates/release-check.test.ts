@@ -279,7 +279,7 @@ describe("predictReleaseRoute (#817)", () => {
     });
   });
 
-  it("#HOP: names the stepping stone from the releases GitHub listed", async () => {
+  it("#1993: names the stepping stone from the releases GitHub listed", async () => {
     const D = (c: string) => `sha256:${c.repeat(64)}`;
     const m = (version: string, over: Partial<ReleaseManifest> = {}): ReleaseManifest => ({
       manifestVersion: 1,

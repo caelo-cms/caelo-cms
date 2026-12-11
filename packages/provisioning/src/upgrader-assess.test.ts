@@ -128,7 +128,7 @@ const ROWS: readonly Row[] = [
     reasonContains: "Caelo's update jobs take over installs from v0.10.50 on",
   },
   {
-    // #HOP — one step only: the release in between is the update job's
+    // #1993 — one step only: the release in between is the update job's
     // (assessUpgradePath); this verdict never names a step the Owner has
     // no button for.
     name: "below directFromVersion, one step",
@@ -502,7 +502,7 @@ describe("assessHandover (#1029: stage 1, only what must hold before the target'
   });
 });
 
-describe("assessHandover — stepping stones (#HOP)", () => {
+describe("assessHandover — stepping stones (#1993)", () => {
   it("an automatic request below the direct floor still moves: the target's job installs the stone", () => {
     const d = assessHandover({
       request: { targetVersion: "0.11.0", trigger: "auto" },
@@ -515,7 +515,7 @@ describe("assessHandover — stepping stones (#HOP)", () => {
   });
 
   it("an older stage 1 reads only minFromVersion, so the target keeps it at the old floor", () => {
-    // What every stage 1 before #HOP runs: the one-step judgement on the
+    // What every stage 1 before #1993 runs: the one-step judgement on the
     // signed manifest. With minFromVersion at the floor it lets the request
     // through to the target's code; with 0.12.25 it was the dead end.
     const oldStageOne = (minFromVersion: string) =>
@@ -536,13 +536,13 @@ describe("assessHandover — stepping stones (#HOP)", () => {
 });
 
 /**
- * #HOP — the whole way to the target, table-driven. The releases mirror the
+ * #1993 — the whole way to the target, table-driven. The releases mirror the
  * real dead end: v0.12.22 installed (contract 32); v0.12.25–0.12.28 apply
  * over anything from 0.10.0 (contract 32); v0.12.29–0.12.32 only over
  * 0.12.25 (contract 33); the target v0.12.33 applies directly over 0.12.25
  * and takes requests from 0.10.0.
  */
-describe("assessUpgradePath — stepping stones (#HOP)", () => {
+describe("assessUpgradePath — stepping stones (#1993)", () => {
   const release = (version: string, over: Partial<ReleaseManifest> = {}): ReleaseManifest => ({
     ...MANIFEST,
     version,

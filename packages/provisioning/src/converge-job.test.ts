@@ -153,11 +153,11 @@ function harness(
     secureDatabase?: SecureDatabaseResult | null;
     /** What a self-grant answers; ok by default. */
     grant?: (role: string) => { ok: true } | { ok: false; error: string };
-    /** #HOP — manifests of other releases than the target, by version. */
+    /** #1993 — manifests of other releases than the target, by version. */
     manifests?: Record<string, ReleaseManifestResult>;
-    /** #HOP — the stable releases the registry lists. */
+    /** #1993 — the stable releases the registry lists. */
     releases?: readonly string[];
-    /** #HOP — how a stone that keeps the configuration ends; ok by default. */
+    /** #1993 — how a stone that keeps the configuration ends; ok by default. */
     stoneOutcome?: ConvergeUpgradeOutcome;
     /** Per call of `upgrade`, in turn; `outcome` for the rest. */
     upgradeOutcomes?: ConvergeUpgradeOutcome[];
@@ -816,12 +816,12 @@ describe("runConvergeJob — nothing to do", () => {
 });
 
 /**
- * #HOP — the v0.12.29 dead end on the converge route: an install on v0.12.22
+ * #1993 — the v0.12.29 dead end on the converge route: an install on v0.12.22
  * (contract 32) asks for v0.12.33 (contract 33), which applies directly only
  * over v0.12.25. The target's installer (stage 2) installs v0.12.28 first,
  * keeping the services' configuration, then v0.12.33 with its converge.
  */
-describe("runConvergeJob — stepping stones (#HOP)", () => {
+describe("runConvergeJob — stepping stones (#1993)", () => {
   const release = (
     version: string,
     over: Partial<ReleaseManifest> = {},

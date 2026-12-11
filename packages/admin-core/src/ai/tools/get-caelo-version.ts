@@ -35,7 +35,7 @@ export function formatCaeloVersion(s: PlatformUpdateStatus): string {
     if (s.ownerAction !== null) {
       lines.push(`Before the Owner updates (from the release): ${s.ownerAction}`);
     }
-    // #HOP — the update's own job installs the stepping stones; the Owner
+    // #1993 — the update's own job installs the stepping stones; the Owner
     // clicks once.
     if (s.updatePath && "via" in s.updatePath && s.updatePath.via.length > 0) {
       lines.push(

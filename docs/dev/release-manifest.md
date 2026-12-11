@@ -54,7 +54,7 @@ install decision; it only lets the Owner approve earlier (below).
 the admin's auto-update scheduler queues, never what the upgrader accepts
 (below, "Withdrawn releases").
 
-`directFromVersion` (#HOP) does change a decision, and stays on version 1
+`directFromVersion` (#1993) does change a decision, and stays on version 1
 all the same, on purpose: every reader that acts on it is the target
 release's own code (the update jobs' stage 2, the self-hosted `agent
 apply`), and every older reader only hands the request to that code
@@ -195,7 +195,7 @@ one, which it can do today. The newest release's manifest must be readable
 for the scheduler to choose an older release at all; if it is not, the
 scheduler decides about the newest release alone.
 
-### Stepping stones (`directFromVersion`, #HOP)
+### Stepping stones (`directFromVersion`, #1993)
 
 A release names two floors:
 

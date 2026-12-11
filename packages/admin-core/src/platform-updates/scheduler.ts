@@ -100,7 +100,7 @@ async function readCandidates(
           installedVersion: status.installedVersion,
           targetVersion: version,
           provider: opts.provider,
-          // #HOP — a release with no way from here (no stepping stone the
+          // #1993 — a release with no way from here (no stepping stone the
           // update job could install) is never queued.
           ...(status.recentReleases
             ? { releases: status.recentReleases.map((r) => r.version) }

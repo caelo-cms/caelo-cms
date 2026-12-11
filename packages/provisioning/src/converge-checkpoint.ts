@@ -15,7 +15,7 @@
  *
  *   - `targetVersion` / `fromVersion`: the update it belongs to. A run for
  *     another target starts fresh; a run for the same target resumes;
- *   - `stepVersion` (#HOP): the stepping stone it was installing on the way,
+ *   - `stepVersion` (#1993): the stepping stone it was installing on the way,
  *     if any. Once install.json names it, it is installed and a resumed
  *     run goes on from there; otherwise the run resumes that step;
  *   - `backup`: the pre-upgrade backup (a new one could hold the
@@ -37,7 +37,7 @@ export const ConvergeCheckpointSchema = InstallJobStatusSchema.extend({
   /** The release this converge installs. */
   targetVersion: z.string().regex(VERSION),
   /**
-   * #HOP — the stepping stone the run is installing on the way to
+   * #1993 — the stepping stone the run is installing on the way to
    * `targetVersion`; absent while it installs the target itself. Optional:
    * a checkpoint written before stepping stones names none.
    */

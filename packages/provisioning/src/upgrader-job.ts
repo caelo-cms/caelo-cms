@@ -51,7 +51,7 @@
  *      automatic run the policy does not allow; hand an infrastructure
  *      change back (the admin routes it to the converge job, #819; Cloud
  *      Shell on installs without one). Below the target's direct floor
- *      (#HOP) the way runs through a stepping stone: the releases the
+ *      (#1993) the way runs through a stepping stone: the releases the
  *      fixed registry lists, each verified (update-path-resolve.ts), and
  *      every step judged like a request of its own;
  *   -- ask IAM whether the job's account holds every permission the rest
@@ -250,7 +250,7 @@ export interface UpgraderJobDeps extends SelfHandoverDeps {
   /** fetchVerifiedReleaseManifest against the fixed registry. */
   readonly fetchManifest: (version: string) => Promise<ReleaseManifestResult>;
   /**
-   * #HOP — the stable releases the fixed registry has manifests for
+   * #1993 — the stable releases the fixed registry has manifests for
    * (`fetchReleaseVersions`), read only when the install is below the
    * target's direct floor; each one used is verified with fetchManifest.
    */
@@ -556,7 +556,7 @@ export async function runUpgraderJob(deps: UpgraderJobDeps): Promise<UpgraderRun
       version: meta.releaseVersion ?? null,
       infraContractVersion: meta.infraContractVersion ?? 0,
     };
-    // #HOP — an install below the target's direct floor: the releases in
+    // #1993 — an install below the target's direct floor: the releases in
     // between, each one verified, for the path the assessment picks.
     const inputs: PathInputs =
       manifest.ok &&

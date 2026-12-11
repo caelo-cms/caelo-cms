@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1196 — Settings → Updates shows the way to the newest release (#HOP).
+-- 1196 — Settings → Updates shows the way to the newest release (#1993).
 --
 -- A release may apply directly only over a newer release than the install
 -- runs (its signed `directFromVersion`). The update job then installs the
@@ -23,4 +23,4 @@ ALTER TABLE release_check_cache
     CHECK (latest_update_path IS NULL OR jsonb_typeof(latest_update_path) = 'object');
 
 COMMENT ON COLUMN release_check_cache.latest_update_path IS
-  '#HOP: the way to latest_version from the release in infra_change_from: {via: [stepping stones]} or {blocked: reason}. NULL = not known. Display only; the update job decides from the signed manifests.';
+  '#1993: the way to latest_version from the release in infra_change_from: {via: [stepping stones]} or {blocked: reason}. NULL = not known. Display only; the update job decides from the signed manifests.';

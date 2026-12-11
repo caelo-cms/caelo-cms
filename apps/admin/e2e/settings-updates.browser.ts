@@ -100,7 +100,7 @@ const FIXTURE_SCRIPT = `
                  last_wait_until = NULL, last_reason = NULL, skipped_version = NULL,
                  skipped_by = NULL, skipped_at = NULL\`;
     } else if (op === "update-path") {
-      // What the release check stores about the way from this release (#HOP).
+      // What the release check stores about the way from this release (#1993).
       const { CAELO_VERSION } = await import("@caelo-cms/shared");
       await tx\`UPDATE release_check_cache
                  SET latest_update_path = (\${process.env.E2E_PATH}::text)::jsonb,
@@ -950,7 +950,7 @@ test("#868 a breaking release says what the Owner does, from its release manifes
   runBunInline(FIXTURE_SCRIPT, { E2E_OP: "reset-install", E2E_EMAIL: REVIEWER_EMAIL });
 });
 
-test("#HOP: an install below the release's direct floor sees the stepping stone before the click", async ({
+test("#1993: an install below the release's direct floor sees the stepping stone before the click", async ({
   page,
 }) => {
   runBunInline(FIXTURE_SCRIPT, { E2E_OP: "reset-install", E2E_EMAIL: REVIEWER_EMAIL });

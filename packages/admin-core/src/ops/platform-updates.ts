@@ -68,7 +68,7 @@ const platformUpdateStatus = z.object({
    */
   ownerAction: z.string().nullable(),
   /**
-   * #HOP — the way from the running release to the newest one: the
+   * #1993 — the way from the running release to the newest one: the
    * stepping stones the update installs first (`via`, empty when it applies
    * directly), or why there is none (`blocked`). null = not known, or no
    * newer release. Display only: the update job decides from the signed

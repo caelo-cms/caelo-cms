@@ -547,7 +547,7 @@ describe("section summaries (#861)", () => {
   });
 });
 
-describe("updatePageState — the way to the newest release (#HOP)", () => {
+describe("updatePageState — the way to the newest release (#1993)", () => {
   const base: UpdatePageInput = {
     canInstall: true,
     canUpgrade: true,

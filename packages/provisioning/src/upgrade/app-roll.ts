@@ -214,7 +214,7 @@ export interface AppRollPlan {
   /**
    * #1772 — what sized the admin's pools and every service's scale-out.
    * Null for a roll that keeps the services' configuration (a stepping
-   * stone, #HOP): it applies no budget.
+   * stone, #1993): it applies no budget.
    */
   readonly budget: AppRollBudget | null;
   /** Notes for the operator (e.g. a memory limit left as is). */
@@ -407,7 +407,7 @@ export async function planAppRoll(
      */
     readonly database?: LiveDatabase;
     /**
-     * #HOP — roll only the images and keep every service's configuration
+     * #1993 — roll only the images and keep every service's configuration
      * (env, secret files, volumes, resources, scale-out) as it is: a
      * stepping stone whose infrastructure contract is the one the services
      * were configured for, so this code's own contract (a newer release's)

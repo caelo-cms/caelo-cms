@@ -17,7 +17,7 @@
  *     (upgrader-assess.ts, `route: "converge"`): no downgrade, nothing
  *     below minFromVersion, no automatic converge unless the policy allows
  *     it. The direct floor is not stage 1's to judge: the target's code
- *     installs a stepping stone where one is needed (#HOP). Then it checks
+ *     installs a stepping stone where one is needed (#1993). Then it checks
  *     its own IAM access (converge-job-preflight.ts) and
  *     stops on anything missing — except a role of the self-grant
  *     allowlist, which it leaves to stage 2.
@@ -26,7 +26,7 @@
  *     the converge logic always comes from the release it installs.
  *
  *   Stage 2 — the job runs the TARGET release's ops image (its own
- *     version is the request's). Below the target's direct floor (#HOP)
+ *     version is the request's). Below the target's direct floor (#1993)
  *     it first installs the stepping stones the signed manifests name
  *     (upgrader-assess.ts `assessUpgradePath`): a stone with the contract
  *     the services run rolls only its images (upgrade/stone-roll.ts), one
@@ -224,18 +224,18 @@ export interface ConvergeJobDeps extends SelfHandoverDeps {
   /**
    * Stage 2: the terminal's upgrade (upgrade/upgrade.ts) to `manifest`, as
    * this account — the target, and a stepping stone with the target's
-   * infrastructure contract (#HOP), whose install is the target's own.
+   * infrastructure contract (#1993), whose install is the target's own.
    */
   readonly upgrade: (input: StepInstallInput) => Promise<ConvergeUpgradeOutcome>;
   /**
-   * #HOP — a stepping stone with the infrastructure contract the services
+   * #1993 — a stepping stone with the infrastructure contract the services
    * were configured for: backup, migrations with its admin image, its
    * images rolled with every service keeping its configuration, the deep
    * health check (rollback on failure), install.json. No converge.
    */
   readonly rollKeepingConfiguration: (input: StepInstallInput) => Promise<ConvergeUpgradeOutcome>;
   /**
-   * #HOP — the stable releases the fixed registry has manifests for, read
+   * #1993 — the stable releases the fixed registry has manifests for, read
    * when the install is below the target's direct floor; each one used is
    * verified with {@link fetchManifest}.
    */
@@ -337,7 +337,7 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
     const mine = checkpoint !== null && checkpoint.targetVersion === request.targetVersion;
     // An interrupted run may already have recorded the new release in
     // install.json; it is judged from the release it started from. A
-    // stepping stone it recorded (#HOP) is installed: the run goes on
+    // stepping stone it recorded (#1993) is installed: the run goes on
     // from there.
     const fromVersion =
       mine && checkpoint.state !== "succeeded"
@@ -352,7 +352,7 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
 
     // Stage 1 hands over to the target's own installer, which judges the
     // whole way (stepping stones included); this release's code only
-    // judges what must hold before that code runs (#HOP).
+    // judges what must hold before that code runs (#1993).
     const stage1 = isStageOne(deps.ownVersion, request.targetVersion);
     const manifestResult = await deps.fetchManifest(request.targetVersion);
     const installed = {
@@ -497,7 +497,7 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
 
   /**
    * Stage 2: this image is the release's own installer. Installs each step
-   * — the stepping stones (#HOP), then the target with converge + roll.
+   * — the stepping stones (#1993), then the target with converge + roll.
    */
   async function convergeHere(
     m: ReleaseManifest,

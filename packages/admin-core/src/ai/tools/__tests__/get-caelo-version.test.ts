@@ -52,7 +52,7 @@ describe("get_caelo_version", () => {
     );
   });
 
-  it("#HOP: says the one update installs the stepping stone itself, or why it cannot", () => {
+  it("#1993: says the one update installs the stepping stone itself, or why it cannot", () => {
     const via = formatCaeloVersion({
       ...base,
       updatePath: { via: ["0.10.43"] },

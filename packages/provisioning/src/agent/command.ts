@@ -546,7 +546,7 @@ export function parseApplyArgs(argv: readonly string[]) {
 }
 
 /**
- * #HOP — why `version` cannot be installed directly over the server's
+ * #1993 — why `version` cannot be installed directly over the server's
  * release, or null when it can (agent/apply.ts `belowDirectFloor`). Reads
  * the signed manifest itself: the agent that started this run may predate
  * the direct floor and passed only the digests.

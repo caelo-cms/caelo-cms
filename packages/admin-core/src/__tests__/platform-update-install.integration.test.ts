@@ -408,7 +408,7 @@ describe("platform_updates.request rules", () => {
   });
 });
 
-describe("the way to the newest release (#HOP)", () => {
+describe("the way to the newest release (#1993)", () => {
   /** The release check's answer about the way, as checked from this release. */
   async function setPath(path: unknown, from: string | null = CAELO_VERSION): Promise<void> {
     await admin(

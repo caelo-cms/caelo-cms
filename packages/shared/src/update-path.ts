@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * The stepping stones on the way to a release (#HOP): which earlier
+ * The stepping stones on the way to a release (#1993): which earlier
  * releases an update installs first when the install is older than the
  * target can be applied to directly (`directFromVersion`, release-manifest.ts).
  *

@@ -2,7 +2,7 @@
 
 /**
  * What {@link assessUpgradePath} needs besides the target's manifest when
- * the install is below the target's direct floor (#HOP): the verified
+ * the install is below the target's direct floor (#1993): the verified
  * manifests of the releases between the install and the target, and the
  * installed release's own.
  *

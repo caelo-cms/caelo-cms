@@ -55,7 +55,7 @@
  * This full assessment then runs in the TARGET's code, so a fix to it reaches
  * the installs that need it.
  *
- * Stepping stones (#HOP). A release may apply directly only over a newer
+ * Stepping stones (#1993). A release may apply directly only over a newer
  * release than its `minFromVersion` (`directFromVersion`). Stage 2 — the
  * TARGET's code — asks {@link assessUpgradePath}, which then installs the
  * newest release that applies to the install first and the target after it,
@@ -259,7 +259,7 @@ function infraChangeStop(
  *     passes: install.json may be stale, and the target's code sorts it out.
  *   - No infrastructure change: the upgrader job cannot install it.
  *   - An automatic request is judged in full, except for the stepping
- *     stone (#HOP): nobody asked for it, so the job does not move unless
+ *     stone (#1993): nobody asked for it, so the job does not move unless
  *     the policy allows the install; a bug here costs an automatic run, and
  *     the Owner's click still gets through. Whether the install needs a
  *     release in between is the target's code's call: it installs that one
@@ -290,7 +290,7 @@ export interface SingleStepOptions {
   /**
    * True (default): the release must apply directly to the install. False:
    * a stage 1 that only hands over to the target's own job, which installs
-   * a stepping stone where one is needed (#HOP); only `minFromVersion`,
+   * a stepping stone where one is needed (#1993); only `minFromVersion`,
    * the floor every job takes requests from, applies then.
    */
   readonly requireDirect?: boolean;
@@ -538,7 +538,7 @@ export function needsSteppingStone(installedVersion: string, manifest: ReleaseMa
 }
 
 /**
- * Decide the whole update a request asks for (#HOP): the target, and the
+ * Decide the whole update a request asks for (#1993): the target, and the
  * stepping stones before it when the install is older than the target
  * applies to directly. The update jobs' stage 2 — always the TARGET's code
  * — asks this, so the rule reaches installs whose admin and stage 1 only

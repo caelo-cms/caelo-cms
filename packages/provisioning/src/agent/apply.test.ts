@@ -190,7 +190,7 @@ describe("endForResult", () => {
   });
 });
 
-describe("applyAgentUpdate — below the release's direct floor (#HOP)", () => {
+describe("applyAgentUpdate — below the release's direct floor (#1993)", () => {
   it("refuses before anything changes, naming the stone's own command on the server", async () => {
     let upgraded = false;
     const { deps, ends, pins } = setup(

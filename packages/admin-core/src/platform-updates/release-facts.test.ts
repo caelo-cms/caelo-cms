@@ -124,7 +124,7 @@ describe("update emails", () => {
   });
 });
 
-describe("readUpdatePath (#HOP)", () => {
+describe("readUpdatePath (#1993)", () => {
   const D = (c: string) => `sha256:${c.repeat(64)}`;
   const withProxy = (over: Partial<ReleaseManifest> & { version: string }) =>
     manifest({

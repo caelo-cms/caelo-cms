@@ -172,7 +172,7 @@ half runs locally:
 bun scripts/upgrader-smoke.ts --candidate 0.11.0 --mode gate --installed 0.10.53
 ```
 
-## Stepping stones (#HOP): a scratch test, not the gate
+## Stepping stones (#1993): a scratch test, not the gate
 
 The smoke install always moves from N-1 to N, so it never installs a
 stepping stone (`docs/dev/release-manifest.md`, "Stepping stones"). A

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * A stepping stone that keeps the services' configuration (#HOP,
+ * A stepping stone that keeps the services' configuration (#1993,
  * @caelo-cms/shared update-path.ts `keep-config`), as the converge job
  * installs it on the way to a release that needs a newer one than the
  * install runs:

@@ -33,7 +33,7 @@ export interface AgentApplyDeps {
   /** Re-pin the agent's service to this release (agent/systemd.ts). */
   readonly selfUpdate: () => Promise<{ ok: true } | { ok: false; error: string }>;
   /**
-   * #HOP — why this release cannot be installed directly over the server's
+   * #1993 — why this release cannot be installed directly over the server's
    * release (it is below the release's `directFromVersion`), or null. The
    * agent that started this run may be older than stepping stones and
    * judged only `minFromVersion`, so this release's own code checks it.
@@ -146,7 +146,7 @@ export async function applyAgentUpdate(deps: AgentApplyDeps): Promise<{ exitCode
 }
 
 /**
- * #HOP — the refusal for a self-hosted server below the target's direct
+ * #1993 — the refusal for a self-hosted server below the target's direct
  * floor. Self-hosted installs no stepping stone by itself (the target's
  * CLI renders the target's Compose file, which no contract number ties to
  * the stone's), so it names the one step on the server that does: the

@@ -323,7 +323,7 @@ export function gcpConvergeDeps(
     return result;
   };
 
-  // #HOP — a stepping stone that keeps the services' configuration
+  // #1993 — a stepping stone that keeps the services' configuration
   // (upgrade/stone-roll.ts): the same prologue, no converge.
   const rollKeepingConfiguration: ConvergeJobDeps["rollKeepingConfiguration"] = async ({
     manifest: m,
@@ -388,7 +388,7 @@ export function gcpConvergeDeps(
     projectId,
     region,
     rollKeepingConfiguration,
-    // #HOP — the fixed registry's tag list; each release it names is
+    // #1993 — the fixed registry's tag list; each release it names is
     // verified through fetchManifest before the job uses it.
     listReleases: () => fetchReleaseVersions({ fetch: (url, init) => fetch(url, init) }),
     iam: gcloudIamTester(run, http),

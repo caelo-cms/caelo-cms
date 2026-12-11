@@ -363,7 +363,7 @@ export const platformUpdatesRequestOp = defineOperation({
         `This install already runs ${CAELO_VERSION}; ${input.targetVersion} is not newer.`,
       );
     }
-    // #HOP — the stepping stones the release check found for this release,
+    // #1993 — the stepping stones the release check found for this release,
     // as the page showed them; the job decides them again from the signed
     // manifests. A release with no way from here is not requested: the
     // reason names the step that exists instead.

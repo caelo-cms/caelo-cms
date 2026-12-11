@@ -301,7 +301,7 @@ function setup(
     pointError?: string;
     startError?: string;
     executionState?: "running" | "ended" | "unreadable";
-    /** #HOP — the stable releases the registry lists; empty by default. */
+    /** #1993 — the stable releases the registry lists; empty by default. */
     releases?: readonly string[] | "down";
   } = {},
 ) {
@@ -1669,12 +1669,12 @@ describe("runUpgraderJob — a run that died (#1029)", () => {
 });
 
 /**
- * #HOP — the v0.12.29 dead end: an install on v0.12.22 asks for v0.12.33,
+ * #1993 — the v0.12.29 dead end: an install on v0.12.22 asks for v0.12.33,
  * which applies directly only over v0.12.25. The target's upgrader installs
  * v0.12.28 first (keeping the services' configuration: same contract as
  * v0.12.22's) and then v0.12.33, in one run.
  */
-describe("runUpgraderJob — stepping stones (#HOP)", () => {
+describe("runUpgraderJob — stepping stones (#1993)", () => {
   const release = (
     version: string,
     digests: { admin: string; gateway: string; proxy: string },

@@ -646,7 +646,7 @@ that applies to the install first (a stepping stone), then the release,
 in one run, each with its own backup, migrations, health check and
 rollback. Settings → Updates names the stone before the click ("installs
 v0.12.28 first, then v0.12.33"). Details, and when a stone cannot be
-installed that way: [`docs/dev/release-manifest.md`](docs/dev/release-manifest.md#stepping-stones-directfromversion-hop).
+installed that way: [`docs/dev/release-manifest.md`](docs/dev/release-manifest.md#stepping-stones-directfromversion-1993).
 
 `minFromVersion` comes from `RELEASE_MIN_FROM_VERSION`: the oldest
 installed release whose update job takes a request at all. **Never raise
