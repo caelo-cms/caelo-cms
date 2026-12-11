@@ -33,9 +33,9 @@
 # version, a candidate's rc- marker, main-<sha7>), cosign signs the digest
 # (retrying a Sigstore outage for about 10 minutes, scripts/with-backoff.sh),
 # the image is verified and mirrored, and only then do the moving tags
-# (`latest`, `<major>.<minor>`, `main`) point at the signed digest. A
-# moving tag never points at an unsigned image (RELEASING.md, "A release
-# that failed after the cut").
+# (`latest`, `<major>.<minor>`, `main`) point at the signed digest, never
+# back at an older release. A moving tag never points at an unsigned image
+# (RELEASING.md, "A release that failed after the cut").
 #
 # Also runs build-only on every pull_request against main + every
 # merge_group speculative run (issue #54) — catches Dockerfile
@@ -692,6 +692,51 @@ jobs:
       # (`docker buildx imagetools create` may assemble a new index with a
       # new, unsigned digest.) AR first, GHCR last.
       # ──────────────────────────────────────────────────────────────
+      - name: Keep the moving tags from going backwards
+        # A re-run of an older release, or a repair dispatch on an older
+        # v* tag, must not take `:latest` or `:<major>.<minor>` back to it
+        # (the rule release.yml keeps for release-latest). `latest` moves
+        # only for the newest stable release tag, `X.Y` only for the newest
+        # stable tag of its line; `main` always moves. A failed read of the
+        # tags stops here, so it can never let an older release take them.
+        id: forward
+        if: github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch'
+        env:
+          MOVING_TAGS: ${{ steps.moving.outputs.tags }}
+        run: |
+          set -euo pipefail
+          V="${GITHUB_REF_NAME#v}"
+          releases=""
+          kept=""
+          for ref in $(echo "${MOVING_TAGS}" | tr ',' ' '); do
+            tag="${ref##*:}"
+            if [ "${tag}" = latest ] || [[ "${tag}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+              if [ -z "${releases}" ]; then
+                if ! listing="$(git ls-remote --tags --refs origin 'refs/tags/v*')"; then
+                  echo "::error::could not list the release tags; no moving tag was moved."
+                  exit 1
+                fi
+                releases="$(sed -n 's#^.*refs/tags/v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$#\1#p' <<<"${listing}")"
+                if ! grep -qxF "${V}" <<<"${releases}"; then
+                  echo "::error::v${V} is not among the stable release tags; no moving tag was moved."
+                  exit 1
+                fi
+              fi
+              if [ "${tag}" = latest ]; then
+                line="${releases}"
+              else
+                line="$(grep "^${tag//./\\.}\." <<<"${releases}")"
+              fi
+              newest="$(sort -V <<<"${line}" | tail -n 1)"
+              if [ "${newest}" != "${V}" ]; then
+                echo "::notice:::${tag} stays on v${newest}, newer than v${V}."
+                continue
+              fi
+            fi
+            kept="${kept} ${ref}"
+          done
+          echo "tags=${kept# }" >> "${GITHUB_OUTPUT}"
+
       - name: Point the moving AR tags at the signed image
         if: (github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') && vars.GCP_PUBLIC_REGISTRY_WIF_PROVIDER != ''
         env:
@@ -700,7 +745,7 @@ jobs:
           AR_PROJECT: ${{ vars.GCP_PUBLIC_REGISTRY_PROJECT || 'caelo-website' }}
           AR_REPO: ${{ vars.GCP_PUBLIC_REGISTRY_REPO || 'caelo-cms-images' }}
           SERVICE: ${{ matrix.service }}
-          MOVING_TAGS: ${{ steps.moving.outputs.tags }}
+          MOVING_TAGS: ${{ steps.forward.outputs.tags }}
         run: |
           set -euo pipefail
           AR_BASE="${AR_REGION}-docker.pkg.dev/${AR_PROJECT}/${AR_REPO}/${SERVICE}"
@@ -721,7 +766,7 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.service }}
-          MOVING_TAGS: ${{ steps.moving.outputs.tags }}
+          MOVING_TAGS: ${{ steps.forward.outputs.tags }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail

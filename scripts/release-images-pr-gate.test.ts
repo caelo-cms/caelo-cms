@@ -86,6 +86,7 @@ const GATED_STEP_NAMES = [
   "Authenticate to GCP via Workload Identity Federation",
   "Configure docker for GCP AR push",
   "Mirror image (+ signatures) to GCP public AR",
+  "Keep the moving tags from going backwards",
   "Point the moving AR tags at the signed image",
   "Point the moving GHCR tags at the signed image",
 ] as const;
@@ -343,6 +344,7 @@ const GHCR_STEP_NAMES = [
   "Install oras (registry copy + tags)",
   "Sign image with cosign (keyless / OIDC)",
   "Verify the signed image (sanity check)",
+  "Keep the moving tags from going backwards",
   "Point the moving GHCR tags at the signed image",
 ] as const;
 

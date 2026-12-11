@@ -22,6 +22,9 @@
  *   T3 The image is signed once, by digest.
  *   T4 bug-intake-image.yml moves `:main` the same way, after the signature
  *      and the SBOM attestation verified.
+ *   T5 `:latest` and `:X.Y` never go backwards: a re-run or repair of an
+ *      older release tag leaves them on the newer release (as release.yml
+ *      does for release-latest), and a failed read of the tags moves nothing.
  */
 
 import { afterAll, describe, expect, it } from "bun:test";
@@ -238,16 +241,19 @@ describe("release-images.yml — moving tags only on a signed digest", () => {
   });
 
   it("T2: only the last steps read the moving tags, after both signature checks", () => {
-    const readers = steps
-      .map((s, i) => ({
-        name: s.name,
-        i,
-        reads: JSON.stringify(s).includes("steps.moving.outputs"),
-      }))
-      .filter((s) => s.reads);
+    const readersOf = (output: string) =>
+      steps
+        .map((s, i) => ({ name: s.name, i, reads: JSON.stringify(s).includes(output) }))
+        .filter((s) => s.reads);
+    const readers = [...readersOf("steps.moving.outputs"), ...readersOf("steps.forward.outputs")];
     expect(readers.map((r) => r.name)).toEqual([
+      "Keep the moving tags from going backwards",
       "Point the moving AR tags at the signed image",
       "Point the moving GHCR tags at the signed image",
+    ]);
+    // The tag moves read the filtered list, never the raw one.
+    expect(readersOf("steps.moving.outputs").map((r) => r.name)).toEqual([
+      "Keep the moving tags from going backwards",
     ]);
     const lastCheck = Math.max(
       indexOf("Sign image with cosign (keyless / OIDC)"),
@@ -323,6 +329,82 @@ describe("release-images.yml — moving tags only on a signed digest", () => {
     const wrong = moveGhcr("ghcr.io/caelo-cms/admin:latest", "sha256:other");
     expect(wrong.status).toBe(1);
     expect(wrong.out).toContain("::error::ghcr.io/caelo-cms/admin:latest resolves to sha256:other");
+  });
+
+  /**
+   * Runs the never-backwards step's own script for a run on `ref`, with a
+   * fake `git` whose `ls-remote` lists `tags` (or fails when `tags` is
+   * null). Returns the tags it lets move and its log.
+   */
+  const forward = (ref: string, moving: string, tags: string[] | null) => {
+    const dir = mkdtempSync(join(scratch, "forward-"));
+    const output = join(dir, "output");
+    writeFileSync(output, "");
+    const listing = (tags ?? []).map((t) => `0123abcd\trefs/tags/${t}`).join("\n");
+    writeFileSync(join(dir, "listing"), listing ? `${listing}\n` : "");
+    const git = binDir("git-bin", {
+      git: [
+        '[ "$1 $2 $3" = "ls-remote --tags --refs" ] || { echo "unexpected git $*" >&2; exit 9; }',
+        '[ -n "$GIT_FAILS" ] && { echo "fatal: unable to access" >&2; exit 128; }',
+        'cat "$LISTING"',
+      ].join("\n"),
+    });
+    const r = Bun.spawnSync(
+      ["bash", "-c", step("Keep the moving tags from going backwards").run ?? ""],
+      {
+        env: {
+          PATH: `${git}:${process.env.PATH ?? ""}`,
+          GITHUB_REF_NAME: ref,
+          GITHUB_OUTPUT: output,
+          MOVING_TAGS: moving,
+          LISTING: join(dir, "listing"),
+          GIT_FAILS: tags === null ? "1" : "",
+        },
+      },
+    );
+    const kept = readFileSync(output, "utf8").match(/^tags=(.*)$/m)?.[1];
+    return { status: r.exitCode, out: `${r.stdout.toString()}${r.stderr.toString()}`, kept };
+  };
+  const IMG = "ghcr.io/caelo-cms/admin";
+  const STABLE = `${IMG}:0.12\n${IMG}:latest`;
+  const RELEASES = ["v0.11.9", "v0.11.10", "v0.12.9", "v0.12.10", "v0.12.11-rc.1", "v0.12.30"];
+
+  it("T5: the newest stable release moves :0.12 and :latest (version order, not text order)", () => {
+    // v0.12.30 > v0.12.10 > v0.12.9; the newer rc of 0.12.11 does not count.
+    const r = forward("v0.12.30", STABLE, RELEASES);
+    expect(r.status).toBe(0);
+    expect(r.kept).toBe(`${IMG}:0.12 ${IMG}:latest`);
+  });
+
+  it("T5: a re-run or repair of an older release moves neither", () => {
+    const r = forward("v0.12.10", STABLE, RELEASES);
+    expect(r.status).toBe(0);
+    expect(r.kept).toBe("");
+    expect(r.out).toContain("::notice:::latest stays on v0.12.30, newer than v0.12.10.");
+    expect(r.out).toContain("::notice:::0.12 stays on v0.12.30, newer than v0.12.10.");
+  });
+
+  it("T5: a patch of an older line moves its X.Y, not :latest", () => {
+    const r = forward("v0.11.10", `${IMG}:0.11\n${IMG}:latest`, RELEASES);
+    expect(r.status).toBe(0);
+    expect(r.kept).toBe(`${IMG}:0.11`);
+  });
+
+  it("T5: :main and a pre-release need no tag listing", () => {
+    // A null listing makes the fake git fail: neither run may ask it.
+    expect(forward("main", `${IMG}:main`, null)).toMatchObject({ status: 0, kept: `${IMG}:main` });
+    expect(forward("v0.12.31-rc.1", "", null)).toMatchObject({ status: 0, kept: "" });
+  });
+
+  it("T5: a failed read of the tags, or a run on an unknown tag, moves nothing", () => {
+    const failed = forward("v0.12.30", STABLE, null);
+    expect(failed.status).toBe(1);
+    expect(failed.kept).toBeUndefined();
+    expect(failed.out).toContain("could not list the release tags; no moving tag was moved.");
+    const unknown = forward("v0.12.31", STABLE, RELEASES);
+    expect(unknown.status).toBe(1);
+    expect(unknown.kept).toBeUndefined();
+    expect(unknown.out).toContain("v0.12.31 is not among the stable release tags");
   });
 
   it("T3: signs once, by digest", () => {

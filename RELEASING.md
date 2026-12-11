@@ -127,7 +127,9 @@ error); when it still fails, check [status.sigstore.dev](https://status.sigstore
 and cut the next patch once Sigstore is healthy. The moving tags
 (`:latest`, `:X.Y`) are set only on a signed digest, at the end of each
 image job, so after a failed signing they still point at the last good
-release.
+release. They never go backwards either: a re-run or a repair dispatch on
+an older release tag leaves them on the newer release (`:latest` follows
+the newest stable `v*` tag, `:X.Y` the newest stable tag of its line).
 
 **Local flow (still works):**
 
