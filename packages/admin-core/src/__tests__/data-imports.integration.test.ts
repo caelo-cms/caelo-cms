@@ -262,9 +262,16 @@ async function stamp(runId: string): Promise<void> {
 }
 
 /** What Publish live of the Stage `runId` would refuse (release.ts `importsUnbuiltIn`). */
-async function unbuilt(runId: string): Promise<{ id: string; undo: boolean }[]> {
+async function unbuilt(runId: string): Promise<{ id: string; undo: boolean; heldBy: string }[]> {
   const rows = await adapter.withAdminTransaction(SYSTEM, (tx) => importsUnbuiltIn(tx, runId));
-  return rows.map((r) => ({ id: r.id, undo: r.undo }));
+  return rows.map((r) => ({ id: r.id, undo: r.undo, heldBy: r.heldBy }));
+}
+
+/** The run ended at `at`. */
+async function setFinished(runId: string, at: string): Promise<void> {
+  await admin(
+    (tx) => tx`UPDATE deploy_runs SET finished_at = ${at}::timestamptz WHERE id = ${runId}::uuid`,
+  );
 }
 
 async function setStatus(runId: string, status: "failed" | "succeeded"): Promise<void> {
@@ -530,7 +537,7 @@ describe("importing comments from a file", () => {
     expect(await unbuilt(r2)).toEqual([]);
     expect(await unbuilt(r3)).toEqual([]);
     await setStatus(r2, "failed");
-    expect(await unbuilt(r3)).toEqual([{ id: importId, undo: true }]);
+    expect(await unbuilt(r3)).toEqual([{ id: importId, undo: true, heldBy: "failed-stage" }]);
     // r2 started after r1: r1 shows the import and built it.
     expect(await unbuilt(r1)).toEqual([]);
     await setStatus(r2, "succeeded");
@@ -610,6 +617,49 @@ describe("a chat's import", () => {
 });
 
 describe("review findings", () => {
+  it("review of #1992 — a Stage that holds the stamp counts as built for another only when it ended first, whichever started first", async () => {
+    const report = await importOk({
+      kind: "comments",
+      rows: [
+        {
+          sourceKey: "ro:1",
+          page: `/${P}-page`,
+          authorName: "Rae",
+          content: "Reverse order",
+          submittedAt: "2019-05-04T10:00:00Z",
+        },
+      ],
+      sourceLabel: "reverse order",
+    });
+    const id = report.importId ?? "";
+    const mine = async (runId: string) => (await unbuilt(runId)).filter((r) => r.id === id);
+    // S1 starts and stamps the import. S2 starts later but takes the
+    // staging-publication lease first, plans without the import and ends;
+    // S1 ends after it. Before, Publish live of S2 (the latest Stage to
+    // start) went through because S1 started first, and shipped the page
+    // without the comment.
+    const s1 = await run("2027-01-01T10:00:00Z");
+    await stamp(s1);
+    const s2 = await run("2027-01-01T10:01:00Z");
+    await setFinished(s2, "2027-01-01T10:05:00Z");
+    await setFinished(s1, "2027-01-01T10:09:00Z");
+    expect(await mine(s2)).toEqual([{ id, undo: false, heldBy: "later-stage" }]);
+    // S1 ended first: S2 planned on its record.
+    await setFinished(s1, "2027-01-01T10:04:00Z");
+    expect(await mine(s2)).toEqual([]);
+    // A Stage that took the stamp over after S3 started and ended before S3
+    // planned built the pages S3 keeps: before, S3 was refused.
+    const s3 = await run("2027-01-01T11:00:00Z");
+    const taker = await run("2027-01-01T11:01:00Z");
+    await admin(
+      (tx) => tx`UPDATE data_imports SET staged_run_id = ${taker}::uuid WHERE id = ${id}::uuid`,
+    );
+    await setFinished(taker, "2027-01-01T11:03:00Z");
+    await setFinished(s3, "2027-01-01T11:08:00Z");
+    expect(await mine(s3)).toEqual([]);
+    await undoDataImport(deps(), CALLER, id);
+  });
+
   it("review of #1972 — a Stage of another staging target leaves the stamp to the Stage that built the import, and Publish live of that target's next Stage is not refused", async () => {
     const report = await importOk({
       kind: "comments",

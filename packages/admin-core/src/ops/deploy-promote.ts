@@ -248,8 +248,8 @@ function refused(message: string): Result<never, QueryError> {
 
 /**
  * Review of #1972 — why Publish live refuses a staged build that shows data
- * imports it did not build (data-imports/release.ts `importsUnbuiltIn`),
- * with the next step.
+ * imports it did not build (data-imports/release.ts `importsUnbuiltIn`):
+ * which Stage or build holds them instead, and the next step.
  */
 function describeUnbuiltImports(unbuilt: readonly UnbuiltImport[]): string {
   const named = unbuilt
@@ -258,7 +258,17 @@ function describeUnbuiltImports(unbuilt: readonly UnbuiltImport[]): string {
     .join("; ");
   const more = unbuilt.length > 3 ? `; and ${unbuilt.length - 3} more` : "";
   const what = unbuilt.length === 1 ? "a data import" : `${unbuilt.length} data imports`;
-  return `Nothing was published: the staged build counts ${what} as staged but did not build the pages that show ${unbuilt.length === 1 ? "it" : "them"} (${named}${more}). The Stage that was to build them failed, or was still running when this build started. Stage again once no other Stage is running; that Stage builds those pages. Then Publish live.`;
+  const held = new Set(unbuilt.map((i) => i.heldBy));
+  const why = [
+    held.has("failed-stage") ? "the Stage that was to build them failed" : null,
+    held.has("later-stage")
+      ? "another Stage builds them, which was still running or ended after this build"
+      : null,
+    held.has("production-build")
+      ? "a production build put them live before this update, and no Stage built them since"
+      : null,
+  ].filter((w): w is string => w !== null);
+  return `Nothing was published: the staged build counts ${what} as staged but did not build the pages that show ${unbuilt.length === 1 ? "it" : "them"} (${named}${more}): ${why.join("; ")}. Stage again once no other Stage is running; that Stage builds those pages. Then Publish live.`;
 }
 
 /** A Publish live that broke: the hosting, the publisher or the recording failed. */

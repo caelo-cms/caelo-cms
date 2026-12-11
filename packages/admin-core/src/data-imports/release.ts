@@ -163,39 +163,41 @@ export interface UnbuiltImport {
   readonly sourceLabel: string;
   /** True: the undo is not built (the build may still show the rows). */
   readonly undo: boolean;
+  /**
+   * Who holds the stamp instead: a Stage that failed, a Stage that is still
+   * running or ended after this build, or a production build that stamped
+   * it before production builds stopped stamping.
+   */
+  readonly heldBy: "failed-stage" | "later-stage" | "production-build";
 }
 
 /**
  * Review of #1972 — the imports, and undos, the staged build of `runId`
  * shows by the rule above although no Stage it keeps pages from planned
- * their pages. A stamp counts as built when a succeeded Stage that started
- * at or before this build holds it (the build itself included): the base
- * build and the ones before it. Otherwise the stamp is held by a Stage that
- * failed, is still running, or took it over after this build started, or
- * by a production build from before production builds stopped stamping.
- * With several staging targets, a Stage of another one counts as well: the
- * stamp names one Stage, not one per target (see {@link stampImportsForRun}).
+ * their pages.
  *
- * A succeeded Stage that started earlier counts as one this build keeps
- * pages from because Stages plan in turn: each takes the staging-publication
- * lease before it reads the record it plans from and holds it until its run
- * is recorded (`deploy.acquire_staging_publication`), so a Stage that began
- * while an earlier one ran plans after that one ended, on its record. Only
- * when the later Stage takes the lease first does it plan without the
- * earlier one's import (both started within moments); the earlier Stage
- * then ends last, and the Stage after it carries the import.
+ * A stamp counts as built when its holder is this build, or a Stage that
+ * succeeded and ended no later than this build did. Stages plan in turn: a
+ * Stage takes the staging-publication lease before it reads the record it
+ * plans from and gives it back in the transaction that records its end
+ * (`deploy.acquire_staging_publication`, `deploy.finish_trigger`). So a
+ * Stage that ended before this one ended had ended before this one planned,
+ * and this one kept its pages. Which Stage started first says nothing: one
+ * that started later can take the lease first (review of #1992), and a
+ * Stage that took a stamp over after this build started may still have
+ * ended before it planned. With several staging targets, a Stage of
+ * another one counts as well: the stamp names one Stage, not one per target
+ * (see {@link stampImportsForRun}).
  *
- * It happens when the Stage holding a stamp fails while this one runs:
- * this one started while the stamp was still that Stage's, so it planned
- * none of the import's pages, and only the Stage after it takes the stamp
- * over ({@link stampImportsForRun}). Publish live of this build would ship
- * those pages without the import (or still with an undone one) while the
- * live state reads the import as live (or undone); when an Owner's
- * production build had shown the import, live would lose it. So Publish
- * live refuses the build until a Stage built them (`deploy.start_promote`).
- * A Stage that built every page carries them anyway and is refused all
- * the same; the next Stage takes the stamp over and builds only the
- * import's pages.
+ * Otherwise this build planned none of the import's pages: Publish live of
+ * it would ship them without the import (or still with an undone one)
+ * while the live state reads the import as live (or undone), and when an
+ * Owner's production build had shown the import, live would lose it. So
+ * Publish live refuses the build until a Stage built them
+ * (`deploy.start_promote`). A Stage that built every page carries them
+ * anyway and is refused all the same; the next Stage builds only the
+ * import's pages: it takes over a failed Stage's or a production build's
+ * stamp, and plans on the record of a Stage that ended after this one.
  */
 export async function importsUnbuiltIn(
   tx: TransactionRunner,
@@ -203,23 +205,43 @@ export async function importsUnbuiltIn(
 ): Promise<UnbuiltImport[]> {
   const builtBy = (run: SQL): SQL => sql`EXISTS (
     SELECT 1 FROM deploy_runs h JOIN deploy_targets ht ON ht.id = h.target_id
-    WHERE h.id = ${run} AND ht.env = 'staging'
-      AND h.status = 'succeeded' AND h.started_at <= x.started_at)`;
+    WHERE h.id = ${run}
+      AND (h.id = x.id OR (ht.env = 'staging' AND h.status = 'succeeded'
+                            AND h.finished_at <= x.finished_at)))`;
+  const heldBy = (run: SQL): SQL => sql`(
+    SELECT CASE WHEN h.status = 'failed' THEN 'failed-stage'
+                WHEN ht.env <> 'staging' THEN 'production-build'
+                ELSE 'later-stage' END
+    FROM deploy_runs h JOIN deploy_targets ht ON ht.id = h.target_id WHERE h.id = ${run})`;
   const rows = (await tx.execute(sql`
-    WITH x AS (SELECT started_at FROM deploy_runs WHERE id = ${runId}::uuid)
-    SELECT di.id::text AS id, di.kind, di.source_label, false AS undo
+    WITH x AS (SELECT id, started_at, finished_at FROM deploy_runs WHERE id = ${runId}::uuid)
+    SELECT di.id::text AS id, di.kind, di.source_label, false AS undo,
+           ${heldBy(sql`di.staged_run_id`)} AS held_by
     FROM data_imports di CROSS JOIN x
     WHERE di.release = 'stage' AND di.staged_since <= x.started_at
       AND (di.undo_staged_since IS NULL OR di.undo_staged_since > x.started_at)
       AND NOT ${builtBy(sql`di.staged_run_id`)}
     UNION ALL
-    SELECT di.id::text, di.kind, di.source_label, true
+    SELECT di.id::text, di.kind, di.source_label, true,
+           ${heldBy(sql`di.undo_staged_run_id`)}
     FROM data_imports di CROSS JOIN x
     WHERE di.release = 'stage' AND di.undo_staged_since <= x.started_at
       AND NOT ${builtBy(sql`di.undo_staged_run_id`)}
     ORDER BY id
-  `)) as unknown as { id: string; kind: string; source_label: string; undo: boolean }[];
-  return rows.map((r) => ({ id: r.id, kind: r.kind, sourceLabel: r.source_label, undo: r.undo }));
+  `)) as unknown as {
+    id: string;
+    kind: string;
+    source_label: string;
+    undo: boolean;
+    held_by: UnbuiltImport["heldBy"];
+  }[];
+  return rows.map((r) => ({
+    id: r.id,
+    kind: r.kind,
+    sourceLabel: r.source_label,
+    undo: r.undo,
+    heldBy: r.held_by,
+  }));
 }
 
 /**
