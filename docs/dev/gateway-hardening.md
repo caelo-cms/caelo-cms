@@ -14,7 +14,7 @@ Every public service is provisioned on every install at zero minimum instances, 
 |---|---|---|
 | live gateway | no active plugin serves an operation to visitors (`publicOperations`) | `/healthz`, `/api/_caelo/health` (the upgrade's check) |
 | staging gateway | no staging host is set (`published_staging_site.staging_host` is NULL) | `/healthz` |
-| MCP-Auth-Proxy | remote MCP is unavailable on the provider or not set up ([public-admin-boundary.md](./public-admin-boundary.md)) | its health check |
+| MCP-Auth-Proxy | remote MCP is unavailable on the provider or not set up ([public-admin-boundary.md](./public-admin-boundary.md)) | its health check, and the staging host's old route (a redirect to the staging site, [staging-gateway-provisioning.md](./staging-gateway-provisioning.md)) |
 
 The gateways know it from published state they hold in memory while the published-state LISTEN holds (below): after the admin's publish notification the next request reads the registry or the staging row once (behind the in-memory limiter), and every request after it is answered from memory. A read that failed, or that a newer notification overtook, decides nothing: the request takes the full pipeline (plugin-host `servesVisitorOperations`, api-gateway `featureOff`). So the Owner activating a visitor-facing plugin turns the live gateway on with no redeploy. On request-billed CPU that notification waits until the gateway has CPU again, and an off gateway never asks the database because of visitor traffic, so the admin also pings it after the publish (below). Creating and removing the services from Settings → Updates (E14 b) comes later.
 

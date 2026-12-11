@@ -37,6 +37,33 @@
  *   twins in cms_public and cms_public_staging. That is the most a
  *   release can ask of a connection, in the shape production holds it.
  *
+ * #1971 — three things decide the reading besides the schema, and each is
+ * fixed here, so the test reads the same in every shard order:
+ *
+ * - **Planner statistics.** Planning a statement reads the statistics of
+ *   the columns it filters on, and the connection keeps each in its catalog
+ *   cache. So the measured schemas get the statistics of a site: a site
+ *   shaped like a real one is seeded ({@link seedSite}) and every measured
+ *   table is analyzed ({@link analyzeMeasuredSchemas}), after the
+ *   statistics earlier files left are deleted. The per-file reset
+ *   truncates tables but keeps `pg_statistic`, and a truncated table counts
+ *   as never analyzed: to estimate its rows the planner then reads the
+ *   statistics of EVERY column, which no production table with statistics
+ *   makes it do. That state measured 44.2 MB in PR CI.
+ * - **Rows.** An UPDATE of one row fires the row-level triggers and their
+ *   foreign-key checks only where the table has a row; the seeded site
+ *   gives the tables a real site fills their rows.
+ * - **The catalog cache's newest block.** CacheMemoryContext grows in
+ *   blocks that double up to 8 MB, and the cache of this test sits near
+ *   8 MB. Once it passes the 8 MB of its first blocks the next block adds
+ *   8 MB to the context's total, of which the cache uses what it grew by;
+ *   the operating system backs a page only once it is written. So the
+ *   budget's number, `held`, counts that context by what it uses, and
+ *   every other context by its total ({@link heldAfter}); `allocated`, the
+ *   plain sum, is printed beside it. 0.4 MB more statistics moved the sum
+ *   by 8 MB, `held` by 0.4 MB, and the process (its anonymous memory, as
+ *   the kernel counts it) by 2 MB.
+ *
  * The prepared statements a pooled connection adds on top are not a
  * property of the schema; the doc has their measurement, and
  * pool-guard.integration.test.ts pins the driver's cap on them.
@@ -62,7 +89,7 @@ import ratingsPlugin from "@caelo-cms/plugin-ratings";
 import seoPlugin from "@caelo-cms/plugin-seo";
 import siteAssistantPlugin from "@caelo-cms/plugin-site-assistant";
 import siteSearchPlugin from "@caelo-cms/plugin-site-search";
-import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
+import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import {
   BACKEND_MEMORY_MB,
   installNamesFromEnv,
@@ -72,6 +99,8 @@ import { SQL } from "bun";
 import { lockPluginRow } from "../locks.js";
 import { stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
+import { seedRichPagesTo, seedRichSite } from "./fixtures/rich-site.js";
+import { addNestedContent, seedHistoryShape } from "./rows-read/history-shape.js";
 
 const env = process.env;
 const missing = ["POSTGRES_USER", "POSTGRES_PORT", "ADMIN_DATABASE_URL"].filter((n) => !env[n]);
@@ -114,6 +143,22 @@ const SHIPPED = [
 /** A plugin's schema, in every database (the loader's naming). */
 const PLUGIN_SCHEMAS = SHIPPED.map((p) => `plugin_${p.slug.replace(/-/g, "_")}`);
 
+/**
+ * Pages of the seeded site. ANALYZE samples up to 30,000 rows of a table
+ * and keeps up to 100 common values and 100 histogram bounds per column:
+ * at 200 pages, each placing about 45 content instances, the content
+ * tables are past both, as a real site's are.
+ */
+const SEED_PAGES = 200;
+
+/**
+ * The seeded site's edit history, as a share of searchVIU's per page
+ * (rows-read/history-shape.ts): about 1,400 snapshot headers with their
+ * content, page, layout, module, list and plugin row states, closed and
+ * pending, so the snapshot tables and their triggers have rows too.
+ */
+const SEED_HISTORY_FACTOR = 0.05;
+
 type Tx = Parameters<Parameters<SQL["begin"]>[0]>[0];
 
 const MB = 1024 * 1024;
@@ -121,21 +166,35 @@ const MB = 1024 * 1024;
 /** Rolls back whatever `work` did: these tests only measure. */
 class Rollback extends Error {}
 
+/** One memory context name's share of a backend, for a failure's report. */
+interface ContextShare {
+  readonly name: string;
+  readonly contexts: number;
+  readonly mb: number;
+}
+
+/** What a backend holds, in MB (see the header, "The catalog cache's newest block"). */
+interface Held<T> {
+  /** The budget's number: every context's total, CacheMemoryContext by what it uses. */
+  readonly mb: number;
+  /** The plain sum of every context's total. */
+  readonly allocatedMb: number;
+  /** The largest context names, for a failure's report. */
+  readonly largest: readonly ContextShare[];
+  readonly result: T;
+}
+
 /**
  * What a backend holds once it has done `work` and its transaction is
- * over: the sum of its memory contexts, in MB. That is what a pooled
- * connection keeps between requests; what a transaction needs while it
- * runs is gone by then.
+ * over. That is what a pooled connection keeps between requests; what a
+ * transaction needs while it runs is gone by then.
  *
  * A connection of its own per measurement, because what a backend holds
  * only grows: a shared one would add up the tests before it. `work` runs as
  * the service role it sets and is rolled back, which also puts the
  * connection back to the superuser the view needs.
  */
-async function heldAfter<T>(
-  database: string,
-  work: (tx: Tx) => Promise<T>,
-): Promise<{ readonly mb: number; readonly result: T }> {
+async function heldAfter<T>(database: string, work: (tx: Tx) => Promise<T>): Promise<Held<T>> {
   const sql = new SQL(superuserUrl(database), { max: 1 });
   try {
     let result: T | undefined;
@@ -148,16 +207,39 @@ async function heldAfter<T>(
       .catch((e: unknown) => {
         if (!(e instanceof Rollback)) throw e;
       });
-    const [row] = (await sql.unsafe(
-      "SELECT sum(total_bytes)::bigint AS bytes FROM pg_backend_memory_contexts",
-    )) as { bytes: string | number }[];
-    return { mb: Number(row?.bytes ?? 0) / MB, result: result as T };
+    const [sums] = (await sql.unsafe(`
+      SELECT sum(total_bytes)::bigint AS allocated,
+             sum(CASE WHEN name = 'CacheMemoryContext' THEN used_bytes ELSE total_bytes END)::bigint AS held
+        FROM pg_backend_memory_contexts`)) as { allocated: string; held: string }[];
+    const largest = (await sql.unsafe(`
+      SELECT name, count(*)::int AS contexts, sum(total_bytes)::bigint AS bytes
+        FROM pg_backend_memory_contexts GROUP BY name ORDER BY 3 DESC LIMIT 8`)) as {
+      name: string;
+      contexts: number;
+      bytes: string;
+    }[];
+    return {
+      mb: Number(sums?.held ?? 0) / MB,
+      allocatedMb: Number(sums?.allocated ?? 0) / MB,
+      largest: largest.map((c) => ({
+        name: c.name,
+        contexts: c.contexts,
+        mb: Number(c.bytes) / MB,
+      })),
+      result: result as T,
+    };
   } finally {
     await sql.end();
   }
 }
 
 const schemaList = (schemas: readonly string[]) => schemas.map((s) => `'${s}'`).join(", ");
+
+/** The ordinary tables of `schemas` in the connection's database. */
+const TABLES_OF = (schemas: readonly string[]) => `
+  SELECT c.oid, c.oid::regclass::text AS rel
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE c.relkind = 'r' AND n.nspname IN (${schemaList(schemas)})`;
 
 /**
  * As `role`, plan and run a read of every table of `schemas` the role may
@@ -231,21 +313,29 @@ const IF_RAISED: Record<keyof typeof BACKEND_MEMORY_MB, string> = {
 
 /**
  * The assertion. A measurement over its constant fails with what the
- * schema grew to, which constant that is, and what raising it costs: the
- * decision behind it is about the default database tier, and belongs to
- * the maintainer (docs/dev/connection-budget.md, "What schema growth costs
- * the default tier").
+ * schema grew to, which constant that is, what raising it costs, and the
+ * backend's largest memory contexts (so the failure says which cache grew,
+ * #1971): the decision behind it is about the default database tier, and
+ * belongs to the maintainer (docs/dev/connection-budget.md, "What schema
+ * growth costs the default tier").
  */
 function expectWithin(
-  measuredMb: number,
+  held: Held<unknown>,
   constant: keyof typeof BACKEND_MEMORY_MB,
   what: string,
 ): void {
-  const measured = Number(measuredMb.toFixed(2));
+  const measured = Number(held.mb.toFixed(2));
   const budgetMb = BACKEND_MEMORY_MB[constant];
+  const contexts = held.largest
+    .map((c) => `${c.name} ${c.mb.toFixed(2)} MB (${c.contexts})`)
+    .join(", ");
+  console.info(
+    `[backend-memory] ${what}: ${measured} MB held (${held.allocatedMb.toFixed(2)} MB allocated), BACKEND_MEMORY_MB.${constant} = ${budgetMb}`,
+  );
   if (measured > budgetMb) {
     throw new Error(
       `${what}: a connection now holds ${measured} MB, more than the ${budgetMb} MB the connection budget counts for it (BACKEND_MEMORY_MB.${constant} in packages/shared/src/pool-budget-memory.ts). ` +
+        `Largest memory contexts: ${contexts}; ${held.allocatedMb.toFixed(2)} MB allocated in all. ` +
         "A migration or a shipped plugin added tables or triggers; each table with its triggers costs a pooled cms_admin connection about 0.16 MB. " +
         `${IF_RAISED[constant]} ` +
         'So this is a decision about the default database tier for the maintainer, not a constant to raise in passing: docs/dev/connection-budget.md, "What schema growth costs the default tier". ' +
@@ -253,6 +343,19 @@ function expectWithin(
     );
   }
   expect(measured).toBeLessThanOrEqual(budgetMb);
+}
+
+/** One transaction as `system` in `database`, as the superuser. */
+async function asSystem<T>(database: string, fn: (tx: SQL) => Promise<T>): Promise<T> {
+  const sql = new SQL(superuserUrl(database), { max: 1 });
+  try {
+    return (await sql.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      return fn(tx as unknown as SQL);
+    })) as T;
+  } finally {
+    await sql.end();
+  }
 }
 
 /**
@@ -263,18 +366,12 @@ function expectWithin(
 async function dropPluginSchemas(): Promise<void> {
   const { admin, public: live, publicStaging } = names.databases;
   for (const database of [admin, live, publicStaging]) {
-    const sql = new SQL(superuserUrl(database), { max: 1 });
-    try {
-      await sql.begin(async (tx) => {
-        await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
-        for (const schema of PLUGIN_SCHEMAS) {
-          await tx.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-          await tx.unsafe(`DELETE FROM plugin_schema_provisions WHERE schema_name = '${schema}'`);
-        }
-      });
-    } finally {
-      await sql.end();
-    }
+    await asSystem(database, async (tx) => {
+      for (const schema of PLUGIN_SCHEMAS) {
+        await tx.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+        await tx.unsafe(`DELETE FROM plugin_schema_provisions WHERE schema_name = '${schema}'`);
+      }
+    });
   }
 }
 
@@ -310,6 +407,134 @@ async function provisionShippedPlugins(): Promise<void> {
   }
 }
 
+/**
+ * A site shaped like a real one, in bulk SQL: the rich fixture's modules,
+ * chrome, shared menu and {@link SEED_PAGES} pages of real-sized content
+ * (fixtures/rich-site.ts), searchVIU's sections that nest eight cards each
+ * and a share of its edit history (rows-read/history-shape.ts) on chats of
+ * the shared draft and an experiment. The journal records every row it
+ * writes, as it records a real site's. The next file's reset truncates all
+ * of it; the template it builds on is seed data.
+ */
+async function seedSite(): Promise<void> {
+  const adapter = new DatabaseAdapter({
+    adminDatabaseUrl: ADMIN_URL,
+    publicDatabaseUrl: PUBLIC_URL,
+  });
+  const registry = new OperationRegistry();
+  registerAdminOps(registry);
+  const sys = {
+    actorId: SYSTEM_ACTOR_ID,
+    actorKind: "system",
+    requestId: "backend-memory",
+  } as const;
+  const chat = async (input: Record<string, unknown>): Promise<string> => {
+    const r = await execute(registry, adapter, sys, "chat.create_session", input);
+    if (!r.ok) throw new Error(`chat.create_session: ${JSON.stringify(r.error)}`);
+    return (r.value as { chatSessionId: string }).chatSessionId;
+  };
+  try {
+    const draftChats = [
+      await chat({ title: "backend-memory 1" }),
+      await chat({ title: "backend-memory 2" }),
+    ];
+    await chat({ title: "backend-memory experiment", isolation: "experiment" });
+    await asSystem(names.databases.admin, async (tx) => {
+      await tx.unsafe("SET LOCAL statement_timeout = 0");
+      const [template] = (await tx`
+        SELECT t.id::text AS id FROM templates t
+          JOIN template_blocks b ON b.template_id = t.id AND b.name = 'content'
+         WHERE t.deleted_at IS NULL AND t.chat_branch_id IS NULL
+         ORDER BY t.slug LIMIT 1`) as { id: string }[];
+      if (!template)
+        throw new Error("no seeded template with a `content` block to build the site on");
+      const site = await seedRichSite(tx, template.id);
+      await seedRichPagesTo(tx, site, SEED_PAGES);
+      const section = site.moduleIds.get("cards");
+      const card = site.moduleIds.get("card");
+      if (!section || !card) throw new Error("the rich fixture has no `cards` or `card` module");
+      await addNestedContent(tx, { sectionModuleId: section, cardModuleId: card });
+      const branches = (await tx`
+        SELECT branch_kind, chat_branch_id::text AS branch FROM chat_sessions
+         WHERE title LIKE 'backend-memory %' ORDER BY created_at`) as {
+        branch_kind: string;
+        branch: string;
+      }[];
+      // The plugin row states belong to a table of an active plugin.
+      const [pluginTable] = (await tx`
+        SELECT p.id::text AS "pluginId", n.nspname AS schema, c.relname AS table
+          FROM plugins p
+          JOIN pg_namespace n ON n.nspname = 'plugin_' || replace(p.slug, '-', '_')
+          JOIN pg_class c ON c.relnamespace = n.oid AND c.relkind = 'r'
+         WHERE p.slug = 'comments' ORDER BY c.relname LIMIT 1`) as {
+        pluginId: string;
+        schema: string;
+        table: string;
+      }[];
+      if (!pluginTable) throw new Error("the comments plugin has no table to give history to");
+      const draft = branches.find((b) => b.branch_kind === "draft")?.branch;
+      const isolated = branches.find((b) => b.branch_kind === "experiment")?.branch;
+      if (!draft || !isolated)
+        throw new Error("the seeded chats have no draft or experiment branch");
+      await seedHistoryShape({
+        tx,
+        pages: SEED_PAGES,
+        factor: SEED_HISTORY_FACTOR,
+        generation: "backend-memory",
+        pending: true,
+        actorId: SYSTEM_ACTOR_ID,
+        chats: draftChats,
+        draftBranchId: draft,
+        isolatedBranchId: isolated,
+        pluginTables: [{ ...pluginTable, rows: 2_000, share: 100 }],
+      });
+    });
+  } finally {
+    await adapter.close();
+  }
+}
+
+/**
+ * Replace whatever statistics the measured schemas have with those of their
+ * rows now: delete them in every database, then analyze every measured
+ * table. Each table is then analyzed, as a production table with
+ * statistics is, and nothing an earlier file left is measured.
+ */
+async function analyzeMeasuredSchemas(): Promise<void> {
+  const { admin, public: live, publicStaging } = names.databases;
+  for (const database of [admin, live, publicStaging]) {
+    await clearStatistics(database);
+    const sql = new SQL(superuserUrl(database), { max: 1 });
+    try {
+      const tables = (await sql.unsafe(TABLES_OF(WITH_PLUGINS))) as { rel: string }[];
+      for (const t of tables) await sql.unsafe(`ANALYZE ${t.rel}`);
+    } finally {
+      await sql.end();
+    }
+  }
+}
+
+/** Delete the measured schemas' statistics in `database`. */
+async function clearStatistics(database: string): Promise<void> {
+  await asSystem(database, async (tx) => {
+    await tx.unsafe(
+      `DELETE FROM pg_statistic WHERE starelid IN (SELECT oid FROM (${TABLES_OF(WITH_PLUGINS)}) t)`,
+    );
+  });
+}
+
+/** How many column statistics the measured schemas have in cms_admin. */
+async function columnStatistics(): Promise<number> {
+  const rows = await asSystem(
+    names.databases.admin,
+    (tx) =>
+      tx.unsafe(
+        `SELECT count(*)::int AS n FROM pg_statistic WHERE starelid IN (SELECT oid FROM (${TABLES_OF(WITH_PLUGINS)}) t)`,
+      ) as Promise<{ n: number }[]>,
+  );
+  return rows[0]?.n ?? 0;
+}
+
 const CORE = ["public"] as const;
 const WITH_PLUGINS = ["public", ...PLUGIN_SCHEMAS] as const;
 
@@ -317,10 +542,15 @@ describe("#1772 — what a connection holds stays within the connection budget's
   beforeAll(async () => {
     await dropPluginSchemas();
     await provisionShippedPlugins();
+    await seedSite();
+    await analyzeMeasuredSchemas();
   }, 300_000);
 
   afterAll(async () => {
     await dropPluginSchemas();
+    // Like the plugin schemas, this file's statistics must not outlive it.
+    const { admin, public: live, publicStaging } = names.databases;
+    for (const database of [admin, live, publicStaging]) await clearStatistics(database);
   }, 120_000);
 
   it("runs on a PostgreSQL major the budget's constants were measured on", async () => {
@@ -342,27 +572,33 @@ describe("#1772 — what a connection holds stays within the connection budget's
     }
   });
 
+  it("measures a site's statistics, not an empty schema's", async () => {
+    // The lower bound is no measurement of production: the seeded site
+    // must have left statistics on the tables a site fills.
+    expect(await columnStatistics()).toBeGreaterThan(300);
+  });
+
   it("a connection that ran nothing: idle", async () => {
-    const { mb } = await heldAfter(names.databases.admin, async (tx) => {
+    const held = await heldAfter(names.databases.admin, async (tx) => {
       await tx.unsafe(`SET ROLE ${names.roles.admin}`);
     });
-    expectWithin(mb, "idle", "a connection that ran nothing");
+    expectWithin(held, "idle", "a connection that ran nothing");
   });
 
   it("a cms_admin connection that read every core table once: schemaWork", async () => {
-    const { mb, result: tables } = await heldAfter(names.databases.admin, (tx) =>
+    const held = await heldAfter(names.databases.admin, (tx) =>
       readEveryTable(tx, names.roles.admin, CORE),
     );
     // 228 tables at migration 1125.
-    expect(tables).toBeGreaterThan(200);
-    expectWithin(mb, "schemaWork", `read every core table (${tables})`);
+    expect(held.result).toBeGreaterThan(200);
+    expectWithin(held, "schemaWork", `read every core table (${held.result})`);
   });
 
   it("… and every shipped plugin's tables: still schemaWork", async () => {
-    const { mb, result: tables } = await heldAfter(names.databases.admin, (tx) =>
+    const held = await heldAfter(names.databases.admin, (tx) =>
       readEveryTable(tx, names.roles.admin, WITH_PLUGINS),
     );
-    expectWithin(mb, "schemaWork", `read every core and plugin table (${tables})`);
+    expectWithin(held, "schemaWork", `read every core and plugin table (${held.result})`);
   });
 
   it("a cms_admin connection that read every table and fired every trigger leaves room in adminPool", async () => {
@@ -370,33 +606,33 @@ describe("#1772 — what a connection holds stays within the connection budget's
     // prepared statements to this. The schema's share alone must stay
     // below it, or no pooled connection can be at the estimate. With every
     // shipped plugin's tables this is the largest schema a release has.
-    const { mb, result } = await heldAfter(names.databases.admin, async (tx) => {
+    const held = await heldAfter(names.databases.admin, async (tx) => {
       const tables = await readEveryTable(tx, names.roles.admin, WITH_PLUGINS);
       const triggers = await fireEveryTrigger(tx, names.roles.admin, WITH_PLUGINS);
       return { tables, triggers };
     });
     // 335 triggers on the core schema at migration 1125.
-    expect(result.triggers).toBeGreaterThan(333);
+    expect(held.result.triggers).toBeGreaterThan(333);
     expectWithin(
-      mb,
+      held,
       "adminPool",
-      `read ${result.tables} tables and fired ${result.triggers} triggers, core and every shipped plugin`,
+      `read ${held.result.tables} tables and fired ${held.result.triggers} triggers, core and every shipped plugin`,
     );
   });
 
   it("a gateway's connection on cms_public, every shipped plugin's tables included: small", async () => {
-    const { mb, result: tables } = await heldAfter(names.databases.public, (tx) =>
+    const held = await heldAfter(names.databases.public, (tx) =>
       readEveryTable(tx, names.roles.public, WITH_PLUGINS),
     );
-    expect(tables).toBeGreaterThan(10);
-    expectWithin(mb, "small", `the gateway's login read every table it may (${tables})`);
+    expect(held.result).toBeGreaterThan(10);
+    expectWithin(held, "small", `the gateway's login read every table it may (${held.result})`);
   });
 
   it("the admin's connection on cms_public, every shipped plugin's tables included: small", async () => {
-    const { mb, result: tables } = await heldAfter(names.databases.public, (tx) =>
+    const held = await heldAfter(names.databases.public, (tx) =>
       readEveryTable(tx, names.roles.admin, WITH_PLUGINS),
     );
-    expectWithin(mb, "small", `the admin read every table of cms_public (${tables})`);
+    expectWithin(held, "small", `the admin read every table of cms_public (${held.result})`);
   });
 
   it("the staging gateway's and the admin's connections on cms_public_staging: small", async () => {
@@ -405,7 +641,7 @@ describe("#1772 — what a connection holds stays within the connection budget's
     );
     expect(gateway.result).toBeGreaterThan(10);
     expectWithin(
-      gateway.mb,
+      gateway,
       "small",
       `the staging gateway's login read every table it may (${gateway.result})`,
     );
@@ -413,7 +649,7 @@ describe("#1772 — what a connection holds stays within the connection budget's
       readEveryTable(tx, names.roles.admin, WITH_PLUGINS),
     );
     expectWithin(
-      admin.mb,
+      admin,
       "small",
       `the admin read every table of cms_public_staging (${admin.result})`,
     );

@@ -22,7 +22,10 @@ type SQL = SQLType;
 interface PoolOptions {
   readonly max?: number;
   /** Omitted only for the LISTEN connection, which must never idle out. */
-  readonly idleTimeout?: number /** The LISTEN connection only: tells its subscribers the stream had a gap (#1267). */;
+  readonly idleTimeout?: number;
+  /** Seconds a pooled connection lives ({@link POOL_MAX_LIFETIME_SECONDS}); never set on the LISTEN connection. */
+  readonly maxLifetime?: number;
+  /** The LISTEN connection only: tells its subscribers the stream had a gap (#1267). */
   readonly onclose?: (cause: Error | null) => void;
   readonly tls?: DatabaseTlsOptions;
   /** Run-time parameters Bun sends in the connection's startup message ({@link CONNECTION_SETTINGS}). */
@@ -164,6 +167,11 @@ export interface AdapterConfig {
    */
   readonly poolIdleTimeoutSeconds?: number;
   /**
+   * Overrides {@link POOL_MAX_LIFETIME_SECONDS}. Only for the tests that
+   * prove a pooled connection is replaced once its lifetime is over.
+   */
+  readonly poolMaxLifetimeSeconds?: number;
+  /**
    * Overrides {@link POOL_ACQUIRE_TIMEOUT_MS}. Only for the tests that prove
    * an exhausted pool answers in time instead of queueing forever.
    */
@@ -248,9 +256,35 @@ export interface TransactionOptions {
  * save memory only while nothing runs — when a request-billed instance has
  * no CPU to run the timer anyway. What bounds the memory is the pool's
  * size, which the connection budget sets (shared pool-budget.ts,
- * docs/dev/connection-budget.md).
+ * docs/dev/connection-budget.md), and the connections' lifetime
+ * ({@link POOL_MAX_LIFETIME_SECONDS}).
  */
 export const POOL_IDLE_TIMEOUT_SECONDS = 300;
+
+/**
+ * #1971 — the longest a pooled connection lives, in seconds. Bun.SQL
+ * replaces a connection whose lifetime is over between two uses: a
+ * transaction or a reservation running at that moment finishes on it
+ * first (pool-guard.integration.test.ts pins this), and the next checkout
+ * opens a new connection.
+ *
+ * What a connection holds grows with everything it has run, and the pool
+ * hands every connection every kind of work in turn: the catalog entries
+ * of each table it read, a compiled copy with its plans of each trigger it
+ * fired, and up to 1,024 prepared statements (about 65 MB in all). On a
+ * seeded site of 362 pages, one admin's four pooled connections held 31 to
+ * 34 MB after eight minutes of editor loads, previews, agent turns, ticks
+ * and Stages, and kept growing; with this lifetime, at most 23 MB after any
+ * flow of the same run, with the same statements and buffers
+ * (docs/dev/connection-budget.md, "What a pooled connection holds at
+ * work").
+ *
+ * The price is a cold connection once per lifetime per connection while
+ * the instance works: connecting and reading the catalog again, the price
+ * {@link POOL_IDLE_TIMEOUT_SECONDS} already charges after every pause. The
+ * LISTEN connection has no lifetime: it must not drop its subscriptions.
+ */
+export const POOL_MAX_LIFETIME_SECONDS = 300;
 
 /**
  * Issue #1852 — planner settings every pooled connection of an adapter
@@ -356,6 +390,35 @@ export function resolvePoolMax(explicit?: number): number | undefined {
   const raw = process.env[DB_POOL_MAX_ENV];
   if (raw === undefined || raw === "") return undefined;
   return validatePoolMax(Number(raw), DB_POOL_MAX_ENV);
+}
+
+/**
+ * #1971 — the env that overrides {@link POOL_MAX_LIFETIME_SECONDS}, in
+ * seconds; 0 lets a pooled connection live as long as the process. No
+ * provisioned service sets it: only the per-flow budget's admin does
+ * (ci.yml `flow-budget`), which measures each flow on warm connections. A
+ * lifetime ends at a time, not at a flow, and a fresh connection plans a
+ * statement for its parameters on its first five runs, so the same code
+ * measured some flows a tenth higher or lower depending on where the five
+ * minutes ended (docs/dev/scale-gate.md, "Determinism").
+ */
+export const DB_POOL_MAX_LIFETIME_ENV = "CAELO_DB_POOL_MAX_LIFETIME_SECONDS";
+
+/**
+ * The lifetime of the adapter's pooled connections in seconds: `explicit`
+ * > {@link DB_POOL_MAX_LIFETIME_ENV} > {@link POOL_MAX_LIFETIME_SECONDS}.
+ * A present but malformed value throws, as the pool caps do.
+ */
+export function resolvePoolMaxLifetime(explicit?: number): number {
+  const raw = explicit ?? process.env[DB_POOL_MAX_LIFETIME_ENV];
+  if (raw === undefined || raw === "") return POOL_MAX_LIFETIME_SECONDS;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(
+      `${explicit === undefined ? DB_POOL_MAX_LIFETIME_ENV : "poolMaxLifetimeSeconds option"} must be a whole number of seconds, 0 for no lifetime (got ${JSON.stringify(raw)})`,
+    );
+  }
+  return value;
 }
 
 /**
@@ -537,6 +600,7 @@ export class DatabaseAdapter {
     const poolMax = resolvePoolMax(config.poolMax);
     const publicPoolMax = resolvePublicPoolMax(config.publicPoolMax, config.poolMax);
     const idleTimeout = config.poolIdleTimeoutSeconds ?? POOL_IDLE_TIMEOUT_SECONDS;
+    const maxLifetime = resolvePoolMaxLifetime(config.poolMaxLifetimeSeconds);
     this.#tls = config.tls ?? null;
     const tls = this.#tls ? { tls: this.#tls } : {};
     const connection = { ...CONNECTION_SETTINGS };
@@ -544,8 +608,8 @@ export class DatabaseAdapter {
       new SQL(
         url,
         max === undefined
-          ? { idleTimeout, connection, ...tls }
-          : { max, idleTimeout, connection, ...tls },
+          ? { idleTimeout, maxLifetime, connection, ...tls }
+          : { max, idleTimeout, maxLifetime, connection, ...tls },
       );
     this.#adminRaw =
       config.adminDatabaseUrl === null ? null : open(config.adminDatabaseUrl, poolMax);

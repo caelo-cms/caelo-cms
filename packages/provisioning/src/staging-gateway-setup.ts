@@ -34,7 +34,12 @@
  */
 
 import { createHash } from "node:crypto";
-import { DEFAULT_STAGING_GATEWAY_MAX_INSTANCES, isIpLiteral } from "@caelo-cms/shared";
+import {
+  DEFAULT_STAGING_GATEWAY_MAX_INSTANCES,
+  formatStagingOldRoute,
+  isIpLiteral,
+  STAGING_OLD_ROUTE_ENV,
+} from "@caelo-cms/shared";
 import { gcloud as defaultGcloud, isGcloudNotFound } from "./gcloud.js";
 import { type GcloudRunner, realSleep, runWithRetry, type Sleep } from "./gcloud-retry.js";
 import {
@@ -485,7 +490,8 @@ export type StagingEdgeResult =
       readonly dnsRecords: StagingDnsRecord[];
       /**
        * #1455 — the host's DNS still points at its Cloud Run domain mapping,
-       * so the mapping stayed: see {@link settleStagingDomainMapping}.
+       * so the mapping stayed, and the service it leads to sends the host's
+       * requests to the staging site: see {@link settleStagingDomainMapping}.
        */
       readonly domainMappingKept: boolean;
     }
@@ -717,11 +723,9 @@ async function ensureFirebaseStagingSite(
 
   // 4. The old route: the Cloud Run domain mapping (#650) to the service
   // that is now the MCP-Auth-Proxy.
-  const mapping = await settleStagingDomainMapping(t, hostActive, run);
+  const mapping = await settleStagingDomainMapping(t, hostActive, `https://${site}.web.app`, run);
   if (!mapping.ok) return fail(mapping.error);
-  if (mapping.outcome === "deleted") {
-    done.push(`deleted the Cloud Run domain mapping of ${t.stagingHost}`);
-  }
+  done.push(...mapping.done);
 
   return { ok: true, done, dnsRecords, domainMappingKept: mapping.outcome === "kept" };
 }
@@ -733,22 +737,32 @@ async function ensureFirebaseStagingSite(
  * While the host is still a CNAME to `ghs.googlehosted.com` the mapping holds
  * its certificate, and Hosting can issue none, so deleting it turns the host
  * into a TLS error (0.11.17 on searchviu-website). The mapping leads to the
- * MCP-Auth-Proxy, which forwards nothing (#1331) and answers its fixed 404,
- * so keeping it opens no way around the staging gate. It cannot be pointed at
- * the staging gateway instead: Cloud Run refuses a second mapping of a host
- * in the same region even with `--force-override`, delete + create drops the
- * certificate, and create needs a verified owner of the domain, which the
- * converge job's account is not (all tried on caelo-p0-tmp-1104, 2026-11-05).
- * The next converge after the DNS change deletes it.
+ * MCP-Auth-Proxy. It cannot be pointed at the staging gateway instead: Cloud
+ * Run refuses a second mapping of a host in the same region even with
+ * `--force-override`, delete + create drops the certificate, and create
+ * needs a verified owner of the domain, which the converge job's account is
+ * not (all tried on caelo-p0-tmp-1104, 2026-11-05). So while it stays, the
+ * proxy is told where the staging site is now ({@link STAGING_OLD_ROUTE_ENV})
+ * and sends the host's requests there with a redirect: the address keeps
+ * serving the staging site, behind its gate, instead of the proxy's 404
+ * (caelo-cms.com answered that for a month). The proxy still forwards
+ * nothing (#1331). The first converge after Hosting serves the host takes
+ * the redirect off and deletes the mapping, in that order: the old route
+ * goes only once the new one answers.
  *
  * Needs the gcloud `beta` component; without it the mapping is reported as
  * unknown rather than guessed away.
+ *
+ * @param stagingSiteOrigin the staging site's own address (`https://<site>.web.app`)
  */
 async function settleStagingDomainMapping(
   t: StagingGatewayTarget,
   hostActive: boolean,
+  stagingSiteOrigin: string,
   run: GcloudRunner,
-): Promise<{ ok: true; outcome: "none" | "kept" | "deleted" } | { ok: false; error: string }> {
+): Promise<
+  { ok: true; outcome: "none" | "kept" | "deleted"; done: string[] } | { ok: false; error: string }
+> {
   const scope = [`--domain=${t.stagingHost}`, `--region=${t.region}`, `--project=${t.projectId}`];
   const described = await run([
     "beta",
@@ -756,24 +770,88 @@ async function settleStagingDomainMapping(
     "domain-mappings",
     "describe",
     ...scope,
-    "--format=value(metadata.name)",
+    "--format=value(spec.routeName)",
   ]);
   if (!described.ok) {
     if (isGcloudNotFound(described.stderr)) {
-      return { ok: true, outcome: "none" };
+      return { ok: true, outcome: "none", done: [] };
     }
     return {
       ok: false,
       error: `read the Cloud Run domain mapping of ${t.stagingHost}: ${described.stderr.trim()}`,
     };
   }
-  if (!hostActive) return { ok: true, outcome: "kept" };
+  const routeService = described.stdout.trim();
+  if (!routeService) {
+    return {
+      ok: false,
+      error: `the Cloud Run domain mapping of ${t.stagingHost} names no service`,
+    };
+  }
+  const route = formatStagingOldRoute({
+    host: t.stagingHost.toLowerCase(),
+    origin: stagingSiteOrigin,
+  });
+  const redirect = await setOldRouteEnv(t, routeService, hostActive ? null : route, run);
+  if (!redirect.ok) return redirect;
+  if (!hostActive) {
+    return {
+      ok: true,
+      outcome: "kept",
+      done: redirect.changed
+        ? [
+            `the old route of ${t.stagingHost} (${routeService}) now sends its visitors to ${stagingSiteOrigin} until its DNS moves`,
+          ]
+        : [],
+    };
+  }
   const deleted = await run(["beta", "run", "domain-mappings", "delete", ...scope, "--quiet"]);
   return deleted.ok
-    ? { ok: true, outcome: "deleted" }
+    ? {
+        ok: true,
+        outcome: "deleted",
+        done: [`deleted the Cloud Run domain mapping of ${t.stagingHost}`],
+      }
     : {
         ok: false,
         error: `delete the Cloud Run domain mapping of ${t.stagingHost}: ${deleted.stderr.trim()}`,
+      };
+}
+
+/**
+ * Set {@link STAGING_OLD_ROUTE_ENV} on the service the old mapping leads to,
+ * or remove it (`value` null). Only when the live value differs: an update
+ * that changes nothing makes no new revision.
+ */
+async function setOldRouteEnv(
+  t: StagingGatewayTarget,
+  service: string,
+  value: string | null,
+  run: GcloudRunner,
+): Promise<{ ok: true; changed: boolean } | { ok: false; error: string }> {
+  const scope = [`--region=${t.region}`, `--project=${t.projectId}`];
+  const described = await run(["run", "services", "describe", service, ...scope, "--format=json"]);
+  if (!described.ok) {
+    return { ok: false, error: `describe ${service}: ${described.stderr.trim()}` };
+  }
+  let live: string | null;
+  try {
+    const v = liveContainerEnv(described.stdout).get(STAGING_OLD_ROUTE_ENV);
+    live = v?.kind === "value" ? v.value : null;
+  } catch {
+    return { ok: false, error: `describe ${service}: output is not JSON` };
+  }
+  if (live === value) return { ok: true, changed: false };
+  const flag =
+    value === null
+      ? `--remove-env-vars=${STAGING_OLD_ROUTE_ENV}`
+      : `--update-env-vars=${STAGING_OLD_ROUTE_ENV}=${value}`;
+  const updated = await run(["run", "services", "update", service, ...scope, flag, "--quiet"]);
+  return updated.ok
+    ? { ok: true, changed: true }
+    : {
+        ok: false,
+        error: `${value === null ? "take the staging redirect off" : "send the staging host's old route to the staging site on"} ${service}: ${updated.stderr.trim()}`,
       };
 }
 

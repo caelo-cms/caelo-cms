@@ -70,6 +70,7 @@ import {
 } from "./job-handover.js";
 import { provisionerServiceAccountEmail } from "./provisioner-identity.js";
 import type { ReleaseManifest, ReleaseManifestResult } from "./release-manifest.js";
+import { OPS_INSTALL_PREFIX, opsBucketName } from "./state-backend.js";
 import { StateLockHeldError } from "./state-store.js";
 import type { UpgradeCheckpoint } from "./upgrade/upgrade.js";
 import { assessUpgradeRequest } from "./upgrader-assess.js";
@@ -112,9 +113,25 @@ export type ConvergeUpgradeOutcome =
       readonly ok: false;
       /** Traffic went back to the revisions that served before. */
       readonly rolledBack: boolean;
-      /** The new release serves but install.json could not record it (#860). */
-      readonly unrecorded: boolean;
+      /**
+       * Why install.json could not record the release that serves (#860), or
+       * null. install.json is the only record the job keeps: its Pulumi stack
+       * work dir dies with its container (converge-job-gcp.ts).
+       */
+      readonly unrecorded: string | null;
     };
+
+/**
+ * The request's reason when `version` serves and passed its checks but
+ * install.json could not record it (`why`, one line). It names the file and
+ * the account that could not write it. Starting the same release again is
+ * no step: the admin serves it, so Settings → Updates offers no install of
+ * it; the next update records the release that serves, once that account
+ * can write the file again (as the upgrader job's twin message says).
+ */
+function unrecordedReason(version: string, projectId: string, why: string): string {
+  return `Caelo ${version} serves and passed its checks, but install.json (gs://${opsBucketName(projectId)}/${OPS_INSTALL_PREFIX}/install.json) could not be updated (${why}), so it still names the previous release. The next update records it by itself once the converge job's account (${provisionerServiceAccountEmail(projectId)}) can write that file again; check its access to the bucket.`;
+}
 
 /**
  * How long stage 2 waits for IAM to confirm the roles it granted itself:
@@ -501,11 +518,11 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
       return finish({ status: "succeeded", reason: null, codes: [], pauseAutoUpdates: false });
     }
     save({ state: "failed", phase: outcome.rolledBack ? "rolled back" : "stopped" });
-    if (outcome.unrecorded) {
+    if (outcome.unrecorded !== null) {
       return stopWith(
         "failed",
         ["record"],
-        `Caelo ${m.version} serves and passed its checks, but the install's records (install.json) could not be updated, so they still name the previous release. Start the update again from Settings → Updates; it records them.`,
+        unrecordedReason(m.version, deps.projectId, outcome.unrecorded),
       );
     }
     if (outcome.rolledBack) {
