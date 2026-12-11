@@ -6,9 +6,25 @@
  *
  *   draft    the import is written; editors see it, no environment does.
  *   merged   the Stage that ships its chat has merged it (or, without a
- *            chat, the next build takes it); the next build stamps it.
- *   staged   a build stamped it: environments whose release pointer names
- *            that run or a later one show it.
+ *            chat, the next Stage takes it); the next Stage stamps it.
+ *   staged   a Stage stamped it: environments whose release pointer names a
+ *            run that started at or after the stamp show it.
+ *
+ * Two columns per stamp, which mean different things once a stamp is taken
+ * over ({@link stampImportsForRun}):
+ *
+ *   staged_since   when the import began to show: the start of the Stage
+ *                  that first stamped it. It never moves while the stamp
+ *                  stays, so an environment that showed the import still
+ *                  does after a takeover.
+ *   staged_run_id  the Stage that builds the import's pages: the one that
+ *                  stamped it, or a later one that took the stamp over (it
+ *                  started after `staged_since`). A Stage plans an import's
+ *                  pages by this column only (`stampedImportKeys`).
+ *
+ * The undo's `undo_staged_since` / `undo_staged_run_id` work the same way.
+ * Migration 0950's header still describes the run as "that run's start";
+ * that holds only until a takeover.
  *
  * An environment shows an import while `staged_since <= start of the run
  * its pointer names` and the undo, if any, is not stamped at or before that
@@ -21,24 +37,37 @@ import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import { type SQL, sql } from "drizzle-orm";
 
 /**
- * Deploy hook (deploy.start_trigger, both environments): stamp every import
- * the build carries with the run. That is every merged import, and every
+ * Stage hook (deploy.start_trigger of a staging target): stamp every import
+ * the Stage ships with its run. That is every merged import, and every
  * import made outside a chat, not stamped yet; and likewise their undos.
  * Runs in the transaction that creates the run, so the build reads exactly
  * the imports stamped here.
  *
- * Review of #1972 — a Stage also takes over every stamp a failed run kept
- * ({@link unstampImportsOfFailedRun}: an environment shows the import by
- * it). A Stage plans an import's pages only by the stamps of its own runs
- * (`stampedImportKeys`), and nothing re-stamps a stamped import, so
- * without this no Stage that does not continue the failed run would build
- * them: staging, and with its Publish live production, would keep files
- * without the import while the import reads as live. The stamp keeps its
- * time (`staged_since`), so every environment that showed the import still
- * does. Once this Stage succeeds the stamp names a run that did, and no
- * later Stage plans the pages again; if it fails too, the next Stage takes
- * the stamp over in turn. Only a Stage: an Owner's production build shows
- * the import anyway and leaves staging's files as they are.
+ * Only a Stage stamps. An Owner's production build publishes what is staged
+ * (#553, quality/production-gate.ts), and an import is draft state until the
+ * Stage that ships it stamps it (CLAUDE.md §2): the build shows every import
+ * a Stage that started before it stamped, and leaves the rest for the next
+ * Stage. Before, it stamped them too: an import no Stage had staged went
+ * live, and the stamp named a production run, which no Stage plans from. A
+ * Stage that started while that build ran neither stamped the import nor
+ * planned its pages (their live record had not moved yet), and its Publish
+ * live took the import off live again.
+ *
+ * Review of #1972 — a Stage also takes over every stamp no run of its
+ * target holds alive: one a failed run kept ({@link
+ * unstampImportsOfFailedRun}: an environment shows the import by it), and
+ * one a run of another target holds (a production build stamped it before
+ * production builds stopped stamping). A Stage plans an import's pages only
+ * by the stamps of its own runs (`stampedImportKeys`), and nothing
+ * re-stamps a stamped import, so without this no Stage would build them:
+ * staging, and with its Publish live production, would keep files without
+ * the import while the import reads as live. The stamp keeps its time
+ * (`staged_since`), so every environment that showed the import still
+ * does. Once this Stage succeeds the stamp names a run of the target that
+ * did, and no later Stage plans the pages again; if it fails too, the next
+ * Stage takes the stamp over in turn. A stamp a running Stage holds stays
+ * its own: that Stage builds the pages ({@link importsUnbuiltIn} keeps
+ * Publish live from shipping a build that missed them meanwhile).
  */
 export async function stampImportsForRun(tx: TransactionRunner, runId: string): Promise<void> {
   for (const [run, since] of [
@@ -48,10 +77,11 @@ export async function stampImportsForRun(tx: TransactionRunner, runId: string): 
     await tx.execute(sql`
       UPDATE data_imports di
       SET ${run} = r.id, updated_at = now()
-      FROM deploy_runs r JOIN deploy_targets t ON t.id = r.target_id
-      WHERE r.id = ${runId}::uuid AND t.env = 'staging'
+      FROM deploy_runs r
+      WHERE r.id = ${runId}::uuid
         AND di.release = 'stage' AND di.${since} IS NOT NULL
-        AND EXISTS (SELECT 1 FROM deploy_runs f WHERE f.id = di.${run} AND f.status = 'failed')
+        AND EXISTS (SELECT 1 FROM deploy_runs h WHERE h.id = di.${run}
+                      AND (h.status = 'failed' OR h.target_id <> r.target_id))
     `);
   }
   await tx.execute(sql`
@@ -77,14 +107,15 @@ export async function stampImportsForRun(tx: TransactionRunner, runId: string): 
 
 /**
  * #1959 — a run that failed takes its stamps back (`deploy.fail_run`, and a
- * run marked failed because its process stopped). The stamp names the run
- * whose build first shows the import; once that run failed, no build of it
- * reaches staging, and a Stage that does not continue it would never plan
- * the import's pages: nothing journals an import, so only a stamp makes a
- * Stage build them (`stampedImportKeys`). Taken back, the import is merged
- * and unstamped again, so the next run stamps it (`stampImportsForRun`),
- * whether it continues the failed build or not, and plans its pages. An
- * undo a later run stamped keeps the import's own stamp.
+ * run marked failed because its process stopped). The stamp names the
+ * Stage that builds the import's pages (the file header); once that run
+ * failed, no build of it reaches staging, and a Stage that does not
+ * continue it would never plan the import's pages: nothing journals an
+ * import, so only a stamp makes a Stage build them (`stampedImportKeys`).
+ * Taken back, the import is merged and unstamped again, so the next Stage
+ * stamps it (`stampImportsForRun`), whether it continues the failed build
+ * or not, and plans its pages. An undo a later run stamped keeps the
+ * import's own stamp.
  *
  * Review of #1972 — only while no environment shows the import by that
  * stamp: an environment shows it while its release pointer names a run
@@ -119,6 +150,61 @@ export async function unstampImportsOfFailedRun(
         WHERE r.started_at >= di.staged_since
       )
   `);
+}
+
+/** An import, or its undo, that a staged build shows but did not build. */
+export interface UnbuiltImport {
+  readonly id: string;
+  readonly kind: string;
+  readonly sourceLabel: string;
+  /** True: the undo is not built (the build may still show the rows). */
+  readonly undo: boolean;
+}
+
+/**
+ * Review of #1972 — the imports, and undos, the staged build of `runId`
+ * shows by the rule above although no Stage it keeps pages from planned
+ * their pages. A stamp counts as built when a succeeded run of the build's
+ * target that started at or before it holds the stamp (the build itself
+ * included): the base build and the ones before it. Otherwise the stamp is
+ * held by a Stage that failed, is still running, or took it over after
+ * this build started.
+ *
+ * It happens when the Stage holding a stamp fails while this one runs:
+ * this one started while the stamp was still that Stage's, so it planned
+ * none of the import's pages, and only the Stage after it takes the stamp
+ * over ({@link stampImportsForRun}). Publish live of this build would ship
+ * those pages without the import (or still with an undone one) while the
+ * live state reads the import as live (or undone); when an Owner's
+ * production build had shown the import, live would lose it. So Publish
+ * live refuses the build until a Stage built them (`deploy.start_promote`).
+ * A Stage that built every page carries them anyway and is refused all
+ * the same; the next Stage takes the stamp over and builds only the
+ * import's pages.
+ */
+export async function importsUnbuiltIn(
+  tx: TransactionRunner,
+  runId: string,
+): Promise<UnbuiltImport[]> {
+  const builtBy = (run: SQL): SQL => sql`EXISTS (
+    SELECT 1 FROM deploy_runs h
+    WHERE h.id = ${run} AND h.target_id = x.target_id
+      AND h.status = 'succeeded' AND h.started_at <= x.started_at)`;
+  const rows = (await tx.execute(sql`
+    WITH x AS (SELECT target_id, started_at FROM deploy_runs WHERE id = ${runId}::uuid)
+    SELECT di.id::text AS id, di.kind, di.source_label, false AS undo
+    FROM data_imports di CROSS JOIN x
+    WHERE di.release = 'stage' AND di.staged_since <= x.started_at
+      AND (di.undo_staged_since IS NULL OR di.undo_staged_since > x.started_at)
+      AND NOT ${builtBy(sql`di.staged_run_id`)}
+    UNION ALL
+    SELECT di.id::text, di.kind, di.source_label, true
+    FROM data_imports di CROSS JOIN x
+    WHERE di.release = 'stage' AND di.undo_staged_since <= x.started_at
+      AND NOT ${builtBy(sql`di.undo_staged_run_id`)}
+    ORDER BY id
+  `)) as unknown as { id: string; kind: string; source_label: string; undo: boolean }[];
+  return rows.map((r) => ({ id: r.id, kind: r.kind, sourceLabel: r.source_label, undo: r.undo }));
 }
 
 /**

@@ -21,7 +21,7 @@ import type { ExecutionContext, MediaStorageAdapter } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { type ImportKind, pluginImportKind } from "../data-imports/kinds.js";
 import { redirectsImportKind } from "../data-imports/kinds-redirects.js";
-import { mergeChatImports, stampImportsForRun } from "../data-imports/release.js";
+import { importsUnbuiltIn, mergeChatImports, stampImportsForRun } from "../data-imports/release.js";
 import { type DataImportDeps, runDataImport, undoDataImport } from "../data-imports/run.js";
 import { drainProjectionOnce, stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
@@ -257,6 +257,16 @@ async function point(env: "live" | "staging", runId: string): Promise<void> {
 
 async function stamp(runId: string): Promise<void> {
   await adapter.withAdminTransaction(SYSTEM, (tx) => stampImportsForRun(tx, runId));
+}
+
+/** What Publish live of the Stage `runId` would refuse (release.ts `importsUnbuiltIn`). */
+async function unbuilt(runId: string): Promise<{ id: string; undo: boolean }[]> {
+  const rows = await adapter.withAdminTransaction(SYSTEM, (tx) => importsUnbuiltIn(tx, runId));
+  return rows.map((r) => ({ id: r.id, undo: r.undo }));
+}
+
+async function setStatus(runId: string, status: "failed" | "succeeded"): Promise<void> {
+  await admin((tx) => tx`UPDATE deploy_runs SET status = ${status} WHERE id = ${runId}::uuid`);
 }
 
 /**
@@ -505,6 +515,17 @@ describe("importing comments from a file", () => {
     const r2 = await run("2026-11-02T10:00:00Z");
     await stamp(r2);
     expect(await archived({ build: r2 })).toEqual([]);
+    // Review of #1972 — Publish live refuses a Stage that shows an undo no
+    // Stage it keeps pages from built: here the undo's Stage failed after a
+    // later Stage began (its pages may still show the rows).
+    const r3 = await run("2026-11-03T10:00:00Z");
+    expect(await unbuilt(r2)).toEqual([]);
+    expect(await unbuilt(r3)).toEqual([]);
+    await setStatus(r2, "failed");
+    expect(await unbuilt(r3)).toEqual([{ id: importId, undo: true }]);
+    // r2 started after r1: r1 shows the import and built it.
+    expect(await unbuilt(r1)).toEqual([]);
+    await setStatus(r2, "succeeded");
     // A build that started before the undo was stamped still carries them.
     expect(await archived({ build: r1 })).toEqual(["Anna", "Ben"]);
     expect(await archived("live")).toEqual(["Anna", "Ben"]);

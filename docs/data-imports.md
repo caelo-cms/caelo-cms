@@ -59,12 +59,21 @@ Kinds with release `stage` follow the same path as every other change: nothing a
 | State | Meaning |
 |---|---|
 | draft | Written; editors see it, no environment does. |
-| waiting-for-build | The Stage that ships its chat merged it (`mergeChatImports`, in `chat.merge_draft_to_main` and `chat.merge_to_main`); an import made outside a chat is taken by the next build. |
-| staged | A build stamped it (`stampImportsForRun`, in `deploy.start_trigger`, either environment), and staging's release pointer names that run or a later one. A run that fails takes its stamps back (#1959, `unstampImportsOfFailedRun`): the import waits for the next build again, which stamps it and builds the pages that show it, whether or not it continues the failed one. The stamp stays only while an environment shows the import by it, that is while a release pointer names a run that started at or after the stamp. Such a kept stamp is taken over by the next Stage (`stampImportsForRun`), which builds the import's pages; the stamp keeps its time, so the environments that show the import still do, and once that Stage succeeds no later one plans them again. |
-| live | The live release pointer names that run or a later one. |
+| waiting-for-build | The Stage that ships its chat merged it (`mergeChatImports`, in `chat.merge_draft_to_main` and `chat.merge_to_main`); an import made outside a chat is taken by the next Stage. |
+| staged | A Stage stamped it (`stampImportsForRun`, in `deploy.start_trigger`), and staging's release pointer names a run that started at or after the stamp. Only a Stage stamps: an Owner's production build publishes what is staged (#553), so it shows the imports Stages stamped before it started and leaves the rest for the next Stage. A run that fails takes its stamps back (#1959, `unstampImportsOfFailedRun`): the import waits for the next Stage again, which stamps it and builds the pages that show it, whether or not it continues the failed one. The stamp stays only while an environment shows the import by it, that is while a release pointer names a run that started at or after the stamp. The next Stage takes over every stamp no run of its target holds alive: one a failed run kept, and one a production build made before production builds stopped stamping. It builds the import's pages; the stamp keeps its time, so the environments that show the import still do, and once that Stage succeeds no later one plans them again. A Stage that started while another Stage held the stamp cannot take it over and does not build those pages; Publish live refuses such a build until a Stage did (`importsUnbuiltIn`). |
+| live | The live release pointer names a run that started at or after the stamp. |
 | undo-pending / undone | The undo is a change of its own: it ships with the Stage of its chat and Publish live. |
 
 The rule (`importShownSql`, `packages/plugin-host/src/import-rows.ts`): an environment shows an import while the run its release pointer names started at or after `staged_since`, and before `undo_staged_since`. A rollback only moves the pointer, so it takes the imports of the rolled-back release back with it.
+
+The two columns of a stamp mean different things once a Stage took it over (`packages/admin-core/src/data-imports/release.ts`):
+
+- `staged_since`: when the import began to show, the start of the Stage that first stamped it. It does not move while the stamp stays.
+- `staged_run_id`: the Stage that builds the import's pages, the one that stamped it or a later one that took the stamp over. A Stage plans an import's pages by this column alone (`stampedImportKeys`, `packages/plugin-host/src/page-data/stage-keys.ts`).
+
+`undo_staged_since` and `undo_staged_run_id` work the same way. Migration `0950_data_imports.sql` describes both as the stamping run and its start, which holds only until a takeover.
+
+Publish live refuses a Stage that shows an import, or an undo, whose stamp no succeeded run of its target that started at or before it holds (`importsUnbuiltIn`, `deploy.start_promote`). It reads the stamps, not the pages, so it also refuses a Stage that built every page in that window; the next Stage takes the stamp over and clears it.
 
 Undo (`undoDataImport`): an import no build carried yet is removed now (the kind's `remove`, then its rows); one that shipped keeps its rows until the undo ships, its keys free for a new import at once. Kinds with release `target` always remove through their own storage (redirects: pending removals).
 
@@ -84,7 +93,7 @@ Every read applies the rule to each row with a stamp (`importedRowShownSql`); a 
 | The plugin's own reads (`list`, `readAll`, `readByKeys`, `distinct`) in a call a build makes (a code list source, a head contribution) | the build carries the import: every plugin call of a build carries the build's run as `invocation.importView` (`buildRenderScope`, `plugin-host/src/build-services.ts`) |
 | The same in a Stage's content feed | that Stage's build carries it |
 | The same in every other call: editor preview, chat, Owner's panel, worker, a full pass of the content feed | the import is not undone (the editors' draft) |
-| The release freeze of a publish-release table (`freezeRelease`, `migrations/src/public-projection.ts`) | the run being frozen carries it; its build stamped its imports in the same transaction |
+| The release freeze of a publish-release table (`freezeRelease`, `migrations/src/public-projection.ts`) | the run being frozen carries it; a Stage stamps its imports in the same transaction, a production build carries the ones Stages stamped before it |
 | The page-data reader | its view does: a build's run, the live release, the preview's draft |
 
 Only the page-data reader shows the live release: the plugin-data build renders the regions of the live pages with it (view `live`, `plugin-host/src/page-data/live-regions.ts`) and calls no plugin code, so no plugin call carries a live view.
@@ -124,4 +133,4 @@ Report examples quote the source data and reach the AI as untrusted data (`untru
 
 ## Tests
 
-`packages/shared/src/data-import/*.test.ts` (fields, formats, report), `packages/admin-core/src/__tests__/data-imports.integration.test.ts` (pipeline: checks, pages, parents, idempotency, dry run, a plugin's refusals, undo; the rows core keeps by release; a chat's Stage; redirects; `ctx.imports`) and `data-imports-tables.integration.test.ts` (plugin tables: a collect and a publish-release table hidden before the Stage that releases the import and shown after, rollback, undo before and after a build, `mode: "update"`, the refusal of a publish-now table).
+`packages/shared/src/data-import/*.test.ts` (fields, formats, report), `packages/admin-core/src/__tests__/data-imports.integration.test.ts` (pipeline: checks, pages, parents, idempotency, dry run, a plugin's refusals, undo; the rows core keeps by release; a chat's Stage; redirects; `ctx.imports`), `incremental-stage-imports.integration.test.ts` (an import's pages against a build of every page: a Stage that failed, a stamp taken over, an Owner's production build, Publish live refusing a build without them) and `data-imports-tables.integration.test.ts` (plugin tables: a collect and a publish-release table hidden before the Stage that releases the import and shown after, rollback, undo before and after a build, `mode: "update"`, the refusal of a publish-now table).

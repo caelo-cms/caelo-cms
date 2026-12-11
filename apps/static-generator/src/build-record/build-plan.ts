@@ -189,9 +189,9 @@ export async function planBuild(
     readonly runId: string;
     /**
      * Epic #1893 — keys that changed beyond the journal: the declared
-     * sources of the imports run `runId` stamped (plugin-host
-     * `stampedImportKeys`). Asked for this run and each run of the build it
-     * continues.
+     * sources of the imports run `runId` stamped or took the stamp of
+     * (plugin-host `stampedImportKeys`). Asked for this run and each run of
+     * the build it continues.
      */
     readonly importKeysOf: (runId: string) => Promise<readonly string[]>;
     /** Whether the output can take files over from the base build. */
@@ -388,8 +388,8 @@ export async function planBuild(
           siteFiles: loaded?.base?.siteFiles ?? {},
         };
   // Epic #1893 — changes no journal row records: the imports a run of this
-  // build stamped (or stamped undone) as it began, this one included. The
-  // builds that began from that run on show them.
+  // build stamped (or stamped undone, or took the stamp of) as it began,
+  // this one included. The builds that began from the stamp on show them.
   const importKeys: ChangedKey[] = [];
   for (const [o, runId] of [...chain, args.runId].entries())
     for (const key of await args.importKeysOf(runId)) importKeys.push({ key, last: "0", byRun: o });
