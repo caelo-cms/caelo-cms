@@ -255,6 +255,10 @@ async function measureAll(
       adminDatabaseUrl: ADMIN_URL,
       publicDatabaseUrl: PUBLIC_URL,
       poolMax: MEASURED_POOL_MAX,
+      // #1971 — the warm-ups must stay on the connections they warmed: with
+      // the five-minute lifetime a long run would replace them mid-way, and
+      // the check below would blame the pool's order for a fresh connection.
+      poolMaxLifetimeSeconds: 0,
     });
     // Part of slugs and names the writes set: letters, digits and hyphens only.
     const tag = `${size}-${mode === "force_custom_plan" ? "custom" : "generic"}`;
@@ -276,7 +280,7 @@ async function measureAll(
         const backend = await lastBackend();
         if (!warmed.has(backend)) {
           throw new Error(
-            `${key} [${mode}]: measured on a connection none of its warm-ups ran on (backend ${backend}, warmed ${[...warmed].join(", ")}). The pool no longer hands its connections out in turn: warm up every connection before measuring.`,
+            `${key} [${mode}]: measured on a connection none of its warm-ups ran on (backend ${backend}, warmed ${[...warmed].join(", ")}). The pool no longer hands its connections out in turn, or it replaced one (the measured pool has no lifetime, poolMaxLifetimeSeconds: 0): warm up every connection before measuring.`,
           );
         }
         into.set(under(mode, key), cost);
