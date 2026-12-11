@@ -1,0 +1,9 @@
+{
+  "version": "0.12.30",
+  "security": false,
+  "advisories": [],
+  "acknowledgeContractMigrations": false,
+  "acknowledgeInfraNeutral": true,
+  "lastContractVersion": "0.12.29",
+  "ownerAction": null
+}
