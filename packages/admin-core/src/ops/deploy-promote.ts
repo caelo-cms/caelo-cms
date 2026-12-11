@@ -85,6 +85,7 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { describeError } from "../ai/tools/_describe-error.js";
 import { collectionGateProblem, copyRunCollectionsToLive } from "../collections/promote.js";
+import { importsUnbuiltIn, type UnbuiltImport } from "../data-imports/release.js";
 import { cloudPromoteRefusal } from "../deploy/build-cleanup.js";
 import {
   DEPLOY_RUN_HEARTBEAT_MS,
@@ -245,6 +246,31 @@ function refused(message: string): Result<never, QueryError> {
   return err({ kind: "HandlerError", operation: "deploy.promote", message, refusal: true });
 }
 
+/**
+ * Review of #1972 — why Publish live refuses a staged build that shows data
+ * imports it did not build (data-imports/release.ts `importsUnbuiltIn`):
+ * which Stage or build holds them instead, and the next step.
+ */
+function describeUnbuiltImports(unbuilt: readonly UnbuiltImport[]): string {
+  const named = unbuilt
+    .slice(0, 3)
+    .map((i) => `${i.undo ? "the undo of " : ""}${i.kind} from ${i.sourceLabel}`)
+    .join("; ");
+  const more = unbuilt.length > 3 ? `; and ${unbuilt.length - 3} more` : "";
+  const what = unbuilt.length === 1 ? "a data import" : `${unbuilt.length} data imports`;
+  const held = new Set(unbuilt.map((i) => i.heldBy));
+  const why = [
+    held.has("failed-stage") ? "the Stage that was to build them failed" : null,
+    held.has("later-stage")
+      ? "another Stage builds them, which was still running or ended after this build"
+      : null,
+    held.has("production-build")
+      ? "a production build put them live before this update, and no Stage built them since"
+      : null,
+  ].filter((w): w is string => w !== null);
+  return `Nothing was published: the staged build counts ${what} as staged but did not build the pages that show ${unbuilt.length === 1 ? "it" : "them"} (${named}${more}): ${why.join("; ")}. Stage again once no other Stage is running; that Stage builds those pages. Then Publish live.`;
+}
+
 /** A Publish live that broke: the hosting, the publisher or the recording failed. */
 function failed(message: string): Result<never, QueryError> {
   return err({ kind: "HandlerError", operation: "deploy.promote", message });
@@ -342,6 +368,13 @@ export const startPromoteOp = defineOperation({
       // #1648 — the Stage's search indexes go live with it, so they must be ready.
       const collections = await collectionGateProblem(tx, fromRow.id);
       if (collections) return refused(collections);
+      // Review of #1972 — a Stage keeps pages from the builds before it, so
+      // it carries an import only when it, or one of them, built the
+      // import's pages. Other builds build every page.
+      if (from.env === "staging") {
+        const unbuilt = await importsUnbuiltIn(tx, fromRow.id);
+        if (unbuilt.length > 0) return refused(describeUnbuiltImports(unbuilt));
+      }
     }
 
     // #553 — the quality gate. Every Publish-live path runs this step (the
