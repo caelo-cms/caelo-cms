@@ -6,10 +6,11 @@
  * build lost, never touches the served slot, and writes the manifest last.
  */
 
+import { heapStats } from "bun:jsc";
 import { describe, expect, it } from "bun:test";
 import { stagedManifestKey, stagingSlotLocation } from "@caelo-cms/shared";
 import type { Bucket, File } from "@google-cloud/storage";
-import { GcsSlotSync } from "../staging-slots.js";
+import { GcsSlotSync, SLOT_PARALLEL_WRITES } from "../staging-slots.js";
 
 const RUN_A = "0b7c0d6e-1111-4111-8111-111111111111";
 const RUN_B = "0b7c0d6e-2222-4222-8222-222222222222";
@@ -124,6 +125,169 @@ describe("#1330 GcsSlotSync", () => {
     });
     await expect(sync.finish({ runId: RUN_A, pageUrlStyle: "directory" })).rejects.toThrow(/quota/);
     expect(b.objects.has(stagedManifestKey("_slots/a"))).toBe(false);
+  });
+});
+
+/** Promise reactions alive now, after a full collection. */
+function liveReactions(): number {
+  Bun.gc(true);
+  const counts = heapStats().objectTypeCounts as Record<string, number>;
+  return (counts.SlimPromiseReaction ?? 0) + (counts.FullPromiseReaction ?? 0);
+}
+
+describe("#1971 GcsSlotSync's write window", () => {
+  it("a take waiting for a write to end leaves nothing on the writes in flight", async () => {
+    const WAITING = 300;
+    // The metric sees what the window used to do: a race over every write
+    // in flight leaves a reaction on each until it settles.
+    const pending = Array.from({ length: SLOT_PARALLEL_WRITES }, () => new Promise<void>(() => {}));
+    const raceBefore = liveReactions();
+    for (let i = 0; i < WAITING; i++) void Promise.race(pending);
+    expect(liveReactions() - raceBefore).toBeGreaterThan(WAITING * SLOT_PARALLEL_WRITES * 0.9);
+
+    const b = fakeBucket();
+    const sync = await GcsSlotSync.open(b.bucket, null);
+    const release: (() => void)[] = [];
+    const held = async (dest: File) => {
+      await new Promise<void>((resolve) => release.push(resolve));
+      await dest.save("held");
+    };
+    for (let i = 0; i < SLOT_PARALLEL_WRITES; i++) {
+      await sync.take(`held-${i}.html`, { type: "text/html", hash: `h${i}` }, held);
+    }
+    const before = liveReactions();
+    const waiting = Array.from({ length: WAITING }, (_, i) =>
+      sync.take(`waiting-${i}.html`, { type: "text/html", hash: `w${i}` }, async (dest) => {
+        await dest.save("w");
+      }),
+    );
+    await Bun.sleep(10);
+    // One waiter each, not one reaction per write in flight per waiter.
+    expect(liveReactions() - before).toBeLessThan(WAITING * 10);
+    // Every write that ends lets one waiting take start, until all are written.
+    while (release.length < SLOT_PARALLEL_WRITES) await Bun.sleep(1);
+    for (const go of release.splice(0)) go();
+    await Promise.all(waiting);
+    const summary = await sync.finish({ runId: RUN_A, pageUrlStyle: "directory" });
+    expect(summary.written).toBe(SLOT_PARALLEL_WRITES + WAITING);
+  });
+
+  /**
+   * #1971 review — 200 writes held in flight and 300 takes waiting behind
+   * them; `end` ends the held writes its way. Every take must settle: a
+   * write that ends wakes one waiting take, and a take that then stops must
+   * not keep the wake-up from the others.
+   */
+  async function waitingBehindHeldWrites(
+    end: (sync: GcsSlotSync, release: ((ok: boolean) => void)[]) => Promise<void>,
+  ): Promise<{ settled: number; waiting: number }> {
+    const WAITING = 300;
+    const sync = await GcsSlotSync.open(fakeBucket().bucket, null);
+    const release: ((ok: boolean) => void)[] = [];
+    const held = async (dest: File) => {
+      if (!(await new Promise<boolean>((resolve) => release.push(resolve)))) {
+        throw new Error("quota");
+      }
+      await dest.save("held");
+    };
+    for (let i = 0; i < SLOT_PARALLEL_WRITES; i++) {
+      await sync.take(`held-${i}.html`, { type: "text/html", hash: `h${i}` }, held);
+    }
+    let settled = 0;
+    const waiting = Array.from({ length: WAITING }, (_, i) =>
+      sync
+        .take(`waiting-${i}.html`, { type: "text/html", hash: `w${i}` }, async (dest) => {
+          await dest.save("w");
+        })
+        .then(
+          () => {
+            settled += 1;
+          },
+          () => {
+            settled += 1;
+          },
+        ),
+    );
+    while (release.length < SLOT_PARALLEL_WRITES) await Bun.sleep(1);
+    await end(sync, release);
+    await Promise.race([Promise.all(waiting), Bun.sleep(2_000)]);
+    return { settled, waiting: WAITING };
+  }
+
+  it("every waiting take settles when a write fails", async () => {
+    const r = await waitingBehindHeldWrites(async (sync, release) => {
+      release[0]?.(false);
+      await Bun.sleep(5);
+      for (const go of release.slice(1)) go(true);
+      await expect(sync.finish({ runId: RUN_A, pageUrlStyle: "directory" })).rejects.toThrow(
+        /quota/,
+      );
+    });
+    expect(r.settled).toBe(r.waiting);
+  });
+
+  it("every waiting take settles when the sync is given up", async () => {
+    const r = await waitingBehindHeldWrites(async (sync, release) => {
+      const aborted = sync.abort();
+      for (const go of release) go(true);
+      await aborted;
+    });
+    expect(r.settled).toBe(r.waiting);
+  });
+
+  it("a retraction that fails while its take stops fails the sync and is never unhandled", async () => {
+    // A stopped sync's checkpoint names `r.html`; the next sync retracts it
+    // before writing over it. Here the retraction's object cannot be
+    // written, and the take stops before its write would chain on it,
+    // because an earlier write failed.
+    const b = fakeBucket();
+    const stopped = await GcsSlotSync.open(b.bucket, null);
+    await stopped.take(
+      "r.html",
+      { type: "text/html", hash: "old" },
+      async (d) => {
+        await d.save("old");
+      },
+      RUN_A,
+    );
+    await stopped.checkpoint({ final: true });
+    const next = await GcsSlotSync.open(b.bucket, null);
+    const original = b.bucket.file.bind(b.bucket);
+    (b.bucket as unknown as { file: typeof original }).file = (name: string) => {
+      const f = original(name);
+      if (name.includes(".partial/")) {
+        (f as unknown as { save: () => Promise<never> }).save = async () => {
+          throw new Error("checkpoint quota");
+        };
+      }
+      return f;
+    };
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => void unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await next.take("first.html", { type: "text/html", hash: "f" }, async () => {
+        throw new Error("write quota");
+      });
+      await Bun.sleep(5);
+      await expect(
+        next.take(
+          "r.html",
+          { type: "text/html", hash: "new" },
+          async (d) => {
+            await d.save("new");
+          },
+          RUN_B,
+        ),
+      ).rejects.toThrow(/write quota/);
+      await Bun.sleep(20);
+      expect(unhandled).toEqual([]);
+      await expect(next.finish({ runId: RUN_B, pageUrlStyle: "directory" })).rejects.toThrow(
+        /write quota/,
+      );
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });
 

@@ -511,7 +511,7 @@ describe("#1971 — a pooled connection lives at most POOL_MAX_LIFETIME_SECONDS"
     // The lifetime bounds what a pooled connection holds (the adapter's
     // POOL_MAX_LIFETIME_SECONDS). It must never cut a transaction short:
     // the adapter's transactions run on a reserved connection, which Bun
-    // replaces only after the reservation ends. If this fails, Bun changed
+    // closes only after the reservation ends. If this fails, Bun changed
     // what maxLifetime does to a busy connection: read that constant again.
     const aging = new DatabaseAdapter({
       adminDatabaseUrl: ADMIN_URL,
@@ -541,6 +541,42 @@ describe("#1971 — a pooled connection lives at most POOL_MAX_LIFETIME_SECONDS"
       expect(later.has(long.before)).toBe(false);
     } finally {
       await aging.close();
+    }
+  }, 30_000);
+
+  it("closes an unused connection on its own once its lifetime is over", async () => {
+    // With the lifetime on, the idle timeout never fires first, and the
+    // lifetime is what keeps a quiet pool's connections younger than GCP's
+    // ten-minute idle drop (the adapter's POOL_IDLE_TIMEOUT_SECONDS). That
+    // holds only if Bun closes an unused connection when its lifetime ends,
+    // not at the next checkout.
+    const quiet = new DatabaseAdapter({
+      adminDatabaseUrl: ADMIN_URL,
+      publicDatabaseUrl: PUBLIC_URL,
+      poolMax: POOL_MAX,
+      poolMaxLifetimeSeconds: 1,
+    });
+    const observer = new SQL(ADMIN_URL as string, { max: 1 });
+    const open = async (pid: number): Promise<boolean> =>
+      (
+        (await observer`SELECT count(*)::int AS n FROM pg_stat_activity WHERE pid = ${pid}`) as {
+          n: number;
+        }[]
+      )[0]?.n === 1;
+    try {
+      const rows = await quiet.withAdminTransaction(
+        ctx,
+        async (tx) =>
+          (await tx.execute(sql`SELECT pg_backend_pid() AS pid`)) as unknown as { pid: number }[],
+      );
+      const pid = rows[0]?.pid ?? 0;
+      expect(await open(pid)).toBe(true);
+      // No checkout of the pool from here on.
+      await Bun.sleep(2_500);
+      expect(await open(pid)).toBe(false);
+    } finally {
+      await observer.end();
+      await quiet.close();
     }
   }, 30_000);
 });

@@ -410,8 +410,15 @@ export {
   GOOGLE_SIGN_IN_SETTINGS_PATH,
   googleIapGate,
   type IdentityGate,
+  isNonOrganisationEmailDomain,
+  provenOrganisationDomain,
   setIdentityGateEnvForTests,
 } from "./security/identity-gate.js";
+export {
+  GOOGLE_MANAGED_IAP_CLIENT_IDS,
+  offerOrganisationConfirmation,
+  organisationProofEnabled,
+} from "./security/managed-iap-clients.js";
 export type { OperatorAccessTrigger } from "./security/operator-access/gcp-job-trigger.js";
 // #970 — the sync job's per-run report (refused members = done with warnings).
 export {
@@ -420,6 +427,12 @@ export {
   refusedMembersMessage,
   type SyncRunReport,
 } from "./security/operator-access/run-report.js";
+export {
+  type OrganisationProof,
+  type OrganisationProofDeps,
+  proveOrganisation,
+  proveOrganisationFromRequest,
+} from "./security/organisation-proof.js";
 export {
   ensureOwnerBootstrapToken,
   type OwnerBootstrapDeps,

@@ -138,7 +138,14 @@ async function main(): Promise<void> {
     ? ((await Bun.file(baselinePath).json()) as Record<string, OpCost>)
     : null;
 
-  const adapter = new DatabaseAdapter({ adminDatabaseUrl: adminUrl, publicDatabaseUrl: publicUrl });
+  // #1971 — no lifetime: a call's numbers must not depend on whether its
+  // connection was replaced just before it (a fresh one reads its catalog
+  // and plans every statement anew).
+  const adapter = new DatabaseAdapter({
+    adminDatabaseUrl: adminUrl,
+    publicDatabaseUrl: publicUrl,
+    poolMaxLifetimeSeconds: 0,
+  });
   const registry = new OperationRegistry();
   registerAdminOps(registry);
   const raw = new SQL(adminUrl, { max: 1 });

@@ -315,7 +315,7 @@ Rows nobody kept are written anew only when a reader needs them:
   when it ends; a branch's check does not plan from such records.
 
 `stage_build.rebuild_read_keys` rebuilds both. That is what makes a
-rollback safe: v0.12.29 and v0.12.30 write only the arrays and none of the
+rollback safe: v0.12.29 to v0.12.32 write only the arrays and none of the
 marks, and the next Stage after the update back writes the rows anew from
 them. A
 release that keeps the rows rewrites nothing.

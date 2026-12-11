@@ -14,9 +14,10 @@
 -- which dates nothing (it explains no change), and the migration writes no
 -- row. A new image takes the time it was created.
 --
--- Expand-only (#696): a nullable column with a default. v0.12.29 and
--- v0.12.30 never name it; an image they edit after a rollback keeps its
--- older date, and a page changed by that edit takes the run's start.
+-- Expand-only (#696): a nullable column with a default. The releases
+-- before this one (v0.12.29 to v0.12.32) never name it; an image they edit
+-- after a rollback keeps its older date, and a page changed by that edit
+-- takes the run's start.
 
 BEGIN;
 SET LOCAL caelo.actor_kind = 'system';
