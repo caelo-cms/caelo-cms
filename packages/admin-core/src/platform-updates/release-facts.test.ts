@@ -175,6 +175,53 @@ describe("readUpdatePath (#1993)", () => {
     expect(got && "blocked" in got ? got.blocked : "").not.toContain("Install v0.12.25 first");
   });
 
+  it("an unreadable manifest is never 'no way': the way stays unknown (Codex review)", async () => {
+    // The only stone's manifest fails to load for a moment.
+    const flaky: ManifestReader = async (v) =>
+      v === "0.12.28" || v === "0.12.27"
+        ? { ok: false, message: "HTTP 503" }
+        : reader([...RELEASES, TARGET])(v);
+    expect(
+      await readUpdatePath(
+        {
+          installedVersion: "0.12.22",
+          targetVersion: "0.12.33",
+          provider: "gcp",
+          releases: listed,
+        },
+        flaky,
+      ),
+    ).toBeNull();
+    // A newer release that could not be read may be the stone the job picks.
+    const newerUnread: ManifestReader = async (v) =>
+      v === "0.12.28" ? { ok: false, message: "HTTP 503" } : reader([...RELEASES, TARGET])(v);
+    expect(
+      await readUpdatePath(
+        {
+          installedVersion: "0.12.22",
+          targetVersion: "0.12.33",
+          provider: "gcp",
+          releases: listed,
+        },
+        newerUnread,
+      ),
+    ).toBeNull();
+    // The installed release's contract decides how a stone installs.
+    const ownUnread: ManifestReader = async (v) =>
+      v === "0.12.22" ? { ok: false, message: "HTTP 503" } : reader([...RELEASES, TARGET])(v);
+    expect(
+      await readUpdatePath(
+        {
+          installedVersion: "0.12.22",
+          targetVersion: "0.12.33",
+          provider: "gcp",
+          releases: listed,
+        },
+        ownUnread,
+      ),
+    ).toBeNull();
+  });
+
   it("does not guess when the listed releases do not reach back to the install", async () => {
     expect(await path({ releases: ["0.12.33", "0.12.32", "0.12.29"] })).toBeNull();
   });

@@ -118,9 +118,14 @@ export type UpdatePathFacts = { via: string[] } | { blocked: string };
 
 /**
  * Read the way from `installedVersion` to `targetVersion` (see
- * {@link UpdatePathFacts}). Null when it cannot be told from here: a
- * manifest could not be read, or the listed releases do not reach back to
- * the installed one and none of them is a way.
+ * {@link UpdatePathFacts}). Null when it cannot be told from here: the
+ * target's manifest could not be read; another manifest the answer depends
+ * on could not be read (a release that may be the stone, or the installed
+ * one, whose contract decides how a stone installs); or the listed
+ * releases do not reach back to the installed one and none of them is a
+ * way. An unreadable manifest is never taken as "no way": the page would
+ * hide Install and the request op refuse while the job, reading the
+ * signed manifests again, could install the stone (Codex review of #1993).
  */
 export async function readUpdatePath(
   input: ReleaseFactsInput & { readonly releases: readonly string[] },
@@ -141,6 +146,7 @@ export async function readUpdatePath(
   const candidates: UpdatePathRelease[] = listed.flatMap((r) =>
     r.ok && r.manifest.digests["mcp-auth-proxy"] ? [pathRelease(r.manifest)] : [],
   );
+  const unread = between.filter((_, i) => !listed[i]?.ok);
   const installed = await read(input.installedVersion);
   const selfHosted = input.provider === "self-hosted";
   const plan = planUpdatePath({
@@ -157,6 +163,9 @@ export async function readUpdatePath(
   });
   if (plan.ok) {
     const via = plan.stones.map((s) => s.version);
+    // A newer release that could not be read may be the stone the job picks.
+    const first = via[0];
+    if (first !== undefined && unread.some((v) => isNewerVersion(v, first))) return null;
     // Self-hosted installs no stone by itself (provisioning agent/apply.ts):
     // the Owner installs it on the server first.
     if (selfHosted && via[0] !== undefined) {
@@ -166,6 +175,10 @@ export async function readUpdatePath(
     }
     return { via };
   }
+  // No way found, but not from complete facts: a release that could not be
+  // read may be the stone, or the installed release's contract may make one
+  // installable. The job reads them again and decides.
+  if (unread.length > 0 || !installed.ok) return null;
   // A list that does not reach back to the installed release may just be
   // missing the way; the job reads the whole registry and decides.
   const reachesBack = input.releases.some((v) => !isNewerVersion(v, input.installedVersion));
