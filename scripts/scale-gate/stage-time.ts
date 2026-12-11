@@ -37,6 +37,8 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SQL } from "bun";
+import { openToolSession, stageUntilDone } from "./stage-client.ts";
+import { measureScenarios } from "./stage-scenarios.ts";
 
 /** The values a run is held to, in milliseconds per page. */
 export interface StageTimes {
@@ -145,38 +147,7 @@ async function measure(argv: readonly string[]): Promise<StageTimeResult> {
   const pgUrl = process.env.PG_SUPERUSER_URL;
   if (!pgUrl) throw new Error("PG_SUPERUSER_URL is required");
   const pg = new SQL(pgUrl, { max: 1 });
-  // The fixture's own MCP token, sent only to the local admin under test.
-  const token = fixture.mcpTokens[0] ?? "";
-  if (!/^[A-Za-z0-9_-]{16,200}$/.test(token)) throw new Error("the fixture has no MCP token");
-  if (!/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(baseUrl)) {
-    throw new Error("--base-url must be the local admin under test (http://localhost:<port>)");
-  }
-  const mcp = { "content-type": "application/json", "x-caelo-mcp-token": token };
-  const opened = await fetch(`${baseUrl}/api/mcp/session`, {
-    method: "POST",
-    headers: mcp,
-    body: JSON.stringify({ newSession: true, title: "Timed full Stage" }),
-  });
-  if (!opened.ok) throw new Error(`MCP session: HTTP ${opened.status} ${await opened.text()}`);
-  const { chatSessionId } = (await opened.json()) as { chatSessionId: string };
-  const tool = async (toolName: string, args: unknown): Promise<string> => {
-    for (;;) {
-      const res = await fetch(`${baseUrl}/api/mcp/tool`, {
-        method: "POST",
-        headers: mcp,
-        body: JSON.stringify({ toolName, args, chatSessionId }),
-      });
-      const text = await res.text();
-      if (res.status === 429) {
-        await Bun.sleep(2000);
-        continue;
-      }
-      if (!res.ok) throw new Error(`${toolName}: HTTP ${res.status} ${text.slice(0, 400)}`);
-      const body = JSON.parse(text) as { ok: boolean; content: string };
-      if (!body.ok) throw new Error(`${toolName}: ${body.content.slice(0, 600)}`);
-      return body.content;
-    }
-  };
+  const tool = await openToolSession(baseUrl, fixture.mcpTokens[0] ?? "", "Timed full Stage");
   const modules = (await pg`
     SELECT id::text AS id FROM modules
      WHERE slug = 'sg-article' AND deleted_at IS NULL AND chat_branch_id IS NULL`) as {
@@ -195,53 +166,22 @@ async function measure(argv: readonly string[]): Promise<StageTimeResult> {
         },
       ],
     });
-    const since = ((await pg`SELECT clock_timestamp() AS t`) as { t: Date }[])[0]?.t ?? new Date(0);
-    const t0 = performance.now();
-    await tool("stage_changes", {});
-    for (;;) {
-      const open = (await pg`
-        SELECT count(*) FILTER (WHERE state <> 'done')::int AS open
-          FROM build_orders WHERE created_at >= ${since}`) as { open: number }[];
-      const rows = (await pg`
-        SELECT status, page_count, error_message, phase_timings FROM deploy_runs
-         WHERE build_kind = 'site' AND started_at >= ${since}
-         ORDER BY started_at DESC LIMIT 1`) as {
-        status: string;
-        page_count: number | null;
-        error_message: string | null;
-        phase_timings: { phase: string; ms: number }[] | null;
-      }[];
-      const run = rows[0];
-      if (
-        run &&
-        (open[0]?.open ?? 0) === 0 &&
-        run.status !== "pending" &&
-        run.status !== "running"
-      ) {
-        if (run.status !== "succeeded") {
-          throw new Error(`the Stage's build ${run.status}: ${run.error_message ?? "no reason"}`);
-        }
-        const n = run.page_count ?? 0;
-        if (n < fixture.pages) throw new Error(`the Stage built ${n} pages of ${fixture.pages}`);
-        const wallMs = performance.now() - t0;
-        const phase = (name: string) => run.phase_timings?.find((p) => p.phase === name)?.ms ?? NaN;
-        const times = {
-          wallMs: Math.round(wallMs),
-          stage: wallMs / n,
-          generator: phase("generator") / n,
-          compose: phase("generator.compose") / n,
-        };
-        if (!Number.isFinite(times.generator) || !Number.isFinite(times.compose)) {
-          throw new Error("the run recorded no generator or compose phase");
-        }
-        console.log(
-          `[run ${r}] ${n} pages in ${times.wallMs} ms: stage ${times.stage.toFixed(2)}, generator ${times.generator.toFixed(2)}, compose ${times.compose.toFixed(2)} ms per page`,
-        );
-        measured.push(times);
-        break;
-      }
-      await Bun.sleep(500);
+    const run = await stageUntilDone(pg, tool, fixture.pages);
+    const n = run.pageCount;
+    const phase = (name: string) => run.phases.find((p) => p.phase === name)?.ms ?? NaN;
+    const times = {
+      wallMs: run.wallMs,
+      stage: run.wallMs / n,
+      generator: phase("generator") / n,
+      compose: phase("generator.compose") / n,
+    };
+    if (!Number.isFinite(times.generator) || !Number.isFinite(times.compose)) {
+      throw new Error("the run recorded no generator or compose phase");
     }
+    console.log(
+      `[run ${r}] ${n} pages in ${times.wallMs} ms: stage ${times.stage.toFixed(2)}, generator ${times.generator.toFixed(2)}, compose ${times.compose.toFixed(2)} ms per page`,
+    );
+    measured.push(times);
   }
   await pg.close();
   const counted = measured.slice(1);
@@ -260,7 +200,10 @@ if (import.meta.main) {
   const argv = process.argv.slice(2);
   const budgetPath = arg(argv, "--budget") ?? join(import.meta.dir, "stage-time-budget.json");
   const recordFrom = arg(argv, "--record");
-  if (recordFrom !== undefined) {
+  if (argv.includes("--scenarios")) {
+    // A measurement at any size and caps, held to no budget (stage-scenarios.ts).
+    await measureScenarios(argv);
+  } else if (recordFrom !== undefined) {
     const names = recordFrom.split(",");
     const results = names.map((f) => JSON.parse(readFileSync(f, "utf8")) as StageTimeResult);
     writeFileSync(budgetPath, `${JSON.stringify(record(results, names), null, 2)}\n`);

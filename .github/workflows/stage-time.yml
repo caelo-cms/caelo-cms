@@ -12,6 +12,14 @@
 # stopped Stages (incremental-stage-chains.integration.test.ts), from a seed
 # that moves by the day and is printed, so a failing seed reruns alone. PR CI
 # runs the fixed seeds and two rotating ones.
+#
+# Epic #1872, decision 2026-12-09 — the acceptance measurement, by hand only
+# (`workflow_dispatch` with `smallest_install`, or another `pages`): the
+# fixture with searchVIU's chrome and page weight, Postgres at db-f1-micro's
+# size and CPU share and the admin at Cloud Run's 1 vCPU / 2 GiB (as the
+# scale gate caps them, docs/dev/scale-gate.md), staged cold, after a header
+# menu change and after a one-page change (stage-time.ts --scenarios). It
+# measures and holds no budget; docs/dev/scale-gate.md has the numbers.
 
 name: Stage time
 
@@ -21,21 +29,34 @@ on:
   pull_request:
     types: [labeled, synchronize]
   workflow_dispatch:
+    inputs:
+      pages:
+        description: "Pages in the fixture. 3620 without the caps is the nightly run, held to its budget; anything else only measures."
+        type: string
+        default: "3620"
+      smallest_install:
+        description: "Measure at the smallest install's caps (Postgres 0.2 vCPU / 614 MB, admin 1 vCPU / 2 GiB): cold, header menu and one-page Stages"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: stage-time-${{ github.event.pull_request.number || github.ref }}
+  # A measurement by hand runs beside the others: two of them on one branch
+  # are the run-to-run spread, not a superseded run.
+  group: stage-time-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
   stage-time:
-    name: Full Stage time per page (3,620 pages)
+    name: ${{ (inputs.smallest_install || (inputs.pages || '3620') != '3620') && format('Stage scenarios ({0} pages{1})', inputs.pages || '3620', inputs.smallest_install && ', smallest install' || '') || 'Full Stage time per page (3,620 pages)' }}
     # On a pull request only with the label; the nightly and manual runs always.
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'stage-time')
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # A measurement at 50,000 pages on the capped database seeds for about
+    # ten minutes and stages five times, each with its audit.
+    timeout-minutes: ${{ (inputs.smallest_install || (inputs.pages || '3620') != '3620') && 345 || 60 }}
     permissions:
       contents: read
     env:
@@ -59,10 +80,32 @@ jobs:
       CAELO_SECRET_KEK: "0000000000000000000000000000000000000000000000000000000000000001"
       CAELO_INTERNAL_SECRET: stage-time-internal-secret-0000000000000001
       CAELO_SCALE_GATE_THROWAWAY_DB: "1"
-      SCALE_GATE_PAGES: "3620"
+      SCALE_GATE_PAGES: ${{ inputs.pages || '3620' }}
+      # "1": the scenarios (stage-time.ts --scenarios); "": the nightly run.
+      STAGE_SCENARIOS: ${{ (inputs.smallest_install || (inputs.pages || '3620') != '3620') && '1' || '' }}
+      SMALLEST_INSTALL: ${{ inputs.smallest_install && '1' || '' }}
       ORIGIN: http://localhost:4391
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check the inputs
+        run: |
+          case "$SCALE_GATE_PAGES" in
+            ''|*[!0-9]*) echo "pages must be a whole number, got '$SCALE_GATE_PAGES'"; exit 1 ;;
+          esac
+          if [ "$SCALE_GATE_PAGES" -lt 100 ] || [ "$SCALE_GATE_PAGES" -gt 50000 ]; then
+            echo "pages must be between 100 and 50000, got $SCALE_GATE_PAGES"; exit 1
+          fi
+
+      # 50,000 pages of about 66 KB are some 3 GB a build and the self-hosted
+      # publisher keeps the builds a Stage still serves from; the database
+      # with its history is several GB more. The runner's preinstalled SDKs
+      # this job never uses make room for them.
+      - name: Free disk space for the measurement
+        if: env.STAGE_SCENARIOS == '1'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -73,11 +116,34 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Start Postgres
+        if: env.STAGE_SCENARIOS != '1'
         run: |
           docker run -d --name stage-time-pg --network host \
             -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_DB \
             postgres:17-alpine -c autovacuum=off
           # Over TCP: the image's init phase answers on its socket only.
+          for i in $(seq 1 90); do
+            docker exec stage-time-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" && break
+            sleep 1
+          done
+          docker exec stage-time-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER"
+
+      # The scale gate's db-f1-micro (0.6 GB, 100 connections; its CPU share
+      # comes after seeding), with pg_stat_statements, the SQL functions'
+      # own time and I/O timing, so each Stage names where its database
+      # time went. Autovacuum stays on, as on Cloud SQL.
+      - name: Start Postgres (db-f1-micro sized)
+        if: env.STAGE_SCENARIOS == '1'
+        run: |
+          memory=""
+          if [ "$SMALLEST_INSTALL" = "1" ]; then memory="--memory=614m"; fi
+          docker run -d --name stage-time-pg --network host $memory \
+            -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_DB \
+            postgres:17-alpine \
+            -c shared_preload_libraries=pg_stat_statements -c track_functions=pl -c track_io_timing=on \
+            -c max_connections=100 \
+            -c shared_buffers=128MB -c effective_cache_size=400MB -c work_mem=4MB \
+            -c maintenance_work_mem=64MB
           for i in $(seq 1 90); do
             docker exec stage-time-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" && break
             sleep 1
@@ -92,16 +158,89 @@ jobs:
           bun run plugins:build
           bun run build
 
-      - name: Seed the 3,620-page fixture
+      - name: Seed the fixture
         run: |
           chmod +x packages/migrations/src/bootstrap.sh
           packages/migrations/src/bootstrap.sh
           bun run db:migrate
           mkdir -p stage-time/site
+          # The scenarios' site has searchVIU's chrome (a mega menu in the
+          # header, footer links, module stylesheets) and a longer article:
+          # pages of about 66 KB like searchVIU's, where the nightly's are
+          # about 20 KB.
+          weight=""
+          if [ "$STAGE_SCENARIOS" = "1" ]; then weight="--header-menu --article-kb 14"; fi
           bun scripts/scale-gate/fixture.ts --out stage-time/fixture.json \
-            --history searchviu --history-factor 0.1
+            --history searchviu --history-factor 0.1 $weight
+
+      # A production database is vacuumed by autovacuum as it grows; a bulk
+      # seed is not. Vacuum once, uncapped, so the capped Stages read the
+      # tables as a long-running install has them (visibility map, page
+      # counts), then cap the CPU at db-f1-micro's sustained share (#1390).
+      - name: Vacuum, then cap Postgres at the db-f1-micro CPU share
+        if: env.STAGE_SCENARIOS == '1'
+        run: |
+          for db in cms_admin cms_public cms_public_staging; do
+            docker exec stage-time-pg psql -X -q -U "$POSTGRES_USER" -d "$db" -c "VACUUM (ANALYZE)"
+          done
+          if [ "$SMALLEST_INSTALL" = "1" ]; then
+            docker update --cpus=0.2 stage-time-pg
+            test "$(docker exec stage-time-pg cat /sys/fs/cgroup/cpu.max)" = "20000 100000"
+          fi
+          docker exec stage-time-pg psql -X -At -U "$POSTGRES_USER" -d cms_admin \
+            -c "SELECT pg_size_pretty(sum(pg_database_size(datname))) FROM pg_database"
+
+      # 1 vCPU / 2 GiB, like the Cloud Run admin; the generator runs as its
+      # child in the same container. Self-hosted, so the Stage's audit reads
+      # the staged build over a loopback port, as a cloud audit reads its
+      # staging slot (quality/audit-run.ts), and the search index is built
+      # into a store on disk. Both run in the admin's process here, in jobs
+      # of their own on Google Cloud: the harness waits for them after each
+      # Stage and times them apart from it.
+      - name: Stage the scenarios at the smallest install's caps
+        if: env.STAGE_SCENARIOS == '1'
+        run: |
+          set -o pipefail
+          limits=""
+          if [ "$SMALLEST_INSTALL" = "1" ]; then limits="--cpus=1 --memory=2g"; fi
+          docker run -d --name stage-time-admin --network host $limits \
+            -v "$PWD":/workspace -w /workspace/apps/admin \
+            -e ADMIN_DATABASE_URL -e PUBLIC_ADMIN_DATABASE_URL -e PUBLIC_DATABASE_URL \
+            -e PUBLIC_STAGING_ADMIN_DATABASE_URL \
+            -e CAELO_SECRET_KEK -e CAELO_INTERNAL_SECRET -e ORIGIN -e PORT=4391 -e NODE_ENV=development \
+            -e CAELO_PROVIDER=self-hosted -e CAELO_OUTPUT_ROOT=/workspace/stage-time/site \
+            -e CAELO_SKIP_STAGING_SERVE_CHECK=1 \
+            -e CAELO_COLLECTIONS_STAGING_STORE=file:///workspace/stage-time/collections/staging \
+            -e CAELO_COLLECTIONS_LIVE_STORE=file:///workspace/stage-time/collections/live \
+            -e CAELO_RELEASE_CHECK=off -e CAELO_UPDATE_SCHEDULER=off -e CAELO_SCHEDULER_CLOCK=off \
+            -e CAELO_SEARCH_NOTIFY=off \
+            oven/bun:1.4.5 bun run build/index.js
+          docker logs -f stage-time-admin > stage-time/admin.log 2>&1 &
+          for i in $(seq 1 180); do
+            curl -sf -o /dev/null "$ORIGIN/login" && break
+            sleep 1
+          done
+          curl -sf -o /dev/null "$ORIGIN/login"
+          status=0
+          bun scripts/scale-gate/stage-time.ts --scenarios --fixture stage-time/fixture.json \
+            --base-url "$ORIGIN" --out stage-time/scenarios.json \
+            --pg-container stage-time-pg --admin-container stage-time-admin --repeat 2 \
+            --audit-timeout-minutes 30 \
+            2>&1 | tee stage-time/verdict.txt || status=$?
+          served="stage-time/site/output/staging/current"
+          {
+            echo "### Stage scenarios ($SCALE_GATE_PAGES pages${SMALLEST_INSTALL:+, smallest install})"
+            if [ -d "$served" ]; then
+              echo "Served build: $(find "$served" -name index.html | wc -l) pages, $(find "$served" -name index.html -printf '%s\n' | awk '{s+=$1} END {printf "%.1f KB a page", s/NR/1024}'), $(du -sh "$served" | cut -f1) in all."
+            fi
+            sed -n '/^[0-9]* pages, /,$p' stage-time/verdict.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker stop stage-time-admin || true
+          df -h /
+          exit "$status"
 
       - name: Stage four times and hold the time per page
+        if: env.STAGE_SCENARIOS != '1'
         run: |
           set -o pipefail
           (
@@ -139,13 +278,16 @@ jobs:
           name: stage-time-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             stage-time/result.json
+            stage-time/scenarios.json
             stage-time/verdict.txt
             stage-time/admin.log
+          if-no-files-found: warn
           retention-days: 14
 
   chain-oracle:
     name: Chains of stopped Stages (100 seeds)
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'stage-time')
+    # Not beside a measurement by hand: it measures, the chains are the nightly's.
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'stage-time')) && !inputs.smallest_install && (inputs.pages || '3620') == '3620'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
