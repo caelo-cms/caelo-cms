@@ -640,10 +640,12 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
       expect: "0.12.28@release-contract,0.12.33@target",
     },
     {
-      name: "R needs a converge, upgrader route: the converge job's work",
+      name: "R needs a converge, upgrader route: the converge job's work, named by the target",
       candidates: [release("0.12.28", { infraContractVersion: 33 })],
       route: "app_roll",
       expect: "needs_cloud_shell/infra-contract",
+      reasonContains:
+        "v0.12.33 changes this install's cloud setup (infrastructure contract 32 → 33",
     },
     {
       name: "an older R whose contract the services run is taken over a newer one that fits neither",

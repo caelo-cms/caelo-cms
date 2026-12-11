@@ -369,8 +369,16 @@ function assessStep(
   const infraChange =
     contract !== null && needsConverge({ infraContractVersion }, manifest.infraContractVersion);
   if (infraChange && !converge) {
+    // Named by the request's release: a stone that changes the cloud setup
+    // means the target does too (contracts only grow), and the admin
+    // routes the target's next request to the converge job.
     return asStop(
-      infraChangeStop(target, infraContractVersion, manifest.infraContractVersion, facts),
+      infraChangeStop(
+        facts.version,
+        infraContractVersion,
+        Math.max(manifest.infraContractVersion, facts.infraContractVersion),
+        facts,
+      ),
     );
   }
   // On the converge route the contract bump is the job's work, not a
