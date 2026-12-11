@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { ensureOwnerBootstrapToken } from "@caelo-cms/admin-core";
+import { ensureOwnerBootstrapToken, proveOrganisationFromRequest } from "@caelo-cms/admin-core";
 import { execute } from "@caelo-cms/query-api";
 import { error, fail, redirect } from "@sveltejs/kit";
 import { opErrorMessage } from "#lib/server/op-error.js";
@@ -85,6 +85,19 @@ export const actions: Actions = {
     if (!email || !password || !displayName) {
       return fail(400, { email, displayName, error: "All fields are required." });
     }
+    // Behind Google IAP, the first Owner is the account IAP let in, and
+    // while IAP signs in with its Google-managed client that account's
+    // domain is the project organisation's: recorded for the identity gate
+    // (admin-core security/organisation-proof.ts). Not proven (another
+    // provider, no verifiable assertion, a client of this project, a
+    // consumer domain) records nothing and blocks nothing.
+    const proof = await proveOrganisationFromRequest(request, email);
+    if (proof.kind === "mismatch") {
+      return fail(400, { email, displayName, error: proof.message });
+    }
+    if (proof.kind === "unproven") {
+      console.info(`[setup] no organisation recorded: ${proof.reason}`);
+    }
     // Password policy, the bootstrap-token gate and its single-use
     // redemption all run inside users.create_first_owner's transaction, so
     // a rejected attempt never burns the token (PR #863, L-06).
@@ -93,6 +106,9 @@ export const actions: Actions = {
       password,
       displayName,
       ...(token ? { bootstrapToken: token } : {}),
+      ...(proof.kind === "proven"
+        ? { organisation: { domain: proof.domain, assertedEmail: proof.assertedEmail } }
+        : {}),
     });
     if (!result.ok) {
       // Surfaces the password-strength / token reason, "setup already

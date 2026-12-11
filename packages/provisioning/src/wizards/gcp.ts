@@ -130,6 +130,7 @@ import {
   checkRemoteMcpIdentityEnv,
   ensureRemoteMcpEdge,
   findRemoteMcpTarget,
+  orgDomainNotReadNote,
   type RemoteMcpTarget,
   resolveStackRemoteMcpIdentity,
 } from "../remote-mcp.js";
@@ -1815,13 +1816,8 @@ async function stepResolveRemoteMcpIdentity(
   if (!resolved.ok) return failed(resolved.error);
   s.stop(green(`Remote-MCP URLs read (${resolved.identity.mcpPublicUrl})`));
   if (resolved.orgDomainError && when === "after") {
-    // #914 — without the organisation's domain the admin cannot tell who
-    // IAP's built-in sign-in admits, so it refuses new users until the
-    // Owner sets up Google sign-in. Say so now rather than at the first
-    // invite.
-    log.warn(
-      `Could not read this project's Google organisation (${resolved.orgDomainError}). Set up Google sign-in under Settings → Google sign-in before adding users, or re-run ${bold(selfCommand("upgrade"))} as an account with the Organization Viewer role.`,
-    );
+    // #914 — no step here: Settings → Google sign-in shows what the admin needs.
+    log.info(orgDomainNotReadNote(resolved.orgDomainError));
   }
   return { target, identity: resolved.identity };
 }

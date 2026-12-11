@@ -26,13 +26,17 @@ import {
   type GoogleSignInConfigureResult,
   googleIapGate,
   googleSignInClientInputSchema,
+  offerOrganisationConfirmation,
+  organisationProofEnabled,
   preflightGoogleSignInClient,
+  provenOrganisationDomain,
+  proveOrganisationFromRequest,
   recheckGoogleSignIn,
   removeGoogleSignInClient,
   type SelfCheckLine,
   saveGoogleSignInClient,
 } from "@caelo-cms/admin-core";
-import { execute } from "@caelo-cms/query-api";
+import { execute, SYSTEM_ACTOR_ID } from "@caelo-cms/query-api";
 import { fail } from "@sveltejs/kit";
 import { assertCsrfToken } from "#lib/server/csrf.js";
 import {
@@ -55,22 +59,21 @@ async function configuredClient(locals: App.Locals): Promise<ConfiguredClient> {
   return (r.value as { client: ConfiguredClient }).client;
 }
 
-/**
- * The users who can sign in only through this client: outside the
- * organisation IAP's built-in sign-in admits. Shown while it is missing,
- * and in the warning before removing it.
- */
-async function usersNeedingClient(
-  locals: App.Locals,
-  organisationDomains: readonly string[] | "none" | "unknown",
-): Promise<string[]> {
+/** The emails of the users with a role: only they pass IAP at all (users.operator_access_members). */
+async function emailsWithRoles(locals: App.Locals): Promise<string[]> {
   const { adapter, registry } = getQueryContext();
   const r = await execute(registry, adapter, locals.ctx, "users.list", {});
   if (!r.ok) throw new Error(`users.list failed: ${JSON.stringify(r.error)}`);
   const users = (r.value as { users: { email: string; roles: string[] }[] }).users;
-  // Only users with a role pass IAP at all (users.operator_access_members).
-  const emails = users.filter((u) => u.roles.length > 0).map((u) => u.email);
-  return emailsNeedingSignInClient(googleIapGate(organisationDomains), emails);
+  return users.filter((u) => u.roles.length > 0).map((u) => u.email);
+}
+
+/** The organisation domain a verified IAP sign-in proved (migration 1191), or null. */
+async function provenRecord(locals: App.Locals): Promise<string | null> {
+  const { adapter, registry } = getQueryContext();
+  const r = await execute(registry, adapter, locals.ctx, "google_organisation.get", {});
+  if (!r.ok) throw new Error(`google_organisation.get failed: ${JSON.stringify(r.error)}`);
+  return (r.value as { record: { domain: string } | null }).record?.domain ?? null;
 }
 
 export const load: PageServerLoad = async ({ locals }) => {
@@ -80,14 +83,32 @@ export const load: PageServerLoad = async ({ locals }) => {
     return {
       availability,
       client: null,
+      organisation: "unknown" as readonly string[] | "none" | "unknown",
+      organisationProven: false,
+      organisationProofEnabled: organisationProofEnabled(),
+      offerOrganisationConfirmation: false,
       outsideOrganisation: [] as string[],
       redirectChecks: [] as SelfCheckLine[],
     };
   }
-  const [client, outsideOrganisation] = await Promise.all([
+  const [client, emails, record] = await Promise.all([
     configuredClient(locals),
-    usersNeedingClient(locals, availability.organisationDomains),
+    emailsWithRoles(locals),
+    provenRecord(locals),
   ]);
+  // The provisioner's record, else the domain a verified sign-in proved
+  // (identity-gate.ts). The proof is about the organisation, so it holds
+  // with or without a client: the list is also the warning before removing
+  // one.
+  const proven = provenOrganisationDomain(availability.organisationDomains, record);
+  // The users who can sign in only through the client: outside the
+  // organisation IAP's built-in sign-in admits.
+  const outsideOrganisation = emailsNeedingSignInClient(
+    googleIapGate(availability.organisationDomains),
+    emails,
+    record,
+  );
+  const organisation = proven ? [proven] : availability.organisationDomains;
   // Two read-only GETs of Google's authorize endpoint (preflight.ts).
   const redirectChecks = client
     ? await checkClientRedirectUris(deps().check ?? { fetch }, {
@@ -96,7 +117,20 @@ export const load: PageServerLoad = async ({ locals }) => {
         brokerRedirectUri: availability.brokerRedirectUri,
       })
     : [];
-  return { availability, client, outsideOrganisation, redirectChecks };
+  return {
+    availability,
+    client,
+    organisation,
+    organisationProven: proven !== null,
+    organisationProofEnabled: organisationProofEnabled(),
+    offerOrganisationConfirmation: offerOrganisationConfirmation({
+      signInClientConfigured: client !== null,
+      organisation,
+      proven: proven !== null,
+    }),
+    outsideOrganisation,
+    redirectChecks,
+  };
 };
 
 /** A configure result as the page's `form`; failures as 4xx/5xx with the step. */
@@ -233,6 +267,69 @@ export const actions: Actions = {
         deps(),
       ),
     );
+  },
+
+  /**
+   * Prove the organisation from this Owner's own IAP sign-in (admin-core
+   * security/organisation-proof.ts) and record it for the identity gate,
+   * replacing an earlier record (a wrong one is corrected this way). Nothing
+   * is taken from the form.
+   */
+  confirm_organisation: async ({ request, locals }) => {
+    requirePermission(locals, "settings.write");
+    const form = await request.formData();
+    await assertCsrfToken(form, locals);
+    const user = locals.user;
+    if (!user) return fail(401, { action: "confirm_organisation", error: "Sign in again." });
+    // Until #1983 pins IAP's managed client, no sign-in can prove it; the
+    // page offers no button then, and a crafted POST changes nothing.
+    if (!organisationProofEnabled()) {
+      return fail(409, {
+        action: "confirm_organisation",
+        error:
+          "Caelo cannot take the organisation from a Google sign-in on this release. Set up Google sign-in below to add new users.",
+      });
+    }
+    const proof = await proveOrganisationFromRequest(request, user.email);
+    if (proof.kind !== "proven") {
+      return fail(400, {
+        action: "confirm_organisation",
+        error:
+          proof.kind === "mismatch"
+            ? proof.message
+            : `Your Google sign-in does not prove this project's organisation: ${proof.reason}. Set up Google sign-in below instead; it admits any Google account that is a user here.`,
+      });
+    }
+    const { adapter, registry } = getQueryContext();
+    // The proof is the route's (IAP's signed assertion for this Owner);
+    // the op is the system's, which alone writes the record.
+    const r = await execute(
+      registry,
+      adapter,
+      { actorId: SYSTEM_ACTOR_ID, actorKind: "system", requestId: locals.ctx.requestId },
+      "google_organisation.record",
+      { organisation: { domain: proof.domain, assertedEmail: proof.assertedEmail } },
+    );
+    if (!r.ok) {
+      return fail(500, {
+        action: "confirm_organisation",
+        error: `The organisation could not be recorded: ${JSON.stringify(r.error)}`,
+      });
+    }
+    const written = r.value as { recorded: boolean; replaced: string | null };
+    if (!written.recorded) {
+      return fail(500, {
+        action: "confirm_organisation",
+        error:
+          "The organisation was proven but not recorded. Try again; if it keeps failing, the admin's log names the database error.",
+      });
+    }
+    return {
+      action: "confirm_organisation",
+      ok: true as const,
+      domain: proof.domain,
+      replaced: written.replaced,
+    };
   },
 
   check: async ({ request, locals }) => {
