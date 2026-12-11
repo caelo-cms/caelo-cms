@@ -49,6 +49,12 @@ export interface RenderGate {
   readonly pluginId: string;
   readonly point: RenderOwnRowsPoint;
   /**
+   * #1970 — the part of the declaration the call is held to, as refusals
+   * name it: the point, or `listResolve.units.<kind>` for a call about one
+   * kind of list unit.
+   */
+  readonly declaration: string;
+  /**
    * What the call read by keys it found itself (`byKey`) and through its
    * scope. No page's record takes these: which keys a call reads depends
    * on every item it is asked about, so a page records a `byKey` table
@@ -267,6 +273,7 @@ export function renderGate(args: {
     pluginSlug: plugin.slug,
     pluginId: pid,
     point: args.point,
+    declaration: point,
     noted,
     refusals,
     refuse,

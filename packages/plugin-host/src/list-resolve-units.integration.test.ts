@@ -32,6 +32,10 @@ let pageId = "";
 let asked: (ListResolveScope | undefined)[] = [];
 /** Read every page's face (`pages.list`) in a call that carries plugin sources. */
 let pagesForSources = false;
+/** The content the scope names, and which call answers an address of its local list. */
+const CONTENT = "19700000-0000-4000-8000-0000000000c1";
+const CONTENT_ADDRESS = `instance/${CONTENT}/links/item/i1/label`;
+let instanceAnsweredBy: "none" | "main" | "own" = "none";
 
 const probe = definePlugin({
   slug: SLUG,
@@ -58,8 +62,9 @@ const probe = definePlugin({
       byKey: [{ table: "translations", column: "address", as: "address" }],
       tables: ["langs"],
       core: [{ operation: "pages.list", pages: "scope" }],
-      // A plugin source's overlay reads the languages and its translations.
-      units: { source: { tables: ["langs"] } },
+      // A plugin source's overlay reads the languages and its translations;
+      // so does a content's local list.
+      units: { source: { tables: ["langs"] }, instance: { tables: ["langs"] } },
     },
   },
   operations: {
@@ -73,7 +78,13 @@ const probe = definePlugin({
         await cms.call("pages.list", { pageIds: scope?.pageIds });
       if (pagesForSources && (scope?.sources?.length ?? 0) > 0)
         await cms.call("pages.list", { pageIds: [pageId] });
-      return { overlays: {} };
+      // The call about the pages (`main`) or the call about the content (`own`).
+      const answers =
+        (instanceAnsweredBy === "main" && (scope?.pageIds.length ?? 0) > 0) ||
+        (instanceAnsweredBy === "own" && (scope?.contentInstanceIds.length ?? 0) > 0);
+      return {
+        overlays: answers ? { de: { values: { [CONTENT_ADDRESS]: "Eintrag" }, hidden: [] } } : {},
+      };
     },
   },
 });
@@ -163,18 +174,19 @@ const source = {
 const ask = () =>
   askListResolve([loadedPlugins.bySlug(SLUG) as never], ["de"], MAIN_RENDER, () => ({
     listIds: [],
-    contentInstanceIds: [],
+    contentInstanceIds: [CONTENT],
     pageIds: [pageId],
     sources: [source],
   }));
 
 describe("#1970 — a declared kind of list unit is asked in a call of its own", () => {
-  it("asks the plugin sources apart from the pages, the source call naming its sources only", async () => {
+  it("asks the plugin sources and the contents apart from the pages, each call naming its own units only", async () => {
     asked = [];
     await ask();
     expect(asked).toEqual([
       { listIds: [], contentInstanceIds: [], pageIds: [pageId] },
       { listIds: [], contentInstanceIds: [], pageIds: [], sources: [source] },
+      { listIds: [], contentInstanceIds: [CONTENT], pageIds: [] },
     ]);
   });
 
@@ -188,6 +200,29 @@ describe("#1970 — a declared kind of list unit is asked in a call of its own",
       );
     } finally {
       pagesForSources = false;
+    }
+  });
+
+  it("refuses an answer a call was not asked about: a content's address from the call about the pages", async () => {
+    // From wider reads (the whole declaration's): a page showing the content
+    // records only what its units read, and would follow none of them.
+    instanceAnsweredBy = "main";
+    try {
+      await expect(ask()).rejects.toThrow(
+        `render point listResolve of plugin "${SLUG}" answered "${CONTENT_ADDRESS}" in the call about the rest of the scope, though instance units are asked in calls of their own (renderOwnRows.listResolve.units.instance)`,
+      );
+    } finally {
+      instanceAnsweredBy = "none";
+    }
+  });
+
+  it("takes the same address from the call about the content (the negative control)", async () => {
+    instanceAnsweredBy = "own";
+    try {
+      const answer = await ask();
+      expect(answer.plugins[0]?.overlays.de?.values[CONTENT_ADDRESS]).toBe("Eintrag");
+    } finally {
+      instanceAnsweredBy = "none";
     }
   });
 });

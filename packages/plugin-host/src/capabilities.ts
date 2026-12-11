@@ -1451,7 +1451,7 @@ export function refusedInDeclaredRender<T extends object>(handles: T, gate: Rend
     if (typeof value === "function")
       return () => {
         throw gate.refuse(
-          `render point ${gate.point} of plugin "${gate.pluginSlug}": ctx.${path}() is not read in a render that declares its reads — what it answers is no row renderOwnRows declares, so no page would follow its change; read it in a tool or worker and keep the result in a declared table`,
+          `render point ${gate.declaration} of plugin "${gate.pluginSlug}": ctx.${path}() is not read in a render that declares its reads — what it answers is no row renderOwnRows declares, so no page would follow its change; read it in a tool or worker and keep the result in a declared table`,
         );
       };
     if (value !== null && typeof value === "object")

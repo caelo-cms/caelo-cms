@@ -376,7 +376,10 @@ Beyond the journal:
   kind's overlay reads (`renderOwnRows.listResolve.units`, #1970), only
   those, and the host holds the overlay to them: it asks a declared kind's
   units in a list-resolve call of their own, gated to that kind's tables,
-  core operations and addresses (`listResolveCalls`, `unitRenderSpec`).
+  core operations and addresses (`listResolveCalls`, `unitRenderSpec`),
+  and takes from each call only the addresses it was asked about
+  (`answeredOutsideCall`): an overlay of a unit from wider reads would
+  follow none of them.
   international-site's plugin sources read their translations, the
   language registry and the list types only, so a page that shows the
   language switcher does not take the scope's `pages.list` and
