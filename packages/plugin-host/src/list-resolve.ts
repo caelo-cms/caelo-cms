@@ -218,7 +218,12 @@ export async function askListResolve(
     // #1970 — a kind of unit the declaration says what its overlay reads is
     // asked in calls of its own, held to that, and so is its answer.
     const calls = listResolveCalls(lp, scopeFor(lp.slug));
-    const apart = new Set(calls.flatMap((c) => (c.unit ? [c.unit] : [])));
+    // Every kind the plugin declares, split this time or not: a batch whose
+    // own pages were kept asks no page call, and the main call must still
+    // not answer a page's properties over the kept part.
+    const apart = new Set(
+      Object.keys(lp.definition.renderOwnRows?.listResolve?.units ?? {}) as ListUnitKind[],
+    );
     /** A failed call: a preview renders the stored values and flags the plugin (#1087), a build stops. */
     const fail = (reason: string): void => {
       if (!reportPluginRenderFailure(scope, { slug: lp.slug, point: "list-resolve", reason }))

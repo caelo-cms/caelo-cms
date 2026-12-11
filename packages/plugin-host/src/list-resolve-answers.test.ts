@@ -64,6 +64,20 @@ describe("#1970 — what a list-resolve call may answer", () => {
     expect(answeredOutsideCall(answer(["elsewhere"]), sources, apart)).not.toBeNull();
   });
 
+  it("refuses a declared kind from the call about the rest even when no call of that kind was made", () => {
+    // A batch whose own pages were all kept: no page call this time.
+    const kept = listResolveCalls(plugin({ page: {} }), {
+      listIds: ["list-1"],
+      contentInstanceIds: [],
+      pageIds: [],
+    });
+    expect(kept.map((c) => c.unit ?? "rest")).toEqual(["rest"]);
+    const declared = new Set(["page"] as const);
+    expect(
+      answeredOutsideCall(answer([`page/${PAGE}/props/a`]), kept[0] as never, declared),
+    ).toContain("page units are asked in calls of their own");
+  });
+
   it("lets the call about the rest answer anything but the kinds asked apart", () => {
     if (!main) throw new Error("calls");
     expect(

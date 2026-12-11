@@ -216,6 +216,21 @@ describe("#1970 — a declared kind of list unit is asked in a call of its own",
     }
   });
 
+  it("refuses it too when no call about contents was made (a batch whose contents were all kept)", async () => {
+    instanceAnsweredBy = "main";
+    try {
+      await expect(
+        askListResolve([loadedPlugins.bySlug(SLUG) as never], ["de"], MAIN_RENDER, () => ({
+          listIds: [],
+          contentInstanceIds: [],
+          pageIds: [pageId],
+        })),
+      ).rejects.toThrow("instance units are asked in calls of their own");
+    } finally {
+      instanceAnsweredBy = "none";
+    }
+  });
+
   it("takes the same address from the call about the content (the negative control)", async () => {
     instanceAnsweredBy = "own";
     try {
