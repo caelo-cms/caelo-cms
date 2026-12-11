@@ -41,7 +41,7 @@ import { loadBranchReferenceScope, scanScopeChunked } from "../links/reference-p
 import { loadReferenceSources } from "../links/reference-sources.js";
 import { buildReferenceGate, checkReferences } from "../ops/content/link-integrity.js";
 import { loadPublishPageUrlStyle } from "../ops/content/public-urls.js";
-import { ORACLE_SYS, OracleSite } from "./fixtures/incremental-oracle.js";
+import { ORACLE_HUMAN, ORACLE_SYS, OracleSite } from "./fixtures/incremental-oracle.js";
 
 const PFX = `t1926-${Date.now().toString(36)}`;
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL as string;
@@ -116,6 +116,18 @@ async function literalBody(pageId: string, path: string): Promise<void> {
   );
 }
 
+/** #1960 — the page's body: a link to an image of the library. */
+async function mediaLinkBody(pageId: string, assetId: string): Promise<void> {
+  await site.body(pageId, "Links to a picture", ids.target as string);
+  await site.sql(
+    (tx) => tx`UPDATE content_instances ci
+               SET "values" = jsonb_set(ci."values", '{more,href}', to_jsonb(${`caelo:media/${assetId}`}::text))
+               FROM page_modules pm
+               WHERE pm.page_id = ${pageId}::uuid AND pm.content_instance_id = ci.id
+                 AND ci."values" ? 'more'`,
+  );
+}
+
 /** A run of the staging target to record a check on. */
 async function newRun(): Promise<string> {
   const runId = crypto.randomUUID();
@@ -171,6 +183,14 @@ async function records(): Promise<unknown[]> {
     (tx) => tx`SELECT page_id::text AS page_id, keys, issues, pending_import, target_face
                FROM stage_reference_pages WHERE target_id = ${site.stagingTargetId}::uuid
                ORDER BY page_id`,
+  );
+}
+
+/** #1964 — the reference keys as rows, which the readers come from. */
+async function keyRows(): Promise<unknown[]> {
+  return site.sql(
+    (tx) => tx`SELECT page_id::text AS page_id, key::text AS key FROM stage_reference_keys
+               WHERE target_id = ${site.stagingTargetId}::uuid ORDER BY page_id, key`,
   );
 }
 
@@ -323,11 +343,83 @@ describe("#1926 — the reference check kept per page", () => {
     );
   });
 
-  it("a media file, a kind the check does not follow page by page: every page is checked again", async () => {
+  it("a template's markup, a kind the check does not follow page by page: every page is checked again", async () => {
     await mutateAndCheck(
-      () => site.media("a-new-picture"),
+      () =>
+        site.run("templates.update", {
+          templateId: site.templateId,
+          html: '<!doctype html><html><head><title>T</title></head><body><main><caelo-slot name="content">_</caelo-slot></main></body></html>',
+        }),
       (c) => expect(c.everyPage).toContain("does not yet follow page by page"),
     );
+  }, 300_000);
+
+  // #1960 — images are followed page by page: the pages whose references
+  // name an image (by id, or by the slug it has now) are checked again.
+  proof("an upload no page names: no page is checked again", async () => {
+    await mutateAndCheck(
+      () => site.media("a-new-picture"),
+      (c) => expect(c).toMatchObject({ everyPage: null, checked: 0 }),
+    );
+  });
+
+  proof("an image a page links, deleted: that page is checked again", async () => {
+    const picture = await site.media("linked-picture");
+    ids.pictureLinker = await site.page("picture-linker");
+    await mediaLinkBody(ids.pictureLinker, picture);
+    const c = await mutateAndCheck(
+      () => site.run("media.delete", { assetId: picture, force: true }, ORACLE_HUMAN),
+      pagesOnly(1),
+    );
+    // The link it holds is broken now, and the check says so.
+    expect(JSON.stringify(c.record)).toContain(picture);
+  });
+
+  proof("a new rendition of an image a page links: that page is checked again", async () => {
+    const picture = await site.media("rendered-picture");
+    ids.renditionLinker = await site.page("rendition-linker");
+    await mediaLinkBody(ids.renditionLinker, picture);
+    await mutateAndCheck(
+      () =>
+        site.sql(
+          (tx) => tx`
+            INSERT INTO media_variants
+              (asset_id, variant, format, width, height, size_bytes, storage_key,
+               content_sha256, gzip_sha256, gzip_size, digest_profile)
+            SELECT asset_id, 'webp-600', format, 600, 338, size_bytes, storage_key,
+                   content_sha256, gzip_sha256, gzip_size, digest_profile
+              FROM media_variants WHERE asset_id = ${picture}::uuid AND variant = 'webp-1200'`,
+        ),
+      pagesOnly(1),
+    );
+  });
+
+  it("review of #1972 — negative control: without its image keys, a page whose linked image is deleted is not checked again, and its record misses the broken link", async () => {
+    const picture = await site.media("control-picture");
+    const linker = await site.page("control-linker");
+    await mediaLinkBody(linker, picture);
+    await check();
+    // The page's image keys taken from its record: arrays and rows alike,
+    // so the rows stay in step with the arrays.
+    const taken = (await site.sql(async (tx) => {
+      await tx`UPDATE stage_reference_pages
+               SET keys = ARRAY(SELECT k FROM unnest(keys) AS k WHERE k NOT LIKE 'media%')
+               WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${linker}::uuid`;
+      return tx`DELETE FROM stage_reference_keys
+                WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${linker}::uuid
+                  AND key LIKE 'media%'
+                RETURNING key`;
+    })) as { key: string }[];
+    expect(taken.map((t) => t.key)).toContain(`media:${picture}`);
+    await site.run("media.delete", { assetId: picture, force: true }, ORACLE_HUMAN);
+    const blind = await check();
+    // Nothing else reaches the page: it keeps a record without the finding.
+    expect(blind).toMatchObject({ everyPage: null, checked: 0 });
+    expect(JSON.stringify(blind.record)).not.toContain(picture);
+    expect(JSON.stringify(await wholeSite())).toContain(picture);
+    // A rebuild of every page's record restores it.
+    const rebuilt = await check("after a negative control");
+    expect(rebuilt.record).toEqual(await wholeSite());
   }, 300_000);
 
   it("a page created where a redirect sends a literal path: the content naming the old path is checked again (review of #1926)", async () => {
@@ -422,14 +514,37 @@ describe("#1926 — the reference check kept per page", () => {
   it("the records the Stages maintained equal a rebuild from source (CLAUDE.md §2, review of #1926)", async () => {
     await check();
     const maintained = await records();
+    const maintainedKeys = await keyRows();
+    // #1964 — the keys as rows the checks maintained equal their arrays.
+    expect(maintainedKeys.length).toBeGreaterThan(0);
+    expect((await site.keyRowsDrift()).references).toEqual([0, 0]);
     const rebuilt = await site.run<{ checked: number }>("links.rebuild_reference_records", {
       targetId: site.stagingTargetId,
     });
     expect(rebuilt.checked).toBeGreaterThan(0);
     expect(await records()).toEqual(maintained);
+    expect(await keyRows()).toEqual(maintainedKeys);
     // The rebuild keeps the records usable: the next check plans from them.
     const next = await check();
     expect(next.everyPage).toBeNull();
+  }, 300_000);
+
+  it("#1964 — records whose writer did not keep the keys as rows: the next check rebuilds the rows from the arrays", async () => {
+    await check();
+    // As a check that predates the rows leaves them: it moves updated_at,
+    // not the mark, and keeps no row (here: every row lost).
+    await site.sql(async (tx) => {
+      await tx`UPDATE stage_reference_state SET updated_at = clock_timestamp()
+               WHERE target_id = ${site.stagingTargetId}::uuid`;
+      await tx`DELETE FROM stage_reference_keys WHERE target_id = ${site.stagingTargetId}::uuid`;
+    });
+    expect((await site.keyRowsDrift()).references[0]).toBeGreaterThan(0);
+    const next = await check();
+    expect(next.record).toEqual(await wholeSite());
+    expect((await site.keyRowsDrift()).references).toEqual([0, 0]);
+    // A check that keeps them is vouched for again: the next one rebuilds nothing.
+    const idle = await check();
+    expect(idle).toMatchObject({ everyPage: null, checked: 0 });
   }, 300_000);
 
   it("records of another check, or of a release, check every page (review of #1926)", async () => {

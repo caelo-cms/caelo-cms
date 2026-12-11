@@ -202,6 +202,17 @@ export const ALLOWED: readonly AllowedRule[] = [
     op: "withAdminTransaction",
     reason: FIXTURE("tests rewrite and delete their modules by slug or display name"),
   },
+  // The media library's search (`media.list` with a query, find_media).
+  // Planned as a walk of media_assets_recent_idx (advisory) or as a bitmap
+  // read of a partial live-row index (gated), depending on the statistics
+  // the shard's earlier files left; the entry covers both (#1966).
+  {
+    table: "public.media_assets",
+    op: "media.list",
+    filter: "(deleted_at IS NULL) AND ((alt ~~* ?) OR (original_name ~~* ?))",
+    reason:
+      "A substring search of the live media rows (migration 0476, #1297): ILIKE is not leakproof, so under the forced row security no index can serve it (a trigram index never drives it, and migrations/src/rls-planner.integration.test.ts refuses one). The search reads every live media row by design.",
+  },
   {
     table: "public.theme_snapshots",
     op: "withAdminTransaction",

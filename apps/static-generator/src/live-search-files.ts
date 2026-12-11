@@ -15,7 +15,7 @@
 import { FEED_ENTRY_LIMIT } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
 import { renderAtomFeed } from "./atom-feed.js";
-import { type FeedEntry, feedEntryOrder } from "./content-states.js";
+import { type FeedEntry, sameGoLiveOrder } from "./content-states.js";
 
 /** A feed as {@link renderAtomFeed} wrote it. */
 export interface ParsedAtomFeed {
@@ -99,16 +99,27 @@ export function parseAtomFeed(xml: string): ParsedAtomFeed {
 }
 
 /**
- * The live feed with `changed` pages brought up to date: their entries carry
- * the new date (an entry is added when the page was not among the newest),
- * the newest {@link FEED_ENTRY_LIMIT} stay, newest first, as a full build
- * orders them.
+ * The live feed with `changed` pages brought up to date (a plugin-data
+ * release, #1155): their entries carry the new date and go first, since
+ * their change goes live now, after every version the feed holds; among
+ * them {@link sameGoLiveOrder}. Every other entry keeps its place, which a
+ * full build gave it by when its version went live, and the newest
+ * {@link FEED_ENTRY_LIMIT} stay. That is the order a full build over the
+ * record gives once this release is recorded (review of #1972: a re-sort
+ * by content date dropped a page published with a draft date). The feed's
+ * `<updated>` becomes `liveAt` when that is later, so it never goes back.
  */
-export function updateAtomFeed(xml: string, changed: readonly FeedEntry[]): string {
+export function updateAtomFeed(xml: string, changed: readonly FeedEntry[], liveAt: string): string {
   const feed = parseAtomFeed(xml);
-  const byId = new Map(feed.entries.map((e) => [e.pageId, e]));
-  for (const c of changed) byId.set(c.pageId, c);
-  const entries = [...byId.values()].sort(feedEntryOrder).slice(0, FEED_ENTRY_LIMIT);
+  if (changed.length === 0) return xml;
+  const ids = new Set(changed.map((c) => c.pageId));
+  const entries = [
+    ...[...changed].sort(sameGoLiveOrder),
+    ...feed.entries.filter((e) => !ids.has(e.pageId)),
+  ].slice(0, FEED_ENTRY_LIMIT);
+  const at = new Date(liveAt).toISOString();
+  let updated = feed.updated;
+  if (Date.parse(at) > Date.parse(updated)) updated = at;
   return renderAtomFeed({
     feedUrl: feed.feedUrl,
     siteUrl: feed.siteUrl,
@@ -116,7 +127,7 @@ export function updateAtomFeed(xml: string, changed: readonly FeedEntry[]): stri
     language: feed.language,
     hubUrl: feed.hubUrl,
     entries,
-    emptyUpdated: feed.updated,
+    updated,
   });
 }
 

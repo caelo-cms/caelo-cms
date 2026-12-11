@@ -68,7 +68,8 @@ it writes a token per page and form (`lists/page-updated.ts` in shared), and:
   gives the rendering page, and for any other page the page shows (a teaser
   list, a breadcrumb trail) the date that page had live when the build
   started; a page outside the record (noindex, the 404 page, one that goes
-  live with this build) shows its first publication;
+  live with this build) shows its first publication (for a page never live:
+  its last content change, below);
 - the editor preview and `preview_list_source` show the dates live now
   (`admin-core/src/search-feed/live-dates.ts`).
 
@@ -98,8 +99,34 @@ append, in the transaction that records the run:
 - **Stage.** The build compares every indexable page with the record (the
   same set the sitemap lists: not noindex, not the 404 page, not excluded by
   a plugin). Unchanged pages keep their date. A changed, moved or new page is
-  dated with the run's start (`publishAt`, the instant `first_published_at`
-  uses), so the HTML, the feed, the sitemap and the database agree. A full
+  dated with its last content change (#1954, `notLiveDate` in shared
+  `search-feed.ts`): `pages.updated_at`, never later than the run's start
+  (`publishAt`; a page edited while the build runs shows the run's start).
+  The same date is a never-live page's first publication everywhere the
+  build shows one (`article:published_time`, JSON-LD `datePublished`, the
+  news sitemap's publication date, the structured data plugins get, list
+  data's `first_published_at`), and Publish live stores it as the page's
+  `first_published_at` (`stampFirstPublished`: the `changed_at` of its
+  `added` change, for a page the build did not record `least(updated_at,
+  run start)`, which differs from what the build showed only for a noindex
+  page edited between the Stage and Publish live). So the HTML, the feed, the
+  sitemap and the database agree, and the date does not move from one Stage
+  to the next: a page that is not live yet is built again only when it
+  changes (epic #1872). A changed live page is dated with its content time
+  (review of #1972, static-generator `content-times.ts`): the latest
+  `updated_at` of the rows its render read that make up what it shows (its
+  row, its SEO row and page type, its template and layout, the modules it
+  renders with nested and override modules, their content instances, the
+  lists it renders, the images it shows), never later than the run's
+  start. So a change made in a content instance, a module, an SEO title or
+  an alt text is dated when it was made, the same at every Stage. When no
+  such row moved since the date the page has live (a linked page's
+  address, a plugin's data: docs/dev/build-record.md lists what is not
+  dated), Caelo cannot tell when it changed: the page is dated with the
+  run's start, as before #1954, and moves with every Stage until Publish
+  live (a clock page). A page's date in the feed and the sitemap is
+  therefore its edit time, not the time it went live (maintainer decision
+  on #1954). A full
   build also knows which live pages it no longer ships (`removed`). The Stage
   keeps this delta in `staged_page_changes`, with the record's head it was
   computed against (`deploy_runs.live_versions_base`). The two newest Stages
@@ -158,9 +185,30 @@ change, the removed pages included.
 
 ## The feed
 
-`/feed.xml` lists the 100 pages that changed last, newest first; on the same
-date the pages first published then come first, so a run that changes more
-pages than the feed holds never leaves its new pages out (#1900). Each entry
+`/feed.xml` lists up to 100 pages: those whose version went live last,
+newest first, whatever their content dates say (review of #1972). An
+entry's `updated` is its content date, but the feed is chosen and ordered
+by when that version went live: the time its run began recording in the
+live record (`live_page_versions.recorded_at`, the first of the run's rows,
+so one run's pages share it), and a baseline's date. A page that goes live
+today is in the feed today, though it was drafted last week and a hundred
+pages edited since went live with it. Among the pages of one go-live, a
+page first published then comes first (its publication and change dates
+are one, #1954), so a run that changes more pages than the feed holds never
+leaves its new pages out (#1900); then the newest content date; then the
+URL.
+
+Every writer keeps that order. A Stage ranks the pages it changes as going
+live with it, after every run the record holds (its start, or just after
+the record's newest run if that recorded after the Stage began), and the
+rest by the record. A plugin-data release puts the pages it changes first
+and leaves every other entry where it was (`updateAtomFeed`); the next
+Stage, reading the record that release wrote, gives the same order. The
+feed's own `<updated>` is the latest go-live it reflects: the Stage's when
+it changes anything (a removal too), else the record's newest run, and the
+release's when that is later. So it never goes back from one Publish live
+or release to the next; a rollback serves the restored build's feed as it
+was. Each entry
 carries `urn:uuid:<page id>` (permanent across URL changes), the canonical URL
 (made absolute against the site address when an override is relative),
 `published` (first publication) and `updated` (the change date), the `<title>`

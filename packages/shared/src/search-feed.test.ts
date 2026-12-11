@@ -6,6 +6,7 @@ import {
   indexNowKeyFile,
   isAnnouncedKind,
   isPublicSiteHost,
+  notLiveDate,
   pageChangeSchema,
   siteFeedLink,
   siteFeedTitle,
@@ -144,5 +145,30 @@ describe("isAnnouncedKind", () => {
       pageChangeSchema.safeParse({ ...change, fingerprintVersion: FINGERPRINT_VERSION + 1 })
         .success,
     ).toBe(false);
+  });
+});
+
+describe("notLiveDate (#1954)", () => {
+  const RUN = "2026-12-09T10:00:00.000Z";
+
+  it("is the page's last content change when it is before the run's start", () => {
+    expect(notLiveDate("2026-12-01T08:30:00.123Z", RUN)).toBe("2026-12-01T08:30:00.123Z");
+    expect(notLiveDate(new Date("2026-12-01T08:30:00.123Z"), new Date(RUN))).toBe(
+      "2026-12-01T08:30:00.123Z",
+    );
+  });
+
+  it("is the run's start for a page edited while the build runs", () => {
+    expect(notLiveDate("2026-12-09T10:00:00.500Z", RUN)).toBe(RUN);
+  });
+
+  it("does not move with the run: the same page shows the same date at every Stage", () => {
+    expect(notLiveDate("2026-12-01T08:30:00.000Z", RUN)).toBe(
+      notLiveDate("2026-12-01T08:30:00.000Z", "2026-12-24T18:00:00.000Z"),
+    );
+  });
+
+  it("refuses what is not a date", () => {
+    expect(() => notLiveDate("", RUN)).toThrow("not a date");
   });
 });

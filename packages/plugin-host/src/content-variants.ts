@@ -345,6 +345,7 @@ export function checkContentVariantValues(input: {
             "content-variants",
             `${input.key}/${name}`,
             checked.rule,
+            pluginMediaId(value),
           ),
         );
   }

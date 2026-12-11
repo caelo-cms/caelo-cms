@@ -111,6 +111,34 @@ export const BUILD_CHANGE_KINDS = [
 ] as const;
 export type BuildChangeKind = (typeof BUILD_CHANGE_KINDS)[number];
 
+/**
+ * #1954 — the date a page shows for content that is not live yet: a page
+ * that was never published (its first publication, `dateModified`, list
+ * data, the news sitemap, the structured data plugins get) and a live page
+ * whose staged content differs from what is live (its `dateModified` and
+ * `<lastmod>`). It is the page's last content change, `pages.updated_at`,
+ * never later than the build's run start (a page edited while the build
+ * runs shows the run's start, as a build that read it earlier would). It
+ * moves only when the page changes, so the page is not built again at
+ * every Stage (epic #1872); Publish live stamps this date as the page's
+ * first publication (`stampFirstPublished`), so the shipped HTML and the
+ * database agree. The one helper every such place uses.
+ *
+ * @param updatedAt the page's `updated_at` as the build read it
+ * @param runStart the build's run start (`publishAt`)
+ * @returns an ISO timestamp
+ */
+export function notLiveDate(updatedAt: string | Date, runStart: string | Date): string {
+  const updated = new Date(updatedAt).getTime();
+  const start = new Date(runStart).getTime();
+  if (Number.isNaN(updated) || Number.isNaN(start)) {
+    throw new Error(
+      `notLiveDate: not a date (updated_at ${String(updatedAt)}, run start ${String(runStart)})`,
+    );
+  }
+  return new Date(Math.min(updated, start)).toISOString();
+}
+
 /** Kinds announced to search engines: a change of what is live, not the baseline or a new date. */
 export function isAnnouncedKind(kind: PageVersionKind): boolean {
   return kind !== "baseline" && kind !== "redated" && kind !== "rehashed";

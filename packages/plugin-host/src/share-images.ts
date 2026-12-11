@@ -97,7 +97,7 @@ export async function resolveShareImages(
   const refuse = (slug: string, pageId: string, assetId: string | null, rule: string) =>
     refused.set(pageId, {
       assetId,
-      marker: pluginValueRefusedMarker(slug, PLUGIN_SHARE_IMAGES_POINT, "image", rule),
+      marker: pluginValueRefusedMarker(slug, PLUGIN_SHARE_IMAGES_POINT, "image", rule, assetId),
     });
 
   for (const lp of plugins) {

@@ -72,6 +72,11 @@ export interface ModuleDefinition {
   readonly fieldsJson: string;
   /** The fields the template engine renders with; undefined when there are none. */
   readonly fields: ComposeField[] | undefined;
+  /**
+   * Review of #1972 — its `updated_at` at this version, in milliseconds:
+   * what dates the content of the pages that render it (content-times.ts).
+   */
+  readonly updatedAt: number;
 }
 
 /**
@@ -136,6 +141,7 @@ interface DefinitionRow {
   css: string | null;
   js: string | null;
   fields: string | null;
+  updated_at: string | Date;
 }
 
 /** What one definition costs the cache, in characters. */
@@ -176,6 +182,7 @@ function definitionOf(row: DefinitionRow): ModuleDefinition {
     js,
     fieldsJson: fields,
     fields: parseModuleFields(fields),
+    updatedAt: new Date(row.updated_at).getTime(),
   };
 }
 
@@ -215,7 +222,7 @@ export class ModuleDefinitions {
       tx,
       sql`
         SELECT id::text AS id, xmin::text AS version,
-               slug, display_name, html, css, js, fields::text AS fields
+               slug, display_name, html, css, js, fields::text AS fields, updated_at
         FROM modules
         WHERE id = ANY(${uuidArray(misses)})
           AND deleted_at IS NULL
@@ -255,7 +262,7 @@ export class ModuleDefinitions {
     const rows = await this.#read(
       tx,
       sql`
-        SELECT m.id::text AS id, m.xmin::text AS version,
+        SELECT m.id::text AS id, m.xmin::text AS version, m.updated_at,
                (m.xmin::text = k.version) AS held,
                CASE WHEN m.xmin::text = k.version THEN NULL ELSE m.slug END AS slug,
                CASE WHEN m.xmin::text = k.version THEN NULL ELSE m.display_name END AS display_name,

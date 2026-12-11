@@ -26,8 +26,34 @@ import { type SQL, sql } from "drizzle-orm";
  * import made outside a chat, not stamped yet; and likewise their undos.
  * Runs in the transaction that creates the run, so the build reads exactly
  * the imports stamped here.
+ *
+ * Review of #1972 — a Stage also takes over every stamp a failed run kept
+ * ({@link unstampImportsOfFailedRun}: an environment shows the import by
+ * it). A Stage plans an import's pages only by the stamps of its own runs
+ * (`stampedImportKeys`), and nothing re-stamps a stamped import, so
+ * without this no Stage that does not continue the failed run would build
+ * them: staging, and with its Publish live production, would keep files
+ * without the import while the import reads as live. The stamp keeps its
+ * time (`staged_since`), so every environment that showed the import still
+ * does. Once this Stage succeeds the stamp names a run that did, and no
+ * later Stage plans the pages again; if it fails too, the next Stage takes
+ * the stamp over in turn. Only a Stage: an Owner's production build shows
+ * the import anyway and leaves staging's files as they are.
  */
 export async function stampImportsForRun(tx: TransactionRunner, runId: string): Promise<void> {
+  for (const [run, since] of [
+    [sql.raw("staged_run_id"), sql.raw("staged_since")],
+    [sql.raw("undo_staged_run_id"), sql.raw("undo_staged_since")],
+  ] as const) {
+    await tx.execute(sql`
+      UPDATE data_imports di
+      SET ${run} = r.id, updated_at = now()
+      FROM deploy_runs r JOIN deploy_targets t ON t.id = r.target_id
+      WHERE r.id = ${runId}::uuid AND t.env = 'staging'
+        AND di.release = 'stage' AND di.${since} IS NOT NULL
+        AND EXISTS (SELECT 1 FROM deploy_runs f WHERE f.id = di.${run} AND f.status = 'failed')
+    `);
+  }
   await tx.execute(sql`
     UPDATE data_imports di
     SET merged_at = COALESCE(di.merged_at, now()),
@@ -46,6 +72,52 @@ export async function stampImportsForRun(tx: TransactionRunner, runId: string): 
       AND di.release = 'stage' AND di.undo_staged_since IS NULL AND di.undone_at IS NOT NULL
       AND di.staged_since IS NOT NULL
       AND (di.undo_merged_at IS NOT NULL OR di.undo_chat_session_id IS NULL)
+  `);
+}
+
+/**
+ * #1959 — a run that failed takes its stamps back (`deploy.fail_run`, and a
+ * run marked failed because its process stopped). The stamp names the run
+ * whose build first shows the import; once that run failed, no build of it
+ * reaches staging, and a Stage that does not continue it would never plan
+ * the import's pages: nothing journals an import, so only a stamp makes a
+ * Stage build them (`stampedImportKeys`). Taken back, the import is merged
+ * and unstamped again, so the next run stamps it (`stampImportsForRun`),
+ * whether it continues the failed build or not, and plans its pages. An
+ * undo a later run stamped keeps the import's own stamp.
+ *
+ * Review of #1972 — only while no environment shows the import by that
+ * stamp: an environment shows it while its release pointer names a run
+ * that started at or after the stamp (the rule above, `importShownSql`),
+ * so then the stamp stays. A production build that started after a Stage
+ * stamped an import and froze its release still shows the import when that
+ * Stage fails afterwards. A run that succeeded without moving a pointer to
+ * such a run shows nothing of it: a Publish live of the Stage before (its
+ * pointer names that older Stage), a rollback, a plugin-data build. A
+ * stamp kept this way is taken over by the next Stage, which builds the
+ * import's pages ({@link stampImportsForRun}).
+ */
+export async function unstampImportsOfFailedRun(
+  tx: TransactionRunner,
+  runId: string,
+): Promise<void> {
+  await tx.execute(sql`
+    UPDATE data_imports di
+    SET undo_staged_run_id = NULL, undo_staged_since = NULL, updated_at = now()
+    WHERE di.undo_staged_run_id = ${runId}::uuid
+      AND NOT EXISTS (
+        SELECT 1 FROM projection_release_pointers p JOIN deploy_runs r ON r.id = p.run_id
+        WHERE r.started_at >= di.undo_staged_since
+      )
+  `);
+  await tx.execute(sql`
+    UPDATE data_imports di
+    SET staged_run_id = NULL, staged_since = NULL, updated_at = now()
+    WHERE di.staged_run_id = ${runId}::uuid AND di.undo_staged_since IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM projection_release_pointers p JOIN deploy_runs r ON r.id = p.run_id
+        WHERE r.started_at >= di.staged_since
+      )
   `);
 }
 

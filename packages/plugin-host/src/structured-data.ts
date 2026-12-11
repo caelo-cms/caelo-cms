@@ -110,7 +110,13 @@ export async function collectStructuredData(
   if (plugins.length === 0) return out;
 
   const refuse = (slug: string, r: StructuredDataRefusal) => {
-    const marker = pluginValueRefusedMarker(slug, PLUGIN_STRUCTURED_DATA_POINT, r.field, r.rule);
+    const marker = pluginValueRefusedMarker(
+      slug,
+      PLUGIN_STRUCTURED_DATA_POINT,
+      r.field,
+      r.rule,
+      r.mediaId ?? null,
+    );
     const list = out.refused.get(r.pageId) ?? [];
     if (!list.includes(marker)) list.push(marker);
     out.refused.set(r.pageId, list);
@@ -232,7 +238,7 @@ export async function collectStructuredData(
       const webPage: Record<string, unknown> = {};
       for (const [name, value] of part.webPage) {
         const v = resolver.value(value);
-        if ("rule" in v) refuse(a.slug, { pageId, field: name, rule: v.rule });
+        if ("rule" in v) refuse(a.slug, { pageId, field: name, ...v });
         else webPage[name] = v.json;
       }
       const nodes: Record<string, unknown>[] = [];
@@ -248,7 +254,7 @@ export async function collectStructuredData(
         };
         for (const [name, value] of node.props) {
           const v = resolver.value(value);
-          if ("rule" in v) refuse(a.slug, { pageId, field: name, rule: v.rule });
+          if ("rule" in v) refuse(a.slug, { pageId, field: name, ...v });
           else json[name] = v.json;
         }
         nodes.push(json);
@@ -267,6 +273,9 @@ export async function collectStructuredData(
 }
 
 /** Turns checked values into the JSON core writes, for one page. */
+/** A value the vocabulary refuses: the rule, and the image a media rule refused. */
+type Refused = { readonly rule: string; readonly mediaId?: string };
+
 class ValueResolver {
   constructor(
     private readonly siteBaseUrl: string,
@@ -276,7 +285,7 @@ class ValueResolver {
     private readonly ownHosts: ReadonlySet<string>,
   ) {}
 
-  value(value: CheckedValue): { json: unknown } | { rule: string } {
+  value(value: CheckedValue): { json: unknown } | Refused {
     if (value.k !== "list") return this.scalar(value);
     const json: unknown[] = [];
     for (const item of value.items) {
@@ -287,7 +296,7 @@ class ValueResolver {
     return { json };
   }
 
-  private ref(ref: CheckedRef): { json: unknown } | { rule: string } {
+  private ref(ref: CheckedRef): { json: unknown } | Refused {
     if ("core" in ref) {
       switch (ref.core) {
         case "organization":
@@ -305,7 +314,7 @@ class ValueResolver {
       : { json: { "@id": pageNodeId(url, ref.fragment) } };
   }
 
-  private scalar(value: CheckedScalar): { json: unknown } | { rule: string } {
+  private scalar(value: CheckedScalar): { json: unknown } | Refused {
     switch (value.k) {
       case "text":
       case "number":
@@ -321,7 +330,7 @@ class ValueResolver {
       }
       case "media": {
         const rule = this.mediaRules.get(value.id);
-        return rule ? { rule } : { json: { [MEDIA_PLACEHOLDER_KEY]: value.id } };
+        return rule ? { rule, mediaId: value.id } : { json: { [MEDIA_PLACEHOLDER_KEY]: value.id } };
       }
       case "url":
         return this.ownHosts.has(new URL(value.v).host)

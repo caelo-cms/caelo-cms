@@ -527,7 +527,10 @@ async function patchSearchFiles(args: {
       changedAt,
       publishedAt: c.firstPublishedAt,
     }));
-    bake.files.set(FEED_FILE, Buffer.from(updateAtomFeed(feed.toString("utf8"), entries), "utf8"));
+    bake.files.set(
+      FEED_FILE,
+      Buffer.from(updateAtomFeed(feed.toString("utf8"), entries, changedAt), "utf8"),
+    );
   }
 }
 

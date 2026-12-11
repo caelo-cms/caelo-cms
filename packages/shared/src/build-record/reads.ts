@@ -27,8 +27,12 @@
  *   or after the change (`page-set.ts`); ordering and limits are left out,
  *   which can only add pages to a plan, never drop one.
  * - **the clock** — the render showed the run's own start time
- *   (`publishAt`): a page that differs from what is live is dated with it,
- *   so it is built again at every Stage (epic #1872, round 1, decision 3).
+ *   (`publishAt`), so it is built again at every Stage: a news sitemap
+ *   entry (its window), and since #1954 only a page that is dated with the
+ *   run's start because nothing of its own dates its change (edited while
+ *   the build ran, or a live page whose row did not move since it went
+ *   live); any other page that differs from what is live shows its last
+ *   content change (`notLiveDate`).
  */
 
 import type { PageSetPredicate } from "./page-set.js";

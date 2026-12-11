@@ -60,7 +60,7 @@ Kinds with release `stage` follow the same path as every other change: nothing a
 |---|---|
 | draft | Written; editors see it, no environment does. |
 | waiting-for-build | The Stage that ships its chat merged it (`mergeChatImports`, in `chat.merge_draft_to_main` and `chat.merge_to_main`); an import made outside a chat is taken by the next build. |
-| staged | A build stamped it (`stampImportsForRun`, in `deploy.start_trigger`, either environment), and staging's release pointer names that run or a later one. |
+| staged | A build stamped it (`stampImportsForRun`, in `deploy.start_trigger`, either environment), and staging's release pointer names that run or a later one. A run that fails takes its stamps back (#1959, `unstampImportsOfFailedRun`): the import waits for the next build again, which stamps it and builds the pages that show it, whether or not it continues the failed one. The stamp stays only while an environment shows the import by it, that is while a release pointer names a run that started at or after the stamp. Such a kept stamp is taken over by the next Stage (`stampImportsForRun`), which builds the import's pages; the stamp keeps its time, so the environments that show the import still do, and once that Stage succeeds no later one plans them again. |
 | live | The live release pointer names that run or a later one. |
 | undo-pending / undone | The undo is a change of its own: it ships with the Stage of its chat and Publish live. |
 

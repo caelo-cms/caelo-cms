@@ -56,6 +56,7 @@ describe("the Stage's journal classification (#1878)", () => {
       "incremental-stage-plugins",
       "incremental-stage-seo",
       "incremental-stage-observers",
+      "incremental-stage-media",
     ]
       .map((f) =>
         readFileSync(
@@ -118,6 +119,27 @@ describe("the Stage's journal classification (#1878)", () => {
     });
     expect(changeKeys(change("modules"))).toEqual({ keys: [`module:${id}`] });
     expect(changeKeys(change("lists"))).toEqual({ keys: [`list:${id}`, "lists:*"] });
+  });
+
+  it("review of #1972 — a media update of its use counter only names no key; any other column does", () => {
+    const media = (op: string, changedColumns: string[] | null) => ({
+      ...change("media_assets"),
+      op,
+      changedColumns,
+    });
+    expect(changeKeys(media("update", ["last_used_at", "usage_count"]))).toEqual({ keys: [] });
+    expect(changeKeys(media("update", ["updated_at", "usage_count"]))).toEqual({ keys: [] });
+    expect(changeKeys(media("update", ["alt", "usage_count"]))).toEqual({
+      keys: [`media:${id}`, "media:*"],
+    });
+    // Unknown columns, and an insert or a delete, name the image as before.
+    expect(changeKeys(media("update", null))).toEqual({ keys: [`media:${id}`, "media:*"] });
+    expect(changeKeys(media("insert", null))).toEqual({ keys: [`media:${id}`, "media:*"] });
+    expect(changeKeys(media("delete", null))).toEqual({ keys: [`media:${id}`, "media:*"] });
+    // Another kind's column of the same name is no exception.
+    expect(
+      changeKeys({ ...change("modules"), op: "update", changedColumns: ["usage_count"] }),
+    ).toEqual({ keys: [`module:${id}`] });
   });
 
   it("builds everything on a change the record cannot follow, and names it", () => {

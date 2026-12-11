@@ -24,6 +24,7 @@ import {
 } from "./plan.js";
 import {
   type BuildProgress,
+  depKeyRowsInStep,
   type FaceChange,
   loadBuildRuns,
   loadChanges,
@@ -33,7 +34,9 @@ import {
   loadRunBuilds,
   loadRunPluginReads,
   mergeReads,
+  rebuildDepKeyRows,
   recordReader,
+  runsKeptKeyRows,
   runsNeitherEndedNorContinued,
 } from "./record-io.js";
 import type { SiteKey } from "./site-key.js";
@@ -142,6 +145,14 @@ export interface BuildPlan {
    * run records them with its progress, before any row of its own.
    */
   readonly faceChanges: readonly Omit<FaceChange, "runId">[];
+  /**
+   * #1964 — whether the keys as rows are in step with the arrays. Always
+   * for a plan that keeps pages (it brought them in step to read the
+   * readers of the changed keys); for a plan of every page only when a
+   * writer kept them. A build of every page whose rows are not in step
+   * writes them in bulk when it ends instead (generate.ts).
+   */
+  readonly keyRowsInStep: boolean;
 }
 
 /** Runs one build may span (the progress row's `run_ids` holds at most 100). */
@@ -197,6 +208,22 @@ export async function planBuild(
   // stops an incremental build from continuing: a build of every page
   // does not depend on the base.
   const progress = await loadProgress(tx, args.targetId);
+  // #1964 — the planner's readers and every write of a build that keeps
+  // pages diff against the keys as rows: rebuilt from the arrays when a
+  // writer did not keep them (another Caelo, or none yet), but only when
+  // this plan reads them. A plan of every page reads no readers, and its
+  // build writes the rows in bulk when it ends (the first Stage after an
+  // update, whose site key changed, pays them once there).
+  let keyRowsInStep = depKeyRowsInStep(
+    loaded?.keyRows ?? null,
+    progress === null ? null : await runsKeptKeyRows(tx, progress.runIds),
+    (loaded?.recorded.size ?? 0) > 0,
+  );
+  const keyRowsReady = async (): Promise<void> => {
+    if (keyRowsInStep) return;
+    await rebuildDepKeyRows(tx, args.targetId);
+    keyRowsInStep = true;
+  };
   let force = args.force;
   const baseForce = loaded?.base ? loaded.unusable : null;
   let continuing: BuildProgress | null = null;
@@ -263,7 +290,7 @@ export async function planBuild(
       );
     },
   };
-  const reader = recordReader(tx, args.targetId);
+  const reader = recordReader(tx, args.targetId, keyRowsReady);
   const rows = loaded?.recorded ?? new Map<string, RecordedPage>();
   // The runs of the stopped build whose files this build can keep.
   const adopted = new Set<string>();
@@ -376,7 +403,10 @@ export async function planBuild(
     reader,
     points,
   });
+  // A build that keeps pages writes diffs against the rows.
+  if (plan.kind !== "full") await keyRowsReady();
   return {
+    keyRowsInStep,
     plan,
     base,
     throughSeq: changes.throughSeq,

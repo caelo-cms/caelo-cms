@@ -382,7 +382,12 @@ describe("#1267 — every committed change, on every path, is journaled", () => 
     );
     await op(SYS, "media.update_alt", { assetId, alt: "A journal" });
     const media = (await journalOf(assetId)).at(-1);
-    expect([media?.kind, media?.op, media?.changed_columns]).toEqual(["media", "update", ["alt"]]);
+    // Review of #1972 — an alt edit also dates the image (migration 1193).
+    expect([media?.kind, media?.op, media?.changed_columns]).toEqual([
+      "media",
+      "update",
+      ["alt", "updated_at"],
+    ]);
     expect(media?.op_name).toBe("media.update_alt");
 
     const defaults = await asSystem(

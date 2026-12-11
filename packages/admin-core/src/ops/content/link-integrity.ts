@@ -60,6 +60,7 @@ import {
 import {
   findingsFromRecords,
   pendingBranchKeys,
+  rebuildReferenceKeyRows,
   updateReferenceRecords,
 } from "../../links/reference-records.js";
 import { jsonbParam } from "../../sql-helpers.js";
@@ -688,6 +689,8 @@ export const rebuildReferenceRecordsOp = defineOperation({
       importTargets: await activeImportTargets(tx, null),
       pluginScopeBranchId: null,
     });
+    // #1964 — the keys as rows from their arrays, then the records anew.
+    await rebuildReferenceKeyRows(tx, input.targetId);
     // The changed keys stay for the next Stage, which reads them as before.
     const marked = (await tx.execute(sql`
       SELECT keys_through::text AS through FROM stage_reference_state

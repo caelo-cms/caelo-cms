@@ -64,6 +64,7 @@ import {
   completeSeoOrigins,
   injectSeoIntoHead,
   MAX_IMAGE_PREVIEW_VALUES,
+  notLiveDate,
   type OgImageFailure,
   ogImageFailureMarker,
   type PageSeoHeadFields,
@@ -132,6 +133,13 @@ interface PageSeoBundle {
   canonicalOverride: string | null;
   ogImageAssetId: string | null;
   updatedAt: string;
+  /**
+   * Review of #1972 — the latest `updated_at` of the rows of its own this
+   * pass reads: the page, its SEO row (an SEO title or description edit
+   * moves only that one) and its page type, whose SEO defaults its head
+   * shows. Where its content time starts (content-times.ts).
+   */
+  ownRowsAt: string;
   firstPublishedAt: string | null;
 }
 
@@ -175,8 +183,15 @@ export interface SeoPass {
    * Record one batch's indexable pages in the live comparison, once their
    * HTML is final (after the plugin pass): page 1 of every indexable page,
    * which is what the feed, the sitemap date and IndexNow speak for.
+   *
+   * @param contentTimeOf a page's content time, given the latest
+   *   `updated_at` of its own rows (content-times.ts: the latest of it and
+   *   of what the page's render read).
    */
-  recordStates(pages: readonly SeoPagesContext[]): void;
+  recordStates(
+    pages: readonly SeoPagesContext[],
+    contentTimeOf: (pageId: string, ownRowsAt: string) => string,
+  ): void;
   /**
    * Epic #1872 (#1879) — what each page 1 of the batch contributes to the
    * site files (sitemap entries, news and video entries, llms.txt, its live
@@ -387,7 +402,8 @@ export async function prepareSeoPass(args: {
         s.canonical_url AS canonical_override,
         s.og_image_asset_id::text AS og_image_asset_id,
         pt.definition->'seo' AS type_seo, pt.id::text AS page_type_id,
-        p.updated_at, p.first_published_at
+        p.updated_at, p.first_published_at,
+        GREATEST(p.updated_at, s.updated_at, pt.updated_at) AS own_rows_at
       FROM pages p
       JOIN page_types pt ON pt.id = p.page_type_id
       LEFT JOIN pages_seo s ON s.page_id = p.id
@@ -407,6 +423,7 @@ export async function prepareSeoPass(args: {
       og_image_asset_id: string | null;
       updated_at: Date | string;
       first_published_at: Date | string | null;
+      own_rows_at: Date | string;
     })[];
     const iso = (v: Date | string): string => (v instanceof Date ? v.toISOString() : String(v));
     for (const r of rows) {
@@ -426,6 +443,7 @@ export async function prepareSeoPass(args: {
         canonicalOverride: r.canonical_override,
         ogImageAssetId: r.og_image_asset_id,
         updatedAt: iso(r.updated_at),
+        ownRowsAt: iso(r.own_rows_at),
         firstPublishedAt: r.first_published_at === null ? null : iso(r.first_published_at),
       });
     }
@@ -619,7 +637,7 @@ export async function prepareSeoPass(args: {
   return {
     renderFailures,
 
-    recordStates(pages) {
+    recordStates(pages, contentTimeOf) {
       for (const p of pages) {
         const bundle = bundleById.get(p.pageId);
         if (!bundle || p.followUp || !isIndexable(bundle)) {
@@ -657,6 +675,8 @@ export async function prepareSeoPass(args: {
           summary: bundle.metaDescription,
           firstPublishedAt: bundle.firstPublishedAt,
           updatedAt: bundle.updatedAt,
+          // Review of #1972 — when its content last changed.
+          contentUpdatedAt: contentTimeOf(bundle.pageId, bundle.ownRowsAt),
         });
         // #1762 — the library images the page shows, as it ships.
         imagesOf.set(bundle.pageId, sitemapImagesOf(p.html, settings.siteBaseUrl));
@@ -765,7 +785,8 @@ export async function prepareSeoPass(args: {
         const article =
           head.ogType.value === "article" && !p.followUp && isIndexable(bundle)
             ? {
-                publishedTime: bundle.firstPublishedAt ?? contentStates.publishAt,
+                publishedTime:
+                  bundle.firstPublishedAt ?? notLiveDate(bundle.updatedAt, contentStates.publishAt),
                 modifiedTime: ARTICLE_MODIFIED_TIME_PENDING,
               }
             : null;
@@ -795,7 +816,9 @@ export async function prepareSeoPass(args: {
               notFound !== null ? [] : breadcrumbJsonLdItems(p.breadcrumbTrail ?? null, crumbOf),
             liveDates: recorded
               ? {
-                  published: bundle.firstPublishedAt ?? contentStates.publishAt,
+                  published:
+                    bundle.firstPublishedAt ??
+                    notLiveDate(bundle.updatedAt, contentStates.publishAt),
                   modified: ARTICLE_MODIFIED_TIME_PENDING,
                 }
               : null,
@@ -829,7 +852,8 @@ export async function prepareSeoPass(args: {
             extraSitemaps.entriesOf(bundle, {
               loc: publicUrlOf(bundle),
               language: lang,
-              publishedAt: bundle.firstPublishedAt ?? contentStates.publishAt,
+              publishedAt:
+                bundle.firstPublishedAt ?? notLiveDate(bundle.updatedAt, contentStates.publishAt),
               news: sd.sitemap.news.get(bundle.pageId),
               videos: sd.sitemap.videos.get(bundle.pageId),
               mediaUrl: sd.mediaUrl,
@@ -923,11 +947,16 @@ export async function prepareSeoPass(args: {
         const url = publicUrlOf(b);
         const shareImage = shareImageOf.get(b.pageId) ?? null;
         const structuredMedia = structuredMediaOf.get(b.pageId);
+        // Review of #1972 — a language's share image core refused (a
+        // reference image, one gone, not an image) is read too: making it a
+        // library image builds the page with it.
+        const refusedShareImage = languageImages.refused.get(b.pageId)?.assetId ?? null;
         const readKeys = [
           ...new Set([
             readKey.pageType(b.pageTypeId),
             ...[
               ...(shareImage !== null ? [shareImage] : []),
+              ...(refusedShareImage !== null ? [refusedShareImage] : []),
               ...(structuredMedia?.named ?? []),
             ].map((id) => readKey.media(id)),
             ...(structuredMedia?.reads ?? []),

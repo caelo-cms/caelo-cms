@@ -64,6 +64,7 @@ import {
   type PluginMediaFacts,
   type PluginValueOrigin,
   pluginLocalListOf,
+  pluginMediaId,
   pluginValue,
   pluginValueOf,
   pluginValueRefusedMarker,
@@ -525,7 +526,15 @@ function pluginOverlayValue(
     checked.rule === "nul-character" ? null : translationOnSource(field, source, value);
   return onSource !== null
     ? pluginValue({ ...origin, markup: "source" }, onSource)
-    : refusedPluginValue(pluginValueRefusedMarker(owner, "list-resolve", address, checked.rule));
+    : refusedPluginValue(
+        pluginValueRefusedMarker(
+          owner,
+          "list-resolve",
+          address,
+          checked.rule,
+          pluginMediaId(value),
+        ),
+      );
 }
 
 /**

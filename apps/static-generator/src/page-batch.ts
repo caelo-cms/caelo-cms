@@ -10,8 +10,15 @@
 
 import type { BuildPluginServices, PageDataCut } from "@caelo-cms/plugin-host";
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import type { ComposeField, NestedRefValue, PageUrlStyle } from "@caelo-cms/shared";
+import {
+  type ComposeField,
+  type NestedRefValue,
+  type PageUrlStyle,
+  type ReadKey,
+  readKey,
+} from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
+import type { ContentTimes } from "./content-times.js";
 import {
   applyContentVariants,
   resolveBuildContentVariants,
@@ -45,6 +52,8 @@ export interface ModuleRow {
   module: ModuleDefinition;
   content_values: string | null;
   content_instance_id: string;
+  /** Review of #1972 — its content instance's `updated_at` (content-times.ts). */
+  content_updated_at: string | Date;
   sync_mode: "synced" | "unsynced";
   /** #1752 — the page keeps this placement's content out of snippets (`data-nosnippet`). */
   nosnippet?: boolean;
@@ -224,6 +233,7 @@ async function readPlacements(
              pm.module_id::text AS module_id,
              m.xmin::text AS module_version,
              ci.values::text AS content_values,
+             ci.updated_at AS content_updated_at,
              pm.content_instance_id::text AS content_instance_id,
              pm.sync_mode,
              -- #1752 — decided on the stored content, before content variants.
@@ -290,6 +300,12 @@ export interface LoadedBatch {
   readonly pageDataKeys: ReadonlyMap<string, Readonly<Record<string, string | null>>>;
   /** #1878 — per page, the read keys of the declared sources it shows (a Stage's record). */
   readonly pageDataReads: ReadonlyMap<string, readonly string[]>;
+  /**
+   * Review of #1972 — the dates of the placed, nested and override modules
+   * and the content instances the batch renders, read with them
+   * (content-times.ts).
+   */
+  readonly contentTimes: ContentTimes;
 }
 
 /**
@@ -393,6 +409,15 @@ export async function loadBatch(args: {
     ),
     args.listModuleRefs,
   );
+  const contentTimes = new Map<ReadKey, number>(nestedModules.contentTimes);
+  for (const [id, at] of variants.overrideTimes) contentTimes.set(readKey.module(id), at);
+  for (const r of modRows) {
+    contentTimes.set(readKey.module(r.module_id), r.module.updatedAt);
+    contentTimes.set(
+      readKey.instance(r.content_instance_id),
+      new Date(r.content_updated_at).getTime(),
+    );
+  }
   const answered = await plugins.resolveListSources(ids, {
     siteBaseUrl: args.siteBaseUrl,
     pageUrlStyle: args.pageUrlStyle,
@@ -405,6 +430,7 @@ export async function loadBatch(args: {
       pageDataCut: [],
       pageDataKeys: new Map(),
       pageDataReads: new Map(),
+      contentTimes,
     };
   }
   // Epic #1893 — declared sources: read here, in the build's transaction.
@@ -428,5 +454,6 @@ export async function loadBatch(args: {
     pageDataCut: declared.cut,
     pageDataKeys: declared.keys,
     pageDataReads: declared.reads,
+    contentTimes,
   };
 }

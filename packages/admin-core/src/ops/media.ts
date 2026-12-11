@@ -488,7 +488,7 @@ export const mediaUpdateAltOp = defineOperation({
   output: z.object({}),
   handler: async (ctx, input, tx) => {
     const rows = (await tx.execute(sql`
-      UPDATE media_assets SET alt = ${input.alt}
+      UPDATE media_assets SET alt = ${input.alt}, updated_at = now()
       WHERE id = ${input.assetId}::uuid AND deleted_at IS NULL
       RETURNING 1
     `)) as unknown as { exists: number }[];
@@ -534,7 +534,8 @@ export const mediaSetSourceOp = defineOperation({
       UPDATE media_assets SET
         source_kind = COALESCE(${input.sourceKind ?? null}, source_kind),
         source_detail = COALESCE(${input.sourceDetail ?? null}, source_detail),
-        license = COALESCE(${input.license ?? null}, license)
+        license = COALESCE(${input.license ?? null}, license),
+        updated_at = now()
       WHERE id = ${input.assetId}::uuid AND deleted_at IS NULL
       RETURNING 1
     `)) as unknown as { exists: number }[];
@@ -575,7 +576,7 @@ export const mediaSetVisibilityOp = defineOperation({
   output: z.object({ assetId: z.string() }),
   handler: async (ctx, input, tx) => {
     const rows = (await tx.execute(sql`
-      UPDATE media_assets SET visibility = ${input.visibility}
+      UPDATE media_assets SET visibility = ${input.visibility}, updated_at = now()
       WHERE id = ${input.assetId}::uuid AND deleted_at IS NULL
       RETURNING 1
     `)) as unknown as { exists: number }[];
@@ -834,7 +835,7 @@ export const setFocalPointOp = defineOperation({
   output: z.object({}),
   handler: async (ctx, input, tx) => {
     const rows = (await tx.execute(sql`
-      UPDATE media_assets SET focal_x = ${input.x}, focal_y = ${input.y}
+      UPDATE media_assets SET focal_x = ${input.x}, focal_y = ${input.y}, updated_at = now()
       WHERE id = ${input.assetId}::uuid AND deleted_at IS NULL
       RETURNING 1
     `)) as unknown as { exists: number }[];
@@ -1181,7 +1182,7 @@ export const reviewAltProposalOp = defineOperation({
     `);
     if (input.accept) {
       await tx.execute(sql`
-        UPDATE media_assets SET alt = ${target.proposed_alt}
+        UPDATE media_assets SET alt = ${target.proposed_alt}, updated_at = now()
         WHERE id = ${target.asset_id}::uuid AND deleted_at IS NULL
       `);
     }

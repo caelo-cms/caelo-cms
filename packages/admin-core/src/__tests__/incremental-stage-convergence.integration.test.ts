@@ -12,6 +12,11 @@
  * FIRST run's mark: one change between two runs had every later run plan
  * every page again, and the build never ended. Each page is planned by the
  * run that last built it now (build-plan.ts).
+ *
+ * #1954 — the first build of a site whose pages were never published (a
+ * new site's first Stage) converges too: such a page is dated with its last
+ * content change, not with each run's start, so no run makes it a clock
+ * page or changes its face for the pages that list it.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -62,7 +67,10 @@ afterAll(async () => {
 });
 
 /** A Stage with the test's settings: the Stage, or the pages it planned when it stopped. */
-async function hop(stopAfter: number | null): Promise<OracleStage | { planned: number }> {
+async function hop(
+  stopAfter: number | null,
+  input: Record<string, unknown> = {},
+): Promise<OracleStage | { planned: number }> {
   const vars: Record<string, string> = {
     ...VARS,
     ...(stopAfter === null ? {} : { CAELO_TEST_BUILD_STOP_AFTER: String(stopAfter) }),
@@ -70,7 +78,7 @@ async function hop(stopAfter: number | null): Promise<OracleStage | { planned: n
   const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
   Object.assign(process.env, vars);
   try {
-    return await site.stage();
+    return await site.stage(input);
   } catch (e) {
     const stop = /(\d+) of the (\d+) pages it planned were built/.exec(String(e));
     if (stop === null) throw e;
@@ -142,5 +150,59 @@ describe("fourth review of #1883 — a stopped build of a large site converges",
     }
     expect(done.plan).toMatchObject({ kind: "incremental", rendered: 0 });
     await site.expectOracleEquals(done);
+  }, 1_800_000);
+
+  it(`#1954 — the first build of ${FILLER} never-published pages converges, and the Stage after it builds nothing`, async () => {
+    // Pages that never went live: a new site's, before its first Publish live.
+    await site.sql(
+      (tx) => tx`UPDATE pages SET first_published_at = NULL WHERE slug LIKE ${`${PFX}-f%`}`,
+    );
+    const stopped = await hop(STOP_AFTER, {
+      rebuildAll: { reason: "the first build of never-published pages" },
+    });
+    if (!("planned" in stopped)) throw new Error("the first run did not stop");
+    const all = stopped.planned;
+    expect(all > FILLER).toBe(true);
+    const planned = [all];
+    const bound = Math.ceil(all / PER_RUN) + 2;
+    let done: OracleStage | null = null;
+    for (let run = 0; run < bound && done === null; run += 1) {
+      const r = await hop(STOP_AFTER);
+      if ("runId" in r) done = r;
+      else {
+        planned.push(r.planned);
+        if (r.planned === 0) break;
+      }
+    }
+    console.log(`[t1954v] planned per run of the first build: ${planned.join(", ")}`);
+    // Before #1954 every run planned every never-published page again (its
+    // date was the run's start): the build never ended.
+    for (let i = 1; i < planned.length; i += 1)
+      expect({ run: i, fewer: (planned[i] as number) < (planned[i - 1] as number) }).toEqual({
+        run: i,
+        fewer: true,
+      });
+    if (done === null) {
+      const end = await hop(null);
+      if (!("runId" in end)) throw new Error("the run that ends the build stopped");
+    }
+    // Nothing changed since: no never-published page is a clock page. The
+    // idle Stage keeps every page the build wrote, so its comparison with a
+    // build of every page covers the build's too (one oracle build fewer).
+    const idle = await hop(null);
+    if (!("runId" in idle)) throw new Error("the idle Stage stopped");
+    expect(idle.plan).toMatchObject({
+      kind: "incremental",
+      rendered: 0,
+      reasons: { clock: 0, face: 0 },
+    });
+    await site.expectOracleEquals(idle);
+    // Each shows its last content change as its first publication, which
+    // Publish live will store (not the start of any run).
+    const [filler] = (await site.sql(
+      (tx) => tx`SELECT current_path, updated_at FROM pages WHERE slug = ${`${PFX}-f1`}`,
+    )) as { current_path: string; updated_at: Date }[];
+    const html = await Bun.file(`${idle.buildDir}${filler?.current_path}/index.html`).text();
+    expect(html).toContain(new Date(filler?.updated_at as Date).toISOString());
   }, 1_800_000);
 });

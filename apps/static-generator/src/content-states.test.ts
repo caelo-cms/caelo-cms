@@ -2,14 +2,17 @@
 
 import { describe, expect, it } from "bun:test";
 import { FEED_ENTRY_LIMIT, FINGERPRINT_VERSION } from "@caelo-cms/shared";
+import { renderAtomFeed } from "./atom-feed.js";
 import { ContentStates, type LiveState, type RecordedPage } from "./content-states.js";
+import { parseAtomFeed, updateAtomFeed } from "./live-search-files.js";
 
 const PUBLISH_AT = "2026-11-20T12:00:00.000Z";
 const FP_A = "a".repeat(64);
 const FP_B = "b".repeat(64);
 
+/** A recorded page; its content time is its row's unless `over` names one. */
 function page(id: string, over: Partial<RecordedPage> = {}): RecordedPage {
-  return {
+  const merged = {
     pageId: id,
     url: `https://example.com/${id}/`,
     fingerprint: FP_A,
@@ -21,13 +24,31 @@ function page(id: string, over: Partial<RecordedPage> = {}): RecordedPage {
     updatedAt: "2026-10-05T00:00:00.000Z",
     ...over,
   };
+  return { ...merged, contentUpdatedAt: over.contentUpdatedAt ?? merged.updatedAt };
 }
 
-function states(live: Record<string, LiveState>, base: number | null = 7) {
+/** A live state; its version went live when it changed unless `liveAt` says otherwise. */
+type Live = Omit<LiveState, "liveAt"> & { readonly liveAt?: string };
+
+function liveRecord(live: Record<string, Live>): Map<string, LiveState> {
+  return new Map(
+    Object.entries(live).map(([id, l]) => [id, { ...l, liveAt: l.liveAt ?? l.changedAt }]),
+  );
+}
+
+/** A build over `live`; the record's newest run recorded when its newest version went live. */
+function states(
+  live: Record<string, Live>,
+  base: number | null = 7,
+  publishAt: string = PUBLISH_AT,
+) {
+  const record = liveRecord(live);
+  const times = [...record.values()].map((l) => l.liveAt).sort();
   return ContentStates.fromRecord({
     base,
-    live: new Map(Object.entries(live)),
-    publishAt: PUBLISH_AT,
+    live: record,
+    publishAt,
+    latestLiveAt: base === null ? null : (times.at(-1) ?? null),
   });
 }
 
@@ -47,8 +68,8 @@ describe("ContentStates", () => {
     expect(s.finish().changes).toEqual([]);
   });
 
-  it("dates a changed page with the build and records the change", () => {
-    const s = states({
+  it("dates a change no dated row explains with the run's start, a clock page until Publish live (review of #1972), and records it", () => {
+    const live = {
       p1: {
         url: "https://example.com/p1/",
         fingerprint: FP_A,
@@ -56,7 +77,8 @@ describe("ContentStates", () => {
         pluginFingerprint: null,
         changedAt: "2026-11-01T00:00:00.000Z",
       },
-    });
+    };
+    const s = states(live);
     s.record(page("p1", { fingerprint: FP_B }));
     expect(s.changedAt("p1")).toBe(PUBLISH_AT);
     expect(s.finish().changes).toEqual([
@@ -73,6 +95,57 @@ describe("ContentStates", () => {
         changedAt: PUBLISH_AT,
       },
     ]);
+    // Caelo cannot tell when it changed: the next Stage dates it with its
+    // own start, never with the date after the live one (which kept an
+    // SEO title edit out of the feed with a year-old <lastmod>).
+    const later = states(live, 7, "2026-12-01T08:00:00.000Z");
+    later.record(page("p1", { fingerprint: FP_B }));
+    expect(later.changedAt("p1")).toBe("2026-12-01T08:00:00.000Z");
+  });
+
+  it("review of #1972 — an SEO title edited today on a page live for a year is dated by its SEO row", () => {
+    const s = states({
+      p1: {
+        url: "https://example.com/p1/",
+        fingerprint: FP_A,
+        fingerprintVersion: FINGERPRINT_VERSION,
+        pluginFingerprint: null,
+        changedAt: "2025-03-01T00:00:00.000Z",
+      },
+    });
+    // The page row is old; its SEO row moved this morning (seo-pass.ts
+    // `ownRowsAt` takes the latest of the page, its SEO row and its type).
+    s.record(
+      page("p1", {
+        fingerprint: FP_B,
+        updatedAt: "2025-02-01T00:00:00.000Z",
+        contentUpdatedAt: "2026-11-20T07:30:00.000Z",
+      }),
+    );
+    expect(s.changedAt("p1")).toBe("2026-11-20T07:30:00.000Z");
+    const { feed } = s.finish();
+    expect(feed.map((e) => [e.pageId, e.changedAt])).toEqual([["p1", "2026-11-20T07:30:00.000Z"]]);
+  });
+
+  it("review of #1972 — a changed live page whose text changed in a content instance or a module shows when that row changed", () => {
+    const s = states({
+      p1: {
+        url: "https://example.com/p1/",
+        fingerprint: FP_A,
+        fingerprintVersion: FINGERPRINT_VERSION,
+        pluginFingerprint: null,
+        changedAt: "2026-11-01T00:00:00.000Z",
+      },
+    });
+    // Its own row is older than the live date; the instance it shows is not.
+    s.record(
+      page("p1", {
+        fingerprint: FP_B,
+        updatedAt: "2026-10-05T00:00:00.000Z",
+        contentUpdatedAt: "2026-11-12T08:15:00.000Z",
+      }),
+    );
+    expect(s.changedAt("p1")).toBe("2026-11-12T08:15:00.000Z");
   });
 
   it("dates a page whose baked plugin content changed, like any other change", () => {
@@ -86,6 +159,7 @@ describe("ContentStates", () => {
       },
     });
     s.record(page("p1", { pluginFingerprint: FP_B }));
+    // What a plugin renders dates nothing: the run's start.
     expect(s.changedAt("p1")).toBe(PUBLISH_AT);
     const [c] = s.finish().changes;
     expect(c).toMatchObject({ kind: "changed", fingerprint: FP_A, pluginFingerprint: FP_B });
@@ -107,25 +181,77 @@ describe("ContentStates", () => {
     expect(c?.prevUrl).toBe("https://example.com/old/");
   });
 
-  it("records a page the record never had as added once the record exists", () => {
+  it("records a page the record never had as added once the record exists, dated with its last edit (#1954)", () => {
     const s = states({});
     s.record(page("p1"));
     expect(s.finish().changes[0]?.kind).toBe("added");
-    expect(s.changedAt("p1")).toBe(PUBLISH_AT);
+    expect(s.changedAt("p1")).toBe("2026-10-05T00:00:00.000Z");
   });
 
-  it("records a page that was removed and is back as added", () => {
+  it("#1954 — a page never live shows the same date at every run, and goes into the feed as first published then", () => {
+    const at = (publishAt: string) => {
+      const s = ContentStates.fromRecord({
+        base: 7,
+        live: new Map(),
+        publishAt,
+        latestLiveAt: null,
+      });
+      s.record(page("p1", { firstPublishedAt: null }));
+      return { changedAt: s.changedAt("p1"), feed: s.finish().feed[0] };
+    };
+    const first = at(PUBLISH_AT);
+    const later = at("2026-12-01T08:00:00.000Z");
+    expect(first.changedAt).toBe("2026-10-05T00:00:00.000Z");
+    expect(later).toEqual(first);
+    // The new-first tie rule (#1900) reads it as first published at its date.
+    expect(first.feed?.publishedAt).toBe(first.changedAt);
+  });
+
+  it("#1954 — a page edited while the build runs shows the run's start, never a later date", () => {
+    const s = states({});
+    s.record(page("p1", { firstPublishedAt: null, updatedAt: "2026-11-20T12:00:05.000Z" }));
+    expect(s.changedAt("p1")).toBe(PUBLISH_AT);
+    expect(s.finish().feed[0]?.publishedAt).toBe(PUBLISH_AT);
+  });
+
+  it("#1954 — a changed live page shows its last content change when its row moved since it went live", () => {
     const s = states({
       p1: {
-        url: null,
-        fingerprint: null,
+        url: "https://example.com/p1/",
+        fingerprint: FP_A,
         fingerprintVersion: FINGERPRINT_VERSION,
         pluginFingerprint: null,
         changedAt: "2026-11-01T00:00:00.000Z",
       },
     });
-    s.record(page("p1"));
-    expect(s.finish().changes[0]?.kind).toBe("added");
+    s.record(page("p1", { fingerprint: FP_B, updatedAt: "2026-11-10T09:30:00.000Z" }));
+    expect(s.changedAt("p1")).toBe("2026-11-10T09:30:00.000Z");
+    expect(s.finish().changes[0]).toMatchObject({
+      kind: "changed",
+      changedAt: "2026-11-10T09:30:00.000Z",
+    });
+  });
+
+  it("records a page that was removed and is back as added, never dated before its removal", () => {
+    const removed = (updatedAt: string) => {
+      const s = states({
+        p1: {
+          url: null,
+          fingerprint: null,
+          fingerprintVersion: FINGERPRINT_VERSION,
+          pluginFingerprint: null,
+          changedAt: "2026-11-01T00:00:00.000Z",
+        },
+      });
+      s.record(page("p1", { updatedAt }));
+      return s;
+    };
+    const back = removed("2026-11-10T00:00:00.000Z");
+    expect(back.finish().changes[0]?.kind).toBe("added");
+    expect(back.changedAt("p1")).toBe("2026-11-10T00:00:00.000Z");
+    // Its row did not move since it was removed (made indexable again):
+    // nothing dated explains it, so it takes the run's start.
+    expect(removed("2026-10-05T00:00:00.000Z").changedAt("p1")).toBe(PUBLISH_AT);
   });
 
   it("before the record began, a page live already is the baseline, dated by its last edit", () => {
@@ -135,7 +261,7 @@ describe("ContentStates", () => {
     const { changes } = s.finish();
     expect(changes.map((c) => [c.pageId, c.kind, c.changedAt])).toEqual([
       ["p1", "baseline", "2026-10-05T00:00:00.000Z"],
-      ["p2", "added", PUBLISH_AT],
+      ["p2", "added", "2026-10-05T00:00:00.000Z"],
     ]);
   });
 
@@ -195,7 +321,7 @@ describe("ContentStates", () => {
     }
     const { feed } = s.finish();
     expect(feed).toHaveLength(FEED_ENTRY_LIMIT);
-    // All carry the build's date: the URL orders the tie.
+    // All carry the same date (their last edit): the URL orders the tie.
     expect(feed[0]?.url).toBe("https://example.com/p000/");
   });
 
@@ -211,17 +337,54 @@ describe("ContentStates", () => {
       };
     }
     const s = states(live);
-    for (const id of Object.keys(live)) s.record(page(id, { fingerprint: FP_B }));
-    // First published with this build: its first publication is the build's date.
-    s.record(page("zz-new", { firstPublishedAt: null }));
+    // Every page last edited at the same instant, after the changed ones went
+    // live: each is dated with it (#1954).
+    const updatedAt = "2026-11-10T00:00:00.000Z";
+    for (const id of Object.keys(live)) s.record(page(id, { fingerprint: FP_B, updatedAt }));
+    // First published with this build: its first publication is that date too.
+    s.record(page("zz-new", { firstPublishedAt: null, updatedAt }));
     const { feed } = s.finish();
     expect(feed).toHaveLength(FEED_ENTRY_LIMIT);
     expect(feed[0]?.pageId).toBe("zz-new");
     expect(feed[1]?.pageId).toBe("a000");
   });
 
+  it("review of #1972 — 150 live pages changed through a module, whose rows did not move, leave the build's new page in the feed", () => {
+    const live: Record<string, LiveState> = {};
+    const ids = Array.from({ length: 150 }, (_, i) => `a${String(i).padStart(3, "0")}`);
+    for (const id of ids) {
+      live[id] = {
+        url: `https://example.com/${id}/`,
+        fingerprint: FP_A,
+        fingerprintVersion: FINGERPRINT_VERSION,
+        pluginFingerprint: null,
+        changedAt: "2026-11-01T00:00:00.000Z",
+      };
+    }
+    const run = (contentUpdatedAt: string) => {
+      const s = states(live);
+      // Their rows are older than the live date; the module they show
+      // changed after the new page was last edited.
+      for (const id of ids) s.record(page(id, { fingerprint: FP_B, contentUpdatedAt }));
+      s.record(page("zz-new", { firstPublishedAt: null, updatedAt: "2026-11-05T00:00:00.000Z" }));
+      return s;
+    };
+    const moduleEdited = run("2026-11-15T10:00:00.000Z");
+    const { feed } = moduleEdited.finish();
+    expect(feed).toHaveLength(FEED_ENTRY_LIMIT);
+    // Every page the build adds comes first, whatever the changed pages' dates.
+    expect(feed[0]?.pageId).toBe("zz-new");
+    expect(moduleEdited.changedAt("a000")).toBe("2026-11-15T10:00:00.000Z");
+    // The changed pages fill the rest, by date and then address.
+    expect(feed.slice(1).map((e) => e.pageId)).toEqual(ids.slice(0, FEED_ENTRY_LIMIT - 1));
+    // No dated row moved: each takes the run's start.
+    const unmoved = run("2026-10-05T00:00:00.000Z");
+    expect(unmoved.changedAt("a000")).toBe(PUBLISH_AT);
+    expect(unmoved.finish().feed[0]?.pageId).toBe("zz-new");
+  });
+
   describe("a live row of an older fingerprint formula (#1900)", () => {
-    const v1Live = (fingerprint: string): Record<string, LiveState> => ({
+    const v1Live = (fingerprint: string): Record<string, Live> => ({
       p1: {
         url: "https://example.com/p1/",
         fingerprint,
@@ -262,6 +425,120 @@ describe("ContentStates", () => {
       const s = states(v1Live(FP_A));
       s.record(page("p1", { fingerprint: FP_A }));
       expect(s.finish().changes[0]?.kind).toBe("changed");
+    });
+  });
+
+  describe("review of #1972 — the feed ranks pages by when their version went live", () => {
+    const livePage = (id: string, changedAt: string, liveAt: string): [string, Live] => [
+      id,
+      {
+        url: `https://example.com/${id}/`,
+        fingerprint: FP_A,
+        fingerprintVersion: FINGERPRINT_VERSION,
+        pluginFingerprint: null,
+        changedAt,
+        liveAt,
+      },
+    ];
+
+    it("puts a version that went live later first, whatever its content date", () => {
+      const s = states(
+        Object.fromEntries([
+          // Edited in October, published yesterday.
+          livePage("draft", "2026-10-02T00:00:00.000Z", "2026-11-19T10:00:00.000Z"),
+          // Edited and published on November 10.
+          livePage("fresh", "2026-11-10T00:00:00.000Z", "2026-11-10T00:05:00.000Z"),
+        ]),
+      );
+      for (const id of ["draft", "fresh"]) s.record(page(id));
+      const { feed, feedUpdated } = s.finish();
+      // Each entry still shows its content date.
+      expect(feed.map((e) => [e.pageId, e.changedAt])).toEqual([
+        ["draft", "2026-10-02T00:00:00.000Z"],
+        ["fresh", "2026-11-10T00:00:00.000Z"],
+      ]);
+      // Nothing changes with this build: the feed is as new as its newest go-live.
+      expect(feedUpdated).toBe("2026-11-19T10:00:00.000Z");
+    });
+
+    it("the build's changes and removals go live with it: its start, never before a run the record holds", () => {
+      const live = Object.fromEntries([
+        livePage("p1", "2026-11-01T00:00:00.000Z", "2026-11-01T00:00:00.000Z"),
+        livePage("gone", "2026-11-01T00:00:00.000Z", "2026-11-01T00:00:00.000Z"),
+      ]);
+      const removing = states(live);
+      removing.record(page("p1"));
+      // Only a removal: the feed still moves forward.
+      expect(removing.finish().feedUpdated).toBe(PUBLISH_AT);
+      // A run recorded after this build began (a plugin-data release).
+      const record = liveRecord(live);
+      const late = ContentStates.fromRecord({
+        base: 9,
+        live: record,
+        publishAt: PUBLISH_AT,
+        latestLiveAt: "2026-11-20T12:00:02.000Z",
+      });
+      late.record(page("p1", { fingerprint: FP_B, contentUpdatedAt: "2026-11-15T00:00:00.000Z" }));
+      late.record(page("gone"));
+      expect(late.finish().feedUpdated).toBe("2026-11-20T12:00:02.001Z");
+    });
+
+    it("the reviewer's case: drafted Monday, 120 pages changed Wednesday, all published Friday, a plugin-data release Saturday; the article stays in the feed", () => {
+      const MON = "2026-11-16T09:00:00.000Z";
+      const WED = "2026-11-18T09:00:00.000Z";
+      const FRI = "2026-11-20T17:00:00.000Z";
+      const FRI_LIVE = "2026-11-20T17:03:00.000Z";
+      const SAT = "2026-11-21T08:00:00.000Z";
+      const SUN = "2026-11-22T08:00:00.000Z";
+      const ids = Array.from({ length: 120 }, (_, i) => `c${String(i).padStart(3, "0")}`);
+      const before = Object.fromEntries(
+        ids.map((id) => livePage(id, "2026-11-01T00:00:00.000Z", "2026-11-01T00:05:00.000Z")),
+      );
+      // Friday's Stage: the 120 changed on Wednesday, the article new.
+      const friday = states(before, 7, FRI);
+      for (const id of ids) friday.record(page(id, { fingerprint: FP_B, contentUpdatedAt: WED }));
+      friday.record(page("article", { firstPublishedAt: null, updatedAt: MON }));
+      const shipped = friday.finish();
+      expect(shipped.feed[0]?.pageId).toBe("article");
+      const feedXml = renderAtomFeed({
+        feedUrl: "https://example.com/feed.xml",
+        siteUrl: "https://example.com/",
+        title: "example.com",
+        language: "en",
+        hubUrl: "https://pubsubhubbub.appspot.com/",
+        entries: shipped.feed,
+        updated: shipped.feedUpdated,
+      });
+      // Saturday: a plugin-data release changes five other live pages.
+      const baked = ids.slice(110).map((id) => ({
+        pageId: id,
+        url: `https://example.com/${id}/`,
+        title: `Page ${id}`,
+        summary: "",
+        changedAt: SAT,
+        publishedAt: "2026-10-01T00:00:00.000Z",
+      }));
+      const saturday = parseAtomFeed(updateAtomFeed(feedXml, baked, SAT));
+      expect(saturday.entries.slice(0, 11).map((e) => e.pageId)).toEqual([
+        ...ids.slice(110),
+        "article",
+      ]);
+      expect(saturday.updated).toBe(SAT);
+      // Sunday's Stage, from the record those two wrote: the same order.
+      const record = {
+        ...Object.fromEntries(ids.map((id) => livePage(id, WED, FRI_LIVE))),
+        ...Object.fromEntries(
+          ids.slice(110).map((id) => livePage(id, SAT, "2026-11-21T08:01:00.000Z")),
+        ),
+        article: { ...livePage("article", MON, FRI_LIVE)[1] },
+      };
+      const sunday = states(record, 9, SUN);
+      for (const id of ids)
+        sunday.record(page(id, { fingerprint: FP_A, contentUpdatedAt: id >= "c110" ? SAT : WED }));
+      sunday.record(page("article", { firstPublishedAt: MON, updatedAt: MON }));
+      const next = sunday.finish();
+      expect(next.feed.map((e) => e.pageId)).toEqual(saturday.entries.map((e) => e.pageId));
+      expect(next.feedUpdated >= saturday.updated).toBe(true);
     });
   });
 

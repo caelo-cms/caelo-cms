@@ -464,11 +464,32 @@ function globRegExp(glob: string): RegExp {
   return new RegExp(`^${glob.split("*").map(escapeRegExp).join(".*")}$`);
 }
 
-/** Whether `rule` covers `finding` (`*` globs in table and op; filter exact). */
+/**
+ * A normalised filter without its live-row and branch terms. The same query
+ * prints them or not depending on its plan: a walk of a partial live-row
+ * index leaves `deleted_at IS NULL` to the index's predicate, a bitmap read
+ * of it names the predicate in its Recheck Cond, which the finding keeps.
+ */
+function withoutLivenessTerms(filter: string): string {
+  return splitTop(filter, " AND ")
+    .filter((t) => !isLivenessTerm(t))
+    .map((t) => `(${unwrap(t)})`)
+    .join(" AND ");
+}
+
+/**
+ * Whether `rule` covers `finding` (`*` globs in table and op; the filter
+ * exact but for its live-row and branch terms, so one entry covers a query
+ * in either plan shape).
+ */
 export function ruleMatches(rule: GateRule, finding: ScanFinding): boolean {
   if (!globRegExp(rule.table).test(finding.relation)) return false;
   if (rule.op !== undefined && !globRegExp(rule.op).test(finding.op)) return false;
-  if (rule.filter !== undefined && rule.filter !== finding.filter) return false;
+  if (
+    rule.filter !== undefined &&
+    withoutLivenessTerms(rule.filter) !== withoutLivenessTerms(finding.filter)
+  )
+    return false;
   if (rule.kind !== undefined && rule.kind !== finding.kind) return false;
   return true;
 }
@@ -528,18 +549,22 @@ export function evaluate(
       coveredByFkLint++;
       continue;
     }
+    // An entry explains a whole-index walk as much as a scan: whether the
+    // planner walks an index or reads one whole as a bitmap depends on the
+    // statistics the shard's earlier files left, so an entry must not go
+    // stale when the shard split changes.
+    const allow = allowed.find((r) => ruleMatches(r, f));
+    if (allow) {
+      used.add(allow);
+      allowedCount++;
+      continue;
+    }
     // A whole-index walk is reported, never gated: on a near-empty test
     // table it costs the same as the lookup a join or a cursor would do with
     // rows, so it does not prove a missing index the way a Seq Scan under
     // `enable_seqscan=off` does.
     if (f.scan === "index") {
       advisory.push(f);
-      continue;
-    }
-    const allow = allowed.find((r) => ruleMatches(r, f));
-    if (allow) {
-      used.add(allow);
-      allowedCount++;
       continue;
     }
     violations.push(f);

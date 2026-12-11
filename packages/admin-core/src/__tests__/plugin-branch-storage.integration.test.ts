@@ -20,6 +20,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
   bootstrap,
   branchOverlayReadCount,
+  branchOverlayRowsRead,
   clearBranchOverlayCache,
   loadBranchOverlay,
   loadBranchRowStates,
@@ -796,6 +797,37 @@ describe("#1669 — a branch's pending rows, carried by the journal between read
     expect(await labels(MAIN)).toEqual(expect.arrayContaining(["x-one", "x-two-b"]));
     await expectOverlayExact(x.chatBranchId);
     await expectOverlayExact(y.chatBranchId);
+  });
+
+  it("#1965 — a write carries the remembered rows forward: N writes, each followed by a read, read each row about once", async () => {
+    const v = await newChat("v1965");
+    clearBranchOverlayCache();
+    expect(await labels(v.invocation)).not.toContain("v-0");
+    const N = 30;
+    const reads = branchOverlayReadCount();
+    const rows = branchOverlayRowsRead();
+    for (let i = 0; i < N; i += 1) {
+      const added = await call(v.invocation, "add", { label: `v-${i}` });
+      if (!added.ok) throw new Error(added.error.message);
+      // Read after each write, as the translation step's next write does.
+      expect(await labels(v.invocation)).toContain(`v-${i}`);
+    }
+    // Each pending row is read once (it is new), not once per later write:
+    // the whole overlay is read again by no read, so 1 + 2 + … + N = 465
+    // rows became N.
+    expect(branchOverlayReadCount()).toBe(reads);
+    expect(branchOverlayRowsRead() - rows).toBeLessThanOrEqual(N + 2);
+    await expectOverlayExact(v.chatBranchId);
+    // A change the journal rows cannot narrow (a Stage moves the pending
+    // rows to main: snapshot headers change) still reads the overlay whole,
+    // and exactly.
+    const merged = await execute(registry, adapter, humanCtx, "chat.merge_to_main", {
+      chatSessionId: v.chatSessionId,
+    });
+    if (!merged.ok) throw new Error(JSON.stringify(merged.error));
+    expect(await labels(v.invocation)).toContain(`v-${N - 1}`);
+    expect(branchOverlayReadCount()).toBe(reads + 1);
+    await expectOverlayExact(v.chatBranchId);
   });
 
   it("hands out copies: a caller that changes a listed row changes no later read", async () => {

@@ -28,9 +28,12 @@ import {
   type NestedRenderResolver,
   OPEN_MARKUP_RULE,
   PLUGIN_VALUE_REFUSED,
+  type ReadKey,
+  readKey,
   type TemplateField,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
+import type { ContentTimes } from "./content-times.js";
 import { type ModuleDefinitions, nestedResourceOf } from "./module-definitions.js";
 
 /**
@@ -77,6 +80,7 @@ export async function loadNestedModules(
 ): Promise<LoadedNestedModules> {
   const modules = new Map<string, NestedModuleResource>();
   const instances = new Map<string, NestedContentInstanceResource>();
+  const times = new Map<ReadKey, number>();
   const tried = new Set<string>();
   let pendingModules = new Set<string>();
   let pendingInstances = new Set<string>();
@@ -103,17 +107,24 @@ export async function loadNestedModules(
       // versions: the code is read only where the cache does not hold it.
       for (const [id, def] of await definitions.current(tx, moduleIds)) {
         modules.set(id, nestedResourceOf(def));
+        times.set(readKey.module(id), def.updatedAt);
       }
     }
     if (instanceIds.length > 0) {
       const rows = (await tx.execute(sql`
-        SELECT id::text AS id, module_id::text AS module_id, "values"::text AS values
+        SELECT id::text AS id, module_id::text AS module_id, "values"::text AS values, updated_at
         FROM content_instances
         WHERE id = ANY(${uuidArray(instanceIds)})
           AND deleted_at IS NULL
           AND chat_branch_id IS NULL
-      `)) as unknown as { id: string; module_id: string; values: string | null }[];
+      `)) as unknown as {
+        id: string;
+        module_id: string;
+        values: string | null;
+        updated_at: string | Date;
+      }[];
       for (const r of rows) {
+        times.set(readKey.instance(r.id), new Date(r.updated_at).getTime());
         const parsed = r.values === null ? null : (JSON.parse(r.values) as unknown);
         const values =
           parsed && typeof parsed === "object" && !Array.isArray(parsed)
@@ -130,6 +141,7 @@ export async function loadNestedModules(
     getContentInstance: (id) => instances.get(id) ?? null,
     modules: [...modules.values()],
     contentInstanceIds: [...instances.keys()],
+    contentTimes: times,
   };
 }
 
@@ -140,6 +152,8 @@ export async function loadNestedModules(
 export interface LoadedNestedModules extends NestedRenderResolver {
   readonly modules: readonly NestedModuleResource[];
   readonly contentInstanceIds: readonly string[];
+  /** Review of #1972 — the nested modules' and instances' dates (content-times.ts). */
+  readonly contentTimes: ContentTimes;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

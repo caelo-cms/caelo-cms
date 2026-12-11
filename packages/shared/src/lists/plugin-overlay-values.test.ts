@@ -17,7 +17,12 @@ import { renderTemplate, type TemplateField } from "../template-engine.js";
 import type { FieldDef } from "./fields.js";
 import { fixtureData, fixtureLinkIndex, ITEM, LIST, PAGE, PAGES } from "./list-fixtures.test.js";
 import type { ListTypeDef } from "./list-type.js";
-import type { PluginMediaFacts } from "./plugin-values.js";
+import {
+  type PluginMediaFacts,
+  parsePluginValueRefused,
+  pluginValueRefusedMarker,
+  refusedReferenceImage,
+} from "./plugin-values.js";
 import type { ListRenderData, ListVariantOverlay } from "./render-data.js";
 import { createListRenderContext, type ListFieldSpec } from "./resolve.js";
 import type { ScopeEntry, ScopeValue } from "./scope.js";
@@ -177,7 +182,7 @@ describe("list-resolve values (#1729, §4.5)", () => {
       `plugin-value-refused:probe.list-resolve.${at("caption")}:element-script`,
     );
     expect(failed(bad.get("image"))).toBe(
-      `plugin-value-refused:probe.list-resolve.${at("image")}:media-reference`,
+      `plugin-value-refused:probe.list-resolve.${at("image")}:media-reference@${REFERENCE}`,
     );
   });
 });
@@ -514,5 +519,54 @@ describe("#1819 — a translated overlay on the core value's markup (§4.5)", ()
       );
       expect(r.missingSlots.some((m) => m.startsWith("value-breaks-markup:"))).toBe(true);
     });
+  });
+});
+
+describe("review of #1972 — a refused reference image is named by its marker", () => {
+  const ID = "0f6b1a52-6d2e-4c4b-9a3e-2b5f1c0d9e81";
+
+  it("names the image a Stage reads, for a reference image only", () => {
+    expect(
+      refusedReferenceImage(
+        pluginValueRefusedMarker("p", "share-images", "image", "media-reference", ID),
+      ),
+    ).toBe(ID);
+    // No change of the media lifts these: the page reads no image for them.
+    for (const rule of ["media-missing", "media-not-image"])
+      expect(
+        refusedReferenceImage(pluginValueRefusedMarker("p", "share-images", "image", rule, ID)),
+      ).toBeNull();
+    expect(
+      refusedReferenceImage(
+        pluginValueRefusedMarker("p", "share-images", "image", "image-id-invalid"),
+      ),
+    ).toBeNull();
+    expect(refusedReferenceImage("site-text-missing:media-reference")).toBeNull();
+  });
+
+  it("parses back without the image in the rule, so every hint keeps its rule", () => {
+    const marker = pluginValueRefusedMarker(
+      "p",
+      "content-variants",
+      "layout:h:0/logo",
+      "media-reference",
+      ID,
+    );
+    expect(marker).toBe(
+      `plugin-value-refused:p.content-variants.layout:h:0/logo:media-reference@${ID}`,
+    );
+    expect(parsePluginValueRefused(marker.slice("plugin-value-refused:".length))).toEqual({
+      plugin: "p",
+      source: "content-variants",
+      field: "layout:h:0/logo",
+      rule: "media-reference",
+      mediaId: ID,
+    });
+  });
+
+  it("refuses a media refusal that does not name its image", () => {
+    expect(() => pluginValueRefusedMarker("p", "share-images", "image", "media-reference")).toThrow(
+      /must name its image/,
+    );
   });
 });

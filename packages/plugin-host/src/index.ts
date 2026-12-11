@@ -57,6 +57,7 @@ export {
 export {
   branchOverlayJournalFilter,
   branchOverlayReadCount,
+  branchOverlayRowsRead,
   clearBranchOverlayCache,
   loadBranchOverlay,
 } from "./branch-overlay.js";

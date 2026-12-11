@@ -12,9 +12,19 @@
  *    compare under the formula the live row was made with
  *    (`FINGERPRINT_VERSION`): the same content under an older one is
  *    `rehashed`, keeps its date and is not announced (#1900);
- *  - otherwise `changed` / `moved` / `added`, dated `publishAt` (the run's
- *    start, the same instant `first_published_at` uses, so the dates in the
- *    feed, the sitemap and the database agree);
+ *  - otherwise `changed` / `moved` / `added`, dated with its last content
+ *    change, never later than the run's start (#1954, `notLiveDate`). A
+ *    page never live takes `pages.updated_at`, the instant Publish live
+ *    stamps as its `first_published_at`, as every other place that dates
+ *    it does. A page live before takes its content time (review of #1972,
+ *    `contentUpdatedAt`: the latest `updated_at` of its row and the rows
+ *    its render read, content-times.ts), so a change made in a content
+ *    instance, a module, its SEO or an image is dated when it was made.
+ *    When that time is not after the date the page has live, no dated row
+ *    explains the change (a linked page's address, a plugin's data:
+ *    docs/dev/build-record.md lists the sources), and the page takes the
+ *    run's start: Caelo cannot tell when it changed, so it is a clock page
+ *    until Publish live;
  *  - a page live before but not among them (unpublished, deleted, noindex)
  *    is `removed`: a build renders every page of its target (#1812);
  *  - while the record is still empty (the first builds after the feed
@@ -27,7 +37,12 @@
  */
 
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import { FEED_ENTRY_LIMIT, FINGERPRINT_VERSION, type PageChange } from "@caelo-cms/shared";
+import {
+  FEED_ENTRY_LIMIT,
+  FINGERPRINT_VERSION,
+  notLiveDate,
+  type PageChange,
+} from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 
 /** A page's live state: `url` null when it is no longer live. */
@@ -38,6 +53,15 @@ export interface LiveState {
   readonly fingerprintVersion: number;
   readonly pluginFingerprint: string | null;
   readonly changedAt: string;
+  /**
+   * Review of #1972 — when the version the record holds went live: when
+   * the run that made it live (its `added`, `changed`, `moved` or
+   * `restored` row) began recording, the same for every page of that run.
+   * A `rehashed` or `redated` row shows the same version and keeps the time
+   * before. A baseline takes its date: the record does not know when a page
+   * live before it began went live. The feed selects and orders by it.
+   */
+  readonly liveAt: string;
 }
 
 /** An indexable page the build rendered, as the SEO pass records it. */
@@ -61,6 +85,12 @@ export interface RecordedPage {
   readonly firstPublishedAt: string | null;
   /** `pages.updated_at`: the baseline date of a page live before the record began. */
   readonly updatedAt: string;
+  /**
+   * Review of #1972 — its content time: the latest `updated_at` of its
+   * row and of the rows its render read (content-times.ts); never before
+   * `updatedAt`.
+   */
+  readonly contentUpdatedAt: string;
 }
 
 /** One entry of the feed. */
@@ -69,8 +99,14 @@ export interface FeedEntry {
   readonly url: string;
   readonly title: string;
   readonly summary: string;
+  /** When its content last changed: the entry's `<updated>`. */
   readonly changedAt: string;
   readonly publishedAt: string;
+}
+
+/** A feed entry with the time its version went live, which ranks it. */
+export interface RankedFeedEntry extends FeedEntry {
+  readonly liveAt: string;
 }
 
 /**
@@ -89,8 +125,19 @@ export interface RecordedState {
 export interface ContentStatesResult {
   readonly base: number | null;
   readonly changes: PageChange[];
-  /** The {@link FEED_ENTRY_LIMIT} pages changed last, newest first. */
+  /**
+   * At most {@link FEED_ENTRY_LIMIT} pages: those whose version went live
+   * last ({@link feedEntryOrder}). The pages this build changes go live
+   * with it, after every version the record holds.
+   */
   readonly feed: FeedEntry[];
+  /**
+   * The feed's `<updated>`: the latest go-live it reflects, this build's
+   * when it changes anything (a removal too), else the record's newest
+   * run; the run's start while the record is empty and nothing changes.
+   * It never goes back between the builds and releases that ship a feed.
+   */
+  readonly feedUpdated: string;
 }
 
 const iso = (v: string | Date): string => (v instanceof Date ? v : new Date(v)).toISOString();
@@ -105,8 +152,13 @@ export class ContentStates {
   private constructor(
     private readonly base: number | null,
     private readonly live: ReadonlyMap<string, LiveState>,
-    /** The run's start: the date of every page this build changes (and first publishes). */
+    /**
+     * The run's start: the latest date a page this build changes (or first
+     * publishes) can show (#1954, `notLiveDate`).
+     */
     readonly publishAt: string,
+    /** When the record's newest run began recording; null while it is empty. */
+    private readonly latestLiveAt: string | null,
   ) {}
 
   /**
@@ -117,20 +169,37 @@ export class ContentStates {
     tx: TransactionRunner,
     args: { readonly publishAt: string },
   ): Promise<ContentStates> {
-    const head = (
-      (await tx.execute(sql`SELECT max(id)::text AS head FROM live_page_versions`)) as unknown as {
-        head: string | null;
-      }[]
-    )[0]?.head;
-    const base = head === null || head === undefined ? null : Number(head);
+    // The head, and when its run began recording: the runs append one at a
+    // time under the record's lock, so the newest row's run is the newest.
+    const [head] = (await tx.execute(sql`
+      SELECT v.id::text AS head,
+             (SELECT min(w.recorded_at) FROM live_page_versions w WHERE w.run_id = v.run_id)
+               AS live_at
+      FROM live_page_versions v
+      ORDER BY v.id DESC
+      LIMIT 1
+    `)) as unknown as { head: string; live_at: string | Date }[];
+    const base = head === undefined ? null : Number(head.head);
     const live = new Map<string, LiveState>();
     if (base !== null) {
+      // Review of #1972 — each page's newest state, and when its version
+      // went live (`LiveState.liveAt`): one run's rows share its time.
       const rows = (await tx.execute(sql`
-        SELECT DISTINCT ON (page_id) page_id::text AS page_id, url, fingerprint,
-               fingerprint_version, plugin_fingerprint, changed_at
-        FROM live_page_versions
-        WHERE id <= ${base}
-        ORDER BY page_id, id DESC
+        WITH runs AS (
+          SELECT run_id, min(recorded_at) AS live_at
+          FROM live_page_versions
+          WHERE id <= ${base}
+          GROUP BY run_id
+        )
+        SELECT DISTINCT ON (v.page_id) v.page_id::text AS page_id, v.url, v.fingerprint,
+               v.fingerprint_version, v.plugin_fingerprint, v.changed_at,
+               max(CASE WHEN v.kind = 'baseline' THEN v.changed_at
+                        WHEN v.kind IN ('added', 'changed', 'moved', 'restored') THEN r.live_at
+                   END) OVER (PARTITION BY v.page_id) AS live_at
+        FROM live_page_versions v
+        JOIN runs r ON r.run_id = v.run_id
+        WHERE v.id <= ${base}
+        ORDER BY v.page_id, v.id DESC
       `)) as unknown as {
         page_id: string;
         url: string | null;
@@ -138,30 +207,49 @@ export class ContentStates {
         fingerprint_version: number | string;
         plugin_fingerprint: string | null;
         changed_at: string | Date;
+        live_at: string | Date | null;
       }[];
       for (const r of rows) {
+        if (r.live_at === null) {
+          throw new Error(
+            `content-states: the live record holds no row that made page ${r.page_id} live (only rehashed, redated or removed rows); it cannot be ranked in the feed`,
+          );
+        }
         live.set(r.page_id, {
           url: r.url,
           fingerprint: r.fingerprint,
           fingerprintVersion: Number(r.fingerprint_version),
           pluginFingerprint: r.plugin_fingerprint,
           changedAt: iso(r.changed_at),
+          liveAt: iso(r.live_at),
         });
       }
     }
-    return ContentStates.fromRecord({ base, live, publishAt: args.publishAt });
+    return ContentStates.fromRecord({
+      base,
+      live,
+      publishAt: args.publishAt,
+      latestLiveAt: head === undefined ? null : iso(head.live_at),
+    });
   }
 
   /**
    * The states of a build over a record already read: `base` is its head
-   * (null while empty), `live` its newest state per page.
+   * (null while empty), `live` its newest state per page, `latestLiveAt`
+   * when its newest run began recording (null while empty).
    */
   static fromRecord(args: {
     readonly base: number | null;
     readonly live: ReadonlyMap<string, LiveState>;
     readonly publishAt: string;
+    readonly latestLiveAt: string | null;
   }): ContentStates {
-    return new ContentStates(args.base, args.live, iso(args.publishAt));
+    return new ContentStates(
+      args.base,
+      args.live,
+      iso(args.publishAt),
+      args.latestLiveAt === null ? null : iso(args.latestLiveAt),
+    );
   }
 
   /** Record one indexable page (page 1 of a paginated overview). */
@@ -191,11 +279,11 @@ export class ContentStates {
         changedAt = new Date(Math.min(latest, Date.parse(this.publishAt))).toISOString();
         change = { kind: "baseline", prevUrl: null, changedAt };
       } else {
-        changedAt = this.publishAt;
+        changedAt = notLiveDate(page.updatedAt, this.publishAt);
         change = { kind: "added", prevUrl: null, changedAt };
       }
     } else if (live.url === null) {
-      changedAt = this.publishAt;
+      changedAt = this.liveChangeAt(page, live.changedAt);
       change = { kind: "added", prevUrl: null, changedAt };
     } else if (
       live.url === page.url &&
@@ -210,7 +298,8 @@ export class ContentStates {
           ? null
           : { kind: "rehashed", prevUrl: live.url, changedAt };
     } else {
-      changedAt = this.publishAt;
+      // #1954, review of #1972 — its last content change (see the file header).
+      changedAt = this.liveChangeAt(page, live.changedAt);
       change = {
         kind: live.url === page.url ? "changed" : "moved",
         prevUrl: live.url,
@@ -234,6 +323,20 @@ export class ContentStates {
               ...change,
             },
     });
+  }
+
+  /**
+   * Review of #1972 — the date of a change to a page the live record holds
+   * (`recorded`, its date there): its content time, never later than the
+   * run's start, the same at every Stage. When that is not after
+   * `recorded`, no dated row explains the change (it came from a source
+   * that dates nothing, docs/dev/build-record.md), and the change is dated
+   * with the run's start, as before #1954: Caelo cannot tell when it
+   * happened, so the page moves with every Stage until Publish live.
+   */
+  private liveChangeAt(page: RecordedPage, recorded: string): string {
+    const content = notLiveDate(page.contentUpdatedAt, this.publishAt);
+    return Date.parse(content) > Date.parse(recorded) ? content : this.publishAt;
   }
 
   /** The state this build recorded for a page (its build record keeps it); undefined when not recorded. */
@@ -304,16 +407,70 @@ export class ContentStates {
         changedAt: this.publishAt,
       });
     }
-    const feed: FeedEntry[] = [...this.recorded.values()].map(({ page, changedAt }) => ({
-      pageId: page.pageId,
-      url: page.url,
-      title: page.title,
-      summary: page.summary,
-      changedAt,
-      publishedAt: page.firstPublishedAt === null ? this.publishAt : iso(page.firstPublishedAt),
-    }));
-    feed.sort(feedEntryOrder);
-    return { base: this.base, changes, feed: feed.slice(0, FEED_ENTRY_LIMIT) };
+    // Review of #1972 — the feed holds the pages whose version went live
+    // last, whatever their content dates say: this build's changes go live
+    // with it, after every run the record holds; every other page ranks by
+    // when its live version went live. The plugin-data build and later
+    // Stages keep the same order (live-search-files.ts `updateAtomFeed`).
+    const shipsAt = this.shipsAt();
+    const ranked: RankedFeedEntry[] = [];
+    for (const { page, changedAt, change } of this.recorded.values()) {
+      ranked.push({
+        pageId: page.pageId,
+        url: page.url,
+        title: page.title,
+        summary: page.summary,
+        changedAt,
+        // #1954 — a page first published by this build is dated as its change,
+        // so the feed's new-first rule (#1900) still finds it.
+        publishedAt:
+          page.firstPublishedAt === null
+            ? notLiveDate(page.updatedAt, this.publishAt)
+            : iso(page.firstPublishedAt),
+        liveAt: this.entryLiveAt(page.pageId, changedAt, change, shipsAt),
+      });
+    }
+    ranked.sort(feedEntryOrder);
+    const latest = changes.length > 0 ? shipsAt : this.latestLiveAt;
+    return {
+      base: this.base,
+      changes,
+      feed: ranked.slice(0, FEED_ENTRY_LIMIT).map(({ liveAt: _, ...entry }) => entry),
+      feedUpdated: latest ?? this.publishAt,
+    };
+  }
+
+  /**
+   * When this build's changes go live, as the feed ranks them: its run's
+   * start, but never before a run the record already holds (one that
+   * recorded after the run began), since Publish live comes after both.
+   */
+  private shipsAt(): string {
+    const start = Date.parse(this.publishAt);
+    if (this.latestLiveAt === null) return this.publishAt;
+    const after = Date.parse(this.latestLiveAt) + 1;
+    return start >= after ? this.publishAt : new Date(after).toISOString();
+  }
+
+  /** When a recorded page's version goes (or went) live. */
+  private entryLiveAt(
+    pageId: string,
+    changedAt: string,
+    change: PageChange | null,
+    shipsAt: string,
+  ): string {
+    if (change?.kind === "added" || change?.kind === "changed" || change?.kind === "moved") {
+      return shipsAt;
+    }
+    // A baseline is ranked by its date, as the record will hold it.
+    if (change?.kind === "baseline") return changedAt;
+    const live = this.live.get(pageId);
+    if (live === undefined) {
+      throw new Error(
+        `content-states: page ${pageId} is unchanged but the record does not hold it`,
+      );
+    }
+    return live.liveAt;
   }
 }
 
@@ -323,15 +480,27 @@ function fingerprintUnder(page: RecordedPage, version: number): string | undefin
 }
 
 /**
- * The feed's order: newest change first. On the same date a page first
- * published then (a new URL) comes before a changed one, because a run
- * that changes more pages than the feed holds must not leave its new pages
- * out (#1900); then the URL, so the feed is deterministic.
+ * Review of #1972 — the feed's order: the version that went live last
+ * first, so a page that goes live today is in the feed today, whatever its
+ * content date says; among pages that went live together,
+ * {@link sameGoLiveOrder}.
  */
-export function feedEntryOrder(a: FeedEntry, b: FeedEntry): number {
-  if (a.changedAt !== b.changedAt) return a.changedAt < b.changedAt ? 1 : -1;
+export function feedEntryOrder(a: RankedFeedEntry, b: RankedFeedEntry): number {
+  if (a.liveAt !== b.liveAt) return a.liveAt < b.liveAt ? 1 : -1;
+  return sameGoLiveOrder(a, b);
+}
+
+/**
+ * The order of pages that went live together: a page first published then
+ * (its publication and change dates are one) before a changed one, because
+ * a run that changes more pages than the feed holds must not leave its new
+ * pages out (#1900); then the newest content date; then the URL, so the
+ * feed is deterministic.
+ */
+export function sameGoLiveOrder(a: FeedEntry, b: FeedEntry): number {
   const aNew = a.publishedAt === a.changedAt;
   const bNew = b.publishedAt === b.changedAt;
   if (aNew !== bNew) return aNew ? -1 : 1;
+  if (a.changedAt !== b.changedAt) return a.changedAt < b.changedAt ? 1 : -1;
   return a.url < b.url ? -1 : a.url > b.url ? 1 : 0;
 }

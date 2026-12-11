@@ -18,17 +18,18 @@ import {
   type ResolvedListOverlays,
 } from "@caelo-cms/plugin-host";
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import type {
-  LinkPageVariant,
-  ListItem,
-  ListMediaRecord,
-  ListPageRecord,
-  ListRenderData,
-  ListTypeDef,
-  LoadedList,
-  LoadedListType,
-  LoadedPageType,
-  PageTypeDef,
+import {
+  type LinkPageVariant,
+  type ListItem,
+  type ListMediaRecord,
+  type ListPageRecord,
+  type ListRenderData,
+  type ListTypeDef,
+  type LoadedList,
+  type LoadedListType,
+  type LoadedPageType,
+  notLiveDate,
+  type PageTypeDef,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 
@@ -269,7 +270,10 @@ export async function loadBuildListRenderData(
   opts: {
     readonly env: "dev" | "staging" | "production";
     readonly plugins: BuildPluginServices;
-    /** First-publication time of published pages that were never live (see generateSite). */
+    /**
+     * The run's start: published pages that were never live are dated with
+     * their last content change, never later than this (#1954, `notLiveDate`).
+     */
     readonly publishAt: string;
   },
 ): Promise<LoadedListRenderData> {
@@ -343,9 +347,11 @@ export async function loadBuildListRenderData(
       properties: (p.properties as Record<string, unknown>) ?? {},
       terms: p.terms,
       // A published page this build ships for the first time carries the
-      // instant Publish live will store for it.
+      // instant Publish live will store for it: its last content change,
+      // never later than the run's start (#1954).
       firstPublishedAt:
-        iso(p.first_published_at) ?? (p.status === "published" ? opts.publishAt : null),
+        iso(p.first_published_at) ??
+        (p.status === "published" ? notLiveDate(p.updated_at, opts.publishAt) : null),
       updatedAt: iso(p.updated_at) ?? "",
       published: p.status === "published",
     })),

@@ -30,6 +30,7 @@ import { defineOperation, OperationAbortError, type TransactionRunner } from "@c
 import { ok, phaseTimingSchema } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
+import { unstampImportsOfFailedRun } from "../data-imports/release.js";
 import { deployRunIsOrphaned, lockBuildOrderInTx } from "../deploy/deploy-run-lock.js";
 import {
   acquireLiveRelease,
@@ -141,6 +142,8 @@ export async function failRunIfOrphanedInTx(
   // sets, pending rows and deliveries) never counts, and no failure path of
   // the dead process will drop it: dropped here, with the run's failure.
   await discardContentFeedRun(tx, runId);
+  // #1959 — the imports it stamped wait for the next run's stamp.
+  await unstampImportsOfFailedRun(tx, runId);
   console.error("[deploy] marked a run that stopped mid-build as failed", { runId });
   return finishedAt;
 }
@@ -391,7 +394,7 @@ export const failDeployRunOp = defineOperation({
     .strict(),
   output: z.object({}),
   handler: async (_ctx, input, tx) => {
-    await tx.execute(sql`
+    const failed = (await tx.execute(sql`
       UPDATE deploy_runs
       SET status = 'failed', finished_at = clock_timestamp(), error_message = ${input.message},
           phase_timings = ${jsonbParam(input.phaseTimings)}, lease_expires_at = NULL,
@@ -399,12 +402,19 @@ export const failDeployRunOp = defineOperation({
           -- nor needs the link check recorded for it).
           planned_audit = NULL, reference_check = NULL
       WHERE id = ${input.runId}::uuid AND status = 'running'
-    `);
+      RETURNING id
+    `)) as unknown as { id: string }[];
     await releaseStagingPublication(tx, input.runId);
     await releaseLiveRelease(tx, input.runId);
     // #1883 — a failed Stage leaves the record rows of the pages it built
     // and its progress: the next Stage continues the build (build-plan.ts).
     await releaseStagingSlotPin(tx, input.runId);
+    // #1959 — the imports it stamped wait for the next run's stamp, which
+    // plans their pages whether or not that run continues this build. Only
+    // when this call failed the run: a run that already succeeded (its
+    // finish committed, its answer lost) shipped them, and its stamps say
+    // what staging and live show.
+    if (failed.length > 0) await unstampImportsOfFailedRun(tx, input.runId);
     return ok({});
   },
 });
