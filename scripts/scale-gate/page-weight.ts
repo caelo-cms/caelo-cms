@@ -38,17 +38,20 @@ export function moduleCss(prefix: string, kb: number): string {
  * The SQL expression of a page's article body (`p.title` in scope): the
  * fixture's 0.6 KB of lorem ipsum, or about `kb` KB of paragraphs that
  * differ per page, so they compress like text and not like one repeated
- * sentence, each linking one of the first fifty articles as a page
- * reference (`caelo:page/<id>`, as an editor's link is stored).
+ * sentence, each linking one of `linked` (page ids) as a page reference
+ * (`caelo:page/<id>`, as an editor's link is stored).
  */
-export function articleBodySql(kb: number | null): string {
+export function articleBodySql(kb: number | null, linked: readonly string[]): string {
   if (kb === null) return "'<p>' || repeat('Lorem ipsum dolor sit amet. ', 20) || '</p>'";
+  if (linked.length === 0 || linked.some((id) => !/^[0-9a-f-]{36}$/.test(id))) {
+    throw new Error("--article-kb needs the page ids its articles link");
+  }
   // One paragraph is about 250 bytes.
   const paragraphs = Math.max(1, Math.round((kb * 1024) / 250));
   return `(SELECT string_agg(
              '<p>' || p.title || ', part ' || k || ': ' || md5(p.title || k) ||
              ' shows how a team ships pages with fewer mistakes, ' ||
-             '<a href="caelo:page/' || (SELECT q.id FROM pages q WHERE q.slug = 'news-' || (1 + k % 50)) || '">' ||
+             '<a href="caelo:page/' || (ARRAY['${linked.join("','")}'])[1 + k % ${linked.length}] || '">' ||
              'related ' || left(md5(k || p.title), 8) || '</a>' ||
              ' and keeps its site fast for every visitor.</p>', '' ORDER BY k)
            FROM generate_series(1, ${paragraphs}) k)`;

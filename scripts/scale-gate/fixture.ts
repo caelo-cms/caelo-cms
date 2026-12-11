@@ -547,6 +547,14 @@ async function main(): Promise<void> {
                '/de/nachricht-' || i, 'published',
                now() - (i || ' minutes')::interval, now() - (i || ' minutes')::interval, now()
         FROM generate_series(1, ${variants}) i`);
+      // The pages the articles link (`--article-kb`), read once: a lookup
+      // per paragraph and page would read the pages table 2.9 million
+      // times at 50,000 pages.
+      const linked = (
+        (await tx.unsafe(`SELECT id::text AS id FROM pages
+                  WHERE slug IN (${Array.from({ length: 50 }, (_, i) => `'news-${i + 1}'`).join(", ")})
+                  ORDER BY substring(slug from 6)::int`)) as unknown as { id: string }[]
+      ).map((r) => r.id);
       // One article placement per page, each with its own content instance.
       await tx.unsafe(`
         WITH p AS MATERIALIZED (
@@ -555,7 +563,7 @@ async function main(): Promise<void> {
                INSERT INTO content_instances (id, module_id, "values")
                SELECT p.ci_id, '${article.moduleId}',
                       jsonb_build_object('heading', p.title,
-                                         'body', ${articleBodySql(articleKb)})
+                                         'body', ${articleBodySql(articleKb, linked)})
                FROM p RETURNING id)
         INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
         SELECT p.id, 'content', 0, '${article.moduleId}', p.ci_id, 'unsynced'
