@@ -131,6 +131,22 @@ export type RenderCorePages = "item" | "group" | "scope" | "site";
 /** A core operation a render point may declare. */
 export type RenderCoreOperation = keyof typeof RENDER_CORE_OPERATIONS;
 
+/** #1970 — what one kind of list unit's overlay reads (see `units`). */
+const unitReads = z
+  .object({
+    /** Tables of this declaration the overlay reads (whole, by key, by value). */
+    tables: z.array(ident).max(8).optional(),
+    /** Operations of this declaration's `core` the overlay depends on. */
+    core: z.array(z.string().min(1).max(100)).max(12).optional(),
+  })
+  .strict();
+
+/** The kinds of list units a list-resolve plugin overlays (`overlayUnit:<kind>/…`). */
+export const LIST_UNIT_KINDS = ["source", "instance", "page"] as const;
+
+/** A kind of list unit: a plugin source, a content's local list, a page's properties. */
+export type ListUnitKind = (typeof LIST_UNIT_KINDS)[number];
+
 const renderRowsSpec = z
   .object({
     /**
@@ -215,6 +231,24 @@ const renderRowsSpec = z
      * read every column.
      */
     columns: z.record(ident, z.array(ident).min(1).max(32)).optional(),
+    /**
+     * #1970 — list resolve only: what the overlay of each kind of list unit
+     * depends on, beyond the rows of its own list addresses (`byKey` with
+     * `as: "address"`) and the plugin's settings: the tables of this
+     * declaration and the operations of its `core` the overlay reads. A
+     * page that shows a unit of that kind records only those; a kind left
+     * out depends on everything the point declares. A plugin source's
+     * overlay (`source/<name>`) usually reads its own translations only,
+     * not the pages and placements the whole call's scope names.
+     */
+    units: z
+      .object({
+        source: unitReads.optional(),
+        instance: unitReads.optional(),
+        page: unitReads.optional(),
+      })
+      .strict()
+      .optional(),
     /** The core operations the call asks (`ctx.cms.call`), and which pages their input names. */
     core: z
       .array(
@@ -1134,7 +1168,50 @@ export function checkRenderOwnRows(
       else if (pages !== "site" && pages !== "scope" && !pagePoint)
         issueAt(at("core", j, "pages"), `renderOwnRows.${point} is asked about no page`);
     }
+    // #1970 — what each kind of list unit's overlay reads is a part of
+    // what the point declares.
+    if (spec.units !== undefined) {
+      if (point !== "listResolve")
+        issueAt(
+          at("units"),
+          `renderOwnRows.${point}.units is list resolve's: only its overlays are of list units`,
+        );
+      const read = renderReadTables(spec);
+      const asked = new Set((spec.core ?? []).map((c) => c.operation));
+      for (const kind of LIST_UNIT_KINDS) {
+        const u = spec.units[kind];
+        if (u === undefined) continue;
+        for (const [j, t] of (u.tables ?? []).entries())
+          if (!read.has(t))
+            issueAt(
+              at("units", kind, "tables", j),
+              `renderOwnRows.${point}.units.${kind} names "${t}", which the point reads by no row but its list addresses — name a table it reads whole, by item, by language, by value or by key`,
+            );
+        for (const [j, op] of (u.core ?? []).entries())
+          if (!asked.has(op))
+            issueAt(
+              at("units", kind, "core", j),
+              `renderOwnRows.${point}.units.${kind} names "${op}", which renderOwnRows.${point}.core does not declare`,
+            );
+      }
+    }
   }
+}
+
+/**
+ * #1970 — the tables a point reads beyond its list addresses: whole, by
+ * item, by language, by value, by key (not `as: "address"`) and for their
+ * distinct values.
+ */
+export function renderReadTables(spec: RenderOwnRowsSpec): ReadonlySet<string> {
+  return new Set([
+    ...(spec.byItem ?? []).map((b) => b.table),
+    ...(spec.byLanguage ?? []).map((b) => b.table),
+    ...(spec.byValue ?? []).map((b) => b.table),
+    ...(spec.tables ?? []),
+    ...(spec.distinct ?? []).map((d) => d.table),
+    ...(spec.byKey ?? []).filter((b) => b.as !== "address").map((b) => b.table),
+  ]);
 }
 
 /** The page relation of a declared core read (its `pages`, or the one relation its operation allows). */

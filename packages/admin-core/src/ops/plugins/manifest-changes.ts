@@ -140,6 +140,13 @@ const CORE_PAGES: Readonly<Record<string, string>> = {
   site: "",
 };
 
+/** #1970 — a kind of list unit, as the Owner reads it. */
+const UNIT_NAMES: Readonly<Record<string, string>> = {
+  source: "a plugin's list source",
+  instance: "a content's own list",
+  page: "a page's properties",
+};
+
 /**
  * #1880 — what a plugin declares each render point reads
  * (`renderOwnRows`), one readable line per read, so the approval shows
@@ -160,6 +167,7 @@ export function renderReadLines(value: unknown): string[] {
       byKey?: { table: string; column: string; as?: string }[];
       columns?: Record<string, string[]>;
       core?: { operation: string; pages?: string }[];
+      units?: Record<string, { tables?: string[]; core?: string[] }>;
     };
     const name = RENDER_POINT_NAMES[point] ?? point;
     // The declaration itself, empty or not: with it the host refuses every
@@ -196,6 +204,20 @@ export function renderReadLines(value: unknown): string[] {
     for (const c of spec.core ?? []) {
       const pages = c.pages ? CORE_PAGES[c.pages] : "";
       lines.push(`${name}: site data through ${c.operation}${pages ? ` ${pages}` : ""}`);
+    }
+    // #1970 — what one kind of list unit's overlay reads: what a page that
+    // shows one is built again for.
+    for (const [kind, u] of Object.entries(spec.units ?? {}).sort(([a], [b]) =>
+      a.localeCompare(b),
+    )) {
+      const parts = [
+        "its own translations",
+        ...(u.tables ?? []).map((t) => `its ${t} rows`),
+        ...(u.core ?? []).map((op) => `site data through ${op}`),
+      ];
+      lines.push(
+        `${name}: the overlay of ${UNIT_NAMES[kind] ?? kind} reads only ${parts.join(", ")}`,
+      );
     }
   }
   return lines.sort();

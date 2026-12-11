@@ -252,6 +252,44 @@ describe("#1880 — render point declarations", () => {
     ).toThrow("by code, which is in no index of it");
   });
 
+  it("#1970 — says per kind of list unit what its overlay reads, within what the point declares", () => {
+    const listResolve = (units: object) =>
+      manifestFromDefinition({
+        ...base,
+        contributionsOperation: undefined,
+        contributes: undefined,
+        operations: { resolve: async () => ({}) },
+        listResolveOperation: "resolve",
+        renderOwnRows: {
+          listResolve: {
+            byKey: [{ table: "settings", column: "key", as: "address" }],
+            tables: ["locales"],
+            core: [{ operation: "pages.list", pages: "scope" }],
+            units,
+          },
+        },
+      } as never);
+    expect(
+      listResolve({ source: { tables: ["locales"] }, instance: { core: ["pages.list"] } })
+        .renderOwnRows?.listResolve?.units?.source,
+    ).toEqual({ tables: ["locales"] });
+    // A table it reads by its list addresses only is no read of the unit's own.
+    expect(() => listResolve({ source: { tables: ["settings"] } })).toThrow(
+      'units.source names \\"settings\\", which the point reads by no row but its list addresses',
+    );
+    expect(() => listResolve({ instance: { core: ["lists.list"] } })).toThrow(
+      'units.instance names \\"lists.list\\", which renderOwnRows.listResolve.core does not declare',
+    );
+    expect(() => listResolve({ list: {} })).toThrow();
+    // Only list resolve overlays list units.
+    expect(() =>
+      manifestFromDefinition({
+        ...base,
+        renderOwnRows: { contributions: { tables: ["locales"], units: { source: {} } } },
+      } as never),
+    ).toThrow("units is list resolve's");
+  });
+
   it("refuses byLanguage on a point Caelo does not ask with the pages' languages", () => {
     expect(() =>
       manifestFromDefinition({

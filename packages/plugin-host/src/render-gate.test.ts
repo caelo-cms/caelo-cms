@@ -424,4 +424,20 @@ describe("#1880 — collections, chat tools and imports refuse in a declared ren
     expect(() => handles.chatTools.run()).toThrow("ctx.chatTools.run()");
     expect(g.refusals).toHaveLength(2);
   });
+
+  it("#1970 — names the part of the declaration a call about one kind of list unit is held to", () => {
+    const g = renderGate({
+      plugin: { slug: "langs", pluginId: "p1" } as LoadedPlugin,
+      point: "listResolve",
+      declaration: "listResolve.units.source",
+      spec: {},
+      itemPages: new Set(),
+      groupPages: new Set(),
+    });
+    const handles = refusedInDeclaredRender({ chatTools: { run: async () => ({}) } }, g);
+    expect(() => handles.chatTools.run()).toThrow(
+      'render point listResolve.units.source of plugin "langs": ctx.chatTools.run()',
+    );
+    expect(g.point).toBe("listResolve");
+  });
 });

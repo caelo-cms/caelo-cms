@@ -25,12 +25,15 @@
 import {
   BULK_KEYS_MAX,
   type ContentFeedRow,
+  LIST_UNIT_KINDS,
+  type ListUnitKind,
   type PluginInvocation,
   type PluginTableDecl,
   RENDER_OWN_ROWS_BYTES,
   RENDER_OWN_ROWS_POINTS,
   type RenderOwnRows,
   type RenderOwnRowsPoint,
+  type RenderOwnRowsSpec,
   type RenderRowsCover,
   renderColumnKind,
   renderCorePages,
@@ -114,6 +117,40 @@ export interface DeclaredRenderOptions {
    * would not fit beside these (a page with large placement values).
    */
   readonly callArgs?: unknown;
+  /**
+   * #1970 — a list-resolve call about one kind of list unit only: held to
+   * what `renderOwnRows.listResolve.units.<kind>` says that kind's overlay
+   * reads ({@link unitRenderSpec}), not to the whole declaration.
+   */
+  readonly unit?: ListUnitKind;
+}
+
+/**
+ * #1970 — the list-resolve declaration held to what one kind of list unit's
+ * overlay reads (`units.<kind>`): its list addresses (`byKey` with `as:
+ * "address"`), and of its other reads only the tables and core operations
+ * the kind names. A call about units of that kind reads nothing else: the
+ * gate refuses it, so what a page records for the unit is what its overlay
+ * could read.
+ */
+export function unitRenderSpec(
+  spec: RenderOwnRowsSpec,
+  unit: { readonly tables?: readonly string[]; readonly core?: readonly string[] },
+): RenderOwnRowsSpec {
+  const tables = new Set(unit.tables ?? []);
+  const core = new Set(unit.core ?? []);
+  const kept = <T extends { readonly table: string }>(reads: readonly T[] | undefined) =>
+    reads?.filter((r) => tables.has(r.table));
+  return {
+    byItem: kept(spec.byItem),
+    byLanguage: kept(spec.byLanguage),
+    byValue: kept(spec.byValue),
+    tables: spec.tables?.filter((t) => tables.has(t)),
+    distinct: kept(spec.distinct),
+    byKey: spec.byKey?.filter((b) => b.as === "address" || tables.has(b.table)),
+    columns: spec.columns,
+    core: spec.core?.filter((c) => core.has(c.operation)),
+  };
 }
 
 /** `rows` frozen, nested values too ({@link deepFrozen}: the pass shares them). */
@@ -149,8 +186,14 @@ export async function renderOwnRowsFor(
   invocation: PluginInvocation,
   opts: DeclaredRenderOptions = {},
 ): Promise<DeclaredRenderCall | null> {
-  const spec = plugin.definition.renderOwnRows?.[point];
-  if (!spec) return null;
+  const declaredSpec = plugin.definition.renderOwnRows?.[point];
+  if (!declaredSpec) return null;
+  const unitReads = opts.unit === undefined ? undefined : declaredSpec.units?.[opts.unit];
+  if (opts.unit !== undefined && unitReads === undefined)
+    throw new Error(
+      `plugin "${plugin.slug}": a ${point} call about ${opts.unit} units, which renderOwnRows.${point}.units does not declare`,
+    );
+  const spec = unitReads === undefined ? declaredSpec : unitRenderSpec(declaredSpec, unitReads);
   // The host's own reads: no read note of the plugin's (a copy of the
   // invocation is tracked by nothing) and no gate.
   const q = hostAdminQueryFor(plugin, hostInfra(), { ...invocation });
@@ -167,6 +210,15 @@ export async function renderOwnRowsFor(
     common.add(key);
   };
   const forItem = (id: string, key: ReadKey) => itemKeys.get(id)?.add(key);
+  /** A row as the point sees it ({@link renderVisibleColumns}), and the cache name of that view. */
+  const seen = (table: string) => {
+    const visible = renderVisibleColumns(spec, table);
+    return {
+      row: (r: ContentFeedRow): ContentFeedRow => (visible ? renderVisibleRow(r, visible) : r),
+      // Points that see different columns of a table keep different views.
+      key: visible ? `${table}|${[...visible].sort().join(",")}` : table,
+    };
+  };
   const add = (table: string, rows: readonly ContentFeedRow[], c: RenderRowsCover) => {
     const have = ownRows[table] ?? [];
     const seen = new Set(have.map((r) => String(r.id)));
@@ -182,14 +234,18 @@ export async function renderOwnRowsFor(
 
   /** Tables this call read whole: a later read of one by key reads nothing. */
   const readWhole = new Map<string, ContentFeedRow[]>();
-  /** Every row of `table`, or null as soon as it holds more than `cap` rows. */
+  /**
+   * Every row of `table` as the point sees it, or null as soon as it holds
+   * more than `cap` rows.
+   */
   const readWholeUpTo = async (table: string, cap: number): Promise<ContentFeedRow[] | null> => {
+    const view = seen(table);
     const rows: ContentFeedRow[] = [];
     let after: string | null = null;
     for (;;) {
       const page: { rows: ContentFeedRow[]; next: string | null } =
         await q.readAllPage<ContentFeedRow>(table, undefined, after, WHOLE_PAGE_BYTES);
-      rows.push(...page.rows);
+      for (const r of page.rows) rows.push(view.row(r));
       if (rows.length > cap) return null;
       if (page.next === null) return frozen(rows);
       after = page.next;
@@ -210,7 +266,10 @@ export async function renderOwnRowsFor(
     // of its rows, not one per 1000 asked items that mostly have none:
     // variant rows exist for the translated pages only (#1212 cost test).
     // That is how international-site read them before it declared its reads.
-    let all = readWhole.get(table) ?? pass?.whole.get(table) ?? pass?.complete.get(table);
+    // Every cache holds the rows as this point sees them (its view): what a
+    // point does not see is neither handed to it nor kept for it.
+    const view = seen(table);
+    let all = readWhole.get(view.key) ?? pass?.whole.get(view.key) ?? pass?.complete.get(view.key);
     if (all === undefined && wanted.length > BULK_READ_PAGE) {
       // Whole only while the table is not much larger than the keys asked:
       // past that, reading by key costs less (and a table past the bulk
@@ -218,9 +277,9 @@ export async function renderOwnRowsFor(
       const whole = await readWholeUpTo(table, Math.max(2 * wanted.length, BULK_READ_PAGE));
       if (whole !== null) {
         all = whole;
-        readWhole.set(table, whole);
+        readWhole.set(view.key, whole);
         if (pass) {
-          pass.complete.set(table, whole);
+          pass.complete.set(view.key, whole);
           pass.size += whole.length;
         }
       }
@@ -232,13 +291,13 @@ export async function renderOwnRowsFor(
         return v !== null && v !== undefined && asked.has(String(v));
       });
     }
-    const cacheKey = `${table}|${column}`;
+    const cacheKey = `${view.key}|${column}`;
     const cached = pass?.keyed.get(cacheKey) ?? new Map<string, ContentFeedRow[]>();
     const missing = wanted.filter((v) => !cached.has(v));
     for (let i = 0; i < missing.length; i += BULK_KEYS_MAX) {
       const slice = missing.slice(i, i + BULK_KEYS_MAX);
       const read = byColumn(
-        frozen(await q.readByKeys<string, ContentFeedRow>(table, column, slice)),
+        frozen((await q.readByKeys<string, ContentFeedRow>(table, column, slice)).map(view.row)),
         column,
       );
       for (const v of slice) cached.set(v, read.get(v) ?? []);
@@ -254,19 +313,27 @@ export async function renderOwnRowsFor(
     new Error(
       `plugin "${plugin.slug}": its renderOwnRows.${point} whole tables, value reads and distinct values take more than the ${RENDER_OWN_ROWS_BYTES} bytes that travel with every render call — key the rows to the chunk's items (renderOwnRows.${point}.byItem) instead of reading whole tables`,
     );
+  // What travels counts as the point sees it: a change of a column it does
+  // not see must not move a read across the limit (it reaches no page).
   const weigh = (value: unknown) => {
     wholeBytes += Buffer.byteLength(JSON.stringify(value));
     if (wholeBytes > RENDER_OWN_ROWS_BYTES) throw tooLarge();
   };
-  /** A table read whole (only up to what the call may take), through the pass's cache. */
+  const weighRows = (table: string, rows: readonly ContentFeedRow[]) =>
+    weigh(rows.map(seen(table).row));
+  /**
+   * A table read whole as the point sees it (only up to what the call may
+   * take), through the pass's cache.
+   */
   const whole = async (table: string): Promise<ContentFeedRow[]> => {
-    const cached = readWhole.get(table) ?? pass?.whole.get(table);
+    const view = seen(table);
+    const cached = readWhole.get(view.key) ?? pass?.whole.get(view.key);
     if (cached) return cached;
-    const read = await readAllWithin(q, table, RENDER_OWN_ROWS_BYTES - wholeBytes);
+    const read = await readAllWithin(q, table, RENDER_OWN_ROWS_BYTES - wholeBytes, view.row);
     if (read.over) throw tooLarge();
     const rows = frozen(read.rows);
-    readWhole.set(table, rows);
-    pass?.whole.set(table, rows);
+    readWhole.set(view.key, rows);
+    pass?.whole.set(view.key, rows);
     return rows;
   };
   // The small tables read whole first: a fixed key of one of them is then
@@ -290,7 +357,8 @@ export async function renderOwnRowsFor(
           ? String(x).startsWith(v.prefix)
           : (v.equals ?? []).some((e) => renderKeyText(kind, e) === renderKeyText(kind, x));
       });
-    const cacheKey = `scan:${table}:${JSON.stringify(decls)}`;
+    const view = seen(table);
+    const cacheKey = `scan:${view.key}:${JSON.stringify(decls)}`;
     let rows = pass?.whole.get(cacheKey);
     if (rows === undefined) {
       rows = [];
@@ -301,8 +369,9 @@ export async function renderOwnRowsFor(
           await q.readAllPage<ContentFeedRow>(table, undefined, after, WHOLE_PAGE_BYTES);
         for (const r of page.rows) {
           if (!matches(r)) continue;
-          rows.push(r);
-          kept += Buffer.byteLength(JSON.stringify(r));
+          const row = view.row(r);
+          rows.push(row);
+          kept += Buffer.byteLength(JSON.stringify(row));
           if (kept > RENDER_OWN_ROWS_BYTES - wholeBytes) throw tooLarge();
         }
         if (page.next === null) break;
@@ -377,7 +446,7 @@ export async function renderOwnRowsFor(
         fromScan !== undefined
           ? fromScan.filter((r) => values.includes(String(r[v.column])))
           : await keyed(v.table, v.column, values);
-      weigh(rows);
+      weighRows(v.table, rows);
       add(v.table, rows, { column: v.column, values });
       for (const value of values) forEvery(readKey.pluginRow(pid, v.table, v.column, value));
     } else if (v.prefix !== undefined) {
@@ -385,7 +454,7 @@ export async function renderOwnRowsFor(
       const rows = (scanned.get(v.table) ?? []).filter(
         (r) => typeof r[v.column] === "string" && (r[v.column] as string).startsWith(prefix),
       );
-      weigh(rows);
+      weighRows(v.table, rows);
       add(v.table, rows, { column: v.column, prefix });
       forEvery(readKey.pluginRowPrefix(pid, v.table, v.column, prefix));
     }
@@ -405,7 +474,7 @@ export async function renderOwnRowsFor(
   // Small tables whole.
   for (const table of spec.tables ?? []) {
     const rows = await whole(table);
-    weigh(rows);
+    weighRows(table, rows);
     add(table, rows, { all: true });
     forEvery(pluginTableKey(pid, table));
     forEvery(readKey.pluginReaders(pid, table));
@@ -486,6 +555,7 @@ export async function renderOwnRowsFor(
   const gate = renderGate({
     plugin,
     point,
+    ...(opts.unit ? { declaration: `${point}.units.${opts.unit}` } : {}),
     spec,
     itemPages: new Set(itemIds),
     groupPages,
@@ -712,6 +782,12 @@ export interface ListOverlayUnitReads {
   readonly address: readonly { readonly table: string; readonly column: string }[];
   /** The keys every unit of the plugin takes. */
   readonly keys: readonly ReadKey[];
+  /**
+   * #1970 — the keys a unit of one kind takes, for the kinds the
+   * declaration says what their overlay reads (`units`); any other kind
+   * takes {@link keys}.
+   */
+  readonly units: Readonly<Partial<Record<ListUnitKind, readonly ReadKey[]>>>;
 }
 
 /** {@link ListOverlayUnitReads} of a list-resolve plugin, or null when its point declares nothing. */
@@ -719,36 +795,72 @@ export function listOverlayUnitReads(plugin: LoadedPlugin): ListOverlayUnitReads
   const spec = plugin.definition.renderOwnRows?.listResolve;
   if (!spec) return null;
   const pid = plugin.pluginId;
-  const keys = new Set<ReadKey>([
-    pluginTableKey(pid, "caelo_config"),
-    pluginTableKey(pid, "caelo_entity_config"),
-  ]);
   const address: { table: string; column: string }[] = [];
-  const whole = (table: string) => {
-    keys.add(pluginTableKey(pid, table));
-    keys.add(readKey.pluginReaders(pid, table));
-  };
-  for (const b of spec.byKey ?? []) {
-    keys.add(readKey.pluginReaders(pid, b.table));
+  for (const b of spec.byKey ?? [])
     if (b.as === "address") address.push({ table: b.table, column: b.column });
-    else whole(b.table);
-  }
-  for (const b of spec.byItem ?? []) whole(b.table);
-  for (const b of spec.byLanguage ?? []) whole(b.table);
-  for (const t of spec.tables ?? []) whole(t);
-  for (const d of spec.distinct ?? []) whole(d.table);
-  for (const v of spec.byValue ?? []) {
-    keys.add(readKey.pluginReaders(pid, v.table));
-    if (v.prefix !== undefined) keys.add(readKey.pluginRowPrefix(pid, v.table, v.column, v.prefix));
-    const kind = renderColumnKind(plugin.definition.tables?.[v.table]?.columns, v.column);
-    for (const value of v.equals ?? [])
-      keys.add(readKey.pluginRow(pid, v.table, v.column, renderKeyText(kind, value)));
-  }
-  for (const c of spec.core ?? []) {
-    const reach = RENDER_CORE_READS[c.operation];
-    const pages = renderCorePages(c);
-    if (pages === "site") for (const k of reach?.site ?? []) keys.add(k);
-    if (pages === "scope") for (const k of reach?.scope ?? []) keys.add(k);
-  }
-  return { pluginId: pid, address, keys: [...keys].sort() };
+  /**
+   * The keys of the reads `tables` and `core` allow (null: every read of
+   * the declaration). A unit reads its own address rows by key: their
+   * readers' key always counts, the rows themselves are the unit's own.
+   */
+  const keysOf = (allowed: {
+    readonly tables: ReadonlySet<string> | null;
+    readonly core: ReadonlySet<string> | null;
+  }): ReadKey[] => {
+    const keys = new Set<ReadKey>([
+      pluginTableKey(pid, "caelo_config"),
+      pluginTableKey(pid, "caelo_entity_config"),
+    ]);
+    const reads = (table: string) => allowed.tables === null || allowed.tables.has(table);
+    const whole = (table: string) => {
+      if (!reads(table)) return;
+      keys.add(pluginTableKey(pid, table));
+      keys.add(readKey.pluginReaders(pid, table));
+    };
+    for (const b of spec.byKey ?? []) {
+      if (b.as === "address") keys.add(readKey.pluginReaders(pid, b.table));
+      else whole(b.table);
+    }
+    for (const b of spec.byItem ?? []) whole(b.table);
+    for (const b of spec.byLanguage ?? []) whole(b.table);
+    for (const t of spec.tables ?? []) whole(t);
+    for (const d of spec.distinct ?? []) whole(d.table);
+    for (const v of spec.byValue ?? []) {
+      if (!reads(v.table)) continue;
+      keys.add(readKey.pluginReaders(pid, v.table));
+      if (v.prefix !== undefined)
+        keys.add(readKey.pluginRowPrefix(pid, v.table, v.column, v.prefix));
+      const kind = renderColumnKind(plugin.definition.tables?.[v.table]?.columns, v.column);
+      for (const value of v.equals ?? [])
+        keys.add(readKey.pluginRow(pid, v.table, v.column, renderKeyText(kind, value)));
+    }
+    for (const c of spec.core ?? []) {
+      if (allowed.core !== null && !allowed.core.has(c.operation)) continue;
+      const reach = RENDER_CORE_READS[c.operation];
+      const pages = renderCorePages(c);
+      if (pages === "site") for (const k of reach?.site ?? []) keys.add(k);
+      if (pages === "scope") for (const k of reach?.scope ?? []) keys.add(k);
+    }
+    return [...keys].sort();
+  };
+  const units: Partial<Record<ListUnitKind, readonly ReadKey[]>> = {};
+  if (!unitsOffForTest)
+    for (const kind of LIST_UNIT_KINDS) {
+      const u = spec.units?.[kind];
+      if (u !== undefined)
+        units[kind] = keysOf({ tables: new Set(u.tables ?? []), core: new Set(u.core ?? []) });
+    }
+  return { pluginId: pid, address, keys: keysOf({ tables: null, core: null }), units };
+}
+
+/**
+ * The plugin oracle's negative control for #1970: true makes every list
+ * unit take everything its plugin's list resolve declares, as before units
+ * said what their overlay reads. False everywhere but in that test.
+ */
+let unitsOffForTest = false;
+
+/** Switch the per-unit reads off for the oracle's negative control. */
+export function setListUnitReadsOffForTest(off: boolean): void {
+  unitsOffForTest = off;
 }

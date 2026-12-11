@@ -511,6 +511,12 @@ export async function readAllWithin(
   query: HostAdminQuery,
   table: string,
   allowance: number,
+  /**
+   * #1880 — what of a row is kept and counted (a render point keeps the
+   * columns it sees, render-own-rows.ts): a change of a column it does not
+   * keep must not move the read across `allowance`.
+   */
+  keep: (row: ContentFeedRow) => ContentFeedRow = (row) => row,
 ): Promise<{ readonly rows: ContentFeedRow[]; readonly over: boolean }> {
   const rows: ContentFeedRow[] = [];
   let bytes = 0;
@@ -519,7 +525,8 @@ export async function readAllWithin(
     const want = Math.min(READ_PAGE_MAX_BYTES, Math.max(1024, allowance + 1 - bytes));
     const page: { rows: ContentFeedRow[]; next: string | null } =
       await query.readAllPage<ContentFeedRow>(table, undefined, afterId, want);
-    for (const row of page.rows) {
+    for (const read of page.rows) {
+      const row = keep(read);
       rows.push(row);
       bytes += Buffer.byteLength(JSON.stringify(row));
     }

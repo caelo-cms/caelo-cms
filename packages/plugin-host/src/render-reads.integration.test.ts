@@ -18,7 +18,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { registerAdminOps } from "@caelo-cms/admin-core";
-import { definePlugin, renderRowsQuery } from "@caelo-cms/plugin-sdk";
+import { definePlugin, RENDER_OWN_ROWS_BYTES, renderRowsQuery } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { PRECISE_RENDER_READS, pluginTableKey, readKey } from "@caelo-cms/shared";
 import { SQL } from "bun";
@@ -38,6 +38,7 @@ import {
   setUnseenColumnsOffForTest,
   stampedImportRenderKeys,
 } from "./index.js";
+import { passRows } from "./render-pass.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -79,7 +80,8 @@ const probe = definePlugin({
     },
     langs: {
       description: "The languages.",
-      columns: { code: "string" },
+      // `blurb`: what a point that sees only `code` never takes (#1880).
+      columns: { code: "string", blurb: "text" },
       direction: { adminOnly: { draft: true } },
     },
     settings: {
@@ -334,6 +336,15 @@ describe("#1880 — a declared render point", () => {
       expect(versions.map((r) => r.page_id)).toEqual(expect.arrayContaining([page.a, page.b]));
       expect(versions.length).toBe(2);
       expect(ops).toContain("plugin_storage.read_by_keys");
+      // Review of #1976 — a render pass keeps the rows as the point sees
+      // them: no `note` (a column no point reads) in what it read by key.
+      const passed = renderInvocation({ ...MAIN_RENDER, renderId: crypto.randomUUID() });
+      await renderOwnRowsFor(plugin, "contributions", items, passed);
+      const kept = [...(passRows(passed, plugin.pluginId)?.keyed.values() ?? [])].flatMap((m) =>
+        [...m.values()].flat(),
+      );
+      expect(kept.length).toBeGreaterThan(0);
+      expect(kept.some((r) => "note" in r)).toBe(false);
     } finally {
       adapter.runOperation = run;
       await asPlugin((tx) => tx.unsafe(`DELETE FROM ${SCHEMA}.versions WHERE note = 'bulk'`));
@@ -584,6 +595,41 @@ describe("#1880 — a declared render point", () => {
       readKey.pluginRow(pid, "settings", "key", "mode"),
     ]);
     expect(await settingKeys(keyOf("other"))).toEqual([]);
+  });
+
+  it("counts what travels as the point sees it: a hidden column's size moves no read across the limit (#1880)", async () => {
+    const plugin = loadedPlugins.bySlug(SLUG) as LoadedPlugin;
+    const [row] = (await asPlugin(
+      (tx) => tx`INSERT INTO ${tx(SCHEMA)}.langs (code, blurb)
+                 VALUES ('xx', ${"x".repeat(300 * 1024)}) RETURNING id::text AS id`,
+    )) as { id: string }[];
+    try {
+      const readWith = (columns?: Record<string, string[]>) =>
+        renderOwnRowsFor(
+          {
+            ...plugin,
+            definition: {
+              ...plugin.definition,
+              renderOwnRows: {
+                contributions: { tables: ["langs"], ...(columns ? { columns } : {}) },
+              },
+            },
+          } as LoadedPlugin,
+          "contributions",
+          [page.a],
+          renderInvocation(MAIN_RENDER),
+        );
+      // The point sees `code` only: the 300 KB in `blurb` neither travel nor count.
+      const narrow = await readWith({ langs: ["code"] });
+      expect(narrow?.args.ownRows.langs?.map((r) => r.code)).toEqual(
+        expect.arrayContaining(["en", "de", "xx"]),
+      );
+      expect(narrow?.args.ownRows.langs?.some((r) => "blurb" in r)).toBe(false);
+      // The negative control: a point that sees every column takes them, past the limit.
+      await expect(readWith()).rejects.toThrow(`more than the ${RENDER_OWN_ROWS_BYTES} bytes`);
+    } finally {
+      await asPlugin((tx) => tx`DELETE FROM ${tx(SCHEMA)}.langs WHERE id = ${row?.id}::uuid`);
+    }
   });
 
   it("holds back even the table key of an update of columns no point sees (#1880)", () => {

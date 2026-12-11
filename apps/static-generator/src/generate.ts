@@ -7,6 +7,7 @@ import {
   type ListOverlayUnitReads,
   placementKey,
 } from "@caelo-cms/plugin-host";
+import type { ListUnitKind } from "@caelo-cms/plugin-sdk";
 import {
   MissingMetaDescriptionRefusal,
   pagesMissingMetaDescription,
@@ -2157,12 +2158,15 @@ async function buildSite(
             for (const key of read.keys) reads.key(key);
           }
           // #1880 — the list-resolve plugins' reads of the overlays it showed
-          // of a content's local list or a plugin source (`overlayUnit:`).
+          // of a content's local list or a plugin source (`overlayUnit:`);
+          // #1970 — for a kind of unit whose overlay the plugin says what it
+          // reads (a plugin source: its translations), only those.
           for (const key of reads.keys()) {
             if (!key.startsWith("overlayUnit:")) continue;
             const unit = key.slice("overlayUnit:".length);
+            const kind = unit.slice(0, unit.indexOf("/")) as ListUnitKind;
             for (const u of overlayUnitReads ?? []) {
-              for (const k of u.keys) reads.key(k);
+              for (const k of u.units?.[kind] ?? u.keys) reads.key(k);
               for (const a of u.address)
                 reads.key(readKey.pluginRowUnit(u.pluginId, a.table, a.column, unit));
             }
