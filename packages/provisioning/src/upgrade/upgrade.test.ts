@@ -24,6 +24,7 @@ import { restoreCommand, takeSqlBackup } from "./backup.js";
 import { needsConverge, startConverge } from "./converge.js";
 import { createIapHealthProbe, type HealthOutcome, type HealthProbe } from "./health.js";
 import type { UpgradeReporter } from "./reporter.js";
+import { rollStoneKeepingConfiguration, type StoneRollDeps } from "./stone-roll.js";
 import {
   type GcpUpgradeDeps,
   type GcpUpgradeTarget,
@@ -2527,5 +2528,112 @@ describe("takeSqlBackup", () => {
     if (job.ok) return;
     expect(job.error).toContain("rejected this job's credentials");
     expect(job.error).not.toContain("gcloud auth login");
+  });
+});
+
+/**
+ * #1993 — a stepping stone whose infrastructure contract is the one the
+ * services were configured for (stone-roll.ts): its images, its migrations,
+ * the deep health check, and nothing of this code's own contract.
+ */
+describe("rollStoneKeepingConfiguration (#1993)", () => {
+  const stone = { version: "0.12.28", images: IMAGES, migrationsContract: false };
+  const deps = (
+    events: string[],
+    run: GcloudRunner,
+    over: Partial<StoneRollDeps> = {},
+  ): StoneRollDeps & { checkpoints: unknown[]; recorded: unknown[] } => {
+    const checkpoints: unknown[] = [];
+    const recorded: unknown[] = [];
+    return {
+      run,
+      sleep: noSleep,
+      reporter: recordingReporter().reporter,
+      verifyImages: async (images) => {
+        events.push(`verify ${images.map((i) => i.slug).join(",")}`);
+        return true;
+      },
+      migrate: async (imageRef) => {
+        events.push(`migrate ${imageRef}`);
+        return { ok: true };
+      },
+      healthProbe: async () => ({ ok: true, probe: fakeHealth(events) }),
+      recordDigests: async (d) => {
+        recorded.push(d);
+      },
+      onCheckpoint: (c) => checkpoints.push(c),
+      checkpoints,
+      recorded,
+      ...over,
+    };
+  };
+
+  it("rolls only the images: no env, secret, volume, resource or IAM change", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events);
+    const d = deps(events, run);
+    const r = await rollStoneKeepingConfiguration(INSTALL, stone, d);
+    expect(r).toEqual({ ok: true });
+    const rolls = calls.filter((c) => c.startsWith("run services update "));
+    expect(rolls).toHaveLength(4);
+    for (const roll of rolls) expect(roll).toMatch(/ --service-account=\S+ --quiet$/);
+    expect(calls.filter((c) => CONVERGE_WRITE.test(c))).toEqual([]);
+    // Verified first, then the backup, then its own migrations.
+    expect(indexOf(events, /^verify /)).toBeLessThan(indexOf(events, /sql backups create/));
+    expect(indexOf(events, /sql backups create/)).toBeLessThan(
+      indexOf(events, /^migrate registry\/admin@/),
+    );
+    expect(events).toContain("health deep 0.12.28");
+    expect(d.recorded).toEqual([
+      { admin: DIGEST.admin, gateway: DIGEST.gateway, "mcp-auth-proxy": DIGEST["mcp-auth-proxy"] },
+    ]);
+    // The rollback targets, then the backup, for a run killed half-way.
+    expect(d.checkpoints.map((c) => Object.keys(c as object)[0])).toEqual([
+      "priorRevisions",
+      "backup",
+    ]);
+  });
+
+  it("a resumed run keeps the interrupted run's backup and rollback targets", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events);
+    const priorRevisions = {
+      admin: "admin-before",
+      gateway: "gateway-before",
+      "staging-gateway": "staging-before",
+      "mcp-auth-proxy": "proxy-before",
+    };
+    const d = deps(events, run, { resume: { backup: BACKUP, priorRevisions } });
+    expect(await rollStoneKeepingConfiguration(INSTALL, stone, d)).toEqual({ ok: true });
+    expect(calls.some((c) => c.startsWith("sql backups create"))).toBe(false);
+    expect(d.checkpoints).toEqual([]);
+  });
+
+  it("unsigned images change nothing", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events);
+    const d = deps(events, run, { verifyImages: async () => false });
+    expect(await rollStoneKeepingConfiguration(INSTALL, stone, d)).toEqual({
+      ok: false,
+      rolledBack: false,
+    });
+    expect(calls.filter((c) => ANY_WRITE.test(c))).toEqual([]);
+  });
+
+  it("a failed deep health check puts the services back on what served before", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events);
+    const d = deps(events, run, {
+      healthProbe: async () => ({
+        ok: true,
+        probe: fakeHealth(events, { ok: false, error: "admin answered 503" }),
+      }),
+    });
+    expect(await rollStoneKeepingConfiguration(INSTALL, stone, d)).toEqual({
+      ok: false,
+      rolledBack: true,
+    });
+    expect(calls.some((c) => /update-traffic \S+ .*--to-revisions/.test(c))).toBe(true);
+    expect(d.recorded).toEqual([]);
   });
 });

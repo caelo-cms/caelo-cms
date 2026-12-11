@@ -3,7 +3,7 @@
 import { describe, expect, it } from "bun:test";
 import type { ReleaseManifest } from "@caelo-cms/shared";
 import { updateNotificationHtml, updateNotificationText } from "./notification-text.js";
-import { type ManifestReader, readReleaseFacts } from "./release-facts.js";
+import { type ManifestReader, readReleaseFacts, readUpdatePath } from "./release-facts.js";
 
 const manifest = (over: Partial<ReleaseManifest> & { version: string }): ReleaseManifest => ({
   manifestVersion: 1,
@@ -120,6 +120,137 @@ describe("update emails", () => {
   it("render as escaped HTML paragraphs", () => {
     expect(updateNotificationHtml('a <b> & "c"\n\nnext\nline')).toBe(
       "<p>a &lt;b&gt; &amp; &quot;c&quot;</p>\n<p>next<br>line</p>",
+    );
+  });
+});
+
+describe("readUpdatePath (#1993)", () => {
+  const D = (c: string) => `sha256:${c.repeat(64)}`;
+  const withProxy = (over: Partial<ReleaseManifest> & { version: string }) =>
+    manifest({
+      digests: { admin: D("a"), gateway: D("b"), ops: D("c"), "mcp-auth-proxy": D("d") },
+      minFromVersion: "0.10.0",
+      infraContractVersion: 32,
+      ...over,
+    });
+  const RELEASES = [
+    withProxy({ version: "0.12.22" }),
+    withProxy({ version: "0.12.27" }),
+    withProxy({ version: "0.12.28" }),
+    withProxy({ version: "0.12.29", minFromVersion: "0.12.25", infraContractVersion: 33 }),
+    withProxy({ version: "0.12.32", minFromVersion: "0.12.25", infraContractVersion: 33 }),
+  ];
+  const TARGET = withProxy({
+    version: "0.12.33",
+    directFromVersion: "0.12.25",
+    infraContractVersion: 33,
+  });
+  const listed = ["0.12.33", "0.12.32", "0.12.29", "0.12.28", "0.12.27", "0.12.22", "0.12.20"];
+  const path = (over: Partial<Parameters<typeof readUpdatePath>[0]> = {}, extra = TARGET) =>
+    readUpdatePath(
+      {
+        installedVersion: "0.12.22",
+        targetVersion: "0.12.33",
+        provider: "gcp",
+        releases: listed,
+        ...over,
+      },
+      reader([...RELEASES, extra]),
+    );
+
+  it("shows the stepping stone the update installs first", async () => {
+    expect(await path()).toEqual({ via: ["0.12.28"] });
+  });
+
+  it("applies directly above the direct floor", async () => {
+    expect(await path({ installedVersion: "0.12.29" })).toEqual({ via: [] });
+  });
+
+  it("says why there is no way, with no step the Owner cannot take", async () => {
+    const got = await path(
+      {},
+      { ...TARGET, withdrawn: ["0.12.27", "0.12.28"].map((version) => ({ version, reason: "x" })) },
+    );
+    expect(got && "blocked" in got ? got.blocked : "").toContain("without being withdrawn");
+    expect(got && "blocked" in got ? got.blocked : "").not.toContain("Install v0.12.25 first");
+  });
+
+  it("an unreadable manifest is never 'no way': the way stays unknown (Codex review)", async () => {
+    // The only stone's manifest fails to load for a moment.
+    const flaky: ManifestReader = async (v) =>
+      v === "0.12.28" || v === "0.12.27"
+        ? { ok: false, message: "HTTP 503" }
+        : reader([...RELEASES, TARGET])(v);
+    expect(
+      await readUpdatePath(
+        {
+          installedVersion: "0.12.22",
+          targetVersion: "0.12.33",
+          provider: "gcp",
+          releases: listed,
+        },
+        flaky,
+      ),
+    ).toBeNull();
+    // A newer release that could not be read may be the stone the job picks.
+    const newerUnread: ManifestReader = async (v) =>
+      v === "0.12.28" ? { ok: false, message: "HTTP 503" } : reader([...RELEASES, TARGET])(v);
+    expect(
+      await readUpdatePath(
+        {
+          installedVersion: "0.12.22",
+          targetVersion: "0.12.33",
+          provider: "gcp",
+          releases: listed,
+        },
+        newerUnread,
+      ),
+    ).toBeNull();
+    // The installed release's contract decides how a stone installs.
+    const ownUnread: ManifestReader = async (v) =>
+      v === "0.12.22" ? { ok: false, message: "HTTP 503" } : reader([...RELEASES, TARGET])(v);
+    expect(
+      await readUpdatePath(
+        {
+          installedVersion: "0.12.22",
+          targetVersion: "0.12.33",
+          provider: "gcp",
+          releases: listed,
+        },
+        ownUnread,
+      ),
+    ).toBeNull();
+  });
+
+  it("does not guess when the listed releases do not reach back to the install", async () => {
+    expect(await path({ releases: ["0.12.33", "0.12.32", "0.12.29"] })).toBeNull();
+  });
+
+  it("self-hosted: names the stone's command on the server", async () => {
+    const got = await path({ provider: "self-hosted" });
+    expect(got && "blocked" in got ? got.blocked : "").toContain(
+      "bunx @caelo-cms/provisioning@0.12.28 upgrade --version 0.12.28",
+    );
+  });
+
+  it("the scheduler queues nothing when there is no way", async () => {
+    const facts = await readReleaseFacts(
+      { installedVersion: "0.12.22", targetVersion: "0.12.33", provider: "gcp", releases: [] },
+      reader([...RELEASES, TARGET]),
+    );
+    // An empty list reaches back to nothing: not judged here, facts as before.
+    expect("unavailable" in facts).toBe(false);
+    const blocked = await readReleaseFacts(
+      {
+        installedVersion: "0.12.22",
+        targetVersion: "0.12.33",
+        provider: "gcp",
+        releases: ["0.12.33", "0.12.29", "0.12.22"],
+      },
+      reader([...RELEASES, TARGET]),
+    );
+    expect("unavailable" in blocked ? blocked.unavailable : "").toContain(
+      "no release between v0.12.22 and v0.12.33 applies over v0.12.22",
     );
   });
 });

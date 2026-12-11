@@ -17,8 +17,12 @@
  */
 
 /**
- * Oldest installed version a release can be applied to directly. An
- * install below it has to step through an intermediate release first.
+ * Oldest installed version a release can be applied to directly (the
+ * manifest's `directFromVersion`). An install below it passes through a
+ * stepping stone first: the newest earlier release that applies to it,
+ * installed by this release's own update job in the same run, then this
+ * release (upgrader-assess.ts `assessUpgradePath`, @caelo-cms/shared
+ * update-path.ts). The Owner clicks Update once.
  *
  * Raise it when a release depends on a migration or runtime change that
  * an older install has not been through (the expand/contract rule only
@@ -30,7 +34,23 @@
  * so an install from an older release would stop every plugin whose
  * manifest changed on the live site after the update.
  */
-export const RELEASE_MIN_FROM_VERSION = "0.12.25";
+export const RELEASE_DIRECT_FROM_VERSION = "0.12.25";
+
+/**
+ * Oldest installed version whose update job takes a request for this
+ * release at all (the manifest's `minFromVersion`).
+ *
+ * Every job's stage 1 judges this number, including the stage 1 of
+ * releases that predate stepping stones and read it as "install directly
+ * from here". Stage 1 only hands over to this release's own job, which
+ * then installs the stepping stone, so the number has to stay at or below
+ * every install the stepping-stone path reaches. Raising it towards
+ * {@link RELEASE_DIRECT_FROM_VERSION} brings back the dead end of v0.12.29:
+ * an older install's stage 1 refuses ("install v0.12.25 first") before
+ * this release's code runs, and the Owner has no Update button for that
+ * step. 0.10.0 is the first release with in-product updates.
+ */
+export const RELEASE_MIN_FROM_VERSION = "0.10.0";
 
 /**
  * Repo-relative paths (a trailing `/` means "everything below") whose

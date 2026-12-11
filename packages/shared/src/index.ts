@@ -149,6 +149,7 @@ export * from "./theme-render.js";
 export * from "./themes.js";
 export * from "./themes-errors.js";
 export * from "./untrusted-tool-result.js";
+export * from "./update-path.js";
 export * from "./url.js";
 export * from "./uuid-diagnose.js";
 export * from "./verdict-store.js";

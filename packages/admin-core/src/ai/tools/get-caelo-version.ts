@@ -8,6 +8,7 @@
  * so in words the AI can pass on, so it never claims it can upgrade.
  */
 
+import { updatePathText } from "@caelo-cms/shared";
 import { z } from "zod";
 import type { PlatformUpdateStatus } from "../../ops/platform-updates.js";
 import { makeReadTool } from "./_make-read-tool.js";
@@ -33,6 +34,15 @@ export function formatCaeloVersion(s: PlatformUpdateStatus): string {
     }
     if (s.ownerAction !== null) {
       lines.push(`Before the Owner updates (from the release): ${s.ownerAction}`);
+    }
+    // #1993 — the update's own job installs the stepping stones; the Owner
+    // clicks once.
+    if (s.updatePath && "via" in s.updatePath && s.updatePath.via.length > 0) {
+      lines.push(
+        `This install is too old to take ${s.latestVersion} directly: the one update installs ${updatePathText(s.updatePath.via, s.latestVersion)}, by itself, in one run.`,
+      );
+    } else if (s.updatePath && "blocked" in s.updatePath) {
+      lines.push(`It cannot be installed on this site yet: ${s.updatePath.blocked}`);
     }
     // #1894 — the plugin changes are read on demand (they are long).
     lines.push(

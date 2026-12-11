@@ -546,3 +546,58 @@ describe("section summaries (#861)", () => {
     ).toBe("Last attempt Oct 17 at 09:12 UTC: installed · 1 entry");
   });
 });
+
+describe("updatePageState — the way to the newest release (#1993)", () => {
+  const base: UpdatePageInput = {
+    canInstall: true,
+    canUpgrade: true,
+    status: {
+      installedVersion: "0.12.22",
+      latestVersion: "0.12.32",
+      upgradeAvailable: true,
+      checkedAt: minutesAgo(2),
+      infraChange: true,
+    },
+    request: null,
+    events: [],
+    deadRunLogsUrl: null,
+    deadRunContinuable: false,
+    scheduler: {
+      lastRunAt: null,
+      lastAction: null,
+      lastVersion: null,
+      lastWaitUntil: null,
+      skippedVersion: null,
+    },
+    policy: { mode: "notify", paused: false, pausedUntil: null, updatedAt: minutesAgo(600) },
+    now: NOW,
+    installRoute: "in_product",
+    selfHosted: false,
+    convergeJob: true,
+    breakGlassAvailable: true,
+  };
+  const withPath = (updatePath: NonNullable<UpdatePageInput["status"]["updatePath"]>) => ({
+    ...base,
+    status: { ...base.status, updatePath },
+  });
+
+  it("names the stepping stone before the click, with the one Install button", () => {
+    const s = updatePageState(withPath({ via: ["0.12.28"] }));
+    expect(s.kind).toBe("update_available");
+    expect(s.action).toEqual({ kind: "install", version: "0.12.32", label: "Install v0.12.32…" });
+    expect(s.detail).toContain("installs v0.12.28 first, then v0.12.32, one after the other");
+  });
+
+  it("a direct update says nothing about a way", () => {
+    const s = updatePageState(withPath({ via: [] }));
+    expect(s.detail ?? "").not.toContain("first, then");
+  });
+
+  it("no way from here: no Install button, and the reason names the step that exists", () => {
+    const blocked =
+      "v0.12.32 applies directly only over v0.12.25 or newer, and no release between v0.12.22 and v0.12.32 applies over v0.12.22. Caelo has to publish a release that bridges the gap; the next release check offers it here.";
+    const s = updatePageState(withPath({ blocked }));
+    expect(s.action).toEqual({ kind: "none" });
+    expect(s.detail).toBe(blocked);
+  });
+});

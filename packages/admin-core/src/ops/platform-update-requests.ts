@@ -50,10 +50,12 @@ import {
   PLATFORM_UPDATE_STATUSES,
   PLATFORM_UPDATE_TRIGGERS,
   releaseVersionSchema,
+  updatePathText,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAuditFromCtx } from "../audit.js";
+import { updatePathSchema } from "../platform-updates/release-check.js";
 import {
   consumeStepUp,
   guardedActionRefusal,
@@ -335,11 +337,17 @@ export const platformUpdatesRequestOp = defineOperation({
 
     // Only the newest release the release check found: the dialog showed
     // the Owner exactly that version and its notes.
-    const latest = (
+    const cached = (
       (await tx.execute(sql`
-        SELECT latest_version FROM release_check_cache WHERE id = 1
-      `)) as unknown as { latest_version: string | null }[]
-    )[0]?.latest_version;
+        SELECT latest_version, latest_update_path, infra_change_from
+          FROM release_check_cache WHERE id = 1
+      `)) as unknown as {
+        latest_version: string | null;
+        latest_update_path: unknown;
+        infra_change_from: string | null;
+      }[]
+    )[0];
+    const latest = cached?.latest_version;
     if (!latest) {
       return refuse(
         "The newest Caelo release is not known yet (the hourly release check has not reached GitHub). Try again later.",
@@ -355,6 +363,21 @@ export const platformUpdatesRequestOp = defineOperation({
         `This install already runs ${CAELO_VERSION}; ${input.targetVersion} is not newer.`,
       );
     }
+    // #1993 — the stepping stones the release check found for this release,
+    // as the page showed them; the job decides them again from the signed
+    // manifests. A release with no way from here is not requested: the
+    // reason names the step that exists instead.
+    const path =
+      cached?.infra_change_from === CAELO_VERSION && cached.latest_update_path !== null
+        ? updatePathSchema.safeParse(cached.latest_update_path)
+        : null;
+    if (path !== null && !path.success) {
+      return refuse(
+        `release_check_cache.latest_update_path does not parse (${path.error.issues[0]?.message ?? "invalid"}); "Check now" on this page rewrites it.`,
+      );
+    }
+    if (path?.data && "blocked" in path.data) return refuse(path.data.blocked);
+    const via = path?.data && "via" in path.data ? path.data.via : [];
     // A run that died (Cloud Run timeout, crash) never reports back; end it
     // here too, not only on the next job run, so it cannot block updates.
     await endStaleRuns(tx);
@@ -371,14 +394,16 @@ export const platformUpdatesRequestOp = defineOperation({
       RETURNING id::text AS id
     `)) as unknown as { id: string }[];
     const requestId = inserted[0]?.id as string;
+    const stones =
+      via.length > 0 ? ` It installs ${updatePathText(via, input.targetVersion)}.` : "";
     await appendEvent(
       tx,
       requestId,
       "queued",
       "info",
       input.route === "converge"
-        ? `Update to ${input.targetVersion} requested (confirmed with the Owner's password). It also changes this install's cloud setup, so Caelo's converge job installs it.`
-        : `Update to ${input.targetVersion} requested (confirmed with the Owner's password).`,
+        ? `Update to ${input.targetVersion} requested (confirmed with the Owner's password).${stones} It also changes this install's cloud setup, so Caelo's converge job installs it.`
+        : `Update to ${input.targetVersion} requested (confirmed with the Owner's password).${stones}`,
     );
     // The new request answers any older one that asked for a Cloud Shell step.
     await supersedeRequestsAudited(tx, ctx, op);

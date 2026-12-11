@@ -18,9 +18,12 @@ import {
   isNewerVersion,
   isSecurityRelease,
   parseReleaseManifest,
+  planUpdatePath,
   type ReleaseArtifactDeps,
   type ReleaseFacts,
   type ReleaseManifest,
+  releaseDirectFromVersion,
+  type UpdatePathRelease,
 } from "@caelo-cms/shared";
 
 /** What {@link readReleaseFacts} needs to know about this install. */
@@ -33,6 +36,13 @@ export interface ReleaseFactsInput {
    * CLI in the same run), so a release never "changes the cloud setup" there.
    */
   readonly provider: string | undefined;
+  /**
+   * #1993 — the stable releases the release check listed (any order). When
+   * the install is below the target's direct floor, the update passes
+   * through one of them first; without a way through, nothing is queued.
+   * Omitted: the way is not judged here (the job judges it in any case).
+   */
+  readonly releases?: readonly string[];
 }
 
 /** Fetches a manifest; null + why when it cannot. Injectable for tests. */
@@ -66,6 +76,10 @@ export async function readReleaseFacts(
   const target = await read(input.targetVersion);
   if (!target.ok) return { unavailable: target.message };
   const m = target.manifest;
+  if (input.releases) {
+    const path = await readUpdatePath({ ...input, releases: input.releases }, read);
+    if (path !== null && "blocked" in path) return { unavailable: path.blocked };
+  }
   const lastContract = m.migrations.lastContractVersion;
   const contractMigrations =
     m.migrations.contract ||
@@ -89,5 +103,100 @@ export async function readReleaseFacts(
     contractMigrations,
     infraChange,
     withdrawn: (m.withdrawn ?? []).map((w) => w.version),
+  };
+}
+
+/**
+ * #1993 — the way to a release as Settings → Updates and the scheduler see
+ * it: the stepping stones the update installs first (`via`, empty when it
+ * applies directly), or why there is none (`blocked`, plain words with the
+ * step the Owner can take). Same rule as the update jobs
+ * (@caelo-cms/shared update-path.ts), on manifests read without checking
+ * their signatures: it only says up front what the job will decide.
+ */
+export type UpdatePathFacts = { via: string[] } | { blocked: string };
+
+/**
+ * Read the way from `installedVersion` to `targetVersion` (see
+ * {@link UpdatePathFacts}). Null when it cannot be told from here: the
+ * target's manifest could not be read; another manifest the answer depends
+ * on could not be read (a release that may be the stone, or the installed
+ * one, whose contract decides how a stone installs); or the listed
+ * releases do not reach back to the installed one and none of them is a
+ * way. An unreadable manifest is never taken as "no way": the page would
+ * hide Install and the request op refuse while the job, reading the
+ * signed manifests again, could install the stone (Codex review of #1993).
+ */
+export async function readUpdatePath(
+  input: ReleaseFactsInput & { readonly releases: readonly string[] },
+  read: ManifestReader,
+): Promise<UpdatePathFacts | null> {
+  const target = await read(input.targetVersion);
+  if (!target.ok) return null;
+  const m = target.manifest;
+  const direct = releaseDirectFromVersion(m);
+  if (!isNewerVersion(direct, input.installedVersion)) return { via: [] };
+  const between = input.releases.filter(
+    (v) =>
+      /^\d+\.\d+\.\d+$/.test(v) &&
+      isNewerVersion(v, input.installedVersion) &&
+      isNewerVersion(input.targetVersion, v),
+  );
+  const listed = await Promise.all(between.map((v) => read(v)));
+  const candidates: UpdatePathRelease[] = listed.flatMap((r) =>
+    r.ok && r.manifest.digests["mcp-auth-proxy"] ? [pathRelease(r.manifest)] : [],
+  );
+  const unread = between.filter((_, i) => !listed[i]?.ok);
+  const installed = await read(input.installedVersion);
+  const selfHosted = input.provider === "self-hosted";
+  const plan = planUpdatePath({
+    installed: {
+      version: input.installedVersion,
+      releaseContract: installed.ok ? installed.manifest.infraContractVersion : null,
+    },
+    target: pathRelease(m),
+    // Self-hosted keeps no contract between releases: any stone that applies does.
+    candidates: selfHosted
+      ? candidates.map((c) => ({ ...c, infraContractVersion: m.infraContractVersion }))
+      : candidates,
+    withdrawn: (m.withdrawn ?? []).map((w) => w.version),
+  });
+  if (plan.ok) {
+    const via = plan.stones.map((s) => s.version);
+    // A newer release that could not be read may be the stone the job picks.
+    const first = via[0];
+    if (first !== undefined && unread.some((v) => isNewerVersion(v, first))) return null;
+    // Self-hosted installs no stone by itself (provisioning agent/apply.ts):
+    // the Owner installs it on the server first.
+    if (selfHosted && via[0] !== undefined) {
+      return {
+        blocked: `v${input.targetVersion} installs only over v${direct} or newer, and this server runs v${input.installedVersion}. Install v${via[0]} on the server first (\`bunx @caelo-cms/provisioning@${via[0]} upgrade --version ${via[0]}\`), then update again here.`,
+      };
+    }
+    return { via };
+  }
+  // No way found, but not from complete facts: a release that could not be
+  // read may be the stone, or the installed release's contract may make one
+  // installable. The job reads them again and decides.
+  if (unread.length > 0 || !installed.ok) return null;
+  // A list that does not reach back to the installed release may just be
+  // missing the way; the job reads the whole registry and decides.
+  const reachesBack = input.releases.some((v) => !isNewerVersion(v, input.installedVersion));
+  if (plan.code === "no-stepping-stone" && !reachesBack) return null;
+  if (plan.code === "stepping-stone-contract" && plan.stone !== null) {
+    return {
+      blocked: `${plan.reason}. Install v${plan.stone} once with its own installer from Cloud Shell or a terminal (\`bunx @caelo-cms/provisioning@${plan.stone} upgrade --version ${plan.stone}\`); afterwards Update installs v${input.targetVersion} from here.`,
+    };
+  }
+  return {
+    blocked: `${plan.reason}. Caelo has to publish a release that bridges the gap; the next release check offers it here.`,
+  };
+}
+
+function pathRelease(m: ReleaseManifest): UpdatePathRelease {
+  return {
+    version: m.version,
+    directFromVersion: releaseDirectFromVersion(m),
+    infraContractVersion: m.infraContractVersion,
   };
 }

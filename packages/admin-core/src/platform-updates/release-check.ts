@@ -38,7 +38,7 @@ import {
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { type ManifestReader, readReleaseFacts } from "./release-facts.js";
+import { type ManifestReader, readReleaseFacts, readUpdatePath } from "./release-facts.js";
 
 /**
  * GitHub's list of releases, newest first. One request answers both what
@@ -109,6 +109,12 @@ const checkFailedSchema = z
   })
   .strict();
 
+/** #1993 — `release_check_cache.latest_update_path` and the status op's `updatePath`. */
+export const updatePathSchema = z.union([
+  z.object({ via: z.array(z.string().max(64)).max(RECENT_RELEASES_MAX) }).strict(),
+  z.object({ blocked: z.string().min(1).max(2000) }).strict(),
+]);
+
 /** What GitHub answered: the newest release, or why there is none. */
 export type GitHubReleaseOutcome =
   | z.infer<typeof githubReleaseSchema>
@@ -143,6 +149,13 @@ export const releaseCheckOutcomeSchema = z.discriminatedUnion("reached", [
        * or nothing to install.
        */
       plugins: z.array(ReleasePluginSchema).max(RELEASE_PLUGINS_MAX).nullable(),
+      /**
+       * #1993 — the way to the release from the running one (release-facts.ts
+       * `readUpdatePath`): the stepping stones the update installs first,
+       * or why there is none. null = not known, or nothing to install.
+       * Display only: the update job decides from the signed manifests.
+       */
+      updatePath: updatePathSchema.nullable().optional(),
     })
     .strict(),
   checkFailedSchema,
@@ -300,7 +313,7 @@ export async function predictReleaseRoute(
   if (!outcome.reached) return outcome;
   // Not newer than what runs: there is no install to route.
   if (!isNewerVersion(outcome.latestVersion, CAELO_VERSION)) {
-    return { ...outcome, infraChange: null, ownerAction: null, plugins: null };
+    return { ...outcome, infraChange: null, ownerAction: null, plugins: null, updatePath: null };
   }
   const facts = await readReleaseFacts(
     {
@@ -312,11 +325,23 @@ export async function predictReleaseRoute(
   );
   // The reader caches manifests, so this is the one readReleaseFacts fetched.
   const target = await opts.readManifest(outcome.latestVersion);
+  // #1993 — which releases the update installs on the way, from the list
+  // GitHub just answered.
+  const updatePath = await readUpdatePath(
+    {
+      installedVersion: CAELO_VERSION,
+      targetVersion: outcome.latestVersion,
+      provider: opts.provider,
+      releases: outcome.recentReleases.map((r) => r.version),
+    },
+    opts.readManifest,
+  );
   return {
     ...outcome,
     infraChange: "unavailable" in facts ? null : facts.infraChange,
     ownerAction: target.ok ? (target.manifest.ownerAction ?? null) : null,
     plugins: target.ok ? (target.manifest.plugins ?? null) : null,
+    updatePath,
   };
 }
 
@@ -345,7 +370,9 @@ export async function writeReleaseCheck(
         infraChange: null,
         ownerAction: null,
         plugins: null,
+        updatePath: null,
       };
+  const updatePath = release.updatePath ?? null;
   const cooldown =
     onlyIfOlderThanMs === undefined
       ? sql`true`
@@ -359,6 +386,7 @@ export async function writeReleaseCheck(
            latest_infra_change = ${release.infraChange}::boolean,
            latest_owner_action = ${release.ownerAction},
            latest_plugins = (${release.plugins === null ? null : JSON.stringify(release.plugins)}::text)::jsonb,
+           latest_update_path = (${updatePath === null ? null : JSON.stringify(updatePath)}::text)::jsonb,
            recent_releases = (${release.recentReleases === null ? null : JSON.stringify(release.recentReleases)}::text)::jsonb,
            infra_change_from   = ${outcome.reached ? CAELO_VERSION : null},
            fetched_at     = now()

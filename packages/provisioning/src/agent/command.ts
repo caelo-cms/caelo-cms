@@ -12,15 +12,23 @@
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
-import { CAELO_VERSION, PLATFORM_UPDATE_TRIGGERS } from "@caelo-cms/shared";
+import {
+  CAELO_VERSION,
+  fetchReleaseVersions,
+  PLATFORM_UPDATE_TRIGGERS,
+  planUpdatePath,
+  releaseDirectFromVersion,
+} from "@caelo-cms/shared";
 import { z } from "zod";
 import type { ReleaseImages } from "../compose.js";
 import { compareSemver, fetchVerifiedReleaseManifest } from "../release-manifest.js";
 import { selfCommand } from "../self-command.js";
 import { bunHostRunner, type HostRunner, readRelease } from "../self-hosted-release.js";
 import type { ConvergeOutcome } from "../self-hosted-roles.js";
+import { resolvePathInputs } from "../update-path-resolve.js";
+import { needsSteppingStone } from "../upgrader-assess.js";
 import type { JobLog } from "../upgrader-reporter.js";
-import { applyAgentUpdate } from "./apply.js";
+import { applyAgentUpdate, steppingStoneRefusal } from "./apply.js";
 import {
   installVerifiedCli,
   verifiedCliDir,
@@ -537,6 +545,51 @@ export function parseApplyArgs(argv: readonly string[]) {
   });
 }
 
+/**
+ * #1993 — why `version` cannot be installed directly over the server's
+ * release, or null when it can (agent/apply.ts `belowDirectFloor`). Reads
+ * the signed manifest itself: the agent that started this run may predate
+ * the direct floor and passed only the digests.
+ */
+async function belowDirectFloor(version: string, caeloDir: string): Promise<string | null> {
+  const target = await fetchVerifiedReleaseManifest(version);
+  if (!target.ok) {
+    return `Nothing was changed: the release information of Caelo ${version} could not be verified (${target.error.message}).`;
+  }
+  const installed = readRelease(caeloDir)?.version;
+  if (!installed || !needsSteppingStone(installed, target.manifest)) return null;
+  const inputs = await resolvePathInputs(installed, target.manifest, {
+    listReleases: () => fetchReleaseVersions({ fetch: (url, init) => fetch(url, init) }),
+    fetchManifest: (v) => fetchVerifiedReleaseManifest(v),
+  });
+  const plan = inputs.ok
+    ? planUpdatePath({
+        installed: {
+          version: installed,
+          releaseContract: inputs.installedManifest?.infraContractVersion ?? null,
+        },
+        target: {
+          version: target.manifest.version,
+          directFromVersion: releaseDirectFromVersion(target.manifest),
+          infraContractVersion: target.manifest.infraContractVersion,
+        },
+        // Self-hosted has no contract to keep: any stone that applies does.
+        candidates: inputs.candidates.map((c) => ({
+          version: c.version,
+          directFromVersion: releaseDirectFromVersion(c),
+          infraContractVersion: target.manifest.infraContractVersion,
+        })),
+        withdrawn: (target.manifest.withdrawn ?? []).map((w) => w.version),
+      })
+    : null;
+  return steppingStoneRefusal(
+    version,
+    releaseDirectFromVersion(target.manifest),
+    installed,
+    plan?.ok ? (plan.stones[0]?.version ?? null) : null,
+  );
+}
+
 async function agentApply(argv: readonly string[], ctx: AgentCliContext): Promise<number> {
   const parsed = parseApplyArgs(argv);
   if (!parsed.success) {
@@ -580,6 +633,7 @@ async function agentApply(argv: readonly string[], ctx: AgentCliContext): Promis
             log,
           },
         ),
+      belowDirectFloor: () => belowDirectFloor(args.version, ctx.caeloDir),
       selfUpdate: async () => {
         // This process runs from the verified install the parent made; the
         // agent runs from it from now on (no unverified `bun x`).

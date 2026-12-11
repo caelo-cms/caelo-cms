@@ -55,7 +55,10 @@ Left out before the pick:
   one. A newer release installs automatically again;
 - a release older than the newest one whose shipped-plugin changes wait
   for the Owner's approval: Settings → Updates offers the newest release's
-  approvals only (#1894).
+  approvals only (#1894);
+- a release with no way from the running one: below its direct floor and
+  no stepping stone among the listed releases (#1993, `readUpdatePath` in
+  `release-facts.ts`; its facts read as unavailable, with the reason).
 
 When the newest release's manifest cannot be read, nothing older is chosen
 either, because its withdrawals are unknown.
@@ -70,4 +73,8 @@ decision is only when to ask. The upgrader job verifies the signed
 manifest and refuses an automatic request that the policy, the
 infrastructure contract or destructive migrations forbid
 (`provisioning upgrader-assess.ts`). It accepts any signed release newer
-than the installed one; soak and withdrawals are the scheduler's.
+than the installed one; soak and withdrawals are the scheduler's. When it
+installs a stepping stone on the way (#1993), it judges each step against
+the policy like a request of its own (kind, security, destructive
+migrations, window): a stone the policy would not install by itself stops
+the automatic run, and the Owner installs from Settings → Updates.

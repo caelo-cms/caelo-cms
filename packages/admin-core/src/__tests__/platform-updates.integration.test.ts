@@ -126,6 +126,7 @@ describe("platform_updates.status", () => {
       ],
       infraChange: null,
       ownerAction: null,
+      updatePath: null,
       updatesPath: "/settings/updates",
     });
   });

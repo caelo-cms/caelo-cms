@@ -134,7 +134,25 @@ export const ReleaseManifestSchema = z.object({
       "mcp-auth-proxy": digest.optional(),
     })
     .optional(),
+  /**
+   * The oldest installed release whose update job takes a request for this
+   * release at all: below it the job refuses before it hands over. Every
+   * job's stage 1 reads this field, including the stage 1 of releases
+   * that cannot know {@link directFromVersion}, so it stays as low as the
+   * stepping-stone path reaches (provisioning release-contract.ts). Read
+   * the direct floor with {@link releaseDirectFromVersion}.
+   */
   minFromVersion: z.string().regex(SEMVER),
+  /**
+   * The oldest installed release this one can be applied to directly. An
+   * install between `minFromVersion` and this passes through a stepping
+   * stone first: this release's own update job (its stage 2) installs the
+   * newest earlier release that applies directly to the install, then this
+   * one (provisioning upgrader-assess.ts `assessUpgradePath`). Optional,
+   * so manifestVersion stays 1: a manifest without it applies directly
+   * from `minFromVersion`, which is what that field meant before.
+   */
+  directFromVersion: z.string().regex(SEMVER).optional(),
   infraContractVersion: z.number().int().positive(),
   migrations: z.object({
     /** True when the release carries destructive (contract) migrations. */
@@ -184,6 +202,17 @@ export const ReleaseManifestSchema = z.object({
   withdrawn: z.array(ReleaseWithdrawalSchema).max(RELEASE_WITHDRAWN_MAX).optional(),
 });
 export type ReleaseManifest = z.infer<typeof ReleaseManifestSchema>;
+
+/**
+ * The oldest installed release `m` applies to directly: its
+ * `directFromVersion`, or `minFromVersion` for a manifest signed before the
+ * field existed (that field was the direct floor then).
+ */
+export function releaseDirectFromVersion(
+  m: Pick<ReleaseManifest, "minFromVersion" | "directFromVersion">,
+): string {
+  return m.directFromVersion ?? m.minFromVersion;
+}
 
 /** Registry the manifests are read from — the public AR mirror Cloud Run pulls from. */
 export const RELEASE_MANIFEST_REGISTRY = "europe-west1-docker.pkg.dev";
@@ -332,6 +361,88 @@ export async function fetchReleaseArtifact(
   } catch (e) {
     return failTransient(`registry unreachable: ${e instanceof Error ? e.message : String(e)}`);
   }
+}
+
+/** Pages of the tag list {@link fetchReleaseVersions} reads at most (100 tags each). */
+const RELEASE_TAG_PAGES_MAX = 20;
+const RELEASE_TAG_PAGE_SIZE = 100;
+const STABLE_TAG = /^\d+\.\d+\.\d+$/;
+
+export type ReleaseVersionsResult =
+  | { readonly ok: true; readonly versions: readonly string[] }
+  | { readonly ok: false; readonly error: ReleaseArtifactError };
+
+/**
+ * The stable releases that have a manifest in the registry: the version
+ * tags of the manifest repository (OCI distribution `tags/list`, paged by
+ * its `Link` header). Release candidates and their `rc-` marker tags are
+ * left out.
+ *
+ * Discovery only, like the tag a version names: a caller that acts on a
+ * release fetches its manifest and verifies the signature. A registry that
+ * hides a release can at most make the caller pick another signed one or
+ * none; it cannot add one that verifies.
+ */
+export async function fetchReleaseVersions(
+  deps: ReleaseArtifactDeps,
+): Promise<ReleaseVersionsResult> {
+  const host = deps.registry ?? RELEASE_MANIFEST_REGISTRY;
+  const base = `https://${host}/v2/${deps.repository ?? RELEASE_MANIFEST_REPOSITORY}`;
+  const versions = new Set<string>();
+  let url: string | null = `${base}/tags/list?n=${RELEASE_TAG_PAGE_SIZE}`;
+  for (let page = 0; url !== null; page++) {
+    if (page === RELEASE_TAG_PAGES_MAX) {
+      return {
+        ok: false,
+        error: {
+          code: "registry",
+          message: `the registry at ${base} lists more than ${RELEASE_TAG_PAGES_MAX * RELEASE_TAG_PAGE_SIZE} release tags; refusing to read further`,
+        },
+      };
+    }
+    let body: unknown;
+    let link: string | null;
+    try {
+      const res = await deps.fetch(url, { headers: { Accept: "application/json" } });
+      if (!res.ok) {
+        const message = `the registry at ${base} could not list the releases (HTTP ${res.status})`;
+        return {
+          ok: false,
+          error: isTransientStatus(res.status)
+            ? { code: "registry", message: `${message}; try again later.`, transient: true }
+            : { code: "registry", message },
+        };
+      }
+      body = await res.json();
+      link = res.headers.get("link");
+    } catch (e) {
+      return {
+        ok: false,
+        error: {
+          code: "registry",
+          message: `registry unreachable: ${e instanceof Error ? e.message : String(e)}`,
+          transient: true,
+        },
+      };
+    }
+    const tags = (body as { tags?: unknown } | null)?.tags;
+    if (tags !== null && tags !== undefined && !Array.isArray(tags)) {
+      return {
+        ok: false,
+        error: { code: "artifact-shape", message: "the registry's tag list is not a list" },
+      };
+    }
+    for (const t of (tags ?? []) as unknown[]) {
+      if (typeof t === "string" && STABLE_TAG.test(t)) versions.add(t);
+    }
+    // `<…/tags/list?n=100&last=…>; rel="next"`, relative to the registry host.
+    // Followed only on the registry itself: the list is read from the fixed
+    // mirror, never from wherever an answer points.
+    const next = link ? /<([^>]+)>\s*;\s*rel="?next"?/.exec(link)?.[1] : undefined;
+    const nextUrl = next ? new URL(next, `https://${host}`) : null;
+    url = nextUrl && nextUrl.host === host ? nextUrl.toString() : null;
+  }
+  return { ok: true, versions: [...versions] };
 }
 
 /**

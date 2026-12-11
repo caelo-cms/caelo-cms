@@ -9,7 +9,12 @@
 import { describe, expect, it } from "bun:test";
 import type { SelfHostedUpgradeResult, UpgradeLog } from "../self-hosted-upgrade.js";
 import type { UpdateEnd, UpdateQueue } from "../upgrader-job.js";
-import { type AgentApplyDeps, applyAgentUpdate, endForResult } from "./apply.js";
+import {
+  type AgentApplyDeps,
+  applyAgentUpdate,
+  endForResult,
+  steppingStoneRefusal,
+} from "./apply.js";
 
 const REQUEST = {
   id: "22222222-2222-4222-8222-222222222222",
@@ -46,6 +51,7 @@ function setup(
     },
     log: () => {},
     sleep: async () => {},
+    belowDirectFloor: async () => null,
     ...over,
   };
   return { deps, events, ends, pins: () => pins };
@@ -181,5 +187,35 @@ describe("endForResult", () => {
       endForResult({ ok: false, stage: "pull", error: "x", previousRunning: true }, "manual")
         .pauseAutoUpdates,
     ).toBe(false);
+  });
+});
+
+describe("applyAgentUpdate — below the release's direct floor (#1993)", () => {
+  it("refuses before anything changes, naming the stone's own command on the server", async () => {
+    let upgraded = false;
+    const { deps, ends, pins } = setup(
+      async () => {
+        upgraded = true;
+        return { ok: true, status: "upgraded", version: "0.12.33" };
+      },
+      {
+        belowDirectFloor: async () =>
+          steppingStoneRefusal("0.12.33", "0.12.25", "0.12.22", "0.12.28"),
+      },
+    );
+    expect(await applyAgentUpdate(deps)).toEqual({ exitCode: 1 });
+    expect(upgraded).toBe(false);
+    expect(pins()).toBe(0);
+    expect(ends[0]?.status).toBe("refused");
+    expect(ends[0]?.codes).toEqual(["min-from-version"]);
+    expect(ends[0]?.reason).toContain(
+      "`bunx @caelo-cms/provisioning@0.12.28 upgrade --version 0.12.28`",
+    );
+  });
+
+  it("without a stone, says so instead of naming a step that does not exist", () => {
+    const text = steppingStoneRefusal("0.12.33", "0.12.25", "0.12.22", null);
+    expect(text).toContain("No release between v0.12.22 and v0.12.33 installs over v0.12.22");
+    expect(text).not.toContain("Install v0.12.25 first");
   });
 });

@@ -16,7 +16,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CAELO_VERSION, isIpLiteral } from "@caelo-cms/shared";
+import { CAELO_VERSION, fetchReleaseVersions, isIpLiteral } from "@caelo-cms/shared";
 import {
   ensureCloudSqlVerifyFull,
   liveDatabaseUrls,
@@ -219,6 +219,9 @@ export function gcpUpgraderDeps(
     iam: gcloudIamTester(run, http),
     // The default deps: the fixed registry and signer, never overridden.
     fetchManifest: (version) => fetchVerifiedReleaseManifest(version),
+    // #1993 — the same fixed registry's tag list; each release it names is
+    // verified through fetchManifest before the job uses it.
+    listReleases: () => fetchReleaseVersions({ fetch: (url, init) => fetch(url, init) }),
     // #1025 — the fixed public mirror, read by digest and content-checked.
     imageForms: createReleaseImageForms(),
     // #815 — the lock names this execution, so a later run can break it

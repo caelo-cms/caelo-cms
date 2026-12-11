@@ -52,6 +52,19 @@ describe("get_caelo_version", () => {
     );
   });
 
+  it("#1993: says the one update installs the stepping stone itself, or why it cannot", () => {
+    const via = formatCaeloVersion({
+      ...base,
+      updatePath: { via: ["0.10.43"] },
+    } as PlatformUpdateStatus);
+    expect(via).toContain("the one update installs v0.10.43 first, then v0.10.44, by itself");
+    const blocked = formatCaeloVersion({
+      ...base,
+      updatePath: { blocked: "no release applies over v0.10.43." },
+    } as PlatformUpdateStatus);
+    expect(blocked).toContain("It cannot be installed on this site yet: no release applies");
+  });
+
   it("tells the AI up front that it cannot install updates", () => {
     expect(getCaeloVersionTool.name).toBe("get_caelo_version");
     expect(getCaeloVersionTool.description).toContain("You cannot install updates");

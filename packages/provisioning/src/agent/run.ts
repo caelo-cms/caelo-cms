@@ -14,7 +14,9 @@
  *      with the upgrader's own refusal matrix (upgrader-assess.ts): bad
  *      signature, downgrade, below minFromVersion, contract migrations or a
  *      policy refusal on an automatic run. Self-hosted has no separately
- *      converged infrastructure, so the infra-contract row never applies;
+ *      converged infrastructure, so the infra-contract row never applies.
+ *      Below the target's direct floor (#1993) the target's own `agent
+ *      apply` refuses and names the stepping stone's command;
  *   4. install the TARGET release's own CLI from npm and verify its registry
  *      signatures + provenance (agent/cli-provenance.ts, the checks of the
  *      Cloud Shell runner) — refused outright when they fail;
@@ -200,14 +202,20 @@ export async function runAgentOnce(deps: AgentRunDeps): Promise<AgentRunResult> 
       return await stopWith("failed", ["install-state"], `Nothing was changed: ${errorText(e)}`);
     }
     const manifest = await deps.fetchManifest(request.targetVersion);
-    const decision = assessUpgradeRequest({
-      request,
-      manifest,
-      installed: { version: installed?.version ?? null, infraContractVersion: null },
-      policy: request.policy,
-      now: deps.now(),
-      manualPath: "server",
-    });
+    // #1993 — the direct floor is the target's own `agent apply` to judge:
+    // it names the stepping stone's command, which this release may not
+    // know how to find.
+    const decision = assessUpgradeRequest(
+      {
+        request,
+        manifest,
+        installed: { version: installed?.version ?? null, infraContractVersion: null },
+        policy: request.policy,
+        now: deps.now(),
+        manualPath: "server",
+      },
+      { requireDirect: false },
+    );
     if (decision.manifest) {
       r.success(
         `Release information of ${decision.manifest.version} verified: signed by Caelo's release workflow.`,

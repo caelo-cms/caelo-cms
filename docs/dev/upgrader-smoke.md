@@ -172,6 +172,31 @@ half runs locally:
 bun scripts/upgrader-smoke.ts --candidate 0.11.0 --mode gate --installed 0.10.53
 ```
 
+## Stepping stones (#1993): a scratch test, not the gate
+
+The smoke install always moves from N-1 to N, so it never installs a
+stepping stone (`docs/dev/release-manifest.md`, "Stepping stones"). A
+scenario below a release's direct floor cannot join the gate: the gate
+starts nothing (no side channel, above), and keeping a second install
+pinned below every new direct floor would need a release cut per floor
+change. The hop is unit-tested against fakes (`upgrader-assess.test.ts`,
+`upgrader-job.test.ts`, `converge-job.test.ts`) and checked live by hand,
+once for the release that brings it and again whenever
+`RELEASE_DIRECT_FROM_VERSION` moves:
+
+1. In a new project, install a release below the target's direct floor
+   with that release's own installer
+   (`bunx @caelo-cms/provisioning@<old> --provider gcp-firebase …`).
+2. Once the target is published, open the scratch install's Settings →
+   Updates: it names the stepping stone ("installs v<stone> first, then
+   v<target>"). Install update, confirm with the password.
+3. The timeline shows "Step 1 of 2" and "Step 2 of 2", each with its own
+   backup, migrations and health check; the request ends `succeeded`.
+4. Point the `UPGRADER_SMOKE_*` variables at the scratch project and run
+   `upgrader-smoke` mode `verify` with candidate = the target, or check
+   by hand: install.json names the target, both services serve its images.
+5. Destroy the scratch install (`cms-provision destroy`).
+
 ## Reset
 
 When the smoke install is ahead of a candidate (an RC was cut, then

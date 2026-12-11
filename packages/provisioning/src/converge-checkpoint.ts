@@ -15,6 +15,9 @@
  *
  *   - `targetVersion` / `fromVersion`: the update it belongs to. A run for
  *     another target starts fresh; a run for the same target resumes;
+ *   - `stepVersion` (#1993): the stepping stone it was installing on the way,
+ *     if any. Once install.json names it, it is installed and a resumed
+ *     run goes on from there; otherwise the run resumes that step;
  *   - `backup`: the pre-upgrade backup (a new one could hold the
  *     half-migrated schema);
  *   - `priorRevisions`: the revisions that served before the update (the
@@ -33,7 +36,17 @@ const VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 export const ConvergeCheckpointSchema = InstallJobStatusSchema.extend({
   /** The release this converge installs. */
   targetVersion: z.string().regex(VERSION),
-  /** install.json's release when the update first started (the version it is judged from). */
+  /**
+   * #1993 — the stepping stone the run is installing on the way to
+   * `targetVersion`; absent while it installs the target itself. Optional:
+   * a checkpoint written before stepping stones names none.
+   */
+  stepVersion: z.string().regex(VERSION).optional(),
+  /**
+   * install.json's release when the current step started (the version it
+   * is judged from): the installed release for the first step, the
+   * stepping stone before it for a later one.
+   */
   fromVersion: z.string().regex(VERSION),
   /** The update request it serves (the last one that ran it). */
   requestId: z.string().uuid(),
