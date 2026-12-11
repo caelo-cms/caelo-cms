@@ -352,7 +352,11 @@ jobs:
           V: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
-          cosign sign-blob --yes --bundle release-manifest.json.sigstore.json release-manifest.json
+          # with-backoff retries a Sigstore outage for about 10 minutes
+          # (v0.12.30 and v0.12.31 were spent on Rekor 500s). Each attempt
+          # signs the same file and writes a fresh bundle.
+          bash scripts/with-backoff.sh \
+            cosign sign-blob --yes --bundle release-manifest.json.sigstore.json release-manifest.json
           cosign verify-blob --bundle release-manifest.json.sigstore.json \
             --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/v${V}" \
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \

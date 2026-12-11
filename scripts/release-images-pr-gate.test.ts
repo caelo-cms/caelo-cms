@@ -80,11 +80,14 @@ const PUBLISH_EVENT_GATE =
 const GATED_STEP_NAMES = [
   "Log in to GHCR",
   "Install cosign",
+  "Install oras (registry copy + tags)",
   "Sign image with cosign (keyless / OIDC)",
   "Verify the signed image (sanity check)",
   "Authenticate to GCP via Workload Identity Federation",
   "Configure docker for GCP AR push",
   "Mirror image (+ signatures) to GCP public AR",
+  "Point the moving AR tags at the signed image",
+  "Point the moving GHCR tags at the signed image",
 ] as const;
 
 /**
@@ -328,17 +331,19 @@ const RELEASE_REF_GATE = "startsWith(github.ref, 'refs/tags/v')";
 const AR_MIRROR_STEP_NAMES = [
   "Authenticate to GCP via Workload Identity Federation",
   "Configure docker for GCP AR push",
-  "Install oras (referrer-aware registry copy)",
   "Mirror image (+ signatures) to GCP public AR",
   "Verify the mirrored image is signed (gate)",
+  "Point the moving AR tags at the signed image",
 ] as const;
 
 /** Steps that publish to GHCR — main builds included, so never tag-gated. */
 const GHCR_STEP_NAMES = [
   "Log in to GHCR",
   "Install cosign",
+  "Install oras (registry copy + tags)",
   "Sign image with cosign (keyless / OIDC)",
   "Verify the signed image (sanity check)",
+  "Point the moving GHCR tags at the signed image",
 ] as const;
 
 describe("release-images.yml — releases only reach the AR mirror (#1558)", () => {
