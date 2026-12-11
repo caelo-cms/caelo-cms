@@ -449,7 +449,13 @@ describe("#1959 — an import whose stamping run failed reaches its pages with t
     // takes the turn and stages without it (S2 does not plan S1's stamps).
     const s1 = await fakeStagingRun({ alive: true });
     await stampWith(importId, s1);
-    const s2 = await site.stage({});
+    // Unsampled: the sample check would rebuild a random part of the
+    // kept pages, on a site this small maybe the talk page too.
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+    const s2 = await site.stage({}).finally(() => {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    });
+    expect(s2.plan.kind).toBe("incremental");
     expect(await site.builtPages(s2.runId)).not.toContain(site.ids.talk1 as string);
     expect(talk("talk1")).not.toContain("Imported Ivy");
     expect(await pointerOf("staging")).toBe(s2.runId);
