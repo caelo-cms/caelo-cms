@@ -1,5 +1,5 @@
 {
-  "version": "0.0.0",
+  "version": "0.12.32",
   "tools": [
     {
       "name": "read_content",
@@ -737,7 +737,7 @@
     },
     {
       "name": "list_content_instances",
-      "description": "List content_instances — values filling module placeholders (TOON rows: id, module, kind, slug, displayName, purpose, placements, parents, pages), widest reach first; counts as this chat's draft sees them.\n- `purpose` = why a shared row exists: read it BEFORE minting (`create_content_instances`); reuse a row whose purpose + module fit.\n- `placements` = its own placements; `parents` = instances, module defaults (layout chrome) and shared lists that show it inside them.\n- `pages` = blast radius: every page it renders on, its own placements plus everything its parents render on (`+site` = also layout chrome or a shared list) -> check BEFORE `set_content_instance_values_many`; `get_content_instance` names them.\n- ORPHAN (safe to delete) = placements 0 AND parents 0.\nNarrow by `moduleId` / `slug` / `pageId` (instances used on that page).",
+      "description": "List content_instances — values filling module placeholders (TOON rows: id, module, kind, slug, displayName, purpose, placements, parents, pages); counts as this chat's draft sees them.\n- Named rows (slug / displayName / purpose: minted to be shared) come first, then the private rows each placement mints; follow `next cursor` for more.\n- `purpose` = why a shared row exists: read it BEFORE minting (`create_content_instances`); reuse a row whose purpose + module fit.\n- `placements` = its own placements; `parents` = instances, module defaults (layout chrome) and shared lists that show it inside them.\n- `pages` = blast radius: every page it renders on, its own placements plus everything its parents render on (`+site` = also layout chrome or a shared list; `≥100` = at least that many) -> check BEFORE `set_content_instance_values_many`; `get_content_instance` names them.\n- ORPHAN (safe to delete) = placements 0 AND parents 0.\nNarrow by `moduleId` / `slug` / `pageId` (instances used on that page).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -755,7 +755,7 @@
             "format": "uuid"
           },
           "filter": {
-            "description": "Case-insensitive substring over all columns.",
+            "description": "Substring of slug / displayName / purpose / module, or an instance id (or its first 8+ digits). A rename pending in this chat matches and sorts by its live name until the Stage.",
             "type": "string",
             "maxLength": 200
           },
@@ -763,14 +763,15 @@
             "description": "Default 50.",
             "type": "integer",
             "minimum": 1,
-            "maximum": 500
+            "maximum": 200
           },
-          "offset": {
-            "type": "integer",
-            "minimum": 0
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
           },
           "full": {
-            "description": "true = all rows, no truncation.",
+            "description": "true = 200 rows, no size cap.",
             "type": "boolean"
           }
         },
@@ -5320,7 +5321,7 @@
     },
     {
       "name": "submit_plugin",
-      "description": "Submit a plugin you wrote for validation + the Owner's approval. USE when the operator needs behaviour no existing tool or module gives (form storing entries, booking list, private notes tool).\nCORE RULES:\n- TWO-STEP: validates and queues only. The Owner approves the exact source at /settings/plugins (/settings/plugins/installations if it requests access) — say it is submitted for approval; never claim it is active.\n- `slug` and `version` must equal the manifest's.\n- Storage: set `manifestFormat: 2` and declare each table once in `tables` with its `direction`: `collect` (visitors insert; rows reach the plugin within `within`), `both` (visitor state with check columns), `publish` (`when: release|now`, the columns visitors read) or `adminOnly` (`draft: true|false`). The plugin reads and writes them with `ctx.adminQuery`; they need no grant. Writes from a chat stay in the chat until it is published.\n- Extra access must be requested + explained: `chat_runner_tools` for chat-callable tools (declare `tools`, each named `<slug_with_underscores>__<name>`); a reason per capability in `capabilityReasons`. The Owner sees every tool name + description verbatim — describe honestly what each does.\n- Requestable capabilities: cms_admin, ai_provider, chat_runner_tools, background_workers, change_journal, email, head_contributions, url_slots (slots host and path-prefix only, declared as urlTables), client_assets, list_sources, list_types, list_resolve, companion_skills, font_assets, private_files, image_generation, site_media_read, content_variants, link_resolve, consent_provider, page_output, collections, batch_jobs, visitor_ai, structured_data, sitemap_entries. Any other is refused.\n- Not available yet, refused: imports (#1810).\n- `ai_provider` needs a daily cap: `capabilityConstraints.ai_provider.maxDailyCostMicrocents` (100000000 = $1). `email` sends the plugin's declared `mails` (`ctx.email.send({ mail, … })`, needs `capabilityConstraints.email.maxDailySends`), from a worker, the Owner panel or an approved tool call; no free-form mail.\n- Site content a plugin works through page by page: subscribe in `contentFeed` (Caelo reads once and hands each call its pages and your rows keyed to them); never read storage or core data per item in a loop. Submitting measures each feed handler on sites of 50 and 5,000 pages; the Owner cannot approve one whose cost per page grows, and the result names reads inside loops as writing hints.\n- Result has validationErrors[]; on failure read each `hint`, fix the source, resubmit in the same turn.",
+      "description": "Submit a plugin you wrote for validation + the Owner's approval. USE when the operator needs behaviour no existing tool or module gives (form storing entries, booking list, private notes tool).\nCORE RULES:\n- TWO-STEP: validates and queues only. The Owner approves the exact source at /settings/plugins (/settings/plugins/installations if it requests access) — say it is submitted for approval; never claim it is active.\n- `slug` and `version` must equal the manifest's.\n- Storage: set `manifestFormat: 2` and declare each table once in `tables` with its `direction`: `collect` (visitors insert; rows reach the plugin within `within`), `both` (visitor state with check columns), `publish` (`when: release|now`, the columns visitors read) or `adminOnly` (`draft: true|false`). The plugin reads and writes them with `ctx.adminQuery`; they need no grant. Writes from a chat stay in the chat until it is published.\n- Extra access must be requested + explained: `chat_runner_tools` for chat-callable tools (declare `tools`, each named `<slug_with_underscores>__<name>`); a reason per capability in `capabilityReasons`. The Owner sees every tool name + description verbatim — describe honestly what each does.\n- Requestable capabilities: cms_admin, ai_provider, chat_runner_tools, background_workers, change_journal, email, head_contributions, url_slots (slots host and path-prefix only, declared as urlTables), client_assets, list_sources, list_types, list_resolve, companion_skills, font_assets, private_files, image_generation, site_media_read, content_variants, link_resolve, consent_provider, page_output, collections, batch_jobs, visitor_ai, structured_data, sitemap_entries. Any other is refused.\n- Not available yet, refused: imports (#1810).\n- `ai_provider` needs a daily cap: `capabilityConstraints.ai_provider.maxDailyCostMicrocents` (100000000 = $1). `email` sends the plugin's declared `mails` (`ctx.email.send({ mail, … })`, needs `capabilityConstraints.email.maxDailySends`), from a worker, the Owner panel or an approved tool call; no free-form mail.\n- Site content a plugin works through page by page: subscribe in `contentFeed` (Caelo reads once and hands each call its pages and your rows keyed to them); never read storage or core data per item in a loop. Submitting measures each feed handler on sites of 50 and 5,000 pages; the Owner cannot approve one whose cost per page grows, and the result names reads inside loops as writing hints.\n- A render point (head entries, list sources, content variants, share images, …) declares what it reads in `renderOwnRows.<point>`: its rows by page, group, language or key, whole small tables, and its core reads. The call gets those rows (`args.ownRows`, read them with `renderRowsQuery(ctx.adminQuery, args)`) and may read nothing else. Undeclared, every change of the plugin's data builds every page of the site at the next Stage.\n- Result has validationErrors[]; on failure read each `hint`, fix the source, resubmit in the same turn.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -9018,6 +9019,12 @@
               "this_chat",
               "all_my_chats"
             ]
+          },
+          "rebuildAll": {
+            "description": "Build every page again, with the reason. Only when the operator asks for it or a Stage's answer says to; a Stage otherwise builds the pages its changes reach and keeps the rest.",
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 500
           }
         },
         "additionalProperties": false
@@ -9414,7 +9421,7 @@
     },
     {
       "name": "list_lists",
-      "description": "The site's SHARED lists (TOON rows): slug, type, role, entry count, purpose, binding module fields (module.field), placements, sample pages, vocabulary use, last edit. Entries -> `get_list`.\nCall BEFORE creating a list: 'add Careers to the menu' -> the header's list is here (usedBy = header module) -> patch it, never mint a second menu.\nMenus, nav, footer links, categories, tags = SHARED LISTS of a fitting type (menu, links, categories, tags, custom e.g. mega menu); no menu-specific tools. Shown by ONE module -> LOCAL (its `list` field); >1 place, site nav or a page vocabulary -> SHARED (`promote_local_list` converts). Local lists are not listed here -> `list_modules`.",
+      "description": "The site's SHARED lists (TOON rows): slug, type, role, entry count, purpose, binding module fields (module.field), placements, sample pages, vocabulary use with its tagged pages, last edit. Entries, and the tagged pages of a list no page type uses as a vocabulary -> `get_list`.\nCall BEFORE creating a list: 'add Careers to the menu' -> the header's list is here (usedBy = header module) -> patch it, never mint a second menu.\nMenus, nav, footer links, categories, tags = SHARED LISTS of a fitting type (menu, links, categories, tags, custom e.g. mega menu); no menu-specific tools. Shown by ONE module -> LOCAL (its `list` field); >1 place, site nav or a page vocabulary -> SHARED (`promote_local_list` converts). Local lists are not listed here -> `list_modules`.",
       "inputSchema": {
         "type": "object",
         "properties": {
