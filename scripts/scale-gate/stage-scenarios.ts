@@ -30,16 +30,19 @@
  * Before the first Stage the plugins' change consumers and the draft
  * feed's first passes end (the activation's one-off work over the whole
  * site, which a real install did long before its Stages); the wait is
- * reported. While an audit waits or runs the scheduler tick is called every
+ * reported. The job runs that wait before it applies the caps
+ * (`--settle-only`): at 50,000 pages on a fifth of a core it would take
+ * longer than the Stages it precedes, and it is not what they measure. While an audit waits or runs the scheduler tick is called every
  * minute, like an install at its shortest interval.
  *
  *   bun scripts/scale-gate/stage-time.ts --scenarios --fixture f.json \
  *     --base-url http://localhost:4391 --out scenarios.json \
  *     [--pg-container NAME] [--admin-container NAME] [--repeat 2] \
+ *     [--sequence cold,header-menu,one-page] [--append] [--settle-only] \
  *     [--settle-timeout-minutes 120] [--audit-timeout-minutes 60]
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { SQL } from "bun";
 import { mintTickToken } from "../../packages/admin-core/src/scheduler/clock.ts";
 import { JOURNAL_CHANNEL } from "../../packages/shared/src/change-journal.ts";
@@ -524,13 +527,35 @@ export function formatScenarios(result: ScenarioResult): string {
   return lines.join("\n");
 }
 
-/** Run the scenarios against the admin under test; writes `--out` and prints the summary. */
+/** The scenarios of `--sequence` (comma-separated), checked. */
+export function parseSequence(text: string): Scenario[] {
+  const known: readonly Scenario[] = ["cold", "header-menu", "one-page"];
+  return text.split(",").map((s) => {
+    const scenario = s.trim() as Scenario;
+    if (!known.includes(scenario)) {
+      throw new Error(`--sequence: unknown scenario "${s}" (known: ${known.join(", ")})`);
+    }
+    return scenario;
+  });
+}
+
+/**
+ * Run the scenarios against the admin under test; writes `--out` after
+ * every Stage and prints the summary. `--sequence` names the Stages (else
+ * `cold`, then `--repeat` times `header-menu` and `one-page`); `--append`
+ * adds to the runs `--out` holds; `--settle-only` waits for the plugins to
+ * settle and stages nothing.
+ */
 export async function measureScenarios(argv: readonly string[]): Promise<ScenarioResult> {
   const fixturePath = arg(argv, "--fixture");
   const baseUrl = arg(argv, "--base-url");
   if (!fixturePath || !baseUrl) throw new Error("--fixture and --base-url are required");
   const repeat = Number(arg(argv, "--repeat") ?? "2");
   if (!Number.isInteger(repeat) || repeat < 1) throw new Error("--repeat must be 1 or more");
+  const sequenceArg = arg(argv, "--sequence");
+  const sequence: Scenario[] = sequenceArg ? parseSequence(sequenceArg) : ["cold"];
+  if (!sequenceArg) for (let i = 0; i < repeat; i += 1) sequence.push("header-menu", "one-page");
+  const settleOnly = argv.includes("--settle-only");
   const settleTimeoutMs = Number(arg(argv, "--settle-timeout-minutes") ?? "120") * 60_000;
   const auditTimeoutMs = Number(arg(argv, "--audit-timeout-minutes") ?? "60") * 60_000;
   const containers = {
@@ -562,9 +587,16 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
       );
     }
     const tool = await openToolSession(baseUrl, fixture.mcpTokens[0] ?? "", "Stage scenarios");
-    const settleSeconds = await settle(pg, baseUrl, settleTimeoutMs);
-    console.log(`[scenarios] change consumers and draft feeds settled in ${settleSeconds} s`);
+    const settled = await settle(pg, baseUrl, settleTimeoutMs);
+    console.log(`[scenarios] change consumers and draft feeds settled in ${settled} s`);
     const out = arg(argv, "--out");
+    // `--append`: the runs (and the first settle) an earlier call of the same
+    // job wrote, so the job can upload what it has between its calls.
+    const earlier =
+      argv.includes("--append") && out && existsSync(out)
+        ? (JSON.parse(readFileSync(out, "utf8")) as ScenarioResult)
+        : null;
+    const settleSeconds = earlier?.settleSeconds ?? settled;
     const result = async (runs: readonly ScenarioRun[]): Promise<ScenarioResult> => ({
       pages: fixture.pages,
       postgresCpus: await cpusOf(containers.postgres),
@@ -572,10 +604,14 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
       settleSeconds,
       runs,
     });
-    const sequence: Scenario[] = ["cold"];
-    for (let i = 0; i < repeat; i += 1) sequence.push("header-menu", "one-page");
-    const runs: ScenarioRun[] = [];
-    for (const [k, scenario] of sequence.entries()) {
+    const runs: ScenarioRun[] = [...(earlier?.runs ?? [])];
+    if (settleOnly) {
+      if (out) writeFileSync(out, `${JSON.stringify(await result(runs), null, 2)}\n`);
+      return await result(runs);
+    }
+    for (const scenario of sequence) {
+      // Each change differs from every earlier one of the job, also across calls.
+      const k = runs.length;
       await change(scenario, k, tool, {
         articleModuleId: ids.article,
         menuItemId: ids.menu_item,

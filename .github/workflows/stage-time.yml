@@ -178,43 +178,29 @@ jobs:
           bun scripts/scale-gate/fixture.ts --out stage-time/fixture.json \
             --history searchviu --history-factor 0.1 $weight
 
-      # A production database is vacuumed by autovacuum as it grows; a bulk
-      # seed is not. Vacuum once, uncapped, so the capped Stages read the
-      # tables as a long-running install has them (visibility map, page
-      # counts), then cap the CPU at db-f1-micro's sustained share (#1390).
-      - name: Vacuum, then cap Postgres at the db-f1-micro CPU share
-        if: env.STAGE_SCENARIOS == '1'
-        run: |
-          for db in cms_admin cms_public cms_public_staging; do
-            docker exec stage-time-pg psql -X -q -U "$POSTGRES_USER" -d "$db" -c "VACUUM (ANALYZE)"
-          done
-          if [ "$SMALLEST_INSTALL" = "1" ]; then
-            docker update --cpus=0.2 stage-time-pg
-            test "$(docker exec stage-time-pg cat /sys/fs/cgroup/cpu.max)" = "20000 100000"
-          fi
-          docker exec stage-time-pg psql -X -At -U "$POSTGRES_USER" -d cms_admin \
-            -c "SELECT pg_size_pretty(sum(pg_database_size(datname))) FROM pg_database"
-
-      # 1 vCPU / 2 GiB, like the Cloud Run admin; the generator runs as its
-      # child in the same container. Self-hosted, so the Stage's audit reads
-      # the staged build over a loopback port, as a cloud audit reads its
-      # staging slot (quality/audit-run.ts), and the search index is built
-      # into a store on disk. Both run in the admin's process here, in jobs
-      # of their own on Google Cloud: the harness waits for them after each
-      # Stage and times them apart from it.
-      - name: Stage the scenarios at the smallest install's caps
+      # The admin with the production build in `oven/bun:1.4.5`; the
+      # generator runs as its child in the same container. Self-hosted, so
+      # the Stage's audit reads the staged build over a loopback port, as a
+      # cloud audit reads its staging slot (quality/audit-run.ts), and the
+      # search index is built into a store on disk. Both run in the admin's
+      # process here, in jobs of their own on Google Cloud: the harness waits
+      # for them after each Stage and times them apart from it.
+      #
+      # It starts uncapped: the plugins' first passes over the site (their
+      # activation, which an install ran long before its Stages) end first,
+      # on the runner's cores. On a fifth of a core they would take longer
+      # than the Stages, and they are not what the Stages measure.
+      - name: Start the admin and let the plugins settle (uncapped)
         if: env.STAGE_SCENARIOS == '1'
         run: |
           set -o pipefail
-          limits=""
-          if [ "$SMALLEST_INSTALL" = "1" ]; then limits="--cpus=1 --memory=2g"; fi
           # Bun reads BUN_OPTIONS in the admin and in every generator it spawns:
           # one profile per process, written when it exits. Unset, `-e` passes nothing.
           if [ "$CPU_PROFILE" = "1" ]; then
             mkdir -p stage-time/profiles
             export BUN_OPTIONS="--cpu-prof-md --cpu-prof-dir=/workspace/stage-time/profiles"
           fi
-          docker run -d --name stage-time-admin --network host $limits -e BUN_OPTIONS \
+          docker run -d --name stage-time-admin --network host -e BUN_OPTIONS \
             -v "$PWD":/workspace -w /workspace/apps/admin \
             -e ADMIN_DATABASE_URL -e PUBLIC_ADMIN_DATABASE_URL -e PUBLIC_DATABASE_URL \
             -e PUBLIC_STAGING_ADMIN_DATABASE_URL \
@@ -233,12 +219,66 @@ jobs:
             sleep 1
           done
           curl -sf -o /dev/null "$ORIGIN/login"
-          status=0
-          bun scripts/scale-gate/stage-time.ts --scenarios --fixture stage-time/fixture.json \
+          bun scripts/scale-gate/stage-time.ts --scenarios --settle-only --fixture stage-time/fixture.json \
             --base-url "$ORIGIN" --out stage-time/scenarios.json \
-            --pg-container stage-time-pg --admin-container stage-time-admin --repeat 2 \
-            --audit-timeout-minutes 30 \
-            2>&1 | tee stage-time/verdict.txt || status=$?
+            --pg-container stage-time-pg --admin-container stage-time-admin
+
+      # A production database is vacuumed by autovacuum as it grows; a bulk
+      # seed and the plugins' first passes are not. Vacuum once, uncapped,
+      # so the capped Stages read the tables as a long-running install has
+      # them (visibility map, page counts). Then the caps: db-f1-micro's
+      # sustained CPU share (#1390) and Cloud Run's 1 vCPU / 2 GiB admin,
+      # set on the running containers and checked in their cgroups.
+      - name: Vacuum, then cap Postgres and the admin at the smallest install
+        if: env.STAGE_SCENARIOS == '1'
+        run: |
+          for db in cms_admin cms_public cms_public_staging; do
+            docker exec stage-time-pg psql -X -q -U "$POSTGRES_USER" -d "$db" -c "VACUUM (ANALYZE)"
+          done
+          if [ "$SMALLEST_INSTALL" = "1" ]; then
+            docker update --cpus=0.2 stage-time-pg
+            test "$(docker exec stage-time-pg cat /sys/fs/cgroup/cpu.max)" = "20000 100000"
+            docker update --cpus=1 --memory=2g --memory-swap=2g stage-time-admin
+            test "$(docker exec stage-time-admin cat /sys/fs/cgroup/cpu.max)" = "100000 100000"
+            test "$(docker exec stage-time-admin cat /sys/fs/cgroup/memory.max)" = "2147483648"
+          fi
+          docker exec stage-time-pg psql -X -At -U "$POSTGRES_USER" -d cms_admin \
+            -c "SELECT pg_size_pretty(sum(pg_database_size(datname))) FROM pg_database"
+          echo "admin memory now: $(docker exec stage-time-admin cat /sys/fs/cgroup/memory.current) bytes"
+
+      # The cold Stage alone first, then its result is uploaded: a runner
+      # lost later in the job keeps it.
+      - name: Stage cold at the smallest install's caps
+        if: env.STAGE_SCENARIOS == '1'
+        run: |
+          set -o pipefail
+          bun scripts/scale-gate/stage-time.ts --scenarios --sequence cold --append \
+            --fixture stage-time/fixture.json --base-url "$ORIGIN" --out stage-time/scenarios.json \
+            --pg-container stage-time-pg --admin-container stage-time-admin \
+            --audit-timeout-minutes 30 2>&1 | tee stage-time/verdict-cold.txt
+
+      - name: Upload the cold Stage
+        if: always() && env.STAGE_SCENARIOS == '1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stage-time-${{ github.run_id }}-${{ github.run_attempt }}-cold
+          path: |
+            stage-time/scenarios.json
+            stage-time/verdict-cold.txt
+            stage-time/admin.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Stage after a header menu change and a one-page change, twice
+        if: env.STAGE_SCENARIOS == '1'
+        run: |
+          set -o pipefail
+          status=0
+          bun scripts/scale-gate/stage-time.ts --scenarios --append \
+            --sequence header-menu,one-page,header-menu,one-page \
+            --fixture stage-time/fixture.json --base-url "$ORIGIN" --out stage-time/scenarios.json \
+            --pg-container stage-time-pg --admin-container stage-time-admin \
+            --audit-timeout-minutes 30 2>&1 | tee stage-time/verdict.txt || status=$?
           served="stage-time/site/output/staging/current"
           size=""
           if [ -d "$served" ]; then

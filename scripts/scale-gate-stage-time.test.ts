@@ -18,6 +18,7 @@ import { moduleCss } from "./scale-gate/page-weight.ts";
 import {
   breakdownOf,
   formatScenarios,
+  parseSequence,
   partOf,
   type ScenarioRun,
 } from "./scale-gate/stage-scenarios.ts";
@@ -237,22 +238,43 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
     );
   });
 
-  it("caps Postgres at db-f1-micro and the admin at 1 vCPU / 2 GiB, Postgres after seeding", () => {
+  it("caps Postgres at db-f1-micro and the admin at 1 vCPU / 2 GiB after seeding and settling", () => {
     const pg = step("Start Postgres (db-f1-micro sized)")?.run ?? "";
     expect(pg).toContain("--memory=614m");
     expect(pg).toContain("max_connections=100");
     expect(pg).toContain("shared_preload_libraries=pg_stat_statements");
-    const cap = steps.findIndex((s) => (s.run ?? "").includes("docker update --cpus=0.2"));
-    const seed = steps.findIndex((s) => s.name === "Seed the fixture");
-    const stage = steps.findIndex(
-      (s) => s.name === "Stage the scenarios at the smallest install's caps",
+    const index = (name: string) => steps.findIndex((s) => s.name === name);
+    const seed = index("Seed the fixture");
+    const settle = index("Start the admin and let the plugins settle (uncapped)");
+    const cap = index("Vacuum, then cap Postgres and the admin at the smallest install");
+    const cold = index("Stage cold at the smallest install's caps");
+    const upload = index("Upload the cold Stage");
+    const rest = index("Stage after a header menu change and a one-page change, twice");
+    expect([seed, settle, cap, cold, upload, rest].every((i) => i >= 0)).toBe(true);
+    expect(seed < settle && settle < cap && cap < cold && cold < upload && upload < rest).toBe(
+      true,
     );
-    expect(seed).toBeLessThan(cap);
-    expect(cap).toBeLessThan(stage);
-    expect(steps[cap]?.run).toContain('= "20000 100000"');
-    expect(steps[stage]?.run).toContain('limits="--cpus=1 --memory=2g"');
-    expect(steps[stage]?.run).toContain("--scenarios");
+    const capRun = steps[cap]?.run ?? "";
+    expect(capRun).toContain("docker update --cpus=0.2 stage-time-pg");
+    expect(capRun).toContain('= "20000 100000"');
+    expect(capRun).toContain(
+      "docker update --cpus=1 --memory=2g --memory-swap=2g stage-time-admin",
+    );
+    expect(capRun).toContain('= "2147483648"');
+    expect(steps[settle]?.run).toContain("--settle-only");
+    expect(steps[cold]?.run).toContain("--sequence cold --append");
+    expect(steps[rest]?.run).toContain("--sequence header-menu,one-page,header-menu,one-page");
+    expect(steps[upload]?.if).toContain("always()");
     expect(steps[seed]?.run).toContain("--header-menu --article-kb");
+  });
+
+  it("reads the scenarios of --sequence and refuses an unknown one", () => {
+    expect(parseSequence("cold,header-menu, one-page")).toEqual([
+      "cold",
+      "header-menu",
+      "one-page",
+    ]);
+    expect(() => parseSequence("cold,warm")).toThrow('unknown scenario "warm"');
   });
 
   it("puts no expression in a run script", () => {
