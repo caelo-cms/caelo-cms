@@ -81,6 +81,15 @@ export async function readReleaseFacts(
   if (input.releases) {
     const path = await readUpdatePath({ ...input, releases: input.releases }, read);
     if (path !== null && "blocked" in path) return { unavailable: path.blocked };
+    // A way not known from here is no way to queue an automatic install on:
+    // the job would refuse it and the one automatic attempt per release
+    // would be spent (Copilot review of #1993). The facts stay unavailable
+    // until a later check can tell; the Owner can still install by hand.
+    if (path === null) {
+      return {
+        unavailable: `v${input.targetVersion} installs only over v${releaseDirectFromVersion(m)} or newer, and which release it installs first cannot be told from the releases and manifests read so far; it is not installed automatically until it can.`,
+      };
+    }
   }
   const lastContract = m.migrations.lastContractVersion;
   const contractMigrations =

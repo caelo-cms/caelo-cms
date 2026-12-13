@@ -273,8 +273,17 @@ describe("readUpdatePath (#1993)", () => {
       { installedVersion: "0.12.22", targetVersion: "0.12.33", provider: "gcp", releases: [] },
       reader([...RELEASES, TARGET]),
     );
-    // An empty list reaches back to nothing: not judged here, facts as before.
-    expect("unavailable" in facts).toBe(false);
+    // An empty list reaches back to nothing: the way is unknown, and an
+    // unknown way queues no automatic install (it would spend the one
+    // automatic attempt on a refusal; Copilot review).
+    expect("unavailable" in facts ? facts.unavailable : "").toContain(
+      "cannot be told from the releases and manifests read so far",
+    );
+    const direct = await readReleaseFacts(
+      { installedVersion: "0.12.29", targetVersion: "0.12.33", provider: "gcp", releases: [] },
+      reader([...RELEASES, TARGET]),
+    );
+    expect("unavailable" in direct).toBe(false);
     const blocked = await readReleaseFacts(
       {
         installedVersion: "0.12.22",
