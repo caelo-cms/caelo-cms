@@ -222,6 +222,41 @@ describe("readUpdatePath (#1993)", () => {
     ).toBeNull();
   });
 
+  it("says up front that the update stops at the stone for plugin approvals (#1993)", async () => {
+    const plugin = (digest: string) => ({
+      slug: "forms",
+      version: "2.0.0",
+      manifestDigest: digest.repeat(64),
+      manifest: { slug: "forms" },
+    });
+    const stone = { ...withProxy({ version: "0.12.28" }), plugins: [plugin("a")] };
+    const target = { ...TARGET, plugins: [plugin("b")] };
+    const got = await readUpdatePath(
+      { installedVersion: "0.12.22", targetVersion: "0.12.33", provider: "gcp", releases: listed },
+      reader([...RELEASES.filter((r) => r.version !== "0.12.28"), stone, target]),
+    );
+    expect(got).toEqual({ via: ["0.12.28"], holdForPlugins: ["forms"] });
+  });
+
+  it("a stone it cannot install from a list cut short is unknown, never blocked (C1)", async () => {
+    // Only a stone with a foreign contract is listed; an older one that
+    // fits may sit beyond the newest 30 releases the check keeps.
+    const got = await readUpdatePath(
+      {
+        installedVersion: "0.12.22",
+        targetVersion: "0.12.33",
+        provider: "gcp",
+        releases: ["0.12.33", "0.12.28"],
+      },
+      reader([
+        withProxy({ version: "0.12.22" }),
+        withProxy({ version: "0.12.28", infraContractVersion: 31 }),
+        TARGET,
+      ]),
+    );
+    expect(got).toBeNull();
+  });
+
   it("does not guess when the listed releases do not reach back to the install", async () => {
     expect(await path({ releases: ["0.12.33", "0.12.32", "0.12.29"] })).toBeNull();
   });

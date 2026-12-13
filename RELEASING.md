@@ -426,6 +426,7 @@ Every release ships one signed `release-manifest.json` (epic #696):
   "minFromVersion": "0.10.0",
   "directFromVersion": "0.12.25",
   "infraContractVersion": 1,
+  "rollConfigVersion": 5,
   "migrations": { "contract": false, "head": "0262_tool_approval_branch", "lastContractVersion": "0.10.42" },
   "security": false,
   "advisories": [],
@@ -661,10 +662,28 @@ direct floor below it.
 
 Before raising the direct floor, check that a stone exists for the
 installs out there: a stable release at or above the new floor whose own
-direct floor is at or below theirs, and whose infrastructure contract is
-either theirs or the new release's (otherwise the update stops and names
-the stone's own installer). A release that raises the infrastructure
-contract right after a contract-raising stone is the case to avoid.
+direct floor is at or below theirs, and whose infrastructure contract and
+roll configuration are either theirs (budget changes aside) or the new
+release's (otherwise the update stops and names the stone's own
+installer). A release that raises the infrastructure contract right after
+a contract-raising stone is the case to avoid. When the new release
+changes shipped plugins the stone also ships, the update stops at the
+stone so the Owner approves those changes there first (#1894); one more
+Update installs the release.
+
+### Roll configuration
+
+`rollConfigVersion` comes from `ROLL_CONFIG_VERSION` in
+`packages/shared/src/roll-config.ts`: what a roll applies to the services
+besides their images (env contract, secret files, volumes, resources, the
+connection budget). **Raise it** in the PR that changes any file in
+`ROLL_CONFIG_PATHS` (`release-contract.ts`), and add its step to
+`ROLL_CONFIG_STEPS`: `budget` when only the connection budget changed,
+`config` for anything else, a refactor included (when in doubt, `config`:
+it only makes fewer stepping stones qualify). The release checks refuse a
+cut whose roll files changed without a raise; there is no acknowledgement
+that skips it. The update jobs judge stepping stones by it
+([`docs/dev/release-manifest.md`](docs/dev/release-manifest.md#stepping-stones-directfromversion-1993)).
 
 ---
 

@@ -190,8 +190,13 @@ once for the release that brings it and again whenever
 2. Once the target is published, open the scratch install's Settings →
    Updates: it names the stepping stone ("installs v<stone> first, then
    v<target>"). Install update, confirm with the password.
-3. The timeline shows "Step 1 of 2" and "Step 2 of 2", each with its own
-   backup, migrations and health check; the request ends `succeeded`.
+3. The timeline shows each step with its own backup, migrations and health
+   check. Without plugin changes in the target it ends `succeeded`
+   ("Step 1 of 2", "Step 2 of 2"). With them it stops after the stone
+   (`refused`, `plugin-approval`, the stone serving): approve the plugin
+   changes on the page, click Update again, and the target installs.
+   Check that the stone's admin runs on the database server's connection
+   budget (`CAELO_DB_POOL_MAX` set on the admin service).
 4. Point the `UPGRADER_SMOKE_*` variables at the scratch project and run
    `upgrader-smoke` mode `verify` with candidate = the target, or check
    by hand: install.json names the target, both services serve its images.

@@ -18,6 +18,7 @@ import {
   PLATFORM_UPDATE_TRIGGERS,
   planUpdatePath,
   releaseDirectFromVersion,
+  rollConfigVersionOf,
 } from "@caelo-cms/shared";
 import { z } from "zod";
 import type { ReleaseImages } from "../compose.js";
@@ -28,7 +29,7 @@ import type { ConvergeOutcome } from "../self-hosted-roles.js";
 import { resolvePathInputs } from "../update-path-resolve.js";
 import { needsSteppingStone } from "../upgrader-assess.js";
 import type { JobLog } from "../upgrader-reporter.js";
-import { applyAgentUpdate, steppingStoneRefusal } from "./apply.js";
+import { applyAgentUpdate, type DirectFloorStop, steppingStoneRefusal } from "./apply.js";
 import {
   installVerifiedCli,
   verifiedCliDir,
@@ -549,12 +550,19 @@ export function parseApplyArgs(argv: readonly string[]) {
  * #1993 — why `version` cannot be installed directly over the server's
  * release, or null when it can (agent/apply.ts `belowDirectFloor`). Reads
  * the signed manifest itself: the agent that started this run may predate
- * the direct floor and passed only the digests.
+ * the direct floor and passed only the digests. A registry it cannot reach
+ * is a failure to retry, never a verdict that no stone exists.
  */
-async function belowDirectFloor(version: string, caeloDir: string): Promise<string | null> {
+async function belowDirectFloor(
+  version: string,
+  caeloDir: string,
+): Promise<DirectFloorStop | null> {
   const target = await fetchVerifiedReleaseManifest(version);
   if (!target.ok) {
-    return `Nothing was changed: the release information of Caelo ${version} could not be verified (${target.error.message}).`;
+    return {
+      status: target.error.code === "registry" && target.error.transient ? "failed" : "refused",
+      reason: `Nothing was changed: the release information of Caelo ${version} could not be verified (${target.error.message}).`,
+    };
   }
   const installed = readRelease(caeloDir)?.version;
   if (!installed || !needsSteppingStone(installed, target.manifest)) return null;
@@ -562,32 +570,37 @@ async function belowDirectFloor(version: string, caeloDir: string): Promise<stri
     listReleases: () => fetchReleaseVersions({ fetch: (url, init) => fetch(url, init) }),
     fetchManifest: (v) => fetchVerifiedReleaseManifest(v),
   });
-  const plan = inputs.ok
-    ? planUpdatePath({
-        installed: {
-          version: installed,
-          releaseContract: inputs.installedManifest?.infraContractVersion ?? null,
-        },
-        target: {
-          version: target.manifest.version,
-          directFromVersion: releaseDirectFromVersion(target.manifest),
-          infraContractVersion: target.manifest.infraContractVersion,
-        },
-        // Self-hosted has no contract to keep: any stone that applies does.
-        candidates: inputs.candidates.map((c) => ({
-          version: c.version,
-          directFromVersion: releaseDirectFromVersion(c),
-          infraContractVersion: target.manifest.infraContractVersion,
-        })),
-        withdrawn: (target.manifest.withdrawn ?? []).map((w) => w.version),
-      })
-    : null;
-  return steppingStoneRefusal(
-    version,
-    releaseDirectFromVersion(target.manifest),
-    installed,
-    plan?.ok ? (plan.stones[0]?.version ?? null) : null,
-  );
+  if (!inputs.ok) return { status: "failed", reason: inputs.reason };
+  // Self-hosted keeps no contract or roll configuration between releases
+  // (the target's CLI renders the whole Compose file): any stone that
+  // applies does, judged with the target's numbers.
+  const same = {
+    infraContractVersion: target.manifest.infraContractVersion,
+    rollConfigVersion: rollConfigVersionOf(target.manifest),
+  };
+  const plan = planUpdatePath({
+    installed: { version: installed, releaseContract: null, releaseRollConfig: null },
+    target: {
+      version: target.manifest.version,
+      directFromVersion: releaseDirectFromVersion(target.manifest),
+      ...same,
+    },
+    candidates: inputs.candidates.map((c) => ({
+      version: c.version,
+      directFromVersion: releaseDirectFromVersion(c),
+      ...same,
+    })),
+    withdrawn: (target.manifest.withdrawn ?? []).map((w) => w.version),
+  });
+  return {
+    status: "refused",
+    reason: steppingStoneRefusal(
+      version,
+      releaseDirectFromVersion(target.manifest),
+      installed,
+      plan.ok ? (plan.stones[0]?.version ?? null) : null,
+    ),
+  };
 }
 
 async function agentApply(argv: readonly string[], ctx: AgentCliContext): Promise<number> {

@@ -9,6 +9,11 @@ import {
   RELEASE_MIN_FROM_VERSION,
 } from "../packages/provisioning/src/release-contract.ts";
 import { compareSemver } from "../packages/provisioning/src/release-manifest.ts";
+import {
+  LEGACY_ROLL_CONFIG,
+  ROLL_CONFIG_STEPS,
+  ROLL_CONFIG_VERSION,
+} from "../packages/shared/src/roll-config.ts";
 import { gitFixture } from "./git-fixture.test-helpers.ts";
 import {
   BREAKING_SUBJECT,
@@ -17,6 +22,7 @@ import {
   changelogBaseTag,
   checkInfraContract,
   checkOwnerAction,
+  checkRollConfig,
   expectedLastContractVersion,
   infraContractVersionAt,
   LAST_CONTRACT_BEFORE_MANIFESTS,
@@ -28,6 +34,7 @@ import {
   type ReleaseMeta,
   ReleaseMetaSchema,
   readTags,
+  rollConfigVersionAt,
   setJsonVersionField,
   taggedAheadProblem,
   UNRELEASED_VERSION,
@@ -191,6 +198,89 @@ describe("expectedLastContractVersion", () => {
     expect(
       expectedLastContractVersion({ ...base, previousTag: null, previous: undefined }),
     ).toBeNull();
+  });
+});
+
+describe("checkRollConfig (#1993): a change to what a roll applies raises ROLL_CONFIG_VERSION", () => {
+  const appRoll = "packages/provisioning/src/upgrade/app-roll.ts";
+  const steps = [{ version: 4 }, { version: 5 }];
+  const base = { previous: 4, current: 4, steps: [{ version: 4 }] };
+
+  it("refuses a roll-file change without a raise, and offers no acknowledgement", () => {
+    const r = checkRollConfig({ ...base, changedPaths: [appRoll, "apps/admin/x.ts"] });
+    expect(r.ok).toBe(false);
+    expect(r.changedPaths).toEqual([appRoll]);
+    expect(r.message).toContain("No acknowledgement skips this rule");
+  });
+
+  it("accepts the change with a raise and its step", () => {
+    expect(checkRollConfig({ ...base, current: 5, steps, changedPaths: [appRoll] }).ok).toBe(true);
+  });
+
+  it("refuses a raise without its step, and a number that went down", () => {
+    expect(checkRollConfig({ ...base, current: 5, changedPaths: [appRoll] }).ok).toBe(false);
+    expect(
+      checkRollConfig({ previous: 5, current: 4, steps: [{ version: 4 }], changedPaths: [] }).ok,
+    ).toBe(false);
+  });
+
+  it("counts every roll file, not the tests next to them", () => {
+    for (const path of [
+      "packages/provisioning/src/pool-budget-stack.ts",
+      "packages/provisioning/src/stack-converge.ts",
+      "packages/provisioning/src/stack-contract.ts",
+      "packages/provisioning/src/upgrade/admin-image-jobs.ts",
+      "packages/shared/src/pool-budget-memory.ts",
+    ]) {
+      expect(checkRollConfig({ ...base, changedPaths: [path] }).ok).toBe(false);
+    }
+    expect(
+      checkRollConfig({ ...base, changedPaths: ["packages/shared/src/pool-budget.test.ts"] }).ok,
+    ).toBe(true);
+  });
+
+  it("the shipped number is the last step's, and the legacy record ends where the field starts", () => {
+    expect(ROLL_CONFIG_STEPS.at(-1)?.version).toBe(ROLL_CONFIG_VERSION);
+    expect(LEGACY_ROLL_CONFIG.at(-1)?.version).toBeLessThanOrEqual(ROLL_CONFIG_VERSION);
+    // v0.12.26 (#1854) set the admin's pools without a contract bump: the
+    // record must show it as a roll-configuration change (B1 of the review).
+    expect(ROLL_CONFIG_STEPS.find((s) => s.version === 2)?.kind).toBe("budget");
+  });
+});
+
+describe("roll configuration against a real previous tag (git, #1993)", () => {
+  const fixture = gitFixture("caelo-roll-config-");
+  afterAll(() => fixture.remove());
+  const { repo, git, write } = fixture;
+  const file = "packages/shared/src/roll-config.ts";
+  const appRoll = "packages/provisioning/src/upgrade/app-roll.ts";
+
+  it("reads the number at the tag and refuses a roll change since it without a raise", () => {
+    write(file, "export const ROLL_CONFIG_VERSION = 5;\n");
+    write(appRoll, "// v1\n");
+    git("add", ".");
+    git("commit", "-qm", "base");
+    git("tag", "v0.13.0");
+    write(appRoll, "// v2: a new env var on the admin\n");
+    git("commit", "-qam", "roll change");
+    const previous = rollConfigVersionAt("v0.13.0", repo);
+    expect(previous).toBe(5);
+    // A tag from before the constant: the legacy record (#1854 in v0.12.26).
+    expect(rollConfigVersionAt("v0.12.25", repo)).toBe(1);
+    expect(rollConfigVersionAt("v0.12.26", repo)).toBe(2);
+    expect(rollConfigVersionAt("v0.9.0", repo)).toBeNull();
+    const changed = changedPathsSince("v0.13.0", repo);
+    expect(
+      checkRollConfig({ changedPaths: changed, previous, current: 5, steps: [{ version: 5 }] }).ok,
+    ).toBe(false);
+    expect(
+      checkRollConfig({
+        changedPaths: changed,
+        previous,
+        current: 6,
+        steps: [{ version: 5 }, { version: 6 }],
+      }).ok,
+    ).toBe(true);
   });
 });
 

@@ -77,4 +77,7 @@ than the installed one; soak and withdrawals are the scheduler's. When it
 installs a stepping stone on the way (#1993), it judges each step against
 the policy like a request of its own (kind, security, destructive
 migrations, window): a stone the policy would not install by itself stops
-the automatic run, and the Owner installs from Settings → Updates.
+the automatic run, and the Owner installs from Settings → Updates. When the
+target changes shipped plugins the stone also ships, the run installs the
+stone and stops there (`refused`, `plugin-approval`, automatic installs not
+paused): the Owner approves the plugin changes, then installs the target.

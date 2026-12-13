@@ -111,7 +111,13 @@ const checkFailedSchema = z
 
 /** #1993 — `release_check_cache.latest_update_path` and the status op's `updatePath`. */
 export const updatePathSchema = z.union([
-  z.object({ via: z.array(z.string().max(64)).max(RECENT_RELEASES_MAX) }).strict(),
+  z
+    .object({
+      via: z.array(z.string().max(64)).max(RECENT_RELEASES_MAX),
+      /** The update stops at the last stone for the approval of these plugins' changes. */
+      holdForPlugins: z.array(z.string().max(55)).max(RELEASE_PLUGINS_MAX).optional(),
+    })
+    .strict(),
   z.object({ blocked: z.string().min(1).max(2000) }).strict(),
 ]);
 

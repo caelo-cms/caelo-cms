@@ -38,8 +38,11 @@ export function formatCaeloVersion(s: PlatformUpdateStatus): string {
     // #1993 — the update's own job installs the stepping stones; the Owner
     // clicks once.
     if (s.updatePath && "via" in s.updatePath && s.updatePath.via.length > 0) {
+      const hold = s.updatePath.holdForPlugins ?? [];
       lines.push(
-        `This install is too old to take ${s.latestVersion} directly: the one update installs ${updatePathText(s.updatePath.via, s.latestVersion)}, by itself, in one run.`,
+        hold.length > 0
+          ? `This install is too old to take ${s.latestVersion} directly: the update installs ${s.updatePath.via.map((v) => `v${v}`).join(", then ")} by itself and stops there, because ${s.latestVersion} changes shipped plugins (${hold.join(", ")}) whose changes the Owner approves first in Settings → Updates; a second Update then installs ${s.latestVersion}.`
+          : `This install is too old to take ${s.latestVersion} directly: the one update installs ${updatePathText(s.updatePath.via, s.latestVersion)}, by itself, in one run.`,
       );
     } else if (s.updatePath && "blocked" in s.updatePath) {
       lines.push(`It cannot be installed on this site yet: ${s.updatePath.blocked}`);

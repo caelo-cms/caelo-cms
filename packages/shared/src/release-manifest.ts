@@ -154,6 +154,16 @@ export const ReleaseManifestSchema = z.object({
    */
   directFromVersion: z.string().regex(SEMVER).optional(),
   infraContractVersion: z.number().int().positive(),
+  /**
+   * #1993 — what the release's roll applies to the services besides their
+   * images (roll-config.ts `ROLL_CONFIG_VERSION`). An update job that
+   * installs this release as a stepping stone judges by it whether its own
+   * roll code configures the services the way this release's would.
+   * Optional, so manifestVersion stays 1: a reader without it ignores it,
+   * and for a release signed before it `rollConfigVersionOf` reads the
+   * legacy record.
+   */
+  rollConfigVersion: z.number().int().positive().optional(),
   migrations: z.object({
     /** True when the release carries destructive (contract) migrations. */
     contract: z.boolean(),

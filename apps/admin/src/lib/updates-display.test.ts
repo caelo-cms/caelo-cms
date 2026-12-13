@@ -588,6 +588,31 @@ describe("updatePageState — the way to the newest release (#1993)", () => {
     expect(s.detail).toContain("installs v0.12.28 first, then v0.12.32, one after the other");
   });
 
+  it("says up front that it stops at the stone for plugin approvals (#1993)", () => {
+    const s = updatePageState(withPath({ via: ["0.12.28"], holdForPlugins: ["forms", "search"] }));
+    expect(s.detail).toContain(
+      "installs v0.12.28, then asks you to approve the changes v0.12.32 makes to shipped plugins (forms, search); after that, Update installs v0.12.32",
+    );
+  });
+
+  it("after the stop: the stone is installed, approve below, then Update", () => {
+    const s = updatePageState({
+      ...base,
+      status: { ...base.status, installedVersion: "0.12.28" },
+      request: {
+        status: "refused",
+        targetVersion: "0.12.32",
+        fromVersion: "0.12.22",
+        statusReason: "Caelo 0.12.28 is installed and serves. …",
+        refusalCodes: ["plugin-approval"],
+      },
+    });
+    expect(s.sentence).toBe(
+      "v0.12.28 is installed. Approve the plugin changes below, then Update installs v0.12.32.",
+    );
+    expect(s.action).toEqual({ kind: "install", version: "0.12.32", label: "Install v0.12.32…" });
+  });
+
   it("a direct update says nothing about a way", () => {
     const s = updatePageState(withPath({ via: [] }));
     expect(s.detail ?? "").not.toContain("first, then");

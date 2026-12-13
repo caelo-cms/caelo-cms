@@ -19,10 +19,12 @@ import {
   isSecurityRelease,
   parseReleaseManifest,
   planUpdatePath,
+  pluginsChangedBetween,
   type ReleaseArtifactDeps,
   type ReleaseFacts,
   type ReleaseManifest,
   releaseDirectFromVersion,
+  rollConfigVersionOf,
   type UpdatePathRelease,
 } from "@caelo-cms/shared";
 
@@ -109,23 +111,28 @@ export async function readReleaseFacts(
 /**
  * #1993 — the way to a release as Settings → Updates and the scheduler see
  * it: the stepping stones the update installs first (`via`, empty when it
- * applies directly), or why there is none (`blocked`, plain words with the
- * step the Owner can take). Same rule as the update jobs
+ * applies directly) and, when the update stops at the last stone for the
+ * Owner's approval of the target's plugin changes, those plugins
+ * (`holdForPlugins`); or why there is no way (`blocked`, plain words with
+ * the step the Owner can take). Same rule as the update jobs
  * (@caelo-cms/shared update-path.ts), on manifests read without checking
  * their signatures: it only says up front what the job will decide.
  */
-export type UpdatePathFacts = { via: string[] } | { blocked: string };
+export type UpdatePathFacts = { via: string[]; holdForPlugins?: string[] } | { blocked: string };
 
 /**
  * Read the way from `installedVersion` to `targetVersion` (see
- * {@link UpdatePathFacts}). Null when it cannot be told from here: the
- * target's manifest could not be read; another manifest the answer depends
- * on could not be read (a release that may be the stone, or the installed
- * one, whose contract decides how a stone installs); or the listed
- * releases do not reach back to the installed one and none of them is a
- * way. An unreadable manifest is never taken as "no way": the page would
- * hide Install and the request op refuse while the job, reading the
- * signed manifests again, could install the stone (Codex review of #1993).
+ * {@link UpdatePathFacts}). Null when it cannot be told from here, which is
+ * never taken as "no way" (the page would hide Install and the request op
+ * refuse while the job, reading the signed manifests again, could install
+ * a stone; Codex and the security review of #1993):
+ *   - a manifest the answer depends on could not be read — the target's, a
+ *     release in range (it may be the stone), or the installed one's (its
+ *     contract and roll configuration decide how a stone installs) —
+ *     whatever the reason, an outage or a manifest too new to parse;
+ *   - no way was found and the listed releases (the release check keeps
+ *     the newest 30) do not reach back to the installed one, so the way
+ *     may sit among releases the list left out.
  */
 export async function readUpdatePath(
   input: ReleaseFactsInput & { readonly releases: readonly string[] },
@@ -143,29 +150,35 @@ export async function readUpdatePath(
       isNewerVersion(input.targetVersion, v),
   );
   const listed = await Promise.all(between.map((v) => read(v)));
-  const candidates: UpdatePathRelease[] = listed.flatMap((r) =>
-    r.ok && r.manifest.digests["mcp-auth-proxy"] ? [pathRelease(r.manifest)] : [],
-  );
-  const unread = between.filter((_, i) => !listed[i]?.ok);
   const installed = await read(input.installedVersion);
+  if (!installed.ok || listed.some((r) => !r.ok)) return null;
+  const manifests = listed.flatMap((r) => (r.ok ? [r.manifest] : []));
+  const candidates: UpdatePathRelease[] = manifests
+    .filter((c) => c.digests["mcp-auth-proxy"])
+    .map(pathRelease);
   const selfHosted = input.provider === "self-hosted";
+  // Self-hosted keeps no contract or roll configuration between releases:
+  // any stone that applies does, judged with the target's numbers.
+  const same = (c: UpdatePathRelease): UpdatePathRelease =>
+    selfHosted
+      ? {
+          ...c,
+          infraContractVersion: m.infraContractVersion,
+          rollConfigVersion: rollConfigVersionOf(m),
+        }
+      : c;
   const plan = planUpdatePath({
     installed: {
       version: input.installedVersion,
-      releaseContract: installed.ok ? installed.manifest.infraContractVersion : null,
+      releaseContract: selfHosted ? null : installed.manifest.infraContractVersion,
+      releaseRollConfig: selfHosted ? null : rollConfigVersionOf(installed.manifest),
     },
     target: pathRelease(m),
-    // Self-hosted keeps no contract between releases: any stone that applies does.
-    candidates: selfHosted
-      ? candidates.map((c) => ({ ...c, infraContractVersion: m.infraContractVersion }))
-      : candidates,
+    candidates: candidates.map(same),
     withdrawn: (m.withdrawn ?? []).map((w) => w.version),
   });
   if (plan.ok) {
     const via = plan.stones.map((s) => s.version);
-    // A newer release that could not be read may be the stone the job picks.
-    const first = via[0];
-    if (first !== undefined && unread.some((v) => isNewerVersion(v, first))) return null;
     // Self-hosted installs no stone by itself (provisioning agent/apply.ts):
     // the Owner installs it on the server first.
     if (selfHosted && via[0] !== undefined) {
@@ -173,16 +186,14 @@ export async function readUpdatePath(
         blocked: `v${input.targetVersion} installs only over v${direct} or newer, and this server runs v${input.installedVersion}. Install v${via[0]} on the server first (\`bunx @caelo-cms/provisioning@${via[0]} upgrade --version ${via[0]}\`), then update again here.`,
       };
     }
-    return { via };
+    const last = manifests.find((c) => c.version === via[via.length - 1]);
+    const hold = last ? pluginsChangedBetween(last.plugins, m.plugins) : null;
+    return hold && hold.length > 0 ? { via, holdForPlugins: hold } : { via };
   }
-  // No way found, but not from complete facts: a release that could not be
-  // read may be the stone, or the installed release's contract may make one
-  // installable. The job reads them again and decides.
-  if (unread.length > 0 || !installed.ok) return null;
   // A list that does not reach back to the installed release may just be
   // missing the way; the job reads the whole registry and decides.
   const reachesBack = input.releases.some((v) => !isNewerVersion(v, input.installedVersion));
-  if (plan.code === "no-stepping-stone" && !reachesBack) return null;
+  if (!reachesBack) return null;
   if (plan.code === "stepping-stone-contract" && plan.stone !== null) {
     return {
       blocked: `${plan.reason}. Install v${plan.stone} once with its own installer from Cloud Shell or a terminal (\`bunx @caelo-cms/provisioning@${plan.stone} upgrade --version ${plan.stone}\`); afterwards Update installs v${input.targetVersion} from here.`,
@@ -198,5 +209,6 @@ function pathRelease(m: ReleaseManifest): UpdatePathRelease {
     version: m.version,
     directFromVersion: releaseDirectFromVersion(m),
     infraContractVersion: m.infraContractVersion,
+    rollConfigVersion: rollConfigVersionOf(m),
   };
 }

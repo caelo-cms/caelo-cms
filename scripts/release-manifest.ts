@@ -41,6 +41,7 @@ import {
   ReleaseManifestSchema,
 } from "../packages/provisioning/src/release-manifest.ts";
 import type { ReleasePlugin, ReleaseWithdrawal } from "../packages/shared/src/release-manifest.ts";
+import { ROLL_CONFIG_VERSION } from "../packages/shared/src/roll-config.ts";
 import { MIGRATIONS_DIR, migrationHead } from "./migration-lint.ts";
 import { type ReleaseMeta, readReleaseMeta, runReleaseChecks } from "./release-checks.ts";
 
@@ -95,6 +96,7 @@ export function buildReleaseManifest(input: {
     minFromVersion: RELEASE_MIN_FROM_VERSION,
     directFromVersion: RELEASE_DIRECT_FROM_VERSION,
     infraContractVersion: INFRA_CONTRACT_VERSION,
+    rollConfigVersion: ROLL_CONFIG_VERSION,
     migrations: {
       contract: input.contractMigrations,
       head: input.migrationHead,

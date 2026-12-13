@@ -22,21 +22,26 @@
  * A stepping stone is installed by the TARGET's update code (its own job
  * code cannot run for it: it would read the request's target and hand the
  * request on). So the step must be one whose result does not depend on
- * whose roll code runs it. Two kinds qualify, decided by the
- * infrastructure contract numbers, because every change to the services'
- * configuration (env, secrets, resources) raises that number
- * (provisioning infra-contract.ts, the release checks):
+ * whose code runs it. Two numbers decide: the infrastructure contract
+ * (grants, accounts, secrets, cloud resources: what a converge creates) and
+ * the roll configuration (roll-config.ts: what a roll applies to the
+ * services besides their images). Two kinds of stone qualify:
  *
  *   - `keep-config`: the stone has the contract of the release whose roll
- *     configured the services now. Only its images change; the
- *     configuration it would have applied is the one in place.
- *   - `release-contract`: the stone has the target's contract. The target's
- *     install (its converge and roll configuration) is the stone's own.
+ *     configured the services now, and its roll configuration differs from
+ *     that release's at most in the connection budget. Its images roll; the
+ *     services keep their configuration, except the connection budget,
+ *     which the target's code computes for the database server as it runs
+ *     (every release since v0.12.19 reads the budget's env the same way).
+ *   - `release-contract`: the stone has the target's contract, and its roll
+ *     configuration differs from the target's at most in the budget. The
+ *     target's install (its converge and roll) is the stone's own.
  *
- * A stone that has neither is not installed: there is no code at hand that
+ * A stone that is neither is not installed: there is no code at hand that
  * provably installs it as its own release would.
  */
 
+import { type RollConfigGap, rollConfigGap } from "./roll-config.js";
 import { isNewerVersion } from "./version.js";
 
 /** One release as the path sees it (from its release manifest). */
@@ -45,6 +50,8 @@ export interface UpdatePathRelease {
   /** `releaseDirectFromVersion` of its manifest. */
   readonly directFromVersion: string;
   readonly infraContractVersion: number;
+  /** `rollConfigVersionOf` its manifest; null when not known. */
+  readonly rollConfigVersion: number | null;
 }
 
 /** How a stepping stone is installed (see the file comment). */
@@ -85,12 +92,25 @@ export interface UpdatePathInput {
      * manifest could not be read; then only `release-contract` stones go.
      */
     readonly releaseContract: number | null;
+    /**
+     * The installed release's roll configuration (`rollConfigVersionOf`):
+     * the services run the configuration its roll applied. Null when not
+     * known; then only `release-contract` stones go.
+     */
+    readonly releaseRollConfig: number | null;
   };
   readonly target: UpdatePathRelease;
   /** Releases that may be stones, any order; ones outside the range are ignored. */
   readonly candidates: readonly UpdatePathRelease[];
   /** Versions withdrawn from installs (the target's signed `withdrawn` list). */
   readonly withdrawn: readonly string[];
+  /**
+   * A stone a killed run was installing and did not finish (the converge
+   * job's checkpoint): the way must go on with it, never pick another one
+   * whose backup and rollback targets the checkpoint does not hold. Null
+   * (default) when nothing is half-done.
+   */
+  readonly resumeStone?: string | null;
 }
 
 const STABLE = /^\d+\.\d+\.\d+$/;
@@ -98,14 +118,34 @@ const STABLE = /^\d+\.\d+\.\d+$/;
 /** `a` is `b` or newer. */
 const atLeast = (a: string, b: string): boolean => !isNewerVersion(b, a);
 
-/** How `stone` would be installed when the services follow `liveContract`, or null. */
+/** The configuration the services run now: whose contract and roll configuration. */
+interface LiveConfig {
+  readonly contract: number | null;
+  readonly rollConfig: number | null;
+}
+
+/** A roll-configuration difference the target's code can bridge: none, or only the budget. */
+const bridged = (gap: RollConfigGap): boolean => gap === "same" || gap === "budget";
+
+/** How `stone` would be installed when the services run `live`, or null. */
 function rollFor(
   stone: UpdatePathRelease,
-  liveContract: number | null,
+  live: LiveConfig,
   target: UpdatePathRelease,
 ): SteppingStoneRoll | null {
-  if (liveContract !== null && stone.infraContractVersion === liveContract) return "keep-config";
-  if (stone.infraContractVersion === target.infraContractVersion) return "release-contract";
+  if (
+    live.contract !== null &&
+    stone.infraContractVersion === live.contract &&
+    bridged(rollConfigGap(live.rollConfig, stone.rollConfigVersion))
+  ) {
+    return "keep-config";
+  }
+  if (
+    stone.infraContractVersion === target.infraContractVersion &&
+    bridged(rollConfigGap(stone.rollConfigVersion, target.rollConfigVersion))
+  ) {
+    return "release-contract";
+  }
   return null;
 }
 
@@ -118,7 +158,10 @@ export function planUpdatePath(input: UpdatePathInput): UpdatePathPlan {
   const withdrawn = new Set(input.withdrawn);
   const stones: SteppingStone[] = [];
   let current = input.installed.version;
-  let liveContract = input.installed.releaseContract;
+  let live: LiveConfig = {
+    contract: input.installed.releaseContract,
+    rollConfig: input.installed.releaseRollConfig,
+  };
   // Each round moves `current` strictly forward among finitely many
   // candidates, so the loop ends.
   for (;;) {
@@ -133,6 +176,25 @@ export function planUpdatePath(input: UpdatePathInput): UpdatePathPlan {
           !withdrawn.has(c.version),
       )
       .sort((a, b) => (isNewerVersion(a.version, b.version) ? -1 : 1));
+    // The stone a killed run left half-installed comes first, or nothing.
+    const resume = stones.length === 0 ? (input.resumeStone ?? null) : null;
+    if (resume !== null) {
+      const pinned = eligible.find((c) => c.version === resume);
+      const roll = pinned ? rollFor(pinned, live, target) : null;
+      if (!pinned || !roll) {
+        return {
+          ok: false,
+          code: "stepping-stone-contract",
+          from: current,
+          stone: resume,
+          reason: `the update that stopped half-way was installing v${resume} on the way to v${target.version}, and v${resume} no longer qualifies as the release to install first (withdrawn since, or its release information changed), so this update cannot continue it`,
+        };
+      }
+      stones.push({ version: pinned.version, roll });
+      current = pinned.version;
+      live = { contract: pinned.infraContractVersion, rollConfig: pinned.rollConfigVersion };
+      continue;
+    }
     const newest = eligible[0];
     if (!newest) {
       const skipped = input.candidates
@@ -154,7 +216,7 @@ export function planUpdatePath(input: UpdatePathInput): UpdatePathPlan {
     // The newest one whose install provably matches its own; an older one
     // only when the newer ones cannot be installed that way.
     const chosen = eligible
-      .map((c) => ({ c, roll: rollFor(c, liveContract, target) }))
+      .map((c) => ({ c, roll: rollFor(c, live, target) }))
       .find((x) => x.roll !== null);
     if (!chosen?.roll) {
       return {
@@ -162,12 +224,12 @@ export function planUpdatePath(input: UpdatePathInput): UpdatePathPlan {
         code: "stepping-stone-contract",
         from: current,
         stone: newest.version,
-        reason: `v${target.version} applies directly only over v${target.directFromVersion} or newer, so v${newest.version} would be installed first; it needs infrastructure contract ${newest.infraContractVersion}, while this install's services follow ${liveContract === null ? "an unknown one" : liveContract} and v${target.version} brings ${target.infraContractVersion}, so no update code at hand installs it exactly as its own release would`,
+        reason: `v${target.version} applies directly only over v${target.directFromVersion} or newer, so v${newest.version} would be installed first; its cloud setup and service configuration (infrastructure contract ${newest.infraContractVersion}, roll configuration ${newest.rollConfigVersion ?? "unknown"}) match neither what this install's services run (${live.contract ?? "unknown"}, ${live.rollConfig ?? "unknown"}) nor v${target.version} (${target.infraContractVersion}, ${target.rollConfigVersion ?? "unknown"}), so no update code at hand installs it exactly as its own release would`,
       };
     }
     stones.push({ version: chosen.c.version, roll: chosen.roll });
     current = chosen.c.version;
-    liveContract = chosen.c.infraContractVersion;
+    live = { contract: chosen.c.infraContractVersion, rollConfig: chosen.c.rollConfigVersion };
   }
 }
 
@@ -176,4 +238,27 @@ export function updatePathText(stones: readonly string[], target: string): strin
   if (stones.length === 0) return `v${target}`;
   const all = [...stones, target].map((v) => `v${v}`);
   return `${all.slice(0, -1).join(", then ")} first, then ${all[all.length - 1]}`;
+}
+
+/**
+ * The shipped plugins whose manifest changes from `stone` to `target`
+ * (#1993, the stop at the stone): every plugin `target` names with another
+ * manifest digest than `stone` does, sorted by slug. A plugin only the
+ * target names is new and active nowhere yet. Null when the stone names no
+ * plugins: a release older than the approval ahead (#1894), whose admin
+ * could not show the changes, so stopping there would not help.
+ */
+export function pluginsChangedBetween(
+  stone: readonly { readonly slug: string; readonly manifestDigest: string }[] | undefined,
+  target: readonly { readonly slug: string; readonly manifestDigest: string }[] | undefined,
+): string[] | null {
+  if (!stone || !target) return null;
+  const before = new Map(stone.map((p) => [p.slug, p.manifestDigest]));
+  return target
+    .filter((p) => {
+      const digest = before.get(p.slug);
+      return digest !== undefined && digest !== p.manifestDigest;
+    })
+    .map((p) => p.slug)
+    .sort();
 }

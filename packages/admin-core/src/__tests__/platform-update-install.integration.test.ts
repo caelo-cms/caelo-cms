@@ -441,6 +441,25 @@ describe("the way to the newest release (#1993)", () => {
     expect(got.events[0]?.message).toContain(`It installs v99.0.5 first, then v${NEWEST}.`);
   });
 
+  it("a way that stops at the stone for plugin approvals says so in the first line", async () => {
+    await setPath({ via: ["99.0.5"], holdForPlugins: ["forms"] });
+    const status = await okValue<{ updatePath: unknown }>(AI, "platform_updates.status", {});
+    expect(status.updatePath).toEqual({ via: ["99.0.5"], holdForPlugins: ["forms"] });
+    await stepUp(owner, ownerSession);
+    const { requestId } = await okValue<{ requestId: string }>(owner, "platform_updates.request", {
+      targetVersion: NEWEST,
+      sessionHash: ownerSession,
+    });
+    const got = await okValue<{ events: { phase: string; message: string }[] }>(
+      AI,
+      "platform_updates.get",
+      { requestId },
+    );
+    expect(got.events[0]?.message).toContain(
+      `It installs v99.0.5, then asks to approve the changes ${NEWEST} makes to shipped plugins (forms); Update installs ${NEWEST} after that.`,
+    );
+  });
+
   it("a way judged from another release is not shown: not known for this one", async () => {
     await setPath({ via: ["99.0.5"] }, "0.0.1");
     const status = await okValue<{ updatePath: unknown }>(AI, "platform_updates.status", {});

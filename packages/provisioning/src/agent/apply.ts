@@ -19,6 +19,16 @@ import type { SelfHostedUpgradeResult, UpgradeLog } from "../self-hosted-upgrade
 import { recordUpdateEnd, type UpdateEnd, type UpdateQueue } from "../upgrader-job.js";
 import { eventReporter, type JobLog } from "../upgrader-reporter.js";
 
+/**
+ * #1993 — how a run below the release's direct floor ends: `refused` with
+ * the stepping stone's command, or `failed` when the registry could not be
+ * read (try again; never "no stone exists").
+ */
+export interface DirectFloorStop {
+  readonly status: "refused" | "failed";
+  readonly reason: string;
+}
+
 export interface AgentApplyDeps {
   readonly queue: UpdateQueue;
   readonly request: {
@@ -38,7 +48,7 @@ export interface AgentApplyDeps {
    * agent that started this run may be older than stepping stones and
    * judged only `minFromVersion`, so this release's own code checks it.
    */
-  readonly belowDirectFloor: () => Promise<string | null>;
+  readonly belowDirectFloor: () => Promise<DirectFloorStop | null>;
   readonly log: JobLog;
   readonly sleep?: (ms: number) => Promise<void>;
 }
@@ -91,17 +101,17 @@ export async function applyAgentUpdate(deps: AgentApplyDeps): Promise<{ exitCode
     });
   }
   r.phase("verify");
-  const below = await deps
-    .belowDirectFloor()
-    .catch(
-      (e: unknown) =>
-        `Nothing was changed: whether Caelo ${request.targetVersion} installs directly over this server's release could not be checked (${e instanceof Error ? e.message : String(e)}). Try again later.`,
-    );
+  const below = await deps.belowDirectFloor().catch(
+    (e: unknown): DirectFloorStop => ({
+      status: "failed",
+      reason: `Nothing was changed: whether Caelo ${request.targetVersion} installs directly over this server's release could not be checked (${e instanceof Error ? e.message : String(e)}). Try again later.`,
+    }),
+  );
   if (below !== null) {
     return finish({
-      status: "refused",
-      reason: below,
-      codes: ["min-from-version"],
+      status: below.status,
+      reason: below.reason,
+      codes: [below.status === "failed" ? "registry" : "min-from-version"],
       pauseAutoUpdates: false,
     });
   }

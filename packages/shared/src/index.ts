@@ -112,6 +112,7 @@ export * from "./render-failure-markers.js";
 export * from "./responsive-images.js";
 export * from "./result.js";
 export * from "./robots-rules.js";
+export * from "./roll-config.js";
 export * from "./run-batched.js";
 export * from "./safe-keys.js";
 export * from "./schema-org-types.js";

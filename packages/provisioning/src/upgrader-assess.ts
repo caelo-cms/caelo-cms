@@ -59,11 +59,15 @@
  * release than its `minFromVersion` (`directFromVersion`). Stage 2 — the
  * TARGET's code — asks {@link assessUpgradePath}, which then installs the
  * newest release that applies to the install first and the target after it,
- * in the same run, each step judged like a request of its own. Every stage 1
- * judges only `minFromVersion` (an older release's stage 1 does not know the
- * direct floor at all), so the request reaches the target's code, and that
- * is how an install whose admin only ever asks for "the newest release"
- * gets there with one click.
+ * in the same run, each step judged like a request of its own; it stops at
+ * the stone when the target changes shipped plugins the Owner approves
+ * there first ({@link pluginApprovalHold}). Every stage 1 judges only
+ * `minFromVersion` (an older release's stage 1 does not know the direct
+ * floor at all), so the request reaches the target's code, and that is how
+ * an install whose admin only ever asks for "the newest release" gets
+ * there with one click. (A one-stage upgrader of v0.10.x–v0.11.x judges it
+ * too and would install itself, but runs only on installs converged at
+ * contract 22 or lower and refuses every release that needs more.)
  */
 
 import {
@@ -71,13 +75,16 @@ import {
   autoInstallRefusal,
   type PlatformUpdateTrigger,
   planUpdatePath,
+  pluginsChangedBetween,
   releaseDirectFromVersion,
+  rollConfigVersionOf,
   type SteppingStone,
   type SteppingStoneRoll,
   type StoredUpdatePolicy,
   type UpdatePathPlan,
   type UpdatePathRelease,
   updateKind,
+  updatePathText,
 } from "@caelo-cms/shared";
 import { infraStepsText } from "./infra-contract.js";
 import {
@@ -99,6 +106,7 @@ export type RefusalCode =
   | "not-newer"
   | "min-from-version"
   | "stepping-stone"
+  | "plugin-approval"
   | "infra-contract"
   | "contract-migrations"
   | "policy";
@@ -527,6 +535,25 @@ export interface PathAssessmentInput extends AssessmentInput {
    * contract qualify.
    */
   readonly installedManifest: ReleaseManifest | null;
+  /**
+   * A stepping stone a killed run left half-installed (the converge job's
+   * checkpoint): the way goes on with it (update-path.ts `resumeStone`).
+   */
+  readonly resumeStone?: string | null;
+}
+
+/**
+ * The update stops after its stepping stones, before the target (maintainer
+ * decision on #1993): the target changes shipped plugins whose new manifests
+ * the Owner has not approved, and the stone's admin is the first that can
+ * show those changes for approval before the install (#1894). Without the
+ * stop they would stop on the live site the moment the target rolls.
+ */
+export interface PluginApprovalHold {
+  /** The stone the update stops at. */
+  readonly stone: string;
+  /** Slugs of the shipped plugins whose manifest the target changes. */
+  readonly plugins: readonly string[];
 }
 
 export type PathDecision =
@@ -537,8 +564,29 @@ export type PathDecision =
       /** Stepping stones first, the target last; one entry when it applies directly. */
       readonly steps: readonly UpdateStep[];
       readonly warnings: readonly string[];
+      /** Stop after the stones (the target is judged but not installed); null: install it. */
+      readonly hold: PluginApprovalHold | null;
     }
   | Extract<RequestDecision, { kind: "stop" }>;
+
+/**
+ * Whether the update must stop at `stone` before `target`
+ * ({@link PluginApprovalHold}). From the two signed manifests: every shipped
+ * plugin the target names with another manifest digest than the stone does.
+ * The install's own approvals are not read (the job's database login sees
+ * only its requests): a plugin the Owner already approved ahead, or one
+ * that is not active, still stops the update once — one more click, never a
+ * plugin stopped on the live site. A stone whose manifest names no plugins
+ * is older than the approval ahead (#1894); its admin could not show them,
+ * so the update goes on.
+ */
+export function pluginApprovalHold(
+  stone: ReleaseManifest,
+  target: ReleaseManifest,
+): PluginApprovalHold | null {
+  const changed = pluginsChangedBetween(stone.plugins, target.plugins);
+  return changed && changed.length > 0 ? { stone: stone.version, plugins: changed } : null;
+}
 
 /** Whether the install is below the target's direct floor, so stepping stones are needed. */
 export function needsSteppingStone(installedVersion: string, manifest: ReleaseManifest): boolean {
@@ -579,17 +627,17 @@ export function assessUpgradePath(input: PathAssessmentInput): PathDecision {
 
   let stones: readonly SteppingStone[] = [];
   if (needsSteppingStone(installed, manifest)) {
+    const own = input.installedManifest?.version === installed ? input.installedManifest : null;
     const plan = planUpdatePath({
       installed: {
         version: installed,
-        releaseContract:
-          input.installedManifest?.version === installed
-            ? input.installedManifest.infraContractVersion
-            : null,
+        releaseContract: own ? own.infraContractVersion : null,
+        releaseRollConfig: own ? rollConfigVersionOf(own) : null,
       },
       target: pathRelease(manifest),
       candidates: input.candidates.map(pathRelease),
       withdrawn: (manifest.withdrawn ?? []).map((w) => w.version),
+      resumeStone: input.resumeStone ?? null,
     });
     if (!plan.ok) return pathStop(input, manifest, plan);
     stones = plan.stones;
@@ -616,7 +664,9 @@ export function assessUpgradePath(input: PathAssessmentInput): PathDecision {
     }
     from = step.manifest.version;
   }
-  return { kind: "proceed", manifest, steps, warnings };
+  const lastStone = steps.length > 1 ? steps[steps.length - 2] : undefined;
+  const hold = lastStone ? pluginApprovalHold(lastStone.manifest, manifest) : null;
+  return { kind: "proceed", manifest, steps, warnings, hold };
 }
 
 function pathRelease(m: ReleaseManifest): UpdatePathRelease {
@@ -624,6 +674,7 @@ function pathRelease(m: ReleaseManifest): UpdatePathRelease {
     version: m.version,
     directFromVersion: releaseDirectFromVersion(m),
     infraContractVersion: m.infraContractVersion,
+    rollConfigVersion: rollConfigVersionOf(m),
   };
 }
 
@@ -665,4 +716,38 @@ export function updateStepText(step: UpdateStep, target: string): string {
     case "release-contract":
       return `installing Caelo ${v} on the way to ${target}, the same way as ${target}, whose infrastructure contract it shares.`;
   }
+}
+
+/** "forms, search" / "forms" — the plugins a hold names. */
+function pluginList(plugins: readonly string[]): string {
+  return plugins.join(", ");
+}
+
+/**
+ * The plan line of an update with stepping stones (both jobs): which
+ * releases it installs, and whether it stops before the target for the
+ * Owner's approval of plugin changes ({@link PluginApprovalHold}).
+ */
+export function pathPlanText(
+  from: string,
+  target: ReleaseManifest,
+  steps: readonly UpdateStep[],
+  hold: PluginApprovalHold | null,
+): string {
+  const stones = steps.slice(0, -1).map((s) => s.manifest.version);
+  const lead = `${from} → ${target.version}: v${target.version} installs only over v${releaseDirectFromVersion(target)} or newer, so this update`;
+  if (hold === null) {
+    return `${lead} installs ${updatePathText(stones, target.version)}, one after the other.`;
+  }
+  return `${lead} installs ${stones.map((v) => `v${v}`).join(", then ")}, then asks you to approve the changes v${target.version} makes to shipped plugins (${pluginList(hold.plugins)}): Update installs v${target.version} once they are approved.`;
+}
+
+/**
+ * The request's reason when the update stopped at the stone for plugin
+ * approvals. Honest about what holds: the stone is installed and serves,
+ * the target is not, and one Update click after the approvals installs it.
+ */
+export function pluginHoldReason(hold: PluginApprovalHold, target: string): string {
+  const n = hold.plugins.length;
+  return `Caelo ${hold.stone} is installed and serves. The update stopped there on purpose, before ${target}: ${target} changes ${n === 1 ? "a shipped plugin" : `${n} shipped plugins`} (${pluginList(hold.plugins)}), and without your approval ${n === 1 ? "it" : "they"} would stop on the live site. Approve the plugin changes on Settings → Updates, then Update installs ${target}.`;
 }

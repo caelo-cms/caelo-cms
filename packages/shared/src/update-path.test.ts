@@ -9,20 +9,28 @@
 
 import { describe, expect, it } from "bun:test";
 import { fetchReleaseVersions, releaseDirectFromVersion } from "./release-manifest.js";
+import {
+  LEGACY_ROLL_CONFIG,
+  ROLL_CONFIG_STEPS,
+  ROLL_CONFIG_VERSION,
+  rollConfigGap,
+  rollConfigVersionOf,
+} from "./roll-config.js";
 import { planUpdatePath, type UpdatePathRelease, updatePathText } from "./update-path.js";
 
 const r = (
   version: string,
   directFromVersion = "0.10.0",
   infraContractVersion = 32,
-): UpdatePathRelease => ({ version, directFromVersion, infraContractVersion });
+  rollConfigVersion: number | null = 2,
+): UpdatePathRelease => ({ version, directFromVersion, infraContractVersion, rollConfigVersion });
 
-const TARGET = r("0.12.33", "0.12.25", 33);
+const TARGET = r("0.12.33", "0.12.25", 33, 5);
 
 describe("planUpdatePath", () => {
   it("applies directly at or above the target's direct floor", () => {
     const plan = planUpdatePath({
-      installed: { version: "0.12.25", releaseContract: 32 },
+      installed: { version: "0.12.25", releaseContract: 32, releaseRollConfig: 2 },
       target: TARGET,
       candidates: [r("0.12.28")],
       withdrawn: [],
@@ -32,7 +40,7 @@ describe("planUpdatePath", () => {
 
   it("picks the newest release that applies to the install, not one that does not", () => {
     const plan = planUpdatePath({
-      installed: { version: "0.12.22", releaseContract: 32 },
+      installed: { version: "0.12.22", releaseContract: 32, releaseRollConfig: 1 },
       target: TARGET,
       // Unsorted on purpose; 0.12.29 applies only over 0.12.25.
       candidates: [r("0.12.26"), r("0.12.29", "0.12.25", 33), r("0.12.28"), r("0.12.25")],
@@ -43,7 +51,7 @@ describe("planUpdatePath", () => {
 
   it("ignores pre-releases and releases outside the range", () => {
     const plan = planUpdatePath({
-      installed: { version: "0.12.22", releaseContract: 32 },
+      installed: { version: "0.12.22", releaseContract: 32, releaseRollConfig: 1 },
       target: TARGET,
       candidates: [r("0.12.30-rc.1"), r("0.12.21"), r("0.12.34"), r("0.12.27")],
       withdrawn: [],
@@ -53,9 +61,9 @@ describe("planUpdatePath", () => {
 
   it("a stone with the target's contract installs like the target", () => {
     const plan = planUpdatePath({
-      installed: { version: "0.12.22", releaseContract: 31 },
+      installed: { version: "0.12.22", releaseContract: 31, releaseRollConfig: 1 },
       target: TARGET,
-      candidates: [r("0.12.28", "0.10.0", 33)],
+      candidates: [r("0.12.28", "0.10.0", 33, 5)],
       withdrawn: [],
     });
     expect(plan).toEqual({
@@ -66,7 +74,7 @@ describe("planUpdatePath", () => {
 
   it("names the stone it cannot install, and why", () => {
     const plan = planUpdatePath({
-      installed: { version: "0.12.22", releaseContract: 31 },
+      installed: { version: "0.12.22", releaseContract: 31, releaseRollConfig: 1 },
       target: TARGET,
       candidates: [r("0.12.28", "0.10.0", 32)],
       withdrawn: [],
@@ -80,7 +88,7 @@ describe("planUpdatePath", () => {
 
   it("says which releases were withdrawn when that is why there is none", () => {
     const plan = planUpdatePath({
-      installed: { version: "0.12.22", releaseContract: 32 },
+      installed: { version: "0.12.22", releaseContract: 32, releaseRollConfig: 1 },
       target: TARGET,
       candidates: [r("0.12.28")],
       withdrawn: ["0.12.28"],
@@ -89,6 +97,87 @@ describe("planUpdatePath", () => {
     if (plan.ok) return;
     expect(plan.code).toBe("no-stepping-stone");
     expect(plan.reason).toContain("(v0.12.28 is)");
+  });
+});
+
+describe("planUpdatePath — roll configuration (#1993, B1 of the review)", () => {
+  it("keeps the configuration across a budget-only difference (#1854: 0.12.22 → 0.12.28)", () => {
+    const plan = planUpdatePath({
+      installed: { version: "0.12.22", releaseContract: 32, releaseRollConfig: 1 },
+      target: TARGET,
+      candidates: [r("0.12.28", "0.10.0", 32, 2)],
+      withdrawn: [],
+    });
+    expect(plan).toEqual({ ok: true, stones: [{ version: "0.12.28", roll: "keep-config" }] });
+  });
+
+  it("never keeps the configuration across another change, even with the same contract", () => {
+    const plan = planUpdatePath({
+      installed: { version: "0.12.22", releaseContract: 32, releaseRollConfig: 1 },
+      target: TARGET,
+      candidates: [r("0.12.28", "0.10.0", 32, 3)],
+      withdrawn: [],
+    });
+    expect(plan.ok ? "installed" : plan.code).toBe("stepping-stone-contract");
+  });
+
+  it("an unknown roll configuration on either side qualifies nothing", () => {
+    for (const [installed, stone] of [
+      [null, 2],
+      [1, null],
+    ] as const) {
+      const plan = planUpdatePath({
+        installed: { version: "0.12.22", releaseContract: 32, releaseRollConfig: installed },
+        target: TARGET,
+        candidates: [r("0.12.28", "0.10.0", 32, stone)],
+        withdrawn: [],
+      });
+      expect(plan.ok).toBe(false);
+    }
+  });
+
+  it("installs like the target only with the target's configuration, budget aside", () => {
+    const like = (stoneRc: number) =>
+      planUpdatePath({
+        installed: { version: "0.12.22", releaseContract: 31, releaseRollConfig: 1 },
+        target: r("0.12.33", "0.12.25", 33, 5),
+        candidates: [r("0.12.28", "0.10.0", 33, stoneRc)],
+        withdrawn: [],
+      }).ok;
+    expect(like(5)).toBe(true);
+    expect(like(4)).toBe(false); // step 5 counts as config
+  });
+});
+
+describe("roll configuration (roll-config.ts)", () => {
+  it("reads the signed number, else the legacy record of a stable release", () => {
+    expect(rollConfigVersionOf({ version: "0.12.40", rollConfigVersion: 7 })).toBe(7);
+    expect(rollConfigVersionOf({ version: "0.12.22" })).toBe(1);
+    expect(rollConfigVersionOf({ version: "0.12.25" })).toBe(1);
+    expect(rollConfigVersionOf({ version: "0.12.26" })).toBe(2);
+    expect(rollConfigVersionOf({ version: "0.12.28" })).toBe(2);
+    expect(rollConfigVersionOf({ version: "0.12.29" })).toBe(3);
+    expect(rollConfigVersionOf({ version: "0.12.32" })).toBe(4);
+    expect(rollConfigVersionOf({ version: "0.12.18" })).toBeNull();
+    expect(rollConfigVersionOf({ version: "0.12.26-rc.1" })).toBeNull();
+  });
+
+  it("tells a budget-only difference from any other", () => {
+    expect(rollConfigGap(2, 2)).toBe("same");
+    expect(rollConfigGap(1, 2)).toBe("budget");
+    expect(rollConfigGap(3, 4)).toBe("budget");
+    expect(rollConfigGap(2, 4)).toBe("config");
+    expect(rollConfigGap(4, 5)).toBe("config");
+    expect(rollConfigGap(2, 1)).toBe("config");
+    expect(rollConfigGap(null, 2)).toBe("unknown");
+    expect(rollConfigGap(4, ROLL_CONFIG_VERSION + 1)).toBe("unknown");
+  });
+
+  it("the table is complete and ordered", () => {
+    expect(ROLL_CONFIG_STEPS.map((s) => s.version)).toEqual(
+      Array.from({ length: ROLL_CONFIG_VERSION }, (_, i) => i + 1),
+    );
+    expect(LEGACY_ROLL_CONFIG.map((e) => e.version)).toEqual([1, 2, 3, 4]);
   });
 });
 

@@ -378,6 +378,7 @@ export const platformUpdatesRequestOp = defineOperation({
     }
     if (path?.data && "blocked" in path.data) return refuse(path.data.blocked);
     const via = path?.data && "via" in path.data ? path.data.via : [];
+    const hold = path?.data && "via" in path.data ? (path.data.holdForPlugins ?? []) : [];
     // A run that died (Cloud Run timeout, crash) never reports back; end it
     // here too, not only on the next job run, so it cannot block updates.
     await endStaleRuns(tx);
@@ -395,7 +396,11 @@ export const platformUpdatesRequestOp = defineOperation({
     `)) as unknown as { id: string }[];
     const requestId = inserted[0]?.id as string;
     const stones =
-      via.length > 0 ? ` It installs ${updatePathText(via, input.targetVersion)}.` : "";
+      via.length === 0
+        ? ""
+        : hold.length > 0
+          ? ` It installs ${via.map((v) => `v${v}`).join(", then ")}, then asks to approve the changes ${input.targetVersion} makes to shipped plugins (${hold.join(", ")}); Update installs ${input.targetVersion} after that.`
+          : ` It installs ${updatePathText(via, input.targetVersion)}.`;
     await appendEvent(
       tx,
       requestId,

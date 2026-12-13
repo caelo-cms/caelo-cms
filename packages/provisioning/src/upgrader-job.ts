@@ -90,15 +90,13 @@
  * `@caelo-cms/platform-updater` package (`caelo-ops upgrader`).
  */
 
-import {
-  type AutoUpdateBasis,
-  type PlatformUpdateEventLevel,
-  type PlatformUpdatePhase,
-  type PlatformUpdateTrigger,
-  type ReleaseVersionsResult,
-  releaseDirectFromVersion,
-  type StoredUpdatePolicy,
-  updatePathText,
+import type {
+  AutoUpdateBasis,
+  PlatformUpdateEventLevel,
+  PlatformUpdatePhase,
+  PlatformUpdateTrigger,
+  ReleaseVersionsResult,
+  StoredUpdatePolicy,
 } from "@caelo-cms/shared";
 import type { GcloudRunner, Sleep } from "./gcloud-retry.js";
 import type { InstallMetadata } from "./install-state.js";
@@ -146,6 +144,8 @@ import {
   assessHandover,
   assessUpgradePath,
   type PathDecision,
+  pathPlanText,
+  pluginHoldReason,
   type RefusalCode,
   updateStepText as stepText,
 } from "./upgrader-assess.js";
@@ -351,6 +351,8 @@ export async function runUpgraderJob(deps: UpgraderJobDeps): Promise<UpgraderRun
   const finish = async (end: UpdateEnd): Promise<UpgraderRunResult> => {
     r.phase("finish");
     if (end.status === "succeeded") r.success(`Caelo ${request.targetVersion} is installed.`);
+    // #1993 — stopped at a stepping stone on purpose: no error.
+    else if (end.codes.includes("plugin-approval")) r.warn(end.reason ?? end.status);
     else r.error(end.reason ?? end.status);
     await r.flush();
     unlock();
@@ -617,10 +619,7 @@ export async function runUpgraderJob(deps: UpgraderJobDeps): Promise<UpgraderRun
     const target = decision.manifest;
     if (steps.length > 1) {
       r.info(
-        `${meta.releaseVersion} → ${target.version}: v${target.version} installs only over v${releaseDirectFromVersion(target)} or newer, so this update installs ${updatePathText(
-          steps.slice(0, -1).map((s) => s.manifest.version),
-          target.version,
-        )}, one after the other. No cloud-setup change needed.`,
+        `${pathPlanText(meta.releaseVersion as string, target, steps, decision.hold)} No cloud-setup change needed.`,
       );
     } else {
       r.info(
@@ -654,8 +653,22 @@ export async function runUpgraderJob(deps: UpgraderJobDeps): Promise<UpgraderRun
     let locked = false;
     /** The stepping stone this run installed last, once one serves. */
     let onTheWay: string | null = null;
+    // Steps this run installs: the stones only, when it stops before the
+    // target for the Owner's approval of plugin changes.
+    const installing = decision.hold ? steps.length - 1 : steps.length;
     for (const [i, step] of steps.entries()) {
       const m = step.manifest;
+      if (step.roll === "target" && decision.hold) {
+        r.phase("assess");
+        r.info(
+          `Stopped before ${target.version}: approve its plugin changes (${decision.hold.plugins.join(", ")}) on Settings → Updates, then Update installs it.`,
+        );
+        return stopWith(
+          "refused",
+          ["plugin-approval"],
+          pluginHoldReason(decision.hold, target.version),
+        );
+      }
       // What already holds when this step stops: nothing changed, or the
       // stepping stone installed before it serves.
       const before = onTheWay
@@ -666,7 +679,7 @@ export async function runUpgraderJob(deps: UpgraderJobDeps): Promise<UpgraderRun
         : "";
       if (steps.length > 1) {
         r.phase("assess");
-        r.info(`Step ${i + 1} of ${steps.length}: ${stepText(step, target.version)}`);
+        r.info(`Step ${i + 1} of ${installing}: ${stepText(step, target.version)}`);
       }
       const resolved = manifestServiceImages(m);
       if (!resolved.ok)

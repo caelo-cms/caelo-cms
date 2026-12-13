@@ -58,11 +58,7 @@
  * the database (`caelo-ops converge-job`).
  */
 
-import {
-  type ReleaseVersionsResult,
-  releaseDirectFromVersion,
-  updatePathText,
-} from "@caelo-cms/shared";
+import type { ReleaseVersionsResult } from "@caelo-cms/shared";
 import type { ConvergeCheckpoint } from "./converge-checkpoint.js";
 import {
   CONVERGE_PREFLIGHT_VOICE,
@@ -96,6 +92,9 @@ import {
   assessUpgradePath,
   assessUpgradeRequest,
   type PathDecision,
+  type PluginApprovalHold,
+  pathPlanText,
+  pluginHoldReason,
   type RequestDecision,
   type UpdateStep,
   updateStepText,
@@ -282,6 +281,8 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
   const finish = async (end: UpdateEnd): Promise<UpgraderRunResult> => {
     r.phase("finish");
     if (end.status === "succeeded") r.success(`Caelo ${request.targetVersion} is installed.`);
+    // #1993 — stopped at a stepping stone on purpose: no error.
+    else if (end.codes.includes("plugin-approval")) r.warn(end.reason ?? end.status);
     else r.error(end.reason ?? end.status);
     await r.flush();
     unlock();
@@ -345,6 +346,15 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
           ? checkpoint.stepVersion
           : checkpoint.fromVersion
         : (meta.releaseVersion ?? null);
+    // A stone a killed run left half-installed: the way goes on with it,
+    // whose backup and rollback targets the checkpoint holds (#1993).
+    const resumeStone =
+      mine &&
+      checkpoint.state !== "succeeded" &&
+      checkpoint.stepVersion !== undefined &&
+      meta.releaseVersion !== checkpoint.stepVersion
+        ? checkpoint.stepVersion
+        : null;
     if (mine && checkpoint.state === "succeeded" && meta.releaseVersion === request.targetVersion) {
       r.info(`An earlier run already finished installing ${request.targetVersion}.`);
       return finish({ status: "succeeded", reason: null, codes: [], pauseAutoUpdates: false });
@@ -386,6 +396,7 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
             ...assessed,
             candidates: inputs.candidates,
             installedManifest: inputs.installedManifest,
+            resumeStone,
           })
         : {
             kind: "stop",
@@ -416,12 +427,7 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
     for (const w of decision.warnings) r.warn(w);
     const m = decision.manifest;
     if (!stage1 && decision.steps.length > 1) {
-      r.info(
-        `${fromVersion} → ${m.version}: v${m.version} installs only over v${releaseDirectFromVersion(m)} or newer, so this update installs ${updatePathText(
-          decision.steps.slice(0, -1).map((s) => s.manifest.version),
-          m.version,
-        )}, one after the other.`,
-      );
+      r.info(pathPlanText(fromVersion as string, m, decision.steps, decision.hold));
     }
 
     // #884 — decided to run: ask IAM for what the rest needs before the
@@ -463,6 +469,7 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
     return await convergeHere(
       m,
       decision.steps,
+      decision.hold,
       fromVersion ?? (meta.releaseVersion as string),
       checkpoint,
       meta,
@@ -502,6 +509,7 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
   async function convergeHere(
     m: ReleaseManifest,
     steps: readonly UpdateStep[],
+    hold: PluginApprovalHold | null,
     fromVersion: string,
     checkpoint: ConvergeCheckpoint | null,
     judged: InstallMetadata,
@@ -596,8 +604,21 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
     /** The stepping stone this run installed last. */
     let onTheWay: string | null = null;
     let from = fromVersion;
+    // Steps this run installs: the stones only, when it stops before the
+    // target for the Owner's approval of plugin changes.
+    const installing = hold ? steps.length - 1 : steps.length;
     for (const [i, step] of steps.entries()) {
       const isTarget = step.roll === "target";
+      if (isTarget && hold) {
+        // The stone's step is done; the target's never started. A new
+        // request for the target judges from the stone (install.json).
+        save({ state: "succeeded", phase: `stopped before ${m.version} for plugin approvals` });
+        r.phase("converge");
+        r.info(
+          `Stopped before ${m.version}: approve its plugin changes (${hold.plugins.join(", ")}) on Settings → Updates, then Update installs it.`,
+        );
+        return stopWith("refused", ["plugin-approval"], pluginHoldReason(hold, m.version));
+      }
       const resume = resumeFor(step.manifest.version);
       // Written before any change of this step: a run killed from here on
       // resumes it, with its backup and rollback targets once it has them.
@@ -605,7 +626,7 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
       save({});
       if (steps.length > 1) {
         r.phase("converge");
-        r.info(`Step ${i + 1} of ${steps.length}: ${updateStepText(step, m.version)}`);
+        r.info(`Step ${i + 1} of ${installing}: ${updateStepText(step, m.version)}`);
       }
       const outcome = isTarget
         ? await installTarget(m, resumeOf(resume), onCheckpoint)
@@ -844,6 +865,7 @@ function asPath(d: RequestDecision): PathDecision {
         manifest: d.manifest,
         steps: [{ manifest: d.manifest, roll: "target" }],
         warnings: d.warnings,
+        hold: null,
       };
 }
 

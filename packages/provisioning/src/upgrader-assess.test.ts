@@ -16,6 +16,7 @@ import {
   assessUpgradeRequest,
   type InstalledState,
   type PathAssessmentInput,
+  pluginApprovalHold,
 } from "./upgrader-assess.js";
 
 const D = (c: string) => `sha256:${c.repeat(64)}`;
@@ -557,7 +558,12 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
     ...range(25, 28),
     ...range(29, 32, { minFromVersion: "0.12.25", infraContractVersion: 33 }),
   ];
-  const TARGET = release("0.12.33", { directFromVersion: "0.12.25", infraContractVersion: 33 });
+  // A release from v0.12.33 on signs its roll configuration (#1993).
+  const TARGET = release("0.12.33", {
+    directFromVersion: "0.12.25",
+    infraContractVersion: 33,
+    rollConfigVersion: 5,
+  });
   const INSTALLED_22 = release("0.12.22");
 
   interface PathRow {
@@ -569,6 +575,7 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
     readonly route?: "app_roll" | "converge";
     readonly trigger?: "manual" | "auto";
     readonly policy?: Partial<StoredUpdatePolicy>;
+    readonly resumeStone?: string;
     /** "v@roll,v@roll" for a proceed, or `<status>/<code>`. */
     readonly expect: string;
     readonly reasonContains?: string;
@@ -635,13 +642,13 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
     },
     {
       name: "R needs a converge to the target's contract: the converge job installs it like the target",
-      candidates: [release("0.12.28", { infraContractVersion: 33 })],
+      candidates: [release("0.12.28", { infraContractVersion: 33, rollConfigVersion: 5 })],
       route: "converge",
       expect: "0.12.28@release-contract,0.12.33@target",
     },
     {
       name: "R needs a converge, upgrader route: the converge job's work, named by the target",
-      candidates: [release("0.12.28", { infraContractVersion: 33 })],
+      candidates: [release("0.12.28", { infraContractVersion: 33, rollConfigVersion: 5 })],
       route: "app_roll",
       expect: "needs_cloud_shell/infra-contract",
       reasonContains:
@@ -655,6 +662,36 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
       expect: "0.12.27@keep-config,0.12.33@target",
     },
     {
+      // B1 of the #1993 review: the infrastructure contract alone says
+      // nothing about what a roll applies.
+      name: "a stone whose roll configuration differs by more than the budget is not installed",
+      candidates: [release("0.12.28", { rollConfigVersion: 3 })],
+      route: "converge",
+      expect: "needs_cloud_shell/stepping-stone",
+      reasonContains: "roll configuration 3",
+    },
+    {
+      name: "the installed release's roll configuration is not known: no stone keeps its configuration",
+      installed: { version: "0.12.10", infraContractVersion: 32 },
+      installedManifest: release("0.12.10"),
+      route: "converge",
+      expect: "needs_cloud_shell/stepping-stone",
+    },
+    {
+      name: "resume: the stone a killed run was installing comes first, not the newest",
+      resumeStone: "0.12.27",
+      route: "converge",
+      expect: "0.12.27@keep-config,0.12.33@target",
+    },
+    {
+      name: "resume: a half-installed stone that no longer qualifies stops, never another stone",
+      resumeStone: "0.12.27",
+      target: { ...TARGET, withdrawn: [{ version: "0.12.27", reason: "broken" }] },
+      route: "converge",
+      expect: "needs_cloud_shell/stepping-stone",
+      reasonContains: "stopped half-way was installing v0.12.27",
+    },
+    {
       name: "the installed release's manifest is unknown: only the target's contract qualifies",
       installedManifest: null,
       route: "converge",
@@ -663,8 +700,11 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
     {
       name: "two stones when one is not enough",
       installed: { version: "0.10.5", infraContractVersion: 32 },
-      installedManifest: release("0.10.5"),
-      candidates: [release("0.11.0"), release("0.12.28", { minFromVersion: "0.11.0" })],
+      installedManifest: release("0.10.5", { rollConfigVersion: 1 }),
+      candidates: [
+        release("0.11.0", { rollConfigVersion: 1 }),
+        release("0.12.28", { minFromVersion: "0.11.0" }),
+      ],
       route: "converge",
       expect: "0.11.0@keep-config,0.12.28@keep-config,0.12.33@target",
     },
@@ -726,6 +766,7 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
       route: row.route ?? "app_roll",
       candidates: row.candidates ?? RELEASES,
       installedManifest: row.installedManifest === undefined ? INSTALLED_22 : row.installedManifest,
+      ...(row.resumeStone ? { resumeStone: row.resumeStone } : {}),
     };
     return assessUpgradePath(input);
   };
@@ -772,5 +813,87 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
       expect: "",
     });
     expect(d.kind === "stop" ? d.manifest?.version : null).toBe("0.12.33");
+  });
+});
+
+describe("pluginApprovalHold — stop at the stone for plugin approvals (#1993)", () => {
+  const D2 = (c: string) => c.repeat(64);
+  const plugin = (slug: string, digest: string) => ({
+    slug,
+    version: "1.0.0",
+    manifestDigest: D2(digest),
+    manifest: { slug },
+  });
+  const m = (version: string, plugins?: ReturnType<typeof plugin>[]): ReleaseManifest => ({
+    ...MANIFEST,
+    version,
+    ...(plugins ? { plugins } : {}),
+  });
+
+  it("names every shipped plugin whose manifest the target changes", () => {
+    expect(
+      pluginApprovalHold(
+        m("0.12.28", [plugin("forms", "a"), plugin("search", "b"), plugin("comments", "c")]),
+        m("0.12.33", [plugin("forms", "d"), plugin("search", "b"), plugin("comments", "e")]),
+      ),
+    ).toEqual({ stone: "0.12.28", plugins: ["comments", "forms"] });
+  });
+
+  it("runs straight through when the target changes no plugin manifest", () => {
+    expect(
+      pluginApprovalHold(
+        m("0.12.28", [plugin("forms", "a")]),
+        m("0.12.33", [plugin("forms", "a")]),
+      ),
+    ).toBeNull();
+  });
+
+  it("a plugin the target adds is not active anywhere yet: no stop", () => {
+    expect(
+      pluginApprovalHold(
+        m("0.12.28", [plugin("forms", "a")]),
+        m("0.12.33", [plugin("forms", "a"), plugin("new", "f")]),
+      ),
+    ).toBeNull();
+  });
+
+  it("a stone from before approvals ahead (#1894) could not show them: no stop", () => {
+    expect(pluginApprovalHold(m("0.12.24"), m("0.12.33", [plugin("forms", "d")]))).toBeNull();
+  });
+
+  it("assessUpgradePath carries the hold after the stones, never on a direct update", () => {
+    const stone = {
+      ...MANIFEST,
+      version: "0.12.28",
+      digests: { ...MANIFEST.digests, "mcp-auth-proxy": D("e") },
+      minFromVersion: "0.10.0",
+      infraContractVersion: 32,
+      plugins: [plugin("forms", "a")],
+    };
+    const target = {
+      ...stone,
+      version: "0.12.33",
+      directFromVersion: "0.12.25",
+      infraContractVersion: 33,
+      rollConfigVersion: 5,
+      plugins: [plugin("forms", "d")],
+    };
+    const input = (installed: string) => ({
+      request: { targetVersion: "0.12.33", trigger: "manual" as const },
+      manifest: { ok: true as const, manifest: target },
+      installed: { version: installed, infraContractVersion: 32 },
+      policy: POLICY,
+      now: NOW,
+      route: "converge" as const,
+      candidates: [stone],
+      installedManifest: { ...stone, version: installed, plugins: undefined },
+    });
+    const hop = assessUpgradePath(input("0.12.22"));
+    expect(hop.kind === "proceed" ? hop.hold : "stopped").toEqual({
+      stone: "0.12.28",
+      plugins: ["forms"],
+    });
+    const direct = assessUpgradePath(input("0.12.28"));
+    expect(direct.kind === "proceed" ? direct.hold : "stopped").toBeNull();
   });
 });

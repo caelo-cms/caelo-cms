@@ -199,8 +199,10 @@ describe("applyAgentUpdate — below the release's direct floor (#1993)", () => 
         return { ok: true, status: "upgraded", version: "0.12.33" };
       },
       {
-        belowDirectFloor: async () =>
-          steppingStoneRefusal("0.12.33", "0.12.25", "0.12.22", "0.12.28"),
+        belowDirectFloor: async () => ({
+          status: "refused",
+          reason: steppingStoneRefusal("0.12.33", "0.12.25", "0.12.22", "0.12.28"),
+        }),
       },
     );
     expect(await applyAgentUpdate(deps)).toEqual({ exitCode: 1 });
@@ -211,6 +213,22 @@ describe("applyAgentUpdate — below the release's direct floor (#1993)", () => 
     expect(ends[0]?.reason).toContain(
       "`bunx @caelo-cms/provisioning@0.12.28 upgrade --version 0.12.28`",
     );
+  });
+
+  it("a registry it cannot read is a failure to retry, never 'no stone exists' (C2)", async () => {
+    const { deps, ends } = setup(
+      async () => ({ ok: true, status: "upgraded", version: "0.12.33" }),
+      {
+        belowDirectFloor: async () => ({
+          status: "failed",
+          reason:
+            "Nothing was changed: the list of Caelo releases could not be read (HTTP 503). Try again later.",
+        }),
+      },
+    );
+    expect(await applyAgentUpdate(deps)).toEqual({ exitCode: 1 });
+    expect(ends[0]).toMatchObject({ status: "failed", codes: ["registry"] });
+    expect(ends[0]?.reason).not.toContain("No release between");
   });
 
   it("without a stone, says so instead of naming a step that does not exist", () => {

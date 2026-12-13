@@ -284,7 +284,10 @@ export interface UpdatePageInput {
      * installs first (`via`), or why there is none (`blocked`); null (or
      * absent) = not known.
      */
-    readonly updatePath?: { readonly via: readonly string[] } | { readonly blocked: string } | null;
+    readonly updatePath?:
+      | { readonly via: readonly string[]; readonly holdForPlugins?: readonly string[] }
+      | { readonly blocked: string }
+      | null;
   };
   /** The most recent update request, or null. */
   readonly request: {
@@ -467,6 +470,21 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
       action: { kind: "logs", url: input.deadRunLogsUrl },
     };
   }
+  // #1993 — the update stopped at a stepping stone on purpose: the newest
+  // release changes shipped plugins the Owner approves here first.
+  if (
+    latest !== null &&
+    attempt?.status === "refused" &&
+    attempt.refusalCodes.includes("plugin-approval")
+  ) {
+    return {
+      kind: "update_available",
+      badge: { label: "Approve plugin changes", tone: "warning" },
+      sentence: `v${installed} is installed. Approve the plugin changes below, then Update installs v${latest}.`,
+      detail: attempt.statusReason,
+      action: installAction(input, latest, `Install v${latest}…`),
+    };
+  }
   if (latest !== null && (attempt?.status === "failed" || attempt?.status === "refused")) {
     const nothing = stoppedBeforeChange(input.events);
     return {
@@ -504,11 +522,15 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
       action: { kind: "none" },
     };
   }
-  // "It installs v0.12.28 first, then v0.12.32, one after the other." — one click.
+  // "It installs v0.12.28 first, then v0.12.32, one after the other." — one
+  // click; or, when the newest release changes shipped plugins, it stops at
+  // the stone so the Owner approves them there first (#1993).
   const pathLine =
-    path !== null && "via" in path && path.via.length > 0 && latest !== null
-      ? `This site runs a release too old to take v${latest} directly, so the update installs ${updatePathText(path.via, latest)}, one after the other: one click, one password.`
-      : null;
+    path === null || !("via" in path) || path.via.length === 0 || latest === null
+      ? null
+      : (path.holdForPlugins?.length ?? 0) > 0
+        ? `This site runs a release too old to take v${latest} directly. Install update installs ${path.via.map((v) => `v${v}`).join(", then ")}, then asks you to approve the changes v${latest} makes to shipped plugins (${(path.holdForPlugins ?? []).join(", ")}); after that, Update installs v${latest}.`
+        : `This site runs a release too old to take v${latest} directly, so the update installs ${updatePathText(path.via, latest)}, one after the other: one click, one password.`;
 
   // 5. Only the Owner's own account can do it: Cloud Shell (or, self-hosted,
   //    the server). Never next to an Install button for the same release.

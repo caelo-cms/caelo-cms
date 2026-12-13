@@ -16,13 +16,21 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
 import { INFRA_CONTRACT_VERSION } from "../packages/provisioning/src/infra-contract.ts";
-import { isInfraContractPath } from "../packages/provisioning/src/release-contract.ts";
+import {
+  isInfraContractPath,
+  isRollConfigPath,
+} from "../packages/provisioning/src/release-contract.ts";
 import { compareSemver } from "../packages/provisioning/src/release-manifest.ts";
 import {
   OWNER_ACTION_MAX_CHARS,
   type ReleasePlugin,
   type ReleaseWithdrawal,
 } from "../packages/shared/src/release-manifest.ts";
+import {
+  LEGACY_ROLL_CONFIG,
+  ROLL_CONFIG_STEPS,
+  ROLL_CONFIG_VERSION,
+} from "../packages/shared/src/roll-config.ts";
 import {
   formatFindings,
   lintMigrationsSince,
@@ -456,6 +464,79 @@ export function checkInfraContract(opts: {
   };
 }
 
+/** Where ROLL_CONFIG_VERSION lives (#1993). */
+export const ROLL_CONFIG_FILE = "packages/shared/src/roll-config.ts";
+
+/**
+ * `ROLL_CONFIG_VERSION` at tag `ref` (#1993). A tag from before the
+ * constant has its number in the legacy record (roll-config.ts
+ * `LEGACY_ROLL_CONFIG`); null when neither knows it.
+ */
+export function rollConfigVersionAt(ref: string, repoRoot: string): number | null {
+  const show = git(["show", `${ref}:${ROLL_CONFIG_FILE}`], repoRoot);
+  if (show.ok) {
+    const m = /export const ROLL_CONFIG_VERSION = (\d+);/.exec(show.out);
+    return m ? Number(m[1]) : null;
+  }
+  const version = ref.replace(/^v/, "");
+  let found: number | null = null;
+  for (const entry of LEGACY_ROLL_CONFIG) {
+    if (compareSemver(version, entry.since) >= 0) found = entry.version;
+  }
+  return found;
+}
+
+/**
+ * The roll-configuration rule (#1993): when a file that decides what an
+ * app-roll applies to the services changed since the previous release,
+ * ROLL_CONFIG_VERSION must have gone up, with its step in
+ * ROLL_CONFIG_STEPS. Unlike the infra contract, no acknowledgement skips
+ * it: a raise only makes fewer stepping stones qualify, a missing one lets
+ * the update jobs run a stone on a configuration it was never built for.
+ *
+ * @param previous - the number at the previous tag (null = not known).
+ */
+export function checkRollConfig(opts: {
+  changedPaths: readonly string[];
+  previous: number | null;
+  current: number;
+  steps: readonly { readonly version: number }[];
+}): { readonly ok: boolean; readonly changedPaths: readonly string[]; readonly message: string } {
+  const changedPaths = opts.changedPaths.filter(isRollConfigPath);
+  const last = opts.steps[opts.steps.length - 1]?.version;
+  if (last !== opts.current) {
+    return {
+      ok: false,
+      changedPaths,
+      message: `ROLL_CONFIG_VERSION is ${opts.current}, but the last step in ROLL_CONFIG_STEPS is ${last ?? "missing"} (packages/shared/src/roll-config.ts): add the step that says what changed.`,
+    };
+  }
+  if (opts.previous !== null && opts.current < opts.previous) {
+    return {
+      ok: false,
+      changedPaths,
+      message: `ROLL_CONFIG_VERSION went down (${opts.previous} → ${opts.current}); it only ever increases.`,
+    };
+  }
+  if (changedPaths.length === 0) {
+    return { ok: true, changedPaths, message: "no roll-configuration files changed" };
+  }
+  if (opts.previous !== null && opts.current > opts.previous) {
+    return {
+      ok: true,
+      changedPaths,
+      message: `roll configuration raised ${opts.previous} → ${opts.current}`,
+    };
+  }
+  return {
+    ok: false,
+    changedPaths,
+    message:
+      `files that decide what an app-roll applies to the services changed since the previous release without a ROLL_CONFIG_VERSION raise:\n  ${changedPaths.join("\n  ")}\n` +
+      "Raise ROLL_CONFIG_VERSION in packages/shared/src/roll-config.ts and add its step to ROLL_CONFIG_STEPS: `budget` when only the connection budget changed (pool env, maximum instances, the budget's labels), `config` for anything else, a refactor included. When in doubt, `config`: it only makes fewer stepping stones qualify. No acknowledgement skips this rule.",
+  };
+}
+
 /** Repo-relative paths changed between `ref` and HEAD. */
 export function changedPathsSince(ref: string, repoRoot: string): string[] {
   const diff = git(["diff", "--name-only", `${ref}..HEAD`], repoRoot);
@@ -516,6 +597,14 @@ export async function runReleaseChecks(
       })
     : { ok: true, changedPaths: [], message: "no previous stable tag" };
   if (!infra.ok) errors.push(infra.message);
+  // #1993 — what a roll applies is versioned too: stepping stones depend on it.
+  const roll = checkRollConfig({
+    changedPaths: previousTag ? changedPathsSince(previousTag, opts.repoRoot) : [],
+    previous: previousTag ? rollConfigVersionAt(previousTag, opts.repoRoot) : null,
+    current: ROLL_CONFIG_VERSION,
+    steps: ROLL_CONFIG_STEPS,
+  });
+  if (!roll.ok) errors.push(roll.message);
   const infraBumped =
     previousTag !== null &&
     (infraContractVersionAt(previousTag, opts.repoRoot) ?? INFRA_CONTRACT_VERSION) <

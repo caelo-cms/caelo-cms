@@ -32,7 +32,13 @@
  * approval of a shipped plugin's new manifest before the install (#1894,
  * PR #1901). Parts B + C move every shipped plugin to manifest format 2,
  * so an install from an older release would stop every plugin whose
- * manifest changed on the live site after the update.
+ * manifest changed on the live site after the update. It protects that
+ * approval, not migrations: the contract migrations of v0.12.29 need no
+ * earlier run, and there is none between v0.12.22 and v0.12.28. So an
+ * update from below it installs the stone and stops there while the target
+ * changes shipped plugins (upgrader-assess.ts `pluginApprovalHold`): the
+ * stone's admin shows the changes for approval, and one more Update
+ * installs the target with every plugin running.
  */
 export const RELEASE_DIRECT_FROM_VERSION = "0.12.25";
 
@@ -44,7 +50,11 @@ export const RELEASE_DIRECT_FROM_VERSION = "0.12.25";
  * releases that predate stepping stones and read it as "install directly
  * from here". Stage 1 only hands over to this release's own job, which
  * then installs the stepping stone, so the number has to stay at or below
- * every install the stepping-stone path reaches. Raising it towards
+ * every install the stepping-stone path reaches. The one older reader
+ * that installs with its own code, the one-stage upgrader job of
+ * v0.10.x–v0.11.x, cannot get there: an install whose upgrader job still
+ * runs such an image was last converged at contract 22 or lower, and it
+ * refuses every release that needs more ("changes the cloud setup"). Raising it towards
  * {@link RELEASE_DIRECT_FROM_VERSION} brings back the dead end of v0.12.29:
  * an older install's stage 1 refuses ("install v0.12.25 first") before
  * this release's code runs, and the Owner has no Update button for that
@@ -101,4 +111,33 @@ export const INFRA_CONTRACT_PATHS: readonly string[] = [
 export function isInfraContractPath(path: string): boolean {
   if (/\.test\.ts$/.test(path) || /(^|\/)README\.md$/.test(path)) return false;
   return INFRA_CONTRACT_PATHS.some((p) => (p.endsWith("/") ? path.startsWith(p) : path === p));
+}
+
+/**
+ * #1993 — repo-relative paths whose changes can alter what an app-roll
+ * applies to the services besides their images: the env contract and its
+ * planning, secret files, volumes, resources, and the connection budget.
+ * A change to any of them (tests excluded) must raise `ROLL_CONFIG_VERSION`
+ * (@caelo-cms/shared roll-config.ts) with a step saying what kind of change
+ * it is; the release checks refuse the cut otherwise, and no
+ * acknowledgement skips it. The update jobs judge stepping stones by that
+ * number (update-path.ts). Raising it for a refactor costs nothing but a
+ * stone that no longer qualifies; missing a raise lets a stone run on a
+ * configuration it was never built for.
+ */
+export const ROLL_CONFIG_PATHS: readonly string[] = [
+  "packages/provisioning/src/upgrade/app-roll.ts",
+  "packages/provisioning/src/upgrade/admin-image-jobs.ts",
+  "packages/provisioning/src/pool-budget-stack.ts",
+  "packages/provisioning/src/stack-contract.ts",
+  "packages/provisioning/src/stack-converge.ts",
+  "packages/shared/src/pool-budget.ts",
+  "packages/shared/src/pool-budget-fit.ts",
+  "packages/shared/src/pool-budget-memory.ts",
+];
+
+/** Whether a changed repo-relative path can alter what a roll applies (see {@link ROLL_CONFIG_PATHS}). */
+export function isRollConfigPath(path: string): boolean {
+  if (/\.test\.ts$/.test(path)) return false;
+  return ROLL_CONFIG_PATHS.includes(path);
 }

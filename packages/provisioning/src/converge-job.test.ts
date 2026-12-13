@@ -836,7 +836,11 @@ describe("runConvergeJob — stepping stones (#1993)", () => {
       ...over,
     },
   });
-  const TARGET = release("0.12.33", { directFromVersion: "0.12.25", infraContractVersion: 33 });
+  const TARGET = release("0.12.33", {
+    directFromVersion: "0.12.25",
+    infraContractVersion: 33,
+    rollConfigVersion: 5,
+  });
   const MANIFESTS: Record<string, ReleaseManifestResult> = {
     "0.12.22": release("0.12.22"),
     "0.12.28": release("0.12.28", {
@@ -888,7 +892,7 @@ describe("runConvergeJob — stepping stones (#1993)", () => {
     const h = hop({
       manifests: {
         ...MANIFESTS,
-        "0.12.28": release("0.12.28", { infraContractVersion: 33 }),
+        "0.12.28": release("0.12.28", { infraContractVersion: 33, rollConfigVersion: 5 }),
       },
     });
     const r = await runConvergeJob(h.deps);
@@ -967,6 +971,62 @@ describe("runConvergeJob — stepping stones (#1993)", () => {
       "upgrade 0.12.33",
     ]);
     expect(h.upgrades[0]?.resume).toEqual({ backup: BACKUP, priorRevisions: PRIOR });
+  });
+
+  it("resume: a killed run's half-installed stone goes on, even when a newer one appeared", async () => {
+    const h = hop({
+      manifests: { ...MANIFESTS, "0.12.27": release("0.12.27") },
+      releases: ["0.12.22", "0.12.27", "0.12.28", "0.12.29", "0.12.33"],
+      checkpoint: checkpointOf({
+        targetVersion: "0.12.33",
+        stepVersion: "0.12.27",
+        fromVersion: "0.12.22",
+      }),
+      executions: { "caelo-production-converge-run0": "failed" },
+    });
+    const r = await runConvergeJob(h.deps);
+    expect(r.status).toBe("succeeded");
+    expect(h.calls).toContain("roll keeping configuration 0.12.27");
+    expect(h.calls).not.toContain("roll keeping configuration 0.12.28");
+    expect(h.upgrades[0]?.resume).toEqual({ backup: BACKUP, priorRevisions: PRIOR });
+  });
+
+  it("stops after the stone when the target changes shipped plugins: done to the stone, not failed", async () => {
+    const plugin = (digest: string) => ({
+      slug: "forms",
+      version: "2.0.0",
+      manifestDigest: digest.repeat(64),
+      manifest: { slug: "forms" },
+    });
+    const withPlugins = (r: ReleaseManifestResult, digest: string): ReleaseManifestResult =>
+      r.ok ? { ok: true, manifest: { ...r.manifest, plugins: [plugin(digest)] } } : r;
+    const h = hop({
+      manifest: withPlugins(TARGET, "b"),
+      manifests: {
+        ...MANIFESTS,
+        "0.12.28": withPlugins(MANIFESTS["0.12.28"] as ReleaseManifestResult, "a"),
+      },
+    });
+    const r = await runConvergeJob(h.deps);
+    expect(r.status).toBe("refused");
+    expect(h.calls).toContain("roll keeping configuration 0.12.28");
+    expect(h.calls).not.toContain("upgrade 0.12.33");
+    const end = h.q.ends.at(-1);
+    expect(end?.codes).toEqual(["plugin-approval"]);
+    expect(end?.pauseAutoUpdates).toBe(false);
+    expect(end?.reason).toContain("Caelo 0.12.28 is installed and serves");
+    expect(end?.reason).toContain(
+      "Approve the plugin changes on Settings → Updates, then Update installs 0.12.33",
+    );
+    // The stone's step is done; the next request for 0.12.33 judges from it.
+    expect(h.checkpoints.at(-1)).toMatchObject({ state: "succeeded", stepVersion: "0.12.28" });
+    const messages = h.q.events.map((e) => e.message);
+    expect(messages).toContainEqual(
+      expect.stringContaining(
+        "then asks you to approve the changes v0.12.33 makes to shipped plugins (forms)",
+      ),
+    );
+    expect(h.q.events.filter((e) => e.level === "error")).toEqual([]);
   });
 
   it("stage 1 of an older installer hands over below the direct floor: the target decides", async () => {

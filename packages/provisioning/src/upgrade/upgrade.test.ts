@@ -2568,7 +2568,7 @@ describe("rollStoneKeepingConfiguration (#1993)", () => {
     };
   };
 
-  it("rolls only the images: no env, secret, volume, resource or IAM change", async () => {
+  it("rolls the images with the connection budget: no other env, secret, volume, resource or IAM change", async () => {
     const events: string[] = [];
     const { run, calls } = fakeInstall(events);
     const d = deps(events, run);
@@ -2576,7 +2576,21 @@ describe("rollStoneKeepingConfiguration (#1993)", () => {
     expect(r).toEqual({ ok: true });
     const rolls = calls.filter((c) => c.startsWith("run services update "));
     expect(rolls).toHaveLength(4);
-    for (const roll of rolls) expect(roll).toMatch(/ --service-account=\S+ --quiet$/);
+    for (const roll of rolls) {
+      expect(roll).not.toMatch(
+        /--memory|--cpu|--timeout|--update-secrets|--remove-secrets|--remove-env-vars|--set-env-vars|--add-volume|--remove-volume|--vpc|--network|--cpu-throttling/,
+      );
+      for (const env of roll.match(/--update-env-vars=(\S+)/g) ?? []) {
+        expect(env).toMatch(
+          /^--update-env-vars=CAELO_DB_(PUBLIC_)?POOL_MAX=\d+(,CAELO_DB_(PUBLIC_)?POOL_MAX=\d+)*$/,
+        );
+      }
+    }
+    // The budget of the database server as it runs (#1854): the admin's pools
+    // and maximum instances, which a release's own roll sets since v0.12.26.
+    const admin = rolls.find((c) => c.includes(ADMIN)) ?? "";
+    expect(admin).toMatch(/--update-env-vars=CAELO_DB_POOL_MAX=\d+,CAELO_DB_PUBLIC_POOL_MAX=\d+/);
+    expect(admin).toMatch(/--max-instances=\d+/);
     expect(calls.filter((c) => CONVERGE_WRITE.test(c))).toEqual([]);
     // Verified first, then the backup, then its own migrations.
     expect(indexOf(events, /^verify /)).toBeLessThan(indexOf(events, /sql backups create/));
@@ -2635,5 +2649,29 @@ describe("rollStoneKeepingConfiguration (#1993)", () => {
     });
     expect(calls.some((c) => /update-traffic \S+ .*--to-revisions/.test(c))).toBe(true);
     expect(d.recorded).toEqual([]);
+  });
+});
+
+describe("rollStoneKeepingConfiguration pre-flights (#1993 review)", () => {
+  it("refuses with nothing changed when the database server cannot be budgeted", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events, [
+      [/^sql instances describe /, ok(sqlInstanceJson("db-f1-micro", { max_connections: "6" }))],
+    ]);
+    const r = await rollStoneKeepingConfiguration(
+      INSTALL,
+      { version: "0.12.28", images: IMAGES, migrationsContract: false },
+      {
+        run,
+        sleep: noSleep,
+        reporter: recordingReporter().reporter,
+        verifyImages: async () => true,
+        migrate: async () => ({ ok: true }),
+        healthProbe: async () => ({ ok: true, probe: fakeHealth(events) }),
+        recordDigests: async () => {},
+      },
+    );
+    expect(r).toEqual({ ok: false, rolledBack: false });
+    expect(calls.filter((c) => ANY_WRITE.test(c))).toEqual([]);
   });
 });
