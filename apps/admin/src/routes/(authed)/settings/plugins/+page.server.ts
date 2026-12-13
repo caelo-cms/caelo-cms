@@ -53,7 +53,14 @@ interface PluginRow {
     problem: PluginErrorSummary | null;
     recentErrors: PluginErrorSummary[];
     consumerBackoff: { consecutiveFailures: number; nextRetryAt: string; lastError: string } | null;
-    consumerRebuild?: { resumable: boolean; since: string } | null;
+    /** #1998 — with its draft-feed pass's progress and expected end. */
+    consumerRebuild?: {
+      resumable: boolean;
+      since: string;
+      done?: number;
+      total?: number;
+      expectedEndAt?: string | null;
+    } | null;
     unscheduledWorkers: { workerName: string; cron: string; reason: string }[];
     callCost: {
       since: string | null;
