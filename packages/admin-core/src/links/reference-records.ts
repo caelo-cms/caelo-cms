@@ -110,7 +110,7 @@ function digestOf(value: unknown): string {
  * this is the computed value.
  */
 export const REFERENCE_CHECK_CODE =
-  "46193333ab7357674055771dc9a9679c1f60ec87ce1d97c94bc7cd7ef7ce5d52";
+  "b868bf78006c023d0e3bfdd786f73ba5aeb8f2c1640e349248e1a77f7284cb0b";
 
 /**
  * What wrote a check's records: Caelo's release, the check's code and the
@@ -686,9 +686,9 @@ async function reachOf(
     let after = "00000000-0000-0000-0000-000000000000";
     for (;;) {
       const rows = (await tx.execute(sql`
-        SELECT page_id::text AS page_id, target_face FROM stage_reference_pages
-        WHERE target_id = ${targetId}::uuid AND page_id > ${after}::uuid
-        ORDER BY page_id LIMIT 5000
+        SELECT r.page_id::text AS page_id, r.target_face FROM stage_reference_pages r
+        WHERE r.target_id = ${targetId}::uuid AND r.page_id > ${after}::uuid
+        ORDER BY r.page_id LIMIT 5000
       `)) as unknown as { page_id: string; target_face: TargetFace }[];
       for (const r of rows) if (!recorded.has(r.page_id)) faceChanged(r.page_id, r.target_face);
       if (rows.length < 5000) break;

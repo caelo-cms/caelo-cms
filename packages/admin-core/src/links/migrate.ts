@@ -62,6 +62,7 @@ import {
   type PartOutcome,
 } from "./migrate-convert.js";
 import {
+  INSTANCE_CHUNK,
   loadAllModuleFields,
   loadBranchStates,
   loadMainInstances,
@@ -70,6 +71,7 @@ import {
   loadPendingBranches,
   loadPluginRowTasks,
   lockBranchEntities,
+  type MainInstanceRow,
   type ModuleSchemaRow,
 } from "./migrate-load.js";
 
@@ -279,6 +281,29 @@ export async function migrateLinksToReferences(
   };
 }
 
+/**
+ * The rows of one read, with those an applying run writes read again under
+ * its lock (`migrate-load.ts` LoadOptions): `changes` picks them from the
+ * unlocked read, the locked read replaces them, so what is converted and
+ * written is what the lock holds. A row gone in between is left out.
+ */
+async function lockedForWrite<R extends { readonly id: string }>(
+  rows: readonly R[],
+  changes: (row: R) => boolean,
+  apply: boolean,
+  lock: (ids: string[]) => Promise<R[]>,
+): Promise<R[]> {
+  const ids = apply ? rows.filter(changes).map((r) => r.id) : [];
+  if (ids.length === 0) return [...rows];
+  const locked = new Map((await lock(ids)).map((r) => [r.id, r] as const));
+  const written = new Set(ids);
+  return rows.flatMap((r) => {
+    if (!written.has(r.id)) return [r];
+    const held = locked.get(r.id);
+    return held ? [held] : [];
+  });
+}
+
 async function migrateMainModules(
   tx: TransactionRunner,
   scope: LinkMigrationScope,
@@ -286,7 +311,14 @@ async function migrateMainModules(
   c: Collector,
   batch: ScopeBatch,
 ): Promise<void> {
-  for (const m of await loadMainModules(tx, { lock: scope.apply })) {
+  const modules = await lockedForWrite(
+    await loadMainModules(tx),
+    (m) =>
+      convertModuleHtml(m.html, cx).changed || convertFieldDefaults(m.fields, cx, m.html).changed,
+    scope.apply,
+    (ids) => loadMainModules(tx, { ids, lock: true }),
+  );
+  for (const m of modules) {
     const html = convertModuleHtml(m.html, cx);
     const fields = convertFieldDefaults(m.fields, cx, m.html);
     const entity = {
@@ -338,28 +370,63 @@ async function migrateMainInstances(
   batch: ScopeBatch,
   moduleFields: Map<string, ModuleSchemaRow>,
 ): Promise<void> {
-  for (const ci of await loadMainInstances(tx, { lock: scope.apply })) {
+  const convert = (ci: MainInstanceRow) => {
     const mod = moduleFields.get(ci.moduleId);
-    const out = convertContentValues(declaredFields(mod?.fields), ci.values, cx, mod?.html);
-    const label = `content "${ci.label ?? mod?.name ?? ci.id}"${mod && ci.label ? ` (${mod.name})` : ""}`;
-    c.record(out, "content_values", {
-      entityKind: "contentInstance",
-      entityId: ci.id,
-      branchId: null,
-      label,
-    });
-    if (!out.changed) continue;
-    c.entitiesChanged += 1;
-    c.changes.push({
-      entityKind: "contentInstance",
-      entityId: ci.id,
-      branchId: null,
-      before: { values: ci.values },
-      after: { values: out.next },
-    });
-    if (!scope.apply) continue;
-    batch.addEntity(null, await writeMainInstance(tx, ci.id, out.next));
+    return convertContentValues(declaredFields(mod?.fields), ci.values, cx, mod?.html);
+  };
+  // A chunk at a time: the instances a run does not change never sit in
+  // memory at once (the ones it changes stay, as the run's before and
+  // after for its report and revert).
+  for (let after: string | null = null; ; ) {
+    const read = await loadMainInstances(tx, after);
+    if (read.length === 0) break;
+    after = read[read.length - 1]?.id ?? null;
+    // Each row is converted once; a row read again under the lock (a new
+    // object) is converted from what the lock holds.
+    const converted = new Map(read.map((ci) => [ci, convert(ci)] as const));
+    const chunk = await lockedForWrite(
+      read,
+      (ci) => converted.get(ci)?.changed === true,
+      scope.apply,
+      (ids) => loadMainInstances(tx, null, { ids, lock: true }),
+    );
+    for (const ci of chunk) {
+      const out = converted.get(ci) ?? convert(ci);
+      await migrateMainInstance(tx, scope, c, batch, moduleFields, ci, out);
+    }
+    if (read.length < INSTANCE_CHUNK) break;
   }
+}
+
+/** One main-line instance: record what converting it found, write it when it changed. */
+async function migrateMainInstance(
+  tx: TransactionRunner,
+  scope: LinkMigrationScope,
+  c: Collector,
+  batch: ScopeBatch,
+  moduleFields: Map<string, ModuleSchemaRow>,
+  ci: MainInstanceRow,
+  out: ReturnType<typeof convertContentValues>,
+): Promise<void> {
+  const mod = moduleFields.get(ci.moduleId);
+  const label = `content "${ci.label ?? mod?.name ?? ci.id}"${mod && ci.label ? ` (${mod.name})` : ""}`;
+  c.record(out, "content_values", {
+    entityKind: "contentInstance",
+    entityId: ci.id,
+    branchId: null,
+    label,
+  });
+  if (!out.changed) return;
+  c.entitiesChanged += 1;
+  c.changes.push({
+    entityKind: "contentInstance",
+    entityId: ci.id,
+    branchId: null,
+    before: { values: ci.values },
+    after: { values: out.next },
+  });
+  if (!scope.apply) return;
+  batch.addEntity(null, await writeMainInstance(tx, ci.id, out.next));
 }
 
 /** Write a main-line instance's values (a real write: version bumps). */
@@ -390,7 +457,13 @@ async function migrateMainLayouts(
   c: Collector,
   batch: ScopeBatch,
 ): Promise<void> {
-  for (const l of await loadMainLayouts(tx, { lock: scope.apply })) {
+  const layouts = await lockedForWrite(
+    await loadMainLayouts(tx),
+    (l) => convertModuleHtml(l.html, cx).changed,
+    scope.apply,
+    (ids) => loadMainLayouts(tx, { ids, lock: true }),
+  );
+  for (const l of layouts) {
     const out = convertModuleHtml(l.html, cx);
     c.record(out, "layout_html", {
       entityKind: "layout",
