@@ -11,7 +11,14 @@
 
 import type { DatabaseAdapter, ListenHandle, OperationRegistry } from "@caelo-cms/query-api";
 import { JOURNAL_CHANNEL } from "@caelo-cms/shared";
-import type { DrainLimits, DrainReport } from "./change-consumers.js";
+import {
+  type DrainLimits,
+  type DrainReport,
+  ordinaryPassBudget,
+  PASS_SLICE_MS,
+  PASS_TICK_SLICE_MS,
+  type PassBudget,
+} from "./change-consumers.js";
 import { drainDraftFeed } from "./content-feed/draft.js";
 import { type LoadedPlugin, loadedPlugins } from "./dispatch.js";
 import { setConsumerBackoff } from "./plugin-runtime-stats.js";
@@ -47,8 +54,17 @@ export async function drainChangeConsumers(
   only?: string,
   limits: DrainLimits = {},
   waiting?: (plugin: LoadedPlugin) => boolean,
+  pass?: PassBudget,
 ): Promise<DrainReport[]> {
-  return drainDraftFeed(infra, limits, only, waiting);
+  return drainDraftFeed(infra, limits, only, waiting, pass);
+}
+
+/** What the scheduler tick's run of the passes did ({@link ChangeConsumersHandle.continuePasses}). */
+export interface PassContinuation {
+  /** Drain rounds it ran. */
+  readonly rounds: number;
+  /** The plugins whose pass had work left when it stopped (the next tick goes on). */
+  readonly passing: readonly string[];
 }
 
 /** A running consumer loop; `stop` unlistens. */
@@ -81,6 +97,21 @@ export interface ChangeConsumersHandle {
   resumeIfDue(now?: number): boolean;
   /** The plugins whose consumer waits out a failure backoff here. */
   backingOff(): string[];
+  /**
+   * #1998 — run drain rounds while a draft-feed pass has work left, until
+   * `until` (ms since the epoch): the scheduler tick's request gives the
+   * passes the time the tick has left, so a pass over a large site ends in
+   * a bounded number of ticks instead of one slice per wake-up. Each such
+   * round gives a passing subscriber up to {@link PASS_TICK_SLICE_MS}, cut
+   * to the ordinary slice once a write, a Stage or a tool call wants the
+   * loop; a round one of those asked for runs the ordinary slice. Nothing
+   * waits for the pass: a caller of {@link drain} is released after its
+   * round as before. Does nothing (no round, no statement) when the last
+   * round this process ran left no pass with work: an idle tick stays free.
+   */
+  continuePasses(until: number): Promise<PassContinuation>;
+  /** #1998 — whether the last round this process ran left a pass with work. */
+  passesPending(): boolean;
 }
 
 /** A consumer whose last drain failed, waiting until `notBefore` (wake-up loop). */
@@ -340,6 +371,16 @@ export async function startChangeConsumers(
   let roundsStarted = 0;
   let roundsFinished = 0;
   let inRound = false;
+  // #1998 — until when the scheduler tick runs rounds on for the passes
+  // (`continuePasses`); 0 when no tick does.
+  let passUntil = 0;
+  // #1998 — a wake-up or a caller of `drain` asked for a round: the round it
+  // gets runs the ordinary pass slice, and a round in progress cuts its
+  // long slice short. Only the tick's own continuation leaves it unset.
+  let wanted = false;
+  // #1998 — the last round's reports: whether a pass has work left.
+  let lastReports: readonly DrainReport[] = [];
+  const passSliceMs = limits.passSliceMs ?? PASS_SLICE_MS;
   let roundWaiters: { readonly after: number; readonly resolve: () => void }[] = [];
   function releaseWaiters(all = false): void {
     const ready = roundWaiters.filter((w) => all || roundsFinished >= w.after);
@@ -367,16 +408,36 @@ export async function startChangeConsumers(
           const now = Date.now();
           roundsStarted += 1;
           inRound = true;
+          // #1998 — a round for the tick's passes alone works longer on each
+          // pass; one somebody asked for keeps to the ordinary slice.
+          const forPasses = !wanted && now < passUntil;
+          wanted = false;
+          const budget: PassBudget = forPasses
+            ? {
+                sliceMs: Math.max(passSliceMs, PASS_TICK_SLICE_MS),
+                minMs: passSliceMs,
+                until: passUntil,
+                yieldNow: () => wanted,
+              }
+            : ordinaryPassBudget(limits);
           // A consumer with more than one round's budget left: a caller
           // waits until its backlog is drained, not only this round.
           let backlog = false;
           try {
-            const reports = await drainChangeConsumers(infra, undefined, limits, (plugin) =>
-              isWaiting(plugin, now),
+            const reports = await drainChangeConsumers(
+              infra,
+              undefined,
+              limits,
+              (plugin) => isWaiting(plugin, now),
+              budget,
             );
+            lastReports = reports;
             for (const r of reports) settle(r);
             backlog = reports.some((r) => r.more);
             if (backlog) again = true;
+            // #1998 — a pass with work left runs on while the tick's
+            // request lasts. Not backlog: nobody waits for it.
+            if (Date.now() < passUntil && reports.some((r) => r.rebuilding)) again = true;
             const waits = reports.flatMap((r) => (r.retryInMs !== undefined ? [r.retryInMs] : []));
             if (waits.length > 0) scheduleRetry(Math.min(...waits));
             // The wake-ups the holds deferred before this round read are served.
@@ -406,6 +467,7 @@ export async function startChangeConsumers(
     // #1853 — a tool call holds the wake-ups; its end drains (withChangeConsumersHeld),
     // and the next request start runs them once they are due (resumeIfDue).
     if (holds.defer(now) !== null) return Promise.resolve();
+    wanted = true;
     return run(true);
   }
   /** Drain now, ignoring the holds, and wait for a round that starts after this call. */
@@ -416,8 +478,43 @@ export async function startChangeConsumers(
     const done = new Promise<void>((resolve) => {
       roundWaiters.push({ after: roundsStarted + 1, resolve });
     });
+    wanted = true;
     void run(options.coalesce === true);
     return done;
+  }
+  /** #1998 — see {@link ChangeConsumersHandle.continuePasses}. */
+  async function continuePasses(until: number): Promise<PassContinuation> {
+    const passingOf = (reports: readonly DrainReport[]) =>
+      reports.filter((r) => r.rebuilding).map((r) => r.slug);
+    // The tick drained a round just before (`core:plugin-change-consumers`):
+    // without a pass left there is nothing to run on, and nothing is read.
+    if (stopped || Date.now() >= until || passingOf(lastReports).length === 0)
+      return { rounds: 0, passing: passingOf(lastReports) };
+    const firstRound = roundsFinished;
+    passUntil = Math.max(passUntil, until);
+    try {
+      for (;;) {
+        const before = roundsFinished;
+        await run(false);
+        // A round that threw ended the loop; its retry is the loop's.
+        if (roundsFinished === before) break;
+        if (stopped || Date.now() >= until) break;
+        if (passingOf(lastReports).length > 0) continue;
+        // #1361 — a pass another instance holds for the moment (its own
+        // round): its claim lapses or is given back shortly. Waited for
+        // inside this request, which the tick holds open anyway.
+        const held = lastReports.flatMap((r) =>
+          r.skipped && r.retryInMs !== undefined ? [r.retryInMs] : [],
+        );
+        if (held.length === 0) break;
+        const wait = Math.min(Math.min(...held) + TAKEOVER_SLACK_MS, until - Date.now());
+        if (wait <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, wait));
+      }
+    } finally {
+      if (passUntil === until) passUntil = 0;
+    }
+    return { rounds: roundsFinished - firstRound, passing: passingOf(lastReports) };
   }
   // The consumers' cursors are the truth: a reconnect drains from them, so
   // the gap's changes are caught up, never lost.
@@ -448,6 +545,8 @@ export async function startChangeConsumers(
       return true;
     },
     backingOff: () => [...backoffs.keys()].sort(),
+    continuePasses,
+    passesPending: () => lastReports.some((r) => r.rebuilding),
   };
   activeLoop = loop;
   return loop;
@@ -480,6 +579,34 @@ export function ensureChangeConsumers(infra: {
  */
 export function resumeDueChangeConsumers(now: number = Date.now()): boolean {
   return activeLoop?.resumeIfDue(now) ?? false;
+}
+
+/**
+ * #1998 — whether this process's last drain round left a draft-feed pass
+ * with work (the scheduler tick's `core:draft-feed-passes` is idle
+ * otherwise). In-memory: costs nothing.
+ */
+export function draftPassesPending(): boolean {
+  return activeLoop?.passesPending() ?? false;
+}
+
+/**
+ * #1998 — the scheduler tick's time for the draft feed's full passes: rounds
+ * run on while a pass has work left, until `until` (what the tick has left
+ * after its other tasks, `core:draft-feed-passes`). Free when no pass runs.
+ *
+ * @returns a one-line summary for the tick, or undefined when no pass ran
+ */
+export async function continueDraftPassesOnTick(
+  infra: { readonly adapter: DatabaseAdapter; readonly registry: OperationRegistry },
+  until: number,
+): Promise<string | undefined> {
+  const loop = await ensureChangeConsumers(infra);
+  const r = await loop.continuePasses(until);
+  if (r.rounds === 0) return undefined;
+  return r.passing.length > 0
+    ? `${r.rounds} round(s); the pass of ${r.passing.join(", ")} goes on at the next tick`
+    : `${r.rounds} round(s); no pass left`;
 }
 
 /**

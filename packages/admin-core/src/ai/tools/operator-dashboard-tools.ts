@@ -17,7 +17,7 @@
 
 import { runningModuleTemplates } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
-import type { ExecutionContext } from "@caelo-cms/shared";
+import { describeExpectedEnd, type ExecutionContext } from "@caelo-cms/shared";
 import { z } from "zod";
 import type { listBugReportsOp } from "../../ops/ai/bug-reports.js";
 import { updateOffered } from "../../ops/content/module-templates.js";
@@ -189,8 +189,15 @@ function consentPurposesLine(raw: unknown): string {
  */
 export function pluginBackgroundLines(h: {
   consumerBackoff: { consecutiveFailures: number; nextRetryAt: string; lastError: string } | null;
-  /** #1729 — a pending rebuild of its change consumer. */
-  consumerRebuild?: { resumable: boolean; since: string } | null;
+  /** #1729 — a pending rebuild of its change consumer; #1998: its pass's progress. */
+  consumerRebuild?: {
+    resumable: boolean;
+    since: string;
+    done?: number;
+    total?: number;
+    reason?: "new" | "version" | "settings" | "request" | null;
+    expectedEndAt?: string | null;
+  } | null;
   callCost: {
     since: string | null;
     calls: number;
@@ -207,8 +214,13 @@ export function pluginBackgroundLines(h: {
   }
   const r = h.consumerRebuild;
   if (r) {
+    // #1998 — how far its draft feed's pass is and when it is expected to end.
+    const progress =
+      r.total !== undefined && r.total > 0
+        ? `: ${r.done ?? 0} of about ${r.total} items done${describeExpectedEnd(r.expectedEndAt)}${r.expectedEndAt ? "" : ", end estimated after its first chunk"}`
+        : "";
     lines.push(
-      `change consumer rebuilding (last progress ${r.since}${r.resumable ? ", resumes from its stored cursor at the next drain" : ""}): no site change reaches it until the rebuild is done (other plugins unaffected)`,
+      `change consumer re-reading every draft item${r.reason ? ` (${r.reason})` : ""}${progress} (last progress ${r.since}${r.resumable ? ", resumes from its stored cursor" : ""}). It runs on every scheduler tick in the time the tick has left; no site change reaches the plugin and a Stage's quality check waits for it (it starts on its own when the pass ends, no second Stage needed). Other plugins are unaffected.`,
     );
   }
   const c = h.callCost;

@@ -74,7 +74,9 @@ describe("coreScheduledTasks", () => {
 
   it("the projection backstop fails loudly when the publisher never started", async () => {
     const backstop = coreScheduledTasks(deps()).find((t) => t.key === "core:projection-backstop");
-    await expect(backstop?.run() ?? Promise.resolve()).rejects.toThrow(/did not start/);
+    await expect(
+      backstop?.run({ deadline: Date.now() + 60_000 }) ?? Promise.resolve(),
+    ).rejects.toThrow(/did not start/);
   });
 });
 
@@ -108,7 +110,7 @@ describe("pluginWorkerTasks (#1140 category C)", () => {
     expect("nextAfter" in (task?.cadence ?? {}) && task?.cadence.nextAfter(from)).toEqual(
       new Date("2026-11-02T10:01:30Z"),
     );
-    await task?.run();
+    await task?.run({ deadline: Date.now() + 60_000 });
     expect(w.calls).toBe(1);
   });
 

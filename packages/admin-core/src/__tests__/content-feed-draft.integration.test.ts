@@ -350,8 +350,10 @@ describe("the draft feed (#1843 wave 3)", () => {
       // Its row as the pass stored it (the length of `<p>xx{{text}}</p>`).
       expect(got[0]?.modules[0]?.ownRows.notes?.[0]).toMatchObject({ length: 17 });
     }
-    // The changed module was read once for both subscribers.
-    expect(ops.get("modules.list")).toBe(1);
+    // The changed module was read once for both subscribers, in one
+    // transaction with whatever else the batch carries (#1998).
+    expect(ops.get("content_feed.draft_contents")).toBe(1);
+    expect(ops.get("modules.list")).toBeUndefined();
     expect((await notes(A)).find((n) => n.module_id === moduleIds[1])?.length).toBe(
       "<section>changed</section>".length,
     );
@@ -463,9 +465,9 @@ describe("the draft feed (#1843 wave 3)", () => {
     // One chunk per drain: the modules, then the instances, then the end.
     const reports: unknown[] = [];
     for (let i = 0; i < 4; i++) {
-      const r = (
-        await drainChangeConsumers({ adapter, registry }, A, { maxRebuildChunks: 1 })
-      ).find((x) => x.slug === A);
+      const r = (await drainChangeConsumers({ adapter, registry }, A, { passSliceMs: 0 })).find(
+        (x) => x.slug === A,
+      );
       reports.push(r);
       if (r?.rebuilt) break;
     }

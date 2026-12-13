@@ -123,7 +123,7 @@ async function seedOwner(): Promise<string> {
 }
 
 /** Everything a change makes the plugin derive, until nothing is left to deliver. */
-async function settle(limits: { maxRebuildChunks?: number } = {}): Promise<void> {
+async function settle(limits: { passSliceMs?: number } = {}): Promise<void> {
   for (let round = 0; round < 40; round++) {
     const reports = await drainChangeConsumers({ adapter, registry }, undefined, limits);
     for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
@@ -447,7 +447,7 @@ describe("what international-site derives from a series of edits (#1843)", () =>
          WHERE plugin_id = ${pluginId}::uuid`,
     );
     // One chunk per drain: the pass is interrupted and resumed until done.
-    await settle({ maxRebuildChunks: 1 });
+    await settle({ passSliceMs: 0 });
     expect(await derived()).toEqual(maintained);
   }, 600_000);
 

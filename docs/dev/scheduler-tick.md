@@ -12,6 +12,7 @@ Issue #1140. The admin does periodic work only inside a request, so the work run
 | Core tasks and their cadences | `coreScheduledTasks` (`packages/admin-core/src/scheduler/core-tasks.ts`) |
 | Plugin workers | `pluginWorkerTasks` (`packages/admin-core/src/scheduler/plugin-workers.ts`), over the registry in `packages/plugin-host/src/scheduler.ts` |
 | Plugin change consumers | `pluginChangeConsumersTask` (same file): `core:plugin-change-consumers`, every tick |
+| Draft-feed full passes | `draftFeedPassesTask` (same file): `core:draft-feed-passes`, the last task of every tick: rounds run on while a pass has work, until the tick's budget is spent; not claimed without a pass (#1998, docs/content-feed.md "Pacing") |
 | Content-feed full passes | `core:content-feed` (core-tasks.ts), every tick, a slice of 90 seconds (`runContentFeedPasses`, `packages/plugin-host/src/content-feed/pass.ts`; docs/content-feed.md) |
 | Plugin tables, manifest format 2 (epic #1893) | `core:plugin-collect` (every 5 minutes, a slice of 90 seconds): the publish-now backstop, the collect of every due collect or both table, the expiry of check values. `core:plugin-retention` (daily): rows past their retention, staging rows after 7 days, soft-deleted rows, old door counts (`packages/plugin-host/src/tables/tick.ts`; docs/plugin-tables.md §2.7–§2.8) |
 | Due-table | `scheduled_tasks` (migration 0550), ops `scheduled_tasks.due` / `scheduled_tasks.claim` / `scheduled_tasks.finish` |
@@ -23,8 +24,9 @@ First `scheduled_tasks.due` says, in one statement for the whole list (one more 
 
 Then for each listed task, in order:
 
+0. A task that says it has nothing to do on this instance (`ScheduledTask.idle`, #1998) is skipped like one that is not due: no claim, no run, no statement.
 1. `scheduled_tasks.claim` leases it. The claim succeeds only when the task is due and no other tick holds it, so concurrent ticks on several admin instances run it once. A task the table has never seen is due at once.
-2. The tick runs the task. It stops waiting after the task's lease. Such a run keeps its lease until the lease expires, so no other tick starts it twice.
+2. The tick runs the task, telling it when the tick's budget ends (`run({ deadline })`, the task's lease if that comes first), so a task whose work has no natural end (the draft feed's passes) works until then and no longer. It stops waiting after the task's lease. Such a run keeps its lease until the lease expires, so no other tick starts it twice.
 3. `scheduled_tasks.finish` records the outcome and the next due time. An interval task is due again `everySeconds - 60` after its start. The 60 seconds of slack keep a task with the tick's own cadence from being skipped when a tick comes early. A cron task is due at its pattern's next occurrence.
 
 The tick stops claiming once its budget (4 minutes) is spent. Tasks it did not reach stay unclaimed and run on the next tick. Every-tick tasks come first, because they are cheap.

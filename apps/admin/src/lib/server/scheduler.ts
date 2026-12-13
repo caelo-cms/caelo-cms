@@ -30,6 +30,7 @@ import {
   BugIntakeClient,
   bugIntakeUrl,
   coreScheduledTasks,
+  draftFeedPassesTask,
   IAP_ASSERTION_HEADER,
   iapVerifier,
   type PublicProjectionPublisher,
@@ -151,6 +152,8 @@ export async function runAdminSchedulerTick(
       ...pluginWorkerTasks(),
       // #1646 — scheduled plugin batches queue a run when their cron is due.
       ...pluginBatchTasks({ adapter, registry }),
+      // #1998 — last: the draft feed's passes get what the tick has left.
+      draftFeedPassesTask({ adapter, registry }),
     ],
     holder: `${instance}/${ticks++}`.slice(0, 200),
   });

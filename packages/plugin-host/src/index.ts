@@ -78,15 +78,19 @@ export { makePluginContext } from "./capabilities.js";
 export {
   CHANGE_CONSUMER_HOLD_MAX_MS,
   type ChangeConsumersHandle,
+  continueDraftPassesOnTick,
+  draftPassesPending,
   drainChangeConsumers,
   drainChangeConsumersNow,
   drainChangeConsumersOnTick,
   ensureChangeConsumers,
+  type PassContinuation,
   resumeDueChangeConsumers,
   startChangeConsumers,
   withChangeConsumersHeld,
 } from "./change-consumer-loop.js";
 export {
+  CLAIM_MS,
   changeConsumerName,
   type DrainLimits,
   type DrainReport,

@@ -271,6 +271,38 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     ctx: "chat",
     input: (r) => ({ moduleIds: [r.moduleId], matches: [{ field: "heading", value: "Page 1" }] }),
   },
+  // #1998 — a chunk of a draft-feed subscriber's full pass (the plugin
+  // host's, for consent-manager and international-site): the next instance
+  // ids off the primary key and their contents with every detail, in one
+  // transaction; and a journal batch's items by id. Each chunk of a pass
+  // over a 50,000-page site's 1.85 million instances runs it.
+  {
+    label: "content_feed.draft_contents {walk}",
+    op: "content_feed.draft_contents",
+    ctx: "system",
+    input: () => ({
+      walk: { kind: "sharedContent", after: null, limit: 100 },
+      details: ["shownOn", "module"],
+    }),
+  },
+  {
+    label: "content_feed.draft_contents {walk mid-pass}",
+    op: "content_feed.draft_contents",
+    ctx: "system",
+    input: (r) => ({
+      walk: { kind: "sharedContent", after: r.instanceId, limit: 100 },
+      details: ["shownOn", "module"],
+    }),
+  },
+  {
+    label: "content_feed.draft_contents {ids}",
+    op: "content_feed.draft_contents",
+    ctx: "system",
+    input: (r) => ({
+      ids: { modules: [r.moduleId], sharedContent: [r.instanceId], pages: [r.pageId] },
+      details: ["content", "shownOn", "module", "layoutPlacements"],
+    }),
+  },
 ];
 
 /**

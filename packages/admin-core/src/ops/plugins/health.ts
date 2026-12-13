@@ -31,6 +31,7 @@
 
 import { hostInstanceId, LIVE_WINDOW_MS } from "@caelo-cms/plugin-host";
 import { type TransactionRunner, textArray } from "@caelo-cms/query-api";
+import { expectedPassEnd } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 
@@ -165,7 +166,21 @@ export const pluginHealth = z.object({
    * is delivered until it is done. `resumable`: chunks have run and the
    * next resumes from a stored cursor; `since`: the last chunk or the start.
    */
-  consumerRebuild: z.object({ resumable: z.boolean(), since: z.string() }).nullable(),
+  consumerRebuild: z
+    .object({
+      resumable: z.boolean(),
+      since: z.string(),
+      /**
+       * #1998 — its draft feed's full pass: items done of about `total`
+       * (an upper bound), why it runs, and when it is expected to end at
+       * the pace it kept so far (null before its first chunk).
+       */
+      done: z.number().int(),
+      total: z.number().int(),
+      reason: z.enum(["new", "version", "settings", "request"]).nullable(),
+      expectedEndAt: z.string().nullable(),
+    })
+    .nullable(),
   /** #1728 — workers a live server keeps off the schedule, for as long as they are off. */
   unscheduledWorkers: z.array(unscheduledWorker),
   /** The core operations it called and their time (#1390). */
@@ -383,18 +398,46 @@ export async function readPluginHealth(
   }[];
 
   // #1729 — consumers with a rebuild pending: one row per plugin at most
-  // (plugins.slug unique, change_consumers_plugin_idx).
+  // (plugins.slug unique, change_consumers_plugin_idx). #1998 — with its
+  // draft feed pass's progress (plugin_draft_feed_states by its key).
   const rebuilding = (await tx.execute(sql`
     SELECT p.slug AS plugin_slug, (c.rebuild_cursor IS NOT NULL) AS resumable,
-           c.updated_at AS since
+           c.updated_at AS since, COALESCE(st.pass_done, 0) AS done,
+           COALESCE(st.pass_total, 0) AS total, st.pass_reason AS reason,
+           (extract(epoch FROM st.pass_started_at) * 1000)::float8 AS started_ms,
+           (extract(epoch FROM clock_timestamp()) * 1000)::float8 AS now_ms
     FROM plugins p
     JOIN change_consumers c ON c.plugin_id = p.id
+    LEFT JOIN plugin_draft_feed_states st ON st.plugin_id = p.id AND st.pass_digest IS NOT NULL
     WHERE p.slug = ANY(${slugArray}) AND c.rebuild_pending
-  `)) as unknown as { plugin_slug: string; resumable: boolean; since: string | Date }[];
+  `)) as unknown as {
+    plugin_slug: string;
+    resumable: boolean;
+    since: string | Date;
+    done: number;
+    total: number;
+    reason: "new" | "version" | "settings" | "request" | null;
+    started_ms: number | null;
+    now_ms: number;
+  }[];
   const rebuildBySlug = new Map(
     rebuilding.map((r) => [
       r.plugin_slug,
-      { resumable: r.resumable, since: new Date(r.since).toISOString() },
+      {
+        resumable: r.resumable,
+        since: new Date(r.since).toISOString(),
+        done: Number(r.done),
+        total: Number(r.total),
+        reason: r.reason,
+        expectedEndAt: expectedPassEnd(
+          {
+            done: Number(r.done),
+            total: Number(r.total),
+            startedAt: r.started_ms === null ? null : new Date(Number(r.started_ms)),
+          },
+          Number(r.now_ms),
+        ),
+      },
     ]),
   );
   // Epic #1893 — one row per collect or both table and environment

@@ -357,9 +357,11 @@ describe("what a draft subscription asks for (#1843 wave 4c)", () => {
     // Run inputs: the site's list types and page types.
     expect(Array.isArray(pass[0]?.run.listTypes)).toBe(true);
     expect(Array.isArray(pass[0]?.run.pageTypes)).toBe(true);
-    // One read of the details per chunk, whatever the number of items.
-    expect(ops.get("page_module_content.list_for_pages")).toBe(1);
-    expect(ops.get("content_instances.rendered_on_many")).toBe(1);
+    // One read per chunk, its details inside it, whatever the number of
+    // items (#1998: the shared content's chunk, then the pages').
+    expect(ops.get("content_feed.draft_contents")).toBe(2);
+    expect(ops.get("page_module_content.list_for_pages")).toBeUndefined();
+    expect(ops.get("content_instances.rendered_on_many")).toBeUndefined();
     expect(ops.get("content_feed.draft_layout_placements")).toBeUndefined();
   });
 

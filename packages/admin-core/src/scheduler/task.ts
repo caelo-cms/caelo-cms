@@ -23,6 +23,17 @@ export type TaskCadence =
   | { readonly everySeconds: number }
   | { readonly nextAfter: (from: Date) => Date | null };
 
+/** What the tick tells a task's run. */
+export interface TaskRunContext {
+  /**
+   * #1998 — when the tick's own time is up (ms since the epoch): its budget
+   * from its start, or the task's lease if that ends first. A task whose
+   * work has no natural end (a long pass) works until then; every other
+   * task ignores it.
+   */
+  readonly deadline: number;
+}
+
 /** One periodic task. */
 export interface ScheduledTask {
   /** The due-table key: `core:<name>` or `plugin:<slug>/<worker>`. */
@@ -39,7 +50,14 @@ export interface ScheduledTask {
    * tick's answer and logs; throws when the work failed (the message is
    * recorded on the task and the next run retries).
    */
-  run(): Promise<string | undefined>;
+  run(context: TaskRunContext): Promise<string | undefined>;
+  /**
+   * #1998 — true when the task has nothing to do on this instance right
+   * now: the tick then neither claims nor runs it (it counts as not due),
+   * so a task that only sometimes has work costs an idle tick nothing.
+   * Asked right before the claim, after the tasks ahead of it ran.
+   */
+  readonly idle?: () => boolean;
 }
 
 /**

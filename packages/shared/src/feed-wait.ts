@@ -25,6 +25,57 @@ export interface FeedWaitText {
    * that keeps asking holds the check, and what to do.
    */
   readonly askedInRow?: number;
+  /**
+   * #1998 — when its pass is expected to end (ISO time, {@link expectedPassEnd});
+   * null or absent while it cannot say yet.
+   */
+  readonly expectedEndAt?: string | null;
+}
+
+/**
+ * #1998 — when a pass that started at `startedAt` and has done `done` of
+ * about `total` items is expected to end, at the pace it kept so far: the
+ * time between scheduler ticks counts, so the estimate holds on a quiet
+ * install too. `total` may be an upper bound (the draft feed counts rows
+ * it then skips), which makes the estimate an "at the latest". Null before
+ * the pass did its first items.
+ *
+ * @param now - ms since the epoch: the clock `startedAt` was written by
+ * @example expectedPassEnd({ done: 100, total: 300, startedAt: "2026-12-13T10:00:00Z" },
+ *   Date.parse("2026-12-13T10:10:00Z")) // → "2026-12-13T10:30:00.000Z"
+ */
+export function expectedPassEnd(
+  pass: {
+    readonly done: number;
+    readonly total: number;
+    readonly startedAt: string | Date | null;
+  },
+  now: number,
+): string | null {
+  if (pass.startedAt === null || pass.done <= 0) return null;
+  const elapsed = now - new Date(pass.startedAt).getTime();
+  if (!(elapsed > 0)) return null;
+  const left = Math.max(0, pass.total - pass.done);
+  return new Date(now + Math.round((elapsed * left) / pass.done)).toISOString();
+}
+
+/**
+ * #1998 — ", expected to end in about 25 min (by 2026-12-13 14:35 UTC)":
+ * when a pass is expected to end, seen from `now`; "" without an estimate.
+ */
+export function describeExpectedEnd(
+  expectedEndAt: string | null | undefined,
+  now: number = Date.now(),
+): string {
+  if (!expectedEndAt) return "";
+  const at = new Date(expectedEndAt);
+  const ms = at.getTime() - now;
+  if (Number.isNaN(ms)) return "";
+  const clock = `${at.toISOString().slice(0, 10)} ${at.toISOString().slice(11, 16)} UTC`;
+  if (ms <= 60_000) return `, expected to end within a minute (by ${clock})`;
+  const minutes = Math.round(ms / 60_000);
+  const span = minutes < 90 ? `${minutes} min` : `${Math.round(minutes / 6) / 10} h`;
+  return `, expected to end in about ${span} (by ${clock})`;
 }
 
 /**
@@ -34,9 +85,10 @@ export interface FeedWaitText {
  * @example describeFeedWait([{ slug: "seo", reason: "settings", done: 120, total: 331 }])
  *   // → "seo is re-checking 331 pages for its new settings, 120 done"
  */
-export function describeFeedWait(waits: readonly FeedWaitText[]): string {
+export function describeFeedWait(waits: readonly FeedWaitText[], now: number = Date.now()): string {
   return waits
     .map((w) => {
+      const end = describeExpectedEnd(w.expectedEndAt, now);
       const why =
         w.reason === "new"
           ? " after its activation"
@@ -50,7 +102,7 @@ export function describeFeedWait(waits: readonly FeedWaitText[]): string {
       if (w.feed === "draft")
         return w.reason === null
           ? `${w.slug} is taking in the changes made before the Stage`
-          : `${w.slug} is re-reading every draft item${why}, ${w.done} of ${w.total} done`;
+          : `${w.slug} is re-reading every draft item${why}, ${w.done} of ${w.total} done${end}`;
       // A pass that delivers only what a Stage changed while it caught up.
       if (w.reason === "stage")
         return `${w.slug} is re-checking ${w.total} page${w.total === 1 ? "" : "s"} a Stage changed while it caught up, ${w.done} done`;
@@ -58,7 +110,7 @@ export function describeFeedWait(waits: readonly FeedWaitText[]): string {
         w.reason === "request" && (w.askedInRow ?? 0) >= 2
           ? ` (it asked again while each of its last ${w.askedInRow} passes ran: a plugin that keeps asking holds the check — if it does not stop, deactivate it in Settings → Plugins or update it to a version that asks only when what it judges pages by changed)`
           : "";
-      return `${w.slug} is re-checking ${w.total} page${w.total === 1 ? "" : "s"}${why}, ${w.done} done${again}`;
+      return `${w.slug} is re-checking ${w.total} page${w.total === 1 ? "" : "s"}${why}, ${w.done} done${end}${again}`;
     })
     .join("; ");
 }

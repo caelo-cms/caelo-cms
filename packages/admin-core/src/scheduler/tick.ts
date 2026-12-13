@@ -110,14 +110,19 @@ function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** Run `task` but stop waiting after its lease. */
-async function runBounded(task: ScheduledTask): Promise<string | undefined | typeof TIMED_OUT> {
+/** Run `task` but stop waiting after its lease; `tickEnd`: when the tick's budget is spent. */
+async function runBounded(
+  task: ScheduledTask,
+  tickEnd: number,
+  now: () => number,
+): Promise<string | undefined | typeof TIMED_OUT> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<typeof TIMED_OUT>((resolve) => {
     timer = setTimeout(() => resolve(TIMED_OUT), task.leaseSeconds * 1000);
   });
   try {
-    return await Promise.race([task.run(), timeout]);
+    const deadline = Math.min(tickEnd, now() + task.leaseSeconds * 1000);
+    return await Promise.race([task.run({ deadline }), timeout]);
   } finally {
     clearTimeout(timer);
   }
@@ -222,6 +227,11 @@ export async function runSchedulerTick(deps: SchedulerTickDeps): Promise<Schedul
       notDue += 1;
       continue;
     }
+    // #1998 — nothing to do here now: not claimed, so it costs nothing.
+    if (task.idle?.()) {
+      notDue += 1;
+      continue;
+    }
     let claimed: boolean;
     try {
       ({ claimed } = await call<{ claimed: boolean }>(deps, "scheduled_tasks.claim", {
@@ -242,7 +252,7 @@ export async function runSchedulerTick(deps: SchedulerTickDeps): Promise<Schedul
     let outcome: TaskRunReport["outcome"];
     let detail: string | null;
     try {
-      const result = await runBounded(task);
+      const result = await runBounded(task, started + budget, now);
       if (result === TIMED_OUT) {
         outcome = "timed_out";
         detail = `still running after its ${task.leaseSeconds} s lease; it keeps the lease until it expires`;

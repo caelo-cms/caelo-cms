@@ -33,7 +33,14 @@
       recentErrors: PluginErrorSummary[];
       /** #1390 — its change consumer waits out a failure backoff. */
       consumerBackoff: { consecutiveFailures: number; nextRetryAt: string; lastError: string } | null;
-      consumerRebuild?: { resumable: boolean; since: string } | null;
+      /** #1729 — its change consumer's rebuild; #1998: the pass's progress and expected end. */
+      consumerRebuild?: {
+        resumable: boolean;
+        since: string;
+        done?: number;
+        total?: number;
+        expectedEndAt?: string | null;
+      } | null;
       /** #1728 — workers a live server keeps off the schedule (their cron does not parse). */
       unscheduledWorkers: { workerName: string; cron: string; reason: string }[];
       /** Epic #1893 — its collect and both tables, per environment. */
@@ -145,8 +152,12 @@
   {/if}
   {#if health.consumerRebuild}
     <p class="max-w-md text-xs text-muted-foreground" data-testid="plugin-health-rebuild-{slug}">
-      Rebuilding what it derives from the site (last progress {new Date(health.consumerRebuild.since).toLocaleString()}).
-      Site changes reach it again once the rebuild is done; other plugins keep running.
+      Rebuilding what it derives from the site{#if health.consumerRebuild.total}: {(health.consumerRebuild.done ?? 0).toLocaleString()}
+        of about {health.consumerRebuild.total.toLocaleString()} items{/if}{#if health.consumerRebuild.expectedEndAt},
+        expected to end by {new Date(health.consumerRebuild.expectedEndAt).toLocaleString()}{/if}
+      (last progress {new Date(health.consumerRebuild.since).toLocaleString()}).
+      Site changes reach it again once the rebuild is done, and a Stage's quality check waits for it; other plugins keep
+      running.
     </p>
   {/if}
   {#if health.consumerBackoff}
