@@ -493,23 +493,16 @@ export async function startChangeConsumers(
     const firstRound = roundsFinished;
     passUntil = Math.max(passUntil, until);
     try {
-      for (;;) {
+      // The loop runs rounds on while a pass has work and `passUntil` lasts;
+      // a caller of `run` that arrives meanwhile shares those rounds. A pass
+      // whose claim another instance held in the last round is that
+      // instance's for the moment: the next tick takes it up again (no
+      // timer here, CLAUDE.md §11.B Tier 5).
+      while (!stopped && Date.now() < until && passingOf(lastReports).length > 0) {
         const before = roundsFinished;
         await run(false);
         // A round that threw ended the loop; its retry is the loop's.
         if (roundsFinished === before) break;
-        if (stopped || Date.now() >= until) break;
-        if (passingOf(lastReports).length > 0) continue;
-        // #1361 — a pass another instance holds for the moment (its own
-        // round): its claim lapses or is given back shortly. Waited for
-        // inside this request, which the tick holds open anyway.
-        const held = lastReports.flatMap((r) =>
-          r.skipped && r.retryInMs !== undefined ? [r.retryInMs] : [],
-        );
-        if (held.length === 0) break;
-        const wait = Math.min(Math.min(...held) + TAKEOVER_SLACK_MS, until - Date.now());
-        if (wait <= 0) break;
-        await new Promise((resolve) => setTimeout(resolve, wait));
       }
     } finally {
       if (passUntil === until) passUntil = 0;
