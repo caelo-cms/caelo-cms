@@ -5,8 +5,10 @@
  * page of a Stage that builds every page, held to a recorded budget.
  *
  * `flow-budget.ts` holds what a Stage costs the database; this holds what it
- * costs in time, which is what the epic's target is about (50,000 pages in
- * five minutes on the smallest install). Against a running admin on the
+ * costs in time per page, on the runner without caps, so a change that
+ * makes every page dearer fails the night it lands. The Stage at the
+ * smallest install's caps, at any size, is measured by `--scenarios`
+ * (stage-scenarios.ts), which holds no budget. Against a running admin on the
  * seeded fixture (`fixture.ts`), it stages `--runs` times, each after a
  * change to the article module every page shows (so every Stage builds
  * every page, also once a Stage builds only the pages a change reaches,

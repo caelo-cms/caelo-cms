@@ -39,7 +39,8 @@
  *     --base-url http://localhost:4391 --out scenarios.json \
  *     [--pg-container NAME] [--admin-container NAME] [--repeat 2] \
  *     [--sequence cold,header-menu,one-page] [--append] [--settle-only] \
- *     [--settle-timeout-minutes 120] [--audit-timeout-minutes 60]
+ *     [--settle-timeout-minutes 120] [--settle-diagnostics settle.json] \
+ *     [--audit-timeout-minutes 60]
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -322,15 +323,93 @@ async function tick(baseUrl: string): Promise<void> {
   if (!res.ok) throw new Error(`the tick answered HTTP ${res.status}: ${await res.text()}`);
 }
 
+/** Where the plugins' change consumers stand, sampled while the harness waits for them. */
+export interface ConsumerSample {
+  /** Seconds since the wait began. */
+  readonly t: number;
+  readonly consumers: readonly {
+    readonly name: string;
+    readonly plugin: string | null;
+    readonly rebuildPending: boolean;
+    /** A rebuild's position (a draft pass: `<kind>:<last id>`). */
+    readonly rebuildCursor: string | null;
+    /** A paged journal read in progress. */
+    readonly paging: boolean;
+    readonly claimed: boolean;
+    readonly updatedAt: string;
+  }[];
+  /** Each draft-feed subscriber's full pass: items done of its total. */
+  readonly passes: readonly {
+    readonly plugin: string;
+    readonly done: number;
+    readonly total: number;
+    readonly error: string | null;
+  }[];
+  /** The change journal: its rows and the newest transaction id in it. */
+  readonly journal: { readonly rows: number; readonly head: string | null };
+}
+
+async function sampleConsumers(pg: SQL, t: number): Promise<ConsumerSample> {
+  return asSystem(pg, async (tx) => {
+    const consumers = (await tx`
+      SELECT c.name, p.slug AS plugin, c.rebuild_pending AS "rebuildPending",
+             left(c.rebuild_cursor, 200) AS "rebuildCursor", c.page_target IS NOT NULL AS paging,
+             c.claimed_by IS NOT NULL AND c.claim_expires_at > now() AS claimed,
+             c.updated_at::text AS "updatedAt"
+        FROM change_consumers c LEFT JOIN plugins p ON p.id = c.plugin_id
+       ORDER BY c.name`) as ConsumerSample["consumers"][number][];
+    const passes = (await tx`
+      SELECT p.slug AS plugin, s.pass_done AS done, s.pass_total AS total,
+             left(s.pass_error, 500) AS error
+        FROM plugin_draft_feed_states s JOIN plugins p ON p.id = s.plugin_id
+       ORDER BY p.slug`) as ConsumerSample["passes"][number][];
+    const [journal] = (await tx`
+      SELECT count(*)::int AS rows, max(xid)::text AS head FROM entity_changes`) as {
+      rows: number;
+      head: string | null;
+    }[];
+    return { t, consumers, passes, journal: journal ?? { rows: 0, head: null } };
+  });
+}
+
+/** What a failed wait leaves to diagnose it (`--settle-diagnostics`). */
+export interface SettleDiagnostics {
+  readonly timeoutMinutes: number;
+  /** The consumers once a round (at most every 30 s), the last one when it gave up. */
+  readonly samples: readonly ConsumerSample[];
+  /** The 20 statements with the most time since the wait began. */
+  readonly statements: readonly StatementCost[];
+}
+
+/** Thrown when the consumers did not settle in time; carries the diagnostics. */
+export class SettleTimeout extends Error {
+  constructor(
+    message: string,
+    readonly diagnostics: SettleDiagnostics,
+  ) {
+    super(message);
+  }
+}
+
 /**
  * Wait until every plugin change consumer finished its first rebuild and
  * every draft-feed subscriber its first full pass (#1390, #1843): the
  * activation's one-off work over the whole site. Each round wakes the
- * drains as a journal write does, and the tick runs once a minute.
+ * drains as a journal write does, and the tick runs once a minute. The
+ * consumers' progress is sampled as it goes; when they do not settle in
+ * time the error carries the samples and the statements with the most time.
  */
-async function settle(pg: SQL, baseUrl: string, timeoutMs: number): Promise<number> {
+async function settle(
+  pg: SQL,
+  pgPostgres: SQL,
+  baseUrl: string,
+  timeoutMs: number,
+): Promise<number> {
   const started = Date.now();
+  await resetStatements(pgPostgres);
+  const samples: ConsumerSample[] = [];
   let lastTick = 0;
+  let lastSample = -Infinity;
   for (;;) {
     const [state] = (await asSystem(
       pg,
@@ -339,12 +418,21 @@ async function settle(pg: SQL, baseUrl: string, timeoutMs: number): Promise<numb
                count(*) FILTER (WHERE name LIKE 'feed:%')::int AS feeds
           FROM change_consumers`,
     )) as { busy: number; feeds: number }[];
-    if (state && state.busy === 0 && state.feeds >= CHANGE_CONSUMER_SLUGS.length) {
-      return Math.round((Date.now() - started) / 1000);
+    const seconds = Math.round((Date.now() - started) / 1000);
+    if (state && state.busy === 0 && state.feeds >= CHANGE_CONSUMER_SLUGS.length) return seconds;
+    const timedOut = Date.now() - started > timeoutMs;
+    if (timedOut || Date.now() - lastSample >= 30_000) {
+      samples.push(await sampleConsumers(pg, seconds));
+      lastSample = Date.now();
     }
-    if (Date.now() - started > timeoutMs) {
-      throw new Error(
+    if (timedOut) {
+      throw new SettleTimeout(
         `the plugins' change consumers and draft feeds did not settle within ${timeoutMs / 60_000} min: ${JSON.stringify(state)}`,
+        {
+          timeoutMinutes: timeoutMs / 60_000,
+          samples,
+          statements: await topStatements(pgPostgres, 20),
+        },
       );
     }
     if (Date.now() - lastTick > 60_000) {
@@ -587,7 +675,19 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
       );
     }
     const tool = await openToolSession(baseUrl, fixture.mcpTokens[0] ?? "", "Stage scenarios");
-    const settled = await settle(pg, baseUrl, settleTimeoutMs);
+    const diagnosticsPath = arg(argv, "--settle-diagnostics");
+    let settled: number;
+    try {
+      settled = await settle(pg, pgPostgres, baseUrl, settleTimeoutMs);
+    } catch (e) {
+      if (e instanceof SettleTimeout && diagnosticsPath) {
+        writeFileSync(diagnosticsPath, `${JSON.stringify(e.diagnostics, null, 2)}\n`);
+        console.error(
+          `[scenarios] the consumers did not settle; diagnostics in ${diagnosticsPath}`,
+        );
+      }
+      throw e;
+    }
     console.log(`[scenarios] change consumers and draft feeds settled in ${settled} s`);
     const out = arg(argv, "--out");
     // `--append`: the runs (and the first settle) an earlier call of the same

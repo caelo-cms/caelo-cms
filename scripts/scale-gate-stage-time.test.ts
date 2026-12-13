@@ -262,6 +262,7 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
     );
     expect(capRun).toContain('= "2147483648"');
     expect(steps[settle]?.run).toContain("--settle-only");
+    expect(steps[settle]?.run).toContain("--settle-diagnostics stage-time/settle-diagnostics.json");
     expect(steps[cold]?.run).toContain("--sequence cold --append");
     expect(steps[rest]?.run).toContain("--sequence header-menu,one-page,header-menu,one-page");
     expect(steps[upload]?.if).toContain("always()");

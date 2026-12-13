@@ -219,9 +219,12 @@ jobs:
             sleep 1
           done
           curl -sf -o /dev/null "$ORIGIN/login"
+          # A wait that times out leaves the consumers' progress, sampled each
+          # round, the journal head and the top statements (uploaded below).
           bun scripts/scale-gate/stage-time.ts --scenarios --settle-only --fixture stage-time/fixture.json \
             --base-url "$ORIGIN" --out stage-time/scenarios.json \
-            --pg-container stage-time-pg --admin-container stage-time-admin
+            --pg-container stage-time-pg --admin-container stage-time-admin \
+            --settle-diagnostics stage-time/settle-diagnostics.json
 
       # A production database is vacuumed by autovacuum as it grows; a bulk
       # seed and the plugins' first passes are not. Vacuum once, uncapped,
@@ -335,6 +338,7 @@ jobs:
           path: |
             stage-time/result.json
             stage-time/scenarios.json
+            stage-time/settle-diagnostics.json
             stage-time/profiles
             stage-time/verdict.txt
             stage-time/admin.log
