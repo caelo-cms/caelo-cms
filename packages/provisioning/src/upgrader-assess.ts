@@ -540,6 +540,15 @@ export interface PathAssessmentInput extends AssessmentInput {
    * checkpoint): the way goes on with it (update-path.ts `resumeStone`).
    */
   readonly resumeStone?: string | null;
+  /**
+   * The verified manifest of the release installed now, when this request
+   * already installed it as a stepping stone and its run died before the
+   * request ended (the request names an older release than install.json,
+   * or the converge checkpoint names the stone). The stop at the stone is
+   * judged again from it: continuing must never install the target over
+   * plugin changes nobody approved (Codex review of #1993).
+   */
+  readonly continuesAfterStone?: ReleaseManifest | null;
 }
 
 /**
@@ -664,8 +673,13 @@ export function assessUpgradePath(input: PathAssessmentInput): PathDecision {
     }
     from = step.manifest.version;
   }
-  const lastStone = steps.length > 1 ? steps[steps.length - 2] : undefined;
-  const hold = lastStone ? pluginApprovalHold(lastStone.manifest, manifest) : null;
+  const lastStone = steps.length > 1 ? steps[steps.length - 2]?.manifest : undefined;
+  const stone =
+    lastStone ??
+    (input.continuesAfterStone?.version === installed ? input.continuesAfterStone : undefined);
+  // Continuing after a stone this request installed: no stone runs now,
+  // and a hold means the target is not installed in this run either.
+  const hold = stone ? pluginApprovalHold(stone, manifest) : null;
   return { kind: "proceed", manifest, steps, warnings, hold };
 }
 
@@ -750,4 +764,26 @@ export function pathPlanText(
 export function pluginHoldReason(hold: PluginApprovalHold, target: string): string {
   const n = hold.plugins.length;
   return `Caelo ${hold.stone} is installed and serves. The update stopped there on purpose, before ${target}: ${target} changes ${n === 1 ? "a shipped plugin" : `${n} shipped plugins`} (${pluginList(hold.plugins)}), and without your approval ${n === 1 ? "it" : "they"} would stop on the live site. Approve the plugin changes on Settings → Updates, then Update installs ${target}.`;
+}
+
+/**
+ * Whether request `fromVersion` already moved the install to a stepping
+ * stone: the install runs a newer release than the one the request was
+ * made from, and still an older one than the target. Then a run that
+ * continues the request judges the stop at the stone again
+ * ({@link PathAssessmentInput.continuesAfterStone}).
+ */
+export function movedToStone(
+  fromVersion: string | undefined,
+  installed: string | null,
+  target: string,
+): boolean {
+  if (fromVersion === undefined || installed === null) return false;
+  try {
+    return compareSemver(fromVersion, installed) < 0 && compareSemver(installed, target) < 0;
+  } catch {
+    // A request made from a build without a version (0.0.0-style or not
+    // SemVer) names nothing to compare.
+    return false;
+  }
 }

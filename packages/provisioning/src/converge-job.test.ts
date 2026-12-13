@@ -1029,6 +1029,47 @@ describe("runConvergeJob — stepping stones (#1993)", () => {
     expect(h.q.events.filter((e) => e.level === "error")).toEqual([]);
   });
 
+  it("continuing the stopped request never installs the target past the stone (Codex review)", async () => {
+    const plugin = (digest: string) => ({
+      slug: "forms",
+      version: "2.0.0",
+      manifestDigest: digest.repeat(64),
+      manifest: { slug: "forms" },
+    });
+    const withPlugins = (r: ReleaseManifestResult, digest: string): ReleaseManifestResult =>
+      r.ok ? { ok: true, manifest: { ...r.manifest, plugins: [plugin(digest)] } } : r;
+    const plugins = {
+      manifest: withPlugins(TARGET, "b"),
+      manifests: {
+        ...MANIFESTS,
+        "0.12.28": withPlugins(MANIFESTS["0.12.28"] as ReleaseManifestResult, "a"),
+      },
+      install: ON("0.12.28"),
+      executions: { "caelo-production-converge-run0": "failed" as const },
+    };
+    // Died after saving the hold's checkpoint, before ending the request.
+    const stopped = checkpointOf({
+      targetVersion: "0.12.33",
+      stepVersion: "0.12.28",
+      fromVersion: "0.12.22",
+      state: "succeeded",
+    });
+    const again = hop({ ...plugins, checkpoint: stopped });
+    expect((await runConvergeJob(again.deps)).status).toBe("refused");
+    expect(again.q.ends.at(-1)?.codes).toEqual(["plugin-approval"]);
+    expect(again.calls.filter((c) => c.startsWith("upgrade") || c.startsWith("roll"))).toEqual([]);
+    // Died after install.json named the stone (checkpoint still running).
+    const running = hop({ ...plugins, checkpoint: { ...stopped, state: "running" } });
+    expect((await runConvergeJob(running.deps)).status).toBe("refused");
+    // The Owner's new request after the approvals installs the target.
+    const fresh = hop({
+      ...plugins,
+      checkpoint: { ...stopped, requestId: "99999999-2222-4333-8444-555555555555" },
+    });
+    expect((await runConvergeJob(fresh.deps)).status).toBe("succeeded");
+    expect(fresh.calls).toContain("upgrade 0.12.33");
+  });
+
   it("stage 1 of an older installer hands over below the direct floor: the target decides", async () => {
     const h = hop({ ownVersion: "0.12.22", ownDigest: D("e") });
     const r = await runConvergeJob(h.deps);

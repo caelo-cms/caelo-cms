@@ -143,6 +143,7 @@ import { platformDigestsOf, type ReleaseImageForms } from "./upgrade/image-forms
 import {
   assessHandover,
   assessUpgradePath,
+  movedToStone,
   type PathDecision,
   pathPlanText,
   pluginHoldReason,
@@ -169,6 +170,13 @@ import { eventReporter, type JobLog } from "./upgrader-reporter.js";
 export interface ClaimedUpdate {
   readonly id: string;
   readonly targetVersion: string;
+  /**
+   * #1993 — what the admin ran when it made the request (written by the
+   * admin, informational). The jobs only use it to re-check the stop at a
+   * stepping stone when the request already installed one and its run
+   * died before it ended (install.json moved past it); absent: no re-check.
+   */
+  readonly fromVersion?: string;
   readonly trigger: PlatformUpdateTrigger;
   /** Why the admin's scheduler queued an automatic request; null for the Owner's. */
   readonly autoBasis?: AutoUpdateBasis | null;
@@ -569,23 +577,40 @@ export async function runUpgraderJob(deps: UpgraderJobDeps): Promise<UpgraderRun
             fetchManifest: deps.fetchManifest,
           })
         : { ok: true, candidates: [], installedManifest: null, notes: [] };
-    const decision: PathDecision = inputs.ok
-      ? assessUpgradePath({
-          request,
-          manifest,
-          installed,
-          policy: request.policy,
-          now: deps.now(),
-          candidates: inputs.candidates,
-          installedManifest: inputs.installedManifest,
-        })
-      : {
+    // #1993 — this request already installed a stepping stone and its run
+    // died before it ended: judge the stop at that stone again.
+    const resumedAfter =
+      inputs.ok &&
+      installed.version !== null &&
+      movedToStone(request.fromVersion, installed.version, request.targetVersion)
+        ? await deps.fetchManifest(installed.version)
+        : null;
+    const decision: PathDecision = !inputs.ok
+      ? {
           kind: "stop",
           status: "failed",
           codes: ["registry"],
           reason: inputs.reason,
           ...(manifest.ok ? { manifest: manifest.manifest } : {}),
-        };
+        }
+      : resumedAfter !== null && !resumedAfter.ok
+        ? {
+            kind: "stop",
+            status: "failed",
+            codes: ["registry"],
+            reason: `This update already installed v${installed.version} on the way, which serves; its release information could not be read again to check the plugin approvals before v${request.targetVersion} (${resumedAfter.error.message}), so nothing more was changed. Try again later.`,
+            ...(manifest.ok ? { manifest: manifest.manifest } : {}),
+          }
+        : assessUpgradePath({
+            request,
+            manifest,
+            installed,
+            policy: request.policy,
+            now: deps.now(),
+            candidates: inputs.candidates,
+            installedManifest: inputs.installedManifest,
+            continuesAfterStone: resumedAfter?.ok ? resumedAfter.manifest : null,
+          });
     const verified = decision.manifest;
     if (verified) {
       r.success(

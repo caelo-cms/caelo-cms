@@ -91,6 +91,7 @@ import type { UpgradeCheckpoint } from "./upgrade/upgrade.js";
 import {
   assessUpgradePath,
   assessUpgradeRequest,
+  movedToStone,
   type PathDecision,
   type PluginApprovalHold,
   pathPlanText,
@@ -389,22 +390,43 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
         fetchManifest: deps.fetchManifest,
       });
     }
+    // #1993 — this request already installed a stepping stone and its run
+    // died before it ended (the request was made from an older release, or
+    // this request's checkpoint names the stone install.json runs): judge
+    // the stop at that stone again, never install the target past it.
+    const stoneOfThisRequest =
+      !stage1 &&
+      fromVersion !== null &&
+      fromVersion === meta.releaseVersion &&
+      (movedToStone(request.fromVersion, fromVersion, request.targetVersion) ||
+        (mine && checkpoint.requestId === request.id && checkpoint.stepVersion === fromVersion));
+    const resumedAfter =
+      stoneOfThisRequest && inputs.ok ? await deps.fetchManifest(fromVersion as string) : null;
     const decision: PathDecision = stage1
       ? asPath(assessUpgradeRequest(assessed, { requireDirect: false }))
-      : inputs.ok
-        ? assessUpgradePath({
-            ...assessed,
-            candidates: inputs.candidates,
-            installedManifest: inputs.installedManifest,
-            resumeStone,
-          })
-        : {
+      : !inputs.ok
+        ? {
             kind: "stop",
             status: "failed",
             codes: ["registry"],
             reason: inputs.reason,
             ...(manifestResult.ok ? { manifest: manifestResult.manifest } : {}),
-          };
+          }
+        : resumedAfter !== null && !resumedAfter.ok
+          ? {
+              kind: "stop",
+              status: "failed",
+              codes: ["registry"],
+              reason: `This update already installed v${fromVersion} on the way, which serves; its release information could not be read again to check the plugin approvals before v${request.targetVersion} (${resumedAfter.error.message}), so nothing more was changed. Try again later.`,
+              ...(manifestResult.ok ? { manifest: manifestResult.manifest } : {}),
+            }
+          : assessUpgradePath({
+              ...assessed,
+              candidates: inputs.candidates,
+              installedManifest: inputs.installedManifest,
+              resumeStone,
+              continuesAfterStone: resumedAfter?.ok ? resumedAfter.manifest : null,
+            });
     if (decision.manifest) {
       r.success(
         `Release information of ${decision.manifest.version} verified: signed by Caelo's release workflow.`,
@@ -611,8 +633,11 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
       const isTarget = step.roll === "target";
       if (isTarget && hold) {
         // The stone's step is done; the target's never started. A new
-        // request for the target judges from the stone (install.json).
-        save({ state: "succeeded", phase: `stopped before ${m.version} for plugin approvals` });
+        // request for the target judges from the stone (install.json); this
+        // request, continued, stops here again (`continuesAfterStone`).
+        if (onTheWay !== null) {
+          save({ state: "succeeded", phase: `stopped before ${m.version} for plugin approvals` });
+        }
         r.phase("converge");
         r.info(
           `Stopped before ${m.version}: approve its plugin changes (${hold.plugins.join(", ")}) on Settings → Updates, then Update installs it.`,

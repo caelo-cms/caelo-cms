@@ -1865,6 +1865,41 @@ describe("runUpgraderJob — stepping stones (#1993)", () => {
     expect(q.events.filter((e) => e.level === "error")).toEqual([]);
   });
 
+  it("continuing a request that already installed the stone stops there again (Codex review)", async () => {
+    const plugin = (digest: string) => ({
+      slug: "search",
+      version: "2.0.0",
+      manifestDigest: digest.repeat(64),
+      manifest: { slug: "search" },
+    });
+    const withPlugins = (r: ReleaseManifestResult, digest: string): ReleaseManifestResult =>
+      r.ok ? { ok: true, manifest: { ...r.manifest, plugins: [plugin(digest)] } } : r;
+    const manifests = {
+      ...MANIFESTS,
+      "0.12.28": withPlugins(MANIFESTS["0.12.28"] as ReleaseManifestResult, "a"),
+      "0.12.33": withPlugins(MANIFESTS["0.12.33"] as ReleaseManifestResult, "b"),
+    };
+    // The run died after install.json named the stone: the request was made
+    // from 0.12.22, the install runs 0.12.28.
+    const continued = hop({
+      request: { targetVersion: "0.12.33", fromVersion: "0.12.22" },
+      meta: { ...META, releaseVersion: "0.12.28" },
+      manifests,
+    });
+    const r = await runUpgraderJob(continued.deps);
+    expect(r.status).toBe("refused");
+    expect(continued.q.end()?.codes).toEqual(["plugin-approval"]);
+    expect(continued.order.some((l) => l.startsWith("migrate "))).toBe(false);
+    expect(continued.written).toEqual([]);
+    // The Owner's new request from the stone's admin, after the approvals.
+    const fresh = hop({
+      request: { targetVersion: "0.12.33", fromVersion: "0.12.28" },
+      meta: { ...META, releaseVersion: "0.12.28" },
+      manifests,
+    });
+    expect((await runUpgraderJob(fresh.deps)).status).toBe("succeeded");
+  });
+
   it("an automatic run judges each step against the policy", async () => {
     const auto = { ...POLICY, mode: "auto" as const, autoPatch: false, autoSecurity: true };
     const { deps, q } = hop({
