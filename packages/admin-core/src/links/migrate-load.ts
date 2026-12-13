@@ -39,6 +39,10 @@ import type { ContentInstanceState, ModuleState } from "../snapshots/state.js";
  * `FOR UPDATE` in one statement made the boot run of a 50,000-page site
  * read 1.85 million instances, outlast the statement timeout and hold the
  * plugins' draft feeds until it did, at every start until it succeeded.
+ * The one thing that changes: an edit in flight that adds a literal link
+ * to a row without one is no longer waited for, so that link stays
+ * literal. Not a practical loss: the write operations store links as
+ * references since #724, so only a raw write could add one.
  * A dry run writes nothing and takes no locks, so it never blocks editors.
  */
 interface LoadOptions {

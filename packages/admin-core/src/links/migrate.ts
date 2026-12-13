@@ -374,19 +374,26 @@ async function migrateMainInstances(
     const mod = moduleFields.get(ci.moduleId);
     return convertContentValues(declaredFields(mod?.fields), ci.values, cx, mod?.html);
   };
-  // A chunk at a time: a site's instances never sit in memory at once.
+  // A chunk at a time: the instances a run does not change never sit in
+  // memory at once (the ones it changes stay, as the run's before and
+  // after for its report and revert).
   for (let after: string | null = null; ; ) {
     const read = await loadMainInstances(tx, after);
     if (read.length === 0) break;
     after = read[read.length - 1]?.id ?? null;
+    // Each row is converted once; a row read again under the lock (a new
+    // object) is converted from what the lock holds.
+    const converted = new Map(read.map((ci) => [ci, convert(ci)] as const));
     const chunk = await lockedForWrite(
       read,
-      (ci) => convert(ci).changed,
+      (ci) => converted.get(ci)?.changed === true,
       scope.apply,
       (ids) => loadMainInstances(tx, null, { ids, lock: true }),
     );
-    for (const ci of chunk)
-      await migrateMainInstance(tx, scope, c, batch, moduleFields, ci, convert(ci));
+    for (const ci of chunk) {
+      const out = converted.get(ci) ?? convert(ci);
+      await migrateMainInstance(tx, scope, c, batch, moduleFields, ci, out);
+    }
     if (read.length < INSTANCE_CHUNK) break;
   }
 }

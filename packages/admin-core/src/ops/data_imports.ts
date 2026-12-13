@@ -549,10 +549,10 @@ export const dataImportItemRefsOp = defineOperation({
   }),
   handler: async (_ctx, input, tx) => {
     const rows = (await tx.execute(sql`
-      SELECT row_id::text AS row_id, target_ref FROM data_import_items
-      WHERE import_id = ${input.importId}::uuid
-        ${input.afterRowId ? sql`AND row_id > ${input.afterRowId}::uuid` : sql``}
-      ORDER BY row_id LIMIT ${REFS_PAGE}
+      SELECT i.row_id::text AS row_id, i.target_ref FROM data_import_items i
+      WHERE i.import_id = ${input.importId}::uuid
+        ${input.afterRowId ? sql`AND i.row_id > ${input.afterRowId}::uuid` : sql``}
+      ORDER BY i.row_id LIMIT ${REFS_PAGE}
     `)) as unknown as { row_id: string; target_ref: string | null }[];
     return ok({ refs: rows.map((r) => ({ rowId: r.row_id, targetRef: r.target_ref })) });
   },
