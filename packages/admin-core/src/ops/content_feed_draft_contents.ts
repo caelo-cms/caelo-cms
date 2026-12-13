@@ -265,6 +265,12 @@ async function readContents(
   return { modules, sharedContent, lists, pages };
 }
 
+/**
+ * `content_feed.draft_contents` — a pass chunk's walk (`walk`) or a batch's
+ * items (`ids`) with their contents and the details asked for, in one
+ * read-only transaction (see the header). An id missing from the answer is
+ * gone on the caller's branch.
+ */
 export const contentFeedDraftContentsOp = defineOperation({
   name: "content_feed.draft_contents",
   readOnly: true,
