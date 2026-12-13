@@ -69,6 +69,7 @@ export function createDbUpdateQueue(
 interface ClaimedRow {
   id: string;
   targetVersion: string;
+  fromVersion: string;
   trigger: "manual" | "auto";
   autoBasis: AutoUpdateBasis | null;
   policy: StoredUpdatePolicy;

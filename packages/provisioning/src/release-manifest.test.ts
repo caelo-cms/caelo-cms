@@ -2,9 +2,18 @@
 
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { INFRA_CONTRACT_VERSION } from "./infra-contract.js";
-import { isInfraContractPath, RELEASE_MIN_FROM_VERSION } from "./release-contract.js";
+import {
+  isInfraContractPath,
+  isRollConfigPath,
+  RELEASE_DIRECT_FROM_VERSION,
+  RELEASE_MIN_FROM_VERSION,
+  ROLL_CONFIG_PATHS,
+  ROLL_IMPORTS_NOT_CONFIG,
+  ROLL_WALK_ENTRIES,
+} from "./release-contract.js";
 import {
   assessAutoInstall,
   channelForVersion,
@@ -420,11 +429,47 @@ describe("release-contract", () => {
     expect(isInfraContractPath("packages/provisioning/src/cli.ts")).toBe(false);
   });
 
-  it("installs only from the release with the plugin pre-approval (epic #1893, #1894)", () => {
+  it("installs directly only from the release with the plugin pre-approval (epic #1893, #1894)", () => {
     // Every shipped plugin's manifest changes with manifest format 2; an
     // install below 0.12.25 cannot approve them before the update and would
-    // stop those plugins on the live site.
-    expect(RELEASE_MIN_FROM_VERSION).toBe("0.12.25");
+    // stop those plugins on the live site. It passes through a stepping
+    // stone first (#1993).
+    expect(RELEASE_DIRECT_FROM_VERSION).toBe("0.12.25");
+  });
+
+  it("every job's stage 1 takes the request from the first in-product release (#1993)", () => {
+    // Older stage 1s read minFromVersion as the direct floor and refuse
+    // below it before this release's code runs: the v0.12.29 dead end.
+    expect(RELEASE_MIN_FROM_VERSION).toBe("0.10.0");
+  });
+
+  it("lists every module a roll's code reaches as a roll file or says why it is not one (#1993)", () => {
+    const repo = resolve(import.meta.dir, "../../..");
+    const { reached, unresolved } = rollImports(repo, ROLL_WALK_ENTRIES);
+    // A name or file the walk could not follow could hide a roll file.
+    expect(unresolved).toEqual([]);
+    // The walk itself works: it reaches the budget's shared half and the
+    // contract's helpers.
+    expect(reached).toContain("packages/shared/src/pool-budget.ts");
+    expect(reached).toContain("packages/provisioning/src/reporting-job-catalog.ts");
+    const unlisted = reached.filter(
+      (path) => !ROLL_CONFIG_PATHS.includes(path) && !(path in ROLL_IMPORTS_NOT_CONFIG),
+    );
+    // A module here can change what a roll applies without anyone being
+    // told: add it to ROLL_CONFIG_PATHS, or to ROLL_IMPORTS_NOT_CONFIG with
+    // the reason it decides nothing a roll applies.
+    expect(unlisted).toEqual([]);
+    for (const path of [...ROLL_CONFIG_PATHS, ...Object.keys(ROLL_IMPORTS_NOT_CONFIG)]) {
+      expect(existsSync(join(repo, path))).toBe(true);
+    }
+    for (const path of Object.keys(ROLL_IMPORTS_NOT_CONFIG)) {
+      // Stale entries go: an allowlisted module app-roll no longer reaches
+      // says nothing.
+      expect(reached).toContain(path);
+      expect(ROLL_CONFIG_PATHS).not.toContain(path);
+    }
+    expect(isRollConfigPath("packages/provisioning/src/collection-stores.ts")).toBe(true);
+    expect(isRollConfigPath("packages/provisioning/src/collection-stores.test.ts")).toBe(false);
   });
 
   it("keeps INFRA_CONTRACT_VERSION a literal the release scripts can read from a past tag", () => {
@@ -436,3 +481,81 @@ describe("release-contract", () => {
     );
   });
 });
+
+/**
+ * The repo-relative modules `entries` reach through runtime imports
+ * (`import type` is erased, so it changes nothing a roll applies): relative
+ * imports, and named imports from `@caelo-cms/shared` resolved through the
+ * package's index (its `export *` and `export { } from` re-exports, and
+ * local `export { }` lists) to the file that exports each name. A relative
+ * import that names no file and a shared name no file exports land in
+ * `unresolved`: the walk would otherwise miss what they reach.
+ */
+function rollImports(
+  repo: string,
+  entries: readonly string[],
+): { readonly reached: string[]; readonly unresolved: string[] } {
+  const unresolved: string[] = [];
+  const sourceOf = (from: string, spec: string): string | null => {
+    const base = resolve(dirname(from), spec.replace(/\.js$/, ""));
+    for (const path of [`${base}.ts`, join(base, "index.ts")]) {
+      if (existsSync(path)) return path;
+    }
+    return null;
+  };
+  const exporter = (file: string, name: string, seen: Set<string>): string | null => {
+    if (seen.has(file)) return null;
+    seen.add(file);
+    const text = readFileSync(file, "utf8");
+    const declared = new RegExp(
+      `export (?:async )?(?:function\\*?|const|class|let|enum) ${name}\\b`,
+    );
+    if (declared.test(text)) return file;
+    for (const m of text.matchAll(/export\s*\{([^}]*)\}\s*(?:from\s*"([^"]+)")?\s*;/g)) {
+      const names = (m[1] as string).split(",").map((part) => part.trim().replace(/^type\s+/, ""));
+      const hit = names.find((part) => (part.split(/\s+as\s+/).at(-1) as string) === name);
+      if (!hit) continue;
+      if (!m[2]) return file;
+      const next = sourceOf(file, m[2]);
+      const original = hit.split(/\s+as\s+/)[0] as string;
+      return next ? exporter(next, original, seen) : null;
+    }
+    for (const m of text.matchAll(/export \* from "([^"]+)";/g)) {
+      const next = sourceOf(file, m[1] as string);
+      const found = next ? exporter(next, name, seen) : null;
+      if (found) return found;
+    }
+    return null;
+  };
+  const sharedIndex = join(repo, "packages/shared/src/index.ts");
+  const seen = new Set<string>();
+  const queue = entries.map((entry) => join(repo, entry));
+  while (queue.length > 0) {
+    const file = queue.shift() as string;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const text = readFileSync(file, "utf8");
+    for (const m of text.matchAll(/^import\s+(type\s+)?([\s\S]*?)\s+from\s+"([^"]+)";/gm)) {
+      if (m[1]) continue;
+      const spec = m[3] as string;
+      if (spec.startsWith(".")) {
+        const path = sourceOf(file, spec);
+        if (path) queue.push(path);
+        else unresolved.push(`${relative(repo, file)}: ${spec}`);
+      } else if (spec === "@caelo-cms/shared") {
+        const names = (m[2] as string)
+          .replace(/[{}]/g, "")
+          .split(",")
+          .map((part) => part.trim())
+          .filter((part) => part !== "" && !part.startsWith("type "));
+        for (const name of names) {
+          const original = name.split(/\s+as\s+/)[0] as string;
+          const found = exporter(sharedIndex, original, new Set());
+          if (found) queue.push(found);
+          else unresolved.push(`${relative(repo, file)}: @caelo-cms/shared ${original}`);
+        }
+      }
+    }
+  }
+  return { reached: [...seen].map((file) => relative(repo, file)).sort(), unresolved };
+}

@@ -535,6 +535,11 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${A}/ops/security_headers.ts`,
   `${SHARED}/site-security-headers.ts`,
   // Owner-only and install-time surfaces.
+  // The way to a release through stepping stones (#1993) and the roll
+  // configuration history it judges stones by: read by the update jobs
+  // and Settings → Updates, never by the AI's tools.
+  `${SHARED}/update-path.ts`,
+  `${SHARED}/roll-config.ts`,
   `${A}/platform-updates/**`,
   `${A}/ops/platform-update*.ts`,
   `${A}/ops/platform_health.ts`,
