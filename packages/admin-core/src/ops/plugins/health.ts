@@ -30,7 +30,7 @@
  */
 
 import { hostInstanceId, LIVE_WINDOW_MS } from "@caelo-cms/plugin-host";
-import { type TransactionRunner, textArray } from "@caelo-cms/query-api";
+import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
 import { expectedPassEnd } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -398,47 +398,65 @@ export async function readPluginHealth(
   }[];
 
   // #1729 — consumers with a rebuild pending: one row per plugin at most
-  // (plugins.slug unique, change_consumers_plugin_idx). #1998 — with its
-  // draft feed pass's progress (plugin_draft_feed_states by its key).
+  // (plugins.slug unique, change_consumers_plugin_idx).
   const rebuilding = (await tx.execute(sql`
-    SELECT p.slug AS plugin_slug, (c.rebuild_cursor IS NOT NULL) AS resumable,
-           c.updated_at AS since, COALESCE(st.pass_done, 0) AS done,
-           COALESCE(st.pass_total, 0) AS total, st.pass_reason AS reason,
-           (extract(epoch FROM st.pass_started_at) * 1000)::float8 AS started_ms,
-           (extract(epoch FROM clock_timestamp()) * 1000)::float8 AS now_ms
+    SELECT p.slug AS plugin_slug, p.id::text AS plugin_id,
+           (c.rebuild_cursor IS NOT NULL) AS resumable, c.updated_at AS since
     FROM plugins p
     JOIN change_consumers c ON c.plugin_id = p.id
-    LEFT JOIN plugin_draft_feed_states st ON st.plugin_id = p.id AND st.pass_digest IS NOT NULL
     WHERE p.slug = ANY(${slugArray}) AND c.rebuild_pending
   `)) as unknown as {
     plugin_slug: string;
+    plugin_id: string;
     resumable: boolean;
     since: string | Date;
-    done: number;
-    total: number;
-    reason: "new" | "version" | "settings" | "request" | null;
-    started_ms: number | null;
-    now_ms: number;
   }[];
+  // #1998 — the draft feed's pass of those plugins, by its key: only read
+  // while one rebuilds, so a plugin list at rest pays no statement for it.
+  const passes =
+    rebuilding.length === 0
+      ? []
+      : ((await tx.execute(sql`
+    SELECT plugin_id::text AS plugin_id, pass_done AS done, pass_total AS total,
+           pass_reason AS reason,
+           (extract(epoch FROM pass_started_at) * 1000)::float8 AS started_ms,
+           (extract(epoch FROM clock_timestamp()) * 1000)::float8 AS now_ms
+    FROM plugin_draft_feed_states
+    WHERE plugin_id = ANY(${uuidArray(rebuilding.map((r) => r.plugin_id))})
+      AND pass_digest IS NOT NULL
+  `)) as unknown as {
+          plugin_id: string;
+          done: number;
+          total: number;
+          reason: "new" | "version" | "settings" | "request" | null;
+          started_ms: number | null;
+          now_ms: number;
+        }[]);
+  const passOf = new Map(passes.map((p) => [p.plugin_id, p] as const));
   const rebuildBySlug = new Map(
-    rebuilding.map((r) => [
-      r.plugin_slug,
-      {
-        resumable: r.resumable,
-        since: new Date(r.since).toISOString(),
-        done: Number(r.done),
-        total: Number(r.total),
-        reason: r.reason,
-        expectedEndAt: expectedPassEnd(
-          {
-            done: Number(r.done),
-            total: Number(r.total),
-            startedAt: r.started_ms === null ? null : new Date(Number(r.started_ms)),
-          },
-          Number(r.now_ms),
-        ),
-      },
-    ]),
+    rebuilding.map((r) => {
+      const pass = passOf.get(r.plugin_id);
+      return [
+        r.plugin_slug,
+        {
+          resumable: r.resumable,
+          since: new Date(r.since).toISOString(),
+          done: Number(pass?.done ?? 0),
+          total: Number(pass?.total ?? 0),
+          reason: pass?.reason ?? null,
+          expectedEndAt: pass
+            ? expectedPassEnd(
+                {
+                  done: Number(pass.done),
+                  total: Number(pass.total),
+                  startedAt: pass.started_ms === null ? null : new Date(Number(pass.started_ms)),
+                },
+                Number(pass.now_ms),
+              )
+            : null,
+        },
+      ];
+    }),
   );
   // Epic #1893 — one row per collect or both table and environment
   // (plugin_collect_state's primary key leads with plugin_id).
