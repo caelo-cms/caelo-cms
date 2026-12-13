@@ -407,11 +407,11 @@ async function applyPendingRows(
   let after: { pluginId: string; recordId: string } | null = null;
   for (;;) {
     const part = (await tx.execute(sql`
-      SELECT id::text AS record_id, plugin_id::text AS plugin_id, table_name, writes
-      FROM plugin_feed_rows_pending
-      WHERE run_id = ${runId}::uuid
-        ${after === null ? sql`` : sql`AND (plugin_id, id) > (${after.pluginId}::uuid, ${after.recordId}::bigint)`}
-      ORDER BY plugin_id, id LIMIT ${PENDING_ROWS_PART}
+      SELECT p.id::text AS record_id, p.plugin_id::text AS plugin_id, p.table_name, p.writes
+      FROM plugin_feed_rows_pending p
+      WHERE p.run_id = ${runId}::uuid
+        ${after === null ? sql`` : sql`AND (p.plugin_id, p.id) > (${after.pluginId}::uuid, ${after.recordId}::bigint)`}
+      ORDER BY p.plugin_id, p.id LIMIT ${PENDING_ROWS_PART}
     `)) as unknown as {
       record_id: string;
       plugin_id: string;

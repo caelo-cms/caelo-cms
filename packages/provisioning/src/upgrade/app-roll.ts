@@ -77,6 +77,7 @@ import {
   liveVolumes,
   planContractEnv,
   planCpuIdle,
+  planEnvUpdate,
   planLabels,
   planMaxInstances,
   planMediaVolume,
@@ -213,6 +214,12 @@ export interface AppRollPlan {
   readonly services: readonly RollPlan[];
   /** #1772 — what sized the admin's pools and every service's scale-out. */
   readonly budget: AppRollBudget;
+  /**
+   * #1993 — a stepping stone's plan: the services keep their configuration
+   * but for the connection budget (`keepConfiguration`). No converge
+   * adjusts it.
+   */
+  readonly keepConfiguration?: true;
   /** Notes for the operator (e.g. a memory limit left as is). */
   readonly warnings: readonly string[];
   /**
@@ -402,6 +409,16 @@ export async function planAppRoll(
      * plan reads it.
      */
     readonly database?: LiveDatabase;
+    /**
+     * #1993 — a stepping stone: roll its images and keep every service's
+     * configuration (env, secret files, volumes, resources) as it is, but
+     * for the connection budget, which this code computes for the database
+     * server as it runs ({@link planKeepingConfiguration}). The stone's
+     * infrastructure contract is the one the services were configured for,
+     * so this code's own contract (a newer release's) must not be applied
+     * to it.
+     */
+    readonly keepConfiguration?: boolean;
   },
 ): Promise<PlanResult> {
   const services: ServicePlan[] = [];
@@ -445,6 +462,8 @@ export async function planAppRoll(
     return { ok: false, error: `${BUDGET_REFUSED}: ${budgeted.error}` };
   }
   const { budget } = budgeted;
+  if (checks.keepConfiguration)
+    return planKeepingConfiguration(install, services, budget, run, checks);
   const env = planEnv(install, services, {}, budget);
   if (!env.ok)
     return { ok: false, error: `the install's env contract can't be applied: ${env.error}` };
@@ -517,31 +536,18 @@ export async function planAppRoll(
     // #1463, #1772 — every instance holds its pools' connections and their
     // memory, so the scale-out rides the roll with the pool env (planEnv),
     // and so do the records of what Caelo set.
-    const most = budgetedMaxInstances(budget, s.slug);
-    const scale =
-      most === null
-        ? null
-        : planMaxInstances(s.liveMaxInstances, most.count, {
-            why: most.why,
-            liveMin: s.liveMinInstances,
-            exact: most.exact,
-          });
-    const records =
-      s.slug === "admin" || s.slug === "gateway"
-        ? planLabels(s.liveLabels, budget.scaleOut.recordLabels[s.slug])
-        : [];
-    const scaleFlags = [...(scale?.ok ? scale.flags : []), ...records];
+    const scaling = budgetScaling(budget, s);
     return {
       ...s,
       envFlags: env.services[s.slug].flags,
       envChanges: env.services[s.slug].changes,
-      resourceFlags: [...memoryFlags, ...timeoutFlags, ...cpuFlags, ...vpcFlags, ...scaleFlags],
+      resourceFlags: [...memoryFlags, ...timeoutFlags, ...cpuFlags, ...vpcFlags, ...scaling.flags],
       resourceChanges: [
         ...memoryFlags.map((f) => `${s.liveMemory ?? "(default)"} → ${f}`),
         ...(timeout?.ok ? timeout.changes : []),
         ...(cpu.ok ? cpu.changes : []),
         ...(vpc?.ok ? vpc.changes : []),
-        ...(scale?.ok ? scale.changes : []),
+        ...scaling.changes,
       ],
       volumeFlags: [...(s.slug === "admin" ? media.flags : []), ...secretFiles[s.slug].flags],
       volumeChanges: [...(s.slug === "admin" ? media.changes : []), ...secretFiles[s.slug].changes],
@@ -565,6 +571,113 @@ export async function planAppRoll(
       budget,
       warnings,
       databaseHostPending: env.databaseHostPending,
+    },
+  };
+}
+
+/**
+ * #1463, #1772 — the maximum instances the budget gives a service and the
+ * budget's records on it, as roll flags and change lines.
+ */
+function budgetScaling(
+  budget: AppRollBudget,
+  s: ServicePlan,
+): { readonly flags: readonly string[]; readonly changes: readonly string[] } {
+  const most = budgetedMaxInstances(budget, s.slug);
+  const scale =
+    most === null
+      ? null
+      : planMaxInstances(s.liveMaxInstances, most.count, {
+          why: most.why,
+          liveMin: s.liveMinInstances,
+          exact: most.exact,
+        });
+  const records =
+    s.slug === "admin" || s.slug === "gateway"
+      ? planLabels(s.liveLabels, budget.scaleOut.recordLabels[s.slug])
+      : [];
+  return {
+    flags: [...(scale?.ok ? scale.flags : []), ...records],
+    changes: scale?.ok ? scale.changes : [],
+  };
+}
+
+/** The connection budget's env of one service: the pools (#1463, #1772). */
+function budgetEnv(budget: AppRollBudget, slug: RollSlug): readonly CloudRunEnvVar[] {
+  switch (slug) {
+    case "admin":
+      return budget.scaleOut.env.admin;
+    case "gateway":
+    case "staging-gateway":
+      return GATEWAY_POOL_ENV;
+    case "mcp-auth-proxy":
+      return [];
+  }
+}
+
+/**
+ * #1993 — the plan of a stepping stone that keeps the services'
+ * configuration (`keepConfiguration`): its images, plus the connection
+ * budget computed for the database server as it runs (the pools' env, the
+ * maximum instances, the budget's records). Nothing else of this code's
+ * contract is applied: env, secret files, volumes, memory, CPU, timeout and
+ * egress stay as they are. The budget is the one part a stone's own roll
+ * may have changed with the same infrastructure contract (#1854 in
+ * v0.12.26), and its env reads the same in every release since v0.12.19
+ * (update-path.ts). The pre-flights still run: the budget's (in the
+ * caller) and the #954 volume check, since a volume on a deleted secret
+ * refuses every new revision.
+ */
+async function planKeepingConfiguration(
+  install: AppRollInstall,
+  services: readonly ServicePlan[],
+  budget: AppRollBudget,
+  run: GcloudRunner,
+  checks: { readonly secretVolumes: boolean },
+): Promise<PlanResult> {
+  const orphaned: string[] = [];
+  for (const s of checks.secretVolumes ? services : []) {
+    orphaned.push(
+      ...(await findVolumesWithMissingSecrets(
+        s.liveVolumes,
+        { serviceName: s.serviceName, projectId: install.projectId, region: install.region },
+        [],
+        run,
+      )),
+    );
+  }
+  if (orphaned.length > 0) {
+    return { ok: false, error: `a service can't take a new revision: ${orphaned.join(" ")}` };
+  }
+  const rolls: RollPlan[] = [];
+  for (const s of services) {
+    const env = planEnvUpdate(s.liveEnv, budgetEnv(budget, s.slug));
+    if (!env.ok) {
+      return {
+        ok: false,
+        error: `the ${s.slug}'s connection budget can't be applied: ${env.error}`,
+      };
+    }
+    const scaling = budgetScaling(budget, s);
+    rolls.push({
+      ...s,
+      envFlags: env.flags,
+      envChanges: env.changes,
+      resourceFlags: scaling.flags,
+      resourceChanges: scaling.changes,
+      volumeFlags: [],
+      volumeChanges: [],
+    });
+  }
+  const note = budgetNote(budget);
+  return {
+    ok: true,
+    plan: {
+      install,
+      services: rolls,
+      budget,
+      warnings: note === null ? [] : [note],
+      keepConfiguration: true,
     },
   };
 }
@@ -749,6 +862,8 @@ function planEnv(
 export function adjustingEnv(plan: AppRollPlan, adjust: EnvAdjustments): AppRollPlan {
   const extra = Object.values(adjust.extraEnv ?? {}).some((v) => (v?.length ?? 0) > 0);
   if ((adjust.leaveUntouched?.length ?? 0) === 0 && !extra && !adjust.databaseHost) return plan;
+  // A roll that keeps the configuration (a stepping stone) adjusts none.
+  if (plan.keepConfiguration) return plan;
   const env = planEnv(plan.install, plan.services, adjust, plan.budget);
   if (!env.ok) return plan;
   return {

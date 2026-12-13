@@ -149,12 +149,16 @@ export const contentFeedDraftIdsOp = defineOperation({
   output: z.object({ ids: z.array(z.string()) }),
   handler: async (_ctx, input, tx) => {
     // The primary key in order, the main rows only: a branch's own rows
-    // reach the plugin with that branch's batches.
-    const after = input.after ? sql`AND id > ${input.after}::uuid` : sql``;
+    // reach the plugin with that branch's batches. Ordered by the column,
+    // not by the text the select names `id`: that order is the same, but
+    // only the column's reads the next chunk off the index. Sorted by the
+    // text, each chunk read and sorted every row after the cursor, and a
+    // pass over 1.85 million instances (50,000 pages) never ended (#1995).
+    const after = input.after ? sql`AND t.id > ${input.after}::uuid` : sql``;
     const rows = (await tx.execute(sql`
-      SELECT id::text AS id FROM ${TABLES[input.kind]}
-      WHERE chat_branch_id IS NULL AND deleted_at IS NULL ${after}
-      ORDER BY id LIMIT ${input.limit}
+      SELECT t.id::text AS id FROM ${TABLES[input.kind]} AS t
+      WHERE t.chat_branch_id IS NULL AND t.deleted_at IS NULL ${after}
+      ORDER BY t.id LIMIT ${input.limit}
     `)) as unknown as { id: string }[];
     return ok({ ids: rows.map((r) => r.id) });
   },

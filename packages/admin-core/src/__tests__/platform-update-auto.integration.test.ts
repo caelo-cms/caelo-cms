@@ -927,7 +927,12 @@ describe("runAutoUpdateTick (the loop's body)", () => {
         gateway: `sha256:${"b".repeat(64)}`,
         ops: `sha256:${"c".repeat(64)}`,
       },
-      minFromVersion: "0.1.0",
+      // At or below every installed version, the source tree's 0.0.0
+      // included: these releases apply directly. A floor above the install
+      // (the 0.1.0 these fixtures had) is a release the target's own job
+      // refuses (`min-from-version`), which the scheduler no longer queues
+      // when it cannot see a way (#1993; see the test below).
+      minFromVersion: "0.0.0",
       infraContractVersion,
       migrations: {
         contract: false,
@@ -967,6 +972,29 @@ describe("runAutoUpdateTick (the loop's body)", () => {
     const [n] = await notifications();
     expect(n).toMatchObject({ kind: "scheduled", delivery_status: "no_transport" });
     expect(lines.join("\n")).toContain("not sent");
+  });
+
+  it("#1993: queues nothing for a release above its direct floor when no release list is stored", async () => {
+    await setPolicy({ soakHours: 0, securitySoakHours: 0 });
+    // setLatest stores no release list (recent_releases NULL).
+    await setLatest(NEXT_PATCH, 1);
+    const above = async (v: string) => {
+      const m = manifest(v, 2);
+      return { ...m, manifest: { ...m.manifest, minFromVersion: NEXT_PATCH } };
+    };
+    const out = await runAutoUpdateTick({
+      adapter,
+      registry,
+      upgrader: () => ({ ok: true, trigger }),
+      converge: () => ({ ok: true, trigger: null }),
+      readManifest: above,
+      provider: "gcp",
+      holder: "test",
+      log: () => {},
+    });
+    expect(out).toMatchObject({ ran: true, requestId: null });
+    expect(out.action).not.toBe("install");
+    expect(await requests()).toHaveLength(0);
   });
 
   it("does not queue an infra-changing release; sends the email through the transport", async () => {
@@ -1079,7 +1107,8 @@ describe("runAutoUpdateTick on self-hosted: through the update agent", () => {
         gateway: `sha256:${"b".repeat(64)}`,
         ops: `sha256:${"c".repeat(64)}`,
       },
-      minFromVersion: "0.1.0",
+      // At or below every installed version (see the gcp fixture above).
+      minFromVersion: "0.0.0",
       // Ignored on self-hosted: its Compose setup is rendered by the release itself.
       infraContractVersion: 9,
       migrations: {

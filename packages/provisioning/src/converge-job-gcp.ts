@@ -19,7 +19,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CAELO_VERSION } from "@caelo-cms/shared";
+import { CAELO_VERSION, fetchReleaseVersions } from "@caelo-cms/shared";
 import { readConvergeCheckpoint, writeConvergeCheckpoint } from "./converge-checkpoint.js";
 import type { ConvergeJobDeps, ConvergeQueue, ConvergeUpgradeOutcome } from "./converge-job.js";
 import { isSelfGrantableRole } from "./converge-job-preflight.js";
@@ -52,6 +52,7 @@ import { hasLocalPulumiState, opsBucketName } from "./state-backend.js";
 import { acquireBucketStateLock, GcsStateStore, realSyncGcloud } from "./state-store.js";
 import { lookupFailure, resolveGcpResourceName } from "./upgrade/gcp-lookup.js";
 import { releaseImageRef, verifyCosignAll } from "./upgrade/release-images.js";
+import { rollStoneKeepingConfiguration } from "./upgrade/stone-roll.js";
 import { upgradeGcpInstallOutcome } from "./upgrade/upgrade.js";
 import { gcloudIamTester, healthProbeFor, type UpgraderPlacement } from "./upgrader-gcp.js";
 import type { JobLog } from "./upgrader-reporter.js";
@@ -155,12 +156,18 @@ export function gcpConvergeDeps(
   // Peeks only (uncached); the upgrade writes through install-state.ts.
   const store = new GcsStateStore(bucket, mkdtempSync(join(tmpdir(), "caelo-converge-")));
 
-  const upgrade: ConvergeJobDeps["upgrade"] = async ({
-    manifest: m,
-    reporter,
-    resume,
-    onCheckpoint,
-  }) => {
+  /**
+   * What every stage-2 step starts with: the install mirrored from its
+   * bucket, and its records confirmed against what is deployed. Null (with
+   * the reason on the timeline) when they cannot be trusted.
+   */
+  const prepare = async (
+    reporter: Parameters<ConvergeJobDeps["upgrade"]>[0]["reporter"],
+  ): Promise<{
+    readonly installId: string;
+    readonly meta: InstallMetadata & { provider: "gcp" | "gcp-firebase"; region: string };
+    readonly recordRolledRelease: typeof import("./lifecycle.js").recordRolledRelease;
+  } | null> => {
     // The container starts empty: mirror the install from its bucket, as
     // the install job does, so install-state.ts reads and writes it there.
     const attached = attachInstall(projectId, {
@@ -170,7 +177,7 @@ export function gcpConvergeDeps(
     });
     if (!attached.ok) {
       reporter.error(`Could not read the install's records: ${attached.error}`);
-      return { ok: false, rolledBack: false, unrecorded: null };
+      return null;
     }
     const installId = attached.installId;
     // Lazily: the CLI's lifecycle module (clack, the wizards' Pulumi
@@ -179,7 +186,7 @@ export function gcpConvergeDeps(
     const meta = readMetadata(installId) as InstallMetadata;
     if ((meta.provider !== "gcp" && meta.provider !== "gcp-firebase") || !meta.region) {
       reporter.error(`install.json of ${installId} is not a Google Cloud install with a region.`);
-      return { ok: false, rolledBack: false, unrecorded: null };
+      return null;
     }
     // #883 review — install.json is writable by the upgrader's account
     // (install/ in the ops bucket), and this job runs as the provisioner:
@@ -201,7 +208,7 @@ export function gcpConvergeDeps(
       reporter.error(
         `Nothing was changed: the install's records name ${meta.ownerEmail} as Owner, which this update could not confirm against the admin's current access settings (${ownerCheck}). Run the update once from Cloud Shell or the computer you installed from.`,
       );
-      return { ok: false, rolledBack: false, unrecorded: null };
+      return null;
     }
     const admin = await resolveGcpResourceName(
       run,
@@ -224,8 +231,24 @@ export function gcpConvergeDeps(
       reporter.error(
         `Nothing was changed: the install's records name ${meta.domain} in ${meta.region}, which this update could not confirm against what the admin serves today (${siteCheck}). Run the update once from Cloud Shell or the computer you installed from.`,
       );
-      return { ok: false, rolledBack: false, unrecorded: null };
+      return null;
     }
+    return {
+      installId,
+      meta: meta as InstallMetadata & { provider: "gcp" | "gcp-firebase"; region: string },
+      recordRolledRelease,
+    };
+  };
+
+  const upgrade: ConvergeJobDeps["upgrade"] = async ({
+    manifest: m,
+    reporter,
+    resume,
+    onCheckpoint,
+  }) => {
+    const prepared = await prepare(reporter);
+    if (!prepared) return { ok: false, rolledBack: false, unrecorded: null };
+    const { installId, meta, recordRolledRelease } = prepared;
     // Why install.json is unrecorded, or null once it records the release.
     let unrecorded: string | null = null;
     let converged = false;
@@ -300,11 +323,74 @@ export function gcpConvergeDeps(
     return result;
   };
 
+  // #1993 — a stepping stone that keeps the services' configuration
+  // (upgrade/stone-roll.ts): the same prologue, no converge.
+  const rollKeepingConfiguration: ConvergeJobDeps["rollKeepingConfiguration"] = async ({
+    manifest: m,
+    reporter,
+    resume,
+    onCheckpoint,
+  }) => {
+    const prepared = await prepare(reporter);
+    if (!prepared) return { ok: false, rolledBack: false, unrecorded: null };
+    const { installId, meta, recordRolledRelease } = prepared;
+    const images = manifestServiceImages(m);
+    if (!images.ok) {
+      reporter.error(`Nothing was changed: ${images.error}`);
+      return { ok: false, rolledBack: false, unrecorded: null };
+    }
+    let unrecorded: string | null = null;
+    const outcome = await rollStoneKeepingConfiguration(
+      {
+        provider: meta.provider,
+        projectId,
+        region: meta.region,
+        env: GCP_STACK_ENV,
+        domain: meta.domain,
+        stagingHost: installStagingHost(meta),
+        credentials: "job",
+      },
+      { version: m.version, images: images.images, migrationsContract: m.migrations.contract },
+      {
+        run,
+        sleep: realSleep,
+        reporter,
+        verifyImages: verifyCosignAll,
+        migrate: (imageRef) =>
+          runMigrationsViaCloudRunJob(
+            { projectId, region: meta.region, imageOverride: imageRef },
+            { run },
+          ),
+        healthProbe: (plan) => healthProbeFor(run, http, plan, { accessJustChanged: false }),
+        recordDigests: async (digests) => {
+          const records = await recordRolledRelease(installId, meta.provider, digests, m.version, {
+            runsIn: "job-container",
+            manifest: m,
+          });
+          unrecorded = records.installJson.ok ? null : records.installJson.reason;
+        },
+        ...(resume ? { resume } : {}),
+        onCheckpoint,
+      },
+    );
+    return outcome.ok && unrecorded === null
+      ? { ok: true, converged: false }
+      : {
+          ok: false,
+          rolledBack: !outcome.ok && outcome.rolledBack,
+          unrecorded: outcome.ok ? unrecorded : null,
+        };
+  };
+
   return {
     queue,
     secureDatabase,
     projectId,
     region,
+    rollKeepingConfiguration,
+    // #1993 — the fixed registry's tag list; each release it names is
+    // verified through fetchManifest before the job uses it.
+    listReleases: () => fetchReleaseVersions({ fetch: (url, init) => fetch(url, init) }),
     iam: gcloudIamTester(run, http),
     grantOwnRole: async (role) => {
       const args = selfGrantArgs(projectId, role);
