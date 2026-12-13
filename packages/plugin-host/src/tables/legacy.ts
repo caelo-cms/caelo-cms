@@ -215,9 +215,9 @@ const coreRowsOp = defineOperation({
   output: z.object({ rows: z.array(z.object({ id: z.string(), values: z.unknown() })) }),
   handler: async (_ctx, input, tx) => {
     const rows = (await tx.execute(sql`
-      SELECT id::text AS id, row_values AS values FROM plugin_legacy_rows
-       WHERE plugin_slug = ${input.slug} AND table_name = ${input.table}
-       ORDER BY id LIMIT ${LEGACY_BATCH_ROWS}
+      SELECT r.id::text AS id, r.row_values AS values FROM plugin_legacy_rows r
+       WHERE r.plugin_slug = ${input.slug} AND r.table_name = ${input.table}
+       ORDER BY r.id LIMIT ${LEGACY_BATCH_ROWS}
     `)) as unknown as { id: string; values: unknown }[];
     return ok({ rows });
   },

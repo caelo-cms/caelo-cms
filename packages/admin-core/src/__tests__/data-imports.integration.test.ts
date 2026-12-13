@@ -21,7 +21,7 @@ import type { ExecutionContext, MediaStorageAdapter } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { type ImportKind, pluginImportKind } from "../data-imports/kinds.js";
 import { redirectsImportKind } from "../data-imports/kinds-redirects.js";
-import { mergeChatImports, stampImportsForRun } from "../data-imports/release.js";
+import { importsUnbuiltIn, mergeChatImports, stampImportsForRun } from "../data-imports/release.js";
 import { type DataImportDeps, runDataImport, undoDataImport } from "../data-imports/run.js";
 import { drainProjectionOnce, stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
@@ -51,6 +51,8 @@ let staging: DatabaseAdapter;
 let registry: OperationRegistry;
 let pageId = "";
 let targetId = "";
+/** A second staging target (review of #1972: several staging targets). */
+let otherTargetId = "";
 
 /** A media store in memory: uploads never touch the disk here. */
 const files = new Map<string, Uint8Array>();
@@ -227,11 +229,11 @@ async function importOk(input: Parameters<typeof runDataImport>[2]) {
 }
 
 /** A finished deploy run started at `startedAt`, for the release pointers. */
-async function run(startedAt: string): Promise<string> {
+async function run(startedAt: string, target = targetId): Promise<string> {
   return admin(async (tx) => {
     const [r] = (await tx`
       INSERT INTO deploy_runs (target_id, actor_id, status, started_at, finished_at)
-      VALUES (${targetId}::uuid, ${SYSTEM.actorId}::uuid, 'succeeded', ${startedAt}::timestamptz, now())
+      VALUES (${target}::uuid, ${SYSTEM.actorId}::uuid, 'succeeded', ${startedAt}::timestamptz, now())
       RETURNING id::text AS id`) as { id: string }[];
     const empty = JSON.stringify({
       version: 1,
@@ -257,6 +259,23 @@ async function point(env: "live" | "staging", runId: string): Promise<void> {
 
 async function stamp(runId: string): Promise<void> {
   await adapter.withAdminTransaction(SYSTEM, (tx) => stampImportsForRun(tx, runId));
+}
+
+/** What Publish live of the Stage `runId` would refuse (release.ts `importsUnbuiltIn`). */
+async function unbuilt(runId: string): Promise<{ id: string; undo: boolean; heldBy: string }[]> {
+  const rows = await adapter.withAdminTransaction(SYSTEM, (tx) => importsUnbuiltIn(tx, runId));
+  return rows.map((r) => ({ id: r.id, undo: r.undo, heldBy: r.heldBy }));
+}
+
+/** The run ended at `at`. */
+async function setFinished(runId: string, at: string): Promise<void> {
+  await admin(
+    (tx) => tx`UPDATE deploy_runs SET finished_at = ${at}::timestamptz WHERE id = ${runId}::uuid`,
+  );
+}
+
+async function setStatus(runId: string, status: "failed" | "succeeded"): Promise<void> {
+  await admin((tx) => tx`UPDATE deploy_runs SET status = ${status} WHERE id = ${runId}::uuid`);
 }
 
 /**
@@ -323,6 +342,10 @@ beforeAll(async () => {
       INSERT INTO deploy_targets (env, name, out_dir) VALUES ('staging', ${`${P}-target`}, '/tmp/tdi')
       RETURNING id::text AS id`) as { id: string }[];
     targetId = target?.id ?? "";
+    const [other] = (await tx`
+      INSERT INTO deploy_targets (env, name, out_dir) VALUES ('staging', ${`${P}-target-b`}, '/tmp/tdi-b')
+      RETURNING id::text AS id`) as { id: string }[];
+    otherTargetId = other?.id ?? "";
   });
   await wipe();
 });
@@ -330,9 +353,11 @@ beforeAll(async () => {
 afterAll(async () => {
   await wipe();
   await admin(async (tx) => {
-    await tx`DELETE FROM projection_releases WHERE run_id IN (SELECT id FROM deploy_runs WHERE target_id = ${targetId}::uuid)`;
-    await tx`DELETE FROM deploy_runs WHERE target_id = ${targetId}::uuid`;
-    await tx`DELETE FROM deploy_targets WHERE id = ${targetId}::uuid`;
+    for (const id of [targetId, otherTargetId]) {
+      await tx`DELETE FROM projection_releases WHERE run_id IN (SELECT id FROM deploy_runs WHERE target_id = ${id}::uuid)`;
+      await tx`DELETE FROM deploy_runs WHERE target_id = ${id}::uuid`;
+      await tx`DELETE FROM deploy_targets WHERE id = ${id}::uuid`;
+    }
     await tx`DELETE FROM redirects WHERE from_path LIKE ${`/${P}-%`}`;
     await tx`DELETE FROM pages WHERE id = ${pageId}::uuid`;
     await tx`DELETE FROM plugins WHERE id = ${PLUGIN_ID}::uuid`;
@@ -505,6 +530,17 @@ describe("importing comments from a file", () => {
     const r2 = await run("2026-11-02T10:00:00Z");
     await stamp(r2);
     expect(await archived({ build: r2 })).toEqual([]);
+    // Review of #1972 — Publish live refuses a Stage that shows an undo no
+    // Stage it keeps pages from built: here the undo's Stage failed after a
+    // later Stage began (its pages may still show the rows).
+    const r3 = await run("2026-11-03T10:00:00Z");
+    expect(await unbuilt(r2)).toEqual([]);
+    expect(await unbuilt(r3)).toEqual([]);
+    await setStatus(r2, "failed");
+    expect(await unbuilt(r3)).toEqual([{ id: importId, undo: true, heldBy: "failed-stage" }]);
+    // r2 started after r1: r1 shows the import and built it.
+    expect(await unbuilt(r1)).toEqual([]);
+    await setStatus(r2, "succeeded");
     // A build that started before the undo was stamped still carries them.
     expect(await archived({ build: r1 })).toEqual(["Anna", "Ben"]);
     expect(await archived("live")).toEqual(["Anna", "Ben"]);
@@ -581,6 +617,86 @@ describe("a chat's import", () => {
 });
 
 describe("review findings", () => {
+  it("review of #1992 — a Stage that holds the stamp counts as built for another only when it ended first, whichever started first", async () => {
+    const report = await importOk({
+      kind: "comments",
+      rows: [
+        {
+          sourceKey: "ro:1",
+          page: `/${P}-page`,
+          authorName: "Rae",
+          content: "Reverse order",
+          submittedAt: "2019-05-04T10:00:00Z",
+        },
+      ],
+      sourceLabel: "reverse order",
+    });
+    const id = report.importId ?? "";
+    const mine = async (runId: string) => (await unbuilt(runId)).filter((r) => r.id === id);
+    // S1 starts and stamps the import. S2 starts later but takes the
+    // staging-publication lease first, plans without the import and ends;
+    // S1 ends after it. Before, Publish live of S2 (the latest Stage to
+    // start) went through because S1 started first, and shipped the page
+    // without the comment.
+    const s1 = await run("2027-01-01T10:00:00Z");
+    await stamp(s1);
+    const s2 = await run("2027-01-01T10:01:00Z");
+    await setFinished(s2, "2027-01-01T10:05:00Z");
+    await setFinished(s1, "2027-01-01T10:09:00Z");
+    expect(await mine(s2)).toEqual([{ id, undo: false, heldBy: "later-stage" }]);
+    // S1 ended first: S2 planned on its record.
+    await setFinished(s1, "2027-01-01T10:04:00Z");
+    expect(await mine(s2)).toEqual([]);
+    // A Stage that took the stamp over after S3 started and ended before S3
+    // planned built the pages S3 keeps: before, S3 was refused.
+    const s3 = await run("2027-01-01T11:00:00Z");
+    const taker = await run("2027-01-01T11:01:00Z");
+    await admin(
+      (tx) => tx`UPDATE data_imports SET staged_run_id = ${taker}::uuid WHERE id = ${id}::uuid`,
+    );
+    await setFinished(taker, "2027-01-01T11:03:00Z");
+    await setFinished(s3, "2027-01-01T11:08:00Z");
+    expect(await mine(s3)).toEqual([]);
+    await undoDataImport(deps(), CALLER, id);
+  });
+
+  it("review of #1972 — a Stage of another staging target leaves the stamp to the Stage that built the import, and Publish live of that target's next Stage is not refused", async () => {
+    const report = await importOk({
+      kind: "comments",
+      rows: [
+        {
+          sourceKey: "st:1",
+          page: `/${P}-page`,
+          authorName: "Sam",
+          content: "Two staging targets",
+          submittedAt: "2019-05-04T10:00:00Z",
+        },
+      ],
+      sourceLabel: "two staging targets",
+    });
+    const a1 = await run("2026-11-20T10:00:00Z");
+    await stamp(a1);
+    const holder = async (): Promise<string | null> => {
+      const [row] = await admin(
+        (tx) => tx`SELECT staged_run_id::text AS run FROM data_imports
+                   WHERE id = ${report.importId ?? ""}::uuid`,
+      );
+      return (row as { run: string | null } | undefined)?.run ?? null;
+    };
+    // Before, the other target's Stage took the stamp over, and Publish
+    // live of this target's next Stage refused the import its own Stage had
+    // built; its Stage took the stamp back in turn.
+    const b1 = await run("2026-11-21T10:00:00Z", otherTargetId);
+    await stamp(b1);
+    expect(await holder()).toBe(a1);
+    const a2 = await run("2026-11-22T10:00:00Z");
+    await stamp(a2);
+    expect(await holder()).toBe(a1);
+    expect(await unbuilt(a2)).toEqual([]);
+    expect(await unbuilt(b1)).toEqual([]);
+    await undoDataImport(deps(), CALLER, report.importId ?? "");
+  });
+
   it("a reply in a new import keeps the parent an earlier import holds", async () => {
     const first = await importOk({
       kind: "comments",

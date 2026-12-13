@@ -65,6 +65,7 @@ export type { HandoverQueue, JobClaim } from "./job-handover.js";
 export {
   INFRA_CONTRACT_PATHS,
   isInfraContractPath,
+  RELEASE_DIRECT_FROM_VERSION,
   RELEASE_MIN_FROM_VERSION,
 } from "./release-contract.js";
 export {

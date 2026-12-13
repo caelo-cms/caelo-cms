@@ -100,6 +100,10 @@ async function readCandidates(
           installedVersion: status.installedVersion,
           targetVersion: version,
           provider: opts.provider,
+          // #1993 — a release with no way from here (no stepping stone the
+          // update job could install) is never queued, nor one whose way
+          // cannot be told because no release list is stored (null).
+          releases: status.recentReleases?.map((r) => r.version) ?? null,
         },
         opts.readManifest,
       );

@@ -15,6 +15,7 @@ import {
   type PlatformUpdatePhase,
   type PlatformUpdateStatusValue,
   type UpdatePolicyMode,
+  updatePathText,
 } from "@caelo-cms/shared";
 
 /**
@@ -278,6 +279,15 @@ export interface UpdatePageInput {
     readonly checkedAt: string | null;
     /** The newest release raises the infrastructure contract (#817); null = not known. */
     readonly infraChange: boolean | null;
+    /**
+     * #1993 — the way to the newest release: the stepping stones the update
+     * installs first (`via`), or why there is none (`blocked`); null (or
+     * absent) = not known.
+     */
+    readonly updatePath?:
+      | { readonly via: readonly string[]; readonly holdForPlugins?: readonly string[] }
+      | { readonly blocked: string }
+      | null;
   };
   /** The most recent update request, or null. */
   readonly request: {
@@ -460,6 +470,21 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
       action: { kind: "logs", url: input.deadRunLogsUrl },
     };
   }
+  // #1993 — the update stopped at a stepping stone on purpose: the newest
+  // release changes shipped plugins the Owner approves here first.
+  if (
+    latest !== null &&
+    attempt?.status === "refused" &&
+    attempt.refusalCodes.includes("plugin-approval")
+  ) {
+    return {
+      kind: "update_available",
+      badge: { label: "Approve plugin changes", tone: "warning" },
+      sentence: `v${installed} is installed. Approve the plugin changes below, then Update installs v${latest}.`,
+      detail: attempt.statusReason,
+      action: installAction(input, latest, `Install v${latest}…`),
+    };
+  }
   if (latest !== null && (attempt?.status === "failed" || attempt?.status === "refused")) {
     const nothing = stoppedBeforeChange(input.events);
     return {
@@ -483,6 +508,29 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
       action: installAction(input, latest, "Try again…"),
     };
   }
+
+  // #1993 — no way from here to the newest release: no Install button that
+  // would only be refused. The reason names the step that exists (the
+  // stepping stone's own installer), or says that none does yet.
+  const path = status.updatePath ?? null;
+  if (latest !== null && path !== null && "blocked" in path) {
+    return {
+      kind: "update_available",
+      badge: { label: "Update available", tone: "warning" },
+      sentence: `v${latest} is available, but Caelo can't install it on this site yet.`,
+      detail: path.blocked,
+      action: { kind: "none" },
+    };
+  }
+  // "It installs v0.12.28 first, then v0.12.32, one after the other." — one
+  // click; or, when the newest release changes shipped plugins, it stops at
+  // the stone so the Owner approves them there first (#1993).
+  const pathLine =
+    path === null || !("via" in path) || path.via.length === 0 || latest === null
+      ? null
+      : (path.holdForPlugins?.length ?? 0) > 0
+        ? `This site runs a release too old to take v${latest} directly. Install update installs ${path.via.map((v) => `v${v}`).join(", then ")}, then asks you to approve the changes v${latest} makes to shipped plugins (${(path.holdForPlugins ?? []).join(", ")}); after that, Update installs v${latest}.`
+        : `This site runs a release too old to take v${latest} directly, so the update installs ${updatePathText(path.via, latest)}, one after the other: one click, one password.`;
 
   // 5. Only the Owner's own account can do it: Cloud Shell (or, self-hosted,
   //    the server). Never next to an Install button for the same release.
@@ -554,6 +602,7 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
             input.scheduler.skippedVersion === latest
               ? "You skipped its automatic install: it waits for you here, and the next newer release installs automatically again."
               : null,
+            pathLine,
             status.infraChange === true
               ? "This update also changes settings in your Google Cloud project, so it takes a little longer."
               : null,
@@ -569,9 +618,15 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
       kind: "scheduled",
       badge: { label: "Scheduled", tone: "secondary" },
       sentence: `v${scheduled.version} installs automatically on ${utcDayTime(scheduled.at)}.`,
-      detail: older
-        ? `It has been out longest without problems. v${latest} is the newest release; you can install it now.`
-        : null,
+      detail:
+        [
+          older
+            ? `It has been out longest without problems. v${latest} is the newest release; you can install it now.`
+            : null,
+          older ? null : pathLine,
+        ]
+          .filter((line): line is string => line !== null)
+          .join(" ") || null,
       action: installAction(input, latest, older ? `Install v${latest} now…` : "Install now…"),
       // Skipping changes what installs unattended: the Owner's permission.
       ...(input.canInstall

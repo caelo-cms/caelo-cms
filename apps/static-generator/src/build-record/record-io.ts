@@ -770,9 +770,9 @@ export async function* keptOffers(
   let after = "00000000-0000-0000-0000-000000000000";
   for (;;) {
     const rows = (await tx.execute(sql`
-      SELECT page_id::text AS page_id, observed FROM stage_page_records
-      WHERE target_id = ${targetId}::uuid AND built AND page_id > ${after}::uuid
-      ORDER BY page_id LIMIT ${KEPT_CHUNK}
+      SELECT r.page_id::text AS page_id, r.observed FROM stage_page_records r
+      WHERE r.target_id = ${targetId}::uuid AND r.built AND r.page_id > ${after}::uuid
+      ORDER BY r.page_id LIMIT ${KEPT_CHUNK}
     `)) as unknown as { page_id: string; observed: ObservedOffer | null }[];
     if (rows.length === 0) return;
     after = rows[rows.length - 1]?.page_id ?? after;
@@ -791,10 +791,10 @@ export async function* keptPages(
   let after = "00000000-0000-0000-0000-000000000000";
   for (;;) {
     const rows = (await tx.execute(sql`
-      SELECT page_id::text AS page_id, run_id::text AS run_id, files, entries
-      FROM stage_page_records
-      WHERE target_id = ${targetId}::uuid AND built AND page_id > ${after}::uuid
-      ORDER BY page_id LIMIT ${KEPT_CHUNK}
+      SELECT r.page_id::text AS page_id, r.run_id::text AS run_id, r.files, r.entries
+      FROM stage_page_records r
+      WHERE r.target_id = ${targetId}::uuid AND r.built AND r.page_id > ${after}::uuid
+      ORDER BY r.page_id LIMIT ${KEPT_CHUNK}
     `)) as unknown as {
       page_id: string;
       run_id: string;

@@ -443,7 +443,7 @@ export const mediaGetOp = defineOperation({
              created_at::text AS created_at
       FROM image_requests
       WHERE output_media_id = ${r.id}::uuid AND scope LIKE 'chat:%'
-      ORDER BY created_at DESC
+      ORDER BY image_requests.created_at DESC
       LIMIT 1
     `)) as unknown as {
       operation: "generate" | "edit";

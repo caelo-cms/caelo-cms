@@ -95,10 +95,17 @@ const FIXTURE_SCRIPT = `
       await tx\`DELETE FROM platform_update_requests\`;
       await tx\`UPDATE release_check_cache SET latest_version = \${process.env.E2E_LATEST || "99.0.0"},
                  latest_infra_change = NULL, infra_change_from = NULL, latest_owner_action = NULL,
-                 fetched_at = now() WHERE id = 1\`;
+                 latest_update_path = NULL, fetched_at = now() WHERE id = 1\`;
       await tx\`UPDATE platform_update_scheduler SET last_action = NULL, last_version = NULL,
                  last_wait_until = NULL, last_reason = NULL, skipped_version = NULL,
                  skipped_by = NULL, skipped_at = NULL\`;
+    } else if (op === "update-path") {
+      // What the release check stores about the way from this release (#1993).
+      const { CAELO_VERSION } = await import("@caelo-cms/shared");
+      await tx\`UPDATE release_check_cache
+                 SET latest_update_path = (\${process.env.E2E_PATH}::text)::jsonb,
+                     infra_change_from = \${CAELO_VERSION}
+               WHERE id = 1\`;
     } else if (op === "owner-action") {
       // What the release check stores from the newest release's manifest (#868).
       await tx\`UPDATE release_check_cache SET latest_owner_action = \${process.env.E2E_OWNER_ACTION}
@@ -311,7 +318,7 @@ const FIXTURE_SCRIPT = `
         UPDATE release_check_cache
            SET latest_version = NULL, release_url = NULL, release_notes = NULL,
                published_at = NULL, latest_infra_change = NULL, infra_change_from = NULL,
-               latest_owner_action = NULL, latest_plugins = NULL,
+               latest_owner_action = NULL, latest_plugins = NULL, latest_update_path = NULL,
                fetched_at = '1970-01-01T00:00:00Z'
          WHERE id = 1\`;
       await tx\`UPDATE platform_update_scheduler SET skipped_version = NULL, skipped_by = NULL,
@@ -940,6 +947,36 @@ test("#868 a breaking release says what the Owner does, from its release manifes
   await expect(page.getByTestId("release-notes-breaking")).toHaveText(
     "Before you update: Re-enter your email password in Settings → Email after the update.",
   );
+  runBunInline(FIXTURE_SCRIPT, { E2E_OP: "reset-install", E2E_EMAIL: REVIEWER_EMAIL });
+});
+
+test("#1993: an install below the release's direct floor sees the stepping stone before the click", async ({
+  page,
+}) => {
+  runBunInline(FIXTURE_SCRIPT, { E2E_OP: "reset-install", E2E_EMAIL: REVIEWER_EMAIL });
+  runBunInline(FIXTURE_SCRIPT, {
+    E2E_OP: "update-path",
+    E2E_EMAIL: REVIEWER_EMAIL,
+    E2E_PATH: JSON.stringify({ via: ["98.0.0"] }),
+  });
+  await login(page, "dev-owner@example.com", OWNER_PASSWORD);
+  await page.goto("/settings/updates");
+  await expect(card(page)).toHaveAttribute("data-state", "update_available");
+  await expect(page.getByTestId("update-state-detail")).toContainText(
+    `installs v98.0.0 first, then v${LATEST}, one after the other`,
+  );
+  await expect(page.getByTestId("open-install-dialog")).toHaveText(`Install v${LATEST}…`);
+
+  // No way from here: no Install button, and the reason names what exists.
+  const blocked = `v${LATEST} applies directly only over v98.0.0 or newer, and no release between this one and v${LATEST} applies over it. Caelo has to publish a release that bridges the gap; the next release check offers it here.`;
+  runBunInline(FIXTURE_SCRIPT, {
+    E2E_OP: "update-path",
+    E2E_EMAIL: REVIEWER_EMAIL,
+    E2E_PATH: JSON.stringify({ blocked }),
+  });
+  await page.reload();
+  await expect(page.getByTestId("update-state-detail")).toHaveText(blocked);
+  await expect(page.getByTestId("open-install-dialog")).toHaveCount(0);
   runBunInline(FIXTURE_SCRIPT, { E2E_OP: "reset-install", E2E_EMAIL: REVIEWER_EMAIL });
 });
 

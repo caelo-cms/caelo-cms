@@ -8,22 +8,31 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { ROLL_CONFIG_VERSION } from "@caelo-cms/shared";
 import type { GcloudResult } from "../gcloud.js";
 import type { GcloudRunner } from "../gcloud-retry.js";
+import { resolveRemoteMcpIdentity } from "../remote-mcp.js";
 import { MCP_ARMOR_RULE } from "../remote-mcp-edge.js";
 import type { HttpFetch } from "../runtime-secrets.js";
+import { remoteMcpIdentityEnv } from "../stack-contract.js";
+import { serviceRollArgs } from "../stack-converge.js";
+import { adminImageJobs } from "./admin-image-jobs.js";
 import {
   type AppRollInstall,
   type AppRollPlan,
+  adjustingEnv,
   executeAppRoll,
   planAppRoll,
   type ReleaseImage,
   type RollSlug,
+  rollServiceAccount,
 } from "./app-roll.js";
 import { restoreCommand, takeSqlBackup } from "./backup.js";
 import { needsConverge, startConverge } from "./converge.js";
 import { createIapHealthProbe, type HealthOutcome, type HealthProbe } from "./health.js";
 import type { UpgradeReporter } from "./reporter.js";
+import { rollStoneKeepingConfiguration, type StoneRollDeps } from "./stone-roll.js";
 import {
   type GcpUpgradeDeps,
   type GcpUpgradeTarget,
@@ -2529,3 +2538,588 @@ describe("takeSqlBackup", () => {
     expect(job.error).not.toContain("gcloud auth login");
   });
 });
+
+/**
+ * #1993 — a stepping stone whose infrastructure contract is the one the
+ * services were configured for (stone-roll.ts): its images, its migrations,
+ * the deep health check, and nothing of this code's own contract.
+ */
+describe("rollStoneKeepingConfiguration (#1993)", () => {
+  const stone = { version: "0.12.28", images: IMAGES, migrationsContract: false };
+  const deps = (
+    events: string[],
+    run: GcloudRunner,
+    over: Partial<StoneRollDeps> = {},
+  ): StoneRollDeps & { checkpoints: unknown[]; recorded: unknown[] } => {
+    const checkpoints: unknown[] = [];
+    const recorded: unknown[] = [];
+    return {
+      run,
+      sleep: noSleep,
+      reporter: recordingReporter().reporter,
+      verifyImages: async (images) => {
+        events.push(`verify ${images.map((i) => i.slug).join(",")}`);
+        return true;
+      },
+      migrate: async (imageRef) => {
+        events.push(`migrate ${imageRef}`);
+        return { ok: true };
+      },
+      healthProbe: async () => ({ ok: true, probe: fakeHealth(events) }),
+      recordDigests: async (d) => {
+        recorded.push(d);
+      },
+      onCheckpoint: (c) => checkpoints.push(c),
+      checkpoints,
+      recorded,
+      ...over,
+    };
+  };
+
+  it("rolls the images with the connection budget: no other env, secret, volume, resource or IAM change", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events);
+    const d = deps(events, run);
+    const r = await rollStoneKeepingConfiguration(INSTALL, stone, d);
+    expect(r).toEqual({ ok: true });
+    const rolls = calls.filter((c) => c.startsWith("run services update "));
+    expect(rolls).toHaveLength(4);
+    for (const roll of rolls) {
+      expect(roll).not.toMatch(
+        /--memory|--cpu|--timeout|--update-secrets|--remove-secrets|--remove-env-vars|--set-env-vars|--add-volume|--remove-volume|--vpc|--network|--cpu-throttling/,
+      );
+      for (const env of roll.match(/--update-env-vars=(\S+)/g) ?? []) {
+        expect(env).toMatch(
+          /^--update-env-vars=CAELO_DB_(PUBLIC_)?POOL_MAX=\d+(,CAELO_DB_(PUBLIC_)?POOL_MAX=\d+)*$/,
+        );
+      }
+    }
+    // The budget of the database server as it runs (#1854): the admin's pools
+    // and maximum instances, which a release's own roll sets since v0.12.26.
+    const admin = rolls.find((c) => c.includes(ADMIN)) ?? "";
+    expect(admin).toMatch(/--update-env-vars=CAELO_DB_POOL_MAX=\d+,CAELO_DB_PUBLIC_POOL_MAX=\d+/);
+    expect(admin).toMatch(/--max-instances=\d+/);
+    expect(calls.filter((c) => CONVERGE_WRITE.test(c))).toEqual([]);
+    // Verified first, then the backup, then its own migrations.
+    expect(indexOf(events, /^verify /)).toBeLessThan(indexOf(events, /sql backups create/));
+    expect(indexOf(events, /sql backups create/)).toBeLessThan(
+      indexOf(events, /^migrate registry\/admin@/),
+    );
+    expect(events).toContain("health deep 0.12.28");
+    expect(d.recorded).toEqual([
+      { admin: DIGEST.admin, gateway: DIGEST.gateway, "mcp-auth-proxy": DIGEST["mcp-auth-proxy"] },
+    ]);
+    // The rollback targets, then the backup, for a run killed half-way.
+    expect(d.checkpoints.map((c) => Object.keys(c as object)[0])).toEqual([
+      "priorRevisions",
+      "backup",
+    ]);
+  });
+
+  it("a resumed run keeps the interrupted run's backup and rollback targets", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events);
+    const priorRevisions = {
+      admin: "admin-before",
+      gateway: "gateway-before",
+      "staging-gateway": "staging-before",
+      "mcp-auth-proxy": "proxy-before",
+    };
+    const d = deps(events, run, { resume: { backup: BACKUP, priorRevisions } });
+    expect(await rollStoneKeepingConfiguration(INSTALL, stone, d)).toEqual({ ok: true });
+    expect(calls.some((c) => c.startsWith("sql backups create"))).toBe(false);
+    expect(d.checkpoints).toEqual([]);
+  });
+
+  it("unsigned images change nothing", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events);
+    const d = deps(events, run, { verifyImages: async () => false });
+    expect(await rollStoneKeepingConfiguration(INSTALL, stone, d)).toEqual({
+      ok: false,
+      rolledBack: false,
+    });
+    expect(calls.filter((c) => ANY_WRITE.test(c))).toEqual([]);
+  });
+
+  it("a failed deep health check puts the services back on what served before", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events);
+    const d = deps(events, run, {
+      healthProbe: async () => ({
+        ok: true,
+        probe: fakeHealth(events, { ok: false, error: "admin answered 503" }),
+      }),
+    });
+    expect(await rollStoneKeepingConfiguration(INSTALL, stone, d)).toEqual({
+      ok: false,
+      rolledBack: true,
+    });
+    expect(calls.some((c) => /update-traffic \S+ .*--to-revisions/.test(c))).toBe(true);
+    expect(d.recorded).toEqual([]);
+  });
+});
+
+describe("rollStoneKeepingConfiguration pre-flights (#1993 review)", () => {
+  it("refuses with nothing changed when the database server cannot be budgeted", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events, [
+      [/^sql instances describe /, ok(sqlInstanceJson("db-f1-micro", { max_connections: "6" }))],
+    ]);
+    const r = await rollStoneKeepingConfiguration(
+      INSTALL,
+      { version: "0.12.28", images: IMAGES, migrationsContract: false },
+      {
+        run,
+        sleep: noSleep,
+        reporter: recordingReporter().reporter,
+        verifyImages: async () => true,
+        migrate: async () => ({ ok: true }),
+        healthProbe: async () => ({ ok: true, probe: fakeHealth(events) }),
+        recordDigests: async () => {},
+      },
+    );
+    expect(r).toEqual({ ok: false, rolledBack: false });
+    expect(calls.filter((c) => ANY_WRITE.test(c))).toEqual([]);
+  });
+});
+
+/**
+ * #1993 — the roll golden: the exact arguments app-roll produces for fixed
+ * installs, recorded with the roll configuration they belong to. Any
+ * difference fails here. Changing what a roll applies therefore means
+ * re-recording the golden (CAELO_UPDATE_ROLL_GOLDEN=1 bun test
+ * packages/provisioning/src/upgrade/upgrade.test.ts), which only passes with
+ * ROLL_CONFIG_VERSION raised to the golden's number, and CI
+ * (scripts/roll-config-check.ts) refuses a changed golden without a raise
+ * against the main it lands on. A refactor leaves the golden alone and
+ * raises nothing (RELEASING.md, "Roll configuration").
+ *
+ * The installs cover what a roll can change:
+ *   - never budgeted (services as an older install left them: only the env
+ *     a roll needs to find the database and the site, no pool env, no
+ *     budget labels, no secret files), on both Google Cloud providers and
+ *     three database tiers, so every var and setting a roll would add
+ *     shows;
+ *   - converged on the current release: the live state is the first
+ *     install's roll applied to its services (labels, pool env, secrets),
+ *     with what an operator or an older contract left — the admin's memory
+ *     raised above the floor and its maximum instances raised outside
+ *     Caelo, the visitor gateway still mounting a retired secret file — so
+ *     the logic that only runs on live values shows too;
+ *   - the converge route: the converge's hooks (upgrade/converge.ts
+ *     `afterMigrations`) feed adjustingEnv the remote-MCP identity env
+ *     (resolveRemoteMcpIdentity) and the database's DNS host, here for an
+ *     install whose services still dial the instance's private IP.
+ *
+ * The golden also keeps the gcloud answers each install was recorded with
+ * (`answers`) and replays them, so an edit to this file's shared fixtures
+ * for another test cannot change it. Those answers are frozen: CI counts a
+ * changed or dropped answer of a recorded install like a changed argument
+ * (it could make a changed roll look the same). A call the recording does
+ * not have is answered by the fixtures and added at the next re-recording,
+ * which CI takes as coverage; new live state goes in a new install.
+ */
+describe("the roll golden (#1993)", () => {
+  const GOLDEN = new URL("./__tests__/roll-config.golden.json", import.meta.url);
+
+  type Recorded = Record<string, { readonly stdout: string; readonly exitCode: number }>;
+  interface Golden {
+    readonly rollConfigVersion: number;
+    readonly installs: Record<string, Record<string, readonly string[]>>;
+    readonly answers: Record<string, Recorded>;
+  }
+  interface GoldenInstall {
+    readonly install: AppRollInstall;
+    /** Fixture answers before the shared ones, built only when a call is not recorded. */
+    readonly overrides?: () => Promise<[RegExp, Answer][]>;
+    /** The converge route: what the converge's hooks hand adjustingEnv. */
+    readonly converge?: { readonly databaseHost: string };
+  }
+
+  const tier =
+    (name: string): (() => Promise<[RegExp, Answer][]>) =>
+    async () => [
+      [/^sql instances describe /, ok(sqlInstanceJson(name, { max_connections: "100" }))],
+    ];
+
+  const installs: Record<string, GoldenInstall> = {
+    "gcp-firebase on db-f1-micro": { install: INSTALL },
+    "gcp-firebase on db-custom-1-3840": { install: INSTALL, overrides: tier("db-custom-1-3840") },
+    "gcp-firebase on db-custom-2-7680": { install: INSTALL, overrides: tier("db-custom-2-7680") },
+    "gcp on db-f1-micro": { install: { ...INSTALL, provider: "gcp" } },
+    "gcp-firebase on db-f1-micro, converged on the current release": {
+      install: INSTALL,
+      overrides: convergedInstall,
+    },
+    "gcp-firebase on db-f1-micro, converge route, services on the private IP": {
+      install: INSTALL,
+      overrides: async () => [
+        [
+          new RegExp(`describe ${ADMIN} .*--format=json`),
+          ok(ADMIN_JSON.replaceAll("db1.p-label.europe-west1.sql-psa.goog", "10.20.0.3")),
+        ],
+        [
+          new RegExp(`describe ${GATEWAY} .*--format=json`),
+          ok(GATEWAY_JSON.replaceAll("db1.p-label.europe-west1.sql-psa.goog", "10.20.0.3")),
+        ],
+        [
+          new RegExp(`describe ${STAGING} .*--format=json`),
+          ok(STAGING_JSON.replaceAll("db1.p-label.europe-west1.sql-psa.goog", "10.20.0.3")),
+        ],
+      ],
+      converge: { databaseHost: "db1.p-label.europe-west1.sql-psa.goog" },
+    },
+  };
+
+  /**
+   * The live services after the first install's roll ran: its arguments
+   * applied to the fixture services (applyRollArgs), plus what an operator
+   * or an older contract left.
+   */
+  async function convergedInstall(): Promise<[RegExp, Answer][]> {
+    const { run } = fakeInstall([]);
+    const planned = await planAppRoll(INSTALL, IMAGES, run, { secretVolumes: true });
+    if (!planned.ok) throw new Error(planned.error);
+    const live: Record<string, string> = {
+      [ADMIN]: ADMIN_JSON,
+      [GATEWAY]: GATEWAY_JSON,
+      [STAGING]: STAGING_JSON,
+      [PROXY]: PROXY_JSON,
+    };
+    const out: [RegExp, Answer][] = [];
+    for (const p of planned.plan.services) {
+      const args = [...p.envFlags, ...p.resourceFlags, ...p.volumeFlags];
+      let json = applyRollArgs(live[p.serviceName] as string, ["--image", p.imageRef, ...args]);
+      if (p.slug === "admin") {
+        // Raised by the operator: above the floor, and set outside Caelo.
+        json = patchService(json, (svc) => {
+          svc.spec.template.spec.containers[0].resources = { limits: { memory: "4Gi" } };
+          svc.spec.template.metadata.annotations["autoscaling.knative.dev/maxScale"] = "3";
+        });
+      }
+      if (p.slug === "gateway") {
+        // An older contract's mount nothing reads any more (#1328).
+        json = patchService(json, (svc) => {
+          svc.spec.template.spec.volumes.push({
+            name: "operator-oauth-client",
+            secret: {
+              secretName: "caelo-production-operator-oauth-client",
+              items: [{ key: "latest", path: "client.json" }],
+            },
+          });
+          svc.spec.template.spec.containers[0].volumeMounts.push({
+            name: "operator-oauth-client",
+            mountPath: "/secrets/operator-oauth-client",
+          });
+        });
+      }
+      out.push([new RegExp(`describe ${p.serviceName} .*--format=json`), ok(json)]);
+    }
+    return out;
+  }
+
+  /** The arguments of every install, replaying `answers` first; returns what it was answered. */
+  async function rollArguments(
+    answers: Golden["answers"],
+  ): Promise<Pick<Golden, "installs" | "answers">> {
+    const out: Golden["installs"] = {};
+    const used: Golden["answers"] = {};
+    for (const [name, { install, overrides, converge }] of Object.entries(installs)) {
+      let fixtures: GcloudRunner | null = null;
+      const recorded = answers[name] ?? {};
+      const seen: Recorded = {};
+      const run: GcloudRunner = async (args) => {
+        const line = args.join(" ");
+        const replay = recorded[line];
+        if (!replay) fixtures ??= fakeInstall([], overrides ? await overrides() : []).run;
+        const answer = replay
+          ? {
+              ok: replay.exitCode === 0,
+              stdout: replay.stdout,
+              stderr: "",
+              exitCode: replay.exitCode,
+            }
+          : await (fixtures as GcloudRunner)(args);
+        seen[line] = { stdout: answer.stdout, exitCode: answer.exitCode };
+        return answer;
+      };
+      const planned = await planAppRoll(install, IMAGES, run, { secretVolumes: true });
+      if (!planned.ok) throw new Error(`${name}: ${planned.error}`);
+      let plan = planned.plan;
+      if (converge) {
+        const services = Object.fromEntries(
+          plan.services.map((p) => [p.slug, p.serviceName]),
+        ) as Record<RollSlug, string>;
+        const identity = await resolveRemoteMcpIdentity({ ...install, services }, { run });
+        if (!identity.ok) throw new Error(`${name}: ${identity.error}`);
+        plan = adjustingEnv(plan, {
+          leaveUntouched: [],
+          extraEnv: remoteMcpIdentityEnv(identity.identity),
+          databaseHost: converge.databaseHost,
+        });
+      }
+      const services: Record<string, readonly string[]> = {};
+      for (const p of plan.services) {
+        services[p.slug] = serviceRollArgs({
+          serviceName: p.serviceName,
+          region: install.region,
+          projectId: install.projectId,
+          imageRef: p.imageRef,
+          serviceAccount: rollServiceAccount(p.slug, install.projectId, install.env),
+          envFlags: p.envFlags,
+          resourceFlags: p.resourceFlags,
+          volumeFlags: p.volumeFlags,
+        });
+      }
+      services["jobs moved onto the admin's image"] = adminImageJobs(install.env).map(
+        (j) => j.name,
+      );
+      out[name] = services;
+      used[name] = Object.fromEntries(Object.entries(seen).sort(([a], [b]) => a.localeCompare(b)));
+    }
+    return { installs: out, answers: used };
+  }
+
+  it("app-roll applies exactly what the golden records, for the roll configuration it names", async () => {
+    const record = process.env.CAELO_UPDATE_ROLL_GOLDEN === "1";
+    const golden = (
+      record && !existsSync(GOLDEN) ? { answers: {} } : JSON.parse(readFileSync(GOLDEN, "utf8"))
+    ) as Golden;
+    const actual = await rollArguments(golden.answers ?? {});
+    if (record) {
+      const next: Golden = { rollConfigVersion: ROLL_CONFIG_VERSION, ...actual };
+      writeFileSync(GOLDEN, `${JSON.stringify(next, null, 2)}\n`);
+      return;
+    }
+    // A roll that applies something else is a new roll configuration: raise
+    // ROLL_CONFIG_VERSION with its step, then re-record (see above).
+    expect(actual.installs).toEqual(golden.installs);
+    expect(golden.rollConfigVersion).toBe(ROLL_CONFIG_VERSION);
+  });
+
+  it("the converged install rolls what only live values decide", async () => {
+    const golden = JSON.parse(readFileSync(GOLDEN, "utf8")) as Golden;
+    const converged = golden.installs[
+      "gcp-firebase on db-f1-micro, converged on the current release"
+    ] as Record<string, readonly string[]>;
+    const admin = (converged.admin ?? []).join(" ");
+    // Never lowers the memory the operator raised; no contract var to add.
+    expect(admin).not.toContain("--memory=");
+    expect(admin).not.toContain("--update-env-vars=");
+    // The retired secret file goes with its volume (#954).
+    expect((converged.gateway ?? []).join(" ")).toContain("--remove-volume=operator-oauth-client");
+    const route = golden.installs[
+      "gcp-firebase on db-f1-micro, converge route, services on the private IP"
+    ] as Record<string, readonly string[]>;
+    const routeAdmin = (route.admin ?? []).join(" ");
+    expect(routeAdmin).toContain("CAELO_ADMIN_URL=");
+    expect(routeAdmin).toContain("db1.p-label.europe-west1.sql-psa.goog");
+    expect(routeAdmin).not.toContain("10.20.0.3");
+  });
+});
+
+interface ServiceEnv {
+  name: string;
+  value?: string;
+  valueFrom?: { secretKeyRef: { name: string; key: string } };
+}
+interface ServiceContainer {
+  image?: string;
+  env: ServiceEnv[];
+  volumeMounts: { name: string; mountPath: string }[];
+  resources?: { limits: Record<string, string> };
+}
+interface ServiceVolume {
+  name: string;
+  secret?: { secretName: string; items: { key: string; path: string }[] };
+  csi?: { driver: string; volumeAttributes: { bucketName: string } };
+}
+/** The parts of a described Cloud Run service the golden's live states touch. */
+interface ServiceDoc {
+  metadata: { labels?: Record<string, string> };
+  spec: {
+    template: {
+      metadata: { annotations: Record<string, string> };
+      spec: {
+        timeoutSeconds?: number;
+        volumes: ServiceVolume[];
+        containers: [ServiceContainer, ...ServiceContainer[]];
+      };
+    };
+  };
+}
+
+/** `json` with `edit` applied to its parsed service (missing parts filled in). */
+function patchService(json: string, edit: (svc: ServiceDoc) => void): string {
+  const raw = JSON.parse(json) as {
+    metadata?: ServiceDoc["metadata"];
+    spec: {
+      template: {
+        metadata?: { annotations?: Record<string, string> };
+        spec: {
+          timeoutSeconds?: number;
+          volumes?: ServiceVolume[];
+          containers: Partial<ServiceContainer>[];
+        };
+      };
+    };
+  };
+  const [first = {}, ...rest] = raw.spec.template.spec.containers;
+  const svc: ServiceDoc = {
+    ...raw,
+    metadata: raw.metadata ?? {},
+    spec: {
+      ...raw.spec,
+      template: {
+        ...raw.spec.template,
+        metadata: { annotations: raw.spec.template.metadata?.annotations ?? {} },
+        spec: {
+          ...raw.spec.template.spec,
+          volumes: raw.spec.template.spec.volumes ?? [],
+          containers: [
+            { ...first, env: first.env ?? [], volumeMounts: first.volumeMounts ?? [] },
+            ...rest.map((c) => ({ ...c, env: c.env ?? [], volumeMounts: c.volumeMounts ?? [] })),
+          ],
+        },
+      },
+    },
+  };
+  edit(svc);
+  return JSON.stringify(svc);
+}
+
+/** gcloud's list value: `a,b` or the `^<d>^a<d>b` escape (stack-converge.ts `listFlag`). */
+function listValue(raw: string): string[] {
+  const escaped = /^\^(.)\^(.*)$/s.exec(raw);
+  return escaped ? (escaped[2] as string).split(escaped[1] as string) : raw.split(",");
+}
+
+/** `k=v` pairs of a list value. */
+function listPairs(raw: string): Record<string, string> {
+  return Object.fromEntries(
+    listValue(raw).map((pair) => {
+      const at = pair.indexOf("=");
+      return [pair.slice(0, at), pair.slice(at + 1)];
+    }),
+  );
+}
+
+/** `name=value` split at the first `=`. */
+function splitPair(pair: string): [string, string] {
+  const at = pair.indexOf("=");
+  return [pair.slice(0, at), pair.slice(at + 1)];
+}
+
+/**
+ * A described service after `gcloud run services update` ran with `args`:
+ * the subset of flags app-roll emits. An unknown flag throws, so a roll
+ * that learns a new one extends this before the golden can record it.
+ */
+function applyRollArgs(json: string, args: readonly string[]): string {
+  return patchService(json, (svc) => {
+    const template = svc.spec.template;
+    const container = template.spec.containers[0];
+    const annotations = template.metadata.annotations;
+    const setEnv = (name: string, entry: Omit<ServiceEnv, "name">) => {
+      container.env = [...container.env.filter((e) => e.name !== name), { name, ...entry }];
+    };
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i] as string;
+      const [flag, value] = arg.includes("=") ? splitPair(arg) : [arg, ""];
+      switch (flag) {
+        case "--image":
+          container.image = args[++i];
+          break;
+        case "--update-env-vars":
+          for (const [name, v] of Object.entries(listPairs(value))) setEnv(name, { value: v });
+          break;
+        case "--remove-env-vars":
+        case "--remove-secrets":
+          for (const name of listValue(value)) {
+            if (name.startsWith("/")) {
+              const dir = name.slice(0, name.lastIndexOf("/"));
+              container.volumeMounts = container.volumeMounts.filter((m) => m.mountPath !== dir);
+            } else {
+              container.env = container.env.filter((e) => e.name !== name);
+            }
+          }
+          break;
+        case "--update-secrets":
+          for (const [target, ref] of Object.entries(listPairs(value))) {
+            const [secretName = "", key = ""] = ref.split(":");
+            if (target.startsWith("/")) {
+              const dir = target.slice(0, target.lastIndexOf("/"));
+              const volume = `secret-${template.spec.volumes.length}`;
+              template.spec.volumes.push({
+                name: volume,
+                secret: { secretName, items: [{ key, path: target.slice(dir.length + 1) }] },
+              });
+              container.volumeMounts.push({ name: volume, mountPath: dir });
+            } else {
+              setEnv(target, { valueFrom: { secretKeyRef: { name: secretName, key } } });
+            }
+          }
+          break;
+        case "--memory":
+          container.resources = { limits: { ...container.resources?.limits, memory: value } };
+          break;
+        case "--cpu":
+          container.resources = { limits: { ...container.resources?.limits, cpu: value } };
+          break;
+        case "--cpu-throttling":
+          annotations["run.googleapis.com/cpu-throttling"] = "true";
+          break;
+        case "--max-instances":
+          annotations["autoscaling.knative.dev/maxScale"] = value;
+          break;
+        case "--min-instances":
+          annotations["autoscaling.knative.dev/minScale"] = value;
+          break;
+        case "--timeout":
+          template.spec.timeoutSeconds = Number(value);
+          break;
+        case "--execution-environment":
+          annotations["run.googleapis.com/execution-environment"] = value;
+          break;
+        case "--clear-network":
+          delete annotations["run.googleapis.com/network-interfaces"];
+          break;
+        case "--update-labels":
+          svc.metadata.labels = { ...svc.metadata.labels, ...listPairs(value) };
+          break;
+        case "--add-volume": {
+          const opts = listPairs(value);
+          if (opts.type !== "cloud-storage")
+            throw new Error(`applyRollArgs: volume type ${opts.type}`);
+          template.spec.volumes.push({
+            name: opts.name ?? "",
+            csi: {
+              driver: "gcsfuse.run.googleapis.com",
+              volumeAttributes: { bucketName: opts.bucket ?? "" },
+            },
+          });
+          break;
+        }
+        case "--add-volume-mount": {
+          const opts = listPairs(value);
+          container.volumeMounts.push({
+            name: opts.volume ?? "",
+            mountPath: opts["mount-path"] ?? "",
+          });
+          break;
+        }
+        case "--remove-volume":
+          template.spec.volumes = template.spec.volumes.filter((v) => v.name !== value);
+          break;
+        case "--remove-volume-mount":
+          container.volumeMounts = container.volumeMounts.filter((m) => m.mountPath !== value);
+          break;
+        default:
+          throw new Error(
+            `applyRollArgs does not know ${arg}: teach it before recording the golden`,
+          );
+      }
+    }
+  });
+}

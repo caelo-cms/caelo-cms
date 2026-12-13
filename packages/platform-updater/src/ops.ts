@@ -59,6 +59,12 @@ const claimOutput = z.object({
     .object({
       id: z.string(),
       targetVersion: z.string(),
+      /**
+       * #1993 — what the admin ran when it made the request (informational,
+       * written by the admin): the jobs re-check the stop at a stepping
+       * stone for a request that already installed one.
+       */
+      fromVersion: z.string(),
       trigger: z.enum(PLATFORM_UPDATE_TRIGGERS),
       autoBasis: z.enum(AUTO_UPDATE_BASES).nullable(),
       policy: policySchema,
@@ -123,6 +129,7 @@ export const jobClaimOp = defineOperation({
     type Row = {
       id: string;
       target_version: string;
+      from_version: string;
       trigger: "manual" | "auto";
       auto_basis: AutoUpdateBasis | null;
       execution: string | null;
@@ -133,7 +140,7 @@ export const jobClaimOp = defineOperation({
     // The row is not changed here: platform_updates.job_handover does that.
     const running = input.adopt
       ? ((await tx.execute(sql`
-            SELECT id::text AS id, target_version, trigger, auto_basis, execution
+            SELECT id::text AS id, target_version, from_version, trigger, auto_basis, execution
               FROM platform_update_requests
              WHERE status = 'running' AND route = ${input.route}
              ORDER BY requested_at
@@ -153,7 +160,7 @@ export const jobClaimOp = defineOperation({
               LIMIT 1
               FOR UPDATE SKIP LOCKED
            )
-           RETURNING id::text AS id, target_version, trigger, auto_basis, execution
+           RETURNING id::text AS id, target_version, from_version, trigger, auto_basis, execution
         `)) as unknown as Row[]);
     const row = resumed ?? claimed[0];
     if (!row) return ok({ recovered: stale.map((s) => s.id), claimed: null });
@@ -194,6 +201,7 @@ export const jobClaimOp = defineOperation({
       claimed: {
         id: row.id,
         targetVersion: row.target_version,
+        fromVersion: row.from_version,
         trigger: row.trigger,
         autoBasis: row.auto_basis,
         resume: resumed !== undefined,

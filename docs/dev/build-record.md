@@ -133,9 +133,10 @@ keep, else the last Stage that ended. A page is built again when
   cannot keep, or, while the build is one of every page, a row older than
   that build.
 
-An import a run of the build stamped as it began (epic #1893, data
-imports) is a change no journal row records: its declared sources' keys
-reach the pages of the builds that began before that run, the base's and
+An import a run of the build stamped, or took the stamp of, as it began
+(epic #1893, data imports) is a change no journal row records: its
+declared sources' keys reach the pages of the builds that began before
+that run, the base's and
 the earlier runs' (`ChangedKey.byRun`). Its own face, clock pages,
 observers and the sample check plan pages as for any Stage. Nothing else is carried from one run to the
 next: no list of what a run planned, no mark or facts of the whole build.
@@ -420,8 +421,13 @@ Beyond the journal:
   plugin-host `render-reads.integration.test.ts` for the render-read tables.
   A run that fails takes its stamps back (#1959, `unstampImportsOfFailedRun`,
   from `deploy.fail_run` and the sweep of a run whose process died), so the
-  next run stamps the import again and plans its pages, whether or not it
+  next Stage stamps the import again and plans its pages, whether or not it
   continues the failed build (`incremental-stage-imports.integration.test.ts`).
+  A stamp stays while an environment still shows the import by it; the
+  next Stage takes it over, as it takes over a stamp a production build
+  made before production builds stopped stamping, and plans the pages from
+  it. Only a Stage stamps, since no Stage plans from a production run's
+  stamp.
 - **Page-data regions of kept pages** stay with the run: a Stage copies the
   base build's regions and templates of the pages it keeps into its own run
   (`page-data-regions.ts`), so Publish live hands the plugin-data build every

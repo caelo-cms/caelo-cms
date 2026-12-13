@@ -14,6 +14,13 @@
  * it never planned the import's pages: they kept their files without it,
  * and Publish live would have shipped them so.
  *
+ * Review of #1972 — only a Stage stamps. An Owner's production build
+ * publishes what is staged, so it ships no import a Stage did not stamp;
+ * before, it stamped them, and a Stage that ran beside it neither stamped
+ * nor planned the import (the stamp named a run no Stage plans from). A
+ * Stage takes over a stamp a production build made before. Publish live
+ * refuses a staged build that shows an import whose pages it did not build.
+ *
  * The site: the oracle site, the comments plugin, two pages showing the
  * approved comments (the plugin's comment section, a declared source keyed
  * by page). Every Stage is compared with a build of every page.
@@ -317,19 +324,104 @@ async function failRun(runId: string): Promise<void> {
   );
 }
 
-/** Publish live of a Stage whose quality audit passed. */
-async function publishLive(stagedRunId: string): Promise<void> {
+/** The Stage's quality audit passed (its latest audit run; one passed run per Stage). */
+async function auditPassed(stagedRunId: string): Promise<void> {
   await site.sql(
     (tx) => tx`INSERT INTO quality_audit_runs
                  (deploy_run_id, requested_by, status, classification, finished_at)
-               VALUES (${stagedRunId}::uuid, ${ORACLE_SYS.actorId}::uuid, 'passed',
-                       '{"auditNeeded":true,"reasons":[],"skipped":[]}'::jsonb, now())`,
+               SELECT ${stagedRunId}::uuid, ${ORACLE_SYS.actorId}::uuid, 'passed',
+                      '{"auditNeeded":true,"reasons":[],"skipped":[]}'::jsonb, now()
+               WHERE NOT EXISTS (SELECT 1 FROM quality_audit_runs
+                                 WHERE deploy_run_id = ${stagedRunId}::uuid AND status = 'passed')`,
   );
+}
+
+/** Publish live of a Stage whose quality audit passed. */
+async function publishLive(stagedRunId: string): Promise<void> {
+  await auditPassed(stagedRunId);
   await site.run(
     "deploy.promote",
     { fromTarget: "staging", toTarget: "production", repoRoot: site.root },
     ORACLE_HUMAN,
   );
+}
+
+/**
+ * An Owner's production build (deploy.trigger of the production target),
+ * over the last Stage, whose quality audit passed. It builds every page.
+ */
+async function productionBuild(): Promise<{ id: string; startedAt: Date }> {
+  await auditPassed((await lastRun()).id);
+  const { runId } = await site.run<{ runId: string }>(
+    "deploy.trigger",
+    { targetName: "production", repoRoot: site.root },
+    ORACLE_HUMAN,
+  );
+  const [row] = (await site.sql(
+    (tx) => tx`SELECT started_at FROM deploy_runs WHERE id = ${runId}::uuid`,
+  )) as { started_at: Date }[];
+  return { id: runId, startedAt: row?.started_at as Date };
+}
+
+/**
+ * An Owner's production build paused before its first transaction commits:
+ * it has begun (deploy.start_trigger committed) and builds on `resume`
+ * (once; later calls return the same run). A test resumes it whatever
+ * happens: the paused build holds a transaction open.
+ */
+async function pausedProductionBuild(): Promise<{
+  resume: () => Promise<{ id: string; startedAt: Date }>;
+}> {
+  await auditPassed((await lastRun()).id);
+  const dir = await mkdtemp(join(tmpdir(), "t1959-production-"));
+  let settled: string | null = null;
+  let building: Promise<{ runId: string } | Error>;
+  try {
+    process.env.CAELO_TEST_BUILD_PAUSE = dir;
+    process.env.CAELO_TEST_BUILD_PAUSE_AT = "1";
+    building = site
+      .run<{ runId: string }>(
+        "deploy.trigger",
+        { targetName: "production", repoRoot: site.root },
+        ORACLE_HUMAN,
+      )
+      .then(
+        (r) => {
+          settled = "ended";
+          return r;
+        },
+        (e: unknown) => {
+          settled = String(e);
+          return e instanceof Error ? e : new Error(String(e));
+        },
+      );
+    while (settled === null && !existsSync(join(dir, "paused"))) await Bun.sleep(20);
+    if (settled !== null) throw new Error(`the production build did not pause: ${settled}`);
+  } finally {
+    // The paused generator read them as it started; nothing else may.
+    delete process.env.CAELO_TEST_BUILD_PAUSE;
+    delete process.env.CAELO_TEST_BUILD_PAUSE_AT;
+  }
+  let resumed: Promise<{ id: string; startedAt: Date }> | null = null;
+  const resume = async (): Promise<{ id: string; startedAt: Date }> => {
+    await writeFile(join(dir, "resume"), "");
+    try {
+      const r = await building;
+      if (r instanceof Error) throw r;
+      const [row] = (await site.sql(
+        (tx) => tx`SELECT started_at FROM deploy_runs WHERE id = ${r.runId}::uuid`,
+      )) as { started_at: Date }[];
+      return { id: r.runId, startedAt: row?.started_at as Date };
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  };
+  return { resume: () => (resumed ??= resume()) };
+}
+
+/** Where the import stands (draft | waiting-for-build | staged | live | …). */
+async function stateOf(importId: string): Promise<string> {
+  return (await site.run<{ state: string }>("data_imports.get", { importId }, ORACLE_HUMAN)).state;
 }
 
 /** The talk page's file as production serves it. */
@@ -473,5 +565,132 @@ describe("#1959 — an import whose stamping run failed reaches its pages with t
     const after = await nextStage();
     expect(after.plan).toMatchObject({ kind: "incremental", reasons: { keys: 0 } });
     expect(await stampOf(importId)).toBe(next.runId);
+  }, 600_000);
+
+  it("review of #1972 — an Owner's production build publishes what is staged: it leaves a fresh import to the next Stage, which builds its page; Publish live ships it, and the Stage after plans nothing for it", async () => {
+    const importId = await importComment("talk1", "Imported Pia");
+    // A Stage of another chat planned from the import's rows while it was
+    // unstamped: only the stamp makes a Stage build the page now.
+    await consumeChanges();
+    await productionBuild();
+    // Before, the production build stamped the import and showed it on
+    // live, though no Stage had staged it.
+    expect(await stampOf(importId)).toBeNull();
+    expect(livePage("talk1")).not.toContain("Imported Pia");
+    const next = await nextStage();
+    expect(talk("talk1")).toContain("Imported Pia");
+    expect(await stampOf(importId)).toBe(next.runId);
+    expect(await site.builtPages(next.runId)).toContain(site.ids.talk1 as string);
+    // The Stage after plans no key for it again (the page may be a clock
+    // page until Publish live: it differs from live, see the test above).
+    const after = await nextStage();
+    expect(after.plan).toMatchObject({ kind: "incremental", reasons: { keys: 0 } });
+    expect(await stampOf(importId)).toBe(next.runId);
+    await publishLive(after.runId);
+    expect(livePage("talk1")).toContain("Imported Pia");
+    expect(await stateOf(importId)).toBe("live");
+  }, 600_000);
+
+  it("review of #1972 — a Stage that starts while an Owner's production build runs stamps a fresh import and builds its page; Publish live ships it, and the Stage after plans nothing for it", async () => {
+    // Every page's live date moved with the Publish live before: built first.
+    await nextStage();
+    const importId = await importComment("talk1", "Imported Pat");
+    await consumeChanges();
+    const production = await pausedProductionBuild();
+    // Before, the production build stamped the import as it began, so this
+    // Stage neither stamped it nor took the stamp over, and the page's live
+    // record had not moved yet: it kept the page without the comment while
+    // staging read the import as staged (it differed from a build of every
+    // page), and its Publish live took the comment off live again.
+    const staged = await nextStage().finally(() => production.resume().catch(() => undefined));
+    expect(talk("talk1")).toContain("Imported Pat");
+    expect(await stampOf(importId)).toBe(staged.runId);
+    expect(await site.builtPages(staged.runId)).toContain(site.ids.talk1 as string);
+    // The production build began before the Stage that stamped it: it
+    // ships what was staged when it began, without the comment.
+    const built = await production.resume();
+    expect(await pointerOf("live")).toBe(built.id);
+    expect(livePage("talk1")).not.toContain("Imported Pat");
+    expect(await stampOf(importId)).toBe(staged.runId);
+    await publishLive(staged.runId);
+    expect(livePage("talk1")).toContain("Imported Pat");
+    expect(await stateOf(importId)).toBe("live");
+    const after = await nextStage();
+    expect(after.plan).toMatchObject({ kind: "incremental", reasons: { keys: 0 } });
+    expect(await stampOf(importId)).toBe(staged.runId);
+  }, 600_000);
+
+  it("review of #1972 — a stamp a production build made before production builds stopped stamping, whose page no Stage built, is taken over by the next Stage, which builds its page; Publish live ships it, and the Stage after plans nothing for it", async () => {
+    // Here a production build after a Publish live changes every page's
+    // entry in the live record (each page's face), so the next Stage builds
+    // every page: done first, so that the production build below changes
+    // none and only the stamp can bring the page in.
+    await productionBuild();
+    await nextStage();
+    const importId = await importComment("talk2", "Imported Pam");
+    await consumeChanges();
+    // The stamp as such a build left it after a Stage ran beside it (the
+    // test above): its run and start. Live shows the import by it (its
+    // pointer names that run); no Stage built the page.
+    const production = await productionBuild();
+    await stampWith(importId, production);
+    expect(await pointerOf("live")).toBe(production.id);
+    expect(await stateOf(importId)).toBe("live");
+    // The next Stage takes the stamp over and builds the page; before, it
+    // planned nothing for it (the stamp named no run of its target) and
+    // staging kept the page without the comment.
+    const next = await nextStage();
+    expect(talk("talk2")).toContain("Imported Pam");
+    expect(await stampOf(importId)).toBe(next.runId);
+    expect(await site.builtPages(next.runId)).toContain(site.ids.talk2 as string);
+    // It keeps the stamp's time: live still shows the import by it.
+    const [kept] = (await site.sql(
+      (tx) => tx`SELECT staged_since FROM data_imports WHERE id = ${importId}::uuid`,
+    )) as { staged_since: Date }[];
+    expect(kept?.staged_since).toEqual(production.startedAt);
+    expect(await stateOf(importId)).toBe("live");
+    // Planned once.
+    const after = await nextStage();
+    expect(after.plan).toMatchObject({ kind: "incremental", reasons: { keys: 0 } });
+    expect(await stampOf(importId)).toBe(next.runId);
+    await publishLive(after.runId);
+    expect(livePage("talk2")).toContain("Imported Pam");
+  }, 600_000);
+
+  it("review of #1972 — Publish live refuses a Stage that shows an import whose page it did not build (the Stage holding the stamp failed while it ran); the next Stage builds it and Publish live ships it", async () => {
+    // Every page's live date moved with the Publish live before: built first.
+    await nextStage();
+    const importId = await importComment("talk2", "Imported Una");
+    await consumeChanges();
+    // S1 stamps the import and is still running when S3 starts, so S3
+    // cannot take the stamp over and keeps the page without the comment.
+    const s1 = await fakeStagingRun({ alive: true });
+    await stampWith(importId, s1);
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+    const s3 = await site.stage({}).finally(() => {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    });
+    expect(await site.builtPages(s3.runId)).not.toContain(site.ids.talk2 as string);
+    expect(talk("talk2")).not.toContain("Imported Una");
+    // S1 fails; staging's pointer names S3, which started after the stamp:
+    // kept, and staging reads the import as staged.
+    await failRun(s1.id);
+    expect(await stampOf(importId)).toBe(s1.id);
+    expect(await stateOf(importId)).toBe("staged");
+    // Publish live of S3 would ship the page without the comment while the
+    // import read as live.
+    const live = livePage("talk2");
+    const before = await pointerOf("live");
+    await expect(publishLive(s3.runId)).rejects.toThrow(/did not build the pages that show it/);
+    expect(await pointerOf("live")).toBe(before);
+    expect(livePage("talk2")).toBe(live);
+    // The next Stage takes the stamp over and builds the page; its Publish
+    // live ships the comment.
+    const next = await nextStage();
+    expect(await stampOf(importId)).toBe(next.runId);
+    expect(talk("talk2")).toContain("Imported Una");
+    await publishLive(next.runId);
+    expect(livePage("talk2")).toContain("Imported Una");
+    expect(await stateOf(importId)).toBe("live");
   }, 600_000);
 });

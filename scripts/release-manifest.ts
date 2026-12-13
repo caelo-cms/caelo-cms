@@ -26,10 +26,14 @@
 import { readdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { INFRA_CONTRACT_VERSION } from "../packages/provisioning/src/infra-contract.ts";
-import { RELEASE_MIN_FROM_VERSION } from "../packages/provisioning/src/release-contract.ts";
+import {
+  RELEASE_DIRECT_FROM_VERSION,
+  RELEASE_MIN_FROM_VERSION,
+} from "../packages/provisioning/src/release-contract.ts";
 import {
   channelForVersion,
   compareImageDigests,
+  compareSemver,
   fetchVerifiedReleaseManifest,
   RELEASE_IMAGES,
   type ReleaseImage,
@@ -37,6 +41,7 @@ import {
   ReleaseManifestSchema,
 } from "../packages/provisioning/src/release-manifest.ts";
 import type { ReleasePlugin, ReleaseWithdrawal } from "../packages/shared/src/release-manifest.ts";
+import { ROLL_CONFIG_VERSION } from "../packages/shared/src/roll-config.ts";
 import { MIGRATIONS_DIR, migrationHead } from "./migration-lint.ts";
 import { type ReleaseMeta, readReleaseMeta, runReleaseChecks } from "./release-checks.ts";
 
@@ -69,6 +74,13 @@ export function buildReleaseManifest(input: {
     const missing = RELEASE_IMAGES.filter((i) => !forms[i]);
     if (missing.length > 0) throw new Error(`no ${what} for: ${missing.join(", ")}`);
   }
+  // Every stage 1 refuses below minFromVersion before this release's own
+  // job could install a stepping stone, so the direct floor sits above it.
+  if (compareSemver(RELEASE_DIRECT_FROM_VERSION, RELEASE_MIN_FROM_VERSION) < 0) {
+    throw new Error(
+      `RELEASE_DIRECT_FROM_VERSION ${RELEASE_DIRECT_FROM_VERSION} is below RELEASE_MIN_FROM_VERSION ${RELEASE_MIN_FROM_VERSION} (release-contract.ts)`,
+    );
+  }
   const channel = channelForVersion(input.meta.version);
   if (!channel) {
     throw new Error(
@@ -82,7 +94,9 @@ export function buildReleaseManifest(input: {
     digests: input.digests,
     platformDigests: input.platformDigests,
     minFromVersion: RELEASE_MIN_FROM_VERSION,
+    directFromVersion: RELEASE_DIRECT_FROM_VERSION,
     infraContractVersion: INFRA_CONTRACT_VERSION,
+    rollConfigVersion: ROLL_CONFIG_VERSION,
     migrations: {
       contract: input.contractMigrations,
       head: input.migrationHead,

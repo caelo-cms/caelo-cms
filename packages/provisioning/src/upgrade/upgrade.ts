@@ -284,7 +284,7 @@ export async function upgradeGcpInstallOutcome(
     r.error(planned.error);
     return failed;
   }
-  const plan = withPriorRevisions(planned.plan, deps, r);
+  const plan = withPriorRevisions(planned.plan, deps.resume, deps.onCheckpoint, r);
   sPre.done(`Pre-flight ok — ${plan.services.length} services planned`);
   reportPlan(plan, r);
 
@@ -412,18 +412,19 @@ export async function upgradeGcpInstallOutcome(
  * may have rolled a service already, so the revision serving NOW would be
  * the new release's. A fresh run records the planned ones instead.
  */
-function withPriorRevisions(
+export function withPriorRevisions(
   plan: AppRollPlan,
-  deps: GcpUpgradeDeps,
+  resume: UpgradeCheckpoint | undefined,
+  onCheckpoint: ((checkpoint: UpgradeCheckpoint) => void) | undefined,
   r: UpgradeReporter,
 ): AppRollPlan {
-  const recorded = deps.resume?.priorRevisions;
+  const recorded = resume?.priorRevisions;
   if (!recorded) {
     const prior = Object.fromEntries(plan.services.map((s) => [s.slug, s.priorRevision])) as Record<
       RollSlug,
       string
     >;
-    deps.onCheckpoint?.({ priorRevisions: prior });
+    onCheckpoint?.({ priorRevisions: prior });
     return plan;
   }
   return {

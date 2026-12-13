@@ -26,10 +26,11 @@
  *   order or fields) names nothing either: a translation's status changes
  *   no language switcher.
  * - **What an import's release names** ({@link stampedImportKeys}): a Stage
- *   that stamps an import, or its undo, shows its rows from then on, or no
- *   longer, though no row of them changed since the last Stage
- *   (docs/data-imports.md). The rows' keys are read the same way; an undone
- *   import whose rows are gone names `pluginSource:` (its delete did too).
+ *   that stamps an import, or its undo, or takes the stamp over, shows its
+ *   rows from then on, or no longer, though no row of them changed since the
+ *   last Stage (docs/data-imports.md). The rows' keys are read the same way;
+ *   an undone import whose rows are gone names `pluginSource:` (its delete
+ *   did too).
  *
  * No plugin code runs: declarations and rows are core's to read.
  */
@@ -241,7 +242,11 @@ export async function declaredSourceChangeKeys(
   return [...out].sort();
 }
 
-/** The imports run `runId` stamped or stamped undone, with their owning plugin's slug. */
+/**
+ * The imports whose stamp, or undo stamp, names run `runId` (it stamped them
+ * or took their stamp over, admin-core `data-imports/release.ts`), with
+ * their owning plugin's slug.
+ */
 export async function stampedImportsOf(
   tx: TransactionRunner,
   runId: string,
@@ -253,10 +258,11 @@ export async function stampedImportsOf(
 }
 
 /**
- * The read keys of the imports run `runId` stamped or stamped undone (at
- * the run's start, admin-core `data-imports/release.ts`): the keys their
- * rows in the owning plugin's declared sources hold (see the file header).
- * `uses` are the build's declared sources.
+ * The read keys of the imports run `runId` stamped or stamped undone, or
+ * whose stamp it took over (at the run's start, admin-core
+ * `data-imports/release.ts`): the keys their rows in the owning plugin's
+ * declared sources hold (see the file header). `uses` are the build's
+ * declared sources.
  */
 export async function stampedImportKeys(
   tx: TransactionRunner,
