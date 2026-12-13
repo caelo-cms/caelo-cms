@@ -426,7 +426,7 @@ Every release ships one signed `release-manifest.json` (epic #696):
   "minFromVersion": "0.10.0",
   "directFromVersion": "0.12.25",
   "infraContractVersion": 1,
-  "rollConfigVersion": 5,
+  "rollConfigVersion": 4,
   "migrations": { "contract": false, "head": "0262_tool_approval_branch", "lastContractVersion": "0.10.42" },
   "security": false,
   "advisories": [],
@@ -675,15 +675,51 @@ Update installs the release.
 
 `rollConfigVersion` comes from `ROLL_CONFIG_VERSION` in
 `packages/shared/src/roll-config.ts`: what a roll applies to the services
-besides their images (env contract, secret files, volumes, resources, the
-connection budget). **Raise it** in the PR that changes any file in
-`ROLL_CONFIG_PATHS` (`release-contract.ts`), and add its step to
-`ROLL_CONFIG_STEPS`: `budget` when only the connection budget changed,
-`config` for anything else, a refactor included (when in doubt, `config`:
-it only makes fewer stepping stones qualify). The release checks refuse a
-cut whose roll files changed without a raise; there is no acknowledgement
-that skips it. The update jobs judge stepping stones by it
+besides their images (env contract, service accounts, secret files,
+volumes, resources, the connection budget). The update jobs judge
+stepping stones by it
 ([`docs/dev/release-manifest.md`](docs/dev/release-manifest.md#stepping-stones-directfromversion-1993)).
+
+**The roll golden decides when it rises.**
+`packages/provisioning/src/upgrade/__tests__/roll-config.golden.json`
+records the exact arguments app-roll produces for fixed installs (both
+Google Cloud providers, db-f1-micro and a larger tier), replaying the
+gcloud answers it was recorded with, so only a change to the roll code
+changes it; its test in `upgrade.test.ts` fails on any difference. So:
+
+- **A PR that changes what a roll applies** re-records the golden
+  (`CAELO_UPDATE_ROLL_GOLDEN=1 bun test packages/provisioning/src/upgrade/upgrade.test.ts`),
+  raises `ROLL_CONFIG_VERSION` and adds its step to `ROLL_CONFIG_STEPS`
+  in the same PR. The golden records the number, so it cannot be
+  re-recorded for an old one. PR CI's step "Roll configuration raised
+  with its golden" (`scripts/roll-config-check.ts`) compares the golden
+  with the main the PR merges onto and fails when a recorded install
+  changed without a raise above main's number: a raise an earlier PR of
+  the cycle made covers nothing a later PR changes. No acknowledgement
+  skips it. The release cut repeats the check against the previous tag.
+- **A refactor that leaves the golden as it was raises nothing**, even
+  when it touches a file in `ROLL_CONFIG_PATHS` (`release-contract.ts`);
+  the check then prints a reminder. When a change shows only on an install
+  the golden does not record (another tier, a setting the fixtures do not
+  have), add that install to the golden first, in a PR of its own (a new
+  install is coverage, never a change), then make the change.
+- **Pick the step's kind by what a stone gets across it.** A stone
+  installed across a `budget` step gets the target's budget numbers. So
+  `budget` is only for a change to WHICH budget settings a roll applies
+  (the pool env, the services' maximum instances, the budget's labels). A
+  change to how the numbers are computed (the per-connection memory
+  model, reserves, the tiers' figures, anything else that feeds the
+  numbers) is `config`: the numbers fit the code they were measured for,
+  and an older stone given newer numbers may hold more connections than
+  its own code can afford. Everything else is `config` too.
+
+`ROLL_CONFIG_PATHS` lists the files that decide what a roll applies; a
+test in `release-manifest.test.ts` fails when app-roll.ts reaches a
+module (its runtime imports, transitively) that is neither listed nor in
+`ROLL_IMPORTS_NOT_CONFIG` with the reason it decides nothing a roll
+applies. Releases before the manifest field carry their number in
+`LEGACY_ROLL_CONFIG`, which ends at `LEGACY_ROLL_CONFIG_UNTIL` (v0.12.32);
+a later release that signs no number has none.
 
 ---
 

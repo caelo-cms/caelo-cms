@@ -42,9 +42,11 @@ export interface ReleaseFactsInput {
    * #1993 — the stable releases the release check listed (any order). When
    * the install is below the target's direct floor, the update passes
    * through one of them first; without a way through, nothing is queued.
+   * `null`: the list is not known (no release check stored one), so a target
+   * above its direct floor has no known way and its facts are unavailable.
    * Omitted: the way is not judged here (the job judges it in any case).
    */
-  readonly releases?: readonly string[];
+  readonly releases?: readonly string[] | null;
 }
 
 /** Fetches a manifest; null + why when it cannot. Injectable for tests. */
@@ -78,6 +80,15 @@ export async function readReleaseFacts(
   const target = await read(input.targetVersion);
   if (!target.ok) return { unavailable: target.message };
   const m = target.manifest;
+  if (
+    input.releases === null &&
+    isNewerVersion(releaseDirectFromVersion(m), input.installedVersion)
+  ) {
+    // No list of releases to find the stone in: the way is not known.
+    return {
+      unavailable: `v${input.targetVersion} installs only over v${releaseDirectFromVersion(m)} or newer, and the release check has stored no list of releases to find the one it installs first; it is not installed automatically until a release check stores one.`,
+    };
+  }
   if (input.releases) {
     const path = await readUpdatePath({ ...input, releases: input.releases }, read);
     if (path !== null && "blocked" in path) return { unavailable: path.blocked };

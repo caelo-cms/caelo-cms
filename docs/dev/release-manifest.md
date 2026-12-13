@@ -249,13 +249,21 @@ numbers decide:
   images — the env contract, secret files, volumes, resources and the
   connection budget. The infrastructure contract does not cover this: v0.12.26
   (#1854) changed the budget a roll applies without a contract bump, and
-  `acknowledgeInfraNeutral` lets contract files change without one. Every
-  change to `ROLL_CONFIG_PATHS` raises `ROLL_CONFIG_VERSION` with a step
-  saying whether it changed only the connection budget (`budget`) or
-  anything else (`config`); the release checks refuse a cut otherwise, with
-  no acknowledgement. Releases signed before the field are in
-  `LEGACY_ROLL_CONFIG`, read from the commits to those files between the
-  tags (#1854 in v0.12.26, #1944 in v0.12.29, #1975 in v0.12.30).
+  `acknowledgeInfraNeutral` lets contract files change without one. A
+  roll golden (`upgrade/__tests__/roll-config.golden.json`) records the
+  arguments app-roll produces for fixed installs; a PR that changes it
+  raises `ROLL_CONFIG_VERSION` above main's number with a step saying
+  whether a stone may take the target's budget across it (`budget`: only
+  which budget settings a roll applies) or not (`config`: anything else,
+  how the budget's numbers are computed included). PR CI checks that per
+  PR against main (`scripts/roll-config-check.ts`), the release cut again
+  per release, with no acknowledgement; a refactor that leaves the golden
+  as it was raises nothing (RELEASING.md, "Roll configuration"). Releases
+  signed before the field are in `LEGACY_ROLL_CONFIG` up to
+  `LEGACY_ROLL_CONFIG_UNTIL` (v0.12.32), read from the commits to the roll
+  files between the tags (#1854 in v0.12.26, #1944 in v0.12.29, #1975 in
+  v0.12.30); an unsigned later release has no known number, so no stone
+  qualifies against it.
 
 | The stone | How it is installed |
 |---|---|
@@ -292,7 +300,12 @@ continues from the stone (install.json names it). The converge job's
 checkpoint names the stone it was installing (`stepVersion`): a killed run
 resumes exactly that stone with its backup and rollback targets, even when
 a newer stone appeared since (`resumeStone`); it stops rather than pick
-another one when that stone no longer qualifies (withdrawn since). Once
+another one when that stone no longer qualifies (withdrawn since), and
+the stop says what holds from the checkpoint: before the step's backup
+nothing was changed; after it, the database may carry the stone's
+migrations and the services may run partly on the stone, with the backup
+named. A registry that merely does not list that stone this time ends the
+run `failed` (`registry`, try again), never as a verdict on the way. Once
 install.json names the stone, the run goes on from there. The upgrader job
 keeps no checkpoint: a new run judges from install.json. A run that
 continues a request which already installed a stone (the request was made
@@ -316,7 +329,9 @@ changes"); the request's first timeline line names it, and the job narrates
 each step. A release with no way is not offered for install; the reason
 names the step that exists. A manifest the admin could not read, or a
 release list (the newest 30) that does not reach back to the install,
-makes the way unknown, never "no way".
+makes the way unknown, never "no way"; so does a release check that
+stored no release list at all, and the scheduler queues nothing on an
+unknown way.
 
 ### Trust chain
 

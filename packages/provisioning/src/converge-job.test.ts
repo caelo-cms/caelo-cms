@@ -839,7 +839,7 @@ describe("runConvergeJob — stepping stones (#1993)", () => {
   const TARGET = release("0.12.33", {
     directFromVersion: "0.12.25",
     infraContractVersion: 33,
-    rollConfigVersion: 5,
+    rollConfigVersion: 4,
   });
   const MANIFESTS: Record<string, ReleaseManifestResult> = {
     "0.12.22": release("0.12.22"),
@@ -892,7 +892,7 @@ describe("runConvergeJob — stepping stones (#1993)", () => {
     const h = hop({
       manifests: {
         ...MANIFESTS,
-        "0.12.28": release("0.12.28", { infraContractVersion: 33, rollConfigVersion: 5 }),
+        "0.12.28": release("0.12.28", { infraContractVersion: 33, rollConfigVersion: 4 }),
       },
     });
     const r = await runConvergeJob(h.deps);
@@ -989,6 +989,64 @@ describe("runConvergeJob — stepping stones (#1993)", () => {
     expect(h.calls).toContain("roll keeping configuration 0.12.27");
     expect(h.calls).not.toContain("roll keeping configuration 0.12.28");
     expect(h.upgrades[0]?.resume).toEqual({ backup: BACKUP, priorRevisions: PRIOR });
+  });
+
+  it("resume: a half-installed stone the registry does not show is a failure to retry, never another stone (N2)", async () => {
+    const h = hop({
+      manifests: { ...MANIFESTS, "0.12.27": release("0.12.27") },
+      // The tag list lacks it this time.
+      releases: ["0.12.22", "0.12.28", "0.12.29", "0.12.33"],
+      checkpoint: checkpointOf({
+        targetVersion: "0.12.33",
+        stepVersion: "0.12.27",
+        fromVersion: "0.12.22",
+      }),
+      executions: { "caelo-production-converge-run0": "failed" },
+    });
+    const r = await runConvergeJob(h.deps);
+    expect(r.status).toBe("failed");
+    const end = h.q.ends.at(-1);
+    expect(end?.codes).toEqual(["registry"]);
+    expect(end?.reason).toContain("not found in the registry this time");
+    expect(end?.reason).toContain(
+      `had taken its backup (${BACKUP.backupId} of Cloud SQL instance ${BACKUP.instance})`,
+    );
+    expect(end?.reason).not.toContain("Nothing was changed");
+    expect(h.calls.filter((c) => c.startsWith("upgrade") || c.startsWith("roll"))).toEqual([]);
+  });
+
+  it("resume: a half-installed stone withdrawn since says what holds, from the checkpoint (N2)", async () => {
+    const h = hop({
+      manifest: {
+        ...TARGET,
+        ...(TARGET.ok
+          ? {
+              manifest: {
+                ...TARGET.manifest,
+                withdrawn: [{ version: "0.12.27", reason: "broken" }],
+              },
+            }
+          : {}),
+      } as ReleaseManifestResult,
+      manifests: { ...MANIFESTS, "0.12.27": release("0.12.27") },
+      releases: ["0.12.22", "0.12.27", "0.12.28", "0.12.29", "0.12.33"],
+      checkpoint: checkpointOf({
+        targetVersion: "0.12.33",
+        stepVersion: "0.12.27",
+        fromVersion: "0.12.22",
+      }),
+      executions: { "caelo-production-converge-run0": "failed" },
+    });
+    const r = await runConvergeJob(h.deps);
+    expect(r.status).toBe("needs_cloud_shell");
+    const end = h.q.ends.at(-1);
+    expect(end?.codes).toEqual(["stepping-stone"]);
+    expect(end?.reason).toContain("it was withdrawn since");
+    expect(end?.reason).toContain(
+      "some services may run v0.12.27 while the others still run v0.12.22",
+    );
+    expect(end?.reason).not.toContain("Nothing was changed");
+    expect(end?.reason).toContain("upgrade --version 0.12.27");
   });
 
   it("stops after the stone when the target changes shipped plugins: done to the stone, not failed", async () => {

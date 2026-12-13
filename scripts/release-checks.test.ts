@@ -23,6 +23,7 @@ import {
   checkInfraContract,
   checkOwnerAction,
   checkRollConfig,
+  checkRollConfigSince,
   expectedLastContractVersion,
   infraContractVersionAt,
   LAST_CONTRACT_BEFORE_MANIFESTS,
@@ -33,6 +34,7 @@ import {
   RELEASE_COMMIT_SUBJECT,
   type ReleaseMeta,
   ReleaseMetaSchema,
+  ROLL_GOLDEN_PATH,
   readTags,
   rollConfigVersionAt,
   setJsonVersionField,
@@ -201,42 +203,70 @@ describe("expectedLastContractVersion", () => {
   });
 });
 
-describe("checkRollConfig (#1993): a change to what a roll applies raises ROLL_CONFIG_VERSION", () => {
-  const appRoll = "packages/provisioning/src/upgrade/app-roll.ts";
-  const steps = [{ version: 4 }, { version: 5 }];
-  const base = { previous: 4, current: 4, steps: [{ version: 4 }] };
+/** A roll golden with `installs` (one recorded install per entry). */
+const golden = (version: number, installs: Record<string, readonly string[]>) =>
+  `${JSON.stringify({ rollConfigVersion: version, installs: Object.fromEntries(Object.entries(installs).map(([name, args]) => [name, { admin: args }])) }, null, 2)}\n`;
 
-  it("refuses a roll-file change without a raise, and offers no acknowledgement", () => {
-    const r = checkRollConfig({ ...base, changedPaths: [appRoll, "apps/admin/x.ts"] });
+describe("checkRollConfig (#1993): a changed roll golden raises ROLL_CONFIG_VERSION", () => {
+  const appRoll = "packages/provisioning/src/upgrade/app-roll.ts";
+  const before = golden(4, { f1: ["--memory=2Gi"], big: ["--memory=2Gi"] });
+  const changedGolden = golden(4, { f1: ["--memory=4Gi"], big: ["--memory=2Gi"] });
+  const base = {
+    previous: 4,
+    current: 4,
+    steps: [{ version: 4 }],
+    changedPaths: [appRoll],
+    goldenBefore: before,
+  };
+
+  it("refuses a changed golden without a raise, names the install, and offers no acknowledgement", () => {
+    const r = checkRollConfig({ ...base, goldenNow: changedGolden });
     expect(r.ok).toBe(false);
-    expect(r.changedPaths).toEqual([appRoll]);
+    expect(r.message).toContain("changed for f1 without a ROLL_CONFIG_VERSION raise");
     expect(r.message).toContain("No acknowledgement skips this rule");
   });
 
   it("accepts the change with a raise and its step", () => {
-    expect(checkRollConfig({ ...base, current: 5, steps, changedPaths: [appRoll] }).ok).toBe(true);
+    const r = checkRollConfig({
+      ...base,
+      current: 5,
+      steps: [{ version: 4 }, { version: 5 }],
+      goldenNow: golden(5, { f1: ["--memory=4Gi"], big: ["--memory=2Gi"] }),
+    });
+    expect(r).toMatchObject({ ok: true, refactor: false });
   });
 
-  it("refuses a raise without its step, and a number that went down", () => {
-    expect(checkRollConfig({ ...base, current: 5, changedPaths: [appRoll] }).ok).toBe(false);
-    expect(
-      checkRollConfig({ previous: 5, current: 4, steps: [{ version: 4 }], changedPaths: [] }).ok,
-    ).toBe(false);
+  it("a roll file changed with the golden unchanged is a refactor: no raise, a reminder", () => {
+    const r = checkRollConfig({ ...base, goldenNow: before });
+    expect(r).toMatchObject({ ok: true, refactor: true });
+    expect(r.message).toContain("add that install to the golden");
+    // Tests next to the roll files are no roll change at all.
+    const tests = checkRollConfig({
+      ...base,
+      changedPaths: ["packages/shared/src/pool-budget.test.ts"],
+      goldenNow: before,
+    });
+    expect(tests).toMatchObject({ ok: true, refactor: false });
   });
 
-  it("counts every roll file, not the tests next to them", () => {
-    for (const path of [
-      "packages/provisioning/src/pool-budget-stack.ts",
-      "packages/provisioning/src/stack-converge.ts",
-      "packages/provisioning/src/stack-contract.ts",
-      "packages/provisioning/src/upgrade/admin-image-jobs.ts",
-      "packages/shared/src/pool-budget-memory.ts",
-    ]) {
-      expect(checkRollConfig({ ...base, changedPaths: [path] }).ok).toBe(false);
-    }
-    expect(
-      checkRollConfig({ ...base, changedPaths: ["packages/shared/src/pool-budget.test.ts"] }).ok,
-    ).toBe(true);
+  it("a new install in the golden is coverage, not a change; a dropped one counts as a change", () => {
+    const more = golden(4, { f1: ["--memory=2Gi"], big: ["--memory=2Gi"], gcp: ["x"] });
+    expect(checkRollConfig({ ...base, goldenNow: more }).ok).toBe(true);
+    const fewer = golden(4, { f1: ["--memory=2Gi"] });
+    expect(checkRollConfig({ ...base, goldenNow: fewer }).ok).toBe(false);
+  });
+
+  it("refuses a raise without its step, a number that went down, a missing or broken golden", () => {
+    expect(checkRollConfig({ ...base, current: 5, goldenNow: before }).ok).toBe(false);
+    expect(checkRollConfig({ ...base, previous: 5, current: 4, goldenNow: before }).ok).toBe(false);
+    expect(checkRollConfig({ ...base, goldenNow: null }).ok).toBe(false);
+    expect(checkRollConfig({ ...base, goldenNow: "{" }).ok).toBe(false);
+  });
+
+  it("before the golden existed there is nothing to compare", () => {
+    expect(checkRollConfig({ ...base, goldenBefore: null, goldenNow: changedGolden }).ok).toBe(
+      true,
+    );
   });
 
   it("the shipped number is the last step's, and the legacy record ends where the field starts", () => {
@@ -246,41 +276,87 @@ describe("checkRollConfig (#1993): a change to what a roll applies raises ROLL_C
     // record must show it as a roll-configuration change (B1 of the review).
     expect(ROLL_CONFIG_STEPS.find((s) => s.version === 2)?.kind).toBe("budget");
   });
+
+  it("the repo's golden is there and records this code's number", () => {
+    const text = readFileSync(resolve(import.meta.dir, "..", ROLL_GOLDEN_PATH), "utf8");
+    expect((JSON.parse(text) as { rollConfigVersion: number }).rollConfigVersion).toBe(
+      ROLL_CONFIG_VERSION,
+    );
+  });
 });
 
-describe("roll configuration against a real previous tag (git, #1993)", () => {
+describe("roll configuration per PR and per release (git, #1993)", () => {
   const fixture = gitFixture("caelo-roll-config-");
   afterAll(() => fixture.remove());
   const { repo, git, write } = fixture;
   const file = "packages/shared/src/roll-config.ts";
   const appRoll = "packages/provisioning/src/upgrade/app-roll.ts";
+  const version = (n: number) => `export const ROLL_CONFIG_VERSION = ${n};\n`;
 
-  it("reads the number at the tag and refuses a roll change since it without a raise", () => {
-    write(file, "export const ROLL_CONFIG_VERSION = 5;\n");
+  it("reads the number at a commit, else the legacy record of a release tag", () => {
+    write(file, version(4));
+    write(ROLL_GOLDEN_PATH, golden(4, { f1: ["a"] }));
     write(appRoll, "// v1\n");
     git("add", ".");
     git("commit", "-qm", "base");
     git("tag", "v0.13.0");
-    write(appRoll, "// v2: a new env var on the admin\n");
-    git("commit", "-qam", "roll change");
-    const previous = rollConfigVersionAt("v0.13.0", repo);
-    expect(previous).toBe(5);
-    // A tag from before the constant: the legacy record (#1854 in v0.12.26).
+    expect(rollConfigVersionAt("v0.13.0", repo)).toBe(4);
+    // A tag from before the constant: the legacy record (#1854 in v0.12.26),
+    // up to the last release it covers.
     expect(rollConfigVersionAt("v0.12.25", repo)).toBe(1);
     expect(rollConfigVersionAt("v0.12.26", repo)).toBe(2);
+    expect(rollConfigVersionAt("v0.12.32", repo)).toBe(4);
+    expect(rollConfigVersionAt("v0.12.33", repo)).toBeNull();
     expect(rollConfigVersionAt("v0.9.0", repo)).toBeNull();
-    const changed = changedPathsSince("v0.13.0", repo);
+    expect(rollConfigVersionAt("some-branch", repo)).toBeNull();
+  });
+
+  it("a raise earlier in the cycle covers nothing a later PR changes (S1 of the review)", () => {
+    // PR A raises the number with a golden change of its own and merges.
+    write(file, version(5));
+    write(ROLL_GOLDEN_PATH, golden(5, { f1: ["b"] }));
+    git("commit", "-qam", "PR A: budget change, raised to 5");
+    const mainAfterA = git("rev-parse", "HEAD").trim();
+    // PR B, branched off main after A, adds an env var: golden changes again.
+    write(appRoll, "// v2: a new env var on the admin\n");
+    write(ROLL_GOLDEN_PATH, golden(5, { f1: ["b", "--update-env-vars=NEW=1"] }));
+    const steps = [{ version: 4 }, { version: 5 }];
+    const pr = checkRollConfigSince(mainAfterA, repo, { current: 5, steps });
+    expect(pr.ok).toBe(false);
+    expect(pr.message).toContain(
+      "changed for f1 without a ROLL_CONFIG_VERSION raise (5 before, 5 now)",
+    );
+    // With its own raise it passes.
     expect(
-      checkRollConfig({ changedPaths: changed, previous, current: 5, steps: [{ version: 5 }] }).ok,
-    ).toBe(false);
+      checkRollConfigSince(mainAfterA, repo, { current: 6, steps: [...steps, { version: 6 }] }).ok,
+    ).toBe(true);
+    // Per release, against the tag before A, both changes look covered by
+    // A's raise: why the rule runs per PR.
     expect(
       checkRollConfig({
-        changedPaths: changed,
-        previous,
-        current: 6,
-        steps: [{ version: 5 }, { version: 6 }],
+        changedPaths: changedPathsSince("v0.13.0", repo),
+        previous: 4,
+        current: 5,
+        steps: [{ version: 4 }, { version: 5 }],
+        goldenBefore: golden(4, { f1: ["a"] }),
+        goldenNow: golden(5, { f1: ["b", "--update-env-vars=NEW=1"] }),
       }).ok,
     ).toBe(true);
+  });
+
+  it("a PR that leaves the golden as main has it passes, a roll file changed or not", () => {
+    git("checkout", "-q", "--", ".");
+    write(appRoll, "// v3: a refactor\n");
+    const r = checkRollConfigSince("HEAD", repo, {
+      current: 5,
+      steps: [{ version: 4 }, { version: 5 }],
+    });
+    expect(r).toMatchObject({ ok: true, refactor: true });
+    expect(r.changedPaths).toEqual([appRoll]);
+  });
+
+  it("names a base that is not a commit instead of passing", () => {
+    expect(() => checkRollConfigSince("no-such-ref", repo)).toThrow(/fetch-depth: 2/);
   });
 });
 

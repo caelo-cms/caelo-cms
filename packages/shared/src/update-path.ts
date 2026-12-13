@@ -63,8 +63,16 @@ export interface SteppingStone {
   readonly roll: SteppingStoneRoll;
 }
 
-/** Why there is no way to the target. */
-export type UpdatePathProblem = "no-stepping-stone" | "stepping-stone-contract";
+/**
+ * Why there is no way to the target. `resume-stone-unseen`: the stone a
+ * killed run left half-installed is not among the candidates (the registry
+ * did not list it or its release information could not be verified this
+ * time) — a reason to try again, never a verdict on the way.
+ */
+export type UpdatePathProblem =
+  | "no-stepping-stone"
+  | "stepping-stone-contract"
+  | "resume-stone-unseen";
 
 export type UpdatePathPlan =
   | {
@@ -77,8 +85,14 @@ export type UpdatePathPlan =
       readonly code: UpdatePathProblem;
       /** The release the path stopped at (the install's, or the last stone's). */
       readonly from: string;
-      /** For `stepping-stone-contract`: the stone it could not install. */
+      /** For `stepping-stone-contract` and `resume-stone-unseen`: the stone it could not install. */
       readonly stone: string | null;
+      /**
+       * The stone is the one a killed run left half-installed
+       * (`resumeStone`): the install may run partly on it, so callers must
+       * not say that nothing was changed.
+       */
+      readonly halfInstalled: boolean;
       /** What is missing, in plain words (no step for the Owner: callers add that). */
       readonly reason: string;
     };
@@ -179,6 +193,17 @@ export function planUpdatePath(input: UpdatePathInput): UpdatePathPlan {
     // The stone a killed run left half-installed comes first, or nothing.
     const resume = stones.length === 0 ? (input.resumeStone ?? null) : null;
     if (resume !== null) {
+      const seen = input.candidates.find((c) => c.version === resume);
+      if (!seen) {
+        return {
+          ok: false,
+          code: "resume-stone-unseen",
+          from: current,
+          stone: resume,
+          halfInstalled: true,
+          reason: `the update that stopped half-way was installing v${resume} on the way to v${target.version}, and v${resume}'s release information was not found in the registry this time`,
+        };
+      }
       const pinned = eligible.find((c) => c.version === resume);
       const roll = pinned ? rollFor(pinned, live, target) : null;
       if (!pinned || !roll) {
@@ -187,7 +212,8 @@ export function planUpdatePath(input: UpdatePathInput): UpdatePathPlan {
           code: "stepping-stone-contract",
           from: current,
           stone: resume,
-          reason: `the update that stopped half-way was installing v${resume} on the way to v${target.version}, and v${resume} no longer qualifies as the release to install first (withdrawn since, or its release information changed), so this update cannot continue it`,
+          halfInstalled: true,
+          reason: `the update that stopped half-way was installing v${resume} on the way to v${target.version}, and v${resume} no longer qualifies as the release to install first (${withdrawn.has(resume) ? "it was withdrawn since" : "its release information no longer lets this update install it"}), so this update cannot continue it`,
         };
       }
       stones.push({ version: pinned.version, roll });
@@ -210,6 +236,7 @@ export function planUpdatePath(input: UpdatePathInput): UpdatePathPlan {
         code: "no-stepping-stone",
         from: current,
         stone: null,
+        halfInstalled: false,
         reason: `v${target.version} applies directly only over v${target.directFromVersion} or newer, and no release between v${current} and v${target.version} applies over v${current}${skipped.length > 0 ? ` without being withdrawn (${skipped.join(", ")} ${skipped.length === 1 ? "is" : "are"})` : ""}`,
       };
     }
@@ -224,6 +251,7 @@ export function planUpdatePath(input: UpdatePathInput): UpdatePathPlan {
         code: "stepping-stone-contract",
         from: current,
         stone: newest.version,
+        halfInstalled: false,
         reason: `v${target.version} applies directly only over v${target.directFromVersion} or newer, so v${newest.version} would be installed first; its cloud setup and service configuration (infrastructure contract ${newest.infraContractVersion}, roll configuration ${newest.rollConfigVersion ?? "unknown"}) match neither what this install's services run (${live.contract ?? "unknown"}, ${live.rollConfig ?? "unknown"}) nor v${target.version} (${target.infraContractVersion}, ${target.rollConfigVersion ?? "unknown"}), so no update code at hand installs it exactly as its own release would`,
       };
     }

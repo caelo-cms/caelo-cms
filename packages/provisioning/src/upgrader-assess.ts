@@ -541,6 +541,13 @@ export interface PathAssessmentInput extends AssessmentInput {
    */
   readonly resumeStone?: string | null;
   /**
+   * The backup the half-installed step took before it changed anything
+   * (`projects/<p>/instances/<i>/backups/<id>`, from the checkpoint), or null
+   * when it stopped before taking one. Says what holds when the way cannot
+   * go on with {@link resumeStone}.
+   */
+  readonly resumeBackup?: string | null;
+  /**
    * The verified manifest of the release installed now, when this request
    * already installed it as a stepping stone and its run died before the
    * request ended (the request names an older release than install.json,
@@ -694,20 +701,36 @@ function pathRelease(m: ReleaseManifest): UpdatePathRelease {
 
 /** How a request ends when no path leads to the target (never a step the Owner cannot take). */
 function pathStop(
-  input: AssessmentInput,
+  input: PathAssessmentInput,
   manifest: ReleaseManifest,
   plan: Extract<UpdatePathPlan, { ok: false }>,
 ): Extract<RequestDecision, { kind: "stop" }> {
   const target = manifest.version;
+  const changed = plan.halfInstalled
+    ? halfInstalledText(plan.stone ?? "", plan.from, input.resumeBackup ?? null)
+    : "Nothing was changed.";
+  if (plan.code === "resume-stone-unseen") {
+    // The registry not listing a release this run verified before is not
+    // a verdict on the way: the next run reads it again.
+    return stop(
+      "failed",
+      "registry",
+      `${plan.reason}. ${changed} Try again later; the next run continues the step from where it stopped.`,
+      manifest,
+    ) as Extract<RequestDecision, { kind: "stop" }>;
+  }
   if (plan.code === "stepping-stone-contract" && plan.stone !== null) {
     const by =
       input.manualPath === "server"
         ? manualRun("server")
         : `with its own installer from Cloud Shell or a terminal (\`bunx @caelo-cms/provisioning@${plan.stone} upgrade --version ${plan.stone}\`)`;
+    const install = plan.halfInstalled
+      ? `Install v${plan.stone} once ${by}: it installs all of v${plan.stone} over the half-done step. Afterwards Update installs v${target} from Settings → Updates.`
+      : `Install v${plan.stone} once ${by}; afterwards Update installs v${target} from Settings → Updates.`;
     return stop(
       "needs_cloud_shell",
       "stepping-stone",
-      `${plan.reason}. Nothing was changed. Install v${plan.stone} once ${by}; afterwards Update installs v${target} from Settings → Updates.`,
+      `${plan.reason}. ${changed} ${install}`,
       manifest,
     ) as Extract<RequestDecision, { kind: "stop" }>;
   }
@@ -717,6 +740,19 @@ function pathStop(
     `${plan.reason}. Nothing was changed. Caelo has to publish a release that bridges the gap; the next release check offers it in Settings → Updates.`,
     manifest,
   ) as Extract<RequestDecision, { kind: "stop" }>;
+}
+
+/**
+ * What holds after a killed run left stepping stone `stone` half-installed
+ * (#1993): without a backup in its checkpoint it stopped before changing
+ * anything; with one, the database may carry the stone's migrations and the
+ * services may run partly on it, partly on `from`.
+ */
+function halfInstalledText(stone: string, from: string, backup: string | null): string {
+  if (backup === null) {
+    return `That run stopped before it took its backup, so nothing was changed: the install runs v${from}.`;
+  }
+  return `That run had taken its backup (${backup}) and then stopped part-way: the database may already have v${stone}'s migrations, and some services may run v${stone} while the others still run v${from}.`;
 }
 
 /** One step of an update, for the timeline ("Step 1 of 2: …"). */

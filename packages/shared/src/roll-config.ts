@@ -12,14 +12,22 @@
  * contract file change without one. A stepping stone is installed by the
  * target's roll code, not its own, so the update jobs must know whether the
  * stone's own roll would have configured the services differently. This
- * number says so: every change to the files in `ROLL_CONFIG_PATHS`
- * (provisioning release-contract.ts) raises it, with a step here that says
- * what kind of change it was. The release checks refuse a cut whose roll
- * files changed without a raise; there is no acknowledgement that skips it.
+ * number says so.
  *
- * Releases from v0.12.33 on sign their number into the release manifest
- * (`rollConfigVersion`); for the releases before, {@link LEGACY_ROLL_CONFIG}
- * records it, read from the history of those files.
+ * What raises it is mechanical: the roll golden
+ * (provisioning `upgrade/__tests__/roll-config.golden.json`) records the
+ * arguments app-roll produces for a set of fixed installs, and the test
+ * that compares it fails on any difference. A PR that changes the golden
+ * must raise this number and add the step that says what changed, against
+ * its own merge base (`scripts/roll-config-check.ts` in PR CI; the release
+ * checks repeat it per release as a backstop). A refactor that leaves the
+ * golden as it was raises nothing. The files whose changes the golden must
+ * cover are `ROLL_CONFIG_PATHS` (provisioning release-contract.ts).
+ *
+ * Releases that sign their number carry it in the release manifest
+ * (`rollConfigVersion`); for the releases before the field,
+ * {@link LEGACY_ROLL_CONFIG} records it, read from the history of the roll
+ * files, up to {@link LEGACY_ROLL_CONFIG_UNTIL}.
  */
 
 import { isNewerVersion } from "./version.js";
@@ -27,14 +35,17 @@ import { isNewerVersion } from "./version.js";
 /**
  * What one raise of the roll configuration changed:
  *
- *   - `budget` — only the connection budget: the admin's and the gateways'
- *     pool env (`CAELO_DB_POOL_MAX`, `CAELO_DB_PUBLIC_POOL_MAX`), the
- *     services' maximum instances and the budget's labels. Every release
- *     since v0.12.19 reads those env vars the same way, and their values
- *     follow the database server, so the newest code's budget fits any of
- *     them (pool sizes are limits, never something a release depends on).
+ *   - `budget` — only WHICH connection-budget settings a roll applies (the
+ *     admin's and the gateways' pool env `CAELO_DB_POOL_MAX` /
+ *     `CAELO_DB_PUBLIC_POOL_MAX`, the services' maximum instances, the
+ *     budget's labels). A stone installed across such a step gets the
+ *     target's budget numbers. So a change to HOW the numbers are computed
+ *     (the per-connection memory model, reserves, the tiers) is `config`:
+ *     the numbers fit the code they were measured for, and an older stone
+ *     given a newer model's numbers may hold more connections than its own
+ *     code can afford.
  *   - `config` — anything else (env contract, secret files, volumes,
- *     memory, CPU, request timeout, egress).
+ *     memory, CPU, request timeout, egress, the budget's numbers).
  *   - `base` — the oldest configuration this table knows.
  */
 export type RollConfigStepKind = "base" | "budget" | "config";
@@ -49,7 +60,7 @@ export interface RollConfigStep {
 
 /**
  * Every roll configuration, oldest first. Raise {@link ROLL_CONFIG_VERSION}
- * and add its step in the same PR that changes what a roll applies.
+ * and add its step in the PR that changes the roll golden.
  */
 export const ROLL_CONFIG_STEPS: readonly RollConfigStep[] = [
   {
@@ -72,19 +83,15 @@ export const ROLL_CONFIG_STEPS: readonly RollConfigStep[] = [
     kind: "budget",
     why: "v0.12.30 (#1975): the connection budget's memory model (pooled connections live five minutes)",
   },
-  {
-    version: 5,
-    kind: "config",
-    why: "#1993: the roll code gains the stepping-stone mode (the services keep their configuration but for the connection budget). A release's own roll applies what it did, but the step counts as config: the safe side when in doubt",
-  },
 ];
 
 /**
- * The roll configuration this code applies. A literal, so the release
- * checks can read it from a past tag (scripts/release-checks.ts); a test
- * pins it to the last step.
+ * The roll configuration this code applies. A literal, so the checks can
+ * read it from another commit (scripts/roll-config-check.ts,
+ * scripts/release-checks.ts); a test pins it to the last step and to the
+ * roll golden.
  */
-export const ROLL_CONFIG_VERSION = 5;
+export const ROLL_CONFIG_VERSION = 4;
 
 /**
  * The roll configuration of the stable releases signed before the manifest
@@ -100,13 +107,21 @@ export const LEGACY_ROLL_CONFIG: readonly { readonly since: string; readonly ver
   { since: "0.12.30", version: 4 },
 ];
 
+/**
+ * The newest release the legacy record covers: the last stable release cut
+ * before the field. A stable release after it that signs no number is not
+ * known (null), never the last record's number carried forward.
+ */
+export const LEGACY_ROLL_CONFIG_UNTIL = "0.12.32";
+
 const STABLE = /^\d+\.\d+\.\d+$/;
 
 /**
  * The roll configuration a release rolls with: the signed field, else the
- * legacy record of a stable release. Null when not known (a release older
- * than the record, or a release candidate signed before the field: its code
- * may sit between two records).
+ * legacy record of a stable release up to {@link LEGACY_ROLL_CONFIG_UNTIL}.
+ * Null when not known (a release older than the record, a newer one that
+ * signs none, or a release candidate signed before the field: its code may
+ * sit between two records).
  */
 export function rollConfigVersionOf(m: {
   readonly version: string;
@@ -114,6 +129,7 @@ export function rollConfigVersionOf(m: {
 }): number | null {
   if (m.rollConfigVersion !== undefined) return m.rollConfigVersion;
   if (!STABLE.test(m.version)) return null;
+  if (isNewerVersion(m.version, LEGACY_ROLL_CONFIG_UNTIL)) return null;
   let found: number | null = null;
   for (const entry of LEGACY_ROLL_CONFIG) {
     if (!isNewerVersion(entry.since, m.version)) found = entry.version;

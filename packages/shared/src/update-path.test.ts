@@ -11,6 +11,7 @@ import { describe, expect, it } from "bun:test";
 import { fetchReleaseVersions, releaseDirectFromVersion } from "./release-manifest.js";
 import {
   LEGACY_ROLL_CONFIG,
+  LEGACY_ROLL_CONFIG_UNTIL,
   ROLL_CONFIG_STEPS,
   ROLL_CONFIG_VERSION,
   rollConfigGap,
@@ -25,7 +26,7 @@ const r = (
   rollConfigVersion: number | null = 2,
 ): UpdatePathRelease => ({ version, directFromVersion, infraContractVersion, rollConfigVersion });
 
-const TARGET = r("0.12.33", "0.12.25", 33, 5);
+const TARGET = r("0.12.33", "0.12.25", 33, 4);
 
 describe("planUpdatePath", () => {
   it("applies directly at or above the target's direct floor", () => {
@@ -63,7 +64,7 @@ describe("planUpdatePath", () => {
     const plan = planUpdatePath({
       installed: { version: "0.12.22", releaseContract: 31, releaseRollConfig: 1 },
       target: TARGET,
-      candidates: [r("0.12.28", "0.10.0", 33, 5)],
+      candidates: [r("0.12.28", "0.10.0", 33, 4)],
       withdrawn: [],
     });
     expect(plan).toEqual({
@@ -140,12 +141,60 @@ describe("planUpdatePath — roll configuration (#1993, B1 of the review)", () =
     const like = (stoneRc: number) =>
       planUpdatePath({
         installed: { version: "0.12.22", releaseContract: 31, releaseRollConfig: 1 },
-        target: r("0.12.33", "0.12.25", 33, 5),
+        target: r("0.12.33", "0.12.25", 33, 4),
         candidates: [r("0.12.28", "0.10.0", 33, stoneRc)],
         withdrawn: [],
       }).ok;
-    expect(like(5)).toBe(true);
-    expect(like(4)).toBe(false); // step 5 counts as config
+    expect(like(4)).toBe(true);
+    expect(like(3)).toBe(true); // step 4 changed only the budget
+    expect(like(2)).toBe(false); // step 3 changed the env contract
+  });
+});
+
+describe("planUpdatePath — the stone a killed run left half-installed (#1993 N2)", () => {
+  const plan = (candidates: readonly UpdatePathRelease[], withdrawn: readonly string[] = []) =>
+    planUpdatePath({
+      installed: { version: "0.12.22", releaseContract: 32, releaseRollConfig: 1 },
+      target: TARGET,
+      candidates,
+      withdrawn,
+      resumeStone: "0.12.27",
+    });
+
+  it("goes on with it", () => {
+    expect(plan([r("0.12.27"), r("0.12.28")])).toEqual({
+      ok: true,
+      stones: [{ version: "0.12.27", roll: "keep-config" }],
+    });
+  });
+
+  it("a registry that does not show it is not a verdict on the way", () => {
+    const p = plan([r("0.12.28")]);
+    expect(p.ok ? null : [p.code, p.stone, p.halfInstalled]).toEqual([
+      "resume-stone-unseen",
+      "0.12.27",
+      true,
+    ]);
+  });
+
+  it("withdrawn since: it stops, marked half-installed, and never takes another stone", () => {
+    const p = plan([r("0.12.27"), r("0.12.28")], ["0.12.27"]);
+    expect(p.ok ? null : [p.code, p.stone, p.halfInstalled]).toEqual([
+      "stepping-stone-contract",
+      "0.12.27",
+      true,
+    ]);
+    expect(p.ok ? "" : p.reason).toContain("it was withdrawn since");
+  });
+
+  it("a stop that is not about a half-installed stone is not marked as one", () => {
+    const p = planUpdatePath({
+      installed: { version: "0.12.22", releaseContract: 32, releaseRollConfig: 1 },
+      target: TARGET,
+      candidates: [],
+      withdrawn: [],
+    });
+    expect(p.ok ? null : [p.code, p.halfInstalled]).toEqual(["no-stepping-stone", false]);
   });
 });
 
@@ -162,12 +211,21 @@ describe("roll configuration (roll-config.ts)", () => {
     expect(rollConfigVersionOf({ version: "0.12.26-rc.1" })).toBeNull();
   });
 
+  it("knows no number for an unsigned release after the legacy record (#1993 S3)", () => {
+    // Every release after LEGACY_ROLL_CONFIG_UNTIL signs its number; one
+    // read without it is not the last record's number carried forward.
+    expect(LEGACY_ROLL_CONFIG_UNTIL).toBe("0.12.32");
+    expect(rollConfigVersionOf({ version: LEGACY_ROLL_CONFIG_UNTIL })).toBe(4);
+    expect(rollConfigVersionOf({ version: "0.12.33" })).toBeNull();
+    expect(rollConfigVersionOf({ version: "0.13.0" })).toBeNull();
+    expect(rollConfigVersionOf({ version: "0.12.33", rollConfigVersion: 4 })).toBe(4);
+  });
+
   it("tells a budget-only difference from any other", () => {
     expect(rollConfigGap(2, 2)).toBe("same");
     expect(rollConfigGap(1, 2)).toBe("budget");
     expect(rollConfigGap(3, 4)).toBe("budget");
     expect(rollConfigGap(2, 4)).toBe("config");
-    expect(rollConfigGap(4, 5)).toBe("config");
     expect(rollConfigGap(2, 1)).toBe("config");
     expect(rollConfigGap(null, 2)).toBe("unknown");
     expect(rollConfigGap(4, ROLL_CONFIG_VERSION + 1)).toBe("unknown");

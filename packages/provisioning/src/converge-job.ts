@@ -425,6 +425,10 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
               candidates: inputs.candidates,
               installedManifest: inputs.installedManifest,
               resumeStone,
+              resumeBackup:
+                resumeStone !== null && mine && checkpoint.backup
+                  ? `${checkpoint.backup.backupId} of Cloud SQL instance ${checkpoint.backup.instance}`
+                  : null,
               continuesAfterStone: resumedAfter?.ok ? resumedAfter.manifest : null,
             });
     if (decision.manifest) {

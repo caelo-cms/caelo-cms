@@ -27,9 +27,9 @@ import {
   type ReleaseWithdrawal,
 } from "../packages/shared/src/release-manifest.ts";
 import {
-  LEGACY_ROLL_CONFIG,
   ROLL_CONFIG_STEPS,
   ROLL_CONFIG_VERSION,
+  rollConfigVersionOf,
 } from "../packages/shared/src/roll-config.ts";
 import {
   formatFindings,
@@ -468,9 +468,21 @@ export function checkInfraContract(opts: {
 export const ROLL_CONFIG_FILE = "packages/shared/src/roll-config.ts";
 
 /**
- * `ROLL_CONFIG_VERSION` at tag `ref` (#1993). A tag from before the
+ * The roll golden (#1993): the arguments app-roll produces for fixed
+ * installs, with the roll configuration they belong to
+ * (packages/provisioning/src/upgrade/upgrade.test.ts, "the roll golden").
+ */
+export const ROLL_GOLDEN_PATH =
+  "packages/provisioning/src/upgrade/__tests__/roll-config.golden.json";
+
+const VERSION_TAG = /^v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+
+/**
+ * `ROLL_CONFIG_VERSION` at `ref` (#1993). A release tag from before the
  * constant has its number in the legacy record (roll-config.ts
- * `LEGACY_ROLL_CONFIG`); null when neither knows it.
+ * `LEGACY_ROLL_CONFIG`, up to `LEGACY_ROLL_CONFIG_UNTIL`); null when
+ * neither knows it (another ref without the constant, a tag past the
+ * record that signs none).
  */
 export function rollConfigVersionAt(ref: string, repoRoot: string): number | null {
   const show = git(["show", `${ref}:${ROLL_CONFIG_FILE}`], repoRoot);
@@ -478,63 +490,160 @@ export function rollConfigVersionAt(ref: string, repoRoot: string): number | nul
     const m = /export const ROLL_CONFIG_VERSION = (\d+);/.exec(show.out);
     return m ? Number(m[1]) : null;
   }
-  const version = ref.replace(/^v/, "");
-  let found: number | null = null;
-  for (const entry of LEGACY_ROLL_CONFIG) {
-    if (compareSemver(version, entry.since) >= 0) found = entry.version;
+  if (!VERSION_TAG.test(ref)) return null;
+  return rollConfigVersionOf({ version: ref.replace(/^v/, "") });
+}
+
+/** The roll golden at `ref`, or null when that commit has none (before #1993). */
+export function rollGoldenAt(ref: string, repoRoot: string): string | null {
+  const show = git(["show", `${ref}:${ROLL_GOLDEN_PATH}`], repoRoot);
+  return show.ok ? show.out : null;
+}
+
+/** The roll golden's installs, or a reason it cannot be read. */
+function goldenInstalls(text: string): Record<string, unknown> | string {
+  try {
+    const parsed = JSON.parse(text) as { installs?: unknown };
+    if (typeof parsed.installs !== "object" || parsed.installs === null) {
+      return "it has no `installs` object";
+    }
+    return parsed.installs as Record<string, unknown>;
+  } catch (err) {
+    return `it is not JSON (${err instanceof Error ? err.message : String(err)})`;
   }
-  return found;
 }
 
 /**
- * The roll-configuration rule (#1993): when a file that decides what an
- * app-roll applies to the services changed since the previous release,
- * ROLL_CONFIG_VERSION must have gone up, with its step in
- * ROLL_CONFIG_STEPS. Unlike the infra contract, no acknowledgement skips
- * it: a raise only makes fewer stepping stones qualify, a missing one lets
- * the update jobs run a stone on a configuration it was never built for.
+ * Which recorded installs a roll now configures differently: an install
+ * whose arguments changed, or one that left the golden (which could hide a
+ * change). An install the golden gains is coverage, not a change.
+ */
+export function changedGoldenInstalls(before: string, now: string): string[] | string {
+  const a = goldenInstalls(before);
+  if (typeof a === "string") return `the golden before ${a}`;
+  const b = goldenInstalls(now);
+  if (typeof b === "string") return `the golden ${b}`;
+  return Object.keys(a).filter(
+    (name) => !(name in b) || JSON.stringify(a[name]) !== JSON.stringify(b[name]),
+  );
+}
+
+/**
+ * The roll-configuration rule (#1993), between a commit (`before`: the
+ * main commit a PR merges onto in PR CI, the previous release tag at the
+ * release cut) and now. The roll golden records what app-roll applies for
+ * fixed installs and its test fails on any difference, so a changed golden
+ * IS a changed roll configuration: ROLL_CONFIG_VERSION must have risen
+ * since `before`, with the step that says what changed. A roll file that
+ * changed while the golden stayed the same is a refactor and raises
+ * nothing. No acknowledgement skips the rule, and checked per PR, a raise
+ * earlier in the release cycle covers nothing merged after it.
  *
- * @param previous - the number at the previous tag (null = not known).
+ * @param previous - ROLL_CONFIG_VERSION at `before` (null = not known)
+ * @param goldenBefore - the golden at `before` (null = none yet: nothing to compare)
+ * @param goldenNow - the golden now (null = missing: an error)
  */
 export function checkRollConfig(opts: {
   changedPaths: readonly string[];
   previous: number | null;
   current: number;
   steps: readonly { readonly version: number }[];
-}): { readonly ok: boolean; readonly changedPaths: readonly string[]; readonly message: string } {
+  goldenBefore: string | null;
+  goldenNow: string | null;
+}): {
+  readonly ok: boolean;
+  readonly changedPaths: readonly string[];
+  readonly message: string;
+  /** Roll files changed with the golden unchanged: worth a look at the golden's coverage. */
+  readonly refactor: boolean;
+} {
   const changedPaths = opts.changedPaths.filter(isRollConfigPath);
+  const fail = (message: string) => ({ ok: false, changedPaths, message, refactor: false });
   const last = opts.steps[opts.steps.length - 1]?.version;
   if (last !== opts.current) {
-    return {
-      ok: false,
-      changedPaths,
-      message: `ROLL_CONFIG_VERSION is ${opts.current}, but the last step in ROLL_CONFIG_STEPS is ${last ?? "missing"} (packages/shared/src/roll-config.ts): add the step that says what changed.`,
-    };
+    return fail(
+      `ROLL_CONFIG_VERSION is ${opts.current}, but the last step in ROLL_CONFIG_STEPS is ${last ?? "missing"} (packages/shared/src/roll-config.ts): add the step that says what changed.`,
+    );
   }
   if (opts.previous !== null && opts.current < opts.previous) {
-    return {
-      ok: false,
-      changedPaths,
-      message: `ROLL_CONFIG_VERSION went down (${opts.previous} → ${opts.current}); it only ever increases.`,
-    };
+    return fail(
+      `ROLL_CONFIG_VERSION went down (${opts.previous} → ${opts.current}); it only ever increases.`,
+    );
   }
-  if (changedPaths.length === 0) {
-    return { ok: true, changedPaths, message: "no roll-configuration files changed" };
+  if (opts.goldenNow === null) {
+    return fail(
+      `${ROLL_GOLDEN_PATH} is missing: the roll configuration cannot be checked without its golden.`,
+    );
   }
-  if (opts.previous !== null && opts.current > opts.previous) {
+  const changed =
+    opts.goldenBefore === null ? [] : changedGoldenInstalls(opts.goldenBefore, opts.goldenNow);
+  if (typeof changed === "string") return fail(`${ROLL_GOLDEN_PATH}: ${changed}.`);
+  const raised = opts.previous !== null && opts.current > opts.previous;
+  if (changed.length > 0 && !raised) {
+    return fail(
+      `the roll golden (${ROLL_GOLDEN_PATH}) changed for ${changed.join("; ")} without a ROLL_CONFIG_VERSION raise (${opts.previous ?? "not known"} before, ${opts.current} now): what app-roll applies to the services changed.\n` +
+        "Raise ROLL_CONFIG_VERSION in packages/shared/src/roll-config.ts, add its step to ROLL_CONFIG_STEPS (`budget` only when the change is WHICH connection-budget settings a roll applies; `config` for anything else, a change to how the budget's numbers are computed included), and re-record the golden (CAELO_UPDATE_ROLL_GOLDEN=1 bun test packages/provisioning/src/upgrade/upgrade.test.ts). No acknowledgement skips this rule.",
+    );
+  }
+  if (changed.length > 0) {
     return {
       ok: true,
       changedPaths,
-      message: `roll configuration raised ${opts.previous} → ${opts.current}`,
+      message: `roll configuration raised ${opts.previous} → ${opts.current} with its golden`,
+      refactor: false,
     };
   }
-  return {
-    ok: false,
-    changedPaths,
-    message:
-      `files that decide what an app-roll applies to the services changed since the previous release without a ROLL_CONFIG_VERSION raise:\n  ${changedPaths.join("\n  ")}\n` +
-      "Raise ROLL_CONFIG_VERSION in packages/shared/src/roll-config.ts and add its step to ROLL_CONFIG_STEPS: `budget` when only the connection budget changed (pool env, maximum instances, the budget's labels), `config` for anything else, a refactor included. When in doubt, `config`: it only makes fewer stepping stones qualify. No acknowledgement skips this rule.",
-  };
+  if (changedPaths.length > 0) {
+    return {
+      ok: true,
+      changedPaths,
+      message: `roll files changed with the golden unchanged (a refactor: no raise): ${changedPaths.join(", ")}. If the change alters a roll for an install the golden does not record, add that install to the golden.`,
+      refactor: true,
+    };
+  }
+  return { ok: true, changedPaths, message: "no roll-configuration change", refactor: false };
+}
+
+/**
+ * The per-PR roll-configuration rule (#1993, scripts/roll-config-check.ts):
+ * {@link checkRollConfig} between `base` (in PR CI the first parent of the
+ * merge commit GitHub checks out, i.e. main as the PR lands on it) and the
+ * working tree. A raise made by an earlier PR of the same release cycle is
+ * already in `base`, so it covers nothing this PR changes.
+ *
+ * @param now - the number and steps of the working tree (this checkout's
+ *   roll-config.ts; tests pass a fixture's)
+ */
+export function checkRollConfigSince(
+  base: string,
+  repoRoot: string,
+  now: { readonly current: number; readonly steps: readonly { readonly version: number }[] } = {
+    current: ROLL_CONFIG_VERSION,
+    steps: ROLL_CONFIG_STEPS,
+  },
+): ReturnType<typeof checkRollConfig> {
+  const resolved = git(["rev-parse", "--verify", "--quiet", `${base}^{commit}`], repoRoot);
+  if (!resolved.ok) {
+    throw new Error(
+      `${base} is not a commit here: the roll-configuration check compares against it (CI checks out with fetch-depth: 2 so the merge commit's first parent is present)`,
+    );
+  }
+  const diff = git(["diff", "--name-only", base], repoRoot);
+  if (!diff.ok) throw new Error(`git diff ${base} failed: ${diff.err.trim()}`);
+  let goldenNow: string | null = null;
+  try {
+    goldenNow = readFileSync(resolve(repoRoot, ROLL_GOLDEN_PATH), "utf8");
+  } catch {
+    goldenNow = null;
+  }
+  return checkRollConfig({
+    changedPaths: diff.out.split("\n").filter(Boolean),
+    previous: rollConfigVersionAt(base, repoRoot),
+    current: now.current,
+    steps: now.steps,
+    goldenBefore: rollGoldenAt(base, repoRoot),
+    goldenNow,
+  });
 }
 
 /** Repo-relative paths changed between `ref` and HEAD. */
@@ -598,13 +707,17 @@ export async function runReleaseChecks(
     : { ok: true, changedPaths: [], message: "no previous stable tag" };
   if (!infra.ok) errors.push(infra.message);
   // #1993 — what a roll applies is versioned too: stepping stones depend on it.
+  // The backstop of the per-PR rule (scripts/roll-config-check.ts).
   const roll = checkRollConfig({
     changedPaths: previousTag ? changedPathsSince(previousTag, opts.repoRoot) : [],
     previous: previousTag ? rollConfigVersionAt(previousTag, opts.repoRoot) : null,
     current: ROLL_CONFIG_VERSION,
     steps: ROLL_CONFIG_STEPS,
+    goldenBefore: previousTag ? rollGoldenAt(previousTag, opts.repoRoot) : null,
+    goldenNow: rollGoldenAt("HEAD", opts.repoRoot),
   });
   if (!roll.ok) errors.push(roll.message);
+  else if (roll.refactor) warnings.push(roll.message);
   const infraBumped =
     previousTag !== null &&
     (infraContractVersionAt(previousTag, opts.repoRoot) ?? INFRA_CONTRACT_VERSION) <

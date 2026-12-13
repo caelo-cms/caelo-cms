@@ -54,6 +54,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The roll-configuration gate compares with the merge commit's
+          # first parent (main as the PR lands on it).
+          fetch-depth: 2
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -88,6 +92,12 @@ jobs:
         # verbatimModuleSyntax) don't count as runtime cycles. See
         # docs/dev/madge.md.
         run: bun run circular
+
+      - name: Roll configuration raised with its golden (#1993)
+        # A PR that changes what app-roll applies (the roll golden) raises
+        # ROLL_CONFIG_VERSION itself, against main: an earlier PR's raise
+        # covers nothing this one changes. The release cut repeats it.
+        run: bun scripts/roll-config-check.ts
 
       - name: Lockstep version check
         # P20 — every workspace package.json + version.ts must agree.

@@ -297,4 +297,19 @@ describe("readUpdatePath (#1993)", () => {
       "no release between v0.12.22 and v0.12.33 applies over v0.12.22",
     );
   });
+
+  it("no stored release list: below the direct floor nothing is queued, at or above it the facts stand (#1993 N5)", async () => {
+    const unknown = await readReleaseFacts(
+      { installedVersion: "0.12.22", targetVersion: "0.12.33", provider: "gcp", releases: null },
+      reader([...RELEASES, TARGET]),
+    );
+    expect("unavailable" in unknown ? unknown.unavailable : "").toContain(
+      "the release check has stored no list of releases",
+    );
+    const direct = await readReleaseFacts(
+      { installedVersion: "0.12.29", targetVersion: "0.12.33", provider: "gcp", releases: null },
+      reader([...RELEASES, TARGET]),
+    );
+    expect("unavailable" in direct).toBe(false);
+  });
 });

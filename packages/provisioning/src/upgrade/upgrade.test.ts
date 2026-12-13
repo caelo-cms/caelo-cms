@@ -8,10 +8,14 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { ROLL_CONFIG_VERSION } from "@caelo-cms/shared";
 import type { GcloudResult } from "../gcloud.js";
 import type { GcloudRunner } from "../gcloud-retry.js";
 import { MCP_ARMOR_RULE } from "../remote-mcp-edge.js";
 import type { HttpFetch } from "../runtime-secrets.js";
+import { serviceRollArgs } from "../stack-converge.js";
+import { adminImageJobs } from "./admin-image-jobs.js";
 import {
   type AppRollInstall,
   type AppRollPlan,
@@ -19,6 +23,7 @@ import {
   planAppRoll,
   type ReleaseImage,
   type RollSlug,
+  rollServiceAccount,
 } from "./app-roll.js";
 import { restoreCommand, takeSqlBackup } from "./backup.js";
 import { needsConverge, startConverge } from "./converge.js";
@@ -2673,5 +2678,120 @@ describe("rollStoneKeepingConfiguration pre-flights (#1993 review)", () => {
     );
     expect(r).toEqual({ ok: false, rolledBack: false });
     expect(calls.filter((c) => ANY_WRITE.test(c))).toEqual([]);
+  });
+});
+
+/**
+ * #1993 — the roll golden: the exact arguments app-roll produces for fixed
+ * installs, recorded with the roll configuration they belong to. Any
+ * difference fails here. Changing what a roll applies therefore means
+ * re-recording the golden (CAELO_UPDATE_ROLL_GOLDEN=1 bun test
+ * packages/provisioning/src/upgrade/upgrade.test.ts), which only passes with
+ * ROLL_CONFIG_VERSION raised to the golden's number, and PR CI
+ * (scripts/roll-config-check.ts) refuses a changed golden without a raise
+ * against the PR's merge base. A refactor leaves the golden alone and raises
+ * nothing (RELEASING.md, "Roll configuration").
+ *
+ * The installs cover what a roll can change: both Google Cloud providers
+ * (their services and env contracts differ) and two database tiers (the
+ * connection budget). Their services run as an older install left them —
+ * only the env a roll needs to find the database and the site, no pool
+ * env, no budget labels, no secret files — so every contract var and
+ * setting the roll would add shows up in the golden.
+ *
+ * The golden also keeps the gcloud answers each install was recorded with
+ * (`answers`), and replays them: an edit to this file's shared fixtures
+ * for another test cannot change it, only a change to the roll code can. A
+ * call the recording does not have is answered by the fixtures and added
+ * at the next re-recording; delete an install's `answers` to take the
+ * fixtures' current ones.
+ */
+describe("the roll golden (#1993)", () => {
+  const GOLDEN = new URL("./__tests__/roll-config.golden.json", import.meta.url);
+
+  type Recorded = Record<string, { readonly stdout: string; readonly exitCode: number }>;
+  interface Golden {
+    readonly rollConfigVersion: number;
+    readonly installs: Record<string, Record<string, readonly string[]>>;
+    readonly answers: Record<string, Recorded>;
+  }
+
+  const installs: Record<string, { install: AppRollInstall; overrides: [RegExp, Answer][] }> = {
+    "gcp-firebase on db-f1-micro": { install: INSTALL, overrides: [] },
+    "gcp-firebase on db-custom-2-7680": {
+      install: INSTALL,
+      overrides: [
+        [
+          /^sql instances describe /,
+          ok(sqlInstanceJson("db-custom-2-7680", { max_connections: "100" })),
+        ],
+      ],
+    },
+    "gcp on db-f1-micro": { install: { ...INSTALL, provider: "gcp" }, overrides: [] },
+  };
+
+  /** The arguments of every install, replaying `answers` first; returns what it was answered. */
+  async function rollArguments(
+    answers: Golden["answers"],
+  ): Promise<Pick<Golden, "installs" | "answers">> {
+    const out: Golden["installs"] = {};
+    const used: Golden["answers"] = {};
+    for (const [name, { install, overrides }] of Object.entries(installs)) {
+      const fixtures = fakeInstall([], overrides).run;
+      const recorded = answers[name] ?? {};
+      const seen: Recorded = {};
+      const run: GcloudRunner = async (args) => {
+        const line = args.join(" ");
+        const replay = recorded[line];
+        const answer = replay
+          ? {
+              ok: replay.exitCode === 0,
+              stdout: replay.stdout,
+              stderr: "",
+              exitCode: replay.exitCode,
+            }
+          : await fixtures(args);
+        seen[line] = { stdout: answer.stdout, exitCode: answer.exitCode };
+        return answer;
+      };
+      const planned = await planAppRoll(install, IMAGES, run, { secretVolumes: true });
+      if (!planned.ok) throw new Error(`${name}: ${planned.error}`);
+      const services: Record<string, readonly string[]> = {};
+      for (const p of planned.plan.services) {
+        services[p.slug] = serviceRollArgs({
+          serviceName: p.serviceName,
+          region: install.region,
+          projectId: install.projectId,
+          imageRef: p.imageRef,
+          serviceAccount: rollServiceAccount(p.slug, install.projectId, install.env),
+          envFlags: p.envFlags,
+          resourceFlags: p.resourceFlags,
+          volumeFlags: p.volumeFlags,
+        });
+      }
+      services["jobs moved onto the admin's image"] = adminImageJobs(install.env).map(
+        (j) => j.name,
+      );
+      out[name] = services;
+      used[name] = Object.fromEntries(Object.entries(seen).sort(([a], [b]) => a.localeCompare(b)));
+    }
+    return { installs: out, answers: used };
+  }
+
+  it("app-roll applies exactly what the golden records, for the roll configuration it names", async () => {
+    const record = process.env.CAELO_UPDATE_ROLL_GOLDEN === "1";
+    const golden = (
+      record && !existsSync(GOLDEN) ? { answers: {} } : JSON.parse(readFileSync(GOLDEN, "utf8"))
+    ) as Golden;
+    const actual = await rollArguments(golden.answers ?? {});
+    if (record) {
+      const next: Golden = { rollConfigVersion: ROLL_CONFIG_VERSION, ...actual };
+      writeFileSync(GOLDEN, `${JSON.stringify(next, null, 2)}\n`);
+      return;
+    }
+    // A roll that applies something else is a new roll configuration: raise
+    // ROLL_CONFIG_VERSION with its step, then re-record (see above).
+    expect(actual.installs).toEqual(golden.installs);
+    expect(golden.rollConfigVersion).toBe(ROLL_CONFIG_VERSION);
   });
 });

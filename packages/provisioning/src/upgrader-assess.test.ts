@@ -277,6 +277,7 @@ describe("assessUpgradeRequest — refusal matrix", () => {
     const got = d.kind === "proceed" ? "proceed" : `${d.status}/${d.codes.join(",")}`;
     expect(got).toBe(row.expect);
     if (row.reasonContains) expect(d.kind === "stop" ? d.reason : "").toContain(row.reasonContains);
+    if (row.reasonLacks) expect(d.kind === "stop" ? d.reason : "").not.toContain(row.reasonLacks);
   });
 
   it("warns the Owner about destructive migrations it lets through", () => {
@@ -562,7 +563,7 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
   const TARGET = release("0.12.33", {
     directFromVersion: "0.12.25",
     infraContractVersion: 33,
-    rollConfigVersion: 5,
+    rollConfigVersion: 4,
   });
   const INSTALLED_22 = release("0.12.22");
 
@@ -576,9 +577,11 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
     readonly trigger?: "manual" | "auto";
     readonly policy?: Partial<StoredUpdatePolicy>;
     readonly resumeStone?: string;
+    readonly resumeBackup?: string;
     /** "v@roll,v@roll" for a proceed, or `<status>/<code>`. */
     readonly expect: string;
     readonly reasonContains?: string;
+    readonly reasonLacks?: string;
   }
 
   const PATH_ROWS: readonly PathRow[] = [
@@ -642,13 +645,13 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
     },
     {
       name: "R needs a converge to the target's contract: the converge job installs it like the target",
-      candidates: [release("0.12.28", { infraContractVersion: 33, rollConfigVersion: 5 })],
+      candidates: [release("0.12.28", { infraContractVersion: 33, rollConfigVersion: 4 })],
       route: "converge",
       expect: "0.12.28@release-contract,0.12.33@target",
     },
     {
       name: "R needs a converge, upgrader route: the converge job's work, named by the target",
-      candidates: [release("0.12.28", { infraContractVersion: 33, rollConfigVersion: 5 })],
+      candidates: [release("0.12.28", { infraContractVersion: 33, rollConfigVersion: 4 })],
       route: "app_roll",
       expect: "needs_cloud_shell/infra-contract",
       reasonContains:
@@ -686,10 +689,40 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
     {
       name: "resume: a half-installed stone that no longer qualifies stops, never another stone",
       resumeStone: "0.12.27",
+      resumeBackup: "b-17 of Cloud SQL instance caelo-production-pg",
       target: { ...TARGET, withdrawn: [{ version: "0.12.27", reason: "broken" }] },
       route: "converge",
       expect: "needs_cloud_shell/stepping-stone",
       reasonContains: "stopped half-way was installing v0.12.27",
+    },
+    {
+      name: "resume: past its backup, the stop says what holds, never that nothing was changed (#1993 N2)",
+      resumeStone: "0.12.27",
+      resumeBackup: "b-17 of Cloud SQL instance caelo-production-pg",
+      target: { ...TARGET, withdrawn: [{ version: "0.12.27", reason: "broken" }] },
+      route: "converge",
+      expect: "needs_cloud_shell/stepping-stone",
+      reasonContains:
+        "had taken its backup (b-17 of Cloud SQL instance caelo-production-pg) and then stopped part-way: the database may already have v0.12.27's migrations, and some services may run v0.12.27 while the others still run v0.12.22",
+      reasonLacks: "Nothing was changed",
+    },
+    {
+      name: "resume: stopped before its backup, nothing was changed",
+      resumeStone: "0.12.27",
+      target: { ...TARGET, withdrawn: [{ version: "0.12.27", reason: "broken" }] },
+      route: "converge",
+      expect: "needs_cloud_shell/stepping-stone",
+      reasonContains: "stopped before it took its backup, so nothing was changed",
+    },
+    {
+      name: "resume: a registry that does not list the half-installed stone is a failure to retry, not a verdict",
+      resumeStone: "0.12.27",
+      resumeBackup: "b-17 of Cloud SQL instance caelo-production-pg",
+      candidates: RELEASES.filter((c) => c.version !== "0.12.27"),
+      route: "converge",
+      expect: "failed/registry",
+      reasonContains: "release information was not found in the registry this time",
+      reasonLacks: "Nothing was changed",
     },
     {
       name: "the installed release's manifest is unknown: only the target's contract qualifies",
@@ -767,6 +800,7 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
       candidates: row.candidates ?? RELEASES,
       installedManifest: row.installedManifest === undefined ? INSTALLED_22 : row.installedManifest,
       ...(row.resumeStone ? { resumeStone: row.resumeStone } : {}),
+      ...(row.resumeBackup ? { resumeBackup: row.resumeBackup } : {}),
     };
     return assessUpgradePath(input);
   };
@@ -875,7 +909,7 @@ describe("pluginApprovalHold — stop at the stone for plugin approvals (#1993)"
       version: "0.12.33",
       directFromVersion: "0.12.25",
       infraContractVersion: 33,
-      rollConfigVersion: 5,
+      rollConfigVersion: 4,
       plugins: [plugin("forms", "d")],
     };
     const input = (installed: string) => ({

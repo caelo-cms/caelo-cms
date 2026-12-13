@@ -58,7 +58,9 @@ Left out before the pick:
   approvals only (#1894);
 - a release with no way from the running one: below its direct floor and
   no stepping stone among the listed releases (#1993, `readUpdatePath` in
-  `release-facts.ts`; its facts read as unavailable, with the reason).
+  `release-facts.ts`; its facts read as unavailable, with the reason), or
+  no known way: a manifest that could not be read, a list that does not
+  reach back to the install, or no stored list at all.
 
 When the newest release's manifest cannot be read, nothing older is chosen
 either, because its withdrawals are unknown.

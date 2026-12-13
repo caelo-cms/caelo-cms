@@ -288,6 +288,9 @@ describe("predictReleaseRoute (#817)", () => {
       digests: { admin: D("a"), gateway: D("b"), ops: D("c"), "mcp-auth-proxy": D("d") },
       minFromVersion: "0.0.0",
       infraContractVersion: 9,
+      // Signed: a release after the legacy record without it has no known
+      // roll configuration, and no stone qualifies (#1993 S3).
+      rollConfigVersion: 4,
       migrations: { contract: false, lastContractVersion: null, head: "0332_x" },
       security: false,
       advisories: [],

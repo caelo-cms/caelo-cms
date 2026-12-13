@@ -2,12 +2,16 @@
 
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { INFRA_CONTRACT_VERSION } from "./infra-contract.js";
 import {
   isInfraContractPath,
+  isRollConfigPath,
   RELEASE_DIRECT_FROM_VERSION,
   RELEASE_MIN_FROM_VERSION,
+  ROLL_CONFIG_PATHS,
+  ROLL_IMPORTS_NOT_CONFIG,
 } from "./release-contract.js";
 import {
   assessAutoInstall,
@@ -438,6 +442,33 @@ describe("release-contract", () => {
     expect(RELEASE_MIN_FROM_VERSION).toBe("0.10.0");
   });
 
+  it("lists every module app-roll.ts reaches as a roll file or says why it is not one (#1993)", () => {
+    const repo = resolve(import.meta.dir, "../../..");
+    const reached = rollImports(repo, "packages/provisioning/src/upgrade/app-roll.ts");
+    // The walk itself works: it reaches the budget's shared half and the
+    // contract's helpers.
+    expect(reached).toContain("packages/shared/src/pool-budget.ts");
+    expect(reached).toContain("packages/provisioning/src/reporting-job-catalog.ts");
+    const unlisted = reached.filter(
+      (path) => !ROLL_CONFIG_PATHS.includes(path) && !(path in ROLL_IMPORTS_NOT_CONFIG),
+    );
+    // A module here can change what a roll applies without anyone being
+    // told: add it to ROLL_CONFIG_PATHS, or to ROLL_IMPORTS_NOT_CONFIG with
+    // the reason it decides nothing a roll applies.
+    expect(unlisted).toEqual([]);
+    for (const path of [...ROLL_CONFIG_PATHS, ...Object.keys(ROLL_IMPORTS_NOT_CONFIG)]) {
+      expect(existsSync(join(repo, path))).toBe(true);
+    }
+    for (const path of Object.keys(ROLL_IMPORTS_NOT_CONFIG)) {
+      // Stale entries go: an allowlisted module app-roll no longer reaches
+      // says nothing.
+      expect(reached).toContain(path);
+      expect(ROLL_CONFIG_PATHS).not.toContain(path);
+    }
+    expect(isRollConfigPath("packages/provisioning/src/collection-stores.ts")).toBe(true);
+    expect(isRollConfigPath("packages/provisioning/src/collection-stores.test.ts")).toBe(false);
+  });
+
   it("keeps INFRA_CONTRACT_VERSION a literal the release scripts can read from a past tag", () => {
     // scripts/release-manifest.ts reads the previous tag's value with a
     // regex over `git show <tag>:<file>`, so it must stay a plain literal.
@@ -447,3 +478,48 @@ describe("release-contract", () => {
     );
   });
 });
+
+/**
+ * The repo-relative modules `entry` reaches through runtime imports
+ * (`import type` is erased, so it changes nothing a roll applies): relative
+ * imports, and named imports from `@caelo-cms/shared` resolved to the
+ * shared source file that declares each name.
+ */
+function rollImports(repo: string, entry: string): string[] {
+  const sharedDir = join(repo, "packages/shared/src");
+  const declaredIn = new Map<string, string>();
+  for (const file of readdirSync(sharedDir)) {
+    if (!file.endsWith(".ts") || file.endsWith(".test.ts")) continue;
+    const text = readFileSync(join(sharedDir, file), "utf8");
+    for (const m of text.matchAll(/export (?:async )?(?:const|function|class|let|enum) (\w+)/g)) {
+      declaredIn.set(m[1] as string, join(sharedDir, file));
+    }
+  }
+  const seen = new Set<string>();
+  const queue = [join(repo, entry)];
+  while (queue.length > 0) {
+    const file = queue.shift() as string;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const text = readFileSync(file, "utf8");
+    for (const m of text.matchAll(/^import\s+(type\s+)?([\s\S]*?)\s+from\s+"([^"]+)";/gm)) {
+      if (m[1]) continue;
+      const spec = m[3] as string;
+      if (spec.startsWith(".")) {
+        const path = resolve(dirname(file), spec.replace(/\.js$/, ".ts"));
+        if (existsSync(path)) queue.push(path);
+      } else if (spec === "@caelo-cms/shared") {
+        const names = (m[2] as string)
+          .replace(/[{}]/g, "")
+          .split(",")
+          .map((part) => part.trim())
+          .filter((part) => part !== "" && !part.startsWith("type "));
+        for (const name of names) {
+          const declared = declaredIn.get(name.split(/\s+as\s+/)[0] as string);
+          if (declared) queue.push(declared);
+        }
+      }
+    }
+  }
+  return [...seen].map((file) => relative(repo, file)).sort();
+}
