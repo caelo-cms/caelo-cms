@@ -63,12 +63,12 @@ describe("chunked reads order by the column (#1995)", () => {
   it("finds the shape, and leaves a qualified or collated order alone", () => {
     expect(
       textOrderedChunks(
-        "sql`SELECT id::text AS id FROM t WHERE id > ${a}::uuid ORDER BY id LIMIT ${n}`",
+        "sql`SELECT id::text AS id FROM t WHERE id > $1::uuid ORDER BY id LIMIT $2`",
       ),
     ).toEqual([{ line: 1, name: "id" }]);
     expect(
       textOrderedChunks(
-        "sql`SELECT t.id::text AS id FROM t WHERE t.id > ${a}::uuid ORDER BY t.id LIMIT ${n}`",
+        "sql`SELECT t.id::text AS id FROM t WHERE t.id > $1::uuid ORDER BY t.id LIMIT $2`",
       ),
     ).toEqual([]);
     expect(
