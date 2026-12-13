@@ -26,18 +26,34 @@ import type { ContentInstanceState, ModuleState } from "../snapshots/state.js";
  * memory and writes back; it runs at boot and from "Convert now" while
  * editors work, so an edit committed between the read and the write
  * would be overwritten with the converted OLD state. An applying run
- * therefore reads main-line rows `FOR UPDATE` (a concurrent writer waits
- * for the migration and then applies on top of the converted row; one
- * already in flight commits first and the read sees its result). A dry
- * run writes nothing and takes no locks, so it never blocks editors.
+ * therefore reads the rows it is about to write a second time, locked
+ * (`ids` + `lock`), and converts what it read then: a concurrent writer
+ * waits for the migration and applies on top of the converted row; one
+ * already in flight commits first and the locked read sees its result.
+ *
+ * Only those rows, and `FOR NO KEY UPDATE` (#1996): the run changes no
+ * key, so a row that only references one (a page placing a module, a
+ * plugin row keyed to an instance, whose foreign-key checks take `FOR KEY
+ * SHARE`) never waits for it, and the rows without a literal link, almost
+ * every row of a site, are not locked at all. Locking every main-line row
+ * `FOR UPDATE` in one statement made the boot run of a 50,000-page site
+ * read 1.85 million instances, outlast the statement timeout and hold the
+ * plugins' draft feeds until it did, at every start until it succeeded.
+ * A dry run writes nothing and takes no locks, so it never blocks editors.
  */
 interface LoadOptions {
-  readonly lock: boolean;
+  /** These rows only (the ones an applying run writes). */
+  readonly ids?: readonly string[];
+  /** Lock them for this transaction's write. */
+  readonly lock?: boolean;
 }
 
-function forUpdate(opts: LoadOptions): SQL {
-  return opts.lock ? sql`FOR UPDATE` : sql``;
+function lockFor(opts: LoadOptions): SQL {
+  return opts.lock ? sql`FOR NO KEY UPDATE` : sql``;
 }
+
+/** Main-line content instances one read of the migration takes, in id order. */
+export const INSTANCE_CHUNK = 500;
 
 /** A main-line module as the migration reads it. */
 export interface MainModuleRow {
@@ -47,17 +63,18 @@ export interface MainModuleRow {
   readonly fields: unknown[];
 }
 
-/** Live main-line modules (not deleted, not branch-created). */
+/** Live main-line modules (not deleted, not branch-created); see {@link LoadOptions}. */
 export async function loadMainModules(
   tx: TransactionRunner,
-  opts: LoadOptions,
+  opts: LoadOptions = {},
 ): Promise<MainModuleRow[]> {
+  const only = opts.ids ? sql`AND m.id = ANY(${uuidArray(opts.ids)})` : sql``;
   const rows = (await tx.execute(sql`
-    SELECT id::text AS id, display_name, html, fields
-      FROM modules
-     WHERE deleted_at IS NULL AND chat_branch_id IS NULL
-     ORDER BY id
-     ${forUpdate(opts)}
+    SELECT m.id::text AS id, m.display_name, m.html, m.fields
+      FROM modules m
+     WHERE m.deleted_at IS NULL AND m.chat_branch_id IS NULL ${only}
+     ORDER BY m.id
+     ${lockFor(opts)}
   `)) as unknown as { id: string; display_name: string; html: string; fields: unknown }[];
   return rows.map((r) => {
     const f = r.fields;
@@ -103,17 +120,30 @@ export interface MainInstanceRow {
   readonly values: Record<string, unknown>;
 }
 
-/** Live main-line content instances; see {@link LoadOptions} for `lock`. */
+/**
+ * Live main-line content instances in id order: the next
+ * {@link INSTANCE_CHUNK} after `after` (null: from the first), or exactly
+ * `opts.ids`. A chunk at a time, off the primary key, so a site of any
+ * size is read in statements of the same size; see {@link LoadOptions}.
+ */
 export async function loadMainInstances(
   tx: TransactionRunner,
-  opts: LoadOptions,
+  after: string | null,
+  opts: LoadOptions = {},
 ): Promise<MainInstanceRow[]> {
+  const where = opts.ids
+    ? sql`AND ci.id = ANY(${uuidArray(opts.ids)})`
+    : after
+      ? sql`AND ci.id > ${after}::uuid`
+      : sql``;
+  const limit = opts.ids ? sql`` : sql`LIMIT ${INSTANCE_CHUNK}`;
   const rows = (await tx.execute(sql`
-    SELECT id::text AS id, module_id::text AS module_id, COALESCE(display_name, slug) AS label, "values"
-      FROM content_instances
-     WHERE deleted_at IS NULL AND chat_branch_id IS NULL
-     ORDER BY id
-     ${forUpdate(opts)}
+    SELECT ci.id::text AS id, ci.module_id::text AS module_id,
+           COALESCE(ci.display_name, ci.slug) AS label, ci."values"
+      FROM content_instances ci
+     WHERE ci.deleted_at IS NULL AND ci.chat_branch_id IS NULL ${where}
+     ORDER BY ci.id ${limit}
+     ${lockFor(opts)}
   `)) as unknown as { id: string; module_id: string; label: string | null; values: unknown }[];
   return rows.map((r) => ({
     id: r.id,
@@ -130,14 +160,16 @@ export interface MainLayoutRow {
   readonly html: string;
 }
 
-/** Every live layout's own HTML (the page frame around the blocks). */
+/** Every live layout's own HTML (the page frame around the blocks); see {@link LoadOptions}. */
 export async function loadMainLayouts(
   tx: TransactionRunner,
-  opts: LoadOptions,
+  opts: LoadOptions = {},
 ): Promise<MainLayoutRow[]> {
+  const only = opts.ids ? sql`AND l.id = ANY(${uuidArray(opts.ids)})` : sql``;
   const rows = (await tx.execute(sql`
-    SELECT id::text AS id, display_name, html FROM layouts WHERE deleted_at IS NULL ORDER BY id
-     ${forUpdate(opts)}
+    SELECT l.id::text AS id, l.display_name, l.html FROM layouts l
+     WHERE l.deleted_at IS NULL ${only} ORDER BY l.id
+     ${lockFor(opts)}
   `)) as unknown as { id: string; display_name: string; html: string }[];
   return rows.map((r) => ({ id: r.id, displayName: r.display_name, html: r.html }));
 }

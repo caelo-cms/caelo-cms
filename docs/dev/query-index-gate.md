@@ -190,4 +190,13 @@ meaningful over the whole tier.
   headers where 52 were pending). The rows-read test's history phases
   measure what such a plan reads
   ([state-and-changes.md](./state-and-changes.md), rule 7).
+- A chunked read that orders by the text the select gives the column's
+  name (`SELECT id::text AS id … WHERE id > $after ORDER BY id LIMIT n`)
+  passes the gate: the range is an index condition. But Postgres resolves
+  an unqualified ORDER BY name to the select list first, so it sorts by
+  the text, and every chunk reads and sorts every row after the cursor. A
+  walk over n rows then costs n²/chunk: the draft feed's full pass over
+  1.85 million instances never ended (#1995). Order by the qualified
+  column (`ORDER BY t.id`); `scripts/no-keyset-text-order.test.ts` fails
+  on the shape anywhere in the workspace's SQL.
 - Production plan monitoring (`pg_stat_statements`) is out of scope.

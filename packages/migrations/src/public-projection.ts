@@ -1823,8 +1823,10 @@ export async function withProjectionLock<T>(
 async function readOutbox(tx: ProjectionTx): Promise<OutboxBatch> {
   const found = (await rows(
     tx,
-    sql`SELECT id::text AS id, section
-        FROM public_projection_outbox ORDER BY id LIMIT ${OUTBOX_BATCH}`,
+    // Oldest first by the column: ordered by the text the select names `id`,
+    // "10" came before "9" and every batch read and sorted the whole outbox.
+    sql`SELECT o.id::text AS id, o.section
+        FROM public_projection_outbox o ORDER BY o.id LIMIT ${OUTBOX_BATCH}`,
   )) as unknown as { id: string; section: string }[];
   const sections = new Set<ProjectionSection>();
   for (const r of found) {

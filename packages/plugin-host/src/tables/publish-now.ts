@@ -273,10 +273,12 @@ const rebuildRowsOp = defineOperation({
       });
     }
     const after = input.afterId
-      ? sql`WHERE id > ${input.afterId}::uuid AND "caelo_deleted_at" IS NULL`
-      : sql`WHERE "caelo_deleted_at" IS NULL`;
+      ? sql`WHERE r.id > ${input.afterId}::uuid AND r."caelo_deleted_at" IS NULL`
+      : sql`WHERE r."caelo_deleted_at" IS NULL`;
+    // By the column, off the primary key: ordered by the text the select
+    // names `id`, each batch read and sorted every row after the cursor.
     const page = (await tx.execute(sql`
-      SELECT id::text AS id FROM ${t} ${after} ORDER BY id LIMIT ${BATCH}
+      SELECT r.id::text AS id FROM ${t} AS r ${after} ORDER BY r.id LIMIT ${BATCH}
     `)) as unknown as { id: string }[];
     const ids = page.map((r) => r.id);
     const batch =
@@ -383,10 +385,10 @@ const outsideIdsOp = defineOperation({
   handler: async (_ctx, input, tx) => {
     const t = fqTable(input.schema, input.table);
     // A pending both row is a visitor's, not yet collected: not the admin's to delete.
-    const waiting = input.kind === "both" ? sql`AND NOT "caelo_pending"` : sql``;
-    const after = input.afterId ? sql`AND id > ${input.afterId}::uuid` : sql``;
+    const waiting = input.kind === "both" ? sql`AND NOT r."caelo_pending"` : sql``;
+    const after = input.afterId ? sql`AND r.id > ${input.afterId}::uuid` : sql``;
     const rows = (await tx.execute(sql`
-      SELECT id::text AS id FROM ${t} WHERE true ${waiting} ${after} ORDER BY id LIMIT ${BATCH}
+      SELECT r.id::text AS id FROM ${t} AS r WHERE true ${waiting} ${after} ORDER BY r.id LIMIT ${BATCH}
     `)) as unknown as { id: string }[];
     return ok({ ids: rows.map((r) => r.id) });
   },
