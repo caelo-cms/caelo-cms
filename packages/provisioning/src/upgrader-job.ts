@@ -576,7 +576,7 @@ export async function runUpgraderJob(deps: UpgraderJobDeps): Promise<UpgraderRun
             listReleases: deps.listReleases,
             fetchManifest: deps.fetchManifest,
           })
-        : { ok: true, candidates: [], installedManifest: null, notes: [] };
+        : { ok: true, candidates: [], installedManifest: null, notes: [], dropped: {} };
     // #1993 — this request already installed a stepping stone and its run
     // died before it ended: judge the stop at that stone again.
     const resumedAfter =

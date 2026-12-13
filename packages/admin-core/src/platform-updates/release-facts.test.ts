@@ -144,6 +144,8 @@ describe("readUpdatePath (#1993)", () => {
     version: "0.12.33",
     directFromVersion: "0.12.25",
     infraContractVersion: 33,
+    // Signed, as every release after the legacy record (0.12.32) signs it.
+    rollConfigVersion: 4,
   });
   const listed = ["0.12.33", "0.12.32", "0.12.29", "0.12.28", "0.12.27", "0.12.22", "0.12.20"];
   const path = (over: Partial<Parameters<typeof readUpdatePath>[0]> = {}, extra = TARGET) =>

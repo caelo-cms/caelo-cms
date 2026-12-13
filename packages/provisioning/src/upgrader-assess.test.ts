@@ -597,7 +597,7 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
     },
     {
       name: "target needs no converge: both steps on the upgrader route",
-      target: release("0.12.33", { directFromVersion: "0.12.25" }),
+      target: release("0.12.33", { directFromVersion: "0.12.25", rollConfigVersion: 4 }),
       candidates: range(25, 28),
       route: "app_roll",
       expect: "0.12.28@keep-config,0.12.33@target",
@@ -660,7 +660,11 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
     {
       name: "an older R whose contract the services run is taken over a newer one that fits neither",
       candidates: [release("0.12.27"), release("0.12.28", { infraContractVersion: 34 })],
-      target: release("0.12.33", { directFromVersion: "0.12.25", infraContractVersion: 35 }),
+      target: release("0.12.33", {
+        directFromVersion: "0.12.25",
+        infraContractVersion: 35,
+        rollConfigVersion: 4,
+      }),
       route: "converge",
       expect: "0.12.27@keep-config,0.12.33@target",
     },
@@ -725,6 +729,19 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
       reasonLacks: "Nothing was changed",
     },
     {
+      name: "N4 of round 4: no stone across a step that loosens the budget, keep-config or not",
+      target: { ...TARGET, rollConfigVersion: 5 },
+      route: "converge",
+      expect: "needs_cloud_shell/stepping-stone",
+      reasonContains: "more connections than v0.12.28's own code was measured for",
+    },
+    {
+      name: "a target whose roll configuration is not known gives no stone its budget",
+      target: { ...TARGET, rollConfigVersion: undefined },
+      route: "converge",
+      expect: "needs_cloud_shell/stepping-stone",
+    },
+    {
       name: "the installed release's manifest is unknown: only the target's contract qualifies",
       installedManifest: null,
       route: "converge",
@@ -763,6 +780,7 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
       target: release("0.12.33", {
         directFromVersion: "0.12.25",
         infraContractVersion: 33,
+        rollConfigVersion: 4,
         security: true,
         advisories: ["GHSA-abcd-efgh-ijkm"],
       }),

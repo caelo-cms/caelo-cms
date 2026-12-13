@@ -1712,7 +1712,8 @@ describe("runUpgraderJob — stepping stones (#1993)", () => {
     "0.12.33": release(
       "0.12.33",
       { admin: D("a"), gateway: D("b"), proxy: D("d") },
-      { directFromVersion: "0.12.25" },
+      // Signed, as every release after the legacy record signs it.
+      { directFromVersion: "0.12.25", rollConfigVersion: 4 },
     ),
   };
   const RELEASES = ["0.12.20", "0.12.22", "0.12.28", "0.12.29", "0.12.33"];
@@ -1909,7 +1910,12 @@ describe("runUpgraderJob — stepping stones (#1993)", () => {
         "0.12.33": release(
           "0.12.33",
           { admin: D("a"), gateway: D("b"), proxy: D("d") },
-          { directFromVersion: "0.12.25", security: true, advisories: ["GHSA-abcd-efgh-ijkm"] },
+          {
+            directFromVersion: "0.12.25",
+            rollConfigVersion: 4,
+            security: true,
+            advisories: ["GHSA-abcd-efgh-ijkm"],
+          },
         ),
       },
     });

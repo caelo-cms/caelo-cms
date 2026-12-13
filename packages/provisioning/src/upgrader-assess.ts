@@ -548,6 +548,18 @@ export interface PathAssessmentInput extends AssessmentInput {
    */
   readonly resumeBackup?: string | null;
   /**
+   * Releases the resolver left out for good, with why
+   * (update-path-resolve.ts `dropped`): a half-installed stone among them
+   * is no case for "try again later".
+   */
+  readonly droppedCandidates?: Readonly<Record<string, string>>;
+  /**
+   * Roles an earlier run of this update granted the converge job's own
+   * account (its checkpoint), named wherever a message says what changed:
+   * they are a change, if not one to the site.
+   */
+  readonly earlierGrants?: readonly string[];
+  /**
    * The verified manifest of the release installed now, when this request
    * already installed it as a stepping stone and its run died before the
    * request ended (the request names an older release than install.json,
@@ -706,9 +718,25 @@ function pathStop(
   plan: Extract<UpdatePathPlan, { ok: false }>,
 ): Extract<RequestDecision, { kind: "stop" }> {
   const target = manifest.version;
+  const grants = input.earlierGrants ?? [];
   const changed = plan.halfInstalled
-    ? halfInstalledText(plan.stone ?? "", plan.from, input.resumeBackup ?? null)
-    : "Nothing was changed.";
+    ? halfInstalledText(plan.stone ?? "", plan.from, input.resumeBackup ?? null, grants)
+    : nothingChangedText(grants);
+  const dropped = plan.stone !== null ? input.droppedCandidates?.[plan.stone] : undefined;
+  if (plan.code === "resume-stone-unseen" && dropped !== undefined) {
+    // Left out for good: retrying would leave the stone half-installed for
+    // ever. Its own installer verifies the release itself and says why.
+    const by =
+      input.manualPath === "server"
+        ? manualRun("server")
+        : `with its own installer from Cloud Shell or a terminal (\`bunx @caelo-cms/provisioning@${plan.stone} upgrade --version ${plan.stone}\`)`;
+    return stop(
+      "needs_cloud_shell",
+      "stepping-stone",
+      `The update that stopped half-way was installing v${plan.stone} on the way to v${target}, and v${plan.stone} can no longer be installed by it: ${dropped}. ${changed} Install v${plan.stone} once ${by}: it checks its release information itself and installs all of it over the half-done step. Afterwards Update installs v${target} from Settings → Updates.`,
+      manifest,
+    ) as Extract<RequestDecision, { kind: "stop" }>;
+  }
   if (plan.code === "resume-stone-unseen") {
     // The registry not listing a release this run verified before is not
     // a verdict on the way: the next run reads it again.
@@ -745,14 +773,29 @@ function pathStop(
 /**
  * What holds after a killed run left stepping stone `stone` half-installed
  * (#1993): without a backup in its checkpoint it stopped before changing
- * anything; with one, the database may carry the stone's migrations and the
- * services may run partly on it, partly on `from`.
+ * anything on the site; with one, the database may carry the stone's
+ * migrations and the services may run partly on it, partly on `from`.
+ * Roles the run granted the converge job's own account are named either way.
  */
-function halfInstalledText(stone: string, from: string, backup: string | null): string {
+export function halfInstalledText(
+  stone: string,
+  from: string,
+  backup: string | null,
+  grants: readonly string[],
+): string {
   if (backup === null) {
-    return `That run stopped before it took its backup, so nothing was changed: the install runs v${from}.`;
+    return grants.length > 0
+      ? `That run stopped before it took its backup, so nothing on the site was changed (the converge job's account got ${grants.join(", ")}): the install runs v${from}.`
+      : `That run stopped before it took its backup, so nothing was changed: the install runs v${from}.`;
   }
-  return `That run had taken its backup (${backup}) and then stopped part-way: the database may already have v${stone}'s migrations, and some services may run v${stone} while the others still run v${from}.`;
+  return `That run had taken its backup (${backup}) and then stopped part-way: the database may already have v${stone}'s migrations, and some services may run v${stone} while the others still run v${from}.${grants.length > 0 ? ` Before that, the converge job's account got ${grants.join(", ")}.` : ""}`;
+}
+
+/** "Nothing was changed.", naming roles an earlier run granted the converge job's account. */
+function nothingChangedText(grants: readonly string[]): string {
+  return grants.length > 0
+    ? `Nothing on the site was changed (an earlier run of this update gave the converge job's account ${grants.join(", ")}).`
+    : "Nothing was changed.";
 }
 
 /** One step of an update, for the timeline ("Step 1 of 2: …"). */

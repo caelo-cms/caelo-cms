@@ -157,6 +157,8 @@ function harness(
     manifests?: Record<string, ReleaseManifestResult>;
     /** #1993 — the stable releases the registry lists. */
     releases?: readonly string[];
+    /** #1993 — the registry's whole answer, over `releases`. */
+    listReleases?: ConvergeJobDeps["listReleases"];
     /** #1993 — how a stone that keeps the configuration ends; ok by default. */
     stoneOutcome?: ConvergeUpgradeOutcome;
     /** Per call of `upgrade`, in turn; `outcome` for the rest. */
@@ -199,6 +201,7 @@ function harness(
     },
     listReleases: async () => {
       calls.push("list releases");
+      if (opts.listReleases) return opts.listReleases();
       return { ok: true, versions: opts.releases ?? [] };
     },
     rollKeepingConfiguration: async ({ manifest, resume, onCheckpoint }) => {
@@ -1047,6 +1050,93 @@ describe("runConvergeJob — stepping stones (#1993)", () => {
     );
     expect(end?.reason).not.toContain("Nothing was changed");
     expect(end?.reason).toContain("upgrade --version 0.12.27");
+  });
+
+  it("resume: a half-installed stone left out for good is not retried for ever (round 4, N3)", async () => {
+    const h = hop({
+      manifests: {
+        ...MANIFESTS,
+        "0.12.27": { ok: false, error: { code: "signature", message: "no valid signature" } },
+      },
+      releases: ["0.12.22", "0.12.27", "0.12.28", "0.12.29", "0.12.33"],
+      checkpoint: checkpointOf({
+        targetVersion: "0.12.33",
+        stepVersion: "0.12.27",
+        fromVersion: "0.12.22",
+      }),
+      executions: { "caelo-production-converge-run0": "failed" },
+    });
+    const r = await runConvergeJob(h.deps);
+    expect(r.status).toBe("needs_cloud_shell");
+    const end = h.q.ends.at(-1);
+    expect(end?.codes).toEqual(["stepping-stone"]);
+    expect(end?.reason).toContain("its release information is not usable (no valid signature)");
+    expect(end?.reason).toContain("upgrade --version 0.12.27");
+    expect(end?.reason).not.toContain("Try again later");
+  });
+
+  it("names the roles an earlier run granted, never just 'nothing was changed' (round 4, N4)", async () => {
+    const h = hop({
+      manifests: { ...MANIFESTS, "0.12.27": release("0.12.27") },
+      releases: ["0.12.22", "0.12.27", "0.12.28", "0.12.29", "0.12.33"],
+      manifest: {
+        ...TARGET,
+        ...(TARGET.ok
+          ? {
+              manifest: {
+                ...TARGET.manifest,
+                withdrawn: [{ version: "0.12.27", reason: "broken" }],
+              },
+            }
+          : {}),
+      } as ReleaseManifestResult,
+      checkpoint: {
+        ...checkpointOf({
+          targetVersion: "0.12.33",
+          stepVersion: "0.12.27",
+          fromVersion: "0.12.22",
+          granted: ["roles/run.developer"],
+        }),
+        backup: undefined,
+      },
+      executions: { "caelo-production-converge-run0": "failed" },
+    });
+    await runConvergeJob(h.deps);
+    const reason = h.q.ends.at(-1)?.reason ?? "";
+    expect(reason).toContain(
+      "nothing on the site was changed (the converge job's account got roles/run.developer)",
+    );
+  });
+
+  it("resume with the registry down: says what holds, not 'Nothing was changed'", async () => {
+    const h = hop({
+      listReleases: async () => ({
+        ok: false,
+        error: { code: "registry", transient: true, message: "HTTP 503" },
+      }),
+      checkpoint: checkpointOf({
+        targetVersion: "0.12.33",
+        stepVersion: "0.12.28",
+        fromVersion: "0.12.22",
+      }),
+      executions: { "caelo-production-converge-run0": "failed" },
+    });
+    const r = await runConvergeJob(h.deps);
+    expect(r.status).toBe("failed");
+    const reason = h.q.ends.at(-1)?.reason ?? "";
+    expect(reason).toContain("The update that stopped half-way was installing v0.12.28");
+    expect(reason).toContain(`had taken its backup (${BACKUP.backupId}`);
+    expect(reason).not.toContain("Nothing was changed");
+  });
+
+  it("records the roles it granted in the step's checkpoint", async () => {
+    const { iam, grant } = lacksWorkflows();
+    const h = hop({ iam, grant });
+    await runConvergeJob(h.deps);
+    expect(h.checkpoints.find((c) => c.stepVersion === "0.12.28")?.granted).toEqual([
+      "roles/workflows.editor",
+    ]);
+    expect(h.checkpoints.at(-1)?.granted).toEqual(["roles/workflows.editor"]);
   });
 
   it("stops after the stone when the target changes shipped plugins: done to the stone, not failed", async () => {

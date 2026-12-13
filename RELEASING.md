@@ -682,44 +682,65 @@ stepping stones by it
 
 **The roll golden decides when it rises.**
 `packages/provisioning/src/upgrade/__tests__/roll-config.golden.json`
-records the exact arguments app-roll produces for fixed installs (both
-Google Cloud providers, db-f1-micro and a larger tier), replaying the
-gcloud answers it was recorded with, so only a change to the roll code
-changes it; its test in `upgrade.test.ts` fails on any difference. So:
+records the exact arguments app-roll produces for fixed installs: never
+budgeted on both Google Cloud providers and three database tiers, one
+converged on the current release (labels, pool env and secret files in
+place, the admin's memory and maximum instances raised outside Caelo, a
+retired secret file still mounted), and one on the converge route (the
+remote-MCP identity env and the database's DNS host the converge's hooks
+hand the roll). It replays the gcloud answers each install was recorded
+with, so only a change to the roll code changes it; its test in
+`upgrade.test.ts` fails on any difference. So:
 
-- **A PR that changes what a roll applies** re-records the golden
+- **A change to what a roll applies** re-records the golden
   (`CAELO_UPDATE_ROLL_GOLDEN=1 bun test packages/provisioning/src/upgrade/upgrade.test.ts`),
   raises `ROLL_CONFIG_VERSION` and adds its step to `ROLL_CONFIG_STEPS`
   in the same PR. The golden records the number, so it cannot be
-  re-recorded for an old one. PR CI's step "Roll configuration raised
-  with its golden" (`scripts/roll-config-check.ts`) compares the golden
-  with the main the PR merges onto and fails when a recorded install
+  re-recorded for an old one. CI's step "Roll configuration raised with
+  its golden" (`scripts/roll-config-check.ts`) compares the golden with
+  the main the change lands on (a PR: the merge commit's first parent; a
+  push to main: the main it replaced, `github.event.before`, since a
+  rebase merge pushes several commits) and fails when a recorded install
   changed without a raise above main's number: a raise an earlier PR of
   the cycle made covers nothing a later PR changes. No acknowledgement
   skips it. The release cut repeats the check against the previous tag.
+- **The recorded answers are frozen.** A changed or dropped answer of a
+  recorded install counts as a change like a changed argument: editing
+  the live state can make a changed roll look the same (live made equal
+  to the new desired state). A new answer (a call the roll did not make
+  before) and a new install are coverage. New live state goes in a new
+  install.
 - **A refactor that leaves the golden as it was raises nothing**, even
   when it touches a file in `ROLL_CONFIG_PATHS` (`release-contract.ts`);
   the check then prints a reminder. When a change shows only on an install
-  the golden does not record (another tier, a setting the fixtures do not
-  have), add that install to the golden first, in a PR of its own (a new
-  install is coverage, never a change), then make the change.
+  the golden does not record, add that install to the golden first, in a
+  PR of its own, then make the change.
 - **Pick the step's kind by what a stone gets across it.** A stone
   installed across a `budget` step gets the target's budget numbers. So
   `budget` is only for a change to WHICH budget settings a roll applies
   (the pool env, the services' maximum instances, the budget's labels). A
   change to how the numbers are computed (the per-connection memory
   model, reserves, the tiers' figures, anything else that feeds the
-  numbers) is `config`: the numbers fit the code they were measured for,
-  and an older stone given newer numbers may hold more connections than
-  its own code can afford. Everything else is `config` too.
+  numbers) is `config`: the numbers fit the code they were measured for.
+  Everything else is `config` too.
+- **Say when a step loosens the budget.** Every stone, however it is
+  installed, gets the target's connection budget. A step after which a
+  roll gives the services more connections on the same server (a pool or
+  a maximum instance count in the golden went up: the per-connection cost
+  fell, a reserve shrank) sets `loosensBudget: true`, and no stone is
+  installed across it (`update-path.ts`): its own code was measured for
+  the tighter numbers. The check refuses a golden whose budget numbers
+  rose without such a step. None of the steps so far loosened it.
 
 `ROLL_CONFIG_PATHS` lists the files that decide what a roll applies; a
-test in `release-manifest.test.ts` fails when app-roll.ts reaches a
-module (its runtime imports, transitively) that is neither listed nor in
-`ROLL_IMPORTS_NOT_CONFIG` with the reason it decides nothing a roll
-applies. Releases before the manifest field carry their number in
-`LEGACY_ROLL_CONFIG`, which ends at `LEGACY_ROLL_CONFIG_UNTIL` (v0.12.32);
-a later release that signs no number has none.
+test in `release-manifest.test.ts` fails when the code a roll's arguments
+come from (`ROLL_WALK_ENTRIES`: app-roll.ts and the remote-MCP identity)
+reaches a module (its runtime imports, transitively) that is neither
+listed nor in `ROLL_IMPORTS_NOT_CONFIG` with the reason it decides nothing
+a roll applies, and when an import cannot be followed. Releases before
+the manifest field carry their number in `LEGACY_ROLL_CONFIG`, which ends
+at `LEGACY_ROLL_CONFIG_UNTIL` (v0.12.32); a later release that signs no
+number has none.
 
 ---
 

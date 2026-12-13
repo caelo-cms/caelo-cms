@@ -18,6 +18,8 @@
  *   - `stepVersion` (#1993): the stepping stone it was installing on the way,
  *     if any. Once install.json names it, it is installed and a resumed
  *     run goes on from there; otherwise the run resumes that step;
+ *   - `granted` (#1993): the roles the job granted its own account for this
+ *     update, named when a later run says what changed;
  *   - `backup`: the pre-upgrade backup (a new one could hold the
  *     half-migrated schema);
  *   - `priorRevisions`: the revisions that served before the update (the
@@ -50,6 +52,12 @@ export const ConvergeCheckpointSchema = InstallJobStatusSchema.extend({
   fromVersion: z.string().regex(VERSION),
   /** The update request it serves (the last one that ran it). */
   requestId: z.string().uuid(),
+  /**
+   * #1993 — roles stage 2 granted the job's own account for this update
+   * (converge-job-self-grant.md), so a later message that says what changed
+   * names them. Optional: older checkpoints and runs that granted none.
+   */
+  granted: z.array(z.string().min(1)).optional(),
   backup: z
     .object({
       projectId: z.string().min(1),

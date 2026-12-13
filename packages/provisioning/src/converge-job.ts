@@ -91,6 +91,7 @@ import type { UpgradeCheckpoint } from "./upgrade/upgrade.js";
 import {
   assessUpgradePath,
   assessUpgradeRequest,
+  halfInstalledText,
   movedToStone,
   type PathDecision,
   type PluginApprovalHold,
@@ -378,7 +379,13 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
       now: deps.now(),
       route: "converge" as const,
     };
-    let inputs: PathInputs = { ok: true, candidates: [], installedManifest: null, notes: [] };
+    let inputs: PathInputs = {
+      ok: true,
+      candidates: [],
+      installedManifest: null,
+      notes: [],
+      dropped: {},
+    };
     if (
       !stage1 &&
       manifestResult.ok &&
@@ -402,6 +409,13 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
         (mine && checkpoint.requestId === request.id && checkpoint.stepVersion === fromVersion));
     const resumedAfter =
       stoneOfThisRequest && inputs.ok ? await deps.fetchManifest(fromVersion as string) : null;
+    // Roles an earlier run of this update granted the job's own account.
+    const earlierGrants =
+      mine && checkpoint.state !== "succeeded" ? (checkpoint.granted ?? []) : [];
+    const resumeBackup =
+      resumeStone !== null && mine && checkpoint.backup
+        ? `${checkpoint.backup.backupId} of Cloud SQL instance ${checkpoint.backup.instance}`
+        : null;
     const decision: PathDecision = stage1
       ? asPath(assessUpgradeRequest(assessed, { requireDirect: false }))
       : !inputs.ok
@@ -409,7 +423,14 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
             kind: "stop",
             status: "failed",
             codes: ["registry"],
-            reason: inputs.reason,
+            // The resolver's "Nothing was changed" holds only when no earlier
+            // run of this update changed anything.
+            reason:
+              resumeStone !== null
+                ? `The update that stopped half-way was installing v${resumeStone} on the way to v${request.targetVersion}; ${inputs.problem} ${halfInstalledText(resumeStone, fromVersion as string, resumeBackup, earlierGrants)}`
+                : earlierGrants.length > 0
+                  ? `Nothing on the site was changed (an earlier run of this update gave the converge job's account ${earlierGrants.join(", ")}): ${inputs.problem}`
+                  : inputs.reason,
             ...(manifestResult.ok ? { manifest: manifestResult.manifest } : {}),
           }
         : resumedAfter !== null && !resumedAfter.ok
@@ -425,10 +446,9 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
               candidates: inputs.candidates,
               installedManifest: inputs.installedManifest,
               resumeStone,
-              resumeBackup:
-                resumeStone !== null && mine && checkpoint.backup
-                  ? `${checkpoint.backup.backupId} of Cloud SQL instance ${checkpoint.backup.instance}`
-                  : null,
+              resumeBackup,
+              droppedCandidates: inputs.dropped,
+              earlierGrants,
               continuesAfterStone: resumedAfter?.ok ? resumedAfter.manifest : null,
             });
     if (decision.manifest) {
@@ -579,6 +599,9 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
       const granted = await grantOwnRoles(m, toGrant, changed);
       if (granted) return stopWith(granted.status, granted.codes, granted.reason);
     }
+    // Recorded in every step's checkpoint: a later run that says what this
+    // update changed names them (#1993).
+    const grantedRoles = [...new Set([...(resumable?.granted ?? []), ...toGrant])];
 
     const startedAt = deps.now().toISOString();
     /** The checkpoint of a step: which one, judged from where, and what it may reuse. */
@@ -597,6 +620,7 @@ export async function runConvergeJob(deps: ConvergeJobDeps): Promise<UpgraderRun
         ...(step.roll === "target" ? {} : { stepVersion: step.manifest.version }),
         fromVersion: from,
         requestId: request.id,
+        ...(grantedRoles.length > 0 ? { granted: grantedRoles } : {}),
         ...(resume?.backup ? { backup: resume.backup } : {}),
         ...(resume?.priorRevisions ? { priorRevisions: resume.priorRevisions } : {}),
       };

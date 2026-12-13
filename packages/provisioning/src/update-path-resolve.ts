@@ -39,8 +39,20 @@ export type PathInputs =
       readonly installedManifest: ReleaseManifest | null;
       /** What was left out and why, for the timeline. */
       readonly notes: readonly string[];
+      /**
+       * Releases left out for good (their release information is not
+       * usable, not merely unreachable), with why: a stone a killed run
+       * left half-installed and found here is no case for "try again".
+       */
+      readonly dropped: Readonly<Record<string, string>>;
     }
-  | { readonly ok: false; readonly reason: string };
+  | {
+      readonly ok: false;
+      /** Starts "Nothing was changed: " (the caller's run changed nothing yet). */
+      readonly reason: string;
+      /** The same without that start, for a caller whose install is half-changed. */
+      readonly problem: string;
+    };
 
 /** Manifests verified at once (each a cosign run). */
 const VERIFY_CONCURRENCY = 4;
@@ -59,19 +71,24 @@ export async function resolvePathInputs(
   deps: PathResolveDeps,
 ): Promise<PathInputs> {
   if (!needsSteppingStone(installed, target)) {
-    return { ok: true, candidates: [], installedManifest: null, notes: [] };
+    return { ok: true, candidates: [], installedManifest: null, notes: [], dropped: {} };
   }
+  const failed = (problem: string): PathInputs => ({
+    ok: false,
+    reason: `Nothing was changed: ${problem}`,
+    problem,
+  });
   const listed = await deps.listReleases();
   if (!listed.ok) {
-    return {
-      ok: false,
-      reason: `Nothing was changed: v${target.version} needs a release installed on the way, and the list of Caelo releases could not be read (${listed.error.message}). Try again later.`,
-    };
+    return failed(
+      `v${target.version} needs a release installed on the way, and the list of Caelo releases could not be read (${listed.error.message}). Try again later.`,
+    );
   }
   const between = listed.versions
     .filter((v) => compareSemver(v, installed) > 0 && compareSemver(v, target.version) < 0)
     .sort((a, b) => compareSemver(b, a));
   const notes: string[] = [];
+  const dropped: Record<string, string> = {};
   const candidates: ReleaseManifest[] = [];
   const results = new Map<string, ReleaseManifestResult>();
   for (let i = 0; i < between.length; i += VERIFY_CONCURRENCY) {
@@ -83,33 +100,39 @@ export async function resolvePathInputs(
     const r = results.get(v) as ReleaseManifestResult;
     if (!r.ok) {
       if (r.error.code === "registry" && r.error.transient) {
-        return {
-          ok: false,
-          reason: `Nothing was changed: v${target.version} needs a release installed on the way, and the release information of v${v} could not be read (${r.error.message}). Try again later.`,
-        };
+        return failed(
+          `v${target.version} needs a release installed on the way, and the release information of v${v} could not be read (${r.error.message}). Try again later.`,
+        );
       }
       notes.push(`v${v} is left out: its release information is not usable (${r.error.message}).`);
+      dropped[v] = `its release information is not usable (${r.error.message})`;
       continue;
     }
     // This code rolls four services; a release from before the
     // MCP-Auth-Proxy (#1328) names three images (manifestServiceImages).
     if (!r.manifest.digests["mcp-auth-proxy"]) {
       notes.push(`v${v} is left out: it predates the MCP-Auth-Proxy, which this update rolls.`);
+      dropped[v] = "it predates the MCP-Auth-Proxy, which this update rolls";
       continue;
     }
     candidates.push(r.manifest);
   }
   const own = await deps.fetchManifest(installed);
   if (!own.ok && own.error.code === "registry" && own.error.transient) {
-    return {
-      ok: false,
-      reason: `Nothing was changed: the release information of the installed v${installed} could not be read (${own.error.message}). Try again later.`,
-    };
+    return failed(
+      `the release information of the installed v${installed} could not be read (${own.error.message}). Try again later.`,
+    );
   }
   if (!own.ok) {
     notes.push(
       `The release information of the installed v${installed} is not usable (${own.error.message}); only a release with v${target.version}'s infrastructure contract can be installed on the way.`,
     );
   }
-  return { ok: true, candidates, installedManifest: own.ok ? own.manifest : null, notes };
+  return {
+    ok: true,
+    candidates,
+    installedManifest: own.ok ? own.manifest : null,
+    notes,
+    dropped,
+  };
 }

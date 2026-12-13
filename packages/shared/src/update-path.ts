@@ -41,7 +41,7 @@
  * provably installs it as its own release would.
  */
 
-import { type RollConfigGap, rollConfigGap } from "./roll-config.js";
+import { budgetLoosenedBetween, type RollConfigGap, rollConfigGap } from "./roll-config.js";
 import { isNewerVersion } from "./version.js";
 
 /** One release as the path sees it (from its release manifest). */
@@ -141,8 +141,25 @@ interface LiveConfig {
 /** A roll-configuration difference the target's code can bridge: none, or only the budget. */
 const bridged = (gap: RollConfigGap): boolean => gap === "same" || gap === "budget";
 
-/** How `stone` would be installed when the services run `live`, or null. */
+/**
+ * How `stone` would be installed when the services run `live`, or null.
+ * Both ways give the stone the target's connection budget (keep-config
+ * applies it, release-contract installs like the target), so neither runs
+ * across a step that loosens the budget (roll-config.ts
+ * `budgetLoosenedBetween`): the stone's code was measured for tighter
+ * numbers.
+ */
 function rollFor(
+  stone: UpdatePathRelease,
+  live: LiveConfig,
+  target: UpdatePathRelease,
+): SteppingStoneRoll | null {
+  if (budgetLoosenedBetween(stone.rollConfigVersion, target.rollConfigVersion)) return null;
+  return rollShape(stone, live, target);
+}
+
+/** {@link rollFor} without the budget rule: which way the configuration allows. */
+function rollShape(
   stone: UpdatePathRelease,
   live: LiveConfig,
   target: UpdatePathRelease,
@@ -245,6 +262,16 @@ export function planUpdatePath(input: UpdatePathInput): UpdatePathPlan {
     const chosen = eligible
       .map((c) => ({ c, roll: rollFor(c, live, target) }))
       .find((x) => x.roll !== null);
+    if (!chosen?.roll && rollShape(newest, live, target) !== null) {
+      return {
+        ok: false,
+        code: "stepping-stone-contract",
+        from: current,
+        stone: newest.version,
+        halfInstalled: false,
+        reason: `v${target.version} applies directly only over v${target.directFromVersion} or newer, so v${newest.version} would be installed first; every stone gets v${target.version}'s connection budget, and that budget lets the database server hold more connections than v${newest.version}'s own code was measured for (a step of the roll configuration from ${newest.rollConfigVersion ?? "unknown"} to ${target.rollConfigVersion ?? "unknown"} loosens it, or is not known here), so no update code at hand installs it safely`,
+      };
+    }
     if (!chosen?.roll) {
       return {
         ok: false,

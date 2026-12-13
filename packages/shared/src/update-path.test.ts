@@ -10,6 +10,7 @@
 import { describe, expect, it } from "bun:test";
 import { fetchReleaseVersions, releaseDirectFromVersion } from "./release-manifest.js";
 import {
+  budgetLoosenedBetween,
   LEGACY_ROLL_CONFIG,
   LEGACY_ROLL_CONFIG_UNTIL,
   ROLL_CONFIG_STEPS,
@@ -229,6 +230,25 @@ describe("roll configuration (roll-config.ts)", () => {
     expect(rollConfigGap(2, 1)).toBe("config");
     expect(rollConfigGap(null, 2)).toBe("unknown");
     expect(rollConfigGap(4, ROLL_CONFIG_VERSION + 1)).toBe("unknown");
+  });
+
+  it("no stone gets a budget looser than its own code was measured for (round 4, N4)", () => {
+    // None of the steps so far loosened it: #1854 introduced the budget,
+    // #1944 raised adminPool 32 -> 37, #1975 kept the numbers.
+    expect(ROLL_CONFIG_STEPS.some((s) => s.loosensBudget)).toBe(false);
+    expect(budgetLoosenedBetween(2, 4)).toBe(false);
+    expect(budgetLoosenedBetween(4, 4)).toBe(false);
+    const steps = [
+      { version: 4, loosensBudget: false },
+      { version: 5, loosensBudget: true },
+      { version: 6, loosensBudget: false },
+    ];
+    expect(budgetLoosenedBetween(4, 6, steps)).toBe(true);
+    expect(budgetLoosenedBetween(5, 6, steps)).toBe(false);
+    // Not known: assumed loosened.
+    expect(budgetLoosenedBetween(null, 4)).toBe(true);
+    expect(budgetLoosenedBetween(4, ROLL_CONFIG_VERSION + 1)).toBe(true);
+    expect(budgetLoosenedBetween(4, 3)).toBe(true);
   });
 
   it("the table is complete and ordered", () => {

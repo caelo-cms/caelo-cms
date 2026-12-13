@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { INFRA_CONTRACT_VERSION } from "./infra-contract.js";
 import {
@@ -12,6 +12,7 @@ import {
   RELEASE_MIN_FROM_VERSION,
   ROLL_CONFIG_PATHS,
   ROLL_IMPORTS_NOT_CONFIG,
+  ROLL_WALK_ENTRIES,
 } from "./release-contract.js";
 import {
   assessAutoInstall,
@@ -442,9 +443,11 @@ describe("release-contract", () => {
     expect(RELEASE_MIN_FROM_VERSION).toBe("0.10.0");
   });
 
-  it("lists every module app-roll.ts reaches as a roll file or says why it is not one (#1993)", () => {
+  it("lists every module a roll's code reaches as a roll file or says why it is not one (#1993)", () => {
     const repo = resolve(import.meta.dir, "../../..");
-    const reached = rollImports(repo, "packages/provisioning/src/upgrade/app-roll.ts");
+    const { reached, unresolved } = rollImports(repo, ROLL_WALK_ENTRIES);
+    // A name or file the walk could not follow could hide a roll file.
+    expect(unresolved).toEqual([]);
     // The walk itself works: it reaches the budget's shared half and the
     // contract's helpers.
     expect(reached).toContain("packages/shared/src/pool-budget.ts");
@@ -480,23 +483,53 @@ describe("release-contract", () => {
 });
 
 /**
- * The repo-relative modules `entry` reaches through runtime imports
+ * The repo-relative modules `entries` reach through runtime imports
  * (`import type` is erased, so it changes nothing a roll applies): relative
- * imports, and named imports from `@caelo-cms/shared` resolved to the
- * shared source file that declares each name.
+ * imports, and named imports from `@caelo-cms/shared` resolved through the
+ * package's index (its `export *` and `export { } from` re-exports, and
+ * local `export { }` lists) to the file that exports each name. A relative
+ * import that names no file and a shared name no file exports land in
+ * `unresolved`: the walk would otherwise miss what they reach.
  */
-function rollImports(repo: string, entry: string): string[] {
-  const sharedDir = join(repo, "packages/shared/src");
-  const declaredIn = new Map<string, string>();
-  for (const file of readdirSync(sharedDir)) {
-    if (!file.endsWith(".ts") || file.endsWith(".test.ts")) continue;
-    const text = readFileSync(join(sharedDir, file), "utf8");
-    for (const m of text.matchAll(/export (?:async )?(?:const|function|class|let|enum) (\w+)/g)) {
-      declaredIn.set(m[1] as string, join(sharedDir, file));
+function rollImports(
+  repo: string,
+  entries: readonly string[],
+): { readonly reached: string[]; readonly unresolved: string[] } {
+  const unresolved: string[] = [];
+  const sourceOf = (from: string, spec: string): string | null => {
+    const base = resolve(dirname(from), spec.replace(/\.js$/, ""));
+    for (const path of [`${base}.ts`, join(base, "index.ts")]) {
+      if (existsSync(path)) return path;
     }
-  }
+    return null;
+  };
+  const exporter = (file: string, name: string, seen: Set<string>): string | null => {
+    if (seen.has(file)) return null;
+    seen.add(file);
+    const text = readFileSync(file, "utf8");
+    const declared = new RegExp(
+      `export (?:async )?(?:function\\*?|const|class|let|enum) ${name}\\b`,
+    );
+    if (declared.test(text)) return file;
+    for (const m of text.matchAll(/export\s*\{([^}]*)\}\s*(?:from\s*"([^"]+)")?\s*;/g)) {
+      const names = (m[1] as string).split(",").map((part) => part.trim().replace(/^type\s+/, ""));
+      const hit = names.find((part) => (part.split(/\s+as\s+/).at(-1) as string) === name);
+      if (!hit) continue;
+      if (!m[2]) return file;
+      const next = sourceOf(file, m[2]);
+      const original = hit.split(/\s+as\s+/)[0] as string;
+      return next ? exporter(next, original, seen) : null;
+    }
+    for (const m of text.matchAll(/export \* from "([^"]+)";/g)) {
+      const next = sourceOf(file, m[1] as string);
+      const found = next ? exporter(next, name, seen) : null;
+      if (found) return found;
+    }
+    return null;
+  };
+  const sharedIndex = join(repo, "packages/shared/src/index.ts");
   const seen = new Set<string>();
-  const queue = [join(repo, entry)];
+  const queue = entries.map((entry) => join(repo, entry));
   while (queue.length > 0) {
     const file = queue.shift() as string;
     if (seen.has(file)) continue;
@@ -506,8 +539,9 @@ function rollImports(repo: string, entry: string): string[] {
       if (m[1]) continue;
       const spec = m[3] as string;
       if (spec.startsWith(".")) {
-        const path = resolve(dirname(file), spec.replace(/\.js$/, ".ts"));
-        if (existsSync(path)) queue.push(path);
+        const path = sourceOf(file, spec);
+        if (path) queue.push(path);
+        else unresolved.push(`${relative(repo, file)}: ${spec}`);
       } else if (spec === "@caelo-cms/shared") {
         const names = (m[2] as string)
           .replace(/[{}]/g, "")
@@ -515,11 +549,13 @@ function rollImports(repo: string, entry: string): string[] {
           .map((part) => part.trim())
           .filter((part) => part !== "" && !part.startsWith("type "));
         for (const name of names) {
-          const declared = declaredIn.get(name.split(/\s+as\s+/)[0] as string);
-          if (declared) queue.push(declared);
+          const original = name.split(/\s+as\s+/)[0] as string;
+          const found = exporter(sharedIndex, original, new Set());
+          if (found) queue.push(found);
+          else unresolved.push(`${relative(repo, file)}: @caelo-cms/shared ${original}`);
         }
       }
     }
   }
-  return [...seen].map((file) => relative(repo, file)).sort();
+  return { reached: [...seen].map((file) => relative(repo, file)).sort(), unresolved };
 }

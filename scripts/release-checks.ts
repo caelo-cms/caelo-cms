@@ -500,32 +500,99 @@ export function rollGoldenAt(ref: string, repoRoot: string): string | null {
   return show.ok ? show.out : null;
 }
 
-/** The roll golden's installs, or a reason it cannot be read. */
-function goldenInstalls(text: string): Record<string, unknown> | string {
+/** A roll golden as the test writes it (packages/provisioning/src/upgrade/upgrade.test.ts). */
+interface RollGolden {
+  readonly installs: Record<string, Record<string, readonly string[]>>;
+  /** The gcloud answers each install replays: its live state. */
+  readonly answers: Record<string, Record<string, unknown>>;
+}
+
+function parseGolden(text: string): RollGolden | string {
   try {
-    const parsed = JSON.parse(text) as { installs?: unknown };
+    const parsed = JSON.parse(text) as { installs?: unknown; answers?: unknown };
     if (typeof parsed.installs !== "object" || parsed.installs === null) {
       return "it has no `installs` object";
     }
-    return parsed.installs as Record<string, unknown>;
+    if (typeof parsed.answers !== "object" || parsed.answers === null) {
+      return "it has no `answers` object";
+    }
+    return parsed as RollGolden;
   } catch (err) {
     return `it is not JSON (${err instanceof Error ? err.message : String(err)})`;
   }
 }
 
 /**
- * Which recorded installs a roll now configures differently: an install
- * whose arguments changed, or one that left the golden (which could hide a
- * change). An install the golden gains is coverage, not a change.
+ * The connection-budget numbers in one service's roll arguments: the pools'
+ * env (`CAELO_DB_POOL_MAX`, `CAELO_DB_PUBLIC_POOL_MAX`), `--max-instances`
+ * and the budget's labels, keyed by name.
  */
-export function changedGoldenInstalls(before: string, now: string): string[] | string {
-  const a = goldenInstalls(before);
+function budgetNumbers(args: readonly string[]): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const arg of args) {
+    const maxInstances = /^--max-instances=(\d+)$/.exec(arg);
+    if (maxInstances) out.set("max-instances", Number(maxInstances[1]));
+    const list = /^--(?:update-env-vars|set-env-vars|update-labels)=(.*)$/.exec(arg)?.[1];
+    if (list === undefined) continue;
+    for (const pair of list.split(",")) {
+      const m = /^(CAELO_DB_(?:PUBLIC_)?POOL_MAX|caelo-budget-[a-z-]+)=(\d+)$/.exec(pair);
+      if (m) out.set(m[1] as string, Number(m[2]));
+    }
+  }
+  return out;
+}
+
+/**
+ * How the golden changed from `before` to `now`:
+ *
+ *   - `changed`: recorded installs a roll now configures differently — the
+ *     arguments changed, the install left the golden, or an answer it
+ *     replays (its live state) changed or went. A new answer or a new
+ *     install is coverage, not a change; an edited answer could make a
+ *     changed roll look the same (live made equal to the new desired
+ *     state), so it counts like a changed argument.
+ *   - `loosened`: budget numbers that rose for an install recorded in both,
+ *     `install/service key a → b`.
+ */
+export function compareGoldens(
+  before: string,
+  now: string,
+): { readonly changed: string[]; readonly loosened: string[] } | string {
+  const a = parseGolden(before);
   if (typeof a === "string") return `the golden before ${a}`;
-  const b = goldenInstalls(now);
+  const b = parseGolden(now);
   if (typeof b === "string") return `the golden ${b}`;
-  return Object.keys(a).filter(
-    (name) => !(name in b) || JSON.stringify(a[name]) !== JSON.stringify(b[name]),
-  );
+  const changed: string[] = [];
+  const loosened: string[] = [];
+  for (const name of Object.keys(a.installs)) {
+    const was = a.installs[name] ?? {};
+    const is = b.installs[name];
+    if (!is) {
+      changed.push(`${name} (left the golden)`);
+      continue;
+    }
+    if (JSON.stringify(was) !== JSON.stringify(is)) changed.push(name);
+    const wasAnswers = a.answers[name] ?? {};
+    const isAnswers = b.answers[name] ?? {};
+    const edited = Object.keys(wasAnswers).filter(
+      (line) =>
+        !(line in isAnswers) ||
+        JSON.stringify(wasAnswers[line]) !== JSON.stringify(isAnswers[line]),
+    );
+    if (edited.length > 0 && !changed.includes(name)) {
+      changed.push(`${name} (its recorded live state: ${edited.join("; ")})`);
+    }
+    for (const service of Object.keys(was)) {
+      const before = budgetNumbers(was[service] ?? []);
+      const after = budgetNumbers(is[service] ?? []);
+      for (const [key, value] of after) {
+        const old = before.get(key);
+        if (old !== undefined && value > old)
+          loosened.push(`${name}/${service} ${key} ${old} → ${value}`);
+      }
+    }
+  }
+  return { changed, loosened };
 }
 
 /**
@@ -534,10 +601,12 @@ export function changedGoldenInstalls(before: string, now: string): string[] | s
  * release cut) and now. The roll golden records what app-roll applies for
  * fixed installs and its test fails on any difference, so a changed golden
  * IS a changed roll configuration: ROLL_CONFIG_VERSION must have risen
- * since `before`, with the step that says what changed. A roll file that
- * changed while the golden stayed the same is a refactor and raises
- * nothing. No acknowledgement skips the rule, and checked per PR, a raise
- * earlier in the release cycle covers nothing merged after it.
+ * since `before`, with the step that says what changed. When the golden's
+ * budget numbers rose, one of the new steps must say `loosensBudget`: no
+ * stepping stone is then installed across it. A roll file that changed
+ * while the golden stayed the same is a refactor and raises nothing. No
+ * acknowledgement skips the rule, and checked per PR, a raise earlier in
+ * the release cycle covers nothing merged after it.
  *
  * @param previous - ROLL_CONFIG_VERSION at `before` (null = not known)
  * @param goldenBefore - the golden at `before` (null = none yet: nothing to compare)
@@ -547,7 +616,7 @@ export function checkRollConfig(opts: {
   changedPaths: readonly string[];
   previous: number | null;
   current: number;
-  steps: readonly { readonly version: number }[];
+  steps: readonly { readonly version: number; readonly loosensBudget?: boolean }[];
   goldenBefore: string | null;
   goldenNow: string | null;
 }): {
@@ -575,14 +644,25 @@ export function checkRollConfig(opts: {
       `${ROLL_GOLDEN_PATH} is missing: the roll configuration cannot be checked without its golden.`,
     );
   }
-  const changed =
-    opts.goldenBefore === null ? [] : changedGoldenInstalls(opts.goldenBefore, opts.goldenNow);
-  if (typeof changed === "string") return fail(`${ROLL_GOLDEN_PATH}: ${changed}.`);
+  const compared =
+    opts.goldenBefore === null
+      ? { changed: [], loosened: [] }
+      : compareGoldens(opts.goldenBefore, opts.goldenNow);
+  if (typeof compared === "string") return fail(`${ROLL_GOLDEN_PATH}: ${compared}.`);
+  const { changed, loosened } = compared;
   const raised = opts.previous !== null && opts.current > opts.previous;
   if (changed.length > 0 && !raised) {
     return fail(
       `the roll golden (${ROLL_GOLDEN_PATH}) changed for ${changed.join("; ")} without a ROLL_CONFIG_VERSION raise (${opts.previous ?? "not known"} before, ${opts.current} now): what app-roll applies to the services changed.\n` +
         "Raise ROLL_CONFIG_VERSION in packages/shared/src/roll-config.ts, add its step to ROLL_CONFIG_STEPS (`budget` only when the change is WHICH connection-budget settings a roll applies; `config` for anything else, a change to how the budget's numbers are computed included), and re-record the golden (CAELO_UPDATE_ROLL_GOLDEN=1 bun test packages/provisioning/src/upgrade/upgrade.test.ts). No acknowledgement skips this rule.",
+    );
+  }
+  const newSteps = opts.steps.filter(
+    (s) => opts.previous !== null && s.version > opts.previous && s.version <= opts.current,
+  );
+  if (loosened.length > 0 && !newSteps.some((s) => s.loosensBudget === true)) {
+    return fail(
+      `the roll golden's connection budget rose (${loosened.join("; ")}) without a step that says so: mark the new step in ROLL_CONFIG_STEPS \`loosensBudget: true\`. A stepping stone gets the target's budget, and its own code was measured for the tighter numbers, so no stone is installed across such a step (update-path.ts).`,
     );
   }
   if (changed.length > 0) {
@@ -617,7 +697,10 @@ export function checkRollConfig(opts: {
 export function checkRollConfigSince(
   base: string,
   repoRoot: string,
-  now: { readonly current: number; readonly steps: readonly { readonly version: number }[] } = {
+  now: {
+    readonly current: number;
+    readonly steps: readonly { readonly version: number; readonly loosensBudget?: boolean }[];
+  } = {
     current: ROLL_CONFIG_VERSION,
     steps: ROLL_CONFIG_STEPS,
   },

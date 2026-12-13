@@ -55,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The roll-configuration gate compares with the merge commit's
+          # The roll-configuration gate compares a PR with the merge commit's
           # first parent (main as the PR lands on it).
           fetch-depth: 2
 
@@ -94,10 +94,16 @@ jobs:
         run: bun run circular
 
       - name: Roll configuration raised with its golden (#1993)
-        # A PR that changes what app-roll applies (the roll golden) raises
-        # ROLL_CONFIG_VERSION itself, against main: an earlier PR's raise
-        # covers nothing this one changes. The release cut repeats it.
-        run: bun scripts/roll-config-check.ts
+        # A change to what app-roll applies (the roll golden) raises
+        # ROLL_CONFIG_VERSION itself, against the main it lands on: an
+        # earlier PR's raise covers nothing this one changes. A PR compares
+        # with the merge commit's first parent; a push to main with the main
+        # it replaced (github.event.before, fetched by the script; a rebase
+        # merge pushes several commits). The release cut repeats it.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: bun scripts/roll-config-check.ts --event "$EVENT_NAME" --before "$PUSH_BEFORE"
 
       - name: Lockstep version check
         # P20 — every workspace package.json + version.ts must agree.

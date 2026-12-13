@@ -45,6 +45,7 @@ import {
 } from "./release-checks.ts";
 import { buildReleaseManifest, parseDigestFlags } from "./release-manifest.ts";
 import { checkWithdrawn, readWithdrawn } from "./release-withdrawn.ts";
+import { rollCheckBase } from "./roll-config-check.ts";
 
 const META: ReleaseMeta = {
   version: "0.11.0",
@@ -203,9 +204,32 @@ describe("expectedLastContractVersion", () => {
   });
 });
 
-/** A roll golden with `installs` (one recorded install per entry). */
-const golden = (version: number, installs: Record<string, readonly string[]>) =>
-  `${JSON.stringify({ rollConfigVersion: version, installs: Object.fromEntries(Object.entries(installs).map(([name, args]) => [name, { admin: args }])) }, null, 2)}\n`;
+/**
+ * A roll golden with `installs` (one recorded install per entry, its admin's
+ * arguments) and the live state each replays (`answers`, default: the
+ * admin's env as `ENV=1`).
+ */
+const golden = (
+  version: number,
+  installs: Record<string, readonly string[]>,
+  answers: Record<string, Record<string, { stdout: string; exitCode: number }>> = {},
+) =>
+  `${JSON.stringify(
+    {
+      rollConfigVersion: version,
+      installs: Object.fromEntries(
+        Object.entries(installs).map(([name, args]) => [name, { admin: args }]),
+      ),
+      answers: Object.fromEntries(
+        Object.keys(installs).map((name) => [
+          name,
+          answers[name] ?? { "run services describe admin": { stdout: "ENV=1", exitCode: 0 } },
+        ]),
+      ),
+    },
+    null,
+    2,
+  )}\n`;
 
 describe("checkRollConfig (#1993): a changed roll golden raises ROLL_CONFIG_VERSION", () => {
   const appRoll = "packages/provisioning/src/upgrade/app-roll.ts";
@@ -263,6 +287,76 @@ describe("checkRollConfig (#1993): a changed roll golden raises ROLL_CONFIG_VERS
     expect(checkRollConfig({ ...base, goldenNow: "{" }).ok).toBe(false);
   });
 
+  it("an edited live state of a recorded install counts as a change; a new answer does not (round 4, 1)", () => {
+    // A PR adds CAELO_FOO to the contract AND to the recorded live env: the
+    // arguments stay the same, the change would pass as a refactor.
+    const live = (env: string) => ({
+      f1: { "run services describe admin": { stdout: env, exitCode: 0 } },
+      big: { "run services describe admin": { stdout: "ENV=1", exitCode: 0 } },
+    });
+    const hidden = golden(
+      4,
+      { f1: ["--memory=2Gi"], big: ["--memory=2Gi"] },
+      live("ENV=1,CAELO_FOO=1"),
+    );
+    const r = checkRollConfig({ ...base, goldenNow: hidden });
+    expect(r.ok).toBe(false);
+    expect(r.message).toContain("f1 (its recorded live state: run services describe admin)");
+    const more = golden(
+      4,
+      { f1: ["--memory=2Gi"], big: ["--memory=2Gi"] },
+      {
+        f1: {
+          "run services describe admin": { stdout: "ENV=1", exitCode: 0 },
+          "run jobs describe new": { stdout: "{}", exitCode: 0 },
+        },
+      },
+    );
+    expect(checkRollConfig({ ...base, goldenNow: more }).ok).toBe(true);
+  });
+
+  it("budget numbers that rise need a step that says it loosens the budget (round 4, 4)", () => {
+    const pools = (pool: number, max: number) =>
+      golden(4, {
+        f1: [
+          `--update-env-vars=CAELO_PROVIDER=gcp,CAELO_DB_POOL_MAX=${pool}`,
+          `--max-instances=${max}`,
+        ],
+        big: ["--memory=2Gi"],
+      });
+    const at = (pool: number, max: number, version: number) =>
+      pools(pool, max).replace('"rollConfigVersion": 4', `"rollConfigVersion": ${version}`);
+    const loosened = checkRollConfig({
+      ...base,
+      goldenBefore: pools(4, 1),
+      current: 5,
+      steps: [{ version: 4 }, { version: 5, loosensBudget: false }],
+      goldenNow: at(5, 1, 5),
+    });
+    expect(loosened.ok).toBe(false);
+    expect(loosened.message).toContain("f1/admin CAELO_DB_POOL_MAX 4 → 5");
+    expect(loosened.message).toContain("loosensBudget: true");
+    expect(
+      checkRollConfig({
+        ...base,
+        goldenBefore: pools(4, 1),
+        current: 5,
+        steps: [{ version: 4 }, { version: 5, loosensBudget: true }],
+        goldenNow: at(4, 2, 5),
+      }).ok,
+    ).toBe(true);
+    // Tighter numbers need no mark.
+    expect(
+      checkRollConfig({
+        ...base,
+        goldenBefore: pools(5, 2),
+        current: 5,
+        steps: [{ version: 4 }, { version: 5, loosensBudget: false }],
+        goldenNow: at(4, 1, 5),
+      }).ok,
+    ).toBe(true);
+  });
+
   it("before the golden existed there is nothing to compare", () => {
     expect(checkRollConfig({ ...base, goldenBefore: null, goldenNow: changedGolden }).ok).toBe(
       true,
@@ -282,6 +376,35 @@ describe("checkRollConfig (#1993): a changed roll golden raises ROLL_CONFIG_VERS
     expect((JSON.parse(text) as { rollConfigVersion: number }).rollConfigVersion).toBe(
       ROLL_CONFIG_VERSION,
     );
+  });
+});
+
+describe("rollCheckBase: what CI compares the roll golden with (round 4, 3)", () => {
+  it("a PR: the merge commit's first parent", () => {
+    expect(rollCheckBase("pull_request", "")).toEqual({
+      ok: true,
+      base: "HEAD^1",
+      fetch: false,
+      merge: true,
+    });
+  });
+
+  it("a push: the main it replaced, fetched first — not HEAD^1, which a rebase merge makes a commit of the same PR", () => {
+    const before = "a".repeat(40);
+    expect(rollCheckBase("push", before)).toEqual({
+      ok: true,
+      base: before,
+      fetch: true,
+      merge: false,
+    });
+  });
+
+  it("never passes without something to compare with", () => {
+    const zero = rollCheckBase("push", "0".repeat(40));
+    expect(zero.ok ? "" : zero.error).toContain("all zeros");
+    expect(rollCheckBase("push", "").ok).toBe(false);
+    expect(rollCheckBase("push", "HEAD~1").ok).toBe(false);
+    expect(rollCheckBase("workflow_dispatch", "a".repeat(40)).ok).toBe(false);
   });
 });
 

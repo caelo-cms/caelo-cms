@@ -19,10 +19,12 @@
  * arguments app-roll produces for a set of fixed installs, and the test
  * that compares it fails on any difference. A PR that changes the golden
  * must raise this number and add the step that says what changed, against
- * its own merge base (`scripts/roll-config-check.ts` in PR CI; the release
+ * the main it lands on (`scripts/roll-config-check.ts` in CI; the release
  * checks repeat it per release as a backstop). A refactor that leaves the
- * golden as it was raises nothing. The files whose changes the golden must
- * cover are `ROLL_CONFIG_PATHS` (provisioning release-contract.ts).
+ * golden as it was raises nothing; a step whose golden shows more
+ * connections for the same server says `loosensBudget`. The files whose
+ * changes the golden must cover are `ROLL_CONFIG_PATHS` (provisioning
+ * release-contract.ts).
  *
  * Releases that sign their number carry it in the release manifest
  * (`rollConfigVersion`); for the releases before the field,
@@ -56,6 +58,16 @@ export interface RollConfigStep {
   readonly kind: RollConfigStepKind;
   /** Which release and change, in one line. */
   readonly why: string;
+  /**
+   * The step lets a roll give the services more database connections on
+   * the same server than the configuration before it: a pool or a maximum
+   * instance count in the roll golden went up (the per-connection cost
+   * fell, a reserve shrank). Every stepping stone gets the target's budget,
+   * so no stone is installed across such a step: its own code was measured
+   * for the tighter numbers (update-path.ts). The roll-configuration check
+   * refuses a golden whose budget numbers rose without a step that says so.
+   */
+  readonly loosensBudget: boolean;
 }
 
 /**
@@ -67,21 +79,28 @@ export const ROLL_CONFIG_STEPS: readonly RollConfigStep[] = [
     version: 1,
     kind: "base",
     why: "v0.12.19: the configuration of infrastructure contract 32 (#1776, epic #1777)",
+    loosensBudget: false,
   },
   {
     version: 2,
     kind: "budget",
     why: "v0.12.26 (#1854): the roll brings the admin's pools, the services' maximum instances and the budget's labels to the connection budget",
+    // Before it a roll set no pool at all; the budget only ever caps.
+    loosensBudget: false,
   },
   {
     version: 3,
     kind: "config",
     why: "v0.12.29 (#1944): the env contract of infrastructure contract 33 (the gateways' mail keys and settings)",
+    // It also raised BACKEND_MEMORY_MB.adminPool from 32 to 37: tighter.
+    loosensBudget: false,
   },
   {
     version: 4,
     kind: "budget",
     why: "v0.12.30 (#1975): the connection budget's memory model (pooled connections live five minutes)",
+    // The numbers stayed (adminPool 37, schemaWork 13, small 4, idle 2).
+    loosensBudget: false,
   },
 ];
 
@@ -135,6 +154,25 @@ export function rollConfigVersionOf(m: {
     if (!isNewerVersion(entry.since, m.version)) found = entry.version;
   }
   return found;
+}
+
+/**
+ * Whether the target's budget may give a stone more connections than the
+ * stone's own code was measured for: a step after `stone` up to `target`
+ * loosens it, or the numbers or a step between them are not known (assumed
+ * so: a stone then is not installed with the target's budget).
+ */
+export function budgetLoosenedBetween(
+  stone: number | null,
+  target: number | null,
+  steps: readonly Pick<RollConfigStep, "version" | "loosensBudget">[] = ROLL_CONFIG_STEPS,
+): boolean {
+  if (stone === null || target === null || target < stone) return true;
+  for (let v = stone + 1; v <= target; v++) {
+    const step = steps.find((s) => s.version === v);
+    if (!step || step.loosensBudget) return true;
+  }
+  return false;
 }
 
 /**

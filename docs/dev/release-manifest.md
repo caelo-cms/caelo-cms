@@ -258,7 +258,11 @@ numbers decide:
   how the budget's numbers are computed included). PR CI checks that per
   PR against main (`scripts/roll-config-check.ts`), the release cut again
   per release, with no acknowledgement; a refactor that leaves the golden
-  as it was raises nothing (RELEASING.md, "Roll configuration"). Releases
+  as it was raises nothing (RELEASING.md, "Roll configuration"). A step
+  after which a roll may give the services more connections on the same
+  server says `loosensBudget`, and no stone is installed across it: every
+  stone gets the target's budget, and its own code was measured for the
+  tighter numbers. Releases
   signed before the field are in `LEGACY_ROLL_CONFIG` up to
   `LEGACY_ROLL_CONFIG_UNTIL` (v0.12.32), read from the commits to the roll
   files between the tags (#1854 in v0.12.26, #1944 in v0.12.29, #1975 in
@@ -302,10 +306,14 @@ resumes exactly that stone with its backup and rollback targets, even when
 a newer stone appeared since (`resumeStone`); it stops rather than pick
 another one when that stone no longer qualifies (withdrawn since), and
 the stop says what holds from the checkpoint: before the step's backup
-nothing was changed; after it, the database may carry the stone's
-migrations and the services may run partly on the stone, with the backup
-named. A registry that merely does not list that stone this time ends the
-run `failed` (`registry`, try again), never as a verdict on the way. Once
+nothing on the site was changed; after it, the database may carry the
+stone's migrations and the services may run partly on the stone, with the
+backup named; roles the job granted its own account for the update (kept
+in the checkpoint, `granted`) are named either way. A registry that merely
+does not list that stone this time ends the run `failed` (`registry`, try
+again), never as a verdict on the way; a stone whose release information
+became unusable for good (left out with a reason, not unreachable) ends it
+`needs_cloud_shell`, naming the stone's own installer. Once
 install.json names the stone, the run goes on from there. The upgrader job
 keeps no checkpoint: a new run judges from install.json. A run that
 continues a request which already installed a stone (the request was made

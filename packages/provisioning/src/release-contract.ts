@@ -124,8 +124,18 @@ export function isInfraContractPath(path: string): boolean {
  * (scripts/roll-config-check.ts). A change here with the golden unchanged
  * is a refactor: the check passes and says so, as a reminder to add an
  * install to the golden when the change only shows on one it does not
- * record. A test keeps this list complete against app-roll.ts's imports
- * (release-contract.test.ts, {@link ROLL_IMPORTS_NOT_CONFIG}).
+ * record. A test keeps this list complete against the imports of
+ * {@link ROLL_WALK_ENTRIES} (release-manifest.test.ts,
+ * {@link ROLL_IMPORTS_NOT_CONFIG}).
+ *
+ * The converge's hooks shape a converge-route roll too
+ * (upgrade/converge.ts `afterMigrations` → app-roll.ts `adjustingEnv`):
+ * `extraEnv` (the remote-MCP identity env, remote-mcp.ts
+ * `resolveRemoteMcpIdentity` + stack-contract.ts `remoteMcpIdentityEnv`)
+ * and `databaseHost` are in the golden's converge-route install and in the
+ * walk. `leaveUntouched` is not: it only keeps a var as the services have
+ * it when the converge step behind it failed on this install, so it sets
+ * nothing a release could change.
  */
 export const ROLL_CONFIG_PATHS: readonly string[] = [
   "packages/provisioning/src/upgrade/app-roll.ts",
@@ -139,6 +149,7 @@ export const ROLL_CONFIG_PATHS: readonly string[] = [
   "packages/provisioning/src/collection-stores.ts",
   "packages/provisioning/src/gcp-names.ts",
   "packages/provisioning/src/runtime-secrets.ts",
+  "packages/provisioning/src/remote-mcp.ts",
   "packages/shared/src/pool-budget.ts",
   "packages/shared/src/pool-budget-fit.ts",
   "packages/shared/src/pool-budget-memory.ts",
@@ -147,9 +158,20 @@ export const ROLL_CONFIG_PATHS: readonly string[] = [
 ];
 
 /**
- * #1993 — modules app-roll.ts reaches (runtime imports, transitively) that
- * do not decide what a roll applies to the services, each with the reason.
- * Every other module it reaches must be in {@link ROLL_CONFIG_PATHS}.
+ * #1993 — the code a roll's arguments come from: app-roll (every roll) and
+ * the remote-MCP identity the converge route adds (see
+ * {@link ROLL_CONFIG_PATHS}).
+ */
+export const ROLL_WALK_ENTRIES: readonly string[] = [
+  "packages/provisioning/src/upgrade/app-roll.ts",
+  "packages/provisioning/src/remote-mcp.ts",
+];
+
+/**
+ * #1993 — modules {@link ROLL_WALK_ENTRIES} reach (runtime imports,
+ * transitively) that do not decide what a roll applies to the services,
+ * each with the reason. Every other module they reach must be in
+ * {@link ROLL_CONFIG_PATHS}.
  */
 export const ROLL_IMPORTS_NOT_CONFIG: Readonly<Record<string, string>> = {
   "packages/provisioning/src/gcloud.ts": "the gcloud shell-out wrapper: runs commands, sets none",
@@ -170,6 +192,18 @@ export const ROLL_IMPORTS_NOT_CONFIG: Readonly<Record<string, string>> = {
   "packages/provisioning/src/self-command.ts": "command lines printed in hints",
   "packages/shared/src/provisioning-command.ts": "command lines printed in hints",
   "packages/shared/src/version.ts": "version comparison",
+  "packages/provisioning/src/mcp-auth-proxy-setup.ts":
+    "the converge's creation of the MCP-Auth-Proxy service (infrastructure contract), not what a roll applies",
+  "packages/provisioning/src/remote-mcp-edge.ts":
+    "the load balancer's remote-MCP routes (infrastructure contract)",
+  "packages/provisioning/src/serverless-backend.ts":
+    "the load balancer's serverless backends (infrastructure contract)",
+  "packages/provisioning/src/staging-gateway-setup.ts":
+    "the staging gateway's edge (infrastructure contract)",
+  "packages/shared/src/redirect-emit-gcp.ts":
+    "the URL map's redirect rules, not a Cloud Run service",
+  "packages/shared/src/redirect-target.ts": "redirect target parsing for the URL map",
+  "packages/shared/src/staging-old-route.ts": "the URL map's route for an old staging host",
 };
 
 /** Whether a changed repo-relative path can alter what a roll applies (see {@link ROLL_CONFIG_PATHS}). */
