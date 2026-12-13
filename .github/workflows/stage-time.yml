@@ -178,47 +178,26 @@ jobs:
           bun scripts/scale-gate/fixture.ts --out stage-time/fixture.json \
             --history searchviu --history-factor 0.1 $weight
 
-      # The admin with the production build in `oven/bun:1.4.5`; the
-      # generator runs as its child in the same container. Self-hosted, so
-      # the Stage's audit reads the staged build over a loopback port, as a
-      # cloud audit reads its staging slot (quality/audit-run.ts), and the
-      # search index is built into a store on disk. Both run in the admin's
-      # process here, in jobs of their own on Google Cloud: the harness waits
-      # for them after each Stage and times them apart from it.
+      # The admin (scripts/scale-gate/stage-time-admin.sh): the production
+      # build in `oven/bun:1.4.5`, the generator its child in the same
+      # container. Self-hosted, so the Stage's audit reads the staged build
+      # over a loopback port, as a cloud audit reads its staging slot
+      # (quality/audit-run.ts), and the search index is built into a store
+      # on disk. Both run in the admin's process here, in jobs of their own
+      # on Google Cloud: the harness waits for them after each Stage and
+      # times them apart from it.
       #
-      # It starts uncapped: the plugins' first passes over the site (their
-      # activation, which an install ran long before its Stages) end first,
-      # on the runner's cores. On a fifth of a core they would take longer
-      # than the Stages, and they are not what the Stages measure.
+      # This first admin runs uncapped and unprofiled: the plugins' first
+      # passes over the site (their activation, which an install ran long
+      # before its Stages) end on the runner's cores. On a fifth of a core
+      # they would take longer than the Stages, and they are not what the
+      # Stages measure. A profile held through them would also grow by the
+      # whole wait (Bun keeps its samples until the process exits).
       - name: Start the admin and let the plugins settle (uncapped)
         if: env.STAGE_SCENARIOS == '1'
         run: |
           set -o pipefail
-          # Bun reads BUN_OPTIONS in the admin and in every generator it spawns:
-          # one profile per process, written when it exits. Unset, `-e` passes nothing.
-          if [ "$CPU_PROFILE" = "1" ]; then
-            mkdir -p stage-time/profiles
-            export BUN_OPTIONS="--cpu-prof-md --cpu-prof-dir=/workspace/stage-time/profiles"
-          fi
-          docker run -d --name stage-time-admin --network host -e BUN_OPTIONS \
-            -v "$PWD":/workspace -w /workspace/apps/admin \
-            -e ADMIN_DATABASE_URL -e PUBLIC_ADMIN_DATABASE_URL -e PUBLIC_DATABASE_URL \
-            -e PUBLIC_STAGING_ADMIN_DATABASE_URL \
-            -e CAELO_SECRET_KEK -e CAELO_INTERNAL_SECRET -e ORIGIN -e PORT=4391 -e NODE_ENV=development \
-            -e CAELO_PROVIDER=self-hosted -e CAELO_OUTPUT_ROOT=/workspace/stage-time/site \
-            -e CAELO_SKIP_STAGING_SERVE_CHECK=1 \
-            -e CAELO_COLLECTIONS_STAGING_STORE=file:///workspace/stage-time/collections/staging \
-            -e CAELO_COLLECTIONS_LIVE_STORE=file:///workspace/stage-time/collections/live \
-            -e CAELO_RELEASE_CHECK=off -e CAELO_UPDATE_SCHEDULER=off -e CAELO_SCHEDULER_CLOCK=off \
-            -e CAELO_SEARCH_NOTIFY=off \
-            oven/bun:1.4.5 bun run build/index.js
-          unset BUN_OPTIONS
-          docker logs -f stage-time-admin > stage-time/admin.log 2>&1 &
-          for i in $(seq 1 180); do
-            curl -sf -o /dev/null "$ORIGIN/login" && break
-            sleep 1
-          done
-          curl -sf -o /dev/null "$ORIGIN/login"
+          scripts/scale-gate/stage-time-admin.sh stage-time-admin
           # A wait that times out leaves the consumers' progress, sampled each
           # round, the journal head and the top statements (uploaded below).
           bun scripts/scale-gate/stage-time.ts --scenarios --settle-only --fixture stage-time/fixture.json \
@@ -230,24 +209,44 @@ jobs:
       # seed and the plugins' first passes are not. Vacuum once, uncapped,
       # so the capped Stages read the tables as a long-running install has
       # them (visibility map, page counts). Then the caps: db-f1-micro's
-      # sustained CPU share (#1390) and Cloud Run's 1 vCPU / 2 GiB admin,
-      # set on the running containers and checked in their cgroups.
-      - name: Vacuum, then cap Postgres and the admin at the smallest install
+      # sustained CPU share (#1390) on the running Postgres, and a fresh
+      # admin that boots at Cloud Run's 1 vCPU / 2 GiB (profiled when asked),
+      # each checked in its cgroup with what it holds printed.
+      - name: Vacuum, cap Postgres, start the admin at the smallest install
         if: env.STAGE_SCENARIOS == '1'
         run: |
+          echo "settle admin: $(docker inspect stage-time-admin --format 'status={{.State.Status}} oomKilled={{.State.OOMKilled}}'), memory.current $(docker exec stage-time-admin cat /sys/fs/cgroup/memory.current) bytes"
+          docker stop -t 120 stage-time-admin >/dev/null
+          docker rm stage-time-admin >/dev/null
           for db in cms_admin cms_public cms_public_staging; do
             docker exec stage-time-pg psql -X -q -U "$POSTGRES_USER" -d "$db" -c "VACUUM (ANALYZE)"
           done
-          if [ "$SMALLEST_INSTALL" = "1" ]; then
-            docker update --cpus=0.2 stage-time-pg
-            test "$(docker exec stage-time-pg cat /sys/fs/cgroup/cpu.max)" = "20000 100000"
-            docker update --cpus=1 --memory=2g --memory-swap=2g stage-time-admin
-            test "$(docker exec stage-time-admin cat /sys/fs/cgroup/cpu.max)" = "100000 100000"
-            test "$(docker exec stage-time-admin cat /sys/fs/cgroup/memory.max)" = "2147483648"
-          fi
           docker exec stage-time-pg psql -X -At -U "$POSTGRES_USER" -d cms_admin \
             -c "SELECT pg_size_pretty(sum(pg_database_size(datname))) FROM pg_database"
-          echo "admin memory now: $(docker exec stage-time-admin cat /sys/fs/cgroup/memory.current) bytes"
+          # Each check prints what it read before it compares.
+          expect() {
+            got=$(docker exec "$1" cat "/sys/fs/cgroup/$2")
+            echo "$1 $2: $got (expected $3)"
+            test "$got" = "$3"
+          }
+          limits=""
+          if [ "$SMALLEST_INSTALL" = "1" ]; then
+            docker update --cpus=0.2 stage-time-pg >/dev/null
+            expect stage-time-pg cpu.max "20000 100000"
+            limits="--cpus=1 --memory=2g --memory-swap=2g"
+          fi
+          if [ "$CPU_PROFILE" = "1" ]; then
+            mkdir -p stage-time/profiles
+            export BUN_OPTIONS="--cpu-prof-md --cpu-prof-dir=/workspace/stage-time/profiles"
+          fi
+          # shellcheck disable=SC2086 # the limits are separate options
+          scripts/scale-gate/stage-time-admin.sh stage-time-admin $limits
+          unset BUN_OPTIONS
+          if [ "$SMALLEST_INSTALL" = "1" ]; then
+            expect stage-time-admin cpu.max "100000 100000"
+            expect stage-time-admin memory.max "2147483648"
+          fi
+          echo "capped admin: memory.current $(docker exec stage-time-admin cat /sys/fs/cgroup/memory.current) bytes"
 
       # The cold Stage alone first, then its result is uploaded: a runner
       # lost later in the job keeps it.

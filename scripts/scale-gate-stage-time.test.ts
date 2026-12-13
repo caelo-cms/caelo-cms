@@ -231,14 +231,15 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
   it("takes the page count and the caps as inputs; the nightly stays at 3,620 pages", () => {
     const inputs = workflow.on.workflow_dispatch?.inputs ?? {};
     expect(Object.keys(inputs).sort()).toEqual(["cpu_profile", "pages", "smallest_install"]);
-    expect(job?.env?.SCALE_GATE_PAGES).toBe("${{ inputs.pages || '3620' }}");
+    // A workflow expression: `$` and `{{` joined, so this is no template string.
+    expect(job?.env?.SCALE_GATE_PAGES).toBe(["$", "{{ inputs.pages || '3620' }}"].join(""));
     // The nightly path is the budget-held run, unchanged.
     expect(step("Stage four times and hold the time per page")?.if).toBe(
       "env.STAGE_SCENARIOS != '1'",
     );
   });
 
-  it("caps Postgres at db-f1-micro and the admin at 1 vCPU / 2 GiB after seeding and settling", () => {
+  it("caps Postgres at db-f1-micro after seeding and settling, and boots a fresh admin at 1 vCPU / 2 GiB", () => {
     const pg = step("Start Postgres (db-f1-micro sized)")?.run ?? "";
     expect(pg).toContain("--memory=614m");
     expect(pg).toContain("max_connections=100");
@@ -246,7 +247,7 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
     const index = (name: string) => steps.findIndex((s) => s.name === name);
     const seed = index("Seed the fixture");
     const settle = index("Start the admin and let the plugins settle (uncapped)");
-    const cap = index("Vacuum, then cap Postgres and the admin at the smallest install");
+    const cap = index("Vacuum, cap Postgres, start the admin at the smallest install");
     const cold = index("Stage cold at the smallest install's caps");
     const upload = index("Upload the cold Stage");
     const rest = index("Stage after a header menu change and a one-page change, twice");
@@ -254,19 +255,50 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
     expect(seed < settle && settle < cap && cap < cold && cold < upload && upload < rest).toBe(
       true,
     );
+    // The settle's admin: uncapped and never profiled (a profile would hold
+    // every sample of the whole wait).
+    const settleRun = steps[settle]?.run ?? "";
+    expect(settleRun).toContain("scripts/scale-gate/stage-time-admin.sh stage-time-admin\n");
+    expect(settleRun).not.toContain("BUN_OPTIONS");
+    expect(settleRun).toContain("--settle-only");
+    expect(settleRun).toContain("--settle-diagnostics stage-time/settle-diagnostics.json");
+    // The Stages' admin: stopped and started again, capped from its boot,
+    // profiled only when asked, each cap read back and printed.
     const capRun = steps[cap]?.run ?? "";
-    expect(capRun).toContain("docker update --cpus=0.2 stage-time-pg");
-    expect(capRun).toContain('= "20000 100000"');
-    expect(capRun).toContain(
-      "docker update --cpus=1 --memory=2g --memory-swap=2g stage-time-admin",
-    );
-    expect(capRun).toContain('= "2147483648"');
-    expect(steps[settle]?.run).toContain("--settle-only");
-    expect(steps[settle]?.run).toContain("--settle-diagnostics stage-time/settle-diagnostics.json");
+    const order = [
+      "docker stop -t 120 stage-time-admin",
+      "VACUUM (ANALYZE)",
+      "docker update --cpus=0.2 stage-time-pg",
+      'limits="--cpus=1 --memory=2g --memory-swap=2g"',
+      'export BUN_OPTIONS="--cpu-prof-md',
+      "scripts/scale-gate/stage-time-admin.sh stage-time-admin $limits",
+      'expect stage-time-admin memory.max "2147483648"',
+    ].map((needle) => capRun.indexOf(needle));
+    expect(order.every((at) => at >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(capRun).toContain('expect stage-time-pg cpu.max "20000 100000"');
+    expect(capRun).toContain('expect stage-time-admin cpu.max "100000 100000"');
+    expect(capRun).toContain("memory.current");
+    expect(capRun).toContain("oomKilled={{.State.OOMKilled}}");
     expect(steps[cold]?.run).toContain("--sequence cold --append");
     expect(steps[rest]?.run).toContain("--sequence header-menu,one-page,header-menu,one-page");
     expect(steps[upload]?.if).toContain("always()");
     expect(steps[seed]?.run).toContain("--header-menu --article-kb");
+  });
+
+  it("starts the admin under test with what a measured Stage needs", () => {
+    const script = readFileSync(join(import.meta.dir, "scale-gate/stage-time-admin.sh"), "utf8");
+    for (const needle of [
+      "SPDX-License-Identifier: MPL-2.0",
+      'docker run -d --name "$name" --network host "$@" -e BUN_OPTIONS',
+      "oven/bun:1.4.5 bun run build/index.js",
+      "-e CAELO_PROVIDER=self-hosted",
+      "-e CAELO_COLLECTIONS_STAGING_STORE=",
+      "-e CAELO_SCHEDULER_CLOCK=off",
+      'docker logs -f "$name" >> stage-time/admin.log',
+    ]) {
+      expect(script).toContain(needle);
+    }
   });
 
   it("reads the scenarios of --sequence and refuses an unknown one", () => {
