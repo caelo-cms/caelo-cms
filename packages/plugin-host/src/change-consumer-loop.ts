@@ -408,6 +408,11 @@ export async function startChangeConsumers(
           const now = Date.now();
           roundsStarted += 1;
           inRound = true;
+          // #1998 — a round that throws leaves no reports: no pass reads as
+          // having work, so the tick's continuation stops and the loop's
+          // own retry backoff decides when the next round runs (Codex on
+          // #2000: the previous round's `rebuilding` kept it retrying).
+          lastReports = [];
           // #1998 — a round for the tick's passes alone works longer on each
           // pass; one somebody asked for keeps to the ordinary slice.
           const forPasses = !wanted && now < passUntil;

@@ -341,6 +341,31 @@ describe("the draft feed's full pass on a large site (#1998)", () => {
     }
   }, 120_000);
 
+  it("a round that fails as a whole ends the tick's continuation: the loop's backoff decides the retry", async () => {
+    await requestPass();
+    const loop = await startChangeConsumers({ adapter, registry }, { passSliceMs: 0 });
+    const lookup = registry.lookup.bind(registry);
+    try {
+      await loop.drain();
+      expect(loop.passesPending()).toBe(true);
+      // Every drain reads the subscribers' states first: that read fails now.
+      registry.lookup = ((name: string) =>
+        name === "content_feed.draft_states"
+          ? { ok: false, error: { kind: "UnknownOperation", operation: name } }
+          : lookup(name)) as typeof registry.lookup;
+      const t0 = Date.now();
+      const r = await loop.continuePasses(Date.now() + 10_000);
+      expect(Date.now() - t0).toBeLessThan(3_000);
+      expect(r.rounds).toBeLessThanOrEqual(1);
+      expect(loop.passesPending()).toBe(false);
+    } finally {
+      registry.lookup = lookup;
+      await loop.stop();
+    }
+    await drainChangeConsumers({ adapter, registry }, SLUG, { passSliceMs: 60_000 });
+    expect(await pass()).toMatchObject({ passing: false });
+  }, 60_000);
+
   it("the audit's wait and the plugin's health name the pass's progress and when it is expected to end", async () => {
     await requestPass();
     await drainChangeConsumers({ adapter, registry }, SLUG, { passSliceMs: 0 });
