@@ -294,7 +294,13 @@ resumes exactly that stone with its backup and rollback targets, even when
 a newer stone appeared since (`resumeStone`); it stops rather than pick
 another one when that stone no longer qualifies (withdrawn since). Once
 install.json names the stone, the run goes on from there. The upgrader job
-keeps no checkpoint: a new run judges from install.json.
+keeps no checkpoint: a new run judges from install.json. A run that
+continues a request which already installed a stone (the request was made
+from an older release than install.json names, or the converge checkpoint
+of this request names the stone) judges the stop at the stone again, so
+dying between the stone and the end of the request never lets the target
+through unapproved; a new request from the stone's admin installs the
+target.
 
 Self-hosted installs no stone by itself: its target CLI renders the
 target's Compose file, and no number ties that to the stone's. The
