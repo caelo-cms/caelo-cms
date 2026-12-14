@@ -718,6 +718,13 @@ guard). None is open while a shard renders or a file uploads.
 | `stage_pipeline.site_files` | static files, redirects, the security policy |
 | `stage_pipeline.store_verdicts` | the clean check verdicts the shards found |
 
+The meta description check (CLAUDE.md §2, SEO fill-once) is the plan's, by
+reach: a Stage refuses a page it builds without one, and a page it keeps had
+one when a Stage last built it. `deploy.trigger` checks every page at its
+start only for a target without a record; the pipeline's record counts as
+one (`hasPipelineRecord`), so a Stage of the pipeline reads no page's SEO
+row before its plan.
+
 They are transactions under a holder, as the generator's own were
 (`static-generator.build`), not registered operations: each works on state
 the run holds in memory (the module definitions, the record session). The

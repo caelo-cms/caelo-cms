@@ -462,6 +462,29 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     expect(removed.plan.kind === "incremental" && removed.plan.removed).toBe(1);
   }, 240_000);
 
+  it("a page the Stage builds without a meta description is refused by the plan", async () => {
+    // The target has the pipeline's record, so the Stage's start reads no
+    // page's SEO row: the plan checks the pages it builds.
+    const team = site.ids.team as string;
+    const [before] = (await site.sql(
+      (tx) => tx`SELECT meta_description FROM pages_seo WHERE page_id = ${team}::uuid`,
+    )) as { meta_description: string }[];
+    expect(before?.meta_description.length).toBeGreaterThan(0);
+    await site.sql(
+      (tx) => tx`UPDATE pages_seo SET meta_description = '' WHERE page_id = ${team}::uuid`,
+    );
+    await expect(site.stage()).rejects.toThrow(/meta description/i);
+    // With the description back the next Stage builds the page and equals the oracle.
+    const staged = await mutateAndCompare(() =>
+      site.sql(
+        (tx) =>
+          tx`UPDATE pages_seo SET meta_description = ${before?.meta_description ?? ""}
+             WHERE page_id = ${team}::uuid`,
+      ),
+    );
+    expect(staged.plan.kind).toBe("incremental");
+  }, 240_000);
+
   it("a Stage of few pages starts from the served build: kept files are the same files, dropped ones go", async () => {
     // Without sampled pages most pages are kept, so the build starts from
     // the served one (`BuildOutput.startFrom`) instead of keeping file by file.

@@ -168,6 +168,7 @@ import {
   hasBuildRecord,
 } from "../stage/build-record.js";
 import type { RecordedReads } from "../stage/later-changes.js";
+import { hasPipelineRecord } from "../stage/pipeline/record.js";
 import {
   collectPipelineRecord,
   commitPipelineRecord,
@@ -481,10 +482,14 @@ export const startTriggerOp = defineOperation({
     // previews, never served to visitors. #1882 — a Stage of a target with a
     // build record checks the pages it builds, in the generator once it
     // planned (its refusal below): a page it keeps had a description when a
-    // Stage last built it.
+    // Stage last built it. Epic #1872 — the pipeline's record counts as
+    // one: its plan checks by reach too, and without this every Stage of the
+    // pipeline read every page's SEO row here (0.2 s at 50,000 pages).
     if (
       target.env === "production" ||
-      (target.env === "staging" && !(await hasBuildRecord(tx, target.id)))
+      (target.env === "staging" &&
+        !(await hasBuildRecord(tx, target.id)) &&
+        !(await hasPipelineRecord(tx, target.id)))
     ) {
       const missingSeo = describeMissingMetaDescriptions(await pagesMissingMetaDescription(tx));
       if (missingSeo) {
