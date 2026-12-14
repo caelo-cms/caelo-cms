@@ -253,6 +253,16 @@ export function estimateGcpCost(inputs: CostEstimateInputs): {
         "one container per run of a plugin's batch, on the machine it declares: S (1 vCPU / 2 GiB) ~$0.0013, M (2 vCPU / 4 GiB) ~$0.0026, L (4 vCPU / 16 GiB) ~$0.006 per minute; a batch in pieces runs on more tasks for less time, the same cost; nothing without such a plugin; mostly in the free tier",
     },
     {
+      // Epic #1872 — a Stage that renders 1,500 pages or more runs them in
+      // 3 to 5 tasks of the render job; a smaller Stage renders in the
+      // admin and starts none. Every Stage keeps a few small objects in the
+      // pipeline bucket.
+      name: "Large Stages (Cloud Run render job + pipeline bucket)",
+      monthlyUsd: 0,
+      notes:
+        "3-5 containers (1 vCPU / 2 GiB each) per Stage that renders 1,500 pages or more: a first Stage of 50,000 pages ~15 task-minutes (~$0.02), plus ~$0.01 of storage operations; a Stage of fewer pages starts none; the bucket keeps ~2 KB per page between Stages (50,000 pages ~100 MB, ~$0.002/mo) and deletes a Stage's working files when it ends; mostly in the free tier",
+    },
+    {
       name: "Screenshots (Cloud Run capture job)",
       monthlyUsd: 1,
       notes:

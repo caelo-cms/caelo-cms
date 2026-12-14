@@ -56,6 +56,7 @@ import {
   gatewayServiceAccountEmail,
   mcpAuthProxyServiceAccountEmail,
   mcpIapServiceAccountEmail,
+  renderServiceAccountEmail,
   runServiceAccountEmail,
   stagingGatewayServiceAccountEmail,
   upgraderJobName,
@@ -258,6 +259,12 @@ export function upgraderAccessChecks(target: {
       // #1217 — the capture job follows the admin's image the same way.
       need: "run the capture job as its service account after moving it",
       resource: sa(captureServiceAccountEmail(projectId, env)),
+      permissions: ["iam.serviceAccounts.actAs"],
+    },
+    {
+      // Epic #1872 — and the render job.
+      need: "run the render job as its service account after moving it",
+      resource: sa(renderServiceAccountEmail(projectId, env)),
       permissions: ["iam.serviceAccounts.actAs"],
     },
     // #1359, #1360, #1574, epic #1644 — and every reporting job

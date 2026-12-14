@@ -58,6 +58,7 @@ import {
   mcpAuthProxyServiceAccountEmail,
   mcpIapServiceAccountEmail,
   operatorAccessJobResource,
+  renderJobResource,
   runServiceAccountEmail,
   STATIC_BUCKET_METADATA_ROLE,
   schedulerServiceAccountEmail,
@@ -398,6 +399,15 @@ export const AUDIT_RESULTS_BUCKET_ENV_VAR = "CAELO_AUDIT_RESULTS_BUCKET";
 export const CAPTURE_JOB_ENV_VAR = "CAELO_CAPTURE_JOB";
 export const CAPTURE_BUCKET_ENV_VAR = "CAELO_CAPTURE_BUCKET";
 export const MEDIA_BUCKET_ENV_VAR = "CAELO_MEDIA_BUCKET";
+
+/**
+ * Epic #1872 — the admin env vars naming the render job (a Stage's pages
+ * render in its tasks) and the pipeline bucket a run's objects live in
+ * (admin-core stage/pipeline/install-backend.ts). `upgrade` leaves them
+ * untouched when it could not set the job up.
+ */
+export const RENDER_JOB_ENV_VAR = "CAELO_RENDER_JOB";
+export const PIPELINE_BUCKET_ENV_VAR = "CAELO_PIPELINE_BUCKET";
 
 /**
  * #1359, #1360, #1574, epic #1644 — each reporting job's pair of admin env
@@ -1647,6 +1657,11 @@ export function adminEnvContract<V>(inputs: AdminEnvInputs<V>): CloudRunEnvVar<V
     { name: CAPTURE_JOB_ENV_VAR, value: captureJobResource(projectId, inputs.region, env) },
     { name: CAPTURE_BUCKET_ENV_VAR, value: gcpBucketName(projectId, env, "capture") },
     { name: MEDIA_BUCKET_ENV_VAR, value: gcpBucketName(projectId, env, "media") },
+    // Epic #1872 — the job whose tasks render a Stage's pages, and the
+    // bucket the admin and the tasks exchange a run's objects through
+    // (render-job-setup.ts).
+    { name: RENDER_JOB_ENV_VAR, value: renderJobResource(projectId, inputs.region, env) },
+    { name: PIPELINE_BUCKET_ENV_VAR, value: gcpBucketName(projectId, env, "pipeline") },
     // #1359, #1360, #1574, epic #1644 — each reporting job and the only IAP
     // identity whose reports the admin takes for it, in catalog order
     // (reporting-job-catalog.ts).

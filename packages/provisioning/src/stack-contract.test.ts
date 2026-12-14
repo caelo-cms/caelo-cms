@@ -116,6 +116,10 @@ describe("adminEnvContract", () => {
       CAELO_AUDIT_RESULTS_BUCKET: "acme-caelo-production-audit-results",
       CAELO_CAPTURE_BUCKET: "acme-caelo-production-capture",
       CAELO_CAPTURE_JOB: "projects/acme/locations/europe-west1/jobs/caelo-production-capture",
+      // Epic #1872 — the job a large Stage renders in, and the bucket its
+      // run objects live in.
+      CAELO_RENDER_JOB: "projects/acme/locations/europe-west1/jobs/caelo-production-render",
+      CAELO_PIPELINE_BUCKET: "acme-caelo-production-pipeline",
       // #1359 — the job a Stage's audit runs in, and whose reports the admin takes.
       CAELO_AUDIT_RUNNER_JOB:
         "projects/acme/locations/europe-west1/jobs/caelo-production-audit-run",
@@ -197,6 +201,10 @@ describe("adminEnvContract", () => {
       CAELO_AUDIT_RESULTS_BUCKET: "acme-caelo-production-audit-results",
       CAELO_CAPTURE_BUCKET: "acme-caelo-production-capture",
       CAELO_CAPTURE_JOB: "projects/acme/locations/europe-west1/jobs/caelo-production-capture",
+      // Epic #1872 — the job a large Stage renders in, and the bucket its
+      // run objects live in.
+      CAELO_RENDER_JOB: "projects/acme/locations/europe-west1/jobs/caelo-production-render",
+      CAELO_PIPELINE_BUCKET: "acme-caelo-production-pipeline",
       // #1359 — the job a Stage's audit runs in, and whose reports the admin takes.
       CAELO_AUDIT_RUNNER_JOB:
         "projects/acme/locations/europe-west1/jobs/caelo-production-audit-run",

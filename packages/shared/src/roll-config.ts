@@ -102,6 +102,12 @@ export const ROLL_CONFIG_STEPS: readonly RollConfigStep[] = [
     // The numbers stayed (adminPool 37, schemaWork 13, small 4, idle 2).
     loosensBudget: false,
   },
+  {
+    version: 5,
+    kind: "config",
+    why: "epic #1872: the env contract of infrastructure contract 34 (the render job and the pipeline bucket on the admin), and the render job among the jobs a roll moves onto the admin's image",
+    loosensBudget: false,
+  },
 ];
 
 /**
@@ -110,7 +116,7 @@ export const ROLL_CONFIG_STEPS: readonly RollConfigStep[] = [
  * scripts/release-checks.ts); a test pins it to the last step and to the
  * roll golden.
  */
-export const ROLL_CONFIG_VERSION = 4;
+export const ROLL_CONFIG_VERSION = 5;
 
 /**
  * The roll configuration of the stable releases signed before the manifest

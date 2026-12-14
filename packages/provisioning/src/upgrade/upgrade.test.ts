@@ -219,7 +219,7 @@ function fakeInstall(events: string[], overrides: [RegExp, Answer][] = []) {
     [new RegExp(`describe ${GCP_PROXY} .*--format=json`), ok(GCP_PROXY_JSON)],
     [/describe (\S+) .*status\.url/, (l) => ok(`https://${l.split(" ")[3]}-xyz.a.run.app\n`)],
     [
-      /^run jobs describe caelo-production-(audit|audit-run|import|capture) .*containers\[0\]\.image/,
+      /^run jobs describe caelo-production-(audit|audit-run|import|capture|render) .*containers\[0\]\.image/,
       ok(`${OLD_ADMIN_IMAGE}\n`),
     ],
     [/^sql instances list/, ok(`${SQL}\n`)],
@@ -359,7 +359,7 @@ const CONVERGE_WRITE =
   /add-iam-policy-binding|remove-iam-policy-binding|set-iam-policy|service-accounts create|secrets create|secrets versions add|services enable|roles create|roles update|roles undelete|firewall-rules delete|users assign-roles/;
 /** Calls that move a service or run migrations — app-roll-only. */
 const APP_ROLL_WRITE =
-  /^run services update |^run services update-traffic|jobs execute caelo-migrate|^run jobs update caelo-production-(audit|audit-run|import|capture) /;
+  /^run services update |^run services update-traffic|jobs execute caelo-migrate|^run jobs update caelo-production-(audit|audit-run|import|capture|render) /;
 /** Any gcloud call that changes something. */
 const ANY_WRITE =
   /\b(create|update|update-traffic|delete|add-iam-policy-binding|remove-iam-policy-binding|set-iam-policy|execute|enable|add|restore)\b/;
@@ -814,6 +814,47 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
     ).toBe(false);
   });
 
+  it("sets up the render job on the CURRENT admin image before the roll, then moves it with the admin (#1872)", async () => {
+    const events: string[] = [];
+    const { deps, lines } = upgradeDeps(events);
+    expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+    const deploy = indexOf(events, /^gcloud run jobs deploy caelo-production-render /);
+    const adminRoll = indexOf(events, new RegExp(`^gcloud run services update ${ADMIN} `));
+    const move = indexOf(events, /^gcloud run jobs update caelo-production-render /);
+    const deep = indexOf(events, /^health deep/);
+    expect(events[deploy]).toContain(`--image=${OLD_ADMIN_IMAGE}`);
+    expect(deploy < adminRoll && adminRoll < move && move < deep).toBe(true);
+    expect(events[move]).toContain(`--image=${IMAGES.admin.imageRef}`);
+    expect(events[adminRoll]).toContain(
+      "CAELO_RENDER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-render",
+    );
+    expect(events[adminRoll]).toContain("CAELO_PIPELINE_BUCKET=acme-caelo-production-pipeline");
+    expect(lines).toContain("done: Render job ready (large Stages render in its tasks)");
+    // The bucket's grants come before the job that uses them.
+    const grant = indexOf(
+      events,
+      /^gcloud storage buckets add-iam-policy-binding gs:\/\/acme-caelo-production-pipeline .*caelo-production-render@/,
+    );
+    expect(grant).toBeGreaterThan(-1);
+    expect(grant).toBeLessThan(deploy);
+  });
+
+  it("a failed render-job setup leaves the converge incomplete and the admin's render env untouched", async () => {
+    const events: string[] = [];
+    const { deps, recorded, lines } = upgradeDeps(events, {
+      overrides: [[/^run jobs deploy caelo-production-render/, fail("PERMISSION_DENIED")]],
+    });
+    expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+    expect(recorded.contract).toEqual([]);
+    expect(lines.some((l) => l.includes("Render job not set up"))).toBe(true);
+    expect(
+      events.some((e) => /services update caelo-production-admin.*CAELO_RENDER_JOB=/.test(e)),
+    ).toBe(false);
+    expect(
+      events.some((e) => /services update caelo-production-admin.*CAELO_PIPELINE_BUCKET=/.test(e)),
+    ).toBe(false);
+  });
+
   it("#1140 — sets up the scheduler tick before operator access keeps its account on IAP, and tells the admin whom to trust", async () => {
     const events: string[] = [];
     const { deps, lines } = upgradeDeps(events);
@@ -1022,6 +1063,11 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       .slice(deep)
       .filter((e) => e.startsWith("gcloud run jobs update caelo-production-capture "));
     expect(captureBack).toEqual([expect.stringContaining(`--image=${OLD_ADMIN_IMAGE}`)]);
+    // ... and the render job (#1872).
+    const renderBack = events
+      .slice(deep)
+      .filter((e) => e.startsWith("gcloud run jobs update caelo-production-render "));
+    expect(renderBack).toEqual([expect.stringContaining(`--image=${OLD_ADMIN_IMAGE}`)]);
     expect(recorded.digests).toEqual([]);
     expect(recorded.contract).toEqual([]);
     const restore = `gcloud sql backups restore ${BACKUP_ID} --restore-instance=${SQL} --project=acme`;
@@ -2701,12 +2747,16 @@ describe("rollStoneKeepingConfiguration pre-flights (#1993 review)", () => {
  *     budget labels, no secret files), on both Google Cloud providers and
  *     three database tiers, so every var and setting a roll would add
  *     shows;
- *   - converged on the current release: the live state is the first
- *     install's roll applied to its services (labels, pool env, secrets),
- *     with what an operator or an older contract left — the admin's memory
- *     raised above the floor and its maximum instances raised outside
- *     Caelo, the visitor gateway still mounting a retired secret file — so
- *     the logic that only runs on live values shows too;
+ *   - converged on a roll configuration: the live state is the first
+ *     install's roll of that configuration applied to its services
+ *     (labels, pool env, secrets), with what an operator or an older
+ *     contract left — the admin's memory raised above the floor and its
+ *     maximum instances raised outside Caelo, the visitor gateway still
+ *     mounting a retired secret file — so the logic that only runs on live
+ *     values shows too. One install per configuration whose env contract
+ *     grew: its recorded live state is frozen, so the install converged on
+ *     an older configuration shows what a roll adds to it, and the one
+ *     converged on the current configuration that nothing is left to add;
  *   - the converge route: the converge's hooks (upgrade/converge.ts
  *     `afterMigrations`) feed adjustingEnv the remote-MCP identity env
  *     (resolveRemoteMcpIdentity) and the database's DNS host, here for an
@@ -2748,7 +2798,11 @@ describe("the roll golden (#1993)", () => {
     "gcp-firebase on db-custom-1-3840": { install: INSTALL, overrides: tier("db-custom-1-3840") },
     "gcp-firebase on db-custom-2-7680": { install: INSTALL, overrides: tier("db-custom-2-7680") },
     "gcp on db-f1-micro": { install: { ...INSTALL, provider: "gcp" } },
-    "gcp-firebase on db-f1-micro, converged on the current release": {
+    "gcp-firebase on db-f1-micro, converged on roll configuration 4": {
+      install: INSTALL,
+      overrides: convergedInstall,
+    },
+    "gcp-firebase on db-f1-micro, converged on roll configuration 5": {
       install: INSTALL,
       overrides: convergedInstall,
     },
@@ -2901,7 +2955,7 @@ describe("the roll golden (#1993)", () => {
   it("the converged install rolls what only live values decide", async () => {
     const golden = JSON.parse(readFileSync(GOLDEN, "utf8")) as Golden;
     const converged = golden.installs[
-      "gcp-firebase on db-f1-micro, converged on the current release"
+      "gcp-firebase on db-f1-micro, converged on roll configuration 5"
     ] as Record<string, readonly string[]>;
     const admin = (converged.admin ?? []).join(" ");
     // Never lowers the memory the operator raised; no contract var to add.
@@ -2909,6 +2963,16 @@ describe("the roll golden (#1993)", () => {
     expect(admin).not.toContain("--update-env-vars=");
     // The retired secret file goes with its volume (#954).
     expect((converged.gateway ?? []).join(" ")).toContain("--remove-volume=operator-oauth-client");
+    // An install converged on configuration 4 gets exactly what
+    // configuration 5 added to the admin's env (epic #1872), and still
+    // keeps the operator's memory.
+    const older = golden.installs[
+      "gcp-firebase on db-f1-micro, converged on roll configuration 4"
+    ] as Record<string, readonly string[]>;
+    expect((older.admin ?? []).filter((a) => a.startsWith("--update-env-vars="))).toEqual([
+      "--update-env-vars=CAELO_RENDER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-render,CAELO_PIPELINE_BUCKET=acme-caelo-production-pipeline",
+    ]);
+    expect((older.admin ?? []).join(" ")).not.toContain("--memory=");
     const route = golden.installs[
       "gcp-firebase on db-f1-micro, converge route, services on the private IP"
     ] as Record<string, readonly string[]>;
