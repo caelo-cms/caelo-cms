@@ -133,6 +133,21 @@ export function readAheadOf(shards: number): number {
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
+/** Lets one task wait until another has moved on. */
+class Turn {
+  #waiting: (() => void)[] = [];
+  /** Resolves at the next {@link pass}. */
+  next(): Promise<void> {
+    return new Promise((resolve) => this.#waiting.push(resolve));
+  }
+  /** Wake everything that waits. */
+  pass(): void {
+    const waiting = this.#waiting;
+    this.#waiting = [];
+    for (const wake of waiting) wake();
+  }
+}
+
 function parseJson(bytes: Uint8Array, what: string): unknown {
   try {
     return JSON.parse(Buffer.from(bytes).toString("utf8"));
@@ -418,35 +433,64 @@ export async function runPipelineBuild(
       intakeMs += Date.now() - at;
     };
 
-    while (takenIn < chunks.length) {
-      if (abort.signal.aborted) throw new PipelineRunError("the build was stopped");
-      while (written < chunks.length && written - takenIn < window) {
+    // The stream and the intake overlap: one waits on the database, the
+    // other on the shards and the output, and neither holds the other up
+    // beyond the read-ahead window.
+    const moved = new Turn();
+    const stream = async (): Promise<void> => {
+      for (; written < chunks.length; written += 1) {
+        while (written - takenIn >= window) {
+          if (abort.signal.aborted) return;
+          await moved.next();
+        }
+        if (abort.signal.aborted) return;
         await writeInput(written);
-        written += 1;
       }
-      const index = await watch.next();
-      if (index !== null) {
-        await takeIn(index);
-        takenIn += 1;
-        continue;
-      }
-      // No result yet. A shard that ended without its chunks has failed them.
-      const done = ended as readonly ShardEnd[] | null;
-      if (done !== null) {
-        const late = await watch.next();
-        if (late !== null) {
-          await takeIn(late);
+    };
+    const intake = async (): Promise<void> => {
+      while (takenIn < chunks.length) {
+        if (abort.signal.aborted) throw new PipelineRunError("the build was stopped");
+        const index = await watch.next();
+        if (index !== null) {
+          await takeIn(index);
           takenIn += 1;
+          moved.pass();
           continue;
         }
-        const failed = done.find((s) => !s.ok);
-        throw new PipelineRunError(
-          failed?.message ??
-            `the shards ended with ${chunks.length - takenIn} of ${chunks.length} chunks not rendered`,
-        );
+        // No result yet. A shard that ended without its chunks has failed them.
+        const done = ended as readonly ShardEnd[] | null;
+        if (done !== null) {
+          const late = await watch.next();
+          if (late !== null) {
+            await takeIn(late);
+            takenIn += 1;
+            moved.pass();
+            continue;
+          }
+          const failed = done.find((s) => !s.ok);
+          throw new PipelineRunError(
+            failed?.message ??
+              `the shards ended with ${chunks.length - takenIn} of ${chunks.length} chunks not rendered`,
+          );
+        }
+        await sleep(run.onChunk ? 20 : RESULT_POLL_MS);
       }
-      await sleep(run.onChunk ? 20 : RESULT_POLL_MS);
-    }
+    };
+    // The first failure of either ends both.
+    const both = await Promise.allSettled([
+      stream().catch((e: unknown) => {
+        abort.abort();
+        moved.pass();
+        throw e;
+      }),
+      intake().catch((e: unknown) => {
+        abort.abort();
+        moved.pass();
+        throw e;
+      }),
+    ]);
+    const failedPart = both.find((r) => r.status === "rejected");
+    if (failedPart?.status === "rejected") throw failedPart.reason;
     const ends = await run.ended;
     const failed = ends.find((s) => !s.ok);
     if (failed) throw new PipelineRunError(failed.message ?? `shard ${failed.shard} failed`);

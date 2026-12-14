@@ -122,7 +122,7 @@ Written once, before the shards start. `RunManifest`:
 | `inputWaitMs` | integer | how long a shard waits for a chunk input that is not there yet before it fails that chunk |
 
 `SegmentRef`: `{ name, url, sha256, bytes }`. `name` is one of `site`,
-`pages`, `media`, `verdicts`. `sha256` is the hex digest of the object; the
+`targets`, `pages`, `media`, `verdicts`. `sha256` is the hex digest of the object; the
 shard verifies it and fails before its first chunk when it differs. That
 pins the rendered pages to the exact tables the coordinator shipped.
 
@@ -152,12 +152,13 @@ a Stage whose segment did not change names the object the last Stage wrote.
 | Segment | Format | Holds |
 |---|---|---|
 | `site` | one JSON object, `SiteSegment` | the target and the run's start, SEO settings, site language and home page, the active theme and its resolved fonts, templates, layouts and layout modules, every module's definition at its version, lists, list types and page types, the dates of the site's rows, media settings, the names of plugin list sources of installed plugins that are not active, the live record's head, the render settings |
-| `pages` | JSON lines, one `PageFaceRow` per live main-line page (drafts too) | **the valid-targets table**: id, path, status, title, short title, parent, page type, properties, terms, dates, summary, share image, canonical override, noindex, and what is live of the page. Link targets, page queries, breadcrumbs and `{{page.updated_at}}` all read it |
+| `targets` | JSON lines, one row per live main-line page (drafts too): `[id, path, published, title]` | **the valid-targets table**: what a link needs of a page. About 80 bytes a page |
+| `pages` | JSON lines in the same page order; the first line names the page types and terms the rows refer to by number | what a page list, a breadcrumb and `{{page.updated_at}}` read of a page: short title, parent, page type, properties, terms, dates, summary, share image, canonical override, noindex, and what is live of it. A row carries no id: it belongs to the target at its place |
 | `media` | JSON lines, one `MediaRow` per live asset | id, slug, alt, size, visibility, date, and its variants with their stored digests |
 | `verdicts` | binary | the clean check verdicts of earlier builds: stored runs back to back, each `u32 LE count` then `count` × 32-byte keys, sorted |
 
 **Link targets are behind one lookup** (`LinkTargets`, section 10). The
-default implementation is this run-wide table. A lookup that is handed the
+default implementation is the run-wide `targets` table. A lookup that is handed the
 targets of one batch satisfies the same interface, so where targets come from
 can change without touching the renderer.
 

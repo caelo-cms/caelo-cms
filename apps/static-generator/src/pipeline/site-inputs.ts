@@ -195,11 +195,12 @@ export async function readMediaTable(tx: TransactionRunner): Promise<MediaRow[]>
   let after = "00000000-0000-0000-0000-000000000000";
   for (;;) {
     const assets = (await tx.execute(sql`
-      SELECT id::text AS id, slug, alt, width, height, original_name, source_kind, source_detail,
-             usage_count, visibility
-      FROM media_assets
-      WHERE deleted_at IS NULL AND id > ${after}::uuid
-      ORDER BY id
+      SELECT ma.id::text AS id, ma.slug, ma.alt, ma.width, ma.height, ma.original_name,
+             ma.source_kind, ma.source_detail, ma.usage_count, ma.visibility
+      FROM media_assets ma
+      WHERE ma.deleted_at IS NULL AND ma.id > ${after}::uuid
+      -- By the column, not by the text the select list names "id" (#1995).
+      ORDER BY ma.id
       LIMIT ${MEDIA_PAGE}
     `)) as unknown as {
       id: string;
@@ -216,11 +217,11 @@ export async function readMediaTable(tx: TransactionRunner): Promise<MediaRow[]>
     if (assets.length === 0) break;
     const last = assets[assets.length - 1] as { id: string };
     const variants = (await tx.execute(sql`
-      SELECT asset_id::text AS asset_id, variant, format, width, storage_key, size_bytes,
-             content_sha256, gzip_sha256, gzip_size, digest_profile
-      FROM media_variants
-      WHERE asset_id > ${after}::uuid AND asset_id <= ${last.id}::uuid
-      ORDER BY asset_id, variant
+      SELECT mv.asset_id::text AS asset_id, mv.variant, mv.format, mv.width, mv.storage_key,
+             mv.size_bytes, mv.content_sha256, mv.gzip_sha256, mv.gzip_size, mv.digest_profile
+      FROM media_variants mv
+      WHERE mv.asset_id > ${after}::uuid AND mv.asset_id <= ${last.id}::uuid
+      ORDER BY mv.asset_id, mv.variant
     `)) as unknown as {
       asset_id: string;
       variant: string;

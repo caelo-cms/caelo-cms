@@ -28,7 +28,7 @@ export const CHUNK_PAGES = 200;
 export const INPUT_POLL_MS = 250;
 
 /** The bundle's segments. */
-export const SEGMENT_NAMES = ["site", "pages", "media", "verdicts"] as const;
+export const SEGMENT_NAMES = ["site", "targets", "pages", "media", "verdicts"] as const;
 export type SegmentName = (typeof SEGMENT_NAMES)[number];
 
 const sha256Hex = z.string().regex(/^[0-9a-f]{64}$/);
