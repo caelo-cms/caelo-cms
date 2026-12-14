@@ -87,9 +87,13 @@ CREATE TABLE IF NOT EXISTS stage_pipeline_pages (
   clock        boolean NOT NULL DEFAULT false,
   -- The page sets its render scanned (few pages have any).
   page_sets    jsonb NULL CHECK (page_sets IS NULL OR jsonb_typeof(page_sets) = 'array'),
-  -- The hash of its own file (page 1), and the digest of all its files.
+  -- The hash of its own file (page 1), the digest of all its files (paths
+  -- and bytes) and the digest of their paths alone: a page whose paths
+  -- moved is "moved" in the Publish live review, one whose bytes did is
+  -- "changed".
   output_hash  text COLLATE "C" NULL,
   files_digest text COLLATE "C" NULL,
+  paths_digest text COLLATE "C" NULL,
   -- The digest of its read keys: a page that reads the same keys again
   -- writes no key row.
   keys_digest  text COLLATE "C" NULL,

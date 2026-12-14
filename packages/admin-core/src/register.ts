@@ -880,6 +880,7 @@ import {
   rebuildReadKeyRowsOp,
 } from "./stage/build-record.js";
 import { laterChangesReachOp } from "./stage/later-changes.js";
+import { rebuildPipelineRecordOp } from "./stage/pipeline/record-commit.js";
 
 export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(importFontOp);
@@ -1715,6 +1716,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(drainAllStageChangesOp);
   registry.register(discardStageRunRecordOp);
   registry.register(rebuildReadKeyRowsOp);
+  registry.register(rebuildPipelineRecordOp);
   registry.register(noteRunPluginReadsOp);
   registry.register(listBranchEditedModulesOp);
   registry.register(countBranchChangesOp);

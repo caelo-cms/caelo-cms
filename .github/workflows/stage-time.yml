@@ -54,6 +54,14 @@ on:
         description: "With the scenarios: the Stages after the cold one, comma-separated (update, header-menu, one-page)."
         type: string
         default: "update,header-menu,one-page"
+      pipeline:
+        description: "With the scenarios and plugins none: build the Stages on the Stage pipeline (epic #1872, CAELO_STAGE_PIPELINE=1), each shard in a container of its own at 1 vCPU / 2 GiB without a network."
+        type: boolean
+        default: false
+      shards:
+        description: "With pipeline: how many shards render (1 to 5)."
+        type: string
+        default: "3"
 
 permissions:
   contents: read
@@ -66,7 +74,7 @@ concurrency:
 
 jobs:
   stage-time:
-    name: ${{ (inputs.smallest_install || (inputs.pages || '3620') != '3620') && format('Stage scenarios ({0} pages{1}, plugins {2})', inputs.pages || '3620', inputs.smallest_install && ', smallest install' || '', inputs.plugins || 'all') || 'Full Stage time per page (3,620 pages)' }}
+    name: ${{ (inputs.smallest_install || (inputs.pages || '3620') != '3620') && format('Stage scenarios ({0} pages{1}, plugins {2}{3})', inputs.pages || '3620', inputs.smallest_install && ', smallest install' || '', inputs.plugins || 'all', inputs.pipeline && format(', pipeline with {0} shards', inputs.shards || '3') || '') || 'Full Stage time per page (3,620 pages)' }}
     # On a pull request only with the label; the nightly and manual runs always.
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'stage-time')
     runs-on: ubuntu-latest
@@ -103,6 +111,9 @@ jobs:
       CPU_PROFILE: ${{ inputs.cpu_profile && '1' || '' }}
       STAGE_PLUGINS: ${{ inputs.plugins || 'all' }}
       STAGE_SEQUENCE: ${{ inputs.sequence || 'update,header-menu,one-page' }}
+      # Epic #1872 — "1": the Stages build on the pipeline; its shards.
+      STAGE_PIPELINE: ${{ inputs.pipeline && '1' || '' }}
+      STAGE_SHARDS: ${{ inputs.shards || '3' }}
       ORIGIN: http://localhost:4391
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -263,6 +274,17 @@ jobs:
           if [ "$CPU_PROFILE" = "1" ]; then
             mkdir -p stage-time/profiles
             export BUN_OPTIONS="--cpu-prof-md --cpu-prof-dir=/workspace/stage-time/profiles"
+          fi
+          # Epic #1872 — the pipeline: the admin starts each shard through
+          # scripts/scale-gate/docker-shard.ts, which runs it in a container
+          # of its own (1 vCPU, 2 GiB, no network) over the Docker socket. As
+          # the admin's children the shards would share its one vCPU.
+          if [ "$STAGE_PIPELINE" = "1" ]; then
+            case "$STAGE_SHARDS" in [1-5]) ;; *) echo "::error::shards must be 1 to 5"; exit 1 ;; esac
+            export CAELO_STAGE_PIPELINE=1 CAELO_PIPELINE_SHARDS="$STAGE_SHARDS"
+            export CAELO_SHARD_CLI=/workspace/scripts/scale-gate/docker-shard.ts
+            export CAELO_BENCH_HOST_WORKSPACE="$PWD"
+            limits="$limits -e CAELO_STAGE_PIPELINE -e CAELO_PIPELINE_SHARDS -e CAELO_SHARD_CLI -e CAELO_BENCH_HOST_WORKSPACE -v /var/run/docker.sock:/var/run/docker.sock"
           fi
           # shellcheck disable=SC2086 # the limits are separate options
           scripts/scale-gate/stage-time-admin.sh stage-time-admin $limits

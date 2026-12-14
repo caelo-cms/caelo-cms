@@ -292,6 +292,10 @@ is harmless; the coordinator takes the first result it sees.
 
 Resources: one vCPU and 2 GiB. A shard holds the bundle, one chunk input and
 the chunk it renders (in pieces of 8 MB of HTML), whatever the site's size.
+It forces a full collection when its heap is twice what the last one left
+plus 192 MB, not after every chunk: a collection walks the live heap, which
+holds the bundle and so grows with the site (the generator's collection per
+chunk was 17 % of a cold Stage at 50,000 pages).
 
 ## 10. Interfaces
 
@@ -344,10 +348,12 @@ shard and poll, for that shard's next result.
 
 Self-hosted has both in this repo: a directory store with `file://` URLs and
 a launcher that spawns the shard CLI (as many shards as the machine has
-cores, at most 5). A cloud install supplies a bucket store with signed URLs
-and a launcher that starts one execution of its render job with `N` tasks and
-the manifest URL as its only override; it books the execution in the job
-capacity ledger (class `immediate`).
+cores, at most 5). A Google Cloud install supplies a bucket store whose URLs
+name the bucket's own scheme (`gs://`), read and written by the render job's
+own identity with no signature per object, and a launcher that starts one
+execution of its render job with `N` tasks and the manifest URL as its only
+override; it books the execution in the job capacity ledger (class
+`immediate`). A shard's writes there are create-only.
 
 ### Link targets (`packages/shared`)
 
@@ -434,61 +440,127 @@ without a meta description before it renders anything.
 
 ## 11. The coordinator's database steps
 
-Every step is a named operation (`stage_pipeline.*`,
-`packages/admin-core/src/ops/stage-pipeline.ts`), each one transaction:
+Every step is one short transaction of the admin, named by its holder (the
+name its statements carry in `pg_stat_statements`' accounting and the pool's
+guard). None is open while a shard renders or a file uploads.
 
-| Operation | Reads / writes |
+| Holder | Reads / writes |
 |---|---|
+| `stage_pipeline.gate` | whether a plugin is active (`stage-build.ts`) |
 | `stage_pipeline.read_site` | the bundle's inputs: settings, theme, templates, layouts, modules, lists, every page's face, the media table, the verdicts, the live record |
-| `stage_pipeline.plan` | the record's state and page rows, the changed keys, the readers of changed keys; opens generation `gen + 1` |
+| `stage_pipeline.open` | locks the target's state row and names the run that writes the next generation |
+| `stage_pipeline.discard`, `stage_pipeline.collect` | what an unfinished run left, and what a commit superseded, a few chunks of the run's log at a time |
+| `stage_pipeline.plan` | every page's narrow row, the key groups, the changed keys, the readers of changed keys, the pages without a meta description |
 | `stage_pipeline.read_chunk` | one chunk's pages, their placements with values and the instances they nest |
-| `stage_pipeline.ingest_chunk` | **the statement group**: the chunk's page rows, the reader keys that changed, its findings, its page changes |
-| `stage_pipeline.commit` | moves the target's generation; clears the changed keys the plan read |
-| `stage_pipeline.rebuild` | empties the record: the next Stage builds every page |
+| `stage_pipeline.ingest_chunk` | **the statement group**: the chunk's page rows, the read keys that changed, its findings, its page changes, its line of the run's log |
+| `stage_pipeline.reference_check` | the reference findings that stand, written to the run as its link check |
+| `stage_pipeline.site_files` | static files, redirects, the security policy |
+| `stage_pipeline.store_verdicts` | the clean check verdicts the shards found |
+
+They are transactions under a holder, as the generator's own were
+(`static-generator.build`), not registered operations: each works on state
+the run holds in memory (the module definitions, the record session). The
+commit is part of `deploy.finish_trigger` (`commitPipelineRecord`), and the
+one registered operation is the rebuild, `stage_pipeline.rebuild`.
 
 ## 12. The record (lean bookkeeping)
 
 Postgres keeps what an incremental Stage must look up; everything else about
-a page lives in its pack index.
+a page lives in its pack index (migration 1210,
+`packages/admin-core/src/stage/pipeline/record.ts`).
 
 | Table | Row | Holds |
 |---|---|---|
-| `stage_pipeline_state` | per target | the committed generation, the run that built it, the site key and facts, the generation a running Stage writes |
-| `stage_pipeline_pages` | per page and generation span | face digest, link digest, built, clock, whether it has page sets, its output hash and files digest, the pack that holds its index (run and chunk), the key group it names |
-| `stage_pipeline_key_groups`, `stage_pipeline_group_keys` | per set of keys many pages share | the keys, once |
-| `stage_pipeline_keys` | per page and key outside its group | the readers of a changed key |
-| `stage_pipeline_findings` | per finding | only pages that have one |
-| `stage_run_pages` | per run and changed page | the Publish live review's page changes; unchanged pages are counted on the run, not stored |
+| `stage_pipeline_state` | per target | the committed generation, the run that built it, the site key and facts, the run that writes the next generation |
+| `stage_pipeline_pages` | per page and generation span | face digest, link digest, built, clock, its page sets (few pages have any), the hash of its own file, the digests of its files, of their paths and of its read keys, the run and chunk of the kept pack index that holds its entries, the key group it names |
+| `stage_pipeline_key_groups`, `stage_pipeline_group_keys` | per set of keys many pages share | the keys, once (the shape of migration 1197) |
+| `stage_pipeline_keys` | per page and key outside its group, and generation span | the readers of a changed key |
+| `stage_pipeline_findings` | per finding and generation span | only pages that have one |
+| `stage_pipeline_run_chunks` | per run and chunk | the pages the chunk wrote: the run's log |
+| `stage_run_pages` | per run and changed page | the page changes (added, changed, moved, removed); pages rendered to the files the record held are counted on the run (`deploy_runs.build_plan.same`), not stored |
+
+Beside them, in the store, and never read by a shard:
+
+| Object | Holds | Lives |
+|---|---|---|
+| `packs/<run>/<chunk>.json` | the coordinator's validated copy of a pack index: each page's entries, read keys in full, references, findings | while a page row names it |
+| `faces/<run>.json` | what page sets read of every page when the run's Stage was built: the next plan's "before" for a page whose face changed | while that Stage is the record |
+
+**What is stored of a page's read keys.** All of them but its own `page:`
+key, whose only reader is the page itself. The keys many pages share (the
+chrome's modules, the menu's link targets) are a group, stored once and named
+by each page's row; the groups are chosen by the build record's own
+`planKeyRows`. A page that reads the same keys again (its `keys_digest`)
+writes no key row and reads none.
 
 **Generations.** A row is valid from `gen_from` until `gen_to` (null: still
 valid). The record a reader sees is the rows valid at the target's committed
 generation. A Stage writes generation `gen + 1`: a page it renders gets a new
 row and its old row is closed; a page it keeps is not touched. Commit is one
-update of the state row. A run that fails leaves rows no reader sees; the
-next Stage removes them before it writes. So a failed Stage never costs a
-build of every page, and nothing is copied.
+update of the state row, in the transaction that records the Stage. A run
+that fails leaves rows no reader sees; the next Stage removes them, by the
+failed run's log, before it writes. So a failed Stage never costs a build of
+every page, and nothing is copied.
 
 Rows a commit supersedes (`gen_to` at or below the committed generation) are
-collected after it, a slice of pages per statement, off the Stage's path; a
-Stage that finds some left (the collection was cut short) collects them
-before it writes.
+collected after it, by the committed run's log, a few chunks per transaction,
+off the Stage's path; a Stage that finds some left (the collection was cut
+short) collects them before it writes. The kept objects no row names any
+more go with them.
 
-**Derived state** (CLAUDE.md §2): the record is rebuilt from source by a
-build of every page (`stage_pipeline.rebuild`, "Build everything again");
-maintained == rebuilt is what the oracle tests compare (an incremental
-Stage's record and files against a build of every page from the same state);
-no backfill: without a record the first Stage builds every page.
+**The plan** is the build record's planner (`build-record/plan.ts`,
+`docs/dev/build-record.md`): the same faces, changed keys, page sets and
+clock pages decide which pages a change reaches. The pipeline changes where
+the record is kept, not what reaches what. A Stage builds every page when the
+record's run is not the build staging serves (the generator built in between,
+or a Stage was rolled back).
+
+**The link check** is read from the findings: the references consumer's
+findings that stand for every built page, rendered now or kept, are the run's
+`deploy_runs.reference_check` (what the quality audit reports and Publish
+live refuses), one issue per problem and target with the pages that show it.
+No walk over stored values runs before the build. A target whose link face
+moves (its path, its status) re-renders the pages that link to it, by their
+`target:` read keys, so a kept page's findings are never stale.
+
+**Derived state** (CLAUDE.md §2): rebuilt from source by a build of every
+page (`stage_pipeline.rebuild` empties the record; "Build everything again"
+does it for one Stage); maintained == rebuilt is
+`pipeline-stage.integration.test.ts`, which compares the record after a
+series of incremental Stages with the one a build of every page writes; no
+backfill: without a record the first Stage builds every page.
+
+**Not yet:**
+
+- The sample check: the generator's Stage renders a few kept pages again and
+  compares them with the record (`build-record/sample.ts`). The pipeline does
+  not yet.
+- Content reuse and the chrome splice: a change every page shows (the header
+  menu) and the first Stage after an update render every page from a full
+  content read.
+- The read keys of a page's own content instances are stored as rows (about
+  40 a page on the measurement's fixture). They follow from the site's
+  structure and could be resolved at plan time instead.
+- The quality audit keeps its per-page facts by the generator's record
+  (`stage_page_records`); after a pipeline Stage it reads every page.
 
 ## 13. Parity and tests
 
 - **Byte-for-byte parity:** `pipeline-parity.integration.test.ts` builds the
-  same site with the old generator and with the pipeline, plugins off, and
-  compares every file.
-- **Incremental oracle:** the oracle catalogue of `docs/dev/build-record.md`
-  runs against the pipeline with its own record.
-- **No database in a shard:** the shard CLI's test starts it with database
-  URLs in its environment and expects exit 2; the shard's module graph is
-  checked to import no database adapter.
+  same site with the generator and with the pipeline (one shard in process,
+  two as child processes without a database variable) and compares every
+  file and the build's report.
+- **Stages against the oracle:** `pipeline-stage.integration.test.ts` runs
+  real Stages through `deploy.trigger` on the pipeline and compares each with
+  the generator's build of every page from the same state: the first Stage, a
+  Stage without a change, one page's content, a title, the shared menu, a
+  link to an unpublished page, a new and a deleted page, a build that fails,
+  the rebuild.
+- **No database in a shard:** the shard CLI refuses to start with a database
+  URL in its environment (`shard-cli.test.ts`); the passes' one transaction
+  handle in a shard throws on use; the child launcher strips every database
+  and secret variable.
+- **Formats:** `formats.test.ts`, `bundle.test.ts`, `store.test.ts`.
 
 ## 14. Measurements
 

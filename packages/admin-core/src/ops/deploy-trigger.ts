@@ -167,6 +167,17 @@ import {
   buildRecordSummarySchema,
   hasBuildRecord,
 } from "../stage/build-record.js";
+import {
+  collectPipelineRecord,
+  commitPipelineRecord,
+  pipelineRecordSummarySchema,
+} from "../stage/pipeline/record-commit.js";
+import {
+  pipelineKeptStore,
+  runStagePipeline,
+  type StagePipelineOutcome,
+  stageBuildsOnPipeline,
+} from "../stage/pipeline/stage-build.js";
 import { stagePhasesOfThisBuild } from "../stage/stage-phases-of-build.js";
 import { deployRunStartedAt, stampFirstPublished } from "./content/first-published.js";
 import { buildReferenceGate } from "./content/link-integrity.js";
@@ -730,6 +741,12 @@ export const finishTriggerOp = defineOperation({
        * every other build.
        */
       record: buildRecordSummarySchema.nullable().default(null),
+      /**
+       * Epic #1872 — a Stage the pipeline built: the generation of its own
+       * record the build wrote, committed with the Stage
+       * (docs/dev/stage-pipeline.md). Null for every other build.
+       */
+      pipelineRecord: pipelineRecordSummarySchema.nullable().default(null),
       pluginReads: z
         .record(
           z.string(),
@@ -880,6 +897,11 @@ export const finishTriggerOp = defineOperation({
           summary: input.record,
           pluginReads: input.pluginReads,
         });
+      }
+      // Epic #1872 — the pipeline's record: the generation the build wrote
+      // is the record from this commit on.
+      if (input.pipelineRecord !== null) {
+        await commitPipelineRecord(tx, input.runId, input.pipelineRecord);
       }
     }
     if (input.env === "production") {
@@ -1189,6 +1211,11 @@ async function runTrigger(
     /** #1926 — a Stage's link check, after its drain (null: the start's, an Owner's production build). */
     let stageLinks: { readonly warnings: string[]; readonly notice: LinkNotice | null } | null =
       null;
+    /**
+     * Epic #1872 — this Stage builds on the pipeline (no plugin is active):
+     * its link check is made while it renders, not before it.
+     */
+    let onPipeline = false;
     if (plan.target.env === "staging") {
       const slot = await acquireLeaseStep<{
         acquired: boolean;
@@ -1212,6 +1239,9 @@ async function runTrigger(
       // up to now goes into the Stage's changed keys before the build plans.
       ({ force: recordForce, mark: keysThrough } = await drainForStage(steps, sys, plan.target.id));
       timer.lap("record-drain");
+      onPipeline = await stageBuildsOnPipeline(adapter, sys, plan.target);
+    }
+    if (plan.target.env === "staging" && !onPipeline) {
       // #1926 — the links of the main line the build renders, from the
       // records of the pages a change reached; Publish live refuses what the
       // run records under its policy.
@@ -1299,7 +1329,22 @@ async function runTrigger(
     // #1878 — a Stage plans from its build record and writes it anew.
     let pluginReads = new PluginRenderReads();
     const builder = publisher;
-    const generate = (force: string | null) =>
+    const generate = (force: string | null): Promise<StagePipelineOutcome> =>
+      onPipeline
+        ? runStagePipeline(registry, adapter, ctx, {
+            runId,
+            target,
+            repoRoot,
+            publishAt: plan.publishAt,
+            syncCurrent: mirrorsIntoCurrent(builder, target),
+            retainBuilds: retainedBuildsFor(builder),
+            mediaDelivery: mediaDeliveryFor(builder),
+            ...(upload ? { upload } : {}),
+            signal: stop,
+            record: { targetId: plan.target.id, force, keysThrough },
+          })
+        : generateWithSubprocess(force);
+    const generateWithSubprocess = (force: string | null) =>
       runGenerator(registry, adapter, ctx, {
         cliPath: resolveGeneratorCli(),
         runId,
@@ -1440,6 +1485,10 @@ async function runTrigger(
       );
     }
     const built = subprocess.result;
+    // Epic #1872 — the pipeline checked the links while it rendered: its
+    // warnings are the Stage's, and its run holds the check for the audit.
+    if (onPipeline) stageLinks = { warnings: [...(subprocess.linkWarnings ?? [])], notice: null };
+    const pipelineRecord = subprocess.pipelineRecord ?? null;
     // #1240 — the build is the truth about its own files: Publish live
     // refuses what it rendered, and a link the check missed is a Caelo bug.
     // #1604 — a Stage's build reports the content it could not render
@@ -1597,9 +1646,28 @@ async function runTrigger(
       redirectLiveFingerprint: redirectFingerprint,
       searchFeed: built.searchFeed,
       record: built.record,
+      pipelineRecord,
       pluginReads: pluginReads.toJSON(),
     });
     if (!finished.ok) return await fail(describeError(finished.error));
+    // Epic #1872 — what the committed generation superseded is collected
+    // now, off the Stage's path; a collection cut short is finished by the
+    // next Stage before it writes.
+    if (pipelineRecord !== null) {
+      await collectPipelineRecord(
+        {
+          inTx: (holder, fn) => adapter.withAdminTransaction(sys, fn, { holder }),
+          store: pipelineKeptStore(repoRoot, target),
+        },
+        runId,
+        pipelineRecord,
+      ).catch((e: unknown) => {
+        console.error("[deploy] the pipeline's superseded record rows were not all collected", {
+          runId,
+          error: e instanceof Error ? e.message : String(e),
+        });
+      });
+    }
     const heldBack = (finished.value as { redirectsHeldBack: string | null }).redirectsHeldBack;
     if (heldBack !== null) {
       redirectNote ??= `The Staged redirect changes stay Staged: ${heldBack}; the next Publish live plans them again.`;
@@ -1657,7 +1725,7 @@ async function runTrigger(
       renderReport,
       pluginProblems: plan.pluginProblems,
       ...(redirectNote !== null ? { redirectsNote: redirectNote } : {}),
-      buildPlan: built.record?.plan ?? null,
+      buildPlan: built.record?.plan ?? pipelineRecord?.plan ?? null,
     });
   } catch (e) {
     // A throw past the steps above is a bug; the run still ends failed and

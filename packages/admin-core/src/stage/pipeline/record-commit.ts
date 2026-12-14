@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Epic #1872 (the Stage pipeline) — a pipeline Stage's record becomes the
+ * record: the commit, in the transaction that records the Stage, and the
+ * collection of what it superseded, after it.
+ *
+ * The build wrote generation `gen` chunk by chunk and nothing read it
+ * (record.ts). {@link commitPipelineRecord} moves the target to it with
+ * one update, together with the run's plan and the changed keys the plan
+ * read: either the Stage is recorded with its record, or neither is.
+ * {@link collectPipelineRecord} then removes the rows and kept objects the
+ * commit superseded; a collection that is cut short is finished by the
+ * next Stage before it writes.
+ */
+
+import { defineOperation, type TransactionRunner } from "@caelo-cms/query-api";
+import { err, ok } from "@caelo-cms/shared";
+import { sql } from "drizzle-orm";
+import { z } from "zod";
+import { lockLeaseRow } from "../../deploy/deploy-lease.js";
+import { clearPlannedKeys } from "../build-record.js";
+import type { PipelineRecordSummary } from "./coordinator.js";
+import { collectSuperseded, commitRecord, dropRecord } from "./record.js";
+import type { PipelineStore } from "./store.js";
+
+/** A {@link PipelineRecordSummary} as `deploy.finish_trigger` takes it. */
+export const pipelineRecordSummarySchema: z.ZodType<PipelineRecordSummary> = z
+  .object({
+    targetId: z.string().uuid(),
+    gen: z.number().int().min(1),
+    plan: z.union([
+      z.object({ kind: z.literal("full"), cause: z.string() }).strict(),
+      z
+        .object({
+          kind: z.literal("incremental"),
+          rendered: z.number().int().nonnegative(),
+          sampled: z.number().int().nonnegative(),
+          kept: z.number().int().nonnegative(),
+          removed: z.number().int().nonnegative(),
+          reasons: z.record(z.string(), z.number()),
+        })
+        .strict(),
+    ]),
+    baseRunId: z.string().uuid().nullable(),
+    siteKey: z.object({ key: z.string(), parts: z.record(z.string(), z.string()) }).strict(),
+    facts: z
+      .object({
+        keyFacts: z.record(z.string(), z.string()),
+        siteFiles: z.record(z.string(), z.string()),
+      })
+      .strict(),
+    throughSeq: z.string().regex(/^\d+$/).nullable(),
+    same: z.number().int().nonnegative(),
+    retire: z.array(z.string().max(300)),
+  })
+  .strict();
+
+/**
+ * Commit the generation run `runId` wrote as the record of its target.
+ * Runs in the transaction that marks the Stage succeeded.
+ */
+export async function commitPipelineRecord(
+  tx: TransactionRunner,
+  runId: string,
+  record: PipelineRecordSummary,
+): Promise<void> {
+  await commitRecord(tx, {
+    targetId: record.targetId,
+    runId,
+    gen: record.gen,
+    siteKey: record.siteKey,
+    facts: record.facts,
+  });
+  // The run keeps how it was planned (why every page, or how many), with
+  // the pages it rendered to the files the record already held.
+  await tx.execute(sql`
+    UPDATE deploy_runs
+    SET build_plan = ${JSON.stringify({ ...record.plan, same: record.same })}::text::jsonb
+    WHERE id = ${runId}::uuid
+  `);
+  if (record.throughSeq !== null) await clearPlannedKeys(tx, record.targetId, record.throughSeq);
+}
+
+/**
+ * Collect what the committed generation superseded: the closed rows, by
+ * the run's chunk log, and the kept objects no row names any more.
+ */
+export async function collectPipelineRecord(
+  deps: {
+    readonly inTx: <T>(holder: string, fn: (tx: TransactionRunner) => Promise<T>) => Promise<T>;
+    readonly store: PipelineStore;
+  },
+  runId: string,
+  record: PipelineRecordSummary,
+): Promise<void> {
+  while (
+    await deps.inTx("stage_pipeline.collect", (tx) =>
+      collectSuperseded(tx, record.targetId, runId, record.gen),
+    )
+  ) {
+    // A few chunks of the log per transaction.
+  }
+  for (let at = 0; at < record.retire.length; at += 200) {
+    await deps.store.delete(record.retire.slice(at, at + 200));
+  }
+}
+
+/**
+ * `stage_pipeline.rebuild` — the rebuild-from-source of the pipeline's
+ * record (CLAUDE.md §2): it empties what the committed Stage was built
+ * under, so the next Stage builds every page and writes the whole record
+ * anew, in a new generation ("Build everything again" does the same for
+ * one Stage; maintained == rebuilt is `pipeline-stage.integration.test.ts`).
+ *
+ * A Stage writes the record while it holds the staging publication lease,
+ * so the rebuild locks the lease's row for its transaction: a Stage that
+ * starts meanwhile waits for it, and while a Stage holds the lease the
+ * rebuild is refused (as `stage_build.rebuild_read_keys`).
+ */
+export const rebuildPipelineRecordOp = defineOperation({
+  name: "stage_pipeline.rebuild",
+  // Why human-only: maintenance of the Stage's derived state; nobody decides it.
+  actorScope: ["system"],
+  // Why site-wide: a rebuild of derived state; the next Stage reads every page by purpose.
+  readScope: "site",
+  database: "cms_admin",
+  input: z.object({ targetId: z.string().uuid() }).strict(),
+  output: z.object({}),
+  handler: async (_ctx, input, tx) => {
+    const lock = await lockLeaseRow(tx, "staging-publication", { skipLocked: false });
+    if (!lock.locked) {
+      return err({
+        kind: "HandlerError",
+        operation: "stage_pipeline.rebuild",
+        message: `A Stage holds the staging publication${lock.heldBy ? ` (run ${lock.heldBy.runId})` : ""} and writes the record itself. Run the rebuild again once it has ended.`,
+        refusal: true,
+      });
+    }
+    await dropRecord(tx, input.targetId);
+    return ok({});
+  },
+});

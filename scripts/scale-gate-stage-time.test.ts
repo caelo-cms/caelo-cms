@@ -287,11 +287,20 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
     expect(Object.keys(inputs).sort()).toEqual([
       "cpu_profile",
       "pages",
+      "pipeline",
       "plugins",
       "sequence",
+      "shards",
       "smallest_install",
     ]);
     expect(job?.env?.STAGE_PLUGINS).toBe(["$", "{{ inputs.plugins || 'all' }}"].join(""));
+    // Epic #1872 — the pipeline is switched on by hand; the nightly and a
+    // run without the input build on the generator.
+    expect(job?.env?.STAGE_PIPELINE).toBe(["$", "{{ inputs.pipeline && '1' || '' }}"].join(""));
+    const capped = step("Vacuum, cap Postgres, start the admin at the smallest install")?.run ?? "";
+    expect(capped).toContain('if [ "$STAGE_PIPELINE" = "1" ]; then');
+    expect(capped).toContain("CAELO_SHARD_CLI=/workspace/scripts/scale-gate/docker-shard.ts");
+    expect(capped).toContain("-v /var/run/docker.sock:/var/run/docker.sock");
     // A workflow expression: `$` and `{{` joined, so this is no template string.
     expect(job?.env?.SCALE_GATE_PAGES).toBe(["$", "{{ inputs.pages || '3620' }}"].join(""));
     // The nightly path is the budget-held run, unchanged.

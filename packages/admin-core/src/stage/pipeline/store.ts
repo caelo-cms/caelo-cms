@@ -113,6 +113,8 @@ export class DirectoryStore implements PipelineStore {
  * - `packs/<run>/<chunk>.json`: the coordinator's own copy of a pack index
  *   it validated, kept for as long as a page row names it (a Stage that
  *   keeps the page reads its entries there).
+ * - `faces/<run>.json`: what page sets read of every page when the run's
+ *   Stage was built, kept while that Stage is the record.
  */
 export const pipelineKeys = {
   /** Everything of one run that ends with it. */
@@ -129,6 +131,8 @@ export const pipelineKeys = {
   /** The kept pack indexes of one run. */
   keptPrefix: (runId: string): string => `packs/${runId}`,
   keptIndex: (runId: string, chunk: number): string => `packs/${runId}/${chunk}.json`,
+  /** What page sets read of every page as the run's Stage saw it (the next plan's "before"). */
+  faces: (runId: string): string => `faces/${runId}.json`,
 } as const;
 
 /**
@@ -157,5 +161,6 @@ export function keyClass(key: string): "run-in" | "run-out" | "kept" {
   )
     return "run-out";
   if (/^packs\/[0-9a-f-]{36}\/\d+\.json$/.test(key)) return "kept";
+  if (/^faces\/[0-9a-f-]{36}\.json$/.test(key)) return "kept";
   throw new Error(`pipeline store: "${key}" is no key of the Stage pipeline`);
 }

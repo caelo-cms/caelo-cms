@@ -14,9 +14,9 @@
  */
 
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { availableParallelism } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join, resolve } from "node:path";
 import { runShard } from "@caelo-cms/static-generator";
 
 /** How one shard ended. */
@@ -95,12 +95,31 @@ export const MAX_LOCAL_SHARDS = 5;
 /** Pages below which one shard renders: a second one would start for nothing. */
 export const SINGLE_SHARD_PAGES = 1500;
 
-/** The shard's command line, from this package's place in the workspace. */
+/**
+ * The shard's command line. It lies beside the generator's
+ * (`resolveGeneratorCli`, generator-subprocess.ts): an explicit
+ * `CAELO_SHARD_CLI`, else next to `CAELO_GENERATOR_CLI` where an image
+ * names that, else `apps/static-generator/src/pipeline/shard-cli.ts` found
+ * by walking up from the working directory (the admin runs from
+ * `apps/admin/`), else relative to this package (tests).
+ */
 export function resolveShardCli(): string {
   const override = process.env.CAELO_SHARD_CLI;
   if (override) return override;
-  const here = dirname(fileURLToPath(import.meta.url));
-  return join(here, "../../../../../apps/static-generator/src/pipeline/shard-cli.ts");
+  const generator = process.env.CAELO_GENERATOR_CLI;
+  if (generator) return join(dirname(generator), "pipeline", "shard-cli.ts");
+  let dir = process.cwd();
+  for (let i = 0; i < 8; i += 1) {
+    const candidate = resolve(dir, "apps/static-generator/src/pipeline/shard-cli.ts");
+    if (existsSync(candidate)) return candidate;
+    const parent = resolve(dir, "..");
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return resolve(
+    import.meta.dirname,
+    "../../../../../apps/static-generator/src/pipeline/shard-cli.ts",
+  );
 }
 
 /** A child's environment: the parent's without anything that names a database. */
