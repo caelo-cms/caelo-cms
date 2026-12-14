@@ -893,5 +893,48 @@ backfill: without a record the first Stage builds every page.
 
 ## 14. Measurements
 
-Filled in at each milestone (7,240 and 50,000 pages, Postgres at 0.2 vCPU and
-614 MB, each process at 1 vCPU).
+All on GitHub's standard runners with the smallest install's caps: Postgres
+at 0.2 vCPU and 614 MB, the admin at 1 vCPU and 2 GiB, each shard in a
+container of its own at 1 vCPU and 2 GiB without a network, no plugin
+active, the stage-time fixture (`--history searchviu --header-menu
+--article-kb 14`: pages of about 66 KB). The Stages go through
+`deploy.trigger`. Runners of one label differ by a third in CPU, so only
+two Stages of one job compare: `stage-time.yml` with `paired` runs the
+generator's pass and then the pipeline's on one runner and one database.
+
+**Paired, 7,240 pages, 3 shards** (run 49302676481, AMD EPYC 9V74, the head
+with content reuse):
+
+| Stage | generator | pipeline | Postgres CPU s | admin CPU s | shard CPU s |
+|---|---|---|---|---|---|
+| cold | 131.8 s | 30.2 s | 17.2 → 5.4 | 62.1 → 11.6 | 36.0 |
+| update (a module every page shows) | 97.6 s | 22.1 s | 11.9 → 1.9 | 54.1 → 8.3 | 38.8 |
+| header menu | 95.0 s | 21.3 s | 11.3 → 1.8 | 52.7 → 7.7 | 37.7 |
+| one page | 7.4 s | 7.5 s | 1.0 → 0.7 | 3.7 → 2.8 | 2.6 |
+
+In the update and header-menu Stages every page was rendered from kept
+content. Shard peak RSS 552 to 582 MB.
+
+**Not paired, 50,000 pages, 3 shards** (run 49283906290, before content
+reuse and before the entries object and the staged changes by generation;
+the generator's cold Stage took 864 s and 1,373 s on two other runners):
+
+| Stage | pipeline | Postgres CPU s | admin CPU s | shard CPU s | shard peak RSS |
+|---|---|---|---|---|---|
+| cold | 221.2 s | 36.7 | 66.6 | 300.5 | 707 MB |
+| update | 234.3 s | 39.1 | 71.9 | 243.7 | 752 MB |
+| header menu | 226.7 s | 37.7 | 65.5 | 228.1 | 727 MB |
+| one page | 33.8 s | 2.5 | 17.3 | 14.6 | 267 MB |
+
+What bounded them: the content read in Postgres for the three full Stages
+(37 to 39 s of CPU at a fifth of a core), which content reuse removes for
+update and header menu; for the one-page Stage the parts that grow with the
+site (the site files 13.0 s, the staged changes 5.5 s of the commit's 6.2 s,
+the kept pages' entries 3.4 s).
+
+**The content read alone** (locally, 7,240 pages): 215 MB of content, about
+30 KB a page. Its cost in Postgres follows the bytes of values turned into
+text; the placements statement and the nested-instances statement share it.
+
+**A shard's collections** with the heap-growth rule: 0.3 to 0.4 s per Stage
+at 7,240 pages and about 2 s at 50,000, of 228 to 300 s of shard CPU.
