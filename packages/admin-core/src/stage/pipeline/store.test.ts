@@ -22,6 +22,7 @@ describe("the pipeline's keys", () => {
       result: pipelineKeys.result(RUN, 12),
       summary: pipelineKeys.summary(RUN, 3),
       keptIndex: pipelineKeys.keptIndex(RUN, 12),
+      faces: pipelineKeys.faces(RUN),
     };
     const classes = Object.fromEntries(
       Object.entries(made).flatMap(([name, key]) => (key === null ? [] : [[name, keyClass(key)]])),
@@ -35,6 +36,7 @@ describe("the pipeline's keys", () => {
       result: "run-out",
       summary: "run-out",
       keptIndex: "kept",
+      faces: "kept",
     });
     // What ends with a run sits under its prefix; what outlives it does not.
     for (const [name, key] of Object.entries(made)) {

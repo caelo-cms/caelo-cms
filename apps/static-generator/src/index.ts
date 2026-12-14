@@ -22,20 +22,39 @@ export {
 // assembled from every built page's entries, and how a Stage plans.
 export type { PageEntries } from "./build-record/entries.js";
 export {
+  faceDigest,
+  linkDigestOf,
+  type PageFace,
+  setFaceOf,
+  stableJson,
+} from "./build-record/faces.js";
+export {
   applyKeyRows,
   dropKeyRowsOf,
   holdsKeyRows,
   holdsKeys,
+  type KeyGroup,
+  type KeyRowsPlan,
   type KeySource,
   type KeyState,
+  keyGroupHash,
   keyStatesOf,
+  planKeyRows,
   prepareKeyRows,
   readerPairsOf,
   readersOf,
   rebuildKeyRows,
   wipeKeyRows,
 } from "./build-record/key-rows.js";
-export type { PlanReason, StagePlan } from "./build-record/plan.js";
+export {
+  type PlanBase,
+  type PlanNow,
+  type PlanReason,
+  planStage,
+  type RecordedPage,
+  type RecordReader,
+  type StagePlan,
+} from "./build-record/plan.js";
 export {
   loadChanges,
   loadRunPluginReads,
@@ -44,7 +63,7 @@ export {
   stageConsumerName,
 } from "./build-record/record-io.js";
 export { SiteFiles } from "./build-record/site-files.js";
-export { RENDER_EPOCH } from "./build-record/site-key.js";
+export { RENDER_EPOCH, siteKeyOf } from "./build-record/site-key.js";
 export { BuildRefusal } from "./build-refusal.js";
 // #1875 D2 — the check verdicts a build leaves, stored after its transaction.
 export {
@@ -160,6 +179,13 @@ export {
   shardSummarySchema,
 } from "./pipeline/formats.js";
 export { packFileBytes } from "./pipeline/pack.js";
+export {
+  type FaceDigests,
+  facesOf,
+  PIPELINE_RECORD,
+  pipelineSiteKey,
+  planNowOf,
+} from "./pipeline/plan.js";
 export { assertServableSite, chunkPagesOf, chunksOf } from "./pipeline/preflight.js";
 export { fileHash } from "./pipeline/render-chunk.js";
 export { runShard, type ShardChunkEvent, ShardSetupError } from "./pipeline/shard.js";

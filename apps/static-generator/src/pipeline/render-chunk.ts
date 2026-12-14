@@ -89,6 +89,13 @@ import { prepareSeoPass, type SeoBundleRow } from "../seo-pass.js";
 import type { ChunkInput, ChunkPage } from "./formats.js";
 import { instancesOf, NO_DATABASE, type SiteContext } from "./site-context.js";
 
+/**
+ * Heap a shard may fill beyond twice its live heap before it collects
+ * (`ChunkRenderer`): a chunk's composing allocates about ten times its
+ * HTML in short-lived strings, so this is a few pieces of work.
+ */
+const GC_SLACK_BYTES = 192 * 1024 * 1024;
+
 /** One file a chunk's render wrote. */
 export interface RenderedFile {
   readonly relPath: string;
@@ -211,6 +218,8 @@ export class ChunkRenderer {
   readonly #chunkHtmlChars: number;
   /** Every published page's path, for the follow-up collision check. */
   #publishedPaths: string[] | null = null;
+  /** The heap in use after the last full collection; null before the first. */
+  #liveAfterGc: number | null = null;
 
   constructor(ctx: SiteContext, env: Readonly<Record<string, string | undefined>> = process.env) {
     this.#ctx = ctx;
@@ -225,6 +234,26 @@ export class ChunkRenderer {
       // #1600 — a Stage ships a reference nothing answers and reports it.
       unresolved: "report",
     });
+  }
+
+  /**
+   * A full collection when the heap has grown enough since the last one.
+   *
+   * The generator collects after every chunk (#1271): what a chunk held is
+   * garbage then, and the engine grows its heap with the allocation rate.
+   * But a full collection walks the live heap, and a shard's live heap
+   * holds the run's bundle, which grows with the site: at 50,000 pages a
+   * collection per chunk was 17 % of the build (146 s). So a shard
+   * collects when its heap is twice what the last collection left plus
+   * {@link GC_SLACK_BYTES}: the work stays a fixed share of what was
+   * allocated, whatever the site's size, and the heap stays within a
+   * small multiple of what is live.
+   */
+  #collectWhenDue(): void {
+    const used = process.memoryUsage().heapUsed;
+    if (this.#liveAfterGc !== null && used < this.#liveAfterGc * 2 + GC_SLACK_BYTES) return;
+    Bun.gc(true);
+    this.#liveAfterGc = process.memoryUsage().heapUsed;
   }
 
   /** The run's render context. */
@@ -634,8 +663,7 @@ export class ChunkRenderer {
           pageReads.delete(p.pageId);
           pageLinks.delete(p.pageId);
         }
-        // #1271 — a full collection after each piece keeps the resident heap flat.
-        await timer.measure(parts, "gc", () => Bun.gc(true));
+        await timer.measure(parts, "gc", () => this.#collectWhenDue());
       };
 
       let piece = newPiece();

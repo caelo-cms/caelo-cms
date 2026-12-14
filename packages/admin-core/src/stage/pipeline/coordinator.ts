@@ -5,22 +5,30 @@
  * the admin, as the only process that talks to the database
  * (`docs/dev/stage-pipeline.md`).
  *
- * It reads the site once into the run's bundle, plans the pages into
- * chunks, starts the shards with the run's manifest, streams the content a
- * chunk at a time, takes each chunk's pack in as its result appears (the
- * files to the build's output, the page entries to the site assembly), and
- * writes the site files once every chunk is in. Every database step is one
- * short transaction; none is open while a shard renders.
+ * It reads the site once into the run's bundle, plans which pages the
+ * changes since the last Stage reach, cuts those into chunks, starts the
+ * shards with the run's manifest, streams the content a chunk at a time,
+ * takes each chunk's pack in as its result appears (the files to the
+ * build's output, one statement group to the record, the page entries to
+ * the site assembly), takes the entries of the pages it keeps from their
+ * kept pack indexes, and writes the site files once every page is in.
+ * Every database step is one short transaction; none is open while a shard
+ * renders.
  *
  * The stream and the intake overlap: the coordinator writes chunk inputs a
  * few ahead of the results it has taken in ({@link readAheadOf}), so the
  * shards never wait for content and the admin never holds more than that
  * window of chunks.
+ *
+ * The record's new generation is written chunk by chunk and stays unseen
+ * until the caller commits it with the Stage (`commitPipelineRecord`,
+ * record-commit.ts): a build that fails changes nothing a reader sees.
  */
 
+import { createHash } from "node:crypto";
 import type { BuildPluginServices } from "@caelo-cms/plugin-host";
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import { PhaseTimer, type PhaseTiming } from "@caelo-cms/shared";
+import { PhaseTimer, type PhaseTiming, type StoredSetFace } from "@caelo-cms/shared";
 import {
   type AssembledSite,
   assertServableSite,
@@ -33,24 +41,61 @@ import {
   chunksOf,
   type DeployTarget,
   encodeBundle,
+  type FaceDigests,
+  facesOf,
+  fileHash,
+  loadChanges,
   type MediaDelivery,
+  MissingMetaDescriptionRefusal,
   type PackIndex,
+  type PackPage,
+  type PageEntries,
   type PageRow,
   PIPELINE_FORMAT,
   packFileBytes,
   packIndexSchema,
+  pagesMissingMetaDescription,
+  pipelineSiteKey,
+  planNowOf,
+  planStage,
   type RunManifest,
   readChunkInput,
   readSiteInputs,
   type ShardSummary,
   SiteAssembly,
   type SiteInputs,
+  type StagePlan,
+  setFaceOf,
   sha256Hex,
   shardSummarySchema,
   siteContextOf,
   storeVerdictsAfterBuild,
 } from "@caelo-cms/static-generator";
+import { newestStagedBuild } from "../../deploy/release-runs.js";
+import type { RecordedReferenceCheck } from "../../ops/content/link-integrity.js";
 import type { ShardEnd, ShardLauncher } from "./launcher.js";
+import {
+  closeGonePages,
+  collectSuperseded,
+  discardRun,
+  type IngestPage,
+  ingestChunk,
+  loadKeyGroups,
+  loadRecordedPages,
+  openGeneration,
+  pagesWithFindings,
+  type RecordedRow,
+  type RecordFacts,
+  type RecordSession,
+  recordReader,
+  storedKeys,
+} from "./record.js";
+import {
+  linkWarningsOf,
+  recordedCheckOf,
+  recordReferenceCheck,
+  standingReferences,
+} from "./references.js";
 import { type PipelineStore, pipelineKeys } from "./store.js";
 
 /** A store with the launcher whose shards reach it. */
@@ -63,7 +108,7 @@ export interface PipelineBackend {
 export interface PipelineDeps {
   /** One short admin transaction under `holder` (the step's name). */
   readonly inTx: <T>(holder: string, fn: (tx: TransactionRunner) => Promise<T>) => Promise<T>;
-  /** The install's store and launcher. The store also keeps the pack indexes. */
+  /** The install's store and launcher. The store also keeps what outlives a run. */
   readonly backend: PipelineBackend;
   /**
    * A local directory and child launcher, for a run the install's launcher
@@ -90,6 +135,45 @@ export interface PipelineArgs {
   readonly signal?: AbortSignal;
   readonly onProgress?: (progress: { pagesDone: number; pagesTotal: number }) => void;
   readonly onServing?: () => void;
+  /**
+   * A Stage with a record: plan from the record and the changes since,
+   * build only what they reach, keep every other page's files, and write
+   * the record's next generation. Absent: build every page, no record.
+   */
+  readonly record?: {
+    readonly targetId: string;
+    /** "Build everything again", with the reason a person or the AI gave. */
+    readonly force: string | null;
+    /** Plan from changed keys up to this number, the Stage's own drain. */
+    readonly keysThrough: string | null;
+  };
+}
+
+/** How a pipeline Stage was planned, and the record generation it wrote (not yet committed). */
+export interface PipelineRecordSummary {
+  readonly targetId: string;
+  /** The generation the run wrote; `commitPipelineRecord` makes it the record. */
+  readonly gen: number;
+  readonly plan:
+    | { readonly kind: "full"; readonly cause: string }
+    | {
+        readonly kind: "incremental";
+        readonly rendered: number;
+        readonly sampled: number;
+        readonly kept: number;
+        readonly removed: number;
+        readonly reasons: Readonly<Record<string, number>>;
+      };
+  /** The run whose files the kept pages come from; null: none kept. */
+  readonly baseRunId: string | null;
+  readonly siteKey: { readonly key: string; readonly parts: Readonly<Record<string, string>> };
+  readonly facts: RecordFacts;
+  /** The highest changed-key mark the plan read: the commit clears the keys up to it. */
+  readonly throughSeq: string | null;
+  /** Rendered pages whose files are the ones the record held (not stored as page changes). */
+  readonly same: number;
+  /** Kept objects of earlier runs nothing names once this generation is committed. */
+  readonly retire: readonly string[];
 }
 
 /** What a finished pipeline build reports. */
@@ -106,6 +190,14 @@ export interface PipelineDone extends AssembledSite {
   readonly shardPeakRssMb: number;
   /** CPU the shards used, in milliseconds. */
   readonly shardCpuMs: number;
+  /** The record's next generation, to commit with the Stage; null without a record. */
+  readonly record: PipelineRecordSummary | null;
+  /**
+   * The Stage's link check over every built page (recorded on the run as
+   * `deploy_runs.reference_check`) and its warnings; null without a record.
+   */
+  readonly referenceCheck: RecordedReferenceCheck | null;
+  readonly linkWarnings: readonly string[];
 }
 
 /** A shard failed a chunk, ended without one, or the run was stopped. */
@@ -125,6 +217,9 @@ const INPUT_WAIT_MS = 10 * 60_000;
 
 /** How often the coordinator asks a store without chunk events for results. */
 const RESULT_POLL_MS = 400;
+
+/** Pages whose rows one statement group writes outside a rendered chunk. */
+const UNBUILT_ROWS = 2000;
 
 /** Chunk inputs written ahead of the results taken in: two per shard, and two. */
 export function readAheadOf(shards: number): number {
@@ -155,6 +250,9 @@ function parseJson(bytes: Uint8Array, what: string): unknown {
     throw new PipelineRunError(`${what} is not JSON`);
   }
 }
+
+const digestOf = (value: string): string =>
+  createHash("sha256").update(value).digest("base64url").slice(0, 32);
 
 /**
  * The results a run's shards have written, as they appear: by the
@@ -205,11 +303,184 @@ class ResultWatch {
   }
 }
 
+/** The record could not be planned from; the Stage builds every page instead. */
+class RecordUnreadable extends Error {
+  override readonly name = "RecordUnreadable";
+}
+
+/** What a planned run holds of the record. */
+interface PlannedRecord {
+  readonly session: RecordSession;
+  readonly plan: StagePlan;
+  readonly faces: ReadonlyMap<string, FaceDigests>;
+  readonly siteKey: { readonly key: string; readonly parts: Readonly<Record<string, string>> };
+  readonly throughSeq: string | null;
+  /** The run the kept pages' files come from; null: none kept. */
+  readonly baseRunId: string | null;
+  readonly baseSiteFiles: Readonly<Record<string, string>>;
+}
+
+/**
+ * Plan a Stage against the pipeline's record: open the next generation,
+ * remove what an unfinished run left, and ask the planner which pages the
+ * changes reach.
+ */
+async function planRun(
+  deps: PipelineDeps,
+  args: PipelineArgs & { readonly record: NonNullable<PipelineArgs["record"]> },
+  inputs: SiteInputs,
+): Promise<PlannedRecord> {
+  const { runId } = args;
+  const { targetId } = args.record;
+  const opened = await deps.inTx("stage_pipeline.open", (tx) =>
+    openGeneration(tx, targetId, runId),
+  );
+  const { state } = opened;
+  if (opened.leftover !== null) {
+    const leftover = opened.leftover;
+    while (
+      await deps.inTx("stage_pipeline.discard", (tx) =>
+        discardRun(tx, targetId, leftover, state.gen),
+      )
+    ) {
+      // The log is discarded a few chunks per transaction.
+    }
+    await deps.backend.store.deletePrefix(pipelineKeys.keptPrefix(leftover));
+    await deps.backend.store.delete([pipelineKeys.faces(leftover)]);
+  }
+  if (opened.uncollected !== null) {
+    const uncollected = opened.uncollected;
+    while (
+      await deps.inTx("stage_pipeline.collect", (tx) =>
+        collectSuperseded(tx, targetId, uncollected, state.gen),
+      )
+    ) {
+      // As above.
+    }
+  }
+
+  const ctx = siteContextOf(inputs);
+  const faces = facesOf(inputs);
+  const siteKey = pipelineSiteKey(inputs, ctx);
+  const now = planNowOf(inputs, faces, siteKey);
+  const base =
+    state.gen === 0 || state.runId === null || state.siteKey === null
+      ? null
+      : {
+          runId: state.runId,
+          siteKey: state.siteKey,
+          siteKeyParts: state.siteKeyParts,
+          pluginReads: {},
+          keyFacts: state.facts.keyFacts,
+          siteFiles: state.facts.siteFiles,
+        };
+  // The set faces the committed Stage kept: read once, when a face changed.
+  let keptFaces: Map<string, StoredSetFace> | null = null;
+  const setFaces = async (pageIds: readonly string[]): Promise<Map<string, StoredSetFace>> => {
+    if (keptFaces === null) {
+      const bytes =
+        base === null ? null : await deps.backend.store.get(pipelineKeys.faces(base.runId));
+      if (bytes === null) throw new RecordUnreadable("the faces its last Stage saw are gone");
+      keptFaces = new Map(
+        Object.entries(parseJson(bytes, "the record's faces") as Record<string, StoredSetFace>),
+      );
+    }
+    const out = new Map<string, StoredSetFace>();
+    for (const id of pageIds) {
+      const face = keptFaces.get(id);
+      if (face !== undefined) out.set(id, face);
+    }
+    return out;
+  };
+
+  return deps.inTx("stage_pipeline.plan", async (tx) => {
+    const recorded = await loadRecordedPages(tx, targetId);
+    const groups = await loadKeyGroups(tx, targetId);
+    const withFindings = await pagesWithFindings(tx, targetId);
+    const changes = await loadChanges(tx, targetId, args.record.keysThrough);
+    const built = new Set([...recorded].filter(([, r]) => r.built).map(([id]) => id));
+    let force = args.record.force;
+    if (force === null && base !== null) {
+      const served = await newestStagedBuild(tx, targetId);
+      if (served?.id !== base.runId) {
+        force = `the pipeline's record describes build ${base.runId}, and staging serves ${served?.id ?? "none"}`;
+      } else if (!(await (args.output.canKeepFrom?.(base.runId) ?? Promise.resolve(false)))) {
+        force = `the files of the last Stage (build ${base.runId}) are no longer where this build could keep them from`;
+      }
+    }
+    const planWith = (forced: string | null): Promise<StagePlan> =>
+      planStage({
+        force: forced,
+        base,
+        recorded,
+        now,
+        changes,
+        reader: recordReader(tx, targetId, built, setFaces),
+      });
+    let plan: StagePlan;
+    try {
+      plan = await planWith(force);
+    } catch (e) {
+      if (!(e instanceof RecordUnreadable)) throw e;
+      plan = await planWith(`the pipeline's record cannot be planned from: ${e.message}`);
+    }
+    // SEO fill-once (CLAUDE.md §2), by reach (#1882): a Stage refuses a page
+    // it builds without a meta description.
+    const missing = await pagesMissingMetaDescription(
+      tx,
+      plan.kind === "incremental" ? [...plan.render] : null,
+    );
+    if (missing.count > 0) throw new MissingMetaDescriptionRefusal(missing);
+    const renders = plan.kind === "incremental" ? plan.render.size : inputs.host.pageRows.length;
+    return {
+      session: {
+        targetId,
+        runId,
+        gen: state.gen + 1,
+        recorded,
+        groups,
+        withFindings,
+        writePages: renders,
+      },
+      plan,
+      faces,
+      siteKey,
+      throughSeq: changes.throughSeq,
+      baseRunId: plan.kind === "incremental" && base !== null ? base.runId : null,
+      baseSiteFiles: plan.kind === "incremental" && base !== null ? base.siteFiles : {},
+    };
+  });
+}
+
+/** One rendered page as the record's statement group takes it. */
+function ingestPageOf(
+  page: PackPage,
+  face: FaceDigests,
+  hashes: ReadonlyMap<string, string>,
+): IngestPage {
+  const files = page.files.map((f) => ({ path: f.path, hash: hashes.get(f.path) ?? "" }));
+  const keys = storedKeys(page.pageId, page.reads.keys);
+  return {
+    pageId: page.pageId,
+    faceDigest: face.digest,
+    linkDigest: face.linkDigest,
+    built: true,
+    clock: page.reads.clock,
+    pageSets: page.reads.pageSets as IngestPage["pageSets"],
+    outputHash: files[0]?.hash ?? null,
+    filesDigest: digestOf(JSON.stringify(files)),
+    pathsDigest: digestOf(JSON.stringify(files.map((f) => f.path).sort())),
+    keys,
+    keysDigest: digestOf(JSON.stringify(keys)),
+    findings: page.findings,
+  };
+}
+
 /**
  * Build one Stage on the pipeline.
  *
- * @throws PipelineRunError when a shard fails or the run is stopped;
- *   a `BuildRefusal` (static-generator) when the site's content is refused.
+ * @throws PipelineRunError when a shard fails or the run is stopped; a
+ *   `BuildRefusal` (static-generator) when the site's content is refused.
  */
 export async function runPipelineBuild(
   deps: PipelineDeps,
@@ -236,62 +507,35 @@ export async function runPipelineBuild(
     assertServableSite(inputs);
     timer.lap("read-site");
 
-    // 2. The plan: every page, in chunks by page id.
-    const planned: readonly PageRow[] = inputs.host.pageRows;
-    const chunks = chunksOf(planned, chunkPagesOf(process.env));
-    const asked = await deps.backend.launcher.shardsFor(planned.length);
+    // 2. The plan: the pages the changes reach, in chunks by page id.
+    const planned =
+      args.record === undefined
+        ? null
+        : await planRun(deps, { ...args, record: args.record }, inputs);
+    const session = planned?.session ?? null;
+    const plan = planned?.plan ?? null;
+    const built: readonly PageRow[] = inputs.host.pageRows;
+    const renders =
+      plan?.kind === "incremental" ? built.filter((p) => plan.render.has(p.page_id)) : built;
+    const kept =
+      plan?.kind === "incremental" ? built.filter((p) => !plan.render.has(p.page_id)) : [];
+    const chunks = chunksOf(renders, chunkPagesOf(process.env));
+    const asked = await deps.backend.launcher.shardsFor(renders.length);
     const backend = asked === 0 && deps.local ? deps.local : deps.backend;
-    const shards = Math.max(
-      1,
-      Math.min(
-        asked === 0 ? await backend.launcher.shardsFor(planned.length) : asked,
-        chunks.length,
-      ),
-    );
+    const shards =
+      chunks.length === 0
+        ? 0
+        : Math.max(
+            1,
+            Math.min(
+              asked === 0 ? await backend.launcher.shardsFor(renders.length) : asked,
+              chunks.length,
+            ),
+          );
     const store = backend.store;
     runStore = store;
     timer.lap("plan");
 
-    // 3. The bundle and the manifest.
-    const bundle = [];
-    for (const segment of encodeBundle(inputs)) {
-      const key = pipelineKeys.segment(runId, segment.name, segment.sha256);
-      await store.put(key, segment.bytes);
-      bundle.push({
-        name: segment.name,
-        url: await store.readUrl(key),
-        sha256: segment.sha256,
-        bytes: segment.bytes.length,
-      });
-    }
-    const chunkRefs: ChunkRef[] = [];
-    for (const [index, pages] of chunks.entries()) {
-      chunkRefs.push({
-        index,
-        pages: pages.length,
-        input: await store.readUrl(pipelineKeys.input(runId, index)),
-        pack: await store.writeUrl(pipelineKeys.pack(runId, index)),
-        packIndex: await store.writeUrl(pipelineKeys.packIndex(runId, index)),
-        result: await store.writeUrl(pipelineKeys.result(runId, index)),
-      });
-    }
-    const summaries: string[] = [];
-    for (let shard = 0; shard < shards; shard += 1) {
-      summaries.push(await store.writeUrl(pipelineKeys.summary(runId, shard)));
-    }
-    const manifest: RunManifest = {
-      v: PIPELINE_FORMAT,
-      runId,
-      shards,
-      bundle,
-      chunks: chunkRefs,
-      summaries,
-      inputWaitMs: INPUT_WAIT_MS,
-    };
-    await store.put(pipelineKeys.manifest(runId), JSON.stringify(manifest));
-    timer.lap("bundle");
-
-    // 4.–6. Shards render while the content streams and the results come in.
     const ctx = siteContextOf(inputs);
     const assembly = new SiteAssembly({
       runId,
@@ -301,234 +545,434 @@ export async function runPipelineBuild(
       ctx,
       output: args.output,
       delivery: args.mediaDelivery,
-      base: null,
+      base:
+        planned?.baseRunId == null
+          ? null
+          : { runId: planned.baseRunId, siteFiles: planned.baseSiteFiles },
       syncCurrent: args.syncCurrent,
       ...(args.retainBuilds !== undefined ? { retainBuilds: args.retainBuilds } : {}),
       ...(args.onServing ? { onServing: args.onServing } : {}),
     });
-    const bundleVersions = new Map(inputs.site.modules.map((m) => [m.id, m.version]));
-    const run = await backend.launcher.start({
-      runId,
-      manifestUrl: await store.readUrl(pipelineKeys.manifest(runId)),
-      shards,
-      signal: abort.signal,
-    });
-    let ended: readonly ShardEnd[] | null = null;
-    void run.ended.then((e) => {
-      ended = e;
-    });
-    const watch = new ResultWatch(store, runId, shards, chunks.length);
-    watch.listen(run.onChunk?.bind(run));
+    let pagesDone = 0;
+    const pagesTotal = built.length;
+    args.onProgress?.({ pagesDone: 0, pagesTotal });
+
+    // The pages this Stage keeps: their entries from the kept pack indexes.
+    if (kept.length > 0 && session !== null && planned?.baseRunId != null) {
+      const byPack = new Map<string, { run: string; chunk: number; ids: string[] }>();
+      for (const p of kept) {
+        const row = session.recorded.get(p.page_id);
+        if (row === undefined || !row.built || row.chunk === null) {
+          throw new PipelineRunError(
+            `the plan keeps page ${p.page_id}, which the record does not hold as built (a Caelo bug)`,
+          );
+        }
+        const key = `${row.runId}/${row.chunk}`;
+        const pack = byPack.get(key) ?? { run: row.runId, chunk: row.chunk, ids: [] };
+        pack.ids.push(p.page_id);
+        byPack.set(key, pack);
+      }
+      for (const pack of byPack.values()) {
+        const bytes = await deps.backend.store.get(pipelineKeys.keptIndex(pack.run, pack.chunk));
+        if (bytes === null) {
+          throw new PipelineRunError(
+            `the kept index of build ${pack.run}, chunk ${pack.chunk}, is gone, and ${pack.ids.length} page(s) this Stage keeps are in it. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+          );
+        }
+        const index = parseJson(bytes, "a kept pack index") as PackIndex;
+        const pages = new Map(index.pages.map((page) => [page.pageId, page]));
+        for (const id of pack.ids) {
+          const page = pages.get(id);
+          if (page === undefined) {
+            throw new PipelineRunError(
+              `the kept index of build ${pack.run}, chunk ${pack.chunk}, does not hold page ${id}, which the record says it does (a Caelo bug)`,
+            );
+          }
+          assembly.add({
+            pageId: id,
+            entries: page.entries as unknown as PageEntries,
+            keptFrom: planned.baseRunId,
+          });
+        }
+        pagesDone += pack.ids.length;
+        args.onProgress?.({ pagesDone, pagesTotal });
+      }
+    }
+    timer.lap("kept-pages");
 
     const shardPhases = new Map<string, { ms: number; cpuMs: number }>();
     let streamMs = 0;
     let intakeMs = 0;
+    let recordMs = 0;
     let pageFiles = 0;
-    let pagesDone = 0;
-    let written = 0;
-    let takenIn = 0;
-    const window = readAheadOf(shards);
-    args.onProgress?.({ pagesDone: 0, pagesTotal: planned.length });
+    let same = 0;
+    let shardPeakRssMb = 0;
+    let shardCpuMs = 0;
+    const verdicts = BuildVerdicts.over(inputs.verdicts, { install: false });
 
-    const writeInput = async (index: number): Promise<void> => {
-      const at = Date.now();
-      const input = await deps.inTx("stage_pipeline.read_chunk", (tx) =>
-        readChunkInput(tx, {
-          runId,
-          chunk: index,
-          pages: chunks[index] as PageRow[],
-          modules: inputs.host.moduleDefinitions,
-          bundleVersions,
-        }),
-      );
-      await store.put(pipelineKeys.input(runId, index), JSON.stringify(input));
-      streamMs += Date.now() - at;
-    };
-
-    const takeIn = async (index: number): Promise<void> => {
-      const at = Date.now();
-      const resultBytes = await store.get(pipelineKeys.result(runId, index));
-      if (resultBytes === null) throw new PipelineRunError(`chunk ${index} has no result`);
-      const parsed = chunkResultSchema.safeParse(
-        parseJson(resultBytes, `the result of chunk ${index}`),
-      );
-      if (!parsed.success) {
-        throw new PipelineRunError(
-          `the result of chunk ${index} is not valid: ${parsed.error.message}`,
-        );
-      }
-      const result: ChunkResult = parsed.data;
-      if (result.runId !== runId || result.chunk !== index) {
-        throw new PipelineRunError(`the result at chunk ${index} is of another run or chunk`);
-      }
-      if (!result.ok) {
-        throw new PipelineRunError(result.error.message, result.error.kind === "refusal");
-      }
-      const indexBytes = await store.get(pipelineKeys.packIndex(runId, index));
-      const pack = await store.get(pipelineKeys.pack(runId, index));
-      if (indexBytes === null || pack === null) {
-        throw new PipelineRunError(`chunk ${index} has a result and no pack`);
-      }
-      if (
-        indexBytes.length !== result.packIndex.bytes ||
-        sha256Hex(indexBytes) !== result.packIndex.sha256 ||
-        pack.length !== result.pack.bytes ||
-        sha256Hex(pack) !== result.pack.sha256
-      ) {
-        throw new PipelineRunError(`the pack of chunk ${index} is not the one its result names`);
-      }
-      const checked = packIndexSchema.safeParse(
-        parseJson(indexBytes, `the pack index of chunk ${index}`),
-      );
-      if (!checked.success) {
-        throw new PipelineRunError(
-          `the pack index of chunk ${index} is not valid: ${checked.error.message}`,
-        );
-      }
-      const packIndex: PackIndex = checked.data;
-      const expected = new Set((chunks[index] as PageRow[]).map((p) => p.page_id));
-      if (
-        packIndex.runId !== runId ||
-        packIndex.chunk !== index ||
-        packIndex.pages.length !== expected.size ||
-        packIndex.pages.some((p) => !expected.has(p.pageId))
-      ) {
-        throw new PipelineRunError(
-          `the pack of chunk ${index} does not hold the pages planned for it`,
-        );
-      }
-      for (const file of [...packIndex.pages.flatMap((p) => p.files), ...packIndex.shared]) {
-        await args.output.write({
-          relPath: file.path,
-          content: packFileBytes(pack, file),
-          ...(file.contentType ? { contentType: file.contentType } : {}),
-        });
-        assembly.wrote(file.path);
-        pageFiles += 1;
-      }
-      for (const page of packIndex.pages) {
-        assembly.add({
-          pageId: page.pageId,
-          entries: page.entries as never,
-          keptFrom: null,
+    if (chunks.length > 0) {
+      // 3. The bundle and the manifest.
+      const bundle = [];
+      for (const segment of encodeBundle(inputs)) {
+        const key = pipelineKeys.segment(runId, segment.name, segment.sha256);
+        await store.put(key, segment.bytes);
+        bundle.push({
+          name: segment.name,
+          url: await store.readUrl(key),
+          sha256: segment.sha256,
+          bytes: segment.bytes.length,
         });
       }
-      for (const p of result.phases) {
-        const sum = shardPhases.get(p.phase) ?? { ms: 0, cpuMs: 0 };
-        sum.ms += p.ms;
-        sum.cpuMs += p.cpuMs ?? 0;
-        shardPhases.set(p.phase, sum);
+      const chunkRefs: ChunkRef[] = [];
+      for (const [index, pages] of chunks.entries()) {
+        chunkRefs.push({
+          index,
+          pages: pages.length,
+          input: await store.readUrl(pipelineKeys.input(runId, index)),
+          pack: await store.writeUrl(pipelineKeys.pack(runId, index)),
+          packIndex: await store.writeUrl(pipelineKeys.packIndex(runId, index)),
+          result: await store.writeUrl(pipelineKeys.result(runId, index)),
+        });
       }
-      // The run's own copy of the validated index outlives it; what the
-      // shard wrote for this chunk is done with.
-      await deps.backend.store.put(pipelineKeys.keptIndex(runId, index), indexBytes);
-      await store.delete([
-        pipelineKeys.input(runId, index),
-        pipelineKeys.pack(runId, index),
-        pipelineKeys.packIndex(runId, index),
-        pipelineKeys.result(runId, index),
-      ]);
-      pagesDone += packIndex.pages.length;
-      args.onProgress?.({ pagesDone, pagesTotal: planned.length });
-      intakeMs += Date.now() - at;
-    };
+      const summaries: string[] = [];
+      for (let shard = 0; shard < shards; shard += 1) {
+        summaries.push(await store.writeUrl(pipelineKeys.summary(runId, shard)));
+      }
+      const manifest: RunManifest = {
+        v: PIPELINE_FORMAT,
+        runId,
+        shards,
+        bundle,
+        chunks: chunkRefs,
+        summaries,
+        inputWaitMs: INPUT_WAIT_MS,
+      };
+      await store.put(pipelineKeys.manifest(runId), JSON.stringify(manifest));
+      timer.lap("bundle");
 
-    // The stream and the intake overlap: one waits on the database, the
-    // other on the shards and the output, and neither holds the other up
-    // beyond the read-ahead window.
-    const moved = new Turn();
-    const stream = async (): Promise<void> => {
-      for (; written < chunks.length; written += 1) {
-        while (written - takenIn >= window) {
+      // 4.–6. Shards render while the content streams and the results come in.
+      const bundleVersions = new Map(inputs.site.modules.map((m) => [m.id, m.version]));
+      const run = await backend.launcher.start({
+        runId,
+        manifestUrl: await store.readUrl(pipelineKeys.manifest(runId)),
+        shards,
+        signal: abort.signal,
+      });
+      let ended: readonly ShardEnd[] | null = null;
+      void run.ended.then((e) => {
+        ended = e;
+      });
+      const watch = new ResultWatch(store, runId, shards, chunks.length);
+      watch.listen(run.onChunk?.bind(run));
+      let written = 0;
+      let takenIn = 0;
+      const window = readAheadOf(shards);
+
+      const writeInput = async (index: number): Promise<void> => {
+        const at = Date.now();
+        const input = await deps.inTx("stage_pipeline.read_chunk", (tx) =>
+          readChunkInput(tx, {
+            runId,
+            chunk: index,
+            pages: chunks[index] as PageRow[],
+            modules: inputs.host.moduleDefinitions,
+            bundleVersions,
+          }),
+        );
+        await store.put(pipelineKeys.input(runId, index), JSON.stringify(input));
+        streamMs += Date.now() - at;
+      };
+
+      const takeIn = async (index: number): Promise<void> => {
+        const at = Date.now();
+        const resultBytes = await store.get(pipelineKeys.result(runId, index));
+        if (resultBytes === null) throw new PipelineRunError(`chunk ${index} has no result`);
+        const parsed = chunkResultSchema.safeParse(
+          parseJson(resultBytes, `the result of chunk ${index}`),
+        );
+        if (!parsed.success) {
+          throw new PipelineRunError(
+            `the result of chunk ${index} is not valid: ${parsed.error.message}`,
+          );
+        }
+        const result: ChunkResult = parsed.data;
+        if (result.runId !== runId || result.chunk !== index) {
+          throw new PipelineRunError(`the result at chunk ${index} is of another run or chunk`);
+        }
+        if (!result.ok) {
+          throw new PipelineRunError(result.error.message, result.error.kind === "refusal");
+        }
+        const indexBytes = await store.get(pipelineKeys.packIndex(runId, index));
+        const pack = await store.get(pipelineKeys.pack(runId, index));
+        if (indexBytes === null || pack === null) {
+          throw new PipelineRunError(`chunk ${index} has a result and no pack`);
+        }
+        if (
+          indexBytes.length !== result.packIndex.bytes ||
+          sha256Hex(indexBytes) !== result.packIndex.sha256 ||
+          pack.length !== result.pack.bytes ||
+          sha256Hex(pack) !== result.pack.sha256
+        ) {
+          throw new PipelineRunError(`the pack of chunk ${index} is not the one its result names`);
+        }
+        const checked = packIndexSchema.safeParse(
+          parseJson(indexBytes, `the pack index of chunk ${index}`),
+        );
+        if (!checked.success) {
+          throw new PipelineRunError(
+            `the pack index of chunk ${index} is not valid: ${checked.error.message}`,
+          );
+        }
+        const packIndex: PackIndex = checked.data;
+        const expected = new Set((chunks[index] as PageRow[]).map((p) => p.page_id));
+        if (
+          packIndex.runId !== runId ||
+          packIndex.chunk !== index ||
+          packIndex.pages.length !== expected.size ||
+          packIndex.pages.some((p) => !expected.has(p.pageId))
+        ) {
+          throw new PipelineRunError(
+            `the pack of chunk ${index} does not hold the pages planned for it`,
+          );
+        }
+        // Each file's hash is taken from the bytes that are published.
+        const hashes = new Map<string, string>();
+        for (const file of [...packIndex.pages.flatMap((p) => p.files), ...packIndex.shared]) {
+          const bytes = packFileBytes(pack, file);
+          if (session !== null) hashes.set(file.path, fileHash(bytes));
+          await args.output.write({
+            relPath: file.path,
+            content: bytes,
+            ...(file.contentType ? { contentType: file.contentType } : {}),
+          });
+          assembly.wrote(file.path);
+          pageFiles += 1;
+        }
+        for (const page of packIndex.pages) {
+          assembly.add({
+            pageId: page.pageId,
+            entries: page.entries as unknown as PageEntries,
+            keptFrom: null,
+          });
+        }
+        for (const p of result.phases) {
+          const sum = shardPhases.get(p.phase) ?? { ms: 0, cpuMs: 0 };
+          sum.ms += p.ms;
+          sum.cpuMs += p.cpuMs ?? 0;
+          shardPhases.set(p.phase, sum);
+        }
+        if (session !== null && planned !== null) {
+          const recordAt = Date.now();
+          const rows = packIndex.pages.map((page) => {
+            const face = planned.faces.get(page.pageId);
+            if (!face) throw new PipelineRunError(`page ${page.pageId} has no face (a Caelo bug)`);
+            return ingestPageOf(page, face, hashes);
+          });
+          // The chunk's statement group. The generation stays unseen until
+          // the Stage commits, so its files need not be at their
+          // destination yet.
+          const wrote = await deps.inTx("stage_pipeline.ingest_chunk", (tx) =>
+            ingestChunk(tx, session, index, rows),
+          );
+          same += wrote.same;
+          // The run's own copy of the validated index outlives it.
+          await deps.backend.store.put(pipelineKeys.keptIndex(runId, index), indexBytes);
+          recordMs += Date.now() - recordAt;
+        }
+        await store.delete([
+          pipelineKeys.input(runId, index),
+          pipelineKeys.pack(runId, index),
+          pipelineKeys.packIndex(runId, index),
+          pipelineKeys.result(runId, index),
+        ]);
+        pagesDone += packIndex.pages.length;
+        args.onProgress?.({ pagesDone, pagesTotal });
+        intakeMs += Date.now() - at;
+      };
+
+      // The stream and the intake overlap: one waits on the database, the
+      // other on the shards and the output, and neither holds the other up
+      // beyond the read-ahead window.
+      const moved = new Turn();
+      const stream = async (): Promise<void> => {
+        for (; written < chunks.length; written += 1) {
+          while (written - takenIn >= window) {
+            if (abort.signal.aborted) return;
+            await moved.next();
+          }
           if (abort.signal.aborted) return;
-          await moved.next();
+          await writeInput(written);
         }
-        if (abort.signal.aborted) return;
-        await writeInput(written);
-      }
-    };
-    const intake = async (): Promise<void> => {
-      while (takenIn < chunks.length) {
-        if (abort.signal.aborted) throw new PipelineRunError("the build was stopped");
-        const index = await watch.next();
-        if (index !== null) {
-          await takeIn(index);
-          takenIn += 1;
-          moved.pass();
-          continue;
-        }
-        // No result yet. A shard that ended without its chunks has failed them.
-        const done = ended as readonly ShardEnd[] | null;
-        if (done !== null) {
-          const late = await watch.next();
-          if (late !== null) {
-            await takeIn(late);
+      };
+      const intake = async (): Promise<void> => {
+        while (takenIn < chunks.length) {
+          if (abort.signal.aborted) throw new PipelineRunError("the build was stopped");
+          const index = await watch.next();
+          if (index !== null) {
+            await takeIn(index);
             takenIn += 1;
             moved.pass();
             continue;
           }
-          const failed = done.find((s) => !s.ok);
+          // No result yet. A shard that ended without its chunks has failed them.
+          const done = ended as readonly ShardEnd[] | null;
+          if (done !== null) {
+            const late = await watch.next();
+            if (late !== null) {
+              await takeIn(late);
+              takenIn += 1;
+              moved.pass();
+              continue;
+            }
+            const failed = done.find((s) => !s.ok);
+            throw new PipelineRunError(
+              failed?.message ??
+                `the shards ended with ${chunks.length - takenIn} of ${chunks.length} chunks not rendered`,
+            );
+          }
+          await sleep(run.onChunk ? 20 : RESULT_POLL_MS);
+        }
+      };
+      // The first failure of either ends both.
+      const both = await Promise.allSettled([
+        stream().catch((e: unknown) => {
+          abort.abort();
+          moved.pass();
+          throw e;
+        }),
+        intake().catch((e: unknown) => {
+          abort.abort();
+          moved.pass();
+          throw e;
+        }),
+      ]);
+      const failedPart = both.find((r) => r.status === "rejected");
+      if (failedPart?.status === "rejected") throw failedPart.reason;
+      const ends = await run.ended;
+      const failed = ends.find((s) => !s.ok);
+      if (failed) throw new PipelineRunError(failed.message ?? `shard ${failed.shard} failed`);
+      // What ran inside the chunk loop, and what the shards did meanwhile.
+      timer.lap("chunks");
+      timer.record([
+        { phase: "chunks.content-stream", ms: streamMs },
+        { phase: "chunks.intake", ms: intakeMs },
+        { phase: "chunks.record", ms: recordMs },
+        ...[...shardPhases].map(([phase, sum]) => ({
+          phase: `shard.${phase}`,
+          ms: sum.ms,
+          cpuMs: sum.cpuMs,
+        })),
+      ]);
+
+      // The shards' summaries: what their checks did with the verdict store.
+      for (let shard = 0; shard < shards; shard += 1) {
+        const bytes = await store.get(pipelineKeys.summary(runId, shard));
+        if (bytes === null) throw new PipelineRunError(`shard ${shard} ended without its summary`);
+        const parsed = shardSummarySchema.safeParse(
+          parseJson(bytes, `the summary of shard ${shard}`),
+        );
+        if (!parsed.success) {
           throw new PipelineRunError(
-            failed?.message ??
-              `the shards ended with ${chunks.length - takenIn} of ${chunks.length} chunks not rendered`,
+            `the summary of shard ${shard} is not valid: ${parsed.error.message}`,
           );
         }
-        await sleep(run.onChunk ? 20 : RESULT_POLL_MS);
+        const summary: ShardSummary = parsed.data;
+        verdicts.absorb({
+          added: Buffer.from(summary.verdicts.added, "base64"),
+          used: Buffer.from(summary.verdicts.used, "base64"),
+        });
+        shardPeakRssMb = Math.max(shardPeakRssMb, summary.peakRssMb);
+        shardCpuMs += summary.cpuMs;
       }
-    };
-    // The first failure of either ends both.
-    const both = await Promise.allSettled([
-      stream().catch((e: unknown) => {
-        abort.abort();
-        moved.pass();
-        throw e;
-      }),
-      intake().catch((e: unknown) => {
-        abort.abort();
-        moved.pass();
-        throw e;
-      }),
-    ]);
-    const failedPart = both.find((r) => r.status === "rejected");
-    if (failedPart?.status === "rejected") throw failedPart.reason;
-    const ends = await run.ended;
-    const failed = ends.find((s) => !s.ok);
-    if (failed) throw new PipelineRunError(failed.message ?? `shard ${failed.shard} failed`);
-    // What ran inside the chunk loop, and what the shards did meanwhile.
-    timer.lap("chunks");
-    timer.record([
-      { phase: "chunks.content-stream", ms: streamMs },
-      { phase: "chunks.intake", ms: intakeMs },
-      ...[...shardPhases].map(([phase, sum]) => ({
-        phase: `shard.${phase}`,
-        ms: sum.ms,
-        cpuMs: sum.cpuMs,
-      })),
-    ]);
+    }
 
-    // The shards' summaries: what their checks did with the verdict store.
-    const verdicts = BuildVerdicts.over(inputs.verdicts, { install: false });
-    let shardPeakRssMb = 0;
-    let shardCpuMs = 0;
-    for (let shard = 0; shard < shards; shard += 1) {
-      const bytes = await store.get(pipelineKeys.summary(runId, shard));
-      if (bytes === null) throw new PipelineRunError(`shard ${shard} ended without its summary`);
-      const parsed = shardSummarySchema.safeParse(
-        parseJson(bytes, `the summary of shard ${shard}`),
-      );
-      if (!parsed.success) {
-        throw new PipelineRunError(
-          `the summary of shard ${shard} is not valid: ${parsed.error.message}`,
+    // The rest of the record: pages that are not built (their faces: drafts
+    // are linked to) and pages that left the site.
+    const retire: string[] = [];
+    if (session !== null && planned !== null) {
+      const builtIds = new Set(built.map((p) => p.page_id));
+      const unbuilt: IngestPage[] = [];
+      for (const [pageId, face] of planned.faces) {
+        if (builtIds.has(pageId)) continue;
+        const row = session.recorded.get(pageId);
+        if (
+          row !== undefined &&
+          !row.built &&
+          row.faceDigest === face.digest &&
+          row.linkDigest === face.linkDigest
+        )
+          continue;
+        unbuilt.push({
+          pageId,
+          faceDigest: face.digest,
+          linkDigest: face.linkDigest,
+          built: false,
+          clock: false,
+          pageSets: null,
+          outputHash: null,
+          filesDigest: null,
+          pathsDigest: null,
+          keys: null,
+          keysDigest: null,
+          findings: [],
+        });
+      }
+      const gone = [...session.recorded.keys()].filter((id) => !planned.faces.has(id));
+      let slot = -1;
+      for (let at = 0; at < unbuilt.length; at += UNBUILT_ROWS, slot -= 1) {
+        const rows = unbuilt.slice(at, at + UNBUILT_ROWS);
+        const chunk = slot;
+        await deps.inTx("stage_pipeline.ingest_chunk", (tx) =>
+          ingestChunk(tx, session, chunk, rows),
         );
       }
-      const summary: ShardSummary = parsed.data;
-      verdicts.absorb({
-        added: Buffer.from(summary.verdicts.added, "base64"),
-        used: Buffer.from(summary.verdicts.used, "base64"),
-      });
-      shardPeakRssMb = Math.max(shardPeakRssMb, summary.peakRssMb);
-      shardCpuMs += summary.cpuMs;
+      for (let at = 0; at < gone.length; at += UNBUILT_ROWS, slot -= 1) {
+        const ids = gone.slice(at, at + UNBUILT_ROWS);
+        const chunk = slot;
+        await deps.inTx("stage_pipeline.ingest_chunk", (tx) =>
+          closeGonePages(tx, session, chunk, ids),
+        );
+      }
+      // What page sets read of every page now: the next plan's "before".
+      await deps.backend.store.put(
+        pipelineKeys.faces(runId),
+        JSON.stringify(
+          Object.fromEntries([...planned.faces].map(([id, f]) => [id, setFaceOf(f.face)])),
+        ),
+      );
+      // The kept indexes no row will name once this generation is the record.
+      const keptPacks = new Set(
+        kept.flatMap((p) => {
+          const row = session.recorded.get(p.page_id);
+          return row ? [`${row.runId}/${row.chunk}`] : [];
+        }),
+      );
+      const earlier = new Map<string, RecordedRow>();
+      for (const row of session.recorded.values()) {
+        if (row.built && row.chunk !== null) earlier.set(`${row.runId}/${row.chunk}`, row);
+      }
+      for (const [key, row] of earlier) {
+        if (!keptPacks.has(key))
+          retire.push(pipelineKeys.keptIndex(row.runId, row.chunk as number));
+      }
+      for (const run of new Set([...session.recorded.values()].map((r) => r.runId))) {
+        if (run !== runId) retire.push(pipelineKeys.faces(run));
+      }
+      timer.lap("record");
     }
+    // The Stage's link check: the reference findings that stand for the
+    // pages it rendered and the pages it kept, recorded on the run.
+    const referenceCheck =
+      session === null
+        ? null
+        : await deps.inTx("stage_pipeline.reference_check", async (tx) => {
+            const check = recordedCheckOf(
+              await standingReferences(tx, session.targetId),
+              (pageId) => ctx.targets.page(pageId)?.path ?? null,
+            );
+            await recordReferenceCheck(tx, runId, check);
+            return check;
+          });
 
     // 7. The site files, from every built page's entries.
     const assembled = await deps.inTx("stage_pipeline.site_files", (tx) => assembly.finish(tx));
@@ -537,14 +981,14 @@ export async function runPipelineBuild(
     // The check verdicts, after the build, in a transaction of their own.
     const stored = await storeVerdictsAfterBuild(
       (fn) => deps.inTx("stage_pipeline.store_verdicts", fn),
-      verdicts.finish(true),
+      verdicts.finish(plan?.kind !== "incremental"),
     );
     timer.lap("verdicts");
     await store.deletePrefix(pipelineKeys.runPrefix(runId));
 
     return {
       ...assembled,
-      pageCount: planned.length,
+      pageCount: built.length,
       chunks: chunks.length,
       shards,
       totalFiles: pageFiles + assembled.fileCount,
@@ -553,12 +997,38 @@ export async function runPipelineBuild(
       verdicts: stored,
       shardPeakRssMb,
       shardCpuMs,
+      referenceCheck,
+      linkWarnings: referenceCheck === null ? [] : linkWarningsOf(referenceCheck),
+      record:
+        session === null || planned === null || plan === null
+          ? null
+          : {
+              targetId: session.targetId,
+              gen: session.gen,
+              plan:
+                plan.kind === "full"
+                  ? { kind: "full", cause: plan.cause }
+                  : {
+                      kind: "incremental",
+                      rendered: renders.length,
+                      sampled: 0,
+                      kept: kept.length,
+                      removed: plan.remove.size,
+                      reasons: plan.reasons,
+                    },
+              baseRunId: planned.baseRunId,
+              siteKey: planned.siteKey,
+              facts: { keyFacts: {}, siteFiles: assembled.siteFiles },
+              throughSeq: planned.throughSeq,
+              same,
+              retire,
+            },
     };
   } catch (e) {
     abort.abort();
-    // What the run wrote ends with it.
+    // What the run wrote ends with it; its record rows are unseen and go
+    // when the next Stage opens its generation.
     await runStore?.deletePrefix(pipelineKeys.runPrefix(runId)).catch(() => undefined);
-    await deps.backend.store.deletePrefix(pipelineKeys.keptPrefix(runId)).catch(() => undefined);
     throw e;
   } finally {
     args.signal?.removeEventListener("abort", onStop);

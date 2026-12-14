@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Epic #1872 (the Stage pipeline) — real Stages on the pipeline
+ * (`deploy.trigger` with `CAELO_STAGE_PIPELINE=1`, no plugin active), each
+ * compared with the oracle: a build of every page by the generator from the
+ * same state and the same run start, file for file and byte for byte.
+ *
+ * A Stage of the pipeline plans from its own record (migration 1210) and
+ * renders only the pages a change reaches; the others keep their files and
+ * give the site files their entries from their kept pack indexes. Where a
+ * mutation reaches few pages the Stage must also have rendered few.
+ *
+ * The record is derived state: after the mutations, a Stage that builds
+ * every page writes it anew, and what the incremental Stages maintained
+ * must equal what that rebuild writes (maintained == rebuilt). A build that
+ * fails leaves the record as it was.
+ */
+
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { join } from "node:path";
+import { localBuildPluginServicesFor, resetPluginHost } from "@caelo-cms/plugin-host";
+import { type BuildOutput, type DeployTarget, DiskOutput } from "@caelo-cms/static-generator";
+import { resolveGeneratorCli, runGenerator } from "../deploy/generator-subprocess.js";
+import { runPipelineBuild } from "../stage/pipeline/coordinator.js";
+import { childProcessLauncher } from "../stage/pipeline/launcher.js";
+import { DirectoryStore } from "../stage/pipeline/store.js";
+import {
+  comparable,
+  filesOf,
+  ORACLE_SYS,
+  ORACLE_TARGET_ID,
+  OracleSite,
+  type OracleStage,
+  type OracleStagePlan,
+} from "./fixtures/incremental-oracle.js";
+
+const PFX = `t1872-${Date.now().toString(36)}`;
+/** The oracle site's published pages. */
+const PAGES = 8;
+
+let site: OracleSite;
+const envBefore: Record<string, string | undefined> = {};
+
+beforeAll(async () => {
+  resetPluginHost();
+  for (const [name, value] of [
+    ["CAELO_STAGE_PIPELINE", "1"],
+    ["CAELO_PIPELINE_CHUNK_PAGES", "3"],
+    ["CAELO_PIPELINE_SHARDS", "2"],
+  ] as const) {
+    envBefore[name] = process.env[name];
+    process.env[name] = value;
+  }
+  site = await OracleSite.open(PFX);
+  await site.seed();
+}, 180_000);
+
+afterAll(async () => {
+  for (const [name, value] of Object.entries(envBefore)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  await site.sql((tx) => tx`DELETE FROM deploy_runs WHERE target_id = ${ORACLE_TARGET_ID}::uuid`);
+  await site.close();
+});
+
+/** The oracle: the generator's build of every page from the state now, at the Stage's start. */
+async function expectOracleEquals(staged: OracleStage): Promise<void> {
+  const runId = crypto.randomUUID();
+  const target: DeployTarget = {
+    id: ORACLE_TARGET_ID,
+    name: "oracle",
+    env: "staging",
+    outDir: "output/oracle",
+    baseUrl: site.oracleBaseUrl,
+    robotsDefault: "noindex",
+  };
+  await site.sql(
+    (tx) => tx`
+      INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at)
+      VALUES (${runId}::uuid, ${ORACLE_TARGET_ID}::uuid, ${ORACLE_SYS.actorId}::uuid, 'running',
+              ${staged.publishAt}::timestamptz)`,
+  );
+  const built = await runGenerator(site.registry, site.adapter, ORACLE_SYS, {
+    cliPath: resolveGeneratorCli(),
+    runId,
+    target,
+    repoRoot: site.root,
+    publishAt: staged.publishAt,
+    syncCurrent: false,
+    retainBuilds: 0,
+    mediaDelivery: "link",
+  });
+  // The oracle's run is no Stage of anything: it leaves no row behind.
+  await site.sql((tx) => tx`DELETE FROM deploy_runs WHERE id = ${runId}::uuid`);
+  if (!built.ok) throw new Error(`the oracle build failed: ${built.message} ${built.stderr}`);
+  const oracleDir = join(site.root, "output/oracle/builds", runId);
+  const stageFiles = await filesOf(staged.buildDir);
+  expect(stageFiles).toEqual(await filesOf(oracleDir));
+  for (const file of stageFiles) {
+    expect({ file, bytes: await comparable(staged.buildDir, file) }).toEqual({
+      file,
+      bytes: await comparable(oracleDir, file),
+    });
+  }
+}
+
+/** Stage after `mutate`, check the plan, and compare the Stage with the oracle. */
+async function mutateAndCompare(
+  mutate: () => Promise<unknown>,
+  expectPlan: (plan: OracleStagePlan) => void = () => {},
+): Promise<OracleStage> {
+  await mutate();
+  const staged = await site.stage();
+  expectPlan(staged.plan);
+  await expectOracleEquals(staged);
+  return staged;
+}
+
+const rendered = (plan: OracleStagePlan): number => {
+  expect(plan.kind).toBe("incremental");
+  return plan.kind === "incremental" ? plan.rendered : -1;
+};
+
+/**
+ * The record as its readers see it at the committed generation: each
+ * page's digests, its read keys (its own and its group's) and its findings.
+ * Which run and chunk rendered a page is left out: a rebuild renders all.
+ */
+async function recordOf(): Promise<unknown> {
+  return site.sql(async (tx) => {
+    const pages = await tx`
+      SELECT p.page_id::text AS page_id, p.face_digest, p.link_digest, p.built, p.clock,
+             p.page_sets, p.output_hash, p.files_digest, p.paths_digest, p.keys_digest,
+             ARRAY(
+               SELECT k.key FROM stage_pipeline_keys k
+               WHERE k.target_id = p.target_id AND k.page_id = p.page_id
+                 AND k.gen_from <= s.gen AND (k.gen_to IS NULL OR k.gen_to > s.gen)
+               UNION
+               SELECT unnest(g.keys) FROM stage_pipeline_key_groups g
+               WHERE g.target_id = p.target_id AND g.hash = p.key_group
+               ORDER BY 1
+             ) AS keys,
+             ARRAY(
+               SELECT f.consumer || ' ' || f.code || ' ' || coalesce(f.target_ref, '')
+               FROM stage_pipeline_findings f
+               WHERE f.target_id = p.target_id AND f.page_id = p.page_id
+                 AND f.gen_from <= s.gen AND (f.gen_to IS NULL OR f.gen_to > s.gen)
+               ORDER BY f.n
+             ) AS findings
+      FROM stage_pipeline_pages p
+      JOIN stage_pipeline_state s ON s.target_id = p.target_id
+      WHERE p.target_id = ${site.stagingTargetId}::uuid
+        AND p.gen_from <= s.gen AND (p.gen_to IS NULL OR p.gen_to > s.gen)
+      ORDER BY p.page_id`;
+    return JSON.parse(JSON.stringify(pages));
+  });
+}
+
+/** Rows of the record no reader sees any more (closed at or below the committed generation). */
+async function supersededRows(): Promise<number> {
+  const [row] = (await site.sql(
+    (tx) => tx`
+      SELECT (SELECT count(*) FROM stage_pipeline_pages p WHERE p.target_id = s.target_id AND p.gen_to <= s.gen)
+           + (SELECT count(*) FROM stage_pipeline_keys k WHERE k.target_id = s.target_id AND k.gen_to <= s.gen)
+           + (SELECT count(*) FROM stage_pipeline_findings f WHERE f.target_id = s.target_id AND f.gen_to <= s.gen)
+           + (SELECT count(*) FROM stage_pipeline_run_chunks c WHERE c.target_id = s.target_id)
+             AS n
+      FROM stage_pipeline_state s WHERE s.target_id = ${site.stagingTargetId}::uuid`,
+  )) as { n: string }[];
+  return Number(row?.n ?? -1);
+}
+
+describe("#1872 — Stages on the pipeline equal a build of every page", () => {
+  it("the first Stage builds every page and writes the record", async () => {
+    const staged = await mutateAndCompare(async () => {});
+    expect(staged.plan).toEqual({
+      kind: "full",
+      cause: "there is no record of an earlier build to keep pages from",
+    });
+    const record = (await recordOf()) as { built: boolean; keys: string[] }[];
+    expect(record.filter((r) => r.built).length).toBe(PAGES);
+    // A page's own key is not stored; what it read of the site is.
+    expect(record.every((r) => !r.built || r.keys.some((k) => k.startsWith("module:")))).toBeTrue();
+    expect(record.some((r) => r.keys.some((k) => k.startsWith("page:")))).toBeFalse();
+    // The generator's own record is not written by a pipeline Stage.
+    const old = (await site.sql(
+      (tx) => tx`SELECT count(*)::int AS n FROM stage_page_records
+                 WHERE target_id = ${site.stagingTargetId}::uuid`,
+    )) as { n: number }[];
+    expect(old[0]?.n).toBe(0);
+  }, 240_000);
+
+  it("a Stage without a change renders no page", async () => {
+    const staged = await mutateAndCompare(async () => {});
+    expect(rendered(staged.plan)).toBe(0);
+    expect(staged.plan.kind === "incremental" && staged.plan.kept).toBe(PAGES);
+  }, 240_000);
+
+  it("one page's content reaches that page only", async () => {
+    const staged = await mutateAndCompare(() =>
+      site.body(site.ids.team as string, "The team, in other words", null),
+    );
+    expect(rendered(staged.plan)).toBe(1);
+  }, 240_000);
+
+  it("a page's title reaches the pages that show it", async () => {
+    const staged = await mutateAndCompare(() =>
+      site.run("pages.update", { pageId: site.ids.n3, title: "The third news" }),
+    );
+    // The page itself, the overview that lists the news, and the home's latest.
+    const n = rendered(staged.plan);
+    expect(n).toBeGreaterThanOrEqual(2);
+    expect(n).toBeLessThan(PAGES);
+  }, 240_000);
+
+  it("the shared menu reaches every page", async () => {
+    const staged = await mutateAndCompare(() =>
+      site.run("lists.upsert_many", {
+        lists: [
+          site.menu([
+            ["Home", site.ids.home as string],
+            ["News", site.ids.news as string],
+            ["About", site.ids.about as string],
+          ]),
+        ],
+      }),
+    );
+    expect(rendered(staged.plan)).toBe(PAGES);
+  }, 240_000);
+
+  it("a link to a page that is unpublished is found while it renders, and Publish live will refuse it", async () => {
+    const staged = await mutateAndCompare(() =>
+      site.run("pages.set_status_many", { pageIds: [site.ids.team], status: "draft" }),
+    );
+    expect(staged.plan.kind).toBe("incremental");
+    const [run] = (await site.sql(
+      (tx) => tx`SELECT reference_check FROM deploy_runs WHERE id = ${staged.runId}::uuid`,
+    )) as {
+      reference_check: { issues: { problem: string; targetPageId: string; pageIds: string[] }[] };
+    }[];
+    expect(run?.reference_check.issues.map((i) => [i.problem, i.targetPageId, i.pageIds])).toEqual([
+      ["unpublished-target", site.ids.team, [site.ids.about]],
+    ]);
+
+    // Published again: the finding goes with the page that is rendered again.
+    const again = await mutateAndCompare(() =>
+      site.run("pages.set_status_many", { pageIds: [site.ids.team], status: "published" }),
+    );
+    const [after] = (await site.sql(
+      (tx) => tx`SELECT reference_check FROM deploy_runs WHERE id = ${again.runId}::uuid`,
+    )) as { reference_check: { issues: unknown[] } }[];
+    expect(after?.reference_check.issues).toEqual([]);
+  }, 240_000);
+
+  it("a new page and a deleted page reach the lists that show them", async () => {
+    let created = "";
+    const added = await mutateAndCompare(async () => {
+      created = await site.page("n5", { parentPageId: site.ids.news });
+      await site.body(created, "News 5", null);
+    });
+    expect(rendered(added.plan)).toBeGreaterThanOrEqual(2);
+    expect(rendered(added.plan)).toBeLessThan(PAGES + 1);
+    const removed = await mutateAndCompare(() => site.run("pages.delete", { pageId: created }));
+    expect(removed.plan.kind === "incremental" && removed.plan.removed).toBe(1);
+  }, 240_000);
+
+  it("a build that fails leaves the record as it was", async () => {
+    const before = await recordOf();
+    await site.body(site.ids.team as string, "The team, edited before a build that fails", null);
+    const [staging] = (await site.sql(
+      (tx) => tx`SELECT name, out_dir, base_url, robots_default, page_url_style
+                 FROM deploy_targets WHERE id = ${site.stagingTargetId}::uuid`,
+    )) as {
+      name: string;
+      out_dir: string;
+      base_url: string;
+      robots_default: "noindex";
+      page_url_style: "directory";
+    }[];
+    const runId = crypto.randomUUID();
+    const disk = new DiskOutput(join(site.root, "output/staging/builds", runId));
+    // The output fails on the changed page's file: the chunk's rows are
+    // written, the build is not.
+    const failing: BuildOutput = {
+      local: true,
+      write: (f) =>
+        f.relPath.includes("team") ? Promise.reject(new Error("the disk is full")) : disk.write(f),
+      flush: () => disk.flush(),
+      canKeepFrom: (id) => disk.canKeepFrom(id),
+      keep: (path, id) => disk.keep(path, id),
+    };
+    const drained = await site.run<{ mark: string | null }>("stage_build.drain_changes", {
+      targetId: site.stagingTargetId,
+    });
+    await expect(
+      runPipelineBuild(
+        {
+          inTx: (holder, fn) => site.adapter.withAdminTransaction(ORACLE_SYS, fn, { holder }),
+          backend: {
+            store: new DirectoryStore(join(site.root, "output/staging/pipeline")),
+            launcher: childProcessLauncher(),
+          },
+          plugins: localBuildPluginServicesFor(runId),
+        },
+        {
+          runId,
+          target: {
+            id: site.stagingTargetId,
+            name: staging?.name as string,
+            env: "staging",
+            outDir: staging?.out_dir as string,
+            baseUrl: staging?.base_url as string,
+            robotsDefault: "noindex",
+            pageUrlStyle: "directory",
+          },
+          root: site.root,
+          publishAt: new Date().toISOString(),
+          output: failing,
+          mediaDelivery: "link",
+          syncCurrent: false,
+          retainBuilds: 0,
+          record: { targetId: site.stagingTargetId, force: null, keysThrough: drained.mark },
+        },
+      ),
+    ).rejects.toThrow("the disk is full");
+    // Nothing a reader sees moved.
+    expect(await recordOf()).toEqual(before);
+    // The next Stage renders the changed page, as if the failed build had not run.
+    const staged = await mutateAndCompare(async () => {});
+    expect(rendered(staged.plan)).toBe(1);
+  }, 240_000);
+
+  it("what the incremental Stages maintained is what a build of every page writes, and nothing superseded is left", async () => {
+    const maintained = await recordOf();
+    expect(await supersededRows()).toBe(0);
+    const staged = await site.stage({ rebuildAll: { reason: "the record is rebuilt" } });
+    expect(staged.plan.kind).toBe("full");
+    await expectOracleEquals(staged);
+    expect(await recordOf()).toEqual(maintained);
+    expect(await supersededRows()).toBe(0);
+  }, 240_000);
+
+  it("the rebuild operation empties the record: the next Stage builds every page", async () => {
+    await site.run("stage_pipeline.rebuild", { targetId: site.stagingTargetId });
+    const staged = await site.stage();
+    expect(staged.plan).toEqual({
+      kind: "full",
+      cause: "there is no record of an earlier build to keep pages from",
+    });
+    await expectOracleEquals(staged);
+    expect(await supersededRows()).toBe(0);
+  }, 240_000);
+});

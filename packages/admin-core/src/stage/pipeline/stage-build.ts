@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Epic #1872 (the Stage pipeline) — the pipeline as `deploy.trigger` runs
+ * it: in place of the generator subprocess for a Stage of an install on
+ * which no plugin is active (`docs/dev/stage-pipeline.md`, section 1).
+ *
+ * It answers in the generator's own terms ({@link GeneratorOutcome}), so
+ * everything after the build (the publish, the run's record, the audit) is
+ * the same code for both. What differs travels beside the outcome: the
+ * pipeline's record generation, committed with the Stage, and the link
+ * check it made while it rendered.
+ */
+
+import { join, resolve } from "node:path";
+import {
+  isPluginDisabled,
+  loadedPlugins,
+  localBuildPluginServicesFor,
+} from "@caelo-cms/plugin-host";
+import {
+  type DatabaseAdapter,
+  execute,
+  type OperationRegistry,
+  type TransactionRunner,
+} from "@caelo-cms/query-api";
+import type { ExecutionContext } from "@caelo-cms/shared";
+import {
+  BuildRefusal,
+  type DeployTarget,
+  DiskOutput,
+  MissingMetaDescriptionRefusal,
+} from "@caelo-cms/static-generator";
+import { sql } from "drizzle-orm";
+import { uploadOutput } from "../../deploy/build-upload-intake.js";
+import {
+  abortMessage,
+  type GeneratorDone,
+  type GeneratorOutcome,
+  systemContextOf,
+} from "../../deploy/generator-subprocess.js";
+import { ProgressThrottle } from "../../deploy/progress-throttle.js";
+import type { BuildUpload } from "../../deploy/static-publisher.js";
+import {
+  type PipelineBackend,
+  type PipelineRecordSummary,
+  PipelineRunError,
+  runPipelineBuild,
+} from "./coordinator.js";
+import { childProcessLauncher } from "./launcher.js";
+import { DirectoryStore, type PipelineStore } from "./store.js";
+
+/** How often a build's progress lands on its run row. */
+const PROGRESS_INTERVAL_MS = 1000;
+
+/**
+ * The install's own store and launcher, when it has one (a cloud install's
+ * bucket and render job). Without one the admin's disk and its children
+ * render every run.
+ */
+let installBackend: ((target: DeployTarget) => PipelineBackend | null) | null = null;
+
+/** Register the install's pipeline backend (a provider's store and launcher). */
+export function setPipelineBackend(
+  backend: ((target: DeployTarget) => PipelineBackend | null) | null,
+): void {
+  installBackend = backend;
+}
+
+/** The directory store of a target on the admin's own disk, with child-process shards. */
+function localBackend(repoRoot: string, target: DeployTarget): PipelineBackend {
+  return {
+    store: new DirectoryStore(join(resolve(repoRoot, target.outDir), "pipeline")),
+    launcher: childProcessLauncher(),
+  };
+}
+
+/**
+ * The store that keeps what outlives a run (the kept pack indexes, the
+ * faces): the install's, or the target's directory on the admin's disk.
+ */
+export function pipelineKeptStore(repoRoot: string, target: DeployTarget): PipelineStore {
+  return (installBackend?.(target) ?? localBackend(repoRoot, target)).store;
+}
+
+/**
+ * Whether this Stage builds on the pipeline: switched on
+ * (`CAELO_STAGE_PIPELINE=1`, while the program runs), a staging target, and
+ * no plugin active here or in the database. With a plugin active the
+ * generator builds.
+ */
+export async function stageBuildsOnPipeline(
+  adapter: DatabaseAdapter,
+  ctx: ExecutionContext,
+  target: { readonly env: string },
+): Promise<boolean> {
+  if (process.env.CAELO_STAGE_PIPELINE !== "1" || target.env !== "staging") return false;
+  if (loadedPlugins.all().some((lp) => !isPluginDisabled(lp.slug))) return false;
+  const active = await adapter.withAdminTransaction(
+    systemContextOf(ctx),
+    async (tx: TransactionRunner) =>
+      (await tx.execute(sql`
+        SELECT 1 AS one FROM plugins WHERE status = 'active' LIMIT 1
+      `)) as unknown as unknown[],
+    { holder: "stage_pipeline.gate" },
+  );
+  return active.length === 0;
+}
+
+/** What `deploy.trigger` gives the pipeline (the generator's arguments, without its process). */
+export interface StagePipelineArgs {
+  readonly runId: string;
+  readonly target: DeployTarget;
+  readonly repoRoot: string;
+  readonly publishAt: string;
+  readonly syncCurrent: boolean;
+  readonly retainBuilds?: number;
+  readonly mediaDelivery: "link" | "reference";
+  readonly upload?: BuildUpload;
+  readonly signal?: AbortSignal;
+  readonly record: {
+    readonly targetId: string;
+    readonly force: string | null;
+    readonly keysThrough: string | null;
+  };
+}
+
+/** A pipeline build's outcome: the generator's, and what only the pipeline has. */
+export type StagePipelineOutcome = GeneratorOutcome & {
+  /** The record generation it wrote, to commit with the Stage. */
+  readonly pipelineRecord?: PipelineRecordSummary;
+  /** The warnings of its link check. */
+  readonly linkWarnings?: readonly string[];
+};
+
+/** Build one Stage on the pipeline, as `runGenerator` builds one in its subprocess. */
+export async function runStagePipeline(
+  registry: OperationRegistry,
+  adapter: DatabaseAdapter,
+  ctx: ExecutionContext,
+  args: StagePipelineArgs,
+): Promise<StagePipelineOutcome> {
+  if (args.signal?.aborted) {
+    return { ok: false, message: abortMessage(args.signal), stderr: "" };
+  }
+  const sys = systemContextOf(ctx);
+  const progress = new ProgressThrottle<{ pagesDone: number; pagesTotal: number }>(
+    (p) => execute(registry, adapter, sys, "deploy.update_progress", { runId: args.runId, ...p }),
+    PROGRESS_INTERVAL_MS,
+  );
+  const buildDir = join(resolve(args.repoRoot, args.target.outDir), "builds", args.runId);
+  const local = localBackend(args.repoRoot, args.target);
+  const install = installBackend?.(args.target) ?? null;
+  try {
+    const done = await runPipelineBuild(
+      {
+        inTx: (holder, fn) => adapter.withAdminTransaction(sys, fn, { holder }),
+        backend: install ?? local,
+        ...(install ? { local } : {}),
+        plugins: localBuildPluginServicesFor(args.runId),
+      },
+      {
+        runId: args.runId,
+        target: args.target,
+        root: args.repoRoot,
+        publishAt: args.publishAt,
+        output: args.upload ? uploadOutput(args.upload) : new DiskOutput(buildDir),
+        mediaDelivery: args.mediaDelivery,
+        syncCurrent: args.syncCurrent,
+        ...(args.retainBuilds !== undefined ? { retainBuilds: args.retainBuilds } : {}),
+        ...(args.signal ? { signal: args.signal } : {}),
+        onProgress: (p) => progress.offer(p),
+        record: args.record,
+      },
+    );
+    await progress.flush();
+    const result: GeneratorDone = {
+      kind: "done",
+      pageCount: done.pageCount,
+      batches: done.chunks,
+      // One per chunk read, one per chunk ingested, and the plan's and the end's.
+      transactions: done.chunks * 2 + 6,
+      fileCount: done.totalFiles,
+      durationMs: done.durationMs,
+      phases: [...done.phases],
+      buildDir,
+      peakRssMb: Math.round(done.shardPeakRssMb),
+      unpublishedLinkTargets: [...done.unpublishedLinkTargets],
+      crossVariantLinks: [...done.crossVariantLinks],
+      truncatedLists: [...done.truncatedLists],
+      renderFailures: [...done.renderFailures],
+      renderFailureCount: done.renderFailureCount,
+      securityHeaders: done.securityHeaders,
+      robotsRules: done.robotsRules,
+      pageOutput: null,
+      searchFeed: done.searchFeed,
+      verdicts: done.verdicts,
+      record: null,
+    };
+    return {
+      ok: true,
+      result,
+      ...(done.record ? { pipelineRecord: done.record } : {}),
+      linkWarnings: done.linkWarnings,
+    };
+  } catch (e) {
+    await progress.flush();
+    if (e instanceof MissingMetaDescriptionRefusal) {
+      return { ok: false, message: e.message, stderr: "", refusal: true, missingSeo: e.missing };
+    }
+    if (e instanceof BuildRefusal || (e instanceof PipelineRunError && e.refusal)) {
+      return { ok: false, message: e.message, stderr: "", refusal: true };
+    }
+    if (args.signal?.aborted) {
+      return { ok: false, message: abortMessage(args.signal), stderr: "" };
+    }
+    return {
+      ok: false,
+      message: e instanceof Error ? e.message : String(e),
+      stderr: e instanceof Error ? (e.stack ?? "") : "",
+    };
+  }
+}
