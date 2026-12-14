@@ -81,14 +81,14 @@
       "bufferNoise": 0.02
     },
     "Stage (the first after seeding: merge, staging build, finish)": {
-      "statements": 2329,
-      "buffers": 180075,
+      "statements": 2367,
+      "buffers": 231014,
       "growth": "pages",
       "perPage": {
-        "statements": 0.52,
-        "buffers": 398.7
+        "statements": 0.56,
+        "buffers": 545.6
       },
-      "noise": 0.01,
+      "noise": 0.02,
       "bufferNoise": 0.02,
       "wholeReads": {
         "small": [
@@ -140,14 +140,14 @@
       }
     },
     "Stage (one shared module changed, used on every page)": {
-      "statements": 1526,
-      "buffers": 49454,
+      "statements": 1548,
+      "buffers": 48189,
       "growth": "pages",
       "perPage": {
-        "statements": 0.49,
-        "buffers": 155
+        "statements": 0.52,
+        "buffers": 154.3
       },
-      "noise": 0.03,
+      "noise": 0.02,
       "bufferNoise": 0.02,
       "wholeReads": {
         "small": ["content_instances", "page_modules"],
@@ -172,16 +172,16 @@
       "bufferNoise": 0.02
     },
     "link check on the draft (one page changed)": {
-      "statements": 132,
-      "buffers": 2131,
+      "statements": 136,
+      "buffers": 2077,
       "growth": "flat",
       "perPage": {
         "statements": 0.01,
         "buffers": 1.9
       },
-      "noise": 0.04,
+      "noise": 0.01,
       "bufferNoise": 0.02,
-      "notFlat": "FIXME(#1269) the scope a check resolves links against reads every page's path, terms and language versions (the wholeReads below). The rest follows the pages the draft's changes reach, not the site: they are checked again with their content and placements (content_instances, page_modules), 56 pages at 362 and 208 at 3,620 in the fixture. The readers of the changed keys are an index lookup since #1964 (stage_reference_keys, about 110 to 130 buffers at both sizes)",
+      "notFlat": "FIXME(#1269) the scope a check resolves links against reads every page's path, terms and language versions (the wholeReads below). The rest follows the pages the draft's changes reach, not the site: they are checked again with their content and placements (content_instances, page_modules), 56 pages at 362 and 208 at 3,620 in the fixture. The readers of the changed keys are index lookups since #1964: own key rows by key, the groups that hold a key, and the pages that name those groups (#2001): 119 buffers for 41 readers at 362 pages, 139 for 76 at 3,620",
       "wholeReads": {
         "small": [],
         "large": ["page_terms", "pages", "plugin_international_site.page_variants"]

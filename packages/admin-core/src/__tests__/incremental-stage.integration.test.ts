@@ -580,24 +580,24 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     await site.expectOracleEquals(last);
   }, 300_000);
 
-  it("#1964 — a record whose last Stage did not keep the keys as rows (v0.12.29 to v0.12.32 after a rollback): the next Stage rebuilds them from the arrays and plans from them", async () => {
+  it("#1964, #2001 — a record whose last Stage did not keep the key rows (v0.12.33 after a rollback): the next Stage rebuilds them from the arrays and plans from them", async () => {
     await site.stage();
-    // As a Stage of v0.12.29 to v0.12.32 leaves the record: its build facts without the
-    // mark, the arrays of what it built, and none of the rows (here, rows
-    // that no longer match: one lost, one stale).
+    // As a Stage of v0.12.33 leaves the record: its build facts without the
+    // mark, the arrays of what it built, and rows that no longer match
+    // (here: one own row lost, one stale).
     const [kept] = (await site.sql(
-      (tx) => tx`SELECT page_id::text AS page_id, key FROM stage_page_dep_keys
-                 WHERE target_id = ${site.stagingTargetId}::uuid AND key LIKE 'module:%'
+      (tx) => tx`SELECT page_id::text AS page_id, key FROM stage_page_dep_own_keys
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND key LIKE 'page:%'
                  ORDER BY page_id, key LIMIT 1`,
     )) as { page_id: string; key: string }[];
-    if (!kept) throw new Error("no key row to take away");
+    if (!kept) throw new Error("no own key row to take away");
     await site.sql(async (tx) => {
-      await tx`UPDATE stage_build_state SET build_facts = build_facts - 'keyRows'
+      await tx`UPDATE stage_build_state SET build_facts = build_facts - 'keyGroups'
                WHERE target_id = ${site.stagingTargetId}::uuid`;
-      await tx`DELETE FROM stage_page_dep_keys
+      await tx`DELETE FROM stage_page_dep_own_keys
                WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${kept.page_id}::uuid
                  AND key = ${kept.key}`;
-      await tx`INSERT INTO stage_page_dep_keys (target_id, key, page_id)
+      await tx`INSERT INTO stage_page_dep_own_keys (target_id, key, page_id)
                VALUES (${site.stagingTargetId}::uuid, 'module:00000000-0000-4000-8000-000000000000',
                        ${kept.page_id}::uuid)`;
     });
@@ -607,45 +607,68 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
     expect((await site.keyRowsDrift()).deps).toEqual([0, 0]);
     await site.expectOracleEquals(staged);
     const [facts] = (await site.sql(
-      (tx) => tx`SELECT build_facts->'keyRows' AS key_rows FROM stage_build_state
-                 WHERE target_id = ${site.stagingTargetId}::uuid`,
-    )) as { key_rows: boolean }[];
-    expect(facts?.key_rows).toBe(true);
+      (tx) => tx`SELECT build_facts->'keyGroups' AS key_groups, build_facts->'keyRows' AS key_rows
+                 FROM stage_build_state WHERE target_id = ${site.stagingTargetId}::uuid`,
+    )) as { key_groups: boolean; key_rows: boolean | null }[];
+    expect(facts?.key_groups).toBe(true);
+    // 1192's rows are not kept: v0.12.33 after a rollback must not trust them.
+    expect(facts?.key_rows ?? null).toBeNull();
   }, 300_000);
 
-  it("#1964 — a build of every page over rows nobody kept (the first Stage after an update) writes them anew when it ends", async () => {
+  it("#2001 — the first Stage after the update from v0.12.33 (the arrays, none of the rows): a build of every page writes them chunk by chunk", async () => {
     await site.stage();
-    // Stale rows, and the mark gone: what an update leaves (migration 1192
-    // sets no mark).
-    const [kept] = (await site.sql(
-      (tx) => tx`SELECT page_id::text AS page_id, key FROM stage_page_dep_keys
-                 WHERE target_id = ${site.stagingTargetId}::uuid AND key LIKE 'module:%'
-                 ORDER BY page_id, key LIMIT 1`,
-    )) as { page_id: string; key: string }[];
-    if (!kept) throw new Error("no key row to take away");
+    // What the update leaves: the arrays of v0.12.33's last Stage, no row
+    // of these tables, no page naming a group, the mark unset (migration
+    // 1197 sets none).
     await site.sql(async (tx) => {
-      await tx`UPDATE stage_build_state SET build_facts = build_facts - 'keyRows'
+      for (const table of [
+        "stage_page_dep_own_keys",
+        "stage_page_dep_group_keys",
+        "stage_page_dep_key_groups",
+      ])
+        await tx.unsafe(`DELETE FROM ${table} WHERE target_id = $1::uuid`, [site.stagingTargetId]);
+      await tx`UPDATE stage_page_deps SET key_group = NULL
                WHERE target_id = ${site.stagingTargetId}::uuid`;
-      await tx`DELETE FROM stage_page_dep_keys
-               WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${kept.page_id}::uuid
-                 AND key = ${kept.key}`;
+      await tx`UPDATE stage_build_state SET build_facts = build_facts - 'keyGroups'
+               WHERE target_id = ${site.stagingTargetId}::uuid`;
     });
-    expect((await site.keyRowsDrift()).deps).toEqual([1, 0]);
+    expect((await site.keyRowsDrift()).deps[0]).toBeGreaterThan(0);
     const staged = await site.stage({ rebuildAll: { reason: "a new release" } });
     expect(staged.plan.kind).toBe("full");
-    // Nothing vouched for the rows to diff against: the end wrote them all
-    // from the arrays, and says so.
     expect((await site.keyRowsDrift()).deps).toEqual([0, 0]);
+    // The keys the pages share are stored once: fewer rows than keys (how
+    // many fewer is the fixture's; key-rows.integration.test.ts holds the
+    // numbers of a big chrome).
+    const [n] = (await site.sql(
+      (tx) => tx`SELECT (SELECT sum(cardinality(deps))::int FROM stage_page_deps
+                          WHERE target_id = ${site.stagingTargetId}::uuid) AS keys,
+                        (SELECT count(*)::int FROM stage_page_dep_own_keys
+                          WHERE target_id = ${site.stagingTargetId}::uuid)
+                        + (SELECT count(*)::int FROM stage_page_dep_group_keys
+                          WHERE target_id = ${site.stagingTargetId}::uuid) AS rows,
+                        (SELECT count(*)::int FROM stage_page_dep_key_groups
+                          WHERE target_id = ${site.stagingTargetId}::uuid) AS groups`,
+    )) as { keys: number; rows: number; groups: number }[];
+    expect(n?.groups ?? 0).toBeGreaterThan(0);
+    expect(n?.rows ?? 0).toBeLessThan(n?.keys ?? 0);
     const [facts] = (await site.sql(
-      (tx) => tx`SELECT build_facts->'keyRows' AS key_rows FROM stage_build_state
+      (tx) => tx`SELECT build_facts->'keyGroups' AS key_groups FROM stage_build_state
                  WHERE target_id = ${site.stagingTargetId}::uuid`,
-    )) as { key_rows: boolean }[];
-    expect(facts?.key_rows).toBe(true);
+    )) as { key_groups: boolean }[];
+    expect(facts?.key_groups).toBe(true);
     await site.expectOracleEquals(staged);
   }, 300_000);
 
-  it("#1964 — a deleted deploy target takes its keys as rows with it", async () => {
+  it("#1964, #2001 — a deleted deploy target takes its key rows with it", async () => {
     const target = "00000000-0000-4000-8000-000000001964";
+    const tables = [
+      "stage_page_dep_keys",
+      "stage_reference_keys",
+      "stage_page_dep_own_keys",
+      "stage_page_dep_group_keys",
+      "stage_reference_own_keys",
+      "stage_reference_group_keys",
+    ];
     await site.sql(async (tx) => {
       await tx`INSERT INTO deploy_targets (id, name, env, out_dir)
                VALUES (${target}::uuid, ${`${PFX}-gone`}, 'staging', '/tmp/t1964-gone')`;
@@ -653,17 +676,32 @@ describe("#1881 — an incremental Stage equals a build of every page", () => {
                VALUES (${target}::uuid, 'module:a', ${site.ids.home as string}::uuid)`;
       await tx`INSERT INTO stage_reference_keys (target_id, key, page_id)
                VALUES (${target}::uuid, 'page:a', ${site.ids.home as string}::uuid)`;
+      await tx`INSERT INTO stage_page_dep_own_keys (target_id, key, page_id)
+               VALUES (${target}::uuid, 'module:a', ${site.ids.home as string}::uuid)`;
+      await tx`INSERT INTO stage_reference_own_keys (target_id, key, page_id)
+               VALUES (${target}::uuid, 'page:a', ${site.ids.home as string}::uuid)`;
+      for (const g of ["stage_page_dep", "stage_reference"]) {
+        await tx.unsafe(
+          `INSERT INTO ${g}_key_groups (target_id, hash, keys) VALUES ($1::uuid, repeat('a', 64), '{module:b}')`,
+          [target],
+        );
+        await tx.unsafe(
+          `INSERT INTO ${g}_group_keys (target_id, key, hash) VALUES ($1::uuid, 'module:b', repeat('a', 64))`,
+          [target],
+        );
+      }
     });
     const left = async (): Promise<number> => {
-      const [row] = (await site.sql(
-        (
-          tx,
-        ) => tx`SELECT (SELECT count(*) FROM stage_page_dep_keys WHERE target_id = ${target}::uuid)
-                        + (SELECT count(*) FROM stage_reference_keys WHERE target_id = ${target}::uuid) AS n`,
-      )) as { n: string | number }[];
-      return Number(row?.n ?? 0);
+      let n = 0;
+      for (const table of [...tables, "stage_page_dep_key_groups", "stage_reference_key_groups"]) {
+        const [row] = (await site.sql((tx) =>
+          tx.unsafe(`SELECT count(*)::int AS n FROM ${table} WHERE target_id = $1::uuid`, [target]),
+        )) as { n: number }[];
+        n += row?.n ?? 0;
+      }
+      return n;
     };
-    expect(await left()).toBe(2);
+    expect(await left()).toBe(8);
     await site.sql((tx) => tx`DELETE FROM deploy_targets WHERE id = ${target}::uuid`);
     expect(await left()).toBe(0);
     // Another target's rows stay.

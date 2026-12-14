@@ -1140,10 +1140,9 @@ describe("#1881 — with every shipped plugin and two languages, an incremental 
       await site.sql(async (tx) => {
         await tx`UPDATE stage_page_deps SET deps = array_remove(deps, ${readKey.media(image)})
                  WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ANY(${failing}::uuid[])`;
-        await tx`DELETE FROM stage_page_dep_keys
-                 WHERE target_id = ${site.stagingTargetId}::uuid AND key = ${readKey.media(image)}
-                   AND page_id = ANY(${failing}::uuid[])`;
       });
+      // #2001 — the key rows follow the arrays (the key may sit in a group).
+      await site.run("stage_build.rebuild_read_keys", { targetId: site.stagingTargetId });
       expect((await site.keyRowsDrift()).deps).toEqual([0, 0]);
       await visibility("library");
       const blind = await site.stage();

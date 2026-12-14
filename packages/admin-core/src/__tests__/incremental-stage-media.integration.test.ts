@@ -176,7 +176,9 @@ async function oracleDiffers(staged: OracleStage): Promise<boolean> {
     await site.sql(async (tx) => {
       for (const table of [
         "stage_page_deps",
-        "stage_page_dep_keys",
+        "stage_page_dep_own_keys",
+        "stage_page_dep_group_keys",
+        "stage_page_dep_key_groups",
         "stage_page_records",
         "stage_build_runs",
         "stage_build_progress",

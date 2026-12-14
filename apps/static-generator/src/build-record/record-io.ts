@@ -27,7 +27,15 @@ import {
 import type { PageSetPredicate, ReadKey, StoredSetFace } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import type { ObservedOffer } from "../page-output.js";
-import { applyKeyRows, keyArraysOf, keyRowsDiff, rebuildKeyRows } from "./key-rows.js";
+import {
+  applyKeyRows,
+  holdsKeyRows,
+  holdsKeys,
+  keyStatesOf,
+  prepareKeyRows,
+  readersOf,
+  rebuildKeyRows,
+} from "./key-rows.js";
 import type {
   ChangedKey,
   PlanBase,
@@ -76,8 +84,8 @@ export async function loadRecordBase(
   recorded: Map<string, RecordedPage>;
   /** Review of #1927 — why the record cannot be planned from (a missing fact); null: it can. */
   unusable: string | null;
-  /** #1964 — whether the Stage that ended last kept the keys as rows; null when none ended. */
-  keyRows: boolean | null;
+  /** #2001 — whether the Stage that ended last kept the keys' rows (`keyGroups`); null when none ended. */
+  keyGroups: boolean | null;
 } | null> {
   const state = (await tx.execute(sql`
     SELECT s.base_run_id::text AS base_run_id, s.site_key, s.site_key_parts, s.plugin_reads,
@@ -92,7 +100,7 @@ export async function loadRecordBase(
     build_facts: {
       keyFacts?: Record<string, string>;
       siteFiles?: Record<string, string>;
-      keyRows?: boolean;
+      keyGroups?: boolean;
     };
     run_found: boolean;
     plugin_problems: unknown;
@@ -115,7 +123,7 @@ export async function loadRecordBase(
       { faceDigest: r.face_digest, linkDigest: r.link_digest, built: r.built, runId: r.run_id },
     ]),
   );
-  if (!s) return { base: null, recorded, unusable: null, keyRows: null };
+  if (!s) return { base: null, recorded, unusable: null, keyGroups: null };
   return {
     base: {
       runId: s.base_run_id,
@@ -132,7 +140,7 @@ export async function loadRecordBase(
         ? "the build record lacks the facts of its build (key facts, site files)"
         : withoutPlugins(s.base_run_id, s.run_found, s.plugin_problems),
     recorded,
-    keyRows: s.build_facts.keyRows === true,
+    keyGroups: s.build_facts.keyGroups === true,
   };
 }
 
@@ -241,51 +249,78 @@ export async function loadChanges(
 }
 
 /**
- * #1964 — whether the keys as rows (`stage_page_dep_keys`) can be trusted to
- * equal the arrays (`stage_page_deps`) they are derived from. A Caelo that
- * keeps the rows writes both in one statement; one that predates them
- * (v0.12.29 to v0.12.32, after a rollback) writes only the arrays. Every record row was
- * written by the Stage that ended last or by a run of the build that has
- * not ended; each says whether it kept the rows (`build_facts.keyRows`,
- * `stage_build_runs.key_rows`, migration 1192). When one did not, the rows
- * are rebuilt before anything reads or diffs them.
+ * #2001 — whether the rows of the read keys (`key-rows.ts`: each page's
+ * group and own keys) can be trusted to hold exactly the arrays
+ * (`stage_page_deps`) they are derived from. A Caelo that keeps them writes
+ * both in one transaction; one that predates them (v0.12.33 and before,
+ * after a rollback) writes only the arrays. Every array was written by the
+ * Stage that ended last or by a run of the build that has not ended; each
+ * says whether it kept the rows (`build_facts.keyGroups`,
+ * `stage_build_runs.key_groups`, migration 1197). When one did not, the
+ * rows are rebuilt before anything reads or diffs them.
  *
  * @param ended whether the Stage that ended last kept the rows; null when
  *   none ended
  * @param unfinished whether every run of the build that has not ended kept
  *   them; null when there is no such build
- * @param hasRows whether the record holds any row (no Stage ended and no
- *   build unfinished, yet rows: nothing vouches for them)
+ * @param holds whether the target holds any array or row (no Stage ended
+ *   and no build unfinished, yet keys: nothing vouches for them)
  */
 export function depKeyRowsInStep(
   ended: boolean | null,
   unfinished: boolean | null,
-  hasRows: boolean,
+  holds: boolean,
 ): boolean {
-  if (ended === null && unfinished === null) return !hasRows;
+  if (ended === null && unfinished === null) return !holds;
   return ended !== false && unfinished !== false;
 }
 
-/** #1964 — whether every run of `runIds` kept the keys as rows (`stage_build_runs.key_rows`). */
+/** #2001 — whether the target holds any read key of its build record: an array or a row. */
+export async function holdsDepKeys(tx: TransactionRunner, targetId: string): Promise<boolean> {
+  return holdsKeys(tx, "deps", targetId);
+}
+
+/** #2001 — whether the target holds any key row of its build record (an own row or a group). */
+export async function holdsDepKeyRows(tx: TransactionRunner, targetId: string): Promise<boolean> {
+  return holdsKeyRows(tx, "deps", targetId);
+}
+
+/** #2001 — whether every run of `runIds` kept the keys' rows (`stage_build_runs.key_groups`). */
 export async function runsKeptKeyRows(
   tx: TransactionRunner,
   runIds: readonly string[],
 ): Promise<boolean> {
   if (runIds.length === 0) return true;
   const rows = (await tx.execute(sql`
-    SELECT count(*) FILTER (WHERE key_rows)::int AS kept FROM stage_build_runs
+    SELECT count(*) FILTER (WHERE key_groups)::int AS kept FROM stage_build_runs
     WHERE run_id = ANY(${uuidArray(runIds)})
   `)) as unknown as { kept: number }[];
   return (rows[0]?.kept ?? 0) === runIds.length;
 }
 
 /**
- * #1964 — write the target's keys as rows anew from its arrays (`key-rows.ts`):
- * the rebuild a Stage runs when a writer since did not keep them
- * ({@link depKeyRowsInStep}).
+ * #2001 — write the target's key rows anew from its arrays (`key-rows.ts`),
+ * a chunk of pages at a time: the rebuild a Stage runs when a writer since
+ * did not keep them ({@link depKeyRowsInStep}). The rows then hold every
+ * array of the target, so the marks say so: the Stage that ended last and
+ * the runs of the build that has not ended (`runIds`) kept them now, and
+ * neither the run that continues nor the next Stage rebuilds them again.
  */
-export async function rebuildDepKeyRows(tx: TransactionRunner, targetId: string): Promise<void> {
-  await rebuildKeyRows(tx, "stage_page_dep_keys", targetId);
+export async function rebuildDepKeyRows(
+  tx: TransactionRunner,
+  targetId: string,
+  runIds: readonly string[],
+): Promise<void> {
+  await rebuildKeyRows(tx, "deps", targetId);
+  if (runIds.length > 0)
+    await tx.execute(sql`
+      UPDATE stage_build_runs SET key_groups = true
+      WHERE run_id = ANY(${uuidArray(runIds)}) AND NOT key_groups
+    `);
+  await tx.execute(sql`
+    UPDATE stage_build_state SET build_facts = build_facts || '{"keyGroups": true}'::jsonb
+    WHERE target_id = ${targetId}::uuid
+  `);
 }
 
 /** Kept pages a stratum lookup reads the record of (see {@link readerPages}). */
@@ -328,9 +363,8 @@ export async function readerPages(
  * The database side of the planner's {@link RecordReader}.
  *
  * @param keyRowsReady called before the readers of changed keys are read:
- *   brings the keys as rows in step with the arrays when a writer did not
- *   keep them (#1964). A plan of every page never asks, and leaves the
- *   rows to the bulk write at its end.
+ *   brings the keys' rows in step with the arrays when a writer did not
+ *   keep them (#1964, #2001).
  */
 export function recordReader(
   tx: TransactionRunner,
@@ -351,13 +385,10 @@ export function recordReader(
     },
     async readersOf(keys: readonly ReadKey[]) {
       await keyRowsReady();
-      // #1964 — an equality on the keys as rows: leakproof, so the primary
-      // key serves it under row security (`deps && …` read every record).
-      const rows = (await tx.execute(sql`
-        SELECT DISTINCT page_id::text AS page_id FROM stage_page_dep_keys
-        WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
-      `)) as unknown as { page_id: string }[];
-      return new Set(rows.map((r) => r.page_id));
+      // #1964, #2001 — equalities on the keys' rows (own rows, groups):
+      // leakproof, so their indexes serve them under row security
+      // (`deps && …` read every record).
+      return readersOf(tx, "deps", targetId, keys);
     },
     async clockPages() {
       const rows = (await tx.execute(sql`
@@ -404,9 +435,10 @@ const RECORD_CHUNK = 500;
  * - the page's row, rewritten only when it differs (a build of every page
  *   also stamps its run on every row, so its continuation knows them);
  * - its read keys, rewritten only when they changed, dropped for a page
- *   that read none or is not built; #1964 — and the keys as rows the
- *   planner's readers come from (`stage_page_dep_keys`): only the keys a
- *   page gained or lost, from the difference of its arrays;
+ *   that read none or is not built; #1964, #2001 — and the rows the
+ *   planner's readers come from (`key-rows.ts`): the group each page
+ *   names (`key_group`, set with its array) and its own keys outside it,
+ *   only the ones that changed, a chunk of pages at a time;
  * - a removed page's row and keys, deleted.
  */
 export async function writeRecordRows(
@@ -415,8 +447,14 @@ export async function writeRecordRows(
     readonly runId: string;
     readonly targetId: string;
     readonly fullBuild: boolean;
-    /** #1964 — false: the build writes the keys as rows in bulk when it ends (`BuildRun.keyRows`). */
+    /**
+     * #2001 — false: the target holds no key rows yet (its first Stage, the
+     * first after the update), and the Stage that ends this build of every
+     * page writes them in page order from the arrays (`BuildRun`'s mark).
+     */
     readonly keyRows: boolean;
+    /** #2001 — how many pages the build writes in all: its chunks' key groups are planned for them. */
+    readonly pages?: number;
   },
   rows: readonly RecordRow[],
 ): Promise<void> {
@@ -436,23 +474,37 @@ export async function writeRecordRows(
       entries: r.entries ?? null,
       observed: r.observed ?? null,
     }));
-    // #1964 — the arrays this chunk replaces, for its keys as rows.
-    const before = write.keyRows
-      ? await keyArraysOf(
+    // #2001 — the arrays this chunk replaces and the groups they name, and
+    // the array each page holds once the statement below ran: none when
+    // removed, not built or reading nothing; a row that does not say whether
+    // it is built keeps its array and is left out.
+    const now = new Map<string, readonly string[] | null>();
+    for (const r of chunk) {
+      if (r.removed || r.built === false) now.set(r.page_id, null);
+      else if (r.built === true) now.set(r.page_id, (r.deps?.length ?? 0) > 0 ? r.deps : null);
+    }
+    const plan = write.keyRows
+      ? await prepareKeyRows(
           tx,
-          "stage_page_dep_keys",
+          "deps",
           targetId,
-          chunk.map((r) => r.page_id),
+          now,
+          await keyStatesOf(tx, "deps", targetId, [...now.keys()]),
+          Math.max(write.pages ?? 0, now.size),
         )
       : null;
+    const withGroups = chunk.map((r) => ({
+      ...r,
+      key_group: plan?.groupOf.get(r.page_id) ?? null,
+    }));
     // Data-modifying parts of one statement see one snapshot: the page
     // changes compare with the record before this statement changes it.
     await tx.execute(sql`
       WITH r AS (
-        SELECT * FROM jsonb_to_recordset((${JSON.stringify(chunk)}::text)::jsonb) AS r(
+        SELECT * FROM jsonb_to_recordset((${JSON.stringify(withGroups)}::text)::jsonb) AS r(
           page_id uuid, removed boolean, face_digest text, link_digest text, set_face jsonb,
           built boolean, files jsonb, deps text[], page_sets jsonb, clock boolean, entries jsonb,
-          observed jsonb)
+          observed jsonb, key_group text)
       ),
       changes AS (
         INSERT INTO stage_run_pages (run_id, page_id, change, output_hash)
@@ -496,11 +548,12 @@ export async function writeRecordRows(
            OR (${write.fullBuild} AND x.run_id IS DISTINCT FROM EXCLUDED.run_id)
       ),
       deps AS (
-        INSERT INTO stage_page_deps AS d (target_id, page_id, deps)
-        SELECT ${targetId}::uuid, r.page_id, r.deps FROM r
+        INSERT INTO stage_page_deps AS d (target_id, page_id, deps, key_group)
+        SELECT ${targetId}::uuid, r.page_id, r.deps, r.key_group FROM r
         WHERE NOT r.removed AND r.built AND cardinality(r.deps) > 0
-        ON CONFLICT (target_id, page_id) DO UPDATE SET deps = EXCLUDED.deps
-        WHERE d.deps IS DISTINCT FROM EXCLUDED.deps
+        ON CONFLICT (target_id, page_id) DO UPDATE SET
+          deps = EXCLUDED.deps, key_group = EXCLUDED.key_group
+        WHERE (d.deps, d.key_group) IS DISTINCT FROM (EXCLUDED.deps, EXCLUDED.key_group)
       ),
       undeps AS (
         DELETE FROM stage_page_deps d USING r
@@ -513,25 +566,7 @@ export async function writeRecordRows(
       )
       SELECT 1
     `);
-    if (before === null) continue;
-    // The array each page holds now, as the statement above left it: none
-    // when removed, not built or reading nothing; as before when the row
-    // does not say whether it is built.
-    const after = new Map(
-      chunk.map((r): [string, readonly string[] | null] => [
-        r.page_id,
-        r.removed
-          ? null
-          : r.built === true
-            ? (r.deps?.length ?? 0) > 0
-              ? r.deps
-              : null
-            : r.built === false
-              ? null
-              : (before.get(r.page_id) ?? null),
-      ]),
-    );
-    await applyKeyRows(tx, "stage_page_dep_keys", targetId, keyRowsDiff(before, after));
+    if (plan !== null) await applyKeyRows(tx, "deps", targetId, plan);
   }
 }
 
@@ -564,9 +599,9 @@ export interface BuildRun {
   readonly keysThrough: string | null;
   readonly keyFacts: Readonly<Record<string, string>>;
   /**
-   * #1964 — whether its chunks keep the keys as rows (`stage_build_runs.key_rows`):
-   * false for a build of every page that writes them in bulk when it ends.
-   * Absent: they do.
+   * #2001 — whether its chunks keep the key rows (`stage_build_runs.key_groups`):
+   * false for a build of every page of a target that holds none yet, whose
+   * rows the Stage that ends it writes in page order. Absent: they do.
    */
   readonly keyRows?: boolean;
 }
@@ -685,14 +720,17 @@ export async function writeProgress(
   `);
   // A run's row is written once; a sample mismatch builds every page again
   // under the same run (stage_build.discard_run drops what it wrote first).
+  // #2001 — whether the run's chunks keep the key rows (`key_groups`); the
+  // rows of 1192 it never keeps, so their mark stays false for v0.12.33
+  // after a rollback (`key_rows`, migration 1197).
   await tx.execute(sql`
-    INSERT INTO stage_build_runs (run_id, target_id, keys_through, key_facts, key_rows)
+    INSERT INTO stage_build_runs (run_id, target_id, keys_through, key_facts, key_rows, key_groups)
     VALUES (${progress.run.runId}::uuid, ${targetId}::uuid,
             ${progress.run.keysThrough === null ? sql`NULL` : sql`${progress.run.keysThrough}::bigint`},
-            (${JSON.stringify(progress.run.keyFacts)}::text)::jsonb, ${progress.run.keyRows !== false})
+            (${JSON.stringify(progress.run.keyFacts)}::text)::jsonb, false, ${progress.run.keyRows !== false})
     ON CONFLICT (run_id) DO UPDATE SET
       keys_through = EXCLUDED.keys_through, key_facts = EXCLUDED.key_facts,
-      key_rows = EXCLUDED.key_rows
+      key_rows = false, key_groups = EXCLUDED.key_groups
   `);
   await tx.execute(sql`
     DELETE FROM stage_build_face_changes WHERE run_id = ${progress.run.runId}::uuid
