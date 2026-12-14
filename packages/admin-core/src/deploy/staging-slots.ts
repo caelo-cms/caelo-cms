@@ -365,7 +365,9 @@ export class GcsSlotSync {
   /**
    * With a served build to start from ({@link startFrom}): `path` is not
    * part of this build. Only a file that build wrote: its media and fonts
-   * come and go with the build's references ({@link takeAsset}).
+   * come and go with the build's references ({@link takeAsset}). A path
+   * taken after its removal is part of the build again; a path removed
+   * after it was taken is refused (its bytes may be in the slot already).
    */
   remove(path: string): void {
     if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
@@ -416,7 +418,7 @@ export class GcsSlotSync {
       !this.#files.has(path) &&
       Object.hasOwn(from.files, path) &&
       !from.assets.has(path) &&
-      !this.#removed.delete(path)
+      !this.#removed.has(path)
     ) {
       throw new Error(
         `staging slot: ${path} is both a file the build took over from the served build and a media file or font it references. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
@@ -509,9 +511,10 @@ export class GcsSlotSync {
         `staging slot: ${path} arrived after the base's files were carried over; a file of the build comes before that`,
       );
     }
-    if (this.#removed.has(path)) {
-      throw new Error(`staging slot: ${path} was removed from the build and then written`);
-    }
+    // A path the build removed and then wrote is part of the build again,
+    // with the bytes written (a deleted page's path that a site file takes:
+    // the build names its pages' removals before it writes the site files).
+    this.#removed.delete(path);
     await this.#take(path, entry, write, writtenBy);
   }
 

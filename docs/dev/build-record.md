@@ -631,8 +631,10 @@ a Stage that crosses a size writes every part anew under its new name. Every rea
 
 An output can also take a build as the build staging serves except for what
 is written and removed after that (`BuildOutput.startFrom` / `remove`, epic
-#1872), with no call per kept file. Self-hosted makes the build directory a
-hard-linked copy of the served one; for the two cloud publishers see
+#1872), with no call per kept file; the pipeline builds that way when a
+Stage keeps more pages than it renders ([stage-pipeline.md](./stage-pipeline.md),
+section 12). Self-hosted makes the build directory a hard-linked copy of the
+served one; for the two cloud publishers see
 [the staging slots](./gateway-hardening.md#staging-storage-and-the-ab-slots).
 
 ## Checks that keep it honest

@@ -344,11 +344,23 @@ describe("epic #1872 — what a slot sync refuses of a build that starts from th
     expect(() => sync.remove("media/x.png")).toThrow(/media file or font/);
     sync.remove("p0.html");
     expect(() => sync.remove("p0.html")).toThrow(/removed twice/);
-    await expect(put(sync, "p0.html", "back")).rejects.toThrow(
-      /removed from the build and then written/,
-    );
     await put(sync, "p1.html", "one, edited");
     expect(() => sync.remove("p1.html")).toThrow(/written to the build and then removed/);
+  });
+
+  it("a path written after its removal is part of the build again, with the new bytes", async () => {
+    const b = fakeStagingBucket();
+    await stageAll(b, null, RUN_A, pages(3));
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/a");
+    sync.startFrom(RUN_A);
+    // A deleted page's path that a site file of this build takes.
+    sync.remove("p0.html");
+    await put(sync, "p0.html", "a site file now");
+    await finish(sync, RUN_B);
+
+    expect(manifest(b, "b").files["p0.html"]).toEqual(html("a site file now"));
+    expect(b.objects.get("_slots/b/p0.html")?.toString()).toBe("a site file now");
+    expect(Object.keys(manifest(b, "b").files)).toHaveLength(3);
   });
 
   it("takes no file and no removal once the served build's files were carried over", async () => {
