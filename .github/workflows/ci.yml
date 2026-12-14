@@ -291,9 +291,13 @@ jobs:
     # coverage meets its floors.
     name: Lint, Typecheck, Migrate, Test, License
     needs: [lint, test]
-    # Always runs: a job skipped because a job it needs failed would report
-    # "skipped", which a required status check accepts as passing.
-    if: always()
+    # Runs when a job it needs failed: a job skipped for that would report
+    # "skipped", which a required status check accepts as passing. Not
+    # `always()`: a run that a newer commit cancelled (the concurrency group
+    # above) would still queue this job for a runner, and the newer run waits
+    # until it ends. Cancelled, it ends "cancelled" without a runner, which a
+    # required check does not accept either.
+    if: ${{ !cancelled() }}
     # Least-privilege GITHUB_TOKEN: read the repo + download / upload artifacts.
     permissions:
       contents: read
@@ -765,11 +769,12 @@ jobs:
   query-index-gate:
     name: Query index gate (unindexed filters)
     needs: query-index-gate-shard
-    # Always runs, so the plans of a failed shard are still judged and
-    # printed; it fails unless every shard passed. The verdict is one run's:
-    # a finding must be allowlisted whichever shard logged it, and an entry
-    # is stale only when no shard's plans matched it.
-    if: always()
+    # Runs when a shard failed, so its plans are still judged and printed;
+    # it fails unless every shard passed. The verdict is one run's: a finding
+    # must be allowlisted whichever shard logged it, and an entry is stale
+    # only when no shard's plans matched it. `!cancelled()`, not `always()`:
+    # see the `check` job.
+    if: ${{ !cancelled() }}
     # Least-privilege GITHUB_TOKEN: read the repo + download / upload artifacts.
     permissions:
       contents: read

@@ -43,6 +43,16 @@ describe("ci.yml concurrency", () => {
   });
 });
 
+describe("ci.yml jobs that run after a failure", () => {
+  it("use !cancelled(), not always(), so a cancelled run ends without waiting for a runner", () => {
+    // A job-level always() still runs in a cancelled run; the newer run of
+    // the same group stays pending until it has had a runner and ended.
+    const jobLevelIfs = workflow("ci.yml").match(/^ {4}if: .*$/gm) ?? [];
+    expect(jobLevelIfs.length).toBeGreaterThan(0);
+    for (const line of jobLevelIfs) expect(line).not.toContain("always()");
+  });
+});
+
 describe("the other workflows a pull request's push starts", () => {
   for (const name of ["release-images.yml", "bug-intake-image.yml"]) {
     it(`${name} cancels a pull request's superseded run and never a push's`, () => {
