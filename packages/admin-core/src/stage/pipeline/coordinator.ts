@@ -433,7 +433,7 @@ async function planRun(
     }
     await deps.backend.store.deletePrefix(pipelineKeys.keptPrefix(leftover));
     await deps.backend.store.deletePrefix(pipelineKeys.contentPrefix(leftover));
-    await deps.backend.store.delete([pipelineKeys.faces(leftover)]);
+    await deps.backend.store.delete([pipelineKeys.faces(leftover), pipelineKeys.entries(leftover)]);
     await deps.inTx("stage_pipeline.discard", async (tx) => {
       for (const host of consumerHosts()) await host.discarded?.(tx, { targetId, runId: leftover });
     });
@@ -622,6 +622,28 @@ async function planRun(
       contentReset,
     };
   });
+}
+
+/** What a Stage keeps of a built page for the Stage that keeps the page. */
+interface KeptEntry {
+  /** Its entries for the site files (`PageEntries`). */
+  readonly e: unknown;
+  /** The served paths of its files. */
+  readonly f: readonly string[];
+}
+
+/** The lines of an entries object by page id: `<page id>\t<JSON of a KeptEntry>`. */
+function entryLinesOf(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  let at = 0;
+  while (at < text.length) {
+    const end = text.indexOf("\n", at);
+    const line = text.slice(at, end === -1 ? text.length : end);
+    at = end === -1 ? text.length : end + 1;
+    const tab = line.indexOf("\t");
+    if (tab > 0) out.set(line.slice(0, tab), line);
+  }
+  return out;
 }
 
 /** One chunk of a run as the coordinator plans it. */
@@ -891,56 +913,47 @@ export async function runPipelineBuild(
     const pagesTotal = built.length;
     args.onProgress?.({ pagesDone: 0, pagesTotal });
 
-    // The pages this Stage keeps: their entries from the kept pack indexes.
-    // A sampled page's are what building it again must come out as.
+    // The pages this Stage keeps: their entries from the entries object the
+    // record's Stage kept, one object for the site with a line per page. A
+    // sampled page's are what building it again must come out as.
     const sampleRecorded = new Map<string, { row: RecordedRow; entries: unknown }>();
     const sampleMismatches: PipelineSampleMismatch[] = [];
+    /** This Stage's entries object: a line per built page (kept lines as they were). */
+    const entryLines: string[] = [];
     if (kept.length + sampled.length > 0 && session !== null && planned?.baseRunId != null) {
-      const byPack = new Map<string, { run: string; chunk: number; ids: string[] }>();
+      const from = planned.baseRunId;
+      const bytes = await deps.backend.store.get(pipelineKeys.entries(from));
+      if (bytes === null) {
+        throw new PipelineRunError(
+          `what the last Stage (build ${from}) kept of its pages for the site files is gone, and this Stage keeps ${kept.length} of them. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+        );
+      }
+      const lines = entryLinesOf(Buffer.from(bytes).toString("utf8"));
       for (const p of [...kept, ...sampled]) {
         const row = session.recorded.get(p.page_id);
-        if (row === undefined || !row.built || row.chunk === null) {
+        const line = lines.get(p.page_id);
+        if (row === undefined || !row.built || line === undefined) {
           throw new PipelineRunError(
-            `the plan keeps page ${p.page_id}, which the record does not hold as built (a Caelo bug)`,
+            `the plan keeps page ${p.page_id}, which the record of build ${from} does not hold as built (a Caelo bug)`,
           );
         }
-        const key = `${row.runId}/${row.chunk}`;
-        const pack = byPack.get(key) ?? { run: row.runId, chunk: row.chunk, ids: [] };
-        pack.ids.push(p.page_id);
-        byPack.set(key, pack);
-      }
-      for (const pack of byPack.values()) {
-        const bytes = await deps.backend.store.get(pipelineKeys.keptIndex(pack.run, pack.chunk));
-        if (bytes === null) {
-          throw new PipelineRunError(
-            `the kept index of build ${pack.run}, chunk ${pack.chunk}, is gone, and ${pack.ids.length} page(s) this Stage keeps are in it. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
-          );
+        const entry = parseJson(
+          Buffer.from(line.slice(line.indexOf("\t") + 1)),
+          "a kept page's entries",
+        ) as KeptEntry;
+        if (sample.has(p.page_id)) {
+          sampleRecorded.set(p.page_id, { row, entries: entry.e });
+          continue;
         }
-        const index = parseJson(bytes, "a kept pack index") as PackIndex;
-        const pages = new Map(index.pages.map((page) => [page.pageId, page]));
-        for (const id of pack.ids) {
-          const page = pages.get(id);
-          if (page === undefined) {
-            throw new PipelineRunError(
-              `the kept index of build ${pack.run}, chunk ${pack.chunk}, does not hold page ${id}, which the record says it does (a Caelo bug)`,
-            );
-          }
-          if (sample.has(id)) {
-            sampleRecorded.set(id, {
-              row: session.recorded.get(id) as RecordedRow,
-              entries: page.entries,
-            });
-            continue;
-          }
-          assembly.add({
-            pageId: id,
-            entries: page.entries as unknown as PageEntries,
-            keptFrom: planned.baseRunId,
-          });
-          pagesDone += 1;
-        }
-        args.onProgress?.({ pagesDone, pagesTotal });
+        assembly.add({
+          pageId: p.page_id,
+          entries: entry.e as unknown as PageEntries,
+          keptFrom: from,
+        });
+        entryLines.push(line);
+        pagesDone += 1;
       }
+      args.onProgress?.({ pagesDone, pagesTotal });
     }
     timer.lap("kept-pages");
 
@@ -1280,8 +1293,12 @@ export async function runPipelineBuild(
             return written;
           });
           same += wrote.same;
-          // The run's own copy of the validated index outlives it.
-          await deps.backend.store.put(pipelineKeys.keptIndex(runId, index), indexBytes);
+          // What the next Stage needs of a page it keeps: its entries for
+          // the site files, and its files' paths.
+          for (const page of packIndex.pages) {
+            const entry: KeptEntry = { e: page.entries, f: page.files.map((f) => f.path) };
+            entryLines.push(`${page.pageId}\t${JSON.stringify(entry)}`);
+          }
           recordMs += Date.now() - recordAt;
         }
         await store.delete([
@@ -1449,6 +1466,8 @@ export async function runPipelineBuild(
           }
         });
       }
+      // Every built page's entries, for the Stage that keeps the page.
+      await deps.backend.store.put(pipelineKeys.entries(runId), entryLines.join("\n"));
       // What page sets read of every page now: the next plan's "before".
       await deps.backend.store.put(
         pipelineKeys.faces(runId),
@@ -1456,9 +1475,9 @@ export async function runPipelineBuild(
           Object.fromEntries([...planned.faces].map(([id, f]) => [id, setFaceOf(f.face)])),
         ),
       );
-      // What a chunk kept (its pack index, its consumers' objects) goes
-      // once no row names the chunk: a whole run's by its prefix when no
-      // kept page is of that run, else chunk by chunk.
+      // What the consumers kept of a chunk goes once no row names the
+      // chunk: a whole run's by its prefix when no kept page is of that
+      // run, else chunk by chunk.
       const keptPacks = new Set<string>();
       const keptRuns = new Set<string>([runId]);
       for (const p of kept) {
@@ -1478,13 +1497,12 @@ export async function runPipelineBuild(
           retireRuns.add(row.runId);
           continue;
         }
-        retire.push(pipelineKeys.keptIndex(row.runId, row.chunk as number));
         for (const host of keeping) {
           retire.push(pipelineKeys.consumerKept(row.runId, row.chunk as number, host.name));
         }
       }
       for (const run of new Set([...session.recorded.values()].map((r) => r.runId))) {
-        if (run !== runId) retire.push(pipelineKeys.faces(run));
+        if (run !== runId) retire.push(pipelineKeys.faces(run), pipelineKeys.entries(run));
       }
       // A kept content object goes once no row names it: the pages this
       // Stage kept and the pages it rendered from kept content still do,

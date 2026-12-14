@@ -309,6 +309,15 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     expect(reused(next.plan)).toBe(PAGES);
     // Every kept content object is named by a page row, and none is left over.
     expect(await contentObjects()).toEqual(await contentPointers());
+    // One entries object and one faces object: the committed Stage's.
+    expect(await readdir(join(keptRoot(), "entries"))).toEqual([`${next.runId}.jsonl`]);
+    expect(await readdir(join(keptRoot(), "faces"))).toEqual([`${next.runId}.json`]);
+    // What the Stage left to delete in the store is deleted.
+    const [state] = (await site.sql(
+      (tx) =>
+        tx`SELECT purge FROM stage_pipeline_state WHERE target_id = ${site.stagingTargetId}::uuid`,
+    )) as { purge: string[] }[];
+    expect(state?.purge).toEqual([]);
   }, 300_000);
 
   it("with reuse switched off the same Stage reads every page, and builds the same files", async () => {
