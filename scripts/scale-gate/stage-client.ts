@@ -33,6 +33,10 @@ export interface FinishedStage {
   readonly phases: readonly RunPhase[];
   /** How the run planned its pages (`deploy_runs.build_plan`): full, or which pages it rendered. */
   readonly buildPlan: unknown;
+  /** When `stage_changes` was called, the run ended (`finished_at`) and the harness saw it done, in ms since the epoch. */
+  readonly stagedAt: number;
+  readonly runEndedAt: number;
+  readonly doneAt: number;
 }
 
 /**
@@ -92,13 +96,15 @@ export async function stageUntilDone(
 ): Promise<FinishedStage> {
   const since = ((await pg`SELECT clock_timestamp() AS t`) as { t: Date }[])[0]?.t ?? new Date(0);
   const t0 = performance.now();
+  const stagedAt = Date.now();
   await tool("stage_changes", {});
   for (;;) {
     const open = (await pg`
       SELECT count(*) FILTER (WHERE state <> 'done')::int AS open
         FROM build_orders WHERE created_at >= ${since}`) as { open: number }[];
     const rows = (await pg`
-      SELECT id::text AS id, status, page_count, error_message, phase_timings, build_plan
+      SELECT id::text AS id, status, page_count, error_message, phase_timings, build_plan,
+             (extract(epoch FROM finished_at) * 1000)::float8 AS ended_ms
         FROM deploy_runs
        WHERE build_kind = 'site' AND started_at >= ${since}
        ORDER BY started_at DESC LIMIT 1`) as {
@@ -108,6 +114,7 @@ export async function stageUntilDone(
       error_message: string | null;
       phase_timings: RunPhase[] | null;
       build_plan: unknown;
+      ended_ms: number | null;
     }[];
     const run = rows[0];
     if (run && (open[0]?.open ?? 0) === 0 && run.status !== "pending" && run.status !== "running") {
@@ -122,6 +129,9 @@ export async function stageUntilDone(
         pageCount: n,
         phases: run.phase_timings ?? [],
         buildPlan: run.build_plan,
+        stagedAt,
+        runEndedAt: Math.round(run.ended_ms ?? Date.now()),
+        doneAt: Date.now(),
       };
     }
     await Bun.sleep(500);

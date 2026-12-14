@@ -23,7 +23,7 @@
  * history and ≈0.4·N pending ones spread over 20 open chats on the shared
  * draft; an owner and five editors with sessions; twenty Power-MCP tokens.
  *
- * #1390 — every shipped plugin is active, with the site data its
+ * #1390 — every shipped plugin is active (`--plugins` picks fewer, #1872), with the site data its
  * background work and render hooks need: a video module embedding a
  * third-party player on every 20th page (the consent-manager's scans and
  * change consumer judge it), the placeholders of every plugin component
@@ -44,7 +44,7 @@ import {
 } from "../../packages/admin-core/src/__tests__/rows-read/history-shape.ts";
 import { registerAdminOps } from "../../packages/admin-core/src/register.ts";
 import { articleBodySql, moduleCss } from "./page-weight.ts";
-import { COMPONENT_PLUGIN_SLUGS, SHIPPED_PLUGINS } from "./plugins.ts";
+import { COMPONENT_PLUGIN_SLUGS, draftPluginTables, selectPlugins } from "./plugins.ts";
 import { HEADER_MENU_LIST } from "./stage-client.ts";
 
 /** What the runner needs to drive the seeded site. */
@@ -118,12 +118,13 @@ const FOOTER_LINKS = 24;
  * international-site's language switcher with its German label (as
  * `translate_chrome` writes it). Footer: a module showing a shared list of
  * links. Each with its own stylesheet. Through the real operations, like
- * the rest of the structure.
+ * the rest of the structure. Without international-site, no switcher.
  */
 async function seedChrome(
   op: RunOp,
   ownerCtx: ExecutionContext,
   pages: ReadonlyArray<{ readonly id: string }>,
+  languageSwitcher: boolean,
 ): Promise<void> {
   const linkTo = (i: number) => {
     const page = pages[i];
@@ -219,6 +220,7 @@ async function seedChrome(
     blockName: "footer",
     moduleIds: [footer.moduleId],
   });
+  if (!languageSwitcher) return;
   await op(ownerCtx, "modules.insert_from_plugin_template", {
     plugin: "international-site",
     template: "language-switcher",
@@ -272,6 +274,12 @@ async function main(): Promise<void> {
   if (!Number.isFinite(historyFactor) || historyFactor <= 0)
     throw new Error("--history-factor must be a positive number");
   const headerMenu = process.argv.includes("--header-menu");
+  // Epic #1872 — the plugins the site runs with: all (the gate's shape),
+  // none (the core alone) or a comma list. What a plugin's site data needs
+  // (locales, language versions, placeholders, template copies, ratings,
+  // draft plugin rows) is seeded only for an active plugin.
+  const plugins = selectPlugins(argValue("--plugins", "all"));
+  const active = new Set(plugins.map((p) => p.slug));
   // Epic #1872 — the article's text per page, in KB (default: 0.6 KB of
   // lorem ipsum, what the flow budget's sites are recorded with).
   const articleKbArg = argValue("--article-kb", "");
@@ -351,34 +359,39 @@ async function main(): Promise<void> {
     });
     step("people + AI provider");
 
-    // --- Every shipped plugin, active (#1390). Newsletter sends mail, so
-    // its activation needs a configured transport first (#1332). Nothing
-    // listens on the port: the load subscribes nobody, so nothing is sent.
-    await op(SYS, "email_config.set", {
-      transport: "smtp",
-      fromAddress: "news@scale-gate.example",
-      config: { host: "127.0.0.1", port: 2525, secure: false },
-    });
+    // --- The chosen plugins, active (every shipped one by default, #1390).
+    // Newsletter sends mail, so its activation needs a configured transport
+    // first (#1332). Nothing listens on the port: the load subscribes
+    // nobody, so nothing is sent.
+    if (active.has("newsletter")) {
+      await op(SYS, "email_config.set", {
+        transport: "smtp",
+        fromAddress: "news@scale-gate.example",
+        config: { host: "127.0.0.1", port: 2525, secure: false },
+      });
+    }
     const report = await bootstrap({
       infra: { adapter, registry },
       pluginsRoot: "/dev/null/unused",
       systemActorId: SYSTEM_ACTOR_ID,
-      testPlugins: SHIPPED_PLUGINS.map((definition) => ({ definition })),
+      testPlugins: plugins.map((definition) => ({ definition })),
     });
-    if (report.failed.length > 0 || report.loaded.length !== SHIPPED_PLUGINS.length)
+    if (report.failed.length > 0 || report.loaded.length !== plugins.length)
       throw new Error(`plugin bootstrap: ${JSON.stringify(report)}`);
-    const locales = await runPluginOperation({
-      invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
-      pluginSlug: "international-site",
-      operationName: "set_locales",
-      args: {
-        locales: [
-          { code: "en", displayName: "English", urlStrategy: "none", isDefault: true },
-          { code: "de", displayName: "Deutsch", urlStrategy: "subdirectory", isDefault: false },
-        ],
-      },
-    });
-    if (!locales.ok) throw new Error(`set_locales: ${locales.error.message}`);
+    if (active.has("international-site")) {
+      const locales = await runPluginOperation({
+        invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+        pluginSlug: "international-site",
+        operationName: "set_locales",
+        args: {
+          locales: [
+            { code: "en", displayName: "English", urlStrategy: "none", isDefault: true },
+            { code: "de", displayName: "Deutsch", urlStrategy: "subdirectory", isDefault: false },
+          ],
+        },
+      });
+      if (!locales.ok) throw new Error(`set_locales: ${locales.error.message}`);
+    }
     // #1829 — a form is a module; save_forms registers the fields it sends.
     const formModule = await op<{ moduleId: string }>(SYS, "modules.create", {
       slug: "sg-contact-form",
@@ -389,14 +402,16 @@ async function main(): Promise<void> {
         '<button type="submit"></button><p data-form-status><span data-form-sent hidden></span>' +
         "<span data-form-error hidden></span></p></form>",
     });
-    const form = await runPluginOperation({
-      invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
-      pluginSlug: "forms",
-      operationName: "save_forms",
-      args: { moduleIds: [formModule.moduleId] },
-    });
-    if (!form.ok) throw new Error(`save_forms: ${form.error.message}`);
-    step(`plugins (${report.loaded.map((p) => p.slug).join(", ")}) + locales + form`);
+    if (active.has("forms")) {
+      const form = await runPluginOperation({
+        invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+        pluginSlug: "forms",
+        operationName: "save_forms",
+        args: { moduleIds: [formModule.moduleId] },
+      });
+      if (!form.ok) throw new Error(`save_forms: ${form.error.message}`);
+    }
+    step(`plugins (${report.loaded.map((p) => p.slug).join(", ") || "none"}) + locales + form`);
 
     // --- Structure: categories, a news page type, modules, a mega menu.
     const vocab = await op<{ lists: { id: string }[] }>(SYS, "lists.upsert_many", {
@@ -530,7 +545,9 @@ async function main(): Promise<void> {
       (tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = 'international-site'`,
     )) as unknown as { id: string }[];
     const pluginId = pluginRows[0]?.id ?? "";
-    if (!pageTypeId || !pluginId) throw new Error("page type or plugin row missing");
+    if (!pageTypeId) throw new Error("page type missing");
+    if (active.has("international-site") && !pluginId)
+      throw new Error("international-site row missing");
 
     await asSystem(async (tx) => {
       await tx.unsafe(`
@@ -602,6 +619,9 @@ async function main(): Promise<void> {
         INSERT INTO pages_seo (page_id, meta_description)
         SELECT id, 'About ' || title FROM pages
         ON CONFLICT (page_id) DO UPDATE SET meta_description = EXCLUDED.meta_description`);
+      // The language versions are international-site's: without it the
+      // German pages are pages of their own.
+      if (!active.has("international-site")) return;
       await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${pluginId}', true)`);
       await tx.unsafe(`
         WITH pairs AS (
@@ -626,6 +646,8 @@ async function main(): Promise<void> {
     )) as unknown as { id: string; path: string }[];
     const placeholders: { pageId: string; moduleId: string }[] = [];
     for (const [k, slug] of COMPONENT_PLUGIN_SLUGS.entries()) {
+      // A placeholder of an inactive plugin would name a component nothing serves.
+      if (!active.has(slug)) continue;
       for (let j = 0; j < COMPONENT_PAGES_PER_PLUGIN; j += 1) {
         // Editors walk the pages in steps of 7 (run.ts): these come early.
         const page = editorPages[((k * COMPONENT_PAGES_PER_PLUGIN + j) * 7) % editorPages.length];
@@ -641,6 +663,7 @@ async function main(): Promise<void> {
       }
     }
     await asSystem(async (tx) => {
+      if (placeholders.length === 0) return;
       await tx.unsafe(`
         WITH p AS MATERIALIZED (
                SELECT x."pageId" AS page_id, x."moduleId" AS module_id, gen_random_uuid() AS ci_id
@@ -661,6 +684,7 @@ async function main(): Promise<void> {
       ["ratings", "page-rating"],
     ];
     for (const [k, [plugin, template]] of templateCopies.entries()) {
+      if (!active.has(plugin)) continue;
       const pageIds = [
         ...new Set(
           Array.from({ length: COMPONENT_PAGES_PER_PLUGIN }, (_, j) => {
@@ -682,22 +706,25 @@ async function main(): Promise<void> {
       (tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = 'ratings'`,
     )) as unknown as { id: string }[];
     const ratingsId = ratingsRows[0]?.id ?? "";
-    if (!ratingsId) throw new Error("ratings plugin row missing");
-    const rated = (await asSystem(
-      (tx) => tx`SELECT id::text AS id, slug FROM pages
-                 WHERE slug ~ '^news-[0-9]+$' AND substring(slug from 6)::int % 10 = 3`,
-    )) as unknown as { id: string; slug: string }[];
-    await rawPublic.begin(async (tx) => {
-      await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${ratingsId}', true)`);
-      await tx.unsafe(`
+    if (active.has("ratings") && !ratingsId) throw new Error("ratings plugin row missing");
+    const rated = active.has("ratings")
+      ? ((await asSystem(
+          (tx) => tx`SELECT id::text AS id, slug FROM pages
+                     WHERE slug ~ '^news-[0-9]+$' AND substring(slug from 6)::int % 10 = 3`,
+        )) as unknown as { id: string; slug: string }[])
+      : [];
+    if (rated.length > 0)
+      await rawPublic.begin(async (tx) => {
+        await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${ratingsId}', true)`);
+        await tx.unsafe(`
         INSERT INTO plugin_ratings.ratings (page_id, visitor_id, score, created_at)
         SELECT p.id::uuid, 'sg-visitor-' || v, 1 + (abs(hashtext(p.slug || v::text)) % 5), now()
         FROM unnest(ARRAY['${rated.map((p) => p.id).join("','")}']::text[],
                     ARRAY['${rated.map((p) => p.slug).join("','")}']::text[]) AS p(id, slug),
              generate_series(1, 3) v`);
-    });
+      });
     step(
-      `plugin data: ${placeholders.length} component placements, ${templateCopies.length} template copies, ${rated.length * 3} ratings`,
+      `plugin data: ${placeholders.length} component placements, ${templateCopies.filter(([p]) => active.has(p)).length} template copies, ${rated.length * 3} ratings`,
     );
 
     // --- Chats: twenty open chats on the shared draft, one per editor.
@@ -802,22 +829,27 @@ async function main(): Promise<void> {
           // they had there (23 : 12). Site-search's module report, two
           // thirds of it then, has no draft since manifest format 2 (epic
           // #1893): a Stage rewrites it without row snapshots.
-          pluginTables: [
-            {
-              pluginId: pluginIdOf("consent-manager"),
-              schema: "plugin_consent_manager",
-              table: "value_hosts",
-              rows: Math.max(50, Math.round(13.9 * n)),
-              share: 66,
-            },
-            {
-              pluginId: pluginIdOf("international-site"),
-              schema: "plugin_international_site",
-              table: "page_prop_translations",
-              rows: Math.max(20, Math.round(1.3 * n)),
-              share: 34,
-            },
-          ],
+          // With only some plugins active (#1872's per-plugin deltas), the
+          // active ones keep their ratio; with neither, there are none.
+          pluginTables: draftPluginTables(
+            [
+              {
+                slug: "consent-manager",
+                schema: "plugin_consent_manager",
+                table: "value_hosts",
+                rows: Math.max(50, Math.round(13.9 * n)),
+                share: 66,
+              },
+              {
+                slug: "international-site",
+                schema: "plugin_international_site",
+                table: "page_prop_translations",
+                rows: Math.max(20, Math.round(1.3 * n)),
+                share: 34,
+              },
+            ].filter((t) => active.has(t.slug)),
+            pluginIdOf,
+          ),
         });
         for (const t of SHAPE_HISTORY_TABLES) {
           await tx.unsafe(`ALTER TABLE ${t} ENABLE TRIGGER caelo_journal_insert`);
@@ -893,7 +925,7 @@ async function main(): Promise<void> {
       // changed menu entry then reaches every page (stage-time.ts
       // `--scenarios`). Off by default: the flow budget's sites have no
       // chrome, and their recorded numbers stay comparable.
-      await seedChrome(op, ownerCtx, editorPages);
+      await seedChrome(op, ownerCtx, editorPages, active.has("international-site"));
       step("header menu, language switcher, footer links");
     }
 

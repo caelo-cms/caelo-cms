@@ -17,9 +17,13 @@
 # (`workflow_dispatch` with `smallest_install`, or another `pages`): the
 # fixture with searchVIU's chrome and page weight, Postgres at db-f1-micro's
 # size and CPU share and the admin at Cloud Run's 1 vCPU / 2 GiB (as the
-# scale gate caps them, docs/dev/scale-gate.md), staged cold, after a header
-# menu change and after a one-page change (stage-time.ts --scenarios). It
-# measures and holds no budget; docs/dev/scale-gate.md has the numbers.
+# scale gate caps them, docs/dev/scale-gate.md), staged cold and then after
+# the changes `sequence` names (a module every page shows, a header menu
+# entry, one page; stage-time.ts --scenarios), with every shipped plugin
+# active or the ones `plugins` names (`none`: the core alone). Each Stage
+# reports its phases' CPU, throttled time and memory and where its database
+# time went. It measures and holds no budget; docs/dev/scale-gate.md has
+# the numbers.
 
 name: Stage time
 
@@ -42,6 +46,14 @@ on:
         description: "With the scenarios: CPU profiles of the admin and of each generator run (Bun --cpu-prof-md, in the artifact). Slows the run; time it without."
         type: boolean
         default: false
+      plugins:
+        description: "With the scenarios: the active plugins. all (every shipped plugin), none (the core alone), or a comma list of slugs."
+        type: string
+        default: "all"
+      sequence:
+        description: "With the scenarios: the Stages after the cold one, comma-separated (update, header-menu, one-page)."
+        type: string
+        default: "update,header-menu,one-page"
 
 permissions:
   contents: read
@@ -54,7 +66,7 @@ concurrency:
 
 jobs:
   stage-time:
-    name: ${{ (inputs.smallest_install || (inputs.pages || '3620') != '3620') && format('Stage scenarios ({0} pages{1})', inputs.pages || '3620', inputs.smallest_install && ', smallest install' || '') || 'Full Stage time per page (3,620 pages)' }}
+    name: ${{ (inputs.smallest_install || (inputs.pages || '3620') != '3620') && format('Stage scenarios ({0} pages{1}, plugins {2})', inputs.pages || '3620', inputs.smallest_install && ', smallest install' || '', inputs.plugins || 'all') || 'Full Stage time per page (3,620 pages)' }}
     # On a pull request only with the label; the nightly and manual runs always.
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'stage-time')
     runs-on: ubuntu-latest
@@ -89,6 +101,8 @@ jobs:
       STAGE_SCENARIOS: ${{ (inputs.smallest_install || (inputs.pages || '3620') != '3620') && '1' || '' }}
       SMALLEST_INSTALL: ${{ inputs.smallest_install && '1' || '' }}
       CPU_PROFILE: ${{ inputs.cpu_profile && '1' || '' }}
+      STAGE_PLUGINS: ${{ inputs.plugins || 'all' }}
+      STAGE_SEQUENCE: ${{ inputs.sequence || 'update,header-menu,one-page' }}
       ORIGIN: http://localhost:4391
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,6 +114,17 @@ jobs:
           esac
           if [ "$SCALE_GATE_PAGES" -lt 100 ] || [ "$SCALE_GATE_PAGES" -gt 50000 ]; then
             echo "pages must be between 100 and 50000, got $SCALE_GATE_PAGES"; exit 1
+          fi
+          # The fixture and the harness check the names themselves; this
+          # keeps anything else out of the shell.
+          case "$STAGE_PLUGINS" in
+            ''|*[!a-z0-9,-]*) echo "plugins must be all, none or slugs with commas, got '$STAGE_PLUGINS'"; exit 1 ;;
+          esac
+          case "$STAGE_SEQUENCE" in
+            ''|*[!a-z,-]*) echo "sequence must be scenario names with commas, got '$STAGE_SEQUENCE'"; exit 1 ;;
+          esac
+          if [ "$STAGE_SCENARIOS" != "1" ] && [ "$STAGE_PLUGINS" != "all" ]; then
+            echo "the nightly run (3620 pages, no caps) runs with every plugin; plugins needs smallest_install or another page count"; exit 1
           fi
 
       # 50,000 pages of about 66 KB are some 3 GB a build and the self-hosted
@@ -176,7 +201,7 @@ jobs:
           weight=""
           if [ "$STAGE_SCENARIOS" = "1" ]; then weight="--header-menu --article-kb 14"; fi
           bun scripts/scale-gate/fixture.ts --out stage-time/fixture.json \
-            --history searchviu --history-factor 0.1 $weight
+            --history searchviu --history-factor 0.1 --plugins "$STAGE_PLUGINS" $weight
 
       # The admin (scripts/scale-gate/stage-time-admin.sh): the production
       # build in `oven/bun:1.4.5`, the generator its child in the same
@@ -254,10 +279,19 @@ jobs:
         if: env.STAGE_SCENARIOS == '1'
         run: |
           set -o pipefail
+          status=0
           bun scripts/scale-gate/stage-time.ts --scenarios --sequence cold --append \
             --fixture stage-time/fixture.json --base-url "$ORIGIN" --out stage-time/scenarios.json \
             --pg-container stage-time-pg --admin-container stage-time-admin \
-            --audit-timeout-minutes 30 2>&1 | tee stage-time/verdict-cold.txt
+            --audit-timeout-minutes 30 2>&1 | tee stage-time/verdict-cold.txt || status=$?
+          # A cold Stage that did not finish still says where its time went.
+          if [ "$status" != "0" ]; then
+            {
+              echo "### The cold Stage did not finish ($SCALE_GATE_PAGES pages, plugins $STAGE_PLUGINS)"
+              sed -n '/^[0-9]* pages, /,$p' stage-time/verdict-cold.txt
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
 
       - name: Upload the cold Stage
         if: always() && env.STAGE_SCENARIOS == '1'
@@ -271,13 +305,13 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Stage after a header menu change and a one-page change, twice
+      - name: Stage after the changes of the sequence
         if: env.STAGE_SCENARIOS == '1'
         run: |
           set -o pipefail
           status=0
           bun scripts/scale-gate/stage-time.ts --scenarios --append \
-            --sequence header-menu,one-page,header-menu,one-page \
+            --sequence "$STAGE_SEQUENCE" \
             --fixture stage-time/fixture.json --base-url "$ORIGIN" --out stage-time/scenarios.json \
             --pg-container stage-time-pg --admin-container stage-time-admin \
             --audit-timeout-minutes 30 2>&1 | tee stage-time/verdict.txt || status=$?
@@ -288,7 +322,7 @@ jobs:
             echo "$size"
           fi
           {
-            echo "### Stage scenarios ($SCALE_GATE_PAGES pages${SMALLEST_INSTALL:+, smallest install})"
+            echo "### Stage scenarios ($SCALE_GATE_PAGES pages${SMALLEST_INSTALL:+, smallest install}, plugins $STAGE_PLUGINS)"
             echo "$size"
             sed -n '/^[0-9]* pages, /,$p' stage-time/verdict.txt
           } >> "$GITHUB_STEP_SUMMARY"
