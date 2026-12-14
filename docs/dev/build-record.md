@@ -302,9 +302,15 @@ exact union of two parts:
 
 The readers of a key are the pages with an own row of it, the groups that
 hold it and the pages naming those groups, each an equality lookup,
-leakproof and indexed (`readersOf`; the pages by the groups' hashes as
-values, `stage_page_deps_key_group_idx`: a join would be estimated from the
-column's few distinct values and read every page's row). A
+leakproof and indexed (`readersOf`). The own rows are asked by key alone,
+behind a fence (`OFFSET 0`), and the target is checked on the few rows that
+come back: with both conditions in one scan, Postgres 17 costs the
+page-keyed primary key as if it could skip to each key and reads every own
+row of the target (3,000 buffers for one reader at 3,620 pages, where the
+hash index reads 3 to 6, with statistics or without). The pages naming the
+groups are asked by the groups' hashes as values
+(`stage_page_deps_key_group_idx`): a join would be estimated from the
+column's few distinct values and read every page's row. A
 group is only ever a subset of the keys of each page that names it, and the
 own keys are a page's keys outside its group, so the readers are exactly
 the pages whose array holds the key, however the groups were chosen. Their
