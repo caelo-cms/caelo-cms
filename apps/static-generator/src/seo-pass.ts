@@ -54,7 +54,7 @@ import {
   type SitemapAlternates,
 } from "@caelo-cms/plugin-host";
 import { SITEMAP_KIND_FILES } from "@caelo-cms/plugin-sdk";
-import type { TransactionRunner } from "@caelo-cms/query-api";
+import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import {
   ARTICLE_MODIFIED_TIME_PENDING,
   applyDocumentLanguage,
@@ -246,11 +246,6 @@ export interface SeoPageEntries {
   readonly readKeys?: readonly string[];
 }
 
-/** A JSON value bound as one jsonb parameter. */
-function jsonb(value: unknown): ReturnType<typeof sql> {
-  return sql`(${JSON.stringify(value)}::text)::jsonb`;
-}
-
 /** The `pages_seo` head columns of a bundle row (#1752). */
 interface HeadFieldRow {
   seo_title: string;
@@ -376,7 +371,7 @@ export async function readSeoBundleRows(
     FROM pages p
     JOIN page_types pt ON pt.id = p.page_type_id
     LEFT JOIN pages_seo s ON s.page_id = p.id
-    WHERE p.id IN (SELECT jsonb_array_elements_text(${jsonb(ids)})::uuid)
+    WHERE p.id = ANY(${uuidArray(ids)})
       AND p.deleted_at IS NULL
   `)) as unknown as SeoBundleRow[];
 }
