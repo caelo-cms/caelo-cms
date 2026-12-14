@@ -39,6 +39,8 @@ export interface CgroupSample {
   readonly memoryBytes: number;
   /** Of `memoryBytes`, anonymous memory (the processes' own, not the page cache). */
   readonly anonBytes: number;
+  /** Processes the kernel killed for memory in the cgroup since it started (`memory.events` oom_kill). */
+  readonly oomKills: number;
 }
 
 /** Where a container's cgroup is read. */
@@ -49,6 +51,13 @@ export interface CgroupSource {
   read(): Promise<Omit<CgroupSample, "t">>;
 }
 
+/** `oom_kill` of a cgroup v2 `memory.events`: processes killed for memory. */
+export function oomKillsOf(memoryEvents: string): number {
+  const line = memoryEvents.split("\n").find((l) => l.startsWith("oom_kill "));
+  if (!line) throw new Error(`memory.events has no oom_kill line: ${memoryEvents.slice(0, 200)}`);
+  return Number(line.slice(9).trim());
+}
+
 /** `anon` of a cgroup v2 `memory.stat`, in bytes. */
 export function anonOf(memoryStat: string): number {
   const line = memoryStat.split("\n").find((l) => l.startsWith("anon "));
@@ -56,21 +65,27 @@ export function anonOf(memoryStat: string): number {
   return Number(line.slice(5).trim());
 }
 
-function sampleOf(cpuStat: string, memoryCurrent: string, memoryStat: string) {
+function sampleOf(
+  cpuStat: string,
+  memoryCurrent: string,
+  memoryStat: string,
+  memoryEvents: string,
+) {
   const cpu = parseCpuStat(cpuStat);
   return {
     usageUsec: cpu.usageUsec,
     throttledUsec: cpu.throttledUsec,
     memoryBytes: Number(memoryCurrent.trim()),
     anonBytes: anonOf(memoryStat),
+    oomKills: oomKillsOf(memoryEvents),
   };
 }
 
 async function command(args: readonly string[]): Promise<string> {
   const child = Bun.spawn([...args], { stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
+    Bun.readableStreamToText(child.stdout),
+    Bun.readableStreamToText(child.stderr),
     child.exited,
   ]);
   if (code !== 0) throw new Error(`${args.join(" ")} exited ${code}: ${err.trim()}`);
@@ -96,12 +111,13 @@ export async function openCgroup(container: string): Promise<CgroupSource> {
       container,
       via: "host",
       read: async () => {
-        const [cpu, current, stat] = await Promise.all([
+        const [cpu, current, stat, events] = await Promise.all([
           file("cpu.stat"),
           file("memory.current"),
           file("memory.stat"),
+          file("memory.events"),
         ]);
-        return sampleOf(cpu, current, stat);
+        return sampleOf(cpu, current, stat, events);
       },
     };
   }
@@ -112,10 +128,10 @@ export async function openCgroup(container: string): Promise<CgroupSource> {
       const out = await dockerExec(container, [
         "sh",
         "-c",
-        "cat /sys/fs/cgroup/cpu.stat; echo ---; cat /sys/fs/cgroup/memory.current; echo ---; cat /sys/fs/cgroup/memory.stat",
+        "cat /sys/fs/cgroup/cpu.stat; echo ---; cat /sys/fs/cgroup/memory.current; echo ---; cat /sys/fs/cgroup/memory.stat; echo ---; cat /sys/fs/cgroup/memory.events",
       ]);
-      const [cpu = "", current = "", stat = ""] = out.split("---\n");
-      return sampleOf(cpu, current, stat);
+      const [cpu = "", current = "", stat = "", events = ""] = out.split("---\n");
+      return sampleOf(cpu, current, stat, events);
     },
   };
 }
@@ -178,6 +194,15 @@ export class ResourceTimeline {
   /** The samples so far (sampling goes on). */
   snapshot(): TimelineSamples {
     return { admin: [...this.#admin], postgres: [...this.#postgres], errors: [...this.#errors] };
+  }
+
+  /** Processes the kernel killed for memory in each container since sampling began. */
+  oomKillsSince(): { readonly admin: number; readonly postgres: number } {
+    const since = (s: readonly CgroupSample[]) =>
+      s.length === 0
+        ? 0
+        : (s[s.length - 1] as CgroupSample).oomKills - (s[0] as CgroupSample).oomKills;
+    return { admin: since(this.#admin), postgres: since(this.#postgres) };
   }
 
   /** Stop sampling, after one last sample. */

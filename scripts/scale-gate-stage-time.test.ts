@@ -23,6 +23,7 @@ import {
   familiesOf,
   familyOf,
   firstWriteTarget,
+  oomKillsOf,
   RECORD_WRITE,
   runWindows,
   type StatementCost,
@@ -219,6 +220,7 @@ describe("the Stage scenarios at the smallest install's caps (#1872, decision 20
         indexMs: 120_000,
         indexFailed: 0,
         ticks: 1,
+        tickErrors: [],
         admin: null,
         postgres: null,
         database: null,
@@ -228,6 +230,7 @@ describe("the Stage scenarios at the smallest install's caps (#1872, decision 20
     };
     const text = formatScenarios({
       pages: 50_000,
+      cpuModel: null,
       plugins: [],
       cgroups: { admin: "host", postgres: "host" },
       timelineErrors: [],
@@ -429,6 +432,7 @@ describe("a Stage's resources phase by phase (stage-accounting.ts)", () => {
     throttledUsec: throttled * 1e6,
     memoryBytes: memMb * 2 ** 20,
     anonBytes: (memMb / 2) * 2 ** 20,
+    oomKills: 0,
   });
   const admin = Array.from({ length: 11 }, (_, i) => sample(1000 + i * 1000, i, 0, 100 + i));
   const postgres = Array.from({ length: 11 }, (_, i) =>
@@ -513,9 +517,11 @@ describe("a Stage's resources phase by phase (stage-accounting.ts)", () => {
     expect(compose?.processPeakRssMb).toBe(400);
   });
 
-  it("reads anonymous memory from memory.stat", () => {
+  it("reads anonymous memory from memory.stat and the kills for memory from memory.events", () => {
     expect(anonOf("anon 4096\nfile 8192\n")).toBe(4096);
     expect(() => anonOf("file 1\n")).toThrow("no anon line");
+    expect(oomKillsOf("low 0\nhigh 0\nmax 12\noom 1\noom_kill 1\noom_group_kill 0\n")).toBe(1);
+    expect(() => oomKillsOf("max 0\n")).toThrow("no oom_kill line");
   });
 });
 
