@@ -65,11 +65,14 @@ describe("the run manifest", () => {
     ).toBeFalse();
   });
 
-  it("names objects by file or https URLs only", () => {
+  it("names objects by URL: any scheme with a transport, never plain http", () => {
     const m = manifest(1, 1);
-    expect(
-      runManifestSchema.safeParse({ ...m, summaries: ["http://example.com/x"] }).success,
-    ).toBeFalse();
+    const withSummary = (url: string) =>
+      runManifestSchema.safeParse({ ...m, summaries: [url] }).success;
+    expect(withSummary("https://storage.example/x?sig=1")).toBeTrue();
+    expect(withSummary("gs://bucket/runs/1/out/0.json")).toBeTrue();
+    expect(withSummary("http://example.com/x")).toBeFalse();
+    expect(withSummary("/tmp/x")).toBeFalse();
   });
 });
 

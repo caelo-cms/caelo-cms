@@ -33,7 +33,18 @@ export type SegmentName = (typeof SEGMENT_NAMES)[number];
 
 const sha256Hex = z.string().regex(/^[0-9a-f]{64}$/);
 const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
-const url = z.string().regex(/^(file|https):\/\//);
+/**
+ * An object's URL. The scheme decides the transport (`transports.ts`): a
+ * shard ships `file` and `https` and takes further schemes by registration
+ * (a bucket scheme a job's own identity reads and writes, say), so the
+ * manifest does not fix the set. Plain `http` is refused: nothing of a run
+ * travels unencrypted.
+ */
+const url = z
+  .string()
+  .max(8192)
+  .regex(/^[a-z][a-z0-9+.-]*:\/\//)
+  .refine((u) => !u.startsWith("http://"), "plain http is not a transport");
 
 export const segmentRefSchema = z
   .object({

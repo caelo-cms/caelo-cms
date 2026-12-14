@@ -63,12 +63,23 @@ and the coordinator ingests results as they appear.
 ## 3. Objects and URLs
 
 Every object of a run is named in the manifest by a URL the shard uses as it
-is. Two schemes:
+is. The URL's scheme picks the transport
+(`apps/static-generator/src/pipeline/transports.ts`). Two ship with the shard:
 
 | Scheme | Read | Write |
 |---|---|---|
 | `file://<absolute path>` | read the file; a missing file is "not there yet" | write `<path>.tmp-<random>` and rename it over `<path>` |
 | `https://…` (a signed URL) | `GET`; `404` is "not there yet"; any other status but `200` fails the chunk | `PUT` with `Content-Type: application/octet-stream` and no other header; any status but `200`/`201` fails the chunk |
+
+The set is open: a transport for another scheme is registered with
+`registerTransport(scheme, transport)` before the shard starts (a bucket
+scheme the job's own identity may read inputs from and create outputs under,
+which needs no signature per object). A transport is three calls: `read(url)`
+(the bytes, or null when the object is not there yet), `write(url, bytes)`,
+and nothing else. The manifest schema accepts any scheme but plain `http`; a
+shard that meets a scheme it has no transport for ends with exit 2 before its
+first chunk. `PipelineStore` (section 10) hands out the URLs, so the scheme is
+the store's choice.
 
 A shard never builds a URL, never lists, and never deletes. All JSON is
 UTF-8 without a byte order mark. Objects are not compressed in version 1.
@@ -258,7 +269,7 @@ summary. It prints one JSON line per chunk on stdout
 |---|---|
 | 0 | every chunk of this shard has an `ok: true` result, and the summary is written |
 | 1 | a chunk failed; its result says why, when it could be written |
-| 2 | bad invocation, unreadable manifest, a bundle segment that does not match its digest |
+| 2 | bad invocation, unreadable manifest, a URL scheme without a transport, a bundle segment that does not match its digest |
 
 A shard that is started again (a retried task) renders all its chunks again.
 Its outputs are deterministic for a run, so writing an object a second time
@@ -432,6 +443,11 @@ row and its old row is closed; a page it keeps is not touched. Commit is one
 update of the state row. A run that fails leaves rows no reader sees; the
 next Stage removes them before it writes. So a failed Stage never costs a
 build of every page, and nothing is copied.
+
+Rows a commit supersedes (`gen_to` at or below the committed generation) are
+collected after it, a slice of pages per statement, off the Stage's path; a
+Stage that finds some left (the collection was cut short) collects them
+before it writes.
 
 **Derived state** (CLAUDE.md §2): the record is rebuilt from source by a
 build of every page (`stage_pipeline.rebuild`, "Build everything again");
