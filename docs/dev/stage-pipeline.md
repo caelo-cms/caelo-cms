@@ -831,6 +831,25 @@ run before a file is kept; `deploy.trigger` files the bug and builds every
 page in the same Stage. The sampled pages' reads go with the mismatch, so a
 change that landed while the Stage built is told apart from a planner miss.
 
+**A build that starts from the served one.** A Stage that keeps most pages
+does not take their files over one by one. It asks the output to start from
+the build staging serves (`BuildOutput.startFrom(baseRun)`): every file of
+that build is part of the new one until it is written or removed. The
+coordinator then hands over the files of the pages it rendered, each path
+once, and names what is gone (`remove`): the files of pages that left the
+build, a file a page rendered again no longer has (from the paths the
+entries object holds, once every page is written, so a path another page
+took over stays), a site-level file the base had and this build has not
+(the record's facts hold every site-level file's hash; one whose bytes the
+base holds is not written again), a page script no page names any more (the
+entries object names the build's shared assets). Media and fonts are not
+the output's files: a publisher delivers what the asset references name;
+in a local build directory the assembly drops the links that are gone. The
+disk output takes the base's tree over as hard links in one pass and never
+writes into the base; a publisher's upload carries the served build's file
+list over. Where an output cannot start from the base, and in a Stage that
+renders most pages, every kept file is taken over by a `keep`, as before.
+
 **Derived state** (CLAUDE.md §2): rebuilt from source by a build of every
 page (`stage_pipeline.rebuild` empties the record; "Build everything again"
 does it for one Stage); maintained == rebuilt is
@@ -840,6 +859,15 @@ backfill: without a record the first Stage builds every page.
 
 **Not yet:**
 
+- The site files are still assembled from every built page's entries at
+  every Stage (the sitemap, the feed, the routing manifest, the content
+  types, the security headers' facts, the reports). Measured, that is small
+  (0.1 s of a one-page Stage at 7,240 pages); what grew with the site in
+  the assembly was the file-by-file keep, which a build that starts from
+  the served one no longer does (below).
+- The plan reads every page's face and every page's row of the record at
+  every Stage, to compare them: about 1.3 s and 1.2 s of a one-page Stage
+  at 50,000 pages.
 - The chrome splice: a change every page shows (the header menu) and the
   first Stage after an update render every page again, from kept content.
 - The quality audit keeps its per-page facts by the generator's record
@@ -878,5 +906,48 @@ backfill: without a record the first Stage builds every page.
 
 ## 14. Measurements
 
-Filled in at each milestone (7,240 and 50,000 pages, Postgres at 0.2 vCPU and
-614 MB, each process at 1 vCPU).
+All on GitHub's standard runners with the smallest install's caps: Postgres
+at 0.2 vCPU and 614 MB, the admin at 1 vCPU and 2 GiB, each shard in a
+container of its own at 1 vCPU and 2 GiB without a network, no plugin
+active, the stage-time fixture (`--history searchviu --header-menu
+--article-kb 14`: pages of about 66 KB). The Stages go through
+`deploy.trigger`. Runners of one label differ by a third in CPU, so only
+two Stages of one job compare: `stage-time.yml` with `paired` runs the
+generator's pass and then the pipeline's on one runner and one database.
+
+**Paired, 7,240 pages, 3 shards** (run 49302676481, AMD EPYC 9V74, the head
+with content reuse):
+
+| Stage | generator | pipeline | Postgres CPU s | admin CPU s | shard CPU s |
+|---|---|---|---|---|---|
+| cold | 131.8 s | 30.2 s | 17.2 → 5.4 | 62.1 → 11.6 | 36.0 |
+| update (a module every page shows) | 97.6 s | 22.1 s | 11.9 → 1.9 | 54.1 → 8.3 | 38.8 |
+| header menu | 95.0 s | 21.3 s | 11.3 → 1.8 | 52.7 → 7.7 | 37.7 |
+| one page | 7.4 s | 7.5 s | 1.0 → 0.7 | 3.7 → 2.8 | 2.6 |
+
+In the update and header-menu Stages every page was rendered from kept
+content. Shard peak RSS 552 to 582 MB.
+
+**Not paired, 50,000 pages, 3 shards** (run 49283906290, before content
+reuse and before the entries object and the staged changes by generation;
+the generator's cold Stage took 864 s and 1,373 s on two other runners):
+
+| Stage | pipeline | Postgres CPU s | admin CPU s | shard CPU s | shard peak RSS |
+|---|---|---|---|---|---|
+| cold | 221.2 s | 36.7 | 66.6 | 300.5 | 707 MB |
+| update | 234.3 s | 39.1 | 71.9 | 243.7 | 752 MB |
+| header menu | 226.7 s | 37.7 | 65.5 | 228.1 | 727 MB |
+| one page | 33.8 s | 2.5 | 17.3 | 14.6 | 267 MB |
+
+What bounded them: the content read in Postgres for the three full Stages
+(37 to 39 s of CPU at a fifth of a core), which content reuse removes for
+update and header menu; for the one-page Stage the parts that grow with the
+site (the site files 13.0 s, the staged changes 5.5 s of the commit's 6.2 s,
+the kept pages' entries 3.4 s).
+
+**The content read alone** (locally, 7,240 pages): 215 MB of content, about
+30 KB a page. Its cost in Postgres follows the bytes of values turned into
+text; the placements statement and the nested-instances statement share it.
+
+**A shard's collections** with the heap-growth rule: 0.3 to 0.4 s per Stage
+at 7,240 pages and about 2 s at 50,000, of 228 to 300 s of shard CPU.
