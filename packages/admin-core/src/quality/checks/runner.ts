@@ -40,6 +40,8 @@ export interface FindingRunResult {
   /** Every valid finding; page-scope findings always carry their pageId. */
   readonly findings: readonly Finding[];
   readonly errors: readonly CheckRunError[];
+  /** How long each check's calls took in all, in run order (the audit's log). */
+  readonly timings: readonly { readonly checkId: string; readonly ms: number }[];
 }
 
 /** `work`, or a rejection naming `what` once it has run `ms` without settling. */
@@ -142,8 +144,10 @@ export async function runFindingChecks(
   const now = deadline?.now ?? Date.now;
   const findings: Finding[] = [];
   const errors: CheckRunError[] = [];
+  const timings: { checkId: string; ms: number }[] = [];
   const pageIds = new Set(pages.map((p) => p.pageId));
   for (const entry of checks) {
+    const startedAt = performance.now();
     const check = entry.check;
     const calls: { page: AuditPage | null; invoke: () => unknown }[] =
       check.scope === "page"
@@ -195,8 +199,9 @@ export async function runFindingChecks(
         message: `check '${entry.id}': ${what}: the audit's time for its findings checks ran out (its job also keeps room for Lighthouse and its reports). Next step: Stage again; if it happens again, report it with bug_report, naming the checks that took the time.`,
       });
     }
+    timings.push({ checkId: entry.id, ms: Math.round(performance.now() - startedAt) });
   }
-  return { findings, errors };
+  return { findings, errors, timings };
 }
 
 /** A page Lighthouse audited, with the audit browser's layout measurement. */

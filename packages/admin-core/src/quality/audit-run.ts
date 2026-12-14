@@ -41,6 +41,7 @@ import { renderedTextFindings } from "./rendered-text.js";
 import type { StagedBuildSource } from "./staged-build-source.js";
 import {
   localBuildSource,
+  probeStagedSource,
   type StagedFileSource,
   serveStagedBuild,
   stagingSlotSource,
@@ -131,6 +132,13 @@ export type StagingOrigin =
        * hash hold for what it serves. Absent for a staging host.
        */
       readonly servesBuildFiles?: true;
+      /**
+       * Whether the build serves a path, answered from the build's own
+       * file list without a request (staged-origin.ts
+       * `probeStagedSource`). Set for a loopback origin: the link check's
+       * probes then read no file. Absent: a probe is a HEAD request.
+       */
+      readonly probe?: (path: string) => Promise<{ found: boolean; status: number }>;
       /**
        * #875 — how a parallel audit task, which cannot open this admin's
        * loopback origin, reaches the same build. Absent when `baseUrl` is
@@ -255,6 +263,7 @@ export async function resolveStagingOrigin(
       ...(run.stagingOrigin ? { displayBaseUrl: run.stagingOrigin } : {}),
       close: origin.close,
       servesBuildFiles: true as const,
+      probe: (path) => probeStagedSource(source, path),
       ...(slotted
         ? {
             stagedBuild: {
@@ -392,6 +401,7 @@ export async function auditClaimedRun(
       origin: {
         baseUrl: origin.baseUrl,
         ...(origin.displayBaseUrl ? { displayBaseUrl: origin.displayBaseUrl } : {}),
+        ...(origin.probe ? { probe: origin.probe } : {}),
       },
       ...(packs && deps.storedFacts ? { stored: deps.storedFacts } : {}),
       // Facts are kept only where the origin serves the files as built.
@@ -406,7 +416,7 @@ export async function auditClaimedRun(
       },
     });
     console.log(
-      `[quality-audit] ${run.auditRunId}: the findings checks read ${checked.stats.read} page(s) (${checked.stats.htmlBytes} bytes of HTML) and kept the facts of ${checked.stats.kept} (${checked.stats.keptBytes} bytes read, ${checked.stats.parts} distinct parts)`,
+      `[quality-audit] ${run.auditRunId}: the findings checks read ${checked.stats.read} page(s) (${checked.stats.htmlBytes} bytes of HTML) and kept the facts of ${checked.stats.kept} (${checked.stats.keptBytes} bytes read, ${checked.stats.parts} distinct parts)${packs ? ` from ${packs.length} kept object(s) of the Stage's own facts` : ""}; ms ${JSON.stringify(checked.stats.timings)}`,
     );
     if (run.pages.length > 0 && runLighthouse) {
       deps.beforeLighthouse?.();
