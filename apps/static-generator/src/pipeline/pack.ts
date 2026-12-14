@@ -11,6 +11,8 @@ import type { Finding, PackFile, PackIndex, PackPage } from "./formats.js";
 import { PIPELINE_FORMAT } from "./formats.js";
 import type { RenderedChunk } from "./render-chunk.js";
 
+const INSTANCE_KEY = "instance:";
+
 /** A pack as its two objects. */
 export interface BuiltPack {
   readonly files: Uint8Array;
@@ -21,6 +23,8 @@ export interface BuiltPack {
  * Pack a rendered chunk.
  *
  * @param checked what the consumers found and keep, per page.
+ * @param held per page, the content instances it holds by structure
+ *   (`content.ts` `heldInstancesOf`).
  */
 export function buildPack(
   at: { readonly runId: string; readonly chunk: number },
@@ -29,6 +33,7 @@ export function buildPack(
     readonly findings: ReadonlyMap<string, readonly Finding[]>;
     readonly perPage: ReadonlyMap<string, Record<string, unknown>>;
   },
+  held: ReadonlyMap<string, ReadonlySet<string>>,
 ): BuiltPack {
   const bodies: Buffer[] = [];
   let offset = 0;
@@ -52,12 +57,23 @@ export function buildPack(
     const kept = checked.perPage.get(p.pageId) ?? {};
     const references = kept["core:references"] as { pages: string[]; media: string[] } | undefined;
     const { "core:references": _refs, ...consumers } = kept;
+    // A read of an instance the page holds by structure is named by the
+    // instance, not by a key.
+    const own = held.get(p.pageId);
+    const keys: string[] = [];
+    const heldRead: string[] = [];
+    for (const key of p.reads.keys) {
+      const id = key.startsWith(INSTANCE_KEY) ? key.slice(INSTANCE_KEY.length) : null;
+      if (id !== null && own?.has(id)) heldRead.push(id);
+      else keys.push(key);
+    }
     return {
       pageId: p.pageId,
       files: p.files.map(put),
       entries: p.entries as unknown as PackPage["entries"],
       reads: {
-        keys: [...p.reads.keys],
+        keys,
+        held: heldRead,
         pageSets: p.reads.pageSets as PackPage["reads"]["pageSets"],
         clock: p.reads.clock,
       },

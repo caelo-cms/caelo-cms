@@ -34,8 +34,12 @@ import {
   assertServableSite,
   type BuildOutput,
   BuildVerdicts,
+  type ChunkContent,
+  type ChunkHead,
   type ChunkRef,
   type ChunkResult,
+  CONTENT_READ_CODE,
+  chunkContentSchema,
   chunkPagesOf,
   chunkResultSchema,
   chunksOf,
@@ -45,6 +49,8 @@ import {
   type FaceDigests,
   facesOf,
   fileHash,
+  headPageOf,
+  heldInstancesOf,
   loadChanges,
   type MediaDelivery,
   MissingMetaDescriptionRefusal,
@@ -56,11 +62,12 @@ import {
   packFileBytes,
   packIndexSchema,
   pagesMissingMetaDescription,
+  pickSample,
   pipelineSiteKey,
   planNowOf,
   planStage,
   type RunManifest,
-  readChunkInput,
+  readChunkContent,
   readSiteInputs,
   type ShardSummary,
   SiteAssembly,
@@ -79,6 +86,7 @@ import {
 } from "@caelo-cms/static-generator";
 import { newestStagedBuild } from "../../deploy/release-runs.js";
 import type { RecordedReferenceCheck } from "../../ops/content/link-integrity.js";
+import { drainStageChanges } from "../build-record.js";
 import { type ConsumerChunk, consumerHosts } from "./consumer-hosts.js";
 import { installConsumerHosts } from "./consumer-hosts-install.js";
 import type { ShardEnd, ShardLauncher } from "./launcher.js";
@@ -92,12 +100,13 @@ import {
   loadRecordedPages,
   openGeneration,
   pagesWithFindings,
+  pagesWithOwnChanges,
+  purged,
   type RecordedRow,
   type RecordFacts,
   type RecordSession,
   recordReader,
   storedKeys,
-  structuralInstancesOf,
 } from "./record.js";
 import {
   linkWarningsOf,
@@ -165,7 +174,12 @@ export interface PipelineRecordSummary {
   /** The generation the run wrote; `commitPipelineRecord` makes it the record. */
   readonly gen: number;
   readonly plan:
-    | { readonly kind: "full"; readonly cause: string }
+    | {
+        readonly kind: "full";
+        readonly cause: string;
+        /** The pages rendered from their kept content (not read from Postgres), when there are any. */
+        readonly reused?: number;
+      }
     | {
         readonly kind: "incremental";
         readonly rendered: number;
@@ -173,6 +187,7 @@ export interface PipelineRecordSummary {
         readonly kept: number;
         readonly removed: number;
         readonly reasons: Readonly<Record<string, number>>;
+        readonly reused?: number;
       };
   /** The run whose files the kept pages come from; null: none kept. */
   readonly baseRunId: string | null;
@@ -186,6 +201,8 @@ export interface PipelineRecordSummary {
   readonly retire: readonly string[];
   /** Runs none of whose chunks a row names any more: everything they kept goes. */
   readonly retireRuns: readonly string[];
+  /** The kept content was of another code of the content read: the rows this run did not write lose their pointers. */
+  readonly contentReset: boolean;
 }
 
 /** What a finished pipeline build reports. */
@@ -229,7 +246,11 @@ export interface PipelineSampleMismatch {
   readonly pageId: string;
   /** Its public path. */
   readonly path: string;
-  readonly differs: readonly ("files" | "entries")[];
+  /**
+   * What differed: its files' bytes, what it gives the site files, or (a
+   * page rendered from kept content) the content Postgres holds for it.
+   */
+  readonly differs: readonly ("files" | "entries" | "content")[];
   /** What the page read when it was built again: whether a later change explains it. */
   readonly reads: { readonly deps: readonly string[]; readonly pageSets: boolean };
 }
@@ -361,7 +382,28 @@ interface PlannedRecord {
    * the record: a few at random and one of every template and page type.
    */
   readonly sample: ReadonlySet<string>;
+  /**
+   * The built pages this Stage may render from their kept content object:
+   * none of their own rows changed since it was read. Null: every page it
+   * renders is read from Postgres ({@link noReuse} says why).
+   */
+  readonly reusable: ReadonlySet<string> | null;
+  readonly noReuse: string | null;
+  /** The kept content objects were written by another code of the content read: all of them go. */
+  readonly contentReset: boolean;
 }
+
+/** Delete `entries` of a purge list from `store`: keys, and prefixes (written with a trailing slash). */
+export async function purgeStore(store: PipelineStore, entries: readonly string[]): Promise<void> {
+  const keys = entries.filter((e) => !e.endsWith("/"));
+  for (let at = 0; at < keys.length; at += 200) await store.delete(keys.slice(at, at + 200));
+  for (const prefix of entries.filter((e) => e.endsWith("/"))) {
+    await store.deletePrefix(prefix.slice(0, -1));
+  }
+}
+
+/** Groups of kept content smaller than this are read again and packed anew (see `planChunks`). */
+const REUSE_FLOOR_PAGES = 20;
 
 /**
  * Plan a Stage against the pipeline's record: open the next generation,
@@ -390,10 +432,17 @@ async function planRun(
       // The log is discarded a few chunks per transaction.
     }
     await deps.backend.store.deletePrefix(pipelineKeys.keptPrefix(leftover));
+    await deps.backend.store.deletePrefix(pipelineKeys.contentPrefix(leftover));
     await deps.backend.store.delete([pipelineKeys.faces(leftover)]);
     await deps.inTx("stage_pipeline.discard", async (tx) => {
       for (const host of consumerHosts()) await host.discarded?.(tx, { targetId, runId: leftover });
     });
+  }
+  // What a committed Stage left to delete in the store, when its own
+  // deletion was cut short.
+  if (state.purge.length > 0) {
+    await purgeStore(deps.backend.store, state.purge);
+    await deps.inTx("stage_pipeline.collect", (tx) => purged(tx, targetId, state.purge));
   }
   if (opened.uncollected !== null) {
     const uncollected = opened.uncollected;
@@ -438,6 +487,28 @@ async function planRun(
     }
     return out;
   };
+
+  // Content reuse: which pages' own rows changed, by every change journaled
+  // up to now. The bundle is read already, so a change that landed while
+  // the Stage began is seen here, and its page is read from Postgres.
+  const contentReset = state.contentCode !== null && state.contentCode !== CONTENT_READ_CODE;
+  let ownChanged: Set<string> | null = null;
+  if (
+    process.env.CAELO_PIPELINE_REUSE !== "0" &&
+    args.record.force === null &&
+    base !== null &&
+    state.contentCode === CONTENT_READ_CODE
+  ) {
+    for (let attempt = 0; attempt < 20 && ownChanged === null; attempt += 1) {
+      const answer = await deps.inTx("stage_pipeline.own_changes", async (tx) => {
+        const drained = await drainStageChanges(tx, targetId);
+        if (drained.status !== "drained") return drained.status;
+        return pagesWithOwnChanges(tx, targetId);
+      });
+      if (answer === "busy") break;
+      if (answer !== "more") ownChanged = answer;
+    }
+  }
 
   return deps.inTx("stage_pipeline.plan", async (tx) => {
     const recorded = await loadRecordedPages(tx, targetId);
@@ -496,6 +567,39 @@ async function planRun(
     );
     if (missing.count > 0) throw new MissingMetaDescriptionRefusal(missing);
     const renders = reached === null ? inputs.host.pageRows.length : reached.size + sample.size;
+    // Whether a page may be rendered from its kept content, and why not.
+    const noReuse =
+      process.env.CAELO_PIPELINE_REUSE === "0"
+        ? "content reuse is switched off (CAELO_PIPELINE_REUSE=0)"
+        : base === null
+          ? "there is no record of an earlier Stage"
+          : force !== null
+            ? "every page is built again from the database"
+            : changes.rebuildPending || changes.fullBuild.length > 0
+              ? "what changed since the last Stage cannot be followed page by page"
+              : state.contentCode !== CONTENT_READ_CODE
+                ? "the kept content was read by another release's content read"
+                : ownChanged === null
+                  ? "the changes made since the Stage began could not be read"
+                  : null;
+    const changed = ownChanged ?? new Set<string>();
+    const reusable =
+      noReuse !== null
+        ? null
+        : new Set(
+            inputs.host.pageRows
+              .filter((p) => {
+                const row = recorded.get(p.page_id);
+                return (
+                  row?.built &&
+                  row.contentRun !== null &&
+                  row.contentChunk !== null &&
+                  !changed.has(p.page_id) &&
+                  row.faceDigest === faces.get(p.page_id)?.digest
+                );
+              })
+              .map((p) => p.page_id),
+          );
     return {
       session: {
         targetId,
@@ -513,8 +617,66 @@ async function planRun(
       baseRunId: plan.kind === "incremental" && base !== null ? base.runId : null,
       baseSiteFiles: plan.kind === "incremental" && base !== null ? base.siteFiles : {},
       sample,
+      reusable,
+      noReuse,
+      contentReset,
     };
   });
+}
+
+/** One chunk of a run as the coordinator plans it. */
+interface PlannedChunk {
+  readonly pages: readonly PageRow[];
+  /** The kept content object its pages are rendered from; null: they are read from Postgres. */
+  readonly kept: { readonly runId: string; readonly chunk: number } | null;
+}
+
+/**
+ * The chunks of a run: the sampled pages first (a record that does not
+ * hold stops the run early), then the pages rendered from kept content,
+ * one chunk per content object, then the pages that are read, by page id.
+ *
+ * A content object few of whose pages are rendered here is not worth a
+ * chunk of its own: its pages are read again and packed into full chunks,
+ * which also keeps the kept content from fraying into small objects.
+ */
+function planChunks(args: {
+  readonly sampled: readonly PageRow[];
+  readonly reached: readonly PageRow[];
+  readonly recorded: ReadonlyMap<string, RecordedRow> | null;
+  readonly reusable: ReadonlySet<string> | null;
+  readonly chunkPages: number;
+}): { readonly chunks: PlannedChunk[]; readonly sampleChunks: number } {
+  const floor = Math.min(REUSE_FLOOR_PAGES, Math.ceil(args.chunkPages / 4));
+  const groups = new Map<string, { runId: string; chunk: number; pages: PageRow[] }>();
+  for (const page of args.reached) {
+    const row = args.recorded?.get(page.page_id);
+    if (!args.reusable?.has(page.page_id) || !row || row.contentRun === null) continue;
+    const key = `${row.contentRun}/${row.contentChunk}`;
+    const group = groups.get(key) ?? {
+      runId: row.contentRun,
+      chunk: row.contentChunk as number,
+      pages: [],
+    };
+    group.pages.push(page);
+    groups.set(key, group);
+  }
+  const reused = new Set<string>();
+  const kept: PlannedChunk[] = [];
+  for (const key of [...groups.keys()].sort()) {
+    const group = groups.get(key) as { runId: string; chunk: number; pages: PageRow[] };
+    if (group.pages.length < floor) continue;
+    for (const page of group.pages) reused.add(page.page_id);
+    // A content object holds at most a chunk's pages.
+    kept.push({ pages: group.pages, kept: { runId: group.runId, chunk: group.chunk } });
+  }
+  const fresh = (pages: readonly PageRow[]): PlannedChunk[] =>
+    chunksOf(pages, args.chunkPages).map((chunk) => ({ pages: chunk, kept: null }));
+  const sample = fresh(args.sampled);
+  return {
+    chunks: [...sample, ...kept, ...fresh(args.reached.filter((p) => !reused.has(p.page_id)))],
+    sampleChunks: sample.length,
+  };
 }
 
 /** One rendered page as the record's statement group takes it. */
@@ -522,10 +684,10 @@ function ingestPageOf(
   page: PackPage,
   face: FaceDigests,
   hashes: ReadonlyMap<string, string>,
-  structural: ReadonlySet<string> | undefined,
+  content: IngestPage["content"],
 ): IngestPage {
   const files = page.files.map((f) => ({ path: f.path, hash: hashes.get(f.path) ?? "" }));
-  const keys = storedKeys(page.pageId, page.reads.keys, structural);
+  const keys = storedKeys(page.pageId, page.reads.keys);
   return {
     pageId: page.pageId,
     faceDigest: face.digest,
@@ -544,7 +706,87 @@ function ingestPageOf(
     keys,
     keysDigest: digestOf(JSON.stringify(keys)),
     findings: page.findings,
+    content,
   };
+}
+
+/** Everything a rendered page read, as read keys: its pack's keys and the instances it holds. */
+function readKeysOf(page: PackPage): string[] {
+  return [...page.reads.keys, ...page.reads.held.map((id) => `instance:${id}`)];
+}
+
+/**
+ * Read a few of the pages a Stage renders from kept content again from
+ * Postgres and compare: each page's own rows and the instances it holds
+ * must be what its kept content object holds.
+ */
+async function reusedContentSample(args: {
+  readonly deps: PipelineDeps;
+  readonly inputs: SiteInputs;
+  readonly chunkPlan: readonly PlannedChunk[];
+  readonly pathOf: (pageId: string) => string;
+}): Promise<PipelineSampleMismatch[]> {
+  const { deps, inputs } = args;
+  const reused = args.chunkPlan.flatMap((chunk) =>
+    chunk.kept === null ? [] : chunk.pages.map((page) => ({ page, kept: chunk.kept })),
+  );
+  const byId = new Map(reused.map((r) => [r.page.page_id, r]));
+  const picked = pickSample([...byId.keys()], samplePagesOf(process.env)).map(
+    (id) => byId.get(id) as (typeof reused)[number],
+  );
+  if (picked.length === 0) return [];
+  const fresh = JSON.parse(
+    JSON.stringify(
+      (
+        await deps.inTx("stage_pipeline.read_chunk", (tx) =>
+          readChunkContent(tx, {
+            pages: picked.map((p) => p.page),
+            modules: inputs.host.moduleDefinitions,
+            bundleVersions: new Map(inputs.site.modules.map((m) => [m.id, m.version])),
+          }),
+        )
+      ).content,
+    ),
+  ) as ChunkContent;
+  const objects = new Map<string, ChunkContent>();
+  const mismatches: PipelineSampleMismatch[] = [];
+  for (const { page, kept } of picked) {
+    if (kept === null) continue;
+    const key = pipelineKeys.content(kept.runId, kept.chunk);
+    let object = objects.get(key);
+    if (object === undefined) {
+      const bytes = await deps.backend.store.get(key);
+      if (bytes === null) {
+        throw new PipelineRunError(
+          `the kept content object ${key} is gone, and page ${page.page_id} of this Stage is rendered from it. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+        );
+      }
+      object = chunkContentSchema.parse(parseJson(bytes, "a kept content object"));
+      objects.set(key, object);
+    }
+    const now = fresh.pages[page.page_id];
+    const then = object.pages[page.page_id];
+    const held = now === undefined ? new Set<string>() : heldInstancesOf(now, fresh.instances);
+    const same =
+      now !== undefined &&
+      then !== undefined &&
+      stableJson(now) === stableJson(then) &&
+      [...held].every(
+        (id) =>
+          stableJson(fresh.instances[id] ?? null) === stableJson(object.instances[id] ?? null),
+      );
+    if (same) continue;
+    mismatches.push({
+      pageId: page.page_id,
+      path: args.pathOf(page.page_id),
+      differs: ["content"],
+      reads: {
+        deps: [`page:${page.page_id}`, ...[...held].map((id) => `instance:${id}`)],
+        pageSets: false,
+      },
+    });
+  }
+  return mismatches;
 }
 
 /**
@@ -601,10 +843,18 @@ export async function runPipelineBuild(
       plan?.kind === "incremental"
         ? built.filter((p) => !plan.render.has(p.page_id) && !sample.has(p.page_id))
         : [];
-    // The sampled pages' chunks come first: a record that does not hold
-    // stops the run before the pages the changes reach are rendered.
-    const sampleChunks = chunksOf(sampled, chunkPagesOf(process.env));
-    const chunks = [...sampleChunks, ...chunksOf(reached, chunkPagesOf(process.env))];
+    const planOfChunks = planChunks({
+      sampled,
+      reached,
+      recorded: session?.recorded ?? null,
+      reusable: planned?.reusable ?? null,
+      chunkPages: chunkPagesOf(process.env),
+    });
+    const chunkPlan = planOfChunks.chunks;
+    const chunks = chunkPlan.map((c) => c.pages);
+    /** The first chunks are the sampled pages'. */
+    const sampleChunks = { length: planOfChunks.sampleChunks };
+    const reusedPages = chunkPlan.reduce((n, c) => n + (c.kept === null ? 0 : c.pages.length), 0);
     const asked = await deps.backend.launcher.shardsFor(renders.length);
     const backend = asked === 0 && deps.local ? deps.local : deps.backend;
     const shards =
@@ -694,6 +944,20 @@ export async function runPipelineBuild(
     }
     timer.lap("kept-pages");
 
+    // Content reuse is checked on every Stage that uses it: a few of the
+    // pages rendered from kept content are read from Postgres, and what
+    // Postgres holds must be what their kept object holds.
+    if (reusedPages > 0 && session !== null) {
+      const mismatches = await reusedContentSample({
+        deps,
+        inputs,
+        chunkPlan,
+        pathOf: (pageId) => ctx.targets.page(pageId)?.path ?? "",
+      });
+      if (mismatches.length > 0) throw new PipelineSampleError(mismatches);
+      timer.lap("content-sample");
+    }
+
     const shardPhases = new Map<string, { ms: number; cpuMs: number }>();
     let streamMs = 0;
     let intakeMs = 0;
@@ -717,12 +981,31 @@ export async function runPipelineBuild(
           bytes: segment.bytes.length,
         });
       }
+      // Where a chunk's content object is: kept in the store that outlives
+      // runs (this run's, or an earlier run's), and read by the shards
+      // there. A run whose shards read another store, and a build without
+      // a record, get a copy that ends with the run.
+      const keepsContent = session !== null;
+      const sameStore = store === deps.backend.store;
+      const contentKeyOf = (index: number): { kept: string | null; read: string } => {
+        const from = chunkPlan[index]?.kept ?? null;
+        const kept = !keepsContent
+          ? null
+          : from === null
+            ? pipelineKeys.content(runId, index)
+            : pipelineKeys.content(from.runId, from.chunk);
+        return {
+          kept,
+          read: kept !== null && sameStore ? kept : pipelineKeys.runContent(runId, index),
+        };
+      };
       const chunkRefs: ChunkRef[] = [];
       for (const [index, pages] of chunks.entries()) {
         chunkRefs.push({
           index,
           pages: pages.length,
           input: await store.readUrl(pipelineKeys.input(runId, index)),
+          content: await store.readUrl(contentKeyOf(index).read),
           pack: await store.writeUrl(pipelineKeys.pack(runId, index)),
           packIndex: await store.writeUrl(pipelineKeys.packIndex(runId, index)),
           result: await store.writeUrl(pipelineKeys.result(runId, index)),
@@ -777,25 +1060,57 @@ export async function runPipelineBuild(
       let written = 0;
       let takenIn = 0;
       let sampleTaken = 0;
-      /** Per chunk in flight: the instances each of its pages holds by structure. */
-      const structural = new Map<number, Map<string, Set<string>>>();
       const window = readAheadOf(shards);
 
       const writeInput = async (index: number): Promise<void> => {
         const at = Date.now();
-        const input = await deps.inTx("stage_pipeline.read_chunk", (tx) =>
-          readChunkInput(tx, {
+        const pages = chunks[index] as PageRow[];
+        const keys = contentKeyOf(index);
+        const reuse = chunkPlan[index]?.kept != null;
+        let head: ChunkHead;
+        if (reuse) {
+          // Rendered from the content an earlier run read: Postgres is not asked.
+          if (keys.read !== keys.kept) {
+            const bytes = await deps.backend.store.get(keys.kept as string);
+            if (bytes === null) {
+              throw new PipelineRunError(
+                `the kept content object ${keys.kept} is gone, and ${pages.length} page(s) of this Stage are rendered from it. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+              );
+            }
+            await store.put(keys.read, bytes);
+          }
+          head = {
+            v: PIPELINE_FORMAT,
             runId,
             chunk: index,
-            pages: chunks[index] as PageRow[],
-            modules: inputs.host.moduleDefinitions,
-            bundleVersions,
-          }),
-        );
-        // The instances each page holds by structure: the record stores no
-        // key for them (record.ts `structuralInstancesOf`).
-        if (session !== null) structural.set(index, structuralInstancesOf(input));
-        await store.put(pipelineKeys.input(runId, index), JSON.stringify(input));
+            reuse: true,
+            modules: [],
+            gone: [],
+            pages: pages.map(headPageOf),
+          };
+        } else {
+          const read = await deps.inTx("stage_pipeline.read_chunk", (tx) =>
+            readChunkContent(tx, {
+              pages,
+              modules: inputs.host.moduleDefinitions,
+              bundleVersions,
+            }),
+          );
+          const bytes = JSON.stringify(read.content);
+          // The content object first: it is there once the head is.
+          if (keys.kept !== null) await deps.backend.store.put(keys.kept, bytes);
+          if (keys.read !== keys.kept) await store.put(keys.read, bytes);
+          head = {
+            v: PIPELINE_FORMAT,
+            runId,
+            chunk: index,
+            reuse: false,
+            modules: [...read.modules],
+            gone: [...read.gone],
+            pages: pages.map(headPageOf),
+          };
+        }
+        await store.put(pipelineKeys.input(runId, index), JSON.stringify(head));
         streamMs += Date.now() - at;
       };
 
@@ -895,13 +1210,15 @@ export async function runPipelineBuild(
         }
         if (session !== null && planned !== null) {
           const recordAt = Date.now();
-          const held = structural.get(index);
+          // The content object that holds the chunk's pages as last read:
+          // this run's, or the kept one the chunk was rendered from.
+          const from = chunkPlan[index]?.kept ?? null;
+          const content = from ?? { runId, chunk: index };
           const rows = packIndex.pages.map((page) => {
             const face = planned.faces.get(page.pageId);
             if (!face) throw new PipelineRunError(`page ${page.pageId} has no face (a Caelo bug)`);
-            return ingestPageOf(page, face, hashes, held?.get(page.pageId));
+            return ingestPageOf(page, face, hashes, content);
           });
-          structural.delete(index);
           // #1881 — a sampled page must come out as its record says: the
           // same files, byte for byte, and the same entries for the site files.
           for (const [at, page] of packIndex.pages.entries()) {
@@ -916,7 +1233,7 @@ export async function runPipelineBuild(
                 pageId: page.pageId,
                 path: ctx.targets.page(page.pageId)?.path ?? "",
                 differs,
-                reads: { deps: page.reads.keys, pageSets: page.reads.pageSets !== null },
+                reads: { deps: readKeysOf(page), pageSets: page.reads.pageSets !== null },
               });
             }
           }
@@ -1105,6 +1422,7 @@ export async function runPipelineBuild(
           keys: null,
           keysDigest: null,
           findings: [],
+          content: null,
         });
       }
       const gone = [...session.recorded.keys()].filter((id) => !planned.faces.has(id));
@@ -1168,6 +1486,30 @@ export async function runPipelineBuild(
       for (const run of new Set([...session.recorded.values()].map((r) => r.runId))) {
         if (run !== runId) retire.push(pipelineKeys.faces(run));
       }
+      // A kept content object goes once no row names it: the pages this
+      // Stage kept and the pages it rendered from kept content still do,
+      // unless every kept object is of another code of the content read.
+      const contentKept = new Set<string>();
+      if (!planned.contentReset) {
+        for (const p of kept) {
+          const row = session.recorded.get(p.page_id);
+          if (row && row.contentRun !== null) {
+            contentKept.add(`${row.contentRun}/${row.contentChunk}`);
+          }
+        }
+        for (const chunk of chunkPlan) {
+          if (chunk.kept !== null) contentKept.add(`${chunk.kept.runId}/${chunk.kept.chunk}`);
+        }
+      }
+      const contentBefore = new Map<string, RecordedRow>();
+      for (const row of session.recorded.values()) {
+        if (row.contentRun !== null)
+          contentBefore.set(`${row.contentRun}/${row.contentChunk}`, row);
+      }
+      for (const [key, row] of contentBefore) {
+        if (contentKept.has(key)) continue;
+        retire.push(pipelineKeys.content(row.contentRun as string, row.contentChunk as number));
+      }
       timer.lap("record");
     }
     // The Stage's link check: the reference findings that stand for the
@@ -1217,7 +1559,11 @@ export async function runPipelineBuild(
               gen: session.gen,
               plan:
                 plan.kind === "full"
-                  ? { kind: "full", cause: plan.cause }
+                  ? {
+                      kind: "full",
+                      cause: plan.cause,
+                      ...(reusedPages > 0 ? { reused: reusedPages } : {}),
+                    }
                   : {
                       kind: "incremental",
                       rendered: reached.length,
@@ -1225,6 +1571,7 @@ export async function runPipelineBuild(
                       kept: kept.length,
                       removed: plan.remove.size,
                       reasons: plan.reasons,
+                      ...(reusedPages > 0 ? { reused: reusedPages } : {}),
                     },
               baseRunId: planned.baseRunId,
               siteKey: planned.siteKey,
@@ -1233,6 +1580,7 @@ export async function runPipelineBuild(
               same,
               retire,
               retireRuns: [...retireRuns],
+              contentReset: planned.contentReset,
             },
     };
   } catch (e) {

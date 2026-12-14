@@ -57,6 +57,7 @@ import {
   readLayoutModuleRows,
   readTemplatesAndLayouts,
 } from "../site-reads.js";
+import type { PageTypeSeo } from "./content.js";
 import type { ChunkInstance, ModuleDefinitionRow } from "./formats.js";
 
 /** One live main-line page as every render may read it (drafts too): the valid-targets table's row. */
@@ -126,6 +127,12 @@ export interface SiteSegment {
   readonly listTypes: ListRenderSources["listTypes"];
   readonly lists: ListRenderSources["lists"];
   readonly pageTypes: ListRenderSources["pageTypes"];
+  /**
+   * What each page type adds to a page's SEO row (`readSeoBundleRows`), by
+   * page type id: a content object never holds it (`content.ts`). Every
+   * row a page may name, deleted ones too, as the SEO read joins them.
+   */
+  readonly pageTypeSeo: Readonly<Record<string, PageTypeSeo>>;
   readonly templates: readonly (readonly [string, { html: string; css: string }])[];
   readonly layouts: readonly (readonly [string, { slug: string; html: string; css: string }])[];
   readonly layoutModules: readonly LayoutModuleRow[];
@@ -444,14 +451,20 @@ export async function readSiteInputs(
   }
 
   const moduleDefinitions = new ModuleDefinitions();
-  const modules = (await moduleDefinitions.all(tx)).map(moduleRowOf);
+  const allModules = await moduleDefinitions.all(tx);
+  const modules = allModules.map(moduleRowOf);
   // The instances the layouts' modules and shared list entries embed (a
-  // mega menu's teaser), with what they nest: every page may render them.
+  // mega menu's teaser), and the ones a module's field default lists, with
+  // what they nest: no row of a page names them, so a page's kept content
+  // never holds them and every chunk finds them here.
   const listNested = await loadNestedModules(
     tx,
     moduleDefinitions,
-    // A layout's modules render with their field defaults, which may nest too.
-    layoutModules.map((r) => ({ fields: parseModuleFields(r.fields) ?? [] })),
+    [
+      // A layout's modules render with their field defaults, which may nest too.
+      ...layoutModules.map((r) => ({ fields: parseModuleFields(r.fields) ?? [] })),
+      ...allModules.map((m) => ({ fields: m.fields ?? [] })),
+    ],
     collectListModuleRefs(listData),
   );
   const listInstances: Record<string, ChunkInstance> = {};
@@ -463,6 +476,18 @@ export async function readSiteInputs(
       m: instance.moduleId,
       u: new Date(at).toISOString(),
       v: instance.values as Record<string, unknown>,
+    };
+  }
+
+  const pageTypeSeo: Record<string, PageTypeSeo> = {};
+  for (const r of (await tx.execute(sql`
+    SELECT pt.id::text AS id, (pt.definition->'seo')::text AS seo, pt.updated_at
+    FROM page_types pt
+    ORDER BY pt.id
+  `)) as unknown as { id: string; seo: string | null; updated_at: string | Date }[]) {
+    pageTypeSeo[r.id] = {
+      seo: r.seo === null ? null : (JSON.parse(r.seo) as unknown),
+      updatedAt: new Date(r.updated_at).getTime(),
     };
   }
 
@@ -494,6 +519,7 @@ export async function readSiteInputs(
       fonts,
       modules,
       listInstances,
+      pageTypeSeo,
       contentTimes: [...contentTimes],
       dormantSources,
       pluginListNames,

@@ -63,7 +63,7 @@ export {
   stageConsumerName,
 } from "./build-record/record-io.js";
 // #1881 — the sample check's pick, shared with the Stage pipeline.
-export { samplePagesOf, stratifiedSample } from "./build-record/sample.js";
+export { pickSample, samplePagesOf, stratifiedSample } from "./build-record/sample.js";
 export { SiteFiles } from "./build-record/site-files.js";
 export { RENDER_EPOCH, siteKeyOf } from "./build-record/site-key.js";
 export { BuildRefusal } from "./build-refusal.js";
@@ -155,7 +155,11 @@ export {
   encodeBundle,
   sha256Hex,
 } from "./pipeline/bundle.js";
-export { readChunkInput } from "./pipeline/chunk-read.js";
+export {
+  type ChunkContentRead,
+  headPageOf,
+  readChunkContent,
+} from "./pipeline/chunk-read.js";
 export {
   type BatchConsumer,
   CORE_CONSUMERS,
@@ -167,11 +171,15 @@ export {
   registerConsumer,
   stageConsumers,
 } from "./pipeline/consumers.js";
+export { CONTENT_READ_CODE, heldInstancesOf } from "./pipeline/content.js";
 export {
   CHUNK_PAGES,
+  type ChunkContent,
+  type ChunkHead,
   type ChunkInput,
   type ChunkRef,
   type ChunkResult,
+  chunkContentSchema,
   chunkResultSchema,
   type Finding,
   INPUT_POLL_MS,

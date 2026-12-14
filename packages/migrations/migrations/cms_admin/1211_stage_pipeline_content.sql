@@ -16,13 +16,16 @@
 --       in the store); NULL: none kept, the page is read.
 --   stage_pipeline_state.content_code — the code of the content read the
 --       kept objects were written by. Another code reads everything again.
---   stage_pipeline_state.purge_runs   — runs whose kept objects no row
---       names any more and that are still to be deleted from the store:
---       the store is not part of the transaction that empties the record,
---       so the next Stage deletes them and clears the list.
+--   stage_pipeline_state.purge        — keys and prefixes of the store that
+--       a committed Stage left without a row naming them and that are
+--       still to be deleted. The store is not part of the transaction that
+--       commits a Stage, so the list is written with the commit and
+--       cleared once the objects are gone; a deletion that was cut short
+--       is finished by the next Stage.
 --
--- Derived state: `stage_pipeline.rebuild` empties the record and with it
--- every pointer; the next Stage reads all content and keeps it anew.
+-- Derived state: after `stage_pipeline.rebuild` the next Stage reads all
+-- content from Postgres and keeps it anew; what was kept before goes with
+-- that Stage's commit.
 --
 -- Expand only: nullable columns and a column with a default on tables
 -- v0.12.33 neither reads nor writes.
@@ -36,6 +39,6 @@ ALTER TABLE stage_pipeline_pages
 
 ALTER TABLE stage_pipeline_state
   ADD COLUMN IF NOT EXISTS content_code text COLLATE "C" NULL,
-  ADD COLUMN IF NOT EXISTS purge_runs uuid[] NOT NULL DEFAULT '{}';
+  ADD COLUMN IF NOT EXISTS purge text[] NOT NULL DEFAULT '{}';
 
 COMMIT;

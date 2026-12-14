@@ -18,14 +18,14 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { localBuildPluginServicesFor, resetPluginHost } from "@caelo-cms/plugin-host";
 import { type BuildOutput, type DeployTarget, DiskOutput } from "@caelo-cms/static-generator";
 import { resolveGeneratorCli, runGenerator } from "../deploy/generator-subprocess.js";
 import { runPipelineBuild } from "../stage/pipeline/coordinator.js";
 import { childProcessLauncher } from "../stage/pipeline/launcher.js";
-import { DirectoryStore } from "../stage/pipeline/store.js";
+import { DirectoryStore, pipelineKeys } from "../stage/pipeline/store.js";
 import {
   comparable,
   filesOf,
@@ -117,6 +117,46 @@ async function mutateAndCompare(
   expectPlan(staged.plan);
   await expectOracleEquals(staged);
   return staged;
+}
+
+/** The pages a Stage rendered from kept content. */
+const reused = (plan: OracleStagePlan): number => (plan as { reused?: number }).reused ?? 0;
+
+/** Where the staging target's pipeline store keeps what outlives a run. */
+const keptRoot = (): string => join(site.root, "output/staging/pipeline");
+
+/** The kept content objects in the store, as `<run>/<chunk>`, sorted. */
+async function contentObjects(): Promise<string[]> {
+  const root = join(keptRoot(), "content");
+  const out: string[] = [];
+  for (const run of await readdir(root).catch(() => [])) {
+    for (const file of await readdir(join(root, run)))
+      out.push(`${run}/${file.replace(".json", "")}`);
+  }
+  return out.sort();
+}
+
+/** The content objects the committed record's page rows name, sorted. */
+async function contentPointers(): Promise<string[]> {
+  const rows = (await site.sql(
+    (tx) => tx`
+      SELECT DISTINCT p.content_run::text || '/' || p.content_chunk AS at
+      FROM stage_pipeline_pages p
+      JOIN stage_pipeline_state s ON s.target_id = p.target_id
+      WHERE p.target_id = ${site.stagingTargetId}::uuid AND p.content_run IS NOT NULL
+        AND p.gen_from <= s.gen AND (p.gen_to IS NULL OR p.gen_to > s.gen)`,
+  )) as { at: string }[];
+  return rows.map((r) => r.at).sort();
+}
+
+/** How often a run read a chunk's content from Postgres (the content read's placements statement). */
+async function contentReads(runId: string): Promise<number> {
+  const [row] = (await site.sql(
+    (tx) => tx`
+      SELECT count(*)::int AS n FROM stage_pipeline_pages p
+      WHERE p.run_id = ${runId}::uuid AND p.content_run = ${runId}::uuid`,
+  )) as { n: number }[];
+  return row?.n ?? -1;
 }
 
 const rendered = (plan: OracleStagePlan): number => {
@@ -232,7 +272,118 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
       }),
     );
     expect(rendered(staged.plan)).toBe(PAGES);
+    // No page's own rows changed: every page is rendered from the content
+    // the Stages before kept, and the files equal a build that read all of
+    // it from Postgres (the oracle, above).
+    expect(reused(staged.plan)).toBe(PAGES);
+    expect(await contentReads(staged.runId)).toBe(0);
   }, 240_000);
+
+  it("a page whose own rows changed is read again, the others are rendered from kept content", async () => {
+    const staged = await mutateAndCompare(async () => {
+      await site.body(site.ids.team as string, "The team, read again", null);
+      await site.run("lists.upsert_many", {
+        lists: [
+          site.menu([
+            ["Start", site.ids.home as string],
+            ["News", site.ids.news as string],
+            ["About", site.ids.about as string],
+          ]),
+        ],
+      });
+    });
+    expect(rendered(staged.plan)).toBe(PAGES);
+    expect(reused(staged.plan)).toBe(PAGES - 1);
+    // The next Stage that renders every page uses the content this one read.
+    const next = await mutateAndCompare(() =>
+      site.run("lists.upsert_many", {
+        lists: [
+          site.menu([
+            ["Home", site.ids.home as string],
+            ["News", site.ids.news as string],
+            ["About", site.ids.about as string],
+          ]),
+        ],
+      }),
+    );
+    expect(reused(next.plan)).toBe(PAGES);
+    // Every kept content object is named by a page row, and none is left over.
+    expect(await contentObjects()).toEqual(await contentPointers());
+  }, 300_000);
+
+  it("with reuse switched off the same Stage reads every page, and builds the same files", async () => {
+    process.env.CAELO_PIPELINE_REUSE = "0";
+    try {
+      const staged = await mutateAndCompare(() =>
+        site.run("lists.upsert_many", {
+          lists: [
+            site.menu([
+              ["Home page", site.ids.home as string],
+              ["News", site.ids.news as string],
+              ["About", site.ids.about as string],
+            ]),
+          ],
+        }),
+      );
+      expect(rendered(staged.plan)).toBe(PAGES);
+      expect(reused(staged.plan)).toBe(0);
+    } finally {
+      delete process.env.CAELO_PIPELINE_REUSE;
+    }
+  }, 240_000);
+
+  it("a kept content object that does not hold what Postgres holds stops the Stage: a bug is filed and every page is read", async () => {
+    // Plant a difference in the kept content of one page: as if the planner
+    // had missed a change to the page's own rows.
+    const [pointer] = (await site.sql(
+      (tx) => tx`
+        SELECT content_run::text AS run, content_chunk AS chunk FROM stage_pipeline_pages
+        WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${site.ids.about}::uuid
+          AND gen_to IS NULL`,
+    )) as { run: string; chunk: number }[];
+    const file = join(
+      keptRoot(),
+      pipelineKeys.content(pointer?.run as string, pointer?.chunk as number),
+    );
+    const object = JSON.parse(await readFile(file, "utf8")) as {
+      pages: Record<string, { seo: Record<string, unknown> }>;
+    };
+    (object.pages[site.ids.about as string] as { seo: Record<string, unknown> }).seo.title =
+      "planted";
+    await writeFile(file, JSON.stringify(object));
+    const bugs = async (): Promise<number> =>
+      (
+        (await site.sql(
+          (tx) =>
+            tx`SELECT count(*)::int AS n FROM ai_bug_reports WHERE title LIKE '%sample check%'`,
+        )) as { n: number }[]
+      )[0]?.n ?? 0;
+    const before = await bugs();
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "1000";
+    try {
+      const staged = await mutateAndCompare(() =>
+        site.run("lists.upsert_many", {
+          lists: [
+            site.menu([
+              ["Home", site.ids.home as string],
+              ["News", site.ids.news as string],
+              ["About us", site.ids.about as string],
+            ]),
+          ],
+        }),
+      );
+      expect(staged.plan.kind).toBe("full");
+      expect(staged.plan.kind === "full" && staged.plan.cause).toContain(
+        "the sample check built 1 kept page(s) differently",
+      );
+      expect(reused(staged.plan)).toBe(0);
+      expect(await bugs()).toBe(before + 1);
+      // The kept content is what Postgres holds again.
+      expect(await contentObjects()).toEqual(await contentPointers());
+    } finally {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    }
+  }, 300_000);
 
   it("a link to a page that is unpublished is found while it renders, and Publish live will refuse it", async () => {
     const staged = await mutateAndCompare(() =>

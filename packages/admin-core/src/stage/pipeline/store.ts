@@ -123,6 +123,13 @@ export const pipelineKeys = {
   segment: (runId: string, name: string, sha256: string): string =>
     `runs/${runId}/in/bundle/${name}.${sha256.slice(0, 16)}`,
   input: (runId: string, chunk: number): string => `runs/${runId}/in/chunks/${chunk}.json`,
+  /**
+   * A chunk's content object for this run alone: a run whose shards read
+   * another store than the one that keeps content objects (a small Stage
+   * rendered beside the admin on an install with a render job), and a
+   * build without a record, read their content here.
+   */
+  runContent: (runId: string, chunk: number): string => `runs/${runId}/in/content/${chunk}.json`,
   pack: (runId: string, chunk: number): string => `runs/${runId}/out/chunks/${chunk}.pack`,
   packIndex: (runId: string, chunk: number): string =>
     `runs/${runId}/out/chunks/${chunk}.index.json`,
@@ -142,23 +149,33 @@ export const pipelineKeys = {
     `packs/${runId}/${chunk}.${consumer.replace(":", ".")}`,
   /** What page sets read of every page as the run's Stage saw it (the next plan's "before"). */
   faces: (runId: string): string => `faces/${runId}.json`,
+  /**
+   * The content object a run read for one of its chunks (section 6): the
+   * coordinator writes it, shards of that run and of later runs read it,
+   * and it lives while a page row names it.
+   */
+  content: (runId: string, chunk: number): string => `content/${runId}/${chunk}.json`,
+  /** Every content object one run wrote. */
+  contentPrefix: (runId: string): string => `content/${runId}`,
 } as const;
 
 /**
  * Who writes a key and how long it lives:
  * - `run-in`: the coordinator writes it, shards read it, it ends with its run;
  * - `run-out`: a shard writes it, it ends with its run;
- * - `kept`: the coordinator writes it, and it outlives its run.
+ * - `kept`: the coordinator writes it, and it outlives its run;
+ * - `kept-in`: the coordinator writes it, shards read it, and it outlives
+ *   its run (a content object).
  *
  * A store hands out a write URL only for `run-out` keys and a read URL only
- * for `run-in` keys; a lifecycle rule may delete under `runs/` and must
- * leave every other prefix alone.
+ * for `run-in` and `kept-in` keys; a lifecycle rule may delete under
+ * `runs/` and must leave every other prefix alone.
  *
  * @throws for a key no builder of {@link pipelineKeys} makes.
  */
-export function keyClass(key: string): "run-in" | "run-out" | "kept" {
+export function keyClass(key: string): "run-in" | "run-out" | "kept" | "kept-in" {
   if (
-    /^runs\/[0-9a-f-]{36}\/in\/(manifest\.json|bundle\/[a-z]+\.[0-9a-f]{16}|chunks\/\d+\.json)$/.test(
+    /^runs\/[0-9a-f-]{36}\/in\/(manifest\.json|bundle\/[a-z]+\.[0-9a-f]{16}|(chunks|content)\/\d+\.json)$/.test(
       key,
     )
   )
@@ -171,5 +188,6 @@ export function keyClass(key: string): "run-in" | "run-out" | "kept" {
     return "run-out";
   if (/^packs\/[0-9a-f-]{36}\/\d+\.(json|[a-z0-9-]+\.[a-z0-9-]+)$/.test(key)) return "kept";
   if (/^faces\/[0-9a-f-]{36}\.json$/.test(key)) return "kept";
+  if (/^content\/[0-9a-f-]{36}\/\d+\.json$/.test(key)) return "kept-in";
   throw new Error(`pipeline store: "${key}" is no key of the Stage pipeline`);
 }
