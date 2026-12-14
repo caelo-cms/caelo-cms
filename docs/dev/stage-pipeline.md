@@ -95,9 +95,14 @@ runs/<run>/in/chunks/<index>.json
 runs/<run>/out/chunks/<index>.pack     shards write, the coordinator reads; ends with the run
 runs/<run>/out/chunks/<index>.index.json
 runs/<run>/out/chunks/<index>.result.json
+runs/<run>/out/chunks/<index>.att.<owner>.<check>   a consumer's attachment (section 10)
 runs/<run>/out/shards/<shard>.json
 packs/<run>/<index>.json               the coordinator's validated copy of a pack index;
                                        kept while a page row names it
+packs/<run>/<index>.<owner>.<check>    what a consumer's host part keeps of a chunk;
+                                       kept while a page row names the chunk
+faces/<run>.json                       what page sets read of every page at that Stage;
+                                       kept while that Stage is the record
 ```
 
 A store hands out a write URL only for `runs/<run>/out/` keys and a read URL
@@ -120,6 +125,7 @@ Written once, before the shards start. `RunManifest`:
 | `chunks` | `ChunkRef[]` | every chunk of the run, by `index` from 0 without gaps |
 | `summaries` | string[] | per shard, the URL its summary is written to (section 8); length `N` |
 | `inputWaitMs` | integer | how long a shard waits for a chunk input that is not there yet before it fails that chunk |
+| `consumers` | string[] | `name@version` of every consumer the run's batches go through, in order (section 10). A shard that holds other consumers refuses the run (exit 2). A coordinator always writes it; a manifest without it is not checked |
 
 `SegmentRef`: `{ name, url, sha256, bytes }`. `name` is one of `site`,
 `targets`, `pages`, `media`, `verdicts`. `sha256` is the hex digest of the object; the
@@ -136,6 +142,7 @@ pins the rendered pages to the exact tables the coordinator shipped.
 | `pack` | URL of the pack's files (write) |
 | `packIndex` | URL of the pack's index (write) |
 | `result` | URL of the chunk result (write, last) |
+| `attachments` | per consumer that attaches, by name: the URL its attachment for this chunk is written to (write), when it answers one. Absent when no consumer attaches |
 
 A chunk is at most 200 pages. The plan decides which pages a chunk holds; the
 coordinator may write the inputs in any order and while shards already run.
@@ -240,6 +247,8 @@ means the pack is complete. `ChunkResult`:
   "pages": 200, "files": 203,
   "pack": { "bytes": 13207114, "sha256": "…" },
   "packIndex": { "bytes": 412004, "sha256": "…" },
+  // only when a consumer attached something (section 10):
+  "attachments": [ { "consumer": "quality:facts", "bytes": 204118, "sha256": "…" } ],
   "phases": [ { "phase": "compose", "ms": 412, "cpuMs": 398 } ] }
 // failure
 { "v": 1, "runId": "…", "chunk": 12, "shard": 0, "ok": false,
@@ -257,15 +266,25 @@ this shard that the bundle did not hold (base64 of sorted 32-byte keys);
 
 Packs and results are **untrusted input** to the coordinator: it validates
 every index and result against the schema, takes each file's hash from the
-bytes it publishes, and a shard can spoil only its own run.
+bytes it publishes, checks an attachment's bytes against the digest its
+result names, and a shard can spoil only its own run. What is inside an
+attachment is its consumer's host part's to check (section 10, `keep`).
 
 ## 9. The shard
 
-Entry point: `apps/static-generator/src/pipeline/shard-cli.ts`.
+The shard is the generator's (`apps/static-generator/src/pipeline/shard.ts`,
+its command line in `shard-cli.ts`). What an install starts is an entry point
+over it that registers the install's consumers first (section 10):
+`packages/admin-core/src/stage/pipeline/shard-cli.ts`.
 
 ```
-bun run apps/static-generator/src/pipeline/shard-cli.ts --manifest <url> --shard <i>
+bun run packages/admin-core/src/stage/pipeline/shard-cli.ts --manifest <url> --shard <i>
 ```
+
+An entry point of its own (a cloud install's render task) has the same
+shape: register a transport if it needs one (`registerTransport`), call
+`installStageConsumers()`, then `shardMain()` from
+`@caelo-cms/static-generator/shard`, and exit with what it answers.
 
 - `--manifest` or `CAELO_SHARD_MANIFEST`: the manifest's URL.
 - `--shard` or `CLOUD_RUN_TASK_INDEX`: its number, `0 ≤ i < manifest.shards`.
@@ -276,7 +295,8 @@ bun run apps/static-generator/src/pipeline/shard-cli.ts --manifest <url> --shard
 
 What it does: read and verify the bundle; then for each of its chunks in
 order: wait for the input (poll every 250 ms, at most `inputWaitMs`), render,
-write `pack`, `packIndex`, then `result`; after the last chunk write its
+run the consumers behind the batch, write `pack`, `packIndex`, the
+consumers' attachments, then `result`; after the last chunk write its
 summary. It prints one JSON line per chunk on stdout
 (`{"kind":"chunk","index":12,"ok":true,"ms":1830}`) and nothing else there.
 
@@ -284,7 +304,7 @@ summary. It prints one JSON line per chunk on stdout
 |---|---|
 | 0 | every chunk of this shard has an `ok: true` result, and the summary is written |
 | 1 | a chunk failed; its result says why, when it could be written |
-| 2 | bad invocation, unreadable manifest, a URL scheme without a transport, a bundle segment that does not match its digest |
+| 2 | bad invocation, unreadable manifest, a URL scheme without a transport, a bundle segment that does not match its digest, other consumers than the manifest names |
 
 A shard that is started again (a retried task) renders all its chunks again.
 Its outputs are deterministic for a run, so writing an object a second time
@@ -368,20 +388,55 @@ interface LinkTargets {
 `createSiteLinkIndex` takes a `LinkTargets`. The run-wide table of the bundle
 is one implementation.
 
-### Consumers (`apps/static-generator/src/pipeline/consumers.ts`)
+### Consumers (`apps/static-generator/src/pipeline/consumers.ts`, `packages/admin-core/src/stage/pipeline/consumer-hosts.ts`)
 
 The Stage's internal check runs in the shard, right behind each rendered
-batch, through one interface. Its input is the rendered batch and what the
-render extracted; it reads nothing else, and never the database.
+batch, through one interface. A consumer's input is the rendered batch and
+what the render extracted; beside it a consumer reads the run's bundle and
+nothing else: never the database, never another batch.
+
+A consumer has two halves. The **consumer** runs in the shard and answers
+findings, a small value per page and, if it declares so, one attachment per
+batch. Its **host part** runs in the admin and takes what the consumer
+answered: it says what is kept of a chunk in the store, and may write rows
+in the chunk's statement group. A consumer that only finds things needs no
+host part: findings are the coordinator's to store (section 12).
+
+#### The consumer (in the shard)
 
 ```ts
+// import from "@caelo-cms/static-generator/shard"
+
+interface BatchConsumer {
+  /** `<owner>:<check>`, lower case with dashes: `core:references`, `quality:facts`. */
+  readonly name: string;
+  /**
+   * Moves when its answer for the same input would. Part of the site key:
+   * a Stage after it moved renders every page, so every page has an answer
+   * of this version.
+   */
+  readonly version: string;
+  /** It may answer an attachment: every chunk gets a place for one. */
+  readonly attaches?: boolean;
+  consume(batch: readonly RenderedPage[], ctx: ConsumerContext): ConsumerOutput | Promise<ConsumerOutput>;
+}
+
 /** One rendered page as a consumer sees it. */
 interface RenderedPage {
   readonly pageId: string;
+  /** Its public path. */
   readonly path: string;
   readonly title: string;
-  /** Its files as they are written: page 1 first. */
-  readonly files: readonly { readonly relPath: string; readonly html: string; readonly followUp: boolean }[];
+  /** Its files as they are written: page 1 first (the 404 page's is `404.html`). */
+  readonly files: readonly {
+    readonly relPath: string;
+    /** The file's text; its bytes on staging are this text in UTF-8. */
+    readonly html: string;
+    /** A follow-up page of a paginated overview. */
+    readonly followUp: boolean;
+    /** The hash the record keeps of the file's bytes; the first file's is the page's `output_hash`. */
+    readonly hash: string;
+  }[];
   readonly entries: PageEntries;
   /** What the render extracted while it rendered. */
   readonly extracted: {
@@ -394,23 +449,25 @@ interface RenderedPage {
   };
 }
 
-interface BatchConsumer {
-  /** `core:<check>`; later `<plugin slug>:<point>`. */
-  readonly name: string;
-  /** Moves when its findings for the same input would: part of the site key. */
-  readonly version: string;
-  consume(batch: readonly RenderedPage[], ctx: ConsumerContext): ConsumerOutput | Promise<ConsumerOutput>;
-}
-
 interface ConsumerContext {
   readonly targets: LinkTargets;
   readonly env: "staging";
+  /** The bundle's site segment: settings, target, theme, templates, layouts, modules, lists. */
+  readonly site: SiteSegment;
+  /**
+   * A module's definition as the batch rendered with it: the bundle's, or
+   * the chunk's own where the module moved since the bundle was read;
+   * undefined when the module is gone.
+   */
+  readonly module: (id: string) => ModuleDefinition | undefined;
 }
 
 interface ConsumerOutput {
   readonly findings: readonly Finding[];
-  /** Kept per page in the pack index under `consumers[name]`. */
+  /** A small JSON value per page (a few hundred bytes): in the pack index under `consumers[name]`. */
   readonly perPage?: ReadonlyMap<string, unknown>;
+  /** One object for the batch, in the consumer's own format; needs `attaches`. */
+  readonly attachment?: Uint8Array;
 }
 
 interface Finding {
@@ -426,7 +483,106 @@ interface Finding {
 }
 ```
 
-Built-in consumers:
+**Where a consumer's output goes.**
+
+| Output | Travels | Reaches |
+|---|---|---|
+| findings | pack index, `pages[].findings` | the coordinator stores them (`stage_pipeline_findings`, by generation); they are the Stage's check |
+| `perPage` | pack index, `pages[].consumers[name]`; parsed with the index, so keep it small | the host part, per page (`ConsumerChunk.pages[].value`) |
+| `attachment` | an object of its own beside the pack (`runs/<run>/out/chunks/<chunk>.att.<owner>.<check>`), named in the chunk result with its size and SHA-256 | the host part, as bytes the coordinator checked against the digest and did not read |
+
+**Registration.** `registerConsumer(consumer)` adds a consumer to the ones
+this process runs behind every batch (the built-in ones first, then the
+registered in order). Both sides of a Stage must hold the same list: the
+coordinator puts every consumer's `name@version` into the site key and into
+the run manifest (`consumers`), and a shard whose list differs refuses the
+run with exit 2. So a consumer is registered in one module both sides load:
+
+- `packages/admin-core/src/stage/pipeline/stage-consumers.ts`,
+  `installStageConsumers()`: one line per consumer. The coordinator calls it
+  before it plans. It is loaded in shards: it and the consumers it names
+  import nothing that opens a database.
+- `packages/admin-core/src/stage/pipeline/shard-cli.ts` is the shard an
+  install starts: it calls `installStageConsumers()` and then the
+  generator's shard (`shardMain`). The self-hosted launcher starts it
+  (`resolveShardCli`); a cloud install's render task is an entry point of
+  the same shape that registers its transport first.
+
+A consumer outside the generator's package imports its types from
+`@caelo-cms/static-generator/shard`, which loads the shard and nothing of
+the generator beside it.
+
+#### The host part (in the admin)
+
+```ts
+// packages/admin-core/src/stage/pipeline/consumer-hosts.ts
+
+/** One chunk of a run as a consumer's host part takes it. */
+interface ConsumerChunk {
+  readonly targetId: string;
+  readonly runId: string;
+  /** The generation the run writes; it is the target's once the Stage commits. */
+  readonly gen: number;
+  readonly chunk: number;
+  readonly pages: readonly {
+    readonly pageId: string;
+    readonly path: string;
+    /** The record's hash of the page's own file. */
+    readonly outputHash: string | null;
+    /** The consumer's `perPage` value for the page. */
+    readonly value: unknown;
+  }[];
+  /** The consumer's attachment for the chunk; null: none. */
+  readonly attachment: Uint8Array | null;
+}
+
+interface ConsumerHost {
+  /** The consumer's name. */
+  readonly name: string;
+  keep?(chunk: ConsumerChunk): Uint8Array | null | Promise<Uint8Array | null>;
+  ingest?(tx: TransactionRunner, chunk: ConsumerChunk): Promise<void>;
+  removed?(tx: TransactionRunner, pages: { targetId: string; runId: string; gen: number; pageIds: readonly string[] }): Promise<void>;
+  committed?(tx: TransactionRunner, run: { targetId: string; runId: string; gen: number }): Promise<void>;
+  discarded?(tx: TransactionRunner, run: { targetId: string; runId: string }): Promise<void>;
+  dropped?(tx: TransactionRunner, target: { targetId: string }): Promise<void>;
+}
+```
+
+A host part is registered with `registerConsumerHost(host)` in
+`consumer-hosts-install.ts` (`installConsumerHosts()`, one line per host),
+which only the admin loads.
+
+| Call | When | For |
+|---|---|---|
+| `keep` | as a chunk is taken in, outside any transaction, before a row of the record names the chunk | What is kept of the chunk in the store, as one object in the consumer's own format. It also checks what the shard answered: a throw fails the run like an invalid pack. |
+| `ingest` | in the chunk's statement group (the transaction that writes the chunk's rows of the record) | Rows of its own. They belong to a Stage that has not committed: a reader must not see them yet, or must not care (rows addressed by the file's hash). |
+| `removed` | in the statement group that takes pages out of the record | Pages that are deleted or no longer published. |
+| `committed` | in the transaction that records the Stage (`deploy.finish_trigger`) | From here on the run's answers are the target's. |
+| `discarded` | when the next Stage removes what a run that never committed left | Undo what `ingest` wrote for that run. What `keep` kept of it is deleted by the coordinator. |
+| `dropped` | in `stage_pipeline.rebuild` | Empty what it derived; the next Stage renders every page and hands everything over again. |
+
+**What `keep` returns is kept by the coordinator** at
+`packs/<run>/<chunk>.<owner>.<check>` in the store that outlives the run
+(`pipelineKeys.consumerKept`). The object lives exactly as long as a page
+row of the record names its run and chunk (`stage_pipeline_pages.run_id`,
+`chunk`: the chunk a page was last rendered in). A page a Stage keeps is not
+handed over again and its row keeps naming the old chunk, so what was kept
+of it stands; a page rendered again names the new chunk, and the old object
+is deleted once no row names it. The object holds every page the chunk
+rendered then, so a reader takes from it only the pages whose row names it.
+
+**Reading it from outside the Stage** (the quality audit):
+`readCommittedRun(tx, targetId)` and `readCommittedPages(tx, targetId,
+after, limit)` (`record.ts`) answer the committed record's run and, by page
+id, each built page's `runId`, `chunk` and `outputHash`. A Stage that is
+building writes the next generation beside those rows; these readers never
+see it. The object is read from `pipelineKeptStore(repoRoot, target)` by its
+key. Nothing reads the store by listing it.
+
+**A sampled page** (section 12) is rendered again and handed over like any
+rendered page.
+
+#### Built-in consumers
 
 | Consumer | Finds | From |
 |---|---|---|
@@ -576,6 +732,13 @@ backfill: without a record the first Stage builds every page.
   URL in its environment (`shard-cli.test.ts`); the passes' one transaction
   handle in a shard throws on use; the child launcher strips every database
   and secret variable.
+- **Consumers:** `consumers.test.ts` (the registry, attachments);
+  `pipeline-consumers.integration.test.ts` runs real Stages with a consumer
+  from outside the generator and its host part: the per-page value and the
+  attachment reach the host with the record's hash of each file, what the
+  host keeps is found through the page rows and deleted with them, a kept
+  page is not handed over again, and a shard that does not know the consumer
+  refuses the run.
 - **Formats:** `formats.test.ts`, `bundle.test.ts`, `store.test.ts`.
 
 ## 14. Measurements

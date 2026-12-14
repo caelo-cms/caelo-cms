@@ -159,7 +159,13 @@ export { readChunkInput } from "./pipeline/chunk-read.js";
 export {
   type BatchConsumer,
   CORE_CONSUMERS,
+  type ConsumerContext,
+  type ConsumerOutput,
   consumersFingerprint,
+  consumerVersions,
+  type RenderedPage,
+  registerConsumer,
+  stageConsumers,
 } from "./pipeline/consumers.js";
 export {
   CHUNK_PAGES,

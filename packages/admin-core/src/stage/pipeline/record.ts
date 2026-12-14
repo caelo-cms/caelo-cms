@@ -367,6 +367,63 @@ export async function openGeneration(
   };
 }
 
+/** One built page of the committed record, as a reader outside the Stage sees it. */
+export interface CommittedPage {
+  readonly pageId: string;
+  /** The run and chunk it was last rendered in: where what a consumer kept of it lies. */
+  readonly runId: string;
+  readonly chunk: number;
+  /** The hash of its own file as staged. */
+  readonly outputHash: string | null;
+}
+
+/**
+ * The record's committed state for a reader outside the Stage (the quality
+ * audit): the run whose Stage is the record, or null when there is none.
+ */
+export async function readCommittedRun(
+  tx: TransactionRunner,
+  targetId: string,
+): Promise<{ readonly runId: string; readonly gen: number } | null> {
+  const state = await loadState(tx, targetId);
+  return state.runId === null || state.gen === 0 ? null : { runId: state.runId, gen: state.gen };
+}
+
+/**
+ * The built pages of the committed record, by page id: at most `limit`
+ * after `after` (null: from the start). A Stage that is building writes
+ * the next generation beside these rows; a reader here never sees it.
+ */
+export async function readCommittedPages(
+  tx: TransactionRunner,
+  targetId: string,
+  after: string | null,
+  limit: number,
+): Promise<CommittedPage[]> {
+  const rows = (await tx.execute(sql`
+    SELECT p.page_id::text AS page_id, p.run_id::text AS run_id, p.chunk, p.output_hash
+    FROM stage_pipeline_state s
+    JOIN stage_pipeline_pages p ON p.target_id = s.target_id
+    WHERE s.target_id = ${targetId}::uuid
+      AND p.page_id > ${after ?? "00000000-0000-0000-0000-000000000000"}::uuid
+      AND p.built AND p.chunk IS NOT NULL
+      AND p.gen_from <= s.gen AND (p.gen_to IS NULL OR p.gen_to > s.gen)
+    ORDER BY p.page_id
+    LIMIT ${limit}
+  `)) as unknown as {
+    page_id: string;
+    run_id: string;
+    chunk: number;
+    output_hash: string | null;
+  }[];
+  return rows.map((r) => ({
+    pageId: r.page_id,
+    runId: r.run_id,
+    chunk: r.chunk,
+    outputHash: r.output_hash,
+  }));
+}
+
 /** Every page row of the record as a plan reads it, a page of pages per statement. */
 export async function loadRecordedPages(
   tx: TransactionRunner,

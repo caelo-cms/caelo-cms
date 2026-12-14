@@ -128,6 +128,12 @@ export interface RenderedChunk {
   /** Files no single page owns: the page scripts the chunk's pages reference. */
   readonly shared: readonly RenderedFile[];
   readonly phases: readonly PhaseTiming[];
+  /**
+   * A module's definition as the chunk rendered with it: the bundle's, or
+   * the chunk input's own where the module moved since the bundle was
+   * read; undefined when the module is gone.
+   */
+  readonly moduleOf: (id: string) => ModuleDefinition | undefined;
 }
 
 /** One rendered page file, as every per-page pass rewrites it (generate.ts `BuiltPage`). */
@@ -684,6 +690,7 @@ export class ChunkRenderer {
         pages: rendered,
         shared: [...shared.values()].sort((a, b) => (a.relPath < b.relPath ? -1 : 1)),
         phases: timer.phases(),
+        moduleOf: batch.definitionOf,
       };
     } finally {
       timer.close();
@@ -718,6 +725,8 @@ function loadedBatchOf(
   >;
   readonly nestedModules: LoadedNestedModules;
   readonly contentTimes: ContentTimes;
+  /** A module's definition as the chunk renders with it; undefined: gone. */
+  readonly definitionOf: (id: string) => ModuleDefinition | undefined;
 } {
   // The chunk's definitions over the bundle's: a module that moved since the
   // bundle was read renders at the version its placements were read with.
@@ -774,6 +783,7 @@ function loadedBatchOf(
   const nested = nestedModulesOf(resources, instances, times);
   return {
     composeInputs,
+    definitionOf,
     // A nested module's code comes from the definitions, looked up as it is asked.
     nestedModules: {
       ...nested,
