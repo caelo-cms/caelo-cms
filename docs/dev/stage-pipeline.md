@@ -996,22 +996,52 @@ with content reuse):
 In the update and header-menu Stages every page was rendered from kept
 content. Shard peak RSS 552 to 582 MB.
 
-**Not paired, 50,000 pages, 3 shards** (run 49283906290, before content
-reuse and before the entries object and the staged changes by generation;
-the generator's cold Stage took 864 s and 1,373 s on two other runners):
+**Paired, 50,000 pages, 3 shards** (run 49310150766, Intel Xeon 6975P-C,
+head 1741d9f6a: with content reuse, before the directory takeover and the
+publisher's file list):
 
-| Stage | pipeline | Postgres CPU s | admin CPU s | shard CPU s | shard peak RSS |
+| Stage | generator | pipeline | Postgres CPU s | admin CPU s | shard CPU s |
 |---|---|---|---|---|---|
-| cold | 221.2 s | 36.7 | 66.6 | 300.5 | 707 MB |
-| update | 234.3 s | 39.1 | 71.9 | 243.7 | 752 MB |
-| header menu | 226.7 s | 37.7 | 65.5 | 228.1 | 727 MB |
-| one page | 33.8 s | 2.5 | 17.3 | 14.6 | 267 MB |
+| cold | 879.1 s | 176.4 s | 111.0 → 32.6 | 479.7 → 56.0 | 161.4 |
+| update | 632.0 s | 103.2 s | 73.4 → 5.6 | 378.0 → 37.3 | 195.8 |
+| header menu | 648.8 s | 101.8 s | 74.7 → 5.3 | 385.7 → 37.7 | 192.9 |
+| one page | 29.0 s | 20.9 s | 3.4 → 1.1 | 14.8 → 10.8 | 0.4 |
 
-What bounded them: the content read in Postgres for the three full Stages
-(37 to 39 s of CPU at a fifth of a core), which content reuse removes for
-update and header menu; for the one-page Stage the parts that grow with the
-site (the site files 13.0 s, the staged changes 5.5 s of the commit's 6.2 s,
-the kept pages' entries 3.4 s).
+What bounded them. Cold: the content read in Postgres (32.6 s of CPU at a
+fifth of a core is 163 s; the chunk loop waited 154.7 s of its 155.9 s for
+content). Update and header menu: the shards (compose 128 s, the CSP scan
+25 s, of 193 s of CPU over three shards) and the admin's intake of their
+files (30 s); they read no content. The one-page Stage, in seconds: the
+copy of the served tree 4.6 and the kept entries 1.0, the deletion of the
+oldest build directory 3.1 (the generator's four builds were in the same
+directory, so this Stage was the first to delete one), the publisher's walk
+1.6, the plan 1.6, its shard 1.6, the mirror into `current/` 1.5, the site
+read 1.4, `deploy.trigger`'s start 1.1, the bundle 0.7, after the run 1.3.
+The copy, the deletion and the walk are what the directory takeover and the
+file list remove (the next table). Shard peak RSS 726 to 820 MB (268 MB in
+the one-page Stage); the generator's child peaked at 1,020 to 1,863 MB.
+
+**A Stage of one page, part by part** (pipeline only, 7,240 pages, run
+49325193375, AMD EPYC 7763; three such Stages in a row, 5.8 s, 5.2 s and
+6.3 s):
+
+| part | first | second | third | grows with the site |
+|---|---|---|---|---|
+| the shard for its 6 pages (`chunks`; a container start here, a child process on an install) | 1,970 ms | 1,959 | 1,911 | its bundle read and context |
+| take the served build over (`kept-pages`) | 877 (a copy: 754) | 73 | 83 | the copy: 0.1 ms a page; a takeover: no |
+| site read | 309 | 406 | 526 | yes |
+| mirror into `current/` (a development checkout only) | 389 | 346 | 367 | yes |
+| plan (faces 80, record rows 90, reach 30) | 235 | 328 | 319 | yes |
+| `deploy.trigger`'s start (the run row with the render fingerprint) | 165 | 242 | 354 | yes |
+| site files without the mirror | 170 | 146 | 72 | yes |
+| record, entries | 77 | 81 | 114 | yes |
+| publish | 11 | 9 | 12 | no |
+| after the run (the audit's page list) | 952 | 1,094 | 1,165 | yes |
+
+The first of the three copied the served tree (the Stage before it had
+written every file); the two after it took a directory over. Before the
+publisher took the build's file list from the Stage, `publish` was 307 ms
+here.
 
 **The content read alone** (locally, 7,240 pages): 215 MB of content, about
 30 KB a page. Its cost in Postgres follows the bytes of values turned into
