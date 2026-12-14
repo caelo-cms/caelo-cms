@@ -337,8 +337,13 @@ class Parts {
 }
 
 function parseJson(bytes: Uint8Array, what: string): unknown {
+  return parseText(Buffer.from(bytes).toString("utf8"), what);
+}
+
+/** {@link parseJson} of text that is in memory already (a line of the entries object). */
+function parseText(text: string, what: string): unknown {
   try {
-    return JSON.parse(Buffer.from(bytes).toString("utf8"));
+    return JSON.parse(text);
   } catch {
     throw new PipelineRunError(`${what} is not JSON`);
   }
@@ -974,8 +979,8 @@ export async function runPipelineBuild(
     const baseAssets: BuildAssets =
       assetsLine === undefined
         ? { scripts: [], delivered: [] }
-        : (parseJson(
-            Buffer.from(assetsLine.slice(assetsLine.indexOf("\t") + 1)),
+        : (parseText(
+            assetsLine.slice(assetsLine.indexOf("\t") + 1),
             "the last Stage's assets",
           ) as BuildAssets);
     // The build starts from the one staging serves where the output can:
@@ -988,7 +993,15 @@ export async function runPipelineBuild(
       kept.length > renders.length
         ? await args.output.startFrom(planned.baseRunId)
         : false;
-    keptParts.lap("start-from-served");
+    // Named by how it was done: an older directory taken over and
+    // repaired (no work per kept file), or one pass over the served tree.
+    keptParts.lap(
+      !linked
+        ? "start-from-served"
+        : args.output.startedBy === "repair"
+          ? "take-over-directory"
+          : "copy-served-tree",
+    );
     const assembly = new SiteAssembly({
       runId,
       root: args.root,
@@ -1036,8 +1049,10 @@ export async function runPipelineBuild(
             `the plan keeps page ${p.page_id}, which the record of build ${from} does not hold as built (a Caelo bug)`,
           );
         }
-        const entry = parseJson(
-          Buffer.from(line.slice(line.indexOf("\t") + 1)),
+        // The line is text already: turning it into bytes and back cost as
+        // much as parsing it.
+        const entry = parseText(
+          line.slice(line.indexOf("\t") + 1),
           "a kept page's entries",
         ) as KeptEntry;
         if (sample.has(p.page_id)) {

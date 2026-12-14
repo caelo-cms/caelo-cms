@@ -171,6 +171,19 @@ async function structuralReaders(
   return pages;
 }
 
+/**
+ * Whether a Stage of the pipeline has committed a record for the target: a
+ * Stage that plans from it checks the pages it builds (their meta
+ * descriptions) itself, by reach.
+ */
+export async function hasPipelineRecord(tx: TransactionRunner, targetId: string): Promise<boolean> {
+  const rows = (await tx.execute(sql`
+    SELECT 1 AS one FROM stage_pipeline_state
+    WHERE target_id = ${targetId}::uuid AND gen > 0 AND run_id IS NOT NULL
+  `)) as unknown as unknown[];
+  return rows.length > 0;
+}
+
 /** The record's state; a target without a row has none yet (generation 0). */
 export async function loadState(tx: TransactionRunner, targetId: string): Promise<RecordState> {
   const rows = (await tx.execute(sql`

@@ -177,7 +177,20 @@ export const selfHostedStaticPublisher: StaticPublisher = {
     try {
       // #1884 — the overlay names the staged build's files, it does not copy
       // them: a hard link each, then the two per-target files written anew.
-      await linkTreeExcept(sourceBuildDir, next, ["robots.txt", "routing-manifest.json"]);
+      await linkTreeExcept(sourceBuildDir, next, ["robots.txt", "routing-manifest.json"]).catch(
+        (e: NodeJS.ErrnoException) => {
+          // Epic #1872 — a Stage of few pages takes an older build's
+          // directory over (`DiskOutput.startFrom`), never the served
+          // one's. The build being published is older than the served one
+          // only when a Stage ended and the next one began meanwhile.
+          if (e.code === "ENOENT" && !existsSync(sourceBuildDir)) {
+            throw new Error(
+              `self-hosted publisher: the staged build ${basename(sourceBuildDir)} is no longer there: newer Stages replaced it while it was being published. Nothing went live. Publish live again: it ships the build staging serves now.`,
+            );
+          }
+          throw e;
+        },
+      );
       // The env-level staging noindex lives in robots.txt + the staging
       // vhost's X-Robots-Tag header (Caddyfile.staging) — the production
       // vhost sends no such header, so rewriting robots.txt for the

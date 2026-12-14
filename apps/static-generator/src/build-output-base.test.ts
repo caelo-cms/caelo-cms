@@ -8,9 +8,9 @@
  */
 
 import { afterAll, describe, expect, it } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { DiskOutput } from "./build-output.js";
 
 const dirs: string[] = [];
@@ -62,5 +62,201 @@ describe("a disk build that starts from the served build", () => {
     await output.write({ relPath: "index.html", content: "written" });
     await output.flush();
     expect(await readFile(join(root, "run-alone/index.html"), "utf8")).toBe("written");
+  });
+});
+
+/** Every file under `dir` with its bytes, by relative path. */
+async function tree(dir: string): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  const walk = async (d: string): Promise<void> => {
+    for (const e of await readdir(d, { withFileTypes: true })) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) await walk(p);
+      else out[relative(dir, p)] = await readFile(p, "utf8");
+    }
+  };
+  await walk(dir);
+  return out;
+}
+
+/** One build of a chain: start from `base`, apply `change`, close the build. */
+async function build(
+  root: string,
+  run: string,
+  base: string | null,
+  change: (output: DiskOutput) => Promise<void>,
+): Promise<DiskOutput> {
+  const output = new DiskOutput(join(root, run));
+  if (base !== null) expect(await output.startFrom(base)).toBe(true);
+  await change(output);
+  await output.flush();
+  await output.complete();
+  return output;
+}
+
+describe("a disk build that takes an older build's directory over", () => {
+  it("copies the tree while no older directory can be repaired, then takes one over", async () => {
+    const root = await mkdtemp(join(tmpdir(), "caelo-chain-"));
+    dirs.push(root);
+    // A build of every page: nothing is known about what it changed.
+    const first = await build(root, "run-1", null, async (o) => {
+      await o.write({ relPath: "index.html", content: "home 1" });
+      await o.write({ relPath: "a/index.html", content: "a 1" });
+      await o.write({ relPath: "b/index.html", content: "b 1" });
+      await o.write({ relPath: "sitemap.xml", content: "map 1" });
+    });
+    expect(first.startedBy).toBeNull();
+    // The first small build after it has no older directory: a copy.
+    const second = await build(root, "run-2", "run-1", async (o) => {
+      await o.write({ relPath: "a/index.html", content: "a 2" });
+      await o.write({ relPath: "sitemap.xml", content: "map 2" });
+    });
+    expect(second.startedBy).toBe("copy");
+    // The next one takes run-1's directory and repairs what run-2 changed.
+    const third = await build(root, "run-3", "run-2", async (o) => {
+      await o.write({ relPath: "c/index.html", content: "c 3" });
+      await o.remove("b/index.html");
+      await o.write({ relPath: "sitemap.xml", content: "map 3" });
+    });
+    expect(third.startedBy).toBe("repair");
+    expect(await stat(join(root, "run-1")).catch(() => null)).toBeNull();
+    expect(await tree(join(root, "run-3"))).toEqual({
+      "index.html": "home 1",
+      "a/index.html": "a 2",
+      "c/index.html": "c 3",
+      "sitemap.xml": "map 3",
+    });
+    // The removed page's directory went with its file.
+    expect(await stat(join(root, "run-3/b")).catch(() => null)).toBeNull();
+    // The base is untouched.
+    expect(await tree(join(root, "run-2"))).toEqual({
+      "index.html": "home 1",
+      "a/index.html": "a 2",
+      "b/index.html": "b 1",
+      "sitemap.xml": "map 2",
+    });
+    // And the one after takes run-2's directory: what run-3 changed is
+    // repaired from run-3, a path run-3 removed goes.
+    const fourth = await build(root, "run-4", "run-3", async (o) => {
+      await o.write({ relPath: "index.html", content: "home 4" });
+    });
+    expect(fourth.startedBy).toBe("repair");
+    expect(await stat(join(root, "run-2")).catch(() => null)).toBeNull();
+    expect(await tree(join(root, "run-4"))).toEqual({
+      "index.html": "home 4",
+      "a/index.html": "a 2",
+      "c/index.html": "c 3",
+      "sitemap.xml": "map 3",
+    });
+    expect(await tree(join(root, "run-3"))).toEqual({
+      "index.html": "home 1",
+      "a/index.html": "a 2",
+      "c/index.html": "c 3",
+      "sitemap.xml": "map 3",
+    });
+    // The records of builds no chain needs are gone with their directories.
+    // The records stay while a chain is followed through them.
+    const records = (await readdir(root)).filter((e) => e.endsWith(".base.json")).sort();
+    expect(records).toEqual([
+      "run-1.base.json",
+      "run-2.base.json",
+      "run-3.base.json",
+      "run-4.base.json",
+    ]);
+  });
+
+  it("follows the chain through a build whose directory is gone", async () => {
+    const root = await mkdtemp(join(tmpdir(), "caelo-chain-"));
+    dirs.push(root);
+    await build(root, "run-1", null, async (o) => {
+      await o.write({ relPath: "index.html", content: "home 1" });
+      await o.write({ relPath: "a/index.html", content: "a 1" });
+    });
+    await build(root, "run-2", "run-1", async (o) => {
+      await o.write({ relPath: "a/index.html", content: "a 2" });
+    });
+    await build(root, "run-3", "run-2", async (o) => {
+      await o.write({ relPath: "b/index.html", content: "b 3" });
+    });
+    // run-3 took run-1's directory. Now run-2's is lost (a Stage that took
+    // it over and failed): the next build reaches no directory through
+    // run-3's record and copies.
+    await rm(join(root, "run-2"), { recursive: true });
+    const fourth = await build(root, "run-4", "run-3", async (o) => {
+      await o.write({ relPath: "c/index.html", content: "c 4" });
+    });
+    expect(fourth.startedBy).toBe("copy");
+    // The one after it takes run-3's directory, through run-4's record.
+    const fifth = await build(root, "run-5", "run-4", async (o) => {
+      await o.write({ relPath: "a/index.html", content: "a 5" });
+    });
+    expect(fifth.startedBy).toBe("repair");
+    expect(await stat(join(root, "run-3")).catch(() => null)).toBeNull();
+    expect(await tree(join(root, "run-5"))).toEqual({
+      "index.html": "home 1",
+      "a/index.html": "a 5",
+      "b/index.html": "b 3",
+      "c/index.html": "c 4",
+    });
+  });
+
+  it("a build that noted links it made itself has them repaired too", async () => {
+    const root = await mkdtemp(join(tmpdir(), "caelo-chain-"));
+    dirs.push(root);
+    await build(root, "run-1", null, async (o) => {
+      await o.write({ relPath: "index.html", content: "home" });
+    });
+    await build(root, "run-2", "run-1", async (o) => {
+      // A media file the build linked into its directory itself, and one it dropped.
+      await mkdir(join(root, "run-2/_caelo/media"), { recursive: true });
+      await writeFile(join(root, "run-2/_caelo/media/new.png"), "pixels");
+      o.noteChanged(["_caelo/media/new.png"]);
+    });
+    const third = await build(root, "run-3", "run-2", async () => {});
+    expect(third.startedBy).toBe("repair");
+    expect(await tree(join(root, "run-3"))).toEqual({
+      "index.html": "home",
+      "_caelo/media/new.png": "pixels",
+    });
+  });
+
+  it("a build of every page ends the chain: the build after it copies", async () => {
+    const root = await mkdtemp(join(tmpdir(), "caelo-chain-"));
+    dirs.push(root);
+    await build(root, "run-1", null, async (o) => {
+      await o.write({ relPath: "index.html", content: "home 1" });
+    });
+    await build(root, "run-2", "run-1", async (o) => {
+      await o.write({ relPath: "index.html", content: "home 2" });
+    });
+    // Every page again, into a directory of its own.
+    await build(root, "run-3", null, async (o) => {
+      await o.write({ relPath: "index.html", content: "home 3" });
+    });
+    const fourth = await build(root, "run-4", "run-3", async (o) => {
+      await o.write({ relPath: "x/index.html", content: "x 4" });
+    });
+    expect(fourth.startedBy).toBe("copy");
+    expect(await tree(join(root, "run-4"))).toEqual({
+      "index.html": "home 3",
+      "x/index.html": "x 4",
+    });
+    // The older directories are still there, whole.
+    expect(await tree(join(root, "run-2"))).toEqual({ "index.html": "home 2" });
+  });
+
+  it("a record that cannot be read ends the chain", async () => {
+    const root = await mkdtemp(join(tmpdir(), "caelo-chain-"));
+    dirs.push(root);
+    await build(root, "run-1", null, async (o) => {
+      await o.write({ relPath: "index.html", content: "home 1" });
+    });
+    await build(root, "run-2", "run-1", async (o) => {
+      await o.write({ relPath: "index.html", content: "home 2" });
+    });
+    await writeFile(join(root, "run-2.base.json"), "{ not json");
+    const third = await build(root, "run-3", "run-2", async () => {});
+    expect(third.startedBy).toBe("copy");
+    expect(await tree(join(root, "run-3"))).toEqual({ "index.html": "home 2" });
   });
 });
