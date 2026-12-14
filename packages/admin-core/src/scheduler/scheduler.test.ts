@@ -15,6 +15,7 @@ import { pluginBatchTaskKey } from "../plugin-batches/triggers.js";
 import { callTick, clockConfigFromEnv, mintTickToken } from "./clock.js";
 import { coreScheduledTasks } from "./core-tasks.js";
 import { pluginWorkerTaskKey, pluginWorkerTasks } from "./plugin-workers.js";
+import { NEXT_TICK_SLACK_MS, TICK_BUDGET_MS, tickBudgetFor } from "./tick.js";
 
 const deps = (over: Partial<Parameters<typeof coreScheduledTasks>[0]> = {}) => ({
   adapter: {} as DatabaseAdapter,
@@ -140,6 +141,16 @@ describe("pluginWorkerTasks (#1140 category C)", () => {
   });
 });
 
+describe("tickBudgetFor (#1998)", () => {
+  it("ends a tick its caller waits for before the next one is due, and keeps the budget otherwise", () => {
+    expect(tickBudgetFor(60_000)).toBe(60_000 - NEXT_TICK_SLACK_MS);
+    expect(tickBudgetFor(5 * 60_000)).toBe(TICK_BUDGET_MS);
+    expect(tickBudgetFor(15 * 60_000)).toBe(TICK_BUDGET_MS);
+    // Cloud Scheduler starts a tick every interval whatever the last one does.
+    expect(tickBudgetFor(undefined)).toBe(TICK_BUDGET_MS);
+  });
+});
+
 describe("the self-hosted clock", () => {
   const env = {
     CAELO_SCHEDULER_TICK_URL: "http://caelo-admin:3000/api/internal/scheduler/tick",
@@ -177,15 +188,21 @@ describe("the self-hosted clock", () => {
   });
 
   it("posts the token and throws on a refusal", async () => {
-    const seen: { url: string; auth: string | null }[] = [];
+    const seen: { url: string; auth: string | null; body: unknown }[] = [];
     const ok = (async (url: string, init: RequestInit) => {
-      seen.push({ url, auth: new Headers(init.headers).get("authorization") });
+      seen.push({
+        url,
+        auth: new Headers(init.headers).get("authorization"),
+        body: JSON.parse(String(init.body)),
+      });
       return new Response('{"ok":true}', { status: 200 });
     }) as unknown as typeof fetch;
     const config = clockConfigFromEnv(env);
     expect(await callTick(config, { fetch: ok })).toBe('{"ok":true}');
     expect(seen[0]?.url).toBe(env.CAELO_SCHEDULER_TICK_URL);
     expect(seen[0]?.auth).toMatch(/^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+    // #1998 — it waits for each tick, so it says when the next one comes.
+    expect(seen[0]?.body).toEqual({ nextTickInSeconds: 300 });
     const refused = (async () =>
       new Response('{"ok":false,"error":"expired"}', { status: 401 })) as unknown as typeof fetch;
     await expect(callTick(config, { fetch: refused })).rejects.toThrow(/HTTP 401/);

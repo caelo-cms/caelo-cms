@@ -53,6 +53,9 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
 
+/** #1998 — an ordinary drain round runs one chunk of a pass; here a drain runs a whole pass, as the tick would. */
+const WHOLE_PASS = { passSliceMs: 60_000 } as const;
+
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
 if (!ADMIN_URL || !PUBLIC_URL) throw new Error("DB URLs required");
@@ -171,7 +174,7 @@ function consumerName(slug: string): string {
 }
 
 async function drain(only = LISTENER): Promise<void> {
-  for (const r of await drainChangeConsumers(infra, only))
+  for (const r of await drainChangeConsumers(infra, only, WHOLE_PASS))
     if (r.error) throw new Error(`${r.slug}: ${r.error}`);
 }
 
@@ -197,7 +200,8 @@ beforeAll(async () => {
   });
   if (report.failed.length > 0) throw new Error(JSON.stringify(report.failed));
   // First sight: both run their full pass.
-  for (const r of await drainChangeConsumers(infra)) if (r.error) throw new Error(r.error);
+  for (const r of await drainChangeConsumers(infra, undefined, WHOLE_PASS))
+    if (r.error) throw new Error(r.error);
   expect(passes).toEqual({ [LISTENER]: 1, [NEIGHBOUR]: 1 });
 });
 

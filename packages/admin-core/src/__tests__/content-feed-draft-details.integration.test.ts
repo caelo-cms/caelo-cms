@@ -36,6 +36,9 @@ import { SQL } from "bun";
 import { lockPluginRow } from "../locks.js";
 import { registerAdminOps } from "../register.js";
 
+/** #1998 — an ordinary drain round runs one chunk of a pass; here a drain runs a whole pass, as the tick would. */
+const WHOLE_PASS = { passSliceMs: 60_000 } as const;
+
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
 if (!ADMIN_URL || !PUBLIC_URL) throw new Error("DB URLs required");
@@ -158,7 +161,7 @@ async function counting<T>(fn: () => Promise<T>): Promise<{ value: T; ops: Map<s
 }
 
 async function drain() {
-  const reports = await drainChangeConsumers({ adapter, registry });
+  const reports = await drainChangeConsumers({ adapter, registry }, undefined, WHOLE_PASS);
   const mine = reports.find((r) => r.slug === SLUG);
   if (mine?.error) throw new Error(mine.error);
   return mine;
