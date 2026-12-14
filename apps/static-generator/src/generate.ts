@@ -1467,15 +1467,18 @@ async function buildSite(
   // every page begins a new build.
   const progressRuns = [...(lineage?.runIds ?? []), runId];
   const fullProgress = plan?.kind === "full" || (lineage?.fullBuild ?? false);
-  // #2001 — every chunk keeps the keys' rows (key-rows.ts), a build of
-  // every page too: the plan brought them in step, and no statement writes
-  // them for the whole site at the build's end.
+  // #2001 — whether the chunks keep the key rows (key-rows.ts): a build of
+  // every page of a target that holds none (its first Stage, the first after
+  // the update) leaves them to the Stage that ends it, which writes them in
+  // page order, a chunk of pages per statement; its run says so, so a Stage
+  // that continues it rebuilds them first.
+  const keyRowsByChunk = buildPlan?.keyRowsByChunk ?? true;
   if (recording !== null && buildPlan !== null && plan !== null && siteKey !== null) {
     await writeProgress(tx, recording.targetId, {
       runIds: progressRuns,
       siteKey: siteKey.key,
       fullBuild: fullProgress,
-      run: { runId, keysThrough: buildPlan.throughSeq, keyFacts },
+      run: { runId, keysThrough: buildPlan.throughSeq, keyFacts, keyRows: keyRowsByChunk },
       faceChanges: buildPlan.faceChanges.map((c) => ({ ...c, runId })),
     });
   }
@@ -1603,6 +1606,7 @@ async function buildSite(
     // A build of every page (also one continued incrementally) stamps its
     // run on every row it writes: when it ends, only its runs' rows stay.
     fullBuild: fullProgress,
+    keyRows: keyRowsByChunk,
     // #2001 — the pages the build writes: a group its chunks share is
     // stored when the whole build saves rows by it.
     pages: plan?.kind === "incremental" ? plan.render.size : pageRows.length,

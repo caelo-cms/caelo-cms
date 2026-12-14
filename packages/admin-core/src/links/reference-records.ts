@@ -42,13 +42,13 @@ import { CAELO_VERSION, type LinkPageVariant } from "@caelo-cms/shared";
 import {
   applyKeyRows,
   dropKeyRowsOf,
+  holdsKeyRows,
   holdsKeys,
   keyStatesOf,
   prepareKeyRows,
   readerPairsOf,
   readersOf,
   rebuildKeyRows,
-  wipeKeyRows,
 } from "@caelo-cms/static-generator";
 import { type SQL, sql } from "drizzle-orm";
 import { jsonbParam } from "../sql-helpers.js";
@@ -109,7 +109,7 @@ function digestOf(value: unknown): string {
  * this is the computed value.
  */
 export const REFERENCE_CHECK_CODE =
-  "b868bf78006c023d0e3bfdd786f73ba5aeb8f2c1640e349248e1a77f7284cb0b";
+  "e00378003271067fbb024aa395aa488c5de85291ed51da90755e33fe05673002";
 
 /**
  * What wrote a check's records: Caelo's release, the check's code and the
@@ -178,35 +178,39 @@ async function storePages(
   targetId: string,
   scanned: readonly PageRecord[],
   gone: readonly string[],
-  /** The target's key rows were wiped: no page has any yet (a check of every page). */
-  wiped: boolean,
+  /**
+   * #2001 — false: the target holds no key rows (a check of every page over
+   * none, or over rows nobody kept): the caller writes them in page order
+   * after the records.
+   */
+  keyRows: boolean,
   /** #2001 — the pages the whole check writes: its slices' key groups are planned for them. */
   writePages: number,
 ): Promise<void> {
   for (let at = 0; at < scanned.length; at += 500) {
     const slice = scanned.slice(at, at + 500);
-    const plan = await prepareKeyRows(
-      tx,
-      "references",
-      targetId,
-      new Map(slice.map((r) => [r.pageId, r.keys])),
-      wiped
-        ? new Map()
-        : await keyStatesOf(
+    const plan = keyRows
+      ? await prepareKeyRows(
+          tx,
+          "references",
+          targetId,
+          new Map(slice.map((r) => [r.pageId, r.keys])),
+          await keyStatesOf(
             tx,
             "references",
             targetId,
             slice.map((r) => r.pageId),
           ),
-      Math.max(writePages, slice.length),
-    );
+          Math.max(writePages, slice.length),
+        )
+      : null;
     const rows = slice.map((r) => ({
       page_id: r.pageId,
       keys: r.keys,
       issues: r.issues,
       pending_import: r.pendingImport,
       target_face: r.targetFace,
-      key_group: plan.groupOf.get(r.pageId) ?? null,
+      key_group: plan?.groupOf.get(r.pageId) ?? null,
     }));
     await tx.execute(sql`
       INSERT INTO stage_reference_pages AS x
@@ -224,7 +228,7 @@ async function storePages(
             (EXCLUDED.keys, EXCLUDED.issues, EXCLUDED.pending_import, EXCLUDED.target_face,
              EXCLUDED.key_group)
     `);
-    await applyKeyRows(tx, "references", targetId, plan);
+    if (plan !== null) await applyKeyRows(tx, "references", targetId, plan);
   }
   if (gone.length > 0) await dropPages(tx, targetId, sql`page_id = ANY(${uuidArray(gone)})`);
 }
@@ -241,9 +245,9 @@ async function dropPages(tx: TransactionRunner, targetId: string, which: SQL): P
     sql`
       DELETE FROM stage_reference_pages
       WHERE target_id = ${targetId}::uuid AND ${which}
-      RETURNING page_id::text AS page_id, keys, key_group
+      RETURNING page_id::text AS page_id, key_group
     `,
-  )) as unknown as { page_id: string; keys: string[]; key_group: string | null }[];
+  )) as unknown as { page_id: string; key_group: string | null }[];
   await dropKeyRowsOf(tx, "references", targetId, gone);
 }
 
@@ -745,7 +749,7 @@ async function checkAndStore(
   targetId: string,
   scope: ReferenceScope,
   ids: readonly string[],
-  wiped = false,
+  keyRows = true,
 ): Promise<void> {
   for (let at = 0; at < ids.length; at += REFERENCE_CHUNK_PAGES) {
     const slice = ids.slice(at, at + REFERENCE_CHUNK_PAGES);
@@ -754,7 +758,7 @@ async function checkAndStore(
       targetId,
       await scanPages(tx, scope, slice),
       slice.filter((id) => !scope.targetById.has(id)),
-      wiped,
+      keyRows,
       ids.length,
     );
   }
@@ -810,15 +814,17 @@ export async function updateReferenceRecords(
   // do not pay the first Stage's write again.
   const all = async (): Promise<number> => {
     await dropPages(tx, targetId, sql`NOT (page_id = ANY(${uuidArray(scope.scanOrder)}))`);
-    // #2001 — key rows no writer kept in step: every page's are written
-    // anew, a chunk of pages at a time, after the old ones went (also a
-    // range at a time). Never one statement for the whole site.
-    const wiped = !keyRowsInStep;
-    if (wiped) {
-      await wipeKeyRows(tx, "references", targetId);
+    // #2001 — without key rows (the first check, the first after the
+    // update) or with rows no writer kept, the records are written first and
+    // the key rows then, from their arrays, a chunk of pages per statement
+    // in page order (`rebuildKeyRows`), which fills the page-ordered rows in
+    // sequence. Never one statement for the whole site.
+    const later = !keyRowsInStep || !(await holdsKeyRows(tx, "references", targetId));
+    await checkAndStore(tx, targetId, scope, scope.scanOrder, !later);
+    if (later) {
+      await rebuildKeyRows(tx, "references", targetId);
       keyRowsInStep = true;
     }
-    await checkAndStore(tx, targetId, scope, scope.scanOrder, wiped);
     return scope.scanOrder.length;
   };
   let checked: number;

@@ -29,6 +29,7 @@ import { sql } from "drizzle-orm";
 import type { ObservedOffer } from "../page-output.js";
 import {
   applyKeyRows,
+  holdsKeyRows,
   holdsKeys,
   keyStatesOf,
   prepareKeyRows,
@@ -279,6 +280,11 @@ export async function holdsDepKeys(tx: TransactionRunner, targetId: string): Pro
   return holdsKeys(tx, "deps", targetId);
 }
 
+/** #2001 — whether the target holds any key row of its build record (an own row or a group). */
+export async function holdsDepKeyRows(tx: TransactionRunner, targetId: string): Promise<boolean> {
+  return holdsKeyRows(tx, "deps", targetId);
+}
+
 /** #2001 — whether every run of `runIds` kept the keys' rows (`stage_build_runs.key_groups`). */
 export async function runsKeptKeyRows(
   tx: TransactionRunner,
@@ -441,6 +447,12 @@ export async function writeRecordRows(
     readonly runId: string;
     readonly targetId: string;
     readonly fullBuild: boolean;
+    /**
+     * #2001 — false: the target holds no key rows yet (its first Stage, the
+     * first after the update), and the Stage that ends this build of every
+     * page writes them in page order from the arrays (`BuildRun`'s mark).
+     */
+    readonly keyRows: boolean;
     /** #2001 — how many pages the build writes in all: its chunks' key groups are planned for them. */
     readonly pages?: number;
   },
@@ -471,15 +483,20 @@ export async function writeRecordRows(
       if (r.removed || r.built === false) now.set(r.page_id, null);
       else if (r.built === true) now.set(r.page_id, (r.deps?.length ?? 0) > 0 ? r.deps : null);
     }
-    const plan = await prepareKeyRows(
-      tx,
-      "deps",
-      targetId,
-      now,
-      await keyStatesOf(tx, "deps", targetId, [...now.keys()]),
-      Math.max(write.pages ?? 0, now.size),
-    );
-    const withGroups = chunk.map((r) => ({ ...r, key_group: plan.groupOf.get(r.page_id) ?? null }));
+    const plan = write.keyRows
+      ? await prepareKeyRows(
+          tx,
+          "deps",
+          targetId,
+          now,
+          await keyStatesOf(tx, "deps", targetId, [...now.keys()]),
+          Math.max(write.pages ?? 0, now.size),
+        )
+      : null;
+    const withGroups = chunk.map((r) => ({
+      ...r,
+      key_group: plan?.groupOf.get(r.page_id) ?? null,
+    }));
     // Data-modifying parts of one statement see one snapshot: the page
     // changes compare with the record before this statement changes it.
     await tx.execute(sql`
@@ -549,7 +566,7 @@ export async function writeRecordRows(
       )
       SELECT 1
     `);
-    await applyKeyRows(tx, "deps", targetId, plan);
+    if (plan !== null) await applyKeyRows(tx, "deps", targetId, plan);
   }
 }
 
@@ -581,6 +598,12 @@ export interface BuildRun {
   /** The changed-key mark it planned from; null: there was no key. */
   readonly keysThrough: string | null;
   readonly keyFacts: Readonly<Record<string, string>>;
+  /**
+   * #2001 — whether its chunks keep the key rows (`stage_build_runs.key_groups`):
+   * false for a build of every page of a target that holds none yet, whose
+   * rows the Stage that ends it writes in page order. Absent: they do.
+   */
+  readonly keyRows?: boolean;
 }
 
 /** #1883 — a page whose face, as a run began, differed from the face the run before saw. */
@@ -697,17 +720,17 @@ export async function writeProgress(
   `);
   // A run's row is written once; a sample mismatch builds every page again
   // under the same run (stage_build.discard_run drops what it wrote first).
-  // #2001 — every chunk of a run keeps the keys' rows (`key_groups`); the
-  // rows of 1192 it does not keep, so their mark stays false for v0.12.33
+  // #2001 — whether the run's chunks keep the key rows (`key_groups`); the
+  // rows of 1192 it never keeps, so their mark stays false for v0.12.33
   // after a rollback (`key_rows`, migration 1197).
   await tx.execute(sql`
     INSERT INTO stage_build_runs (run_id, target_id, keys_through, key_facts, key_rows, key_groups)
     VALUES (${progress.run.runId}::uuid, ${targetId}::uuid,
             ${progress.run.keysThrough === null ? sql`NULL` : sql`${progress.run.keysThrough}::bigint`},
-            (${JSON.stringify(progress.run.keyFacts)}::text)::jsonb, false, true)
+            (${JSON.stringify(progress.run.keyFacts)}::text)::jsonb, false, ${progress.run.keyRows !== false})
     ON CONFLICT (run_id) DO UPDATE SET
       keys_through = EXCLUDED.keys_through, key_facts = EXCLUDED.key_facts,
-      key_rows = false, key_groups = true
+      key_rows = false, key_groups = EXCLUDED.key_groups
   `);
   await tx.execute(sql`
     DELETE FROM stage_build_face_changes WHERE run_id = ${progress.run.runId}::uuid

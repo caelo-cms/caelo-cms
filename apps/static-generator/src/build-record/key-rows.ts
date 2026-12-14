@@ -81,9 +81,9 @@ export interface KeyGroup {
   readonly keys: readonly string[];
 }
 
-/** A page's keys as the record holds them before a write: its array and the group it names. */
+/** A page's rows before a write: its own keys and the group it names. */
 export interface KeyState {
-  readonly keys: readonly string[];
+  readonly own: readonly string[];
   readonly group: string | null;
 }
 
@@ -145,10 +145,16 @@ function writesWith(p: PlannedPage, g: { hash: string; set: ReadonlySet<string> 
   return n + (p.same && (g?.hash ?? null) !== p.groupBefore ? 1 : 0);
 }
 
-function sameKeys(a: readonly string[], b: ReadonlySet<string>): boolean {
-  const s = new Set(a);
-  if (s.size !== b.size) return false;
-  for (const k of s) if (!b.has(k)) return false;
+/** Whether the keys a page's rows hold (its own and its group's) are `keys`. */
+function sameKeys(
+  was: KeyState,
+  pool: ReadonlyMap<string, { readonly set: ReadonlySet<string> }>,
+  keys: ReadonlySet<string>,
+): boolean {
+  const held = new Set(was.own);
+  for (const k of (was.group === null ? undefined : pool.get(was.group))?.set ?? []) held.add(k);
+  if (held.size !== keys.size) return false;
+  for (const k of held) if (!keys.has(k)) return false;
   return true;
 }
 
@@ -205,7 +211,7 @@ export function planKeyRows(
           `the record of page ${id} names key group ${was.group}, which the target does not hold: its rows disagree with the record. Next step: stage_build.rebuild_read_keys writes them anew from the arrays`,
         );
       }
-      ownBefore = new Set(was.keys.filter((k) => !g?.set.has(k)));
+      ownBefore = new Set(was.own);
     }
     const set = new Set(keys ?? []);
     const p: PlannedPage = {
@@ -213,7 +219,7 @@ export function planKeyRows(
       keys: set,
       ownBefore,
       groupBefore: was?.group ?? null,
-      same: was !== undefined && sameKeys(was.keys, set),
+      same: was !== undefined && sameKeys(was, pool, set),
     };
     (keys === null ? gone : pages).push(p);
   }
@@ -244,9 +250,19 @@ export function planKeyRows(
   const choice = new Map(pages.map((p) => [p.id, choose(p, pool.values())]));
 
   // The candidates: per share, the pages' keys read by at least that share
-  // of the write, where two pages or more have the same.
-  const counts = new Map<string, number>();
-  for (const p of pages) for (const k of p.keys) counts.set(k, (counts.get(k) ?? 0) + 1);
+  // of the write, where two pages or more have the same. Pages are told
+  // apart by an order-free digest of those keys (a sum and an xor of each
+  // key's number), not by the keys themselves: a write of 500 pages would
+  // otherwise build three strings of every page's keys. Two pages a digest
+  // wrongly puts together only propose a candidate that one of them does
+  // not hold, and `fits` keeps it from that page.
+  const counts = new Map<string, { n: number; id: number }>();
+  for (const p of pages)
+    for (const k of p.keys) {
+      const c = counts.get(k);
+      if (c) c.n += 1;
+      else counts.set(k, { n: 1, id: Math.imul(counts.size + 1, 0x9e3779b1) >>> 0 });
+    }
   const candidates = new Map<
     string,
     { hash: string; set: ReadonlySet<string>; keys: readonly string[] }
@@ -254,17 +270,27 @@ export function planKeyRows(
   if (pages.length >= 2) {
     for (const share of GROUP_SHARES) {
       const least = Math.max(2, Math.ceil(share * pages.length));
-      const bySignature = new Map<string, { keys: string[]; n: number }>();
+      const bySignature = new Map<string, { page: PlannedPage; n: number }>();
       for (const p of pages) {
-        const keys = [...p.keys].filter((k) => (counts.get(k) ?? 0) >= least).sort();
-        if (keys.length === 0) continue;
-        const sig = JSON.stringify(keys);
+        let sum = 0;
+        let xor = 0;
+        let size = 0;
+        for (const k of p.keys) {
+          const c = counts.get(k) as { n: number; id: number };
+          if (c.n < least) continue;
+          sum = (sum + c.id) >>> 0;
+          xor = (xor ^ c.id) >>> 0;
+          size += 1;
+        }
+        if (size === 0) continue;
+        const sig = `${size}:${sum}:${xor}`;
         const at = bySignature.get(sig);
         if (at) at.n += 1;
-        else bySignature.set(sig, { keys, n: 1 });
+        else bySignature.set(sig, { page: p, n: 1 });
       }
-      for (const { keys, n } of bySignature.values()) {
+      for (const { page, n } of bySignature.values()) {
         if (n < 2) continue;
+        const keys = [...page.keys].filter((k) => (counts.get(k)?.n ?? 0) >= least).sort();
         const hash = keyGroupHash(keys);
         if (!pool.has(hash) && !candidates.has(hash))
           candidates.set(hash, { hash, set: new Set(keys), keys });
@@ -279,14 +305,22 @@ export function planKeyRows(
     let pickGain = 0;
     for (const c of candidates.values()) {
       let saved = 0;
+      let takers = 0;
       for (const p of pages) {
         if (!fits(c, p.keys)) continue;
         const was = choice.get(p.id) as Choice;
-        saved += Math.max(0, was.writes - writesWith(p, c));
+        const w = writesWith(p, c);
+        if (w < was.writes) {
+          saved += was.writes - w;
+          takers += 1;
+        }
       }
-      // Its rows: one per key and the group's own, against what it saves
-      // in this write and in the write's other chunks like it.
-      const gain = saved * chunks - (c.keys.length + 1);
+      // Its rows: one per key and the group's own, against what it saves in
+      // this write and in the write's other chunks, as far as the share of
+      // this write's pages that take it says they are like it (a group a
+      // few pages take by chance saves nothing in the next chunk).
+      const repeat = 1 + (chunks - 1) * (takers / pages.length);
+      const gain = saved * repeat - (c.keys.length + 1);
       if (
         gain > pickGain ||
         (gain === pickGain && gain > 0 && pick !== null && c.hash < pick.hash)
@@ -351,12 +385,27 @@ export async function keyStatesOf(
 ): Promise<Map<string, KeyState>> {
   const out = new Map<string, KeyState>();
   if (pageIds.length === 0) return out;
-  const { arrays, column } = SOURCES[source];
-  const rows = (await tx.execute(sql`
-    SELECT page_id::text AS page_id, ${sql.raw(column)} AS keys, key_group FROM ${sql.raw(arrays)}
+  const { arrays, own } = SOURCES[source];
+  // The rows themselves, by their primary key's page prefix: a write diffs
+  // against what the rows hold, and never reads (or detoasts) the arrays.
+  const owned = new Map<string, string[]>();
+  for (const r of (await tx.execute(sql`
+    SELECT page_id::text AS page_id, key FROM ${sql.raw(own)}
     WHERE target_id = ${targetId}::uuid AND page_id = ANY(${uuidArray(pageIds)})
-  `)) as unknown as { page_id: string; keys: string[]; key_group: string | null }[];
-  for (const r of rows) out.set(r.page_id, { keys: r.keys, group: r.key_group });
+  `)) as unknown as { page_id: string; key: string }[]) {
+    const list = owned.get(r.page_id) ?? [];
+    list.push(r.key);
+    owned.set(r.page_id, list);
+  }
+  const named = new Map<string, string>();
+  for (const r of (await tx.execute(sql`
+    SELECT page_id::text AS page_id, key_group FROM ${sql.raw(arrays)}
+    WHERE target_id = ${targetId}::uuid AND page_id = ANY(${uuidArray(pageIds)})
+      AND key_group IS NOT NULL
+  `)) as unknown as { page_id: string; key_group: string }[])
+    named.set(r.page_id, r.key_group);
+  for (const id of new Set([...owned.keys(), ...named.keys()]))
+    out.set(id, { own: owned.get(id) ?? [], group: named.get(id) ?? null });
   return out;
 }
 
@@ -436,10 +485,10 @@ export async function prepareKeyRows(
   return planKeyRows(now, before, groups, writePages);
 }
 
-/** Sort rows in the primary key's order: neighbouring writes share its pages. */
+/** Sort own rows in their primary key's order (page, then key): a page's rows share its leaf. */
 function inKeyOrder(rows: readonly KeyRow[]): KeyRow[] {
   return [...rows].sort((a, b) =>
-    a.key < b.key ? -1 : a.key > b.key ? 1 : a.pageId < b.pageId ? -1 : a.pageId > b.pageId ? 1 : 0,
+    a.pageId < b.pageId ? -1 : a.pageId > b.pageId ? 1 : a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
   );
 }
 
@@ -454,18 +503,16 @@ async function insertOwn(
   const sorted = inKeyOrder(rows);
   for (let at = 0; at < sorted.length; at += KEY_ROWS_CHUNK) {
     const slice = sorted.slice(at, at + KEY_ROWS_CHUNK);
-    // A row that exists already is kept: the rows then held what the arrays
-    // did not, and now hold both (the readers can only gain a page).
-    await executeWithCustomPlan(
-      tx,
-      sql`
-        INSERT INTO ${own} (target_id, key, page_id)
-        SELECT ${targetId}::uuid, x.key, x.page_id
-        FROM unnest(${textArray(slice.map((r) => r.key))}, ${uuidArray(slice.map((r) => r.pageId))})
-          AS x(key, page_id)
-        ON CONFLICT DO NOTHING
-      `,
-    );
+    // A plain insert: the rows are a diff against what the page's own rows
+    // hold (read by its primary key's prefix), so none exists already; a
+    // conflict check would double the insert's cost (a speculative insert
+    // per row), and a duplicate is a defect that must fail.
+    await tx.execute(sql`
+      INSERT INTO ${own} (target_id, page_id, key)
+      SELECT ${targetId}::uuid, x.page_id, x.key
+      FROM unnest(${uuidArray(slice.map((r) => r.pageId))}, ${textArray(slice.map((r) => r.key))})
+        AS x(page_id, key)
+    `);
   }
 }
 
@@ -587,26 +634,23 @@ export async function applyKeyRows(
 
 /**
  * The rows of pages whose arrays a statement deleted (its `RETURNING
- * page_id, <keys> AS keys, key_group`): their own rows, and the groups no
- * page names any more.
+ * page_id, key_group`): their own rows, by their primary key's page prefix,
+ * and the groups no page names any more.
  */
 export async function dropKeyRowsOf(
   tx: TransactionRunner,
   source: KeySource,
   targetId: string,
-  gone: readonly {
-    readonly page_id: string;
-    readonly keys: readonly string[];
-    readonly key_group: string | null;
-  }[],
+  gone: readonly { readonly page_id: string; readonly key_group: string | null }[],
 ): Promise<void> {
   if (gone.length === 0) return;
-  const before = new Map(gone.map((r) => [r.page_id, { keys: r.keys, group: r.key_group }]));
-  const named = [...new Set(gone.flatMap((r) => (r.key_group === null ? [] : [r.key_group])))];
-  const groups = await groupsFor(tx, source, targetId, [], named);
-  const plan = planKeyRows(new Map(gone.map((r) => [r.page_id, null])), before, groups);
-  await deleteOwn(tx, source, targetId, plan.ownDrops);
-  await dropUnnamedGroups(tx, source, targetId, plan.left);
+  await tx.execute(sql`
+    DELETE FROM ${sql.raw(SOURCES[source].own)}
+    WHERE target_id = ${targetId}::uuid AND page_id = ANY(${uuidArray(gone.map((r) => r.page_id))})
+  `);
+  await dropUnnamedGroups(tx, source, targetId, [
+    ...new Set(gone.flatMap((r) => (r.key_group === null ? [] : [r.key_group]))),
+  ]);
 }
 
 /** The groups of `source` that hold any of `keys`: each with the keys of them it holds. */
@@ -711,6 +755,24 @@ export async function readerPairsOf(
 }
 
 /**
+ * Whether the target holds any key rows of `source` (an own row or a
+ * group): with none, a write of every page writes them once, in page order,
+ * after the arrays ({@link rebuildKeyRows}), instead of chunk by chunk.
+ */
+export async function holdsKeyRows(
+  tx: TransactionRunner,
+  source: KeySource,
+  targetId: string,
+): Promise<boolean> {
+  const { own, groups } = SOURCES[source];
+  const rows = (await tx.execute(sql`
+    SELECT EXISTS (SELECT 1 FROM ${sql.raw(own)} WHERE target_id = ${targetId}::uuid)
+        OR EXISTS (SELECT 1 FROM ${sql.raw(groups)} WHERE target_id = ${targetId}::uuid) AS has
+  `)) as unknown as { has: boolean }[];
+  return rows[0]?.has === true;
+}
+
+/**
  * Whether the target holds any keys of `source`: an array, an own row or a
  * group. With none, nothing needs vouching for (no record yet).
  */
@@ -729,37 +791,38 @@ export async function holdsKeys(
 }
 
 /**
- * Delete the target's rows of a table keyed `(target_id, key, <second>)` a
- * range of its primary key at a time: each statement walks forward from the
- * last row it deleted, so none reads what an earlier one deleted, and none
- * deletes more than {@link KEY_ROWS_CHUNK} rows.
+ * Delete the target's rows of a table keyed `(target_id, <first>, <second>)`
+ * a range of its primary key at a time: each statement walks forward from
+ * the last row it deleted, so none reads what an earlier one deleted, and
+ * none deletes more than {@link KEY_ROWS_CHUNK} rows.
+ *
+ * @param order the primary key's columns after `target_id`, each with its type
  */
 async function wipeByKey(
   tx: TransactionRunner,
   table: string,
-  second: "page_id" | "hash",
+  order: readonly [readonly [string, "uuid" | "text"], readonly [string, "uuid" | "text"]],
   targetId: string,
 ): Promise<void> {
   const t = sql.raw(table);
-  const col = sql.raw(second);
+  const [[first, firstType], [second, secondType]] = order;
+  const cols = sql.raw(`${first}, ${second}`);
   // A row of the primary key's order, as a row comparison its index serves.
-  const at = (r: { key: string; second: string }): SQL =>
-    second === "page_id"
-      ? sql`(${r.key}::text, ${r.second}::uuid)`
-      : sql`(${r.key}::text, ${r.second}::text)`;
-  let after: { key: string; second: string } | null = null;
+  const at = (r: { a: string; b: string }): SQL =>
+    sql`(${r.a}::${sql.raw(firstType)}, ${r.b}::${sql.raw(secondType)})`;
+  let after: { a: string; b: string } | null = null;
   for (;;) {
-    const past = after === null ? sql`` : sql`AND (key, ${col}) > ${at(after)}`;
+    const past = after === null ? sql`` : sql`AND (${cols}) > ${at(after)}`;
     const bound = (await tx.execute(sql`
-      SELECT key, ${col}::text AS second FROM ${t}
+      SELECT ${sql.raw(first)}::text AS a, ${sql.raw(second)}::text AS b FROM ${t}
       WHERE target_id = ${targetId}::uuid ${past}
-      ORDER BY key, ${col} OFFSET ${KEY_ROWS_CHUNK - 1} LIMIT 1
-    `)) as unknown as { key: string; second: string }[];
+      ORDER BY ${cols} OFFSET ${KEY_ROWS_CHUNK - 1} LIMIT 1
+    `)) as unknown as { a: string; b: string }[];
     const upTo = bound[0] ?? null;
     await tx.execute(sql`
       DELETE FROM ${t}
       WHERE target_id = ${targetId}::uuid ${past}
-        ${upTo === null ? sql`` : sql`AND (key, ${col}) <= ${at(upTo)}`}
+        ${upTo === null ? sql`` : sql`AND (${cols}) <= ${at(upTo)}`}
     `);
     if (upTo === null) return;
     after = upTo;
@@ -778,8 +841,24 @@ export async function wipeKeyRows(
   targetId: string,
 ): Promise<void> {
   const { own, groups, groupKeys } = SOURCES[source];
-  await wipeByKey(tx, own, "page_id", targetId);
-  await wipeByKey(tx, groupKeys, "hash", targetId);
+  await wipeByKey(
+    tx,
+    own,
+    [
+      ["page_id", "uuid"],
+      ["key", "text"],
+    ],
+    targetId,
+  );
+  await wipeByKey(
+    tx,
+    groupKeys,
+    [
+      ["key", "text"],
+      ["hash", "text"],
+    ],
+    targetId,
+  );
   // A few rows: one per group.
   await tx.execute(sql`DELETE FROM ${sql.raw(groups)} WHERE target_id = ${targetId}::uuid`);
 }
@@ -787,10 +866,12 @@ export async function wipeKeyRows(
 /**
  * Write the target's rows of `source` anew from its arrays: the
  * rebuild-from-source (CLAUDE.md §2), run when a writer since did not keep
- * them (a release before them, after a rollback). The rows go first, a
- * range at a time; then the arrays are read a chunk of pages at a time, in
- * page order, and each chunk's groups and own rows are planned as a write
- * of new pages and written with the pages' `key_group`.
+ * them (a release before them, after a rollback), and the write of every
+ * page's rows after a first build or check wrote the arrays alone. The rows
+ * go first, a range at a time; then the arrays are read a chunk of pages at
+ * a time, in page order, and each chunk's groups and own rows are planned
+ * as a write of new pages and written with the pages' `key_group`. In page
+ * order the own rows land in sequence in their page-keyed index.
  */
 export async function rebuildKeyRows(
   tx: TransactionRunner,

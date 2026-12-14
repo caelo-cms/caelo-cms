@@ -13,7 +13,8 @@
 --                   by the hash of its keys;
 --   *_group_keys    one row per key of a group: the readers of a key in a
 --                   group are the pages that name the group;
---   *_own_keys      one row per key of a page outside its group;
+--   *_own_keys      one row per key of a page outside its group, by page
+--                   (the primary key) and by key (a hash index);
 --   key_group       on the page's row of the arrays: the group it names.
 --
 -- for the build record (`stage_page_dep_*`, beside `stage_page_deps.deps`)
@@ -63,12 +64,22 @@ CREATE TABLE IF NOT EXISTS stage_page_dep_group_keys (
   -- The groups that hold a key: an equality on (target_id, key).
   PRIMARY KEY (target_id, key, hash)
 );
+-- A page's own keys together: a chunk's writes land on its pages' leaves
+-- (a first Stage writes about 45 a page, in no order of the key), and a
+-- write reads and drops a page's rows by this prefix.
 CREATE TABLE IF NOT EXISTS stage_page_dep_own_keys (
   target_id  uuid NOT NULL,
-  key        text COLLATE "C" NOT NULL,
   page_id    uuid NOT NULL,
-  PRIMARY KEY (target_id, key, page_id)
+  key        text COLLATE "C" NOT NULL,
+  PRIMARY KEY (target_id, page_id, key)
 );
+-- The readers of a key: an equality on the key. A hash index holds a hash
+-- and a row pointer per entry, so it stays small enough to be kept in
+-- memory while a first Stage inserts keys in no order; a btree on the key
+-- text was 320 MB at 50,000 pages, and its random inserts read and wrote
+-- the disk for most of the write's time (#2001).
+CREATE INDEX IF NOT EXISTS stage_page_dep_own_keys_key_idx
+  ON stage_page_dep_own_keys USING hash (key);
 
 CREATE TABLE IF NOT EXISTS stage_reference_key_groups (
   target_id  uuid NOT NULL,
@@ -84,10 +95,12 @@ CREATE TABLE IF NOT EXISTS stage_reference_group_keys (
 );
 CREATE TABLE IF NOT EXISTS stage_reference_own_keys (
   target_id  uuid NOT NULL,
-  key        text COLLATE "C" NOT NULL,
   page_id    uuid NOT NULL,
-  PRIMARY KEY (target_id, key, page_id)
+  key        text COLLATE "C" NOT NULL,
+  PRIMARY KEY (target_id, page_id, key)
 );
+CREATE INDEX IF NOT EXISTS stage_reference_own_keys_key_idx
+  ON stage_reference_own_keys USING hash (key);
 
 -- The group a page names; NULL for none (and on every row v0.12.33 writes).
 ALTER TABLE stage_page_deps ADD COLUMN IF NOT EXISTS key_group text COLLATE "C" NULL;

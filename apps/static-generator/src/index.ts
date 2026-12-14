@@ -23,6 +23,7 @@ export type { PageEntries } from "./build-record/entries.js";
 export {
   applyKeyRows,
   dropKeyRowsOf,
+  holdsKeyRows,
   holdsKeys,
   type KeySource,
   type KeyState,

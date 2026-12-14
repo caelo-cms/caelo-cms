@@ -22,6 +22,8 @@ function expand(
 const chrome = Array.from({ length: 40 }, (_, i) => `target:menu-${String(i).padStart(2, "0")}`);
 const page = (i: number, extra: readonly string[] = []) =>
   [...chrome, `page:p${i}`, `instance:own-${i}-a`, `instance:own-${i}-b`, ...extra].sort();
+/** A page's own rows under the chrome group: its keys outside the chrome. */
+const ownOf = (i: number) => page(i).filter((k) => !chrome.includes(k));
 
 describe("#2001 — a page's keys are its group and its own rows", () => {
   it("a write of many pages stores their shared keys once and the rest as own rows", () => {
@@ -50,9 +52,9 @@ describe("#2001 — a page's keys are its group and its own rows", () => {
     const g: KeyGroup = { hash: keyGroupHash(chrome), keys: chrome };
     const groups = new Map([[g.hash, g]]);
     const before = new Map(
-      Array.from({ length: 5 }, (_, i) => [`p${i}`, { keys: page(i), group: g.hash }] as const),
+      Array.from({ length: 5 }, (_, i) => [`p${i}`, { own: ownOf(i), group: g.hash }] as const),
     );
-    const now = new Map([...before].map(([id, s]) => [id, s.keys] as const));
+    const now = new Map([...before.keys()].map((id, i) => [id, page(i)] as const));
     const plan = planKeyRows(now, before, groups);
     expect(plan).toEqual({
       groupOf: new Map([...before.keys()].map((id) => [id, g.hash])),
@@ -65,7 +67,7 @@ describe("#2001 — a page's keys are its group and its own rows", () => {
 
   it("one page that changes its own keys writes only those, under the group it had", () => {
     const g: KeyGroup = { hash: keyGroupHash(chrome), keys: chrome };
-    const before = new Map([["p1", { keys: page(1), group: g.hash }]]);
+    const before = new Map([["p1", { own: ownOf(1), group: g.hash }]]);
     const now = new Map([["p1", page(1, ["instance:new"])]]);
     const plan = planKeyRows(now, before, new Map([[g.hash, g]]));
     expect(plan.groupOf.get("p1")).toBe(g.hash);
@@ -77,7 +79,7 @@ describe("#2001 — a page's keys are its group and its own rows", () => {
   it("a key every page gains (a menu entry) is a new group, not a row per page", () => {
     const g: KeyGroup = { hash: keyGroupHash(chrome), keys: chrome };
     const before = new Map(
-      Array.from({ length: 50 }, (_, i) => [`p${i}`, { keys: page(i), group: g.hash }] as const),
+      Array.from({ length: 50 }, (_, i) => [`p${i}`, { own: ownOf(i), group: g.hash }] as const),
     );
     const now = new Map(
       [...before.keys()].map((id, i) => [id, page(i, ["target:menu-new"])] as const),
@@ -104,7 +106,7 @@ describe("#2001 — a page's keys are its group and its own rows", () => {
     const g: KeyGroup = { hash: keyGroupHash(chrome), keys: chrome };
     const fewer = chrome.slice(1);
     const before = new Map(
-      Array.from({ length: 30 }, (_, i) => [`p${i}`, { keys: page(i), group: g.hash }] as const),
+      Array.from({ length: 30 }, (_, i) => [`p${i}`, { own: ownOf(i), group: g.hash }] as const),
     );
     const now = new Map(
       [...before.keys()].map((id, i) => [id, page(i).filter((k) => k !== chrome[0])] as const),
@@ -137,7 +139,7 @@ describe("#2001 — a page's keys are its group and its own rows", () => {
 
   it("a page that holds no array any more drops its own rows and leaves its group", () => {
     const g: KeyGroup = { hash: keyGroupHash(chrome), keys: chrome };
-    const before = new Map([["p1", { keys: page(1), group: g.hash }]]);
+    const before = new Map([["p1", { own: ownOf(1), group: g.hash }]]);
     const plan = planKeyRows(new Map([["p1", null]]), before, new Map([[g.hash, g]]));
     expect(plan.groupOf.get("p1")).toBeNull();
     expect(plan.ownDrops.map((r) => r.key).sort()).toEqual([
@@ -152,7 +154,7 @@ describe("#2001 — a page's keys are its group and its own rows", () => {
     expect(() =>
       planKeyRows(
         new Map([["p1", page(1)]]),
-        new Map([["p1", { keys: page(1), group: "gone" }]]),
+        new Map([["p1", { own: ownOf(1), group: "gone" }]]),
         new Map(),
       ),
     ).toThrow(/names key group gone/);
@@ -196,7 +198,7 @@ describe("#2001 — a page's keys are its group and its own rows", () => {
         now.set(id, [...new Set([...shared, ...own])].sort());
       }
       const before = new Map(
-        [...state].map(([id, s]) => [id, { keys: s.keys, group: s.group }] as const),
+        [...state].map(([id, s]) => [id, { own: s.own, group: s.group }] as const),
       );
       const plan = planKeyRows(now, before, groups);
       // Apply it as the database would.

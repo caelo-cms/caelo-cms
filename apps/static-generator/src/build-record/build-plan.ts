@@ -26,6 +26,7 @@ import {
   type BuildProgress,
   depKeyRowsInStep,
   type FaceChange,
+  holdsDepKeyRows,
   holdsDepKeys,
   loadBuildRuns,
   loadChanges,
@@ -146,6 +147,15 @@ export interface BuildPlan {
    * run records them with its progress, before any row of its own.
    */
   readonly faceChanges: readonly Omit<FaceChange, "runId">[];
+  /**
+   * #2001 — whether the build's chunks write the key rows with the arrays.
+   * False for a build of every page of a target that holds no key rows yet
+   * (its first Stage, the first after the update to them) or holds rows no
+   * writer kept: the Stage that ends it writes them once, from the arrays,
+   * in page order (`key-rows.ts` `rebuildKeyRows`), which fills the
+   * page-ordered index in sequence instead of a page here and there.
+   */
+  readonly keyRowsByChunk: boolean;
 }
 
 /** Runs one build may span (the progress row's `run_ids` holds at most 100). */
@@ -396,11 +406,15 @@ export async function planBuild(
     reader,
     points,
   });
-  // #2001 — every build writes diffs against the rows, a build of every
-  // page too (chunk by chunk, never in bulk at its end): they are in step
-  // with the arrays from here on.
-  await keyRowsReady();
+  // #2001 — a build that keeps pages diffs against the rows (rebuilt from
+  // the arrays first when a writer did not keep them). A build of every page
+  // over rows that are in step does too (it writes only what changed); one
+  // over none, or over rows nobody kept, leaves them to its end.
+  const keyRowsByChunk =
+    plan.kind !== "full" || (keyRowsInStep && (await holdsDepKeyRows(tx, args.targetId)));
+  if (keyRowsByChunk) await keyRowsReady();
   return {
+    keyRowsByChunk,
     plan,
     base,
     throughSeq: changes.throughSeq,

@@ -315,8 +315,8 @@ async function dropDepsOf(tx: TransactionRunner, target: string, which: SQL): Pr
     const gone = (await tx.execute(sql`
       DELETE FROM stage_page_deps d
       WHERE d.target_id = ${target}::uuid AND d.page_id = ANY(${uuidArray(ids)})
-      RETURNING d.page_id::text AS page_id, d.deps AS keys, d.key_group
-    `)) as unknown as { page_id: string; keys: string[]; key_group: string | null }[];
+      RETURNING d.page_id::text AS page_id, d.key_group
+    `)) as unknown as { page_id: string; key_group: string | null }[];
     await dropKeyRowsOf(tx, "deps", target, gone);
     if (ids.length < DROP_DEPS_PAGES) return;
     after = ids[ids.length - 1] as string;
@@ -436,9 +436,10 @@ export async function applyBuildRecord(
   await tx.execute(sql`
     DELETE FROM stage_run_plugin_reads WHERE run_id = ANY(${uuidArray(summary.progress.runIds)})
   `);
-  // #2001 — every run of the build kept the key rows chunk by chunk (the
-  // plan of a run rebuilt them first when an earlier writer did not); a
-  // run of another release in the lineage would not have.
+  // #2001 — whether every run of the build kept the key rows chunk by
+  // chunk; a build of every page of a target that held none (its first
+  // Stage, the first after the update) wrote none, and they are written
+  // below, in page order.
   const keyRowsKept = await runsKeptKeyRows(tx, summary.progress.runIds);
   // #1883 — the generator wrote the rows and the run's page changes chunk
   // by chunk. A build of every page leaves no other page's row: only the
@@ -452,6 +453,10 @@ export async function applyBuildRecord(
       WHERE r.target_id = ${target}::uuid AND NOT (r.run_id = ANY(${runs}))
     `);
   }
+  // #2001 — from the arrays, a chunk of pages per statement in page order,
+  // which fills the page-ordered rows in sequence (never one statement over
+  // the whole site, as #1964's bulk write at 50,000 pages).
+  if (!keyRowsKept) await rebuildKeyRows(tx, "deps", target);
   await foldLineagePageChanges(tx, summary.progress.runIds);
   // Second review of #1883 — the rows the stopped runs wrote are this
   // build's: the next Stage keeps their pages from the build staging serves
@@ -477,10 +482,11 @@ export async function applyBuildRecord(
             ${jsonbParam({
               keyFacts: summary.keyFacts,
               siteFiles: summary.siteFiles,
-              // #2001 — this build kept the key rows (record-io
-              // `depKeyRowsInStep`). The rows of 1192 it did not keep:
-              // no `keyRows`, so v0.12.33 rebuilds them after a rollback.
-              keyGroups: keyRowsKept,
+              // #2001 — the key rows hold this build's arrays (kept chunk
+              // by chunk, or written above; record-io `depKeyRowsInStep`).
+              // The rows of 1192 it did not keep: no `keyRows`, so v0.12.33
+              // rebuilds them after a rollback.
+              keyGroups: true,
             })}, clock_timestamp())
     ON CONFLICT (target_id) DO UPDATE SET
       base_run_id = EXCLUDED.base_run_id, site_key = EXCLUDED.site_key,

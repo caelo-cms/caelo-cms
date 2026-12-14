@@ -291,11 +291,20 @@ exact union of two parts:
 - its **group**: a set of keys stored once per target (`*_key_groups`, by
   the hash of its keys, and one row per key in `*_group_keys`), named by
   the page's row of the arrays (`key_group`);
-- its **own keys**: the rest, one row per key (`*_own_keys`).
+- its **own keys**: the rest, one row per key (`*_own_keys`), keyed by
+  page (`(target_id, page_id, key)`: a page's rows share a leaf, are read
+  and dropped by that prefix, and a write in page order fills the index in
+  sequence), and found by key through a hash index (a hash and a row
+  pointer per entry: small enough to stay in memory while a first Stage
+  inserts about 45 keys a page in no order of the key; a btree on the key
+  text was 320 MB at 50,000 pages, and its random inserts spent most of a
+  first Stage's write on the disk).
 
-The readers of a key are the pages with an own row of it, and the pages
-naming a group that holds it: two equality joins, each leakproof and
-indexed (`readersOf`; `stage_page_deps_key_group_idx` for the second). A
+The readers of a key are the pages with an own row of it, the groups that
+hold it and the pages naming those groups, each an equality lookup,
+leakproof and indexed (`readersOf`; the pages by the groups' hashes as
+values, `stage_page_deps_key_group_idx`: a join would be estimated from the
+column's few distinct values and read every page's row). A
 group is only ever a subset of the keys of each page that names it, and the
 own keys are a page's keys outside its group, so the readers are exactly
 the pages whose array holds the key, however the groups were chosen. Their
@@ -317,16 +326,31 @@ writes only those, a key the whole site gains (a menu entry) is one new
 group and a changed `key_group` per page, not a row per page, and a group
 no page names any more goes with the write that left it. At 3,620 pages of
 the stage-time fixture, a first Stage writes about 300,000 rows for both
-records, not 1.93 million.
+records, not 1.93 million; the rest are each page's own keys (mostly the
+`instance:` keys of its nested content), which no page shares.
 
 The rows are derived from the arrays, which stay each page's own list (the
 per-page reads: the sample's strata, the later-changes check, the oracle).
-A write of a chunk's arrays reads the arrays and groups it replaces first,
-plans the rows, writes each page's `key_group` with its array, then the
-groups it stores, the own keys lost and gained, and drops the groups no
-page names. Every write is a chunk of pages (a page batch of the build, a
-slice of the reference check), every own-row statement at most 5,000 rows:
-a build of every page writes them chunk by chunk, never in bulk at its end.
+A write of a chunk's arrays reads the pages' own rows and groups first (by
+the primary key's page prefix: it never reads or detoasts an array), plans
+the rows, writes each page's `key_group` with its array, then the groups
+it stores, the own keys lost and gained (a plain insert: they are a diff
+against what the rows hold, and a conflict check would double the insert's
+cost), and drops the groups no page names. Every write is a chunk of pages
+(a page batch of the build, a slice of the reference check), every own-row
+statement at most 5,000 rows.
+
+A write of every page over a target that holds no key rows yet (its first
+Stage, the first after the update to them) or holds rows nobody kept
+writes the arrays alone, chunk by chunk, and the key rows once at its end,
+from the arrays in page order, a chunk of 500 pages per statement
+(`rebuildKeyRows`): the build's run says so (`stage_build_runs.key_groups`
+false), and `applyBuildRecord` writes them when the Stage ends; a check of
+every page writes them after its records. In page order the own rows land
+in sequence in their page-keyed index, which is what made #1964's bulk
+write cheap per row, but no statement covers more than its chunk. A Stage
+that continues such a stopped build rebuilds the rows before it reads
+them.
 
 Each writer says whether it kept the rows in step with the arrays: the
 Stage that ended last (`stage_build_state.build_facts.keyGroups`), each run
@@ -337,15 +361,15 @@ only `updated_at`). Migration 1197 sets no mark and writes no row, so
 nothing vouches for rows a writer of another release may still change.
 Rows nobody kept are written anew before anything reads or diffs them:
 
-- a Stage rebuilds them from the arrays (`rebuildDepKeyRows`) when it plans,
-  a range of rows deleted at a time, then a chunk of pages planned and
-  written at a time, and marks the rows kept for the Stage that ended and
-  the runs it continues; the first Stage after the update to 1197 takes
-  this path once (a target with no record at all has nothing to rebuild);
+- a Stage that keeps pages rebuilds them from the arrays
+  (`rebuildDepKeyRows`) when it plans, a range of rows deleted at a time,
+  then a chunk of pages planned and written at a time, and marks the rows
+  kept for the Stage that ended and the runs it continues; a build of every
+  page writes them when it ends (above), which is the path of the first
+  Stage after the update to 1197, whose site key carries the release;
 - a reference check of the reached pages rebuilds them first
-  (`rebuildReferenceKeyRows`); a check of every page deletes them and writes
-  every page's anew with its records; a branch's check does not plan from
-  such records.
+  (`rebuildReferenceKeyRows`); a check of every page writes them anew after
+  its records; a branch's check does not plan from such records.
 
 `stage_build.rebuild_read_keys` rebuilds both. That is what makes a
 rollback safe both ways. v0.12.33 writes only the arrays and its own rows

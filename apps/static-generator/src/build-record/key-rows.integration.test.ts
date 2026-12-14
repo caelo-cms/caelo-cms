@@ -11,9 +11,10 @@
  * generator commits them), with a statement trigger on every key table
  * that refuses any one statement writing more than a chunk of rows:
  *
- * - a first build of 1,000 pages of 270 keys (230 of them on every page)
- *   stores the shared keys once and 40 own rows a page, never more than a
- *   chunk of rows in a statement;
+ * - a first build of 1,000 pages of 270 keys (230 of them on every page),
+ *   which writes its arrays chunk by chunk and its key rows when it ends,
+ *   from the arrays in page order, stores the shared keys once and 40 own
+ *   rows a page, never more than a chunk of rows in a statement;
  * - the readers of a key are exactly the pages whose array holds it (a
  *   shared key, an own key, and the negative control: a key no page reads);
  * - a Stage that changes no key writes no row; a key every page gains is
@@ -98,16 +99,29 @@ function rowOf(i: number, deps: readonly string[]): RecordRow {
   };
 }
 
-/** Write every page's record a chunk at a time, each chunk in its own transaction. */
-async function build(depsFor: (i: number) => readonly string[]): Promise<void> {
+/**
+ * Write every page's record a chunk at a time, each chunk in its own
+ * transaction. `keyRows` false: as a build of every page over a target with
+ * no key rows writes it (generate.ts), the key rows written once when it
+ * ends, from the arrays in page order (admin-core `applyBuildRecord`).
+ */
+async function build(depsFor: (i: number) => readonly string[], keyRows = true): Promise<void> {
   for (let at = 0; at < PAGES; at += CHUNK) {
     const rows = Array.from({ length: Math.min(CHUNK, PAGES - at) }, (_, j) =>
       rowOf(at + j, depsFor(at + j)),
     );
     await adapter.withAdminTransaction(SYS, (tx: TransactionRunner) =>
-      writeRecordRows(tx, { runId: RUN, targetId: TARGET, fullBuild: true, pages: PAGES }, rows),
+      writeRecordRows(
+        tx,
+        { runId: RUN, targetId: TARGET, fullBuild: true, keyRows, pages: PAGES },
+        rows,
+      ),
     );
   }
+  if (!keyRows)
+    await adapter.withAdminTransaction(SYS, (tx: TransactionRunner) =>
+      rebuildKeyRows(tx, "deps", TARGET),
+    );
 }
 
 async function counts(): Promise<{ own: number; groupRows: number; groups: number }> {
@@ -211,7 +225,7 @@ afterAll(async () => {
 
 describe("#2001 — the key rows of a big chrome: a few rows per page, a chunk at a time", () => {
   it("a first build of 1,000 pages of 270 keys stores the shared keys once, never a whole site in a statement", async () => {
-    await build((i) => depsOf(i));
+    await build((i) => depsOf(i), false);
     const c = await counts();
     // The 40 own keys of each page as rows, the 230 shared keys once per
     // group (a write of a chunk proposes one): about 40,000 rows, where one
@@ -253,7 +267,7 @@ describe("#2001 — the key rows of a big chrome: a few rows per page, a chunk a
   it("a page whose own keys change writes only those; a page that leaves the record drops its rows", async () => {
     await raw((tx) => tx`TRUNCATE key_rows_2001_statements`);
     await adapter.withAdminTransaction(SYS, (tx: TransactionRunner) =>
-      writeRecordRows(tx, { runId: RUN, targetId: TARGET, fullBuild: false }, [
+      writeRecordRows(tx, { runId: RUN, targetId: TARGET, fullBuild: false, keyRows: true }, [
         rowOf(5, depsOf(5, ["target:chrome-new", "instance:extra-5"])),
         { pageId: pageId(6), removed: true },
       ]),
