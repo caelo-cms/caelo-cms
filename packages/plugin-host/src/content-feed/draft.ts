@@ -43,9 +43,6 @@ import {
   type ContentFeedDraftItems,
   type ContentFeedDraftList,
   type ContentFeedDraftPage,
-  type ContentFeedInstanceModule,
-  type ContentFeedLayoutPlacement,
-  type ContentFeedListEntry,
   type ContentFeedModule,
   type ContentFeedOwnRowChange,
   type ContentFeedPassProgress,
@@ -83,7 +80,8 @@ import {
   type DrainReport,
   draftConsumerName,
   MAX_BATCHES,
-  MAX_REBUILD_CHUNKS,
+  ordinaryPassBudget,
+  type PassBudget,
   recordHostStepError,
   runChangeOp,
 } from "../change-consumers.js";
@@ -307,6 +305,8 @@ interface Contents {
 }
 
 const READ_CHUNK = 1000;
+/** Pages one `page_module_content.list_for_pages` call reads (a batch's fan-out). */
+const PAGE_CONTENT_CHUNK = 200;
 
 function readCtx(branchId: string | null): ExecutionContext {
   return {
@@ -327,189 +327,88 @@ async function coreRead<T>(branchId: string | null, op: string, input: unknown):
   return r.value as T;
 }
 
-interface ListItem {
-  readonly id?: string;
-  readonly node: string;
-  readonly values?: Readonly<Record<string, unknown>>;
-  readonly children?: readonly ListItem[];
+/** Ids of one kind one `content_feed.draft_contents` call takes (its input limit). */
+const CONTENTS_CALL_IDS = 1000;
+
+/** What `content_feed.draft_contents` answers: the walked ids and the items' contents. */
+interface ContentsRead {
+  readonly ids: string[];
+  readonly modules: ContentFeedModule[];
+  readonly sharedContent: ContentFeedSharedContent[];
+  readonly lists: ContentFeedDraftList[];
+  readonly pages: ContentFeedDraftPage[];
 }
 
-function listEntries(items: readonly ListItem[]): ContentFeedListEntry[] {
-  return items.map((i) => ({
-    id: i.id ?? null,
-    node: i.node,
-    values: i.values ?? {},
-    children: listEntries(i.children ?? []),
-  }));
+/** Adds one `content_feed.draft_contents` answer to `out`. */
+function addContents(out: Contents, r: ContentsRead): void {
+  for (const m of r.modules) out.modules.set(m.id, m);
+  for (const c of r.sharedContent) out.sharedContent.set(c.id, c);
+  for (const l of r.lists) out.lists.set(l.id, l);
+  for (const p of r.pages) out.pages.set(p.id, p);
 }
+
+const emptyContents = (): Contents => ({
+  modules: new Map(),
+  sharedContent: new Map(),
+  lists: new Map(),
+  pages: new Map(),
+});
 
 /**
- * The content of every wanted item as `branchId` shows it: one read per
- * kind and 1,000 ids (every list in one read: there are few), whatever the
- * number of subscribers. Read as the system, on the branch.
+ * The content of every wanted item as `branchId` shows it, with the details
+ * asked for: one `content_feed.draft_contents` transaction for up to 1,000
+ * items of each kind, whatever the number of subscribers (#1998: it used
+ * to be a transaction per read and detail). Read as the system, on the
+ * branch.
  */
 export async function readDraftContents(
   branchId: string | null,
   wanted: Wanted,
   details: ReadonlySet<DraftFeedDetail> = new Set(),
 ): Promise<Contents> {
-  const out: Contents = {
-    modules: new Map(),
-    sharedContent: new Map(),
-    lists: new Map(),
-    pages: new Map(),
-  };
-  const chunks = (ids: Set<string>) => {
-    const all = [...ids];
-    const c: string[][] = [];
-    for (let i = 0; i < all.length; i += READ_CHUNK) c.push(all.slice(i, i + READ_CHUNK));
-    return c;
-  };
-  for (const ids of chunks(wanted.modules)) {
-    const r = await coreRead<{ modules: (ContentFeedModule & Record<string, unknown>)[] }>(
-      branchId,
-      "modules.list",
-      { moduleIds: ids },
+  const out = emptyContents();
+  const lists = Object.fromEntries(DRAFT_KINDS.map((k) => [k, [...wanted[k]]])) as Record<
+    DraftKind,
+    string[]
+  >;
+  const calls = Math.max(...DRAFT_KINDS.map((k) => Math.ceil(lists[k].length / CONTENTS_CALL_IDS)));
+  for (let i = 0; i < calls; i++) {
+    const part = (k: DraftKind) =>
+      lists[k].slice(i * CONTENTS_CALL_IDS, (i + 1) * CONTENTS_CALL_IDS);
+    addContents(
+      out,
+      await coreRead<ContentsRead>(branchId, "content_feed.draft_contents", {
+        ids: {
+          modules: part("modules"),
+          sharedContent: part("sharedContent"),
+          lists: part("lists"),
+          pages: part("pages"),
+        },
+        details: [...details],
+      }),
     );
-    for (const m of r.modules)
-      out.modules.set(m.id, {
-        id: m.id,
-        slug: m.slug,
-        ...(typeof m.displayName === "string" ? { displayName: m.displayName } : {}),
-        kind: m.kind,
-        html: m.html,
-        css: m.css,
-        js: m.js,
-        fields: m.fields,
-      });
   }
-  for (const ids of chunks(wanted.sharedContent)) {
-    const r = await coreRead<{
-      instances: {
-        id: string;
-        moduleId: string;
-        slug: string | null;
-        displayName: string | null;
-        values: unknown;
-      }[];
-    }>(branchId, "content_instances.list", { ids });
-    for (const i of r.instances)
-      out.sharedContent.set(i.id, {
-        id: i.id,
-        moduleId: i.moduleId,
-        ...(i.slug ? { slug: i.slug } : {}),
-        ...(i.displayName ? { displayName: i.displayName } : {}),
-        values: i.values,
-      });
-  }
-  if (details.has("module") && out.sharedContent.size > 0) {
-    // The instances' modules, one read for the batch.
-    const moduleIds = [...new Set([...out.sharedContent.values()].map((c) => c.moduleId))];
-    const modules = new Map<string, ContentFeedInstanceModule>();
-    for (let i = 0; i < moduleIds.length; i += READ_CHUNK) {
-      const r = await coreRead<{
-        modules: { id: string; slug: string; displayName?: string; fields?: unknown }[];
-      }>(branchId, "modules.list", { moduleIds: moduleIds.slice(i, i + READ_CHUNK) });
-      for (const m of r.modules)
-        modules.set(m.id, {
-          id: m.id,
-          slug: m.slug,
-          displayName: m.displayName ?? m.slug,
-          fields: Array.isArray(m.fields) ? (m.fields as ContentFeedInstanceModule["fields"]) : [],
-        });
-    }
-    for (const [id, c] of out.sharedContent)
-      out.sharedContent.set(id, { ...c, module: modules.get(c.moduleId) ?? null });
-  }
-  // Only the lists the batch names, 1,000 a read (Codex on #1845: every
-  // list of the site with its entries, per chunk of a pass, was quadratic).
-  for (const ids of chunks(wanted.lists)) {
-    const r = await coreRead<{
-      lists: {
-        id: string;
-        slug: string;
-        name: string;
-        type: string;
-        role: string;
-        items?: ListItem[];
-      }[];
-    }>(branchId, "lists.list", { includeItems: true, ids });
-    for (const l of r.lists)
-      if (wanted.lists.has(l.id))
-        out.lists.set(l.id, {
-          id: l.id,
-          slug: l.slug,
-          name: l.name,
-          type: l.type,
-          role: l.role,
-          items: listEntries(l.items ?? []),
-        });
-  }
-  for (const ids of chunks(wanted.pages)) {
-    const r = await coreRead<{ pages: ContentFeedDraftPage[] }>(branchId, "pages.list", {
-      pageIds: ids,
-    });
-    for (const p of r.pages) out.pages.set(p.id, p);
-  }
-  await readDraftDetails(branchId, out, details);
   return out;
 }
 
-/** Pages one `page_module_content.list_for_pages` call reads. */
-const PAGE_CONTENT_CHUNK = 200;
-
 /**
- * The details of the items read, each once for the whole batch: the pages'
- * placements and SEO texts, the pages each content instance shows on, the
- * modules' layout placements. As stored: links are page references.
+ * #1998 — a pass's chunk: the next `limit` ids of `kind` on main after
+ * `after`, and their contents with the details asked for, in one
+ * transaction.
  */
-async function readDraftDetails(
-  branchId: string | null,
-  out: Contents,
+async function readPassChunk(
+  kind: DraftKind,
+  after: string | null,
+  limit: number,
   details: ReadonlySet<DraftFeedDetail>,
-): Promise<void> {
-  if (details.has("content")) {
-    const ids = [...out.pages.keys()];
-    for (let i = 0; i < ids.length; i += PAGE_CONTENT_CHUNK) {
-      const r = await coreRead<{
-        pages: {
-          pageId: string;
-          seo: ContentFeedDraftPage["seo"];
-          placements: ContentFeedDraftPage["placements"];
-        }[];
-      }>(branchId, "page_module_content.list_for_pages", {
-        pageIds: ids.slice(i, i + PAGE_CONTENT_CHUNK),
-      });
-      for (const c of r.pages) {
-        const page = out.pages.get(c.pageId);
-        if (page) out.pages.set(c.pageId, { ...page, placements: c.placements, seo: c.seo });
-      }
-    }
-  }
-  if (details.has("shownOn")) {
-    const ids = [...out.sharedContent.keys()];
-    for (let i = 0; i < ids.length; i += READ_CHUNK) {
-      const r = await coreRead<{ instances: { id: string; pageIds: string[] }[] }>(
-        branchId,
-        "content_instances.rendered_on_many",
-        { ids: ids.slice(i, i + READ_CHUNK) },
-      );
-      for (const inst of r.instances) {
-        const content = out.sharedContent.get(inst.id);
-        if (content) out.sharedContent.set(inst.id, { ...content, shownOn: inst.pageIds });
-      }
-    }
-  }
-  if (details.has("layoutPlacements") && out.modules.size > 0) {
-    const r = await coreRead<{
-      placements: (ContentFeedLayoutPlacement & { moduleId: string })[];
-    }>(branchId, "content_feed.draft_layout_placements", { moduleIds: [...out.modules.keys()] });
-    const byModule = new Map<string, ContentFeedLayoutPlacement[]>();
-    for (const { moduleId, ...placement } of r.placements)
-      byModule.set(moduleId, [...(byModule.get(moduleId) ?? []), placement]);
-    for (const [id, m] of out.modules)
-      out.modules.set(id, { ...m, layoutPlacements: byModule.get(id) ?? [] });
-  }
+): Promise<{ ids: string[]; contents: Contents }> {
+  const r = await coreRead<ContentsRead>(null, "content_feed.draft_contents", {
+    walk: { kind, after, limit },
+    details: [...details],
+  });
+  const contents = emptyContents();
+  addContents(contents, r);
+  return { ids: r.ids, contents };
 }
 
 /** The details any of `subs` asked for. */
@@ -1215,6 +1114,10 @@ interface Drained {
   passAfterBatches?: boolean;
   /** Its last batch is committed and nothing is left to do: the next drain may skip it. */
   finished?: boolean;
+  /** #1998 — its claim's renewal in flight (the drain's interval), if any. */
+  renewing?: Promise<unknown>;
+  /** #1998 — writes fenced on its claim in flight: no renewal starts meanwhile. */
+  fencing?: number;
 }
 
 /** One subscriber's part of a branch in a round: its items, and what brings more. */
@@ -1407,19 +1310,30 @@ async function resolveFanOuts(
   }
 }
 
-/** Items a pass reads per chunk. */
-const PASS_CHUNK_ITEMS = 200;
+/**
+ * Items a pass reads per chunk: one call's worth ({@link FEED_DRAFT_CALL_ITEMS},
+ * as a journal batch's), so a chunk is one handler call unless its bytes
+ * split it. #1998 — a chunk's reads and bookkeeping cost the same however
+ * many items it carries (the ids, the contents, the plugin's rows, the
+ * progress), so 200 items a chunk paid them two and a half times as often.
+ */
+export const PASS_CHUNK_ITEMS = FEED_DRAFT_CALL_ITEMS;
 
 /**
  * Drains the draft feed for every subscriber (see the header): its full
  * pass where one is due, then its batches, a round at a time, every
  * subscriber's batch of a round read together.
+ *
+ * @param pass - #1998: how long each subscriber's pass runs in this round
+ *   (the round's own slice, or the tick's longer one); the ordinary slice
+ *   of `limits` when not given
  */
 export async function drainDraftFeed(
   infra: { readonly adapter: DatabaseAdapter; readonly registry: OperationRegistry },
   limits: DrainLimits,
   only?: string,
   waiting?: (plugin: LoadedPlugin) => boolean,
+  pass: PassBudget = ordinaryPassBudget(limits),
 ): Promise<DrainReport[]> {
   const subs = draftSubscribers().filter(
     (s) => (only === undefined || s.plugin.slug === only) && !waiting?.(s.plugin),
@@ -1431,7 +1345,6 @@ export async function drainDraftFeed(
   const maxBatches = limits.maxBatches ?? MAX_BATCHES;
   const claimMs = limits.claimMs ?? CLAIM_MS;
   const claimRenewMs = limits.claimRenewMs ?? Math.max(250, Math.floor(claimMs / 3));
-  const maxRebuildChunks = limits.maxRebuildChunks ?? MAX_REBUILD_CHUNKS;
   const holder = hostInstanceId();
   const read = await op<{ at: string; states: DraftState[]; idle: string[] }>(
     "content_feed.draft_states",
@@ -1504,14 +1417,38 @@ export async function drainDraftFeed(
     );
   };
   // Every claimed subscriber's claim, renewed while the drain runs.
+  //
+  // #1998 — never beside a write fenced on the same claim. The renewal
+  // (`plugin_changes.claim`) holds the consumer's row until it commits, and
+  // the fenced writes take the claim back with `FOR UPDATE SKIP LOCKED`
+  // (`claimConsumer`): one that met this instance's own renewal read as
+  // taken over, so a pass stopped (and the tick's continuation with it)
+  // and its chunk came again. So a fenced write waits for the renewal in
+  // flight, and no renewal starts while one runs; each fenced write renews
+  // the claim itself.
+  const renew = (d: Drained) => {
+    if (d.renewing !== undefined || (d.fencing ?? 0) > 0) return;
+    d.renewing = op("plugin_changes.claim", claimInput(d))
+      .catch((e: unknown) =>
+        console.warn(
+          `[plugin-host] could not renew the draft feed claim of "${d.sub.plugin.slug}" (its commit takes it back): ${e instanceof Error ? e.message : String(e)}`,
+        ),
+      )
+      .finally(() => {
+        d.renewing = undefined;
+      });
+  };
+  const fenced = async <T>(d: Drained, write: () => Promise<T>): Promise<T> => {
+    d.fencing = (d.fencing ?? 0) + 1;
+    try {
+      await d.renewing;
+      return await write();
+    } finally {
+      d.fencing -= 1;
+    }
+  };
   const timer = setInterval(() => {
-    for (const d of drained)
-      if (d.claimed && !d.done)
-        op("plugin_changes.claim", claimInput(d)).catch((e: unknown) =>
-          console.warn(
-            `[plugin-host] could not renew the draft feed claim of "${d.sub.plugin.slug}" (its commit takes it back): ${e instanceof Error ? e.message : String(e)}`,
-          ),
-        );
+    for (const d of drained) if (d.claimed && !d.done) renew(d);
   }, claimRenewMs);
   try {
     for (const d of drained) {
@@ -1570,7 +1507,9 @@ export async function drainDraftFeed(
           cursor = null;
         }
         if (pending) {
-          const outcome = await runPass(d, cursor, maxRebuildChunks, op, holder, claimMs);
+          // Its steps are fenced on the claim (the renewal above).
+          const passOp = <T>(name: string, input: unknown) => fenced(d, () => op<T>(name, input));
+          const outcome = await runPass(d, cursor, pass, passOp, holder, claimMs);
           if (outcome === "finished") d.delivered = true;
           if (outcome !== "finished") {
             d.done = true;
@@ -1679,13 +1618,15 @@ export async function drainDraftFeed(
         if (d.done) continue;
         const last = !batch.more || round === maxBatches - 1;
         try {
-          const { committed } = await op<{ committed: boolean }>("plugin_changes.commit", {
-            name: d.name,
-            token: batch.token,
-            holder,
-            leaseMs: claimMs,
-            ...(last ? { release: holder } : {}),
-          });
+          const { committed } = await fenced(d, () =>
+            op<{ committed: boolean }>("plugin_changes.commit", {
+              name: d.name,
+              token: batch.token,
+              holder,
+              leaseMs: claimMs,
+              ...(last ? { release: holder } : {}),
+            }),
+          );
           if (!committed) {
             d.skipped = true;
             d.done = true;
@@ -1811,20 +1752,31 @@ async function beginPass(
 }
 
 /**
- * Runs a subscriber's draft pass from `from` for at most `maxChunks`
- * chunks: each chunk of main's items delivered, its progress and the
- * consumer's rebuild cursor stored. At the end the own rows of items that
- * are gone go, then the final call, then the digest and the consumer's
- * rebuild are committed.
+ * Runs a subscriber's draft pass from `from` for the slice `budget` gives
+ * it (see {@link PassBudget}): each chunk of main's items delivered, then the
+ * consumer's rebuild cursor and the pass's progress stored together. At
+ * the end the own rows of items that are gone go, then the final call,
+ * then the digest and the consumer's rebuild are committed.
  */
 async function runPass(
   d: Drained,
   from: string | null,
-  maxChunks: number,
+  budget: PassBudget,
   op: <T>(name: string, input: unknown) => Promise<T>,
   holder: string,
   claimMs: number,
 ): Promise<"finished" | "resume" | "taken-over"> {
+  const started = Date.now();
+  // #1998 — paced by time: a cheap chunk and a dear one take the same
+  // share of a round. Checked before each chunk; an ordinary round runs its
+  // first chunk whatever the slice says, the tick's hands over at once.
+  const sliceOver = (chunk: number) => {
+    if (chunk === 0 && budget.atLeastOneChunk) return false;
+    const now = Date.now();
+    return now >= started + budget.sliceMs || now >= budget.until || budget.yieldNow();
+  };
+  // A turn the tick's round hands over before its first chunk reads nothing.
+  if (sliceOver(0)) return "resume";
   const kinds = passKinds(d.sub);
   const query = draftQuery(d.sub.plugin, null, "rebuild");
   const run = await runInputsOf(d.sub, query);
@@ -1834,21 +1786,25 @@ async function runPass(
     done: d.state?.passDone ?? 0,
     total: d.state?.passTotal ?? 0,
   });
-  const deliver = async (items: Items | null) => {
+  const details = detailsOf([d.sub]);
+  /** Delivers `items` (null: the final call); `read`: their contents when the chunk's walk read them. */
+  const deliver = async (items: Items | null, read?: Contents) => {
     const r = await deliverDraft({
       branchId: null,
-      contents: items
-        ? await readDraftContents(
-            null,
-            {
-              modules: new Set(items.modules),
-              sharedContent: new Set(items.sharedContent),
-              lists: new Set(items.lists),
-              pages: new Set(items.pages),
-            },
-            detailsOf([d.sub]),
-          )
-        : { modules: new Map(), sharedContent: new Map(), lists: new Map(), pages: new Map() },
+      contents:
+        read ??
+        (items
+          ? await readDraftContents(
+              null,
+              {
+                modules: new Set(items.modules),
+                sharedContent: new Set(items.sharedContent),
+                lists: new Set(items.lists),
+                pages: new Set(items.pages),
+              },
+              details,
+            )
+          : emptyContents()),
       targets: [{ sub: d.sub, items: items ?? emptyItems(), query, run }],
       pass: new Map([[d.sub.plugin.pluginId, progress()]]),
       kind: "rebuild",
@@ -1867,7 +1823,8 @@ async function runPass(
   };
   // The cursor: `<kind>:<last id>`, or `<kind>:` at a kind's start.
   let [kind, after] = parseCursor(from, kinds);
-  for (let chunk = 0; chunk < maxChunks; chunk++) {
+  for (let chunk = 0; ; chunk++) {
+    if (chunk > 0 && sliceOver(chunk)) return "resume";
     if (kind === null) {
       // Items deleted while the plugin did not follow: handed over first,
       // as their deletion would have come (an interrupted end hands them
@@ -1896,23 +1853,12 @@ async function runPass(
       d.rebuilt = true;
       return "finished";
     }
-    const { ids } = await op<{ ids: string[] }>("content_feed.draft_ids", {
-      kind,
-      after,
-      limit: PASS_CHUNK_ITEMS,
-    });
+    // The chunk's ids and their contents in one transaction (#1998).
+    const { ids, contents } = await readPassChunk(kind, after, PASS_CHUNK_ITEMS, details);
     if (ids.length > 0) {
       const items: Items = { ...emptyItems(), base: "pass" };
       items[kind] = ids;
-      await deliver(items);
-      await op("content_feed.draft_step", {
-        kind: "progress",
-        pluginId: d.sub.plugin.pluginId,
-        digest: d.digest,
-        delivered: ids.length,
-      });
-      const st = d.state as DraftState;
-      (d as { state: DraftState }).state = { ...st, passDone: st.passDone + ids.length };
+      await deliver(items, contents);
     }
     const next =
       ids.length < PASS_CHUNK_ITEMS
@@ -1920,15 +1866,23 @@ async function runPass(
         : (kind as DraftKind | null);
     after = ids.length < PASS_CHUNK_ITEMS ? null : (ids[ids.length - 1] ?? null);
     kind = next;
-    const { saved } = await op<{ saved: boolean }>("plugin_changes.save_rebuild_cursor", {
-      name: d.name,
+    // Where the pass goes on and what it delivered, in one transaction
+    // fenced on the claim: a chunk another instance took over counts once.
+    const { applied } = await op<{ applied: boolean }>("content_feed.draft_step", {
+      kind: "progress",
+      pluginId: d.sub.plugin.pluginId,
+      digest: d.digest,
+      delivered: ids.length,
       holder,
       cursor: kind === null ? "end:" : `${kind}:${after ?? ""}`,
       leaseMs: claimMs,
     });
-    if (!saved) return "taken-over";
+    if (!applied) return "taken-over";
+    if (ids.length > 0) {
+      const st = d.state as DraftState;
+      (d as { state: DraftState }).state = { ...st, passDone: st.passDone + ids.length };
+    }
   }
-  return "resume";
 }
 
 /**

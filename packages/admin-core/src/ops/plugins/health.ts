@@ -30,9 +30,11 @@
  */
 
 import { hostInstanceId, LIVE_WINDOW_MS } from "@caelo-cms/plugin-host";
-import { type TransactionRunner, textArray } from "@caelo-cms/query-api";
+import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
+import { expectedPassEnd } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
+import { draftPaceSinceSql } from "../content_feed_draft.js";
 
 /**
  * - `running`: every live server that reported it has it loaded.
@@ -165,7 +167,21 @@ export const pluginHealth = z.object({
    * is delivered until it is done. `resumable`: chunks have run and the
    * next resumes from a stored cursor; `since`: the last chunk or the start.
    */
-  consumerRebuild: z.object({ resumable: z.boolean(), since: z.string() }).nullable(),
+  consumerRebuild: z
+    .object({
+      resumable: z.boolean(),
+      since: z.string(),
+      /**
+       * #1998 — its draft feed's full pass: items done of about `total`
+       * (an upper bound), why it runs, and when it is expected to end at
+       * the pace it kept so far (null before its first chunk).
+       */
+      done: z.number().int(),
+      total: z.number().int(),
+      reason: z.enum(["new", "version", "settings", "request"]).nullable(),
+      expectedEndAt: z.string().nullable(),
+    })
+    .nullable(),
   /** #1728 — workers a live server keeps off the schedule, for as long as they are off. */
   unscheduledWorkers: z.array(unscheduledWorker),
   /** The core operations it called and their time (#1390). */
@@ -382,20 +398,80 @@ export async function readPluginHealth(
     since: string | Date | null;
   }[];
 
-  // #1729 — consumers with a rebuild pending: one row per plugin at most
-  // (plugins.slug unique, change_consumers_plugin_idx).
-  const rebuilding = (await tx.execute(sql`
-    SELECT p.slug AS plugin_slug, (c.rebuild_cursor IS NOT NULL) AS resumable,
-           c.updated_at AS since
+  // #1729 — consumers with a rebuild pending (change_consumers_plugin_idx).
+  // A plugin has its draft feed's consumer (`feed:<id>`) and may have a
+  // publish-now table's (`publish-now:<id>`); the draft feed's is the one
+  // shown when both rebuild, since only its pass has a progress to show.
+  const rebuildingRows = (await tx.execute(sql`
+    SELECT p.slug AS plugin_slug, p.id::text AS plugin_id, c.name AS consumer,
+           (c.rebuild_cursor IS NOT NULL) AS resumable, c.updated_at AS since
     FROM plugins p
     JOIN change_consumers c ON c.plugin_id = p.id
     WHERE p.slug = ANY(${slugArray}) AND c.rebuild_pending
-  `)) as unknown as { plugin_slug: string; resumable: boolean; since: string | Date }[];
+  `)) as unknown as {
+    plugin_slug: string;
+    plugin_id: string;
+    consumer: string;
+    resumable: boolean;
+    since: string | Date;
+  }[];
+  const isDraftFeed = (r: { consumer: string; plugin_id: string }) =>
+    r.consumer === `feed:${r.plugin_id}`;
+  const bySlug = new Map<string, (typeof rebuildingRows)[number]>();
+  for (const r of rebuildingRows) {
+    const had = bySlug.get(r.plugin_slug);
+    if (!had || (!isDraftFeed(had) && isDraftFeed(r))) bySlug.set(r.plugin_slug, r);
+  }
+  const rebuilding = [...bySlug.values()];
+  const draftPassing = rebuilding.filter(isDraftFeed);
+  // #1998 — the draft feed's pass of those plugins, by its key: only read
+  // while one rebuilds, so a plugin list at rest pays no statement for it.
+  const passes =
+    draftPassing.length === 0
+      ? []
+      : ((await tx.execute(sql`
+    SELECT st.plugin_id::text AS plugin_id, st.pass_done AS done, st.pass_total AS total,
+           st.pass_reason AS reason, ${draftPaceSinceSql}
+    FROM plugin_draft_feed_states st
+    WHERE st.plugin_id = ANY(${uuidArray(draftPassing.map((r) => r.plugin_id))})
+      AND st.pass_digest IS NOT NULL
+  `)) as unknown as {
+          plugin_id: string;
+          done: number;
+          total: number;
+          reason: "new" | "version" | "settings" | "request" | null;
+          paceSinceMs: number | null;
+          paceSinceDone: number;
+          nowMs: number;
+        }[]);
+  const passOf = new Map(passes.map((p) => [p.plugin_id, p] as const));
   const rebuildBySlug = new Map(
-    rebuilding.map((r) => [
-      r.plugin_slug,
-      { resumable: r.resumable, since: new Date(r.since).toISOString() },
-    ]),
+    rebuilding.map((r) => {
+      const pass = isDraftFeed(r) ? passOf.get(r.plugin_id) : undefined;
+      return [
+        r.plugin_slug,
+        {
+          resumable: r.resumable,
+          since: new Date(r.since).toISOString(),
+          done: Number(pass?.done ?? 0),
+          total: Number(pass?.total ?? 0),
+          reason: pass?.reason ?? null,
+          expectedEndAt: pass
+            ? expectedPassEnd(
+                {
+                  done: Number(pass.done),
+                  total: Number(pass.total),
+                  since: {
+                    at: pass.paceSinceMs === null ? null : new Date(Number(pass.paceSinceMs)),
+                    done: Number(pass.paceSinceDone),
+                  },
+                },
+                Number(pass.nowMs),
+              )
+            : null,
+        },
+      ];
+    }),
   );
   // Epic #1893 — one row per collect or both table and environment
   // (plugin_collect_state's primary key leads with plugin_id).

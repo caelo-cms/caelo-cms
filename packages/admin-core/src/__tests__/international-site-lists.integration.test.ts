@@ -594,8 +594,20 @@ describe("international-site lists — #1269 the draft feed reconciles what a ch
     } finally {
       const reads = opReads;
       opReads = null;
-      expect(reads.some((r) => r.name === "lists.list")).toBe(true);
+      // The draft feed reads the changed list by id, in its one read of a
+      // batch's items (#1998: `content_feed.draft_contents` composes
+      // `lists.list` and the other reads in one transaction).
+      expect(
+        reads.some(
+          (r) =>
+            r.name === "content_feed.draft_contents" &&
+            ((r.input as { ids?: { lists?: string[] } }).ids?.lists ?? []).length > 0,
+        ),
+      ).toBe(true);
       for (const r of reads) {
+        if (r.name === "content_feed.draft_contents") {
+          expect(names(r.input, ["ids", "walk"])).toBe(true);
+        }
         if (r.name === "pages.list") expect(names(r.input, ["pageIds", "limit"])).toBe(true);
         if (r.name === "content_instances.list") {
           expect(names(r.input, ["ids", "moduleIds"])).toBe(true);

@@ -25,6 +25,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   bootstrap,
+  drainChangeConsumers,
   resetPluginHost,
   runPluginOperation,
   startChangeConsumers,
@@ -532,6 +533,13 @@ describe("#1240 — a language version linking pages without a version in that l
 
 describe("#1853 — a Stage while another tool call on the instance holds the change consumers", () => {
   it("drains them after its merge: international-site's staleness is current for its audit", async () => {
+    // #1998 — the plugin's passes end first, as the tick runs them: an
+    // ordinary round (the loop's, the Stage's after its merge) gives a pass
+    // one chunk, and a subscriber in its pass takes in no change.
+    for (const r of await drainChangeConsumers({ adapter, registry }, undefined, {
+      passSliceMs: 60_000,
+    }))
+      if (r.error) throw new Error(r.error);
     const loop = await startChangeConsumers({ adapter, registry });
     let release = () => {};
     // Another agent's tool call, open for the whole Stage.

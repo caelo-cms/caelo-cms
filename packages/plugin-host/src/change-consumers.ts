@@ -50,7 +50,6 @@ import {
   pollChanges,
   registerConsumer,
   releaseConsumer,
-  saveConsumerRebuildCursor,
   type TransactionRunner,
 } from "@caelo-cms/query-api";
 import { type ExecutionContext, err, ok } from "@caelo-cms/shared";
@@ -74,9 +73,6 @@ export function draftConsumerName(pluginId: string): string {
   return `feed:${pluginId}`;
 }
 
-/** Longest cursor a full pass stores on its consumer (the draft feed's: a kind and an id). */
-const REBUILD_CURSOR_MAX = 4096;
-
 /** Changes one batch carries at most. */
 export const BATCH = 500;
 /**
@@ -86,12 +82,30 @@ export const BATCH = 500;
  */
 export const MAX_BATCHES = 40;
 /**
- * #1729 (decision Q11) — rebuild chunks one drain runs at most. A rebuild
- * with more to do keeps its cursor on the consumer and resumes at the
- * consumer's next drain, so a long (or never-ending) rebuild holds the
- * background pool for at most this many chunks per turn.
+ * #1998 — how a drain round shares its time with the subscribers' full
+ * passes, by who is waiting for the round (change-consumer-loop.ts):
+ *
+ * - the scheduler tick's continuation (`continuePasses`): up to
+ *   {@link PASS_TICK_SLICE_MS} per passing subscriber, so what a round reads
+ *   once (the states, each claim, the run inputs) is paid per many chunks;
+ * - a round nobody waits for (a journal wake-up, a request start's retry,
+ *   the round that starts a pass after an activation or new settings): up to
+ *   {@link PASS_WAKE_SLICE_MS}, so a small site's pass (2,000 items is four
+ *   chunks) ends in the round that started it, as it did with #1729's ten
+ *   chunks of 200;
+ * - a round a caller waits for (the end of a tool call, a Stage after its
+ *   merge, the tick's own drain): one chunk per passing subscriber. A
+ *   subscriber gets no batch until its pass ends, so the caller gains
+ *   nothing from more pass work, and the tick runs the pass on.
+ *
+ * The first two hand over before their next chunk as soon as a caller wants
+ * the loop. Paced by time, not by chunks: #1729 decision Q11 ran 10 chunks a
+ * round whatever a chunk cost, and a pass of a 50,000-page site waited for
+ * 950 wake-ups.
  */
-export const MAX_REBUILD_CHUNKS = 10;
+export const PASS_TICK_SLICE_MS = 20_000;
+/** #1998 — a round nobody waits for: its slice per passing subscriber ({@link PASS_TICK_SLICE_MS}). */
+export const PASS_WAKE_SLICE_MS = 2_000;
 /**
  * The single-instance claim. Renewed every third of it while a dispatch or a
  * rebuild runs, so a long one keeps it; every state update (batch commit,
@@ -111,15 +125,68 @@ export interface DrainLimits {
    */
   readonly claimRenewMs?: number;
   /**
-   * #1729 — chunks of a resumable rebuild one drain runs before the next
-   * consumer's turn; the rest resumes at the consumer's next drain.
+   * #1998 — how long a drain called directly, or a round of the loop that
+   * is not the tick's continuation, works on one subscriber's full pass:
+   * one chunk by default for a direct drain and a round a caller waits for,
+   * {@link PASS_WAKE_SLICE_MS} for a round nobody waits for. Tests set it
+   * long to run a whole pass in one drain.
    */
-  readonly maxRebuildChunks?: number;
+  readonly passSliceMs?: number;
   /** First retry delay of a failed consumer (change-consumer-loop.ts). */
   readonly failureRetryMinMs?: number;
   /** Longest retry delay of a failed consumer (change-consumer-loop.ts). */
   readonly failureRetryMaxMs?: number;
 }
+
+/**
+ * #1998 — how much of a drain round goes to each subscriber's full pass,
+ * measured from the start of that subscriber's turn.
+ */
+export interface PassBudget {
+  /** The longest the pass runs in this round. */
+  readonly sliceMs: number;
+  /** No chunk starts after this time (ms since the epoch): the tick's own end. */
+  readonly until: number;
+  /**
+   * Someone wants the loop (a wake-up, a caller waiting for a round): the
+   * slice ends before its next chunk.
+   */
+  yieldNow(): boolean;
+  /**
+   * The round's turn runs at least one chunk however the slice stands (an
+   * ordinary round, so every round moves a pass on). The tick's rounds do
+   * not: when a caller wants the loop they hand over at once, and the round
+   * the caller gets runs a chunk.
+   */
+  readonly atLeastOneChunk: boolean;
+}
+
+/**
+ * The budget of a round a caller waits for, and of a drain called directly:
+ * one chunk per passing subscriber ({@link PASS_TICK_SLICE_MS} explains).
+ */
+export function ordinaryPassBudget(limits: DrainLimits): PassBudget {
+  return {
+    sliceMs: limits.passSliceMs ?? 0,
+    until: Number.POSITIVE_INFINITY,
+    yieldNow: () => false,
+    atLeastOneChunk: true,
+  };
+}
+
+/**
+ * The budget of a round nobody waits for: {@link PASS_WAKE_SLICE_MS} per
+ * passing subscriber, handed over before the next chunk once `callerWaits`.
+ */
+export function wakePassBudget(limits: DrainLimits, callerWaits: () => boolean): PassBudget {
+  return {
+    sliceMs: limits.passSliceMs ?? PASS_WAKE_SLICE_MS,
+    until: Number.POSITIVE_INFINITY,
+    yieldNow: callerWaits,
+    atLeastOneChunk: true,
+  };
+}
+
 const journalFilterSchema = z
   .object({
     kinds: z.array(z.string().regex(/^[a-z_]{1,40}$/)).max(64),
@@ -359,34 +426,6 @@ const finishRebuildOp = defineOperation({
 });
 
 /**
- * `plugin_changes.save_rebuild_cursor` — #1729 (decision Q11): a resumable
- * rebuild's chunk answered "more, start here". Stored only while this
- * holder's claim is current, so a chunk that outlived it stores nothing.
- */
-const saveRebuildCursorOp = defineOperation({
-  name: "plugin_changes.save_rebuild_cursor",
-  // Why human-only: only the host's consumer runner stores a rebuild's progress.
-  actorScope: SYSTEM_ONLY,
-  readScope: "request",
-  database: "cms_admin",
-  input: z
-    .object({
-      name: consumerName,
-      holder: z.string().min(1).max(200),
-      cursor: z.string().min(1).max(REBUILD_CURSOR_MAX),
-      leaseMs: z.number().int().min(1000).max(CLAIM_MS).optional(),
-    })
-    .strict(),
-  output: z.object({ saved: z.boolean() }),
-  handler: async (_ctx, input, tx) => {
-    if (!(await retakeClaim(tx, input))) return ok({ saved: false });
-    return ok({
-      saved: await saveConsumerRebuildCursor(tx, input.name, input.holder, input.cursor),
-    });
-  },
-});
-
-/**
  * `plugin_changes.check_mark` — #1269: is an answer the host cached for a
  * plugin still what the plugin would answer now, as far as the plugin's
  * own declared tables reach; and the mark to keep with a fresh answer.
@@ -441,16 +480,7 @@ export async function checkPluginJournalMark(
   });
 }
 
-const OPS = [
-  claimOp,
-  releaseOp,
-  pollOp,
-  commitOp,
-  beginRebuildOp,
-  finishRebuildOp,
-  saveRebuildCursorOp,
-  checkMarkOp,
-];
+const OPS = [claimOp, releaseOp, pollOp, commitOp, beginRebuildOp, finishRebuildOp, checkMarkOp];
 
 /** Register the `plugin_changes.*` operations (idempotent). */
 export function registerPluginChangeOps(registry: OperationRegistry): void {
@@ -495,9 +525,11 @@ export interface DrainReport {
   /** Whether the full pass ran to its end. */
   readonly rebuilt: boolean;
   /**
-   * #1729 — the full pass ran its chunks for this drain and is not done:
+   * #1729 — the full pass ran its slice of this drain and is not done:
    * its cursor is stored and it resumes at the next drain. No batch is
-   * delivered until it is done.
+   * delivered until it is done. #1998 — not `more`: a caller waiting for
+   * a round (a Stage, the end of a tool call) does not wait for the whole
+   * pass; the scheduler tick runs rounds on for it (`continuePasses`).
    */
   readonly rebuilding?: boolean;
   /**

@@ -356,12 +356,17 @@ export {
 // workers, and the tick that runs what is due.
 export { mintTickToken } from "./scheduler/clock.js";
 export { type CoreTaskDeps, coreScheduledTasks } from "./scheduler/core-tasks.js";
-export { pluginChangeConsumersTask, pluginWorkerTasks } from "./scheduler/plugin-workers.js";
+export {
+  draftFeedPassesTask,
+  pluginChangeConsumersTask,
+  pluginWorkerTasks,
+} from "./scheduler/plugin-workers.js";
 export type { ScheduledTask, TaskCadence } from "./scheduler/task.js";
 export {
   runSchedulerTick,
   type SchedulerTickReport,
   type TaskRunReport,
+  tickBudgetFor,
 } from "./scheduler/tick.js";
 // #914 — Settings → Google sign-in: the install's one Google OAuth client
 // (IAP browser login, IAP programmatic access, remote-MCP broker).

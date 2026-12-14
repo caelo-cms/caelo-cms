@@ -41,6 +41,9 @@ import { qualityAuditJobKind } from "../quality/audit-job-kind.js";
 import { holdForFeed } from "../quality/feed-hold.js";
 import { registerAdminOps } from "../register.js";
 
+/** #1998 — an ordinary drain round runs one chunk of a pass; here a drain runs a whole pass, as the tick would. */
+const WHOLE_PASS = { passSliceMs: 60_000 } as const;
+
 /**
  * The build's consent data block as plain JSON text: the block escapes
  * `<`, `/`, quotes and more so it stays inert in the page (#1929 review);
@@ -199,7 +202,7 @@ async function call(operationName: string, args: unknown = {}) {
  * runs the plugin's full pass first (#1843) and then its batches.
  */
 async function drain(): Promise<void> {
-  const reports = await drainChangeConsumers({ adapter, registry });
+  const reports = await drainChangeConsumers({ adapter, registry }, undefined, WHOLE_PASS);
   for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
 }
 

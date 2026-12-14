@@ -360,6 +360,45 @@ describe("runSchedulerTick (#1140)", () => {
     expect(last.runs()).toBe(1);
   });
 
+  it("#1998 — a task that says it is idle is neither claimed nor run: an idle tick pays nothing for it", async () => {
+    let idle = true;
+    const sometimes = { ...counting(`${PFX}sometimes`, { everySeconds: 0 }), idle: () => idle };
+    const quiet = await tick([sometimes]);
+    expect(quiet.ran).toEqual([]);
+    expect(quiet.notDue).toBe(1);
+    expect(sometimes.runs()).toBe(0);
+    const r = await row(sometimes.key);
+    expect(r?.lease_holder ?? null).toBeNull();
+    expect(r?.last_outcome ?? null).toBeNull();
+    idle = false;
+    expect((await tick([sometimes])).ran.map((x) => x.key)).toEqual([sometimes.key]);
+    expect(sometimes.runs()).toBe(1);
+  });
+
+  it("#1998 — a run is told when the tick's budget ends (or its lease, if sooner)", async () => {
+    const deadlines: number[] = [];
+    const told = (key: string, leaseSeconds: number): ScheduledTask => ({
+      key,
+      cadence: { everySeconds: 0 },
+      leaseSeconds,
+      run: async ({ deadline }) => {
+        deadlines.push(deadline);
+        return undefined;
+      },
+    });
+    const before = Date.now();
+    await tick([told(`${PFX}told-budget`, 600), told(`${PFX}told-lease`, 10)], "test/1", {
+      budgetMs: 120_000,
+    });
+    expect(deadlines).toHaveLength(2);
+    const [budgetEnd = 0, leaseEnd = 0] = deadlines;
+    // The tick's budget, counted from its start.
+    expect(budgetEnd).toBeGreaterThanOrEqual(before + 120_000);
+    expect(budgetEnd).toBeLessThanOrEqual(Date.now() + 120_000);
+    // A lease shorter than what the budget has left ends the run first.
+    expect(leaseEnd).toBeLessThanOrEqual(Date.now() + 10_000);
+  });
+
   it("an every-tick task runs on every tick", async () => {
     const each = counting(`${PFX}each`, { everySeconds: 0 });
     await tick([each]);
