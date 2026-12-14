@@ -173,6 +173,7 @@ describe("the Stage scenarios at the smallest install's caps (#1872, decision 20
       scenario: "header-menu",
       runId: "r1",
       wallMs: 300_000,
+      answerLagMs: 2000,
       pageCount: 50_000,
       buildPlan: { kind: "incremental", rendered: 50_000 },
       breakdown: breakdownOf([{ phase: "generator.compose", ms: 120_000 }]),

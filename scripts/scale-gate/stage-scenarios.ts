@@ -168,7 +168,7 @@ export interface FunctionCost {
 export interface AuditTiming {
   readonly status: string;
   readonly errorCode: string | null;
-  /** From the Stage's end until the audit's job started it. */
+  /** From the Stage's end until the audit's job started it; negative when it started before the build order was done. */
   readonly waitMs: number | null;
   /** From its start until it ended. */
   readonly runMs: number | null;
@@ -187,7 +187,10 @@ export interface AuditTiming {
 export interface ScenarioRun {
   readonly scenario: Scenario;
   readonly runId: string;
+  /** From the `stage_changes` call until its build order was done. */
   readonly wallMs: number;
+  /** How much later than that the tool answered (a self-hosted admin busy with the audit). */
+  readonly answerLagMs: number;
   readonly pageCount: number;
   readonly buildPlan: unknown;
   readonly breakdown: Record<BreakdownPart, number>;
@@ -533,12 +536,13 @@ const FINAL_AUDIT = new Set(["passed", "problems", "errored", "skipped", "supers
 async function awaitAudit(
   db: { pg: SQL; pgPostgres: SQL; triggers: ReadonlySet<string> },
   baseUrl: string,
-  runId: string,
+  stage: { readonly runId: string; readonly doneAt: number },
   timeoutMs: number,
   timeline: ResourceTimeline,
 ): Promise<AuditTiming | null> {
   const { pg, pgPostgres } = db;
-  const stageEnded = Date.now();
+  const { runId } = stage;
+  const stageEnded = stage.doneAt;
   await resetStatements(pgPostgres);
   const functionsBefore = await functionCounters(pg);
   let ticks = 0;
@@ -590,7 +594,7 @@ async function awaitAudit(
   return {
     status: FINAL_AUDIT.has(row.status) ? row.status : `${row.status} (not ended)`,
     errorCode: row.error_code,
-    waitMs: ms(row.wait_ms),
+    waitMs: row.wait_ms === null ? null : Math.round(row.wait_ms),
     runMs: ms(row.run_ms),
     indexMs: row.releases === 0 ? null : row.pending > 0 ? null : ms(row.index_ms),
     indexFailed: row.failed,
@@ -826,7 +830,7 @@ export function formatScenarios(result: ScenarioResult): string {
   for (const r of result.runs) {
     lines.push(
       "",
-      `### ${r.scenario} (${r.runId}), ${planOf(r.buildPlan)}, ${seconds(r.wallMs)} s`,
+      `### ${r.scenario} (${r.runId}), ${planOf(r.buildPlan)}, ${seconds(r.wallMs)} s (the tool answered ${seconds(r.answerLagMs)} s later)`,
       "",
     );
     if (r.phaseUse.length > 0) lines.push(...formatPhaseUse(r.phaseUse), "");
@@ -982,8 +986,13 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
       const timeline = await ResourceTimeline.start(sources);
       const stagedAt = Date.now();
       let stage: FinishedStage;
+      const read: { database?: DatabaseTime } = {};
       try {
-        stage = await stageUntilDone(pg, tool, fixture.pages);
+        // The Stage's statements are read as soon as it is done, before the
+        // audit that already runs beside it adds its own.
+        stage = await stageUntilDone(pg, tool, fixture.pages, async () => {
+          read.database = await databaseTime(pg, pgPostgres, functionsBefore, triggers);
+        });
       } catch (e) {
         // A Stage that cannot finish still says where its time went.
         const samples = await timeline.stop();
@@ -999,7 +1008,8 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
         console.log(formatScenarios(partial));
         throw e;
       }
-      const database = await databaseTime(pg, pgPostgres, functionsBefore, triggers);
+      const { database } = read;
+      if (!database) throw new Error("the Stage's statements were not read");
       const ownPhases = stage.phases.filter(
         (p) => !p.phase.replace(/^deploy\./, "").startsWith("generator"),
       );
@@ -1010,7 +1020,7 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
       const audit = await awaitAudit(
         { pg, pgPostgres, triggers },
         baseUrl,
-        stage.runId,
+        stage,
         auditTimeoutMs,
         timeline,
       );
@@ -1025,6 +1035,7 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
         scenario,
         runId: stage.runId,
         wallMs: stage.wallMs,
+        answerLagMs: stage.answeredAt - stage.doneAt,
         pageCount: stage.pageCount,
         buildPlan: stage.buildPlan,
         breakdown: breakdownOf(stage.phases),
