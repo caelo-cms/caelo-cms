@@ -186,8 +186,19 @@ export interface AuditTiming {
 }
 
 /** One measured Stage. */
+/** A run's name in the tables: its scenario, and what built it when the result holds both builders. */
+function stageName(r: ScenarioRun): string {
+  return r.builder === "pipeline" ? `${r.scenario} (pipeline)` : r.scenario;
+}
+
 export interface ScenarioRun {
   readonly scenario: Scenario;
+  /**
+   * What built the Stage: the generator, or the Stage pipeline (epic #1872).
+   * A paired measurement runs the same sequence with each on one runner.
+   * Absent in results written before the field existed.
+   */
+  readonly builder?: "generator" | "pipeline";
   readonly runId: string;
   /** From the `stage_changes` call until its build order was done. */
   readonly wallMs: number;
@@ -946,7 +957,7 @@ export function formatScenarios(result: ScenarioResult): string {
   for (const r of result.runs) {
     const a = r.audit;
     lines.push(
-      `| ${r.scenario} | ${planOf(r.buildPlan)} | ${seconds(r.wallMs)} s | ${(r.wallMs / r.pageCount).toFixed(2)} | ${r.admin?.peakMemoryMb ?? "–"} / ${r.adminPeakRssMb ?? "–"} / ${r.generatorPeakRssMb ?? "–"} | ${r.admin?.cpuSeconds ?? "–"} | ${r.postgres ? `${r.postgres.cpuSeconds} (${r.postgres.throttledSeconds})` : "–"} | ${a ? `${a.waitMs === null ? "–" : seconds(a.waitMs)} + ${a.runMs === null ? "–" : seconds(a.runMs)} s, ${a.status}${a.errorCode ? ` (${a.errorCode})` : ""}${a.tickErrors?.length ? `, ${a.tickErrors.length} tick(s) unanswered` : ""}` : "none"} | ${a?.indexMs != null ? `${seconds(a.indexMs)} s` : "–"}${a?.indexFailed ? ` (${a.indexFailed} failed)` : ""} |`,
+      `| ${stageName(r)} | ${planOf(r.buildPlan)} | ${seconds(r.wallMs)} s | ${(r.wallMs / r.pageCount).toFixed(2)} | ${r.admin?.peakMemoryMb ?? "–"} / ${r.adminPeakRssMb ?? "–"} / ${r.generatorPeakRssMb ?? "–"} | ${r.admin?.cpuSeconds ?? "–"} | ${r.postgres ? `${r.postgres.cpuSeconds} (${r.postgres.throttledSeconds})` : "–"} | ${a ? `${a.waitMs === null ? "–" : seconds(a.waitMs)} + ${a.runMs === null ? "–" : seconds(a.runMs)} s, ${a.status}${a.errorCode ? ` (${a.errorCode})` : ""}${a.tickErrors?.length ? `, ${a.tickErrors.length} tick(s) unanswered` : ""}` : "none"} | ${a?.indexMs != null ? `${seconds(a.indexMs)} s` : "–"}${a?.indexFailed ? ` (${a.indexFailed} failed)` : ""} |`,
     );
   }
   lines.push(
@@ -957,7 +968,7 @@ export function formatScenarios(result: ScenarioResult): string {
     "|---|---|---|---|---|---|",
     ...result.runs.map(
       (r) =>
-        `| ${r.scenario} | ${r.perPage.pages} | ${r.perPage.rendered ?? "all"} | ${cell(r.perPage.postgresCpuMs, 2)} | ${cell(r.perPage.postgresThrottledMs, 2)} | ${cell(r.perPage.adminCpuMs, 2)} |`,
+        `| ${stageName(r)} | ${r.perPage.pages} | ${r.perPage.rendered ?? "all"} | ${cell(r.perPage.postgresCpuMs, 2)} | ${cell(r.perPage.postgresThrottledMs, 2)} | ${cell(r.perPage.adminCpuMs, 2)} |`,
     ),
     "",
     `| Stage | ${BREAKDOWN_PARTS.join(" | ")} |`,
@@ -965,13 +976,13 @@ export function formatScenarios(result: ScenarioResult): string {
   );
   for (const r of result.runs) {
     lines.push(
-      `| ${r.scenario} | ${BREAKDOWN_PARTS.map((k) => seconds(r.breakdown[k])).join(" | ")} |`,
+      `| ${stageName(r)} | ${BREAKDOWN_PARTS.map((k) => seconds(r.breakdown[k])).join(" | ")} |`,
     );
   }
   for (const r of result.runs) {
     lines.push(
       "",
-      `### ${r.scenario} (${r.runId}), ${planOf(r.buildPlan)}, ${seconds(r.wallMs)} s (the tool answered ${seconds(r.answerLagMs)} s later)`,
+      `### ${stageName(r)} (${r.runId}), ${planOf(r.buildPlan)}, ${seconds(r.wallMs)} s (the tool answered ${seconds(r.answerLagMs)} s later)`,
       "",
     );
     if (r.phaseUse.length > 0) lines.push(...formatPhaseUse(r.phaseUse), "");
@@ -1196,6 +1207,10 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
         const postgres = useBetween(samples.postgres, stage.stagedAt, stage.doneAt);
         return {
           scenario,
+          // The pipeline's build reads the site as a phase of its own.
+          builder: stage.phases.some((p) => p.phase.endsWith("generator.read-site"))
+            ? "pipeline"
+            : "generator",
           runId: stage.runId,
           wallMs: stage.wallMs,
           answerLagMs: stage.answeredAt - stage.doneAt,

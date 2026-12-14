@@ -290,6 +290,7 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
     expect(Object.keys(inputs).sort()).toEqual([
       "cpu_profile",
       "pages",
+      "paired",
       "pipeline",
       "plugins",
       "sequence",
@@ -299,7 +300,18 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
     expect(job?.env?.STAGE_PLUGINS).toBe(["$", "{{ inputs.plugins || 'all' }}"].join(""));
     // Epic #1872 — the pipeline is switched on by hand; the nightly and a
     // run without the input build on the generator.
-    expect(job?.env?.STAGE_PIPELINE).toBe(["$", "{{ inputs.pipeline && '1' || '' }}"].join(""));
+    expect(job?.env?.STAGE_PIPELINE).toBe(
+      ["$", "{{ inputs.pipeline && !inputs.paired && '1' || '' }}"].join(""),
+    );
+    // A paired measurement: the generator's pass first (the admin starts
+    // without the pipeline), then the same Stages on the pipeline, in one
+    // job on one runner.
+    expect(job?.env?.STAGE_PAIRED).toBe(["$", "{{ inputs.paired && '1' || '' }}"].join(""));
+    const paired = step("The same Stages built by the pipeline (paired)");
+    expect(paired?.if).toBe("env.STAGE_SCENARIOS == '1' && env.STAGE_PAIRED == '1'");
+    expect(paired?.run).toContain("export CAELO_STAGE_PIPELINE=1");
+    expect(paired?.run).toContain('--sequence "cold,$STAGE_SEQUENCE"');
+    expect(paired?.run).toContain("--append");
     const capped = step("Vacuum, cap Postgres, start the admin at the smallest install")?.run ?? "";
     expect(capped).toContain('if [ "$STAGE_PIPELINE" = "1" ]; then');
     expect(capped).toContain("CAELO_SHARD_CLI=/workspace/scripts/scale-gate/docker-shard.ts");
