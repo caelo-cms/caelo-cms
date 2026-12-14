@@ -14,6 +14,8 @@ A file without a measured time, usually a new one, weighs its size times the mea
 bun scripts/test-timings.ts refresh <run-id> [<run-id>...]   # green CI runs, ideally of main
 ```
 
+On 2026-12-14 the timings were five days old (the 2026-12-09 runs), and the Stage files added since, weighed by their size, had piled up in shard 5: main's last four runs took 12.6 to 17.5 minutes for it against 9.3 to 15.5 for the others, and 7.2 to 14.6 minutes of tests in a run's lightest and heaviest shard. Refreshed from those four runs, the split predicts 11.0 to 11.1 minutes of tests in every shard. The heaviest file (`incremental-stage-plugins.integration.test.ts`, 148 to 215 s) is a third of a shard's share, so it does not need splitting to balance them.
+
 The script reads the `Test shard <i>/<n>` job logs of each run through `gh` (every shard of the run must have passed). Under GitHub Actions, `bun test` opens a log group per file as the file starts and GitHub stamps every log line, so a file's time is the gap to the next file's header or to its tier's closing `Ran N tests` line, including its database reset and hooks. Commit the rewritten file on its own or with the change that made it stale.
 
 ## Running it
