@@ -490,6 +490,8 @@ async function settle(
   pgPostgres: SQL,
   baseUrl: string,
   timeoutMs: number,
+  /** Where a wait that times out leaves its diagnostics (`--settle-diagnostics`). */
+  diagnosticsPath: string | undefined,
 ): Promise<number> {
   const started = Date.now();
   await resetStatements(pgPostgres);
@@ -516,13 +518,22 @@ async function settle(
       lastSample = Date.now();
     }
     if (timedOut) {
+      const diagnostics: SettleDiagnostics = {
+        timeoutMinutes: timeoutMs / 60_000,
+        samples,
+        statements: await topStatements(pgPostgres, 20),
+      };
+      // Written here, from what the wait sampled: an error that reached
+      // the caller could also carry an admin's answer.
+      if (diagnosticsPath) {
+        writeFileSync(diagnosticsPath, `${JSON.stringify(diagnostics, null, 2)}\n`);
+        console.error(
+          `[scenarios] the consumers did not settle; diagnostics in ${diagnosticsPath}`,
+        );
+      }
       throw new SettleTimeout(
         `the plugins' change consumers and draft feeds did not settle within ${timeoutMs / 60_000} min: ${JSON.stringify(state)}`,
-        {
-          timeoutMinutes: timeoutMs / 60_000,
-          samples,
-          statements: await topStatements(pgPostgres, 20),
-        },
+        diagnostics,
       );
     }
     if (Date.now() - lastTick > 60_000) {
@@ -732,7 +743,7 @@ const cell = (v: number | null | undefined, digits = 1) =>
 
 /** A statement for a markdown table cell. */
 const statementCell = (query: string) =>
-  `\`${query.slice(0, 300).replace(/\|/g, "\\|").replace(/`/g, "'")}\``;
+  `\`${query.slice(0, 300).replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/`/g, "'")}\``;
 
 /** One run's phase table: wall, CPU, throttled time and peak memory per phase. */
 export function formatPhaseUse(rows: readonly PhaseUse[]): string[] {
@@ -932,18 +943,7 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
     }
     const tool = await openToolSession(baseUrl, fixture.mcpTokens[0] ?? "", "Stage scenarios");
     const diagnosticsPath = arg(argv, "--settle-diagnostics");
-    let settled: number;
-    try {
-      settled = await settle(pg, pgPostgres, baseUrl, settleTimeoutMs);
-    } catch (e) {
-      if (e instanceof SettleTimeout && diagnosticsPath) {
-        writeFileSync(diagnosticsPath, `${JSON.stringify(e.diagnostics, null, 2)}\n`);
-        console.error(
-          `[scenarios] the consumers did not settle; diagnostics in ${diagnosticsPath}`,
-        );
-      }
-      throw e;
-    }
+    const settled = await settle(pg, pgPostgres, baseUrl, settleTimeoutMs, diagnosticsPath);
     console.log(`[scenarios] change consumers and draft feeds settled in ${settled} s`);
     const out = arg(argv, "--out");
     // `--append`: the runs (and the first settle) an earlier call of the same

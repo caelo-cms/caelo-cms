@@ -191,7 +191,18 @@ describe("the Stage scenarios at the smallest install's caps (#1872, decision 20
           { family: "other", totalMs: 30_000, share: 33.3, calls: 7, rows: 1, statements: 3 },
         ],
         triggerFunctionsMs: 1500,
-        statements: [],
+        statements: [
+          {
+            database: "cms_admin",
+            calls: 1,
+            totalMs: 5,
+            meanMs: 5,
+            readMs: 0,
+            rows: 1,
+            family: "other",
+            query: "SELECT 'a\\' || b",
+          },
+        ],
         functions: [],
       },
       perPage: perPageOf(
@@ -234,6 +245,8 @@ describe("the Stage scenarios at the smallest install's caps (#1872, decision 20
     expect(text).toContain("| header-menu | 50000 | 50000 | 1.00 | 0.80 | 5.60 |");
     expect(text).toContain("| key rows | 60.0 | 66.7 % | 4 | 9 | 2 |");
     expect(text).toContain("Trigger functions 1.5 s, inside the writes that fired them");
+    // A backslash is escaped before the pipes, so it cannot unescape one.
+    expect(text).toContain("| other | cms_admin | `SELECT 'a\\\\' \\|\\| b` |");
   });
 
   it("sizes a module stylesheet as asked", () => {
