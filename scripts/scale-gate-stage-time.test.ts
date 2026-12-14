@@ -219,6 +219,7 @@ describe("the Stage scenarios at the smallest install's caps (#1872, decision 20
         indexMs: 120_000,
         indexFailed: 0,
         ticks: 1,
+        tickErrors: [],
         admin: null,
         postgres: null,
         database: null,

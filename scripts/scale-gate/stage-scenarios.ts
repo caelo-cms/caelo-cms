@@ -177,6 +177,8 @@ export interface AuditTiming {
   /** The index releases that failed (none on a run that built its index). */
   readonly indexFailed: number;
   readonly ticks: number;
+  /** Ticks the admin did not answer, each with when it was sent and how long it waited. */
+  readonly tickErrors: readonly string[];
   /** Over the whole wait, the audit and the index together. */
   readonly admin: WindowUse | null;
   readonly postgres: WindowUse | null;
@@ -565,6 +567,7 @@ async function awaitAudit(
   await resetStatements(pgPostgres);
   const functionsBefore = await functionCounters(pg);
   let ticks = 0;
+  const tickErrors: string[] = [];
   let lastTick = Date.now();
   type Row = {
     status: string | null;
@@ -597,7 +600,20 @@ async function awaitAudit(
     const auditDone = !row?.status || FINAL_AUDIT.has(row.status);
     if ((auditDone && (row?.pending ?? 0) === 0) || Date.now() - stageEnded > timeoutMs) break;
     if (Date.now() - lastTick > 60_000) {
-      await tick(baseUrl);
+      // A tick the admin did not answer (at 50,000 pages the audit's
+      // findings checks hold its one core for minutes) is recorded; the
+      // wait goes on and says how the audit ended.
+      const sent = Date.now();
+      try {
+        await tick(baseUrl);
+      } catch (e) {
+        tickErrors.push(
+          `after ${Math.round((Date.now() - sent) / 1000)} s, ${Math.round((sent - stageEnded) / 1000)} s after the Stage: ${(e as Error).message}`.slice(
+            0,
+            300,
+          ),
+        );
+      }
       ticks += 1;
       lastTick = Date.now();
     }
@@ -618,6 +634,7 @@ async function awaitAudit(
     indexMs: row.releases === 0 ? null : row.pending > 0 ? null : ms(row.index_ms),
     indexFailed: row.failed,
     ticks,
+    tickErrors,
     admin: adminUse,
     postgres: postgresUse,
     database,
@@ -824,7 +841,7 @@ export function formatScenarios(result: ScenarioResult): string {
   for (const r of result.runs) {
     const a = r.audit;
     lines.push(
-      `| ${r.scenario} | ${planOf(r.buildPlan)} | ${seconds(r.wallMs)} s | ${(r.wallMs / r.pageCount).toFixed(2)} | ${r.admin?.peakMemoryMb ?? "–"} / ${r.adminPeakRssMb ?? "–"} / ${r.generatorPeakRssMb ?? "–"} | ${r.admin?.cpuSeconds ?? "–"} | ${r.postgres ? `${r.postgres.cpuSeconds} (${r.postgres.throttledSeconds})` : "–"} | ${a ? `${a.waitMs === null ? "–" : seconds(a.waitMs)} + ${a.runMs === null ? "–" : seconds(a.runMs)} s, ${a.status}${a.errorCode ? ` (${a.errorCode})` : ""}` : "none"} | ${a?.indexMs != null ? `${seconds(a.indexMs)} s` : "–"}${a?.indexFailed ? ` (${a.indexFailed} failed)` : ""} |`,
+      `| ${r.scenario} | ${planOf(r.buildPlan)} | ${seconds(r.wallMs)} s | ${(r.wallMs / r.pageCount).toFixed(2)} | ${r.admin?.peakMemoryMb ?? "–"} / ${r.adminPeakRssMb ?? "–"} / ${r.generatorPeakRssMb ?? "–"} | ${r.admin?.cpuSeconds ?? "–"} | ${r.postgres ? `${r.postgres.cpuSeconds} (${r.postgres.throttledSeconds})` : "–"} | ${a ? `${a.waitMs === null ? "–" : seconds(a.waitMs)} + ${a.runMs === null ? "–" : seconds(a.runMs)} s, ${a.status}${a.errorCode ? ` (${a.errorCode})` : ""}${a.tickErrors?.length ? `, ${a.tickErrors.length} tick(s) unanswered` : ""}` : "none"} | ${a?.indexMs != null ? `${seconds(a.indexMs)} s` : "–"}${a?.indexFailed ? ` (${a.indexFailed} failed)` : ""} |`,
     );
   }
   lines.push(
@@ -1025,6 +1042,54 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
       console.log(
         `[scenarios] ${scenario}: ${stage.pageCount} pages in ${stage.wallMs} ms, plan ${JSON.stringify(stage.buildPlan).slice(0, 200)}`,
       );
+      // The Stage is on file before its audit is waited for: a harness that
+      // dies in that wait keeps it.
+      const ended = timeline.snapshot();
+      const stageRun = (audit: AuditTiming | null, samples: TimelineSamples): ScenarioRun => {
+        const admin = useBetween(samples.admin, stage.stagedAt, stage.doneAt);
+        const postgres = useBetween(samples.postgres, stage.stagedAt, stage.doneAt);
+        return {
+          scenario,
+          runId: stage.runId,
+          wallMs: stage.wallMs,
+          answerLagMs: stage.answeredAt - stage.doneAt,
+          pageCount: stage.pageCount,
+          buildPlan: stage.buildPlan,
+          breakdown: breakdownOf(stage.phases),
+          phases: stage.phases,
+          adminPeakRssMb: Math.max(0, ...ownPhases.map((p) => p.peakRssMb ?? 0)) || null,
+          generatorPeakRssMb: generator?.peakRssMb ?? null,
+          admin,
+          postgres,
+          phaseUse:
+            sources.admin || sources.postgres
+              ? accountPhases({
+                  phases: stage.phases,
+                  stagedAt: stage.stagedAt,
+                  runStartedAt: stage.runStartedAt,
+                  runEndedAt: stage.runEndedAt,
+                  doneAt: stage.doneAt,
+                  timeline: samples,
+                })
+              : [],
+          database,
+          perPage: perPageOf(stage.pageCount, stage.buildPlan, admin, postgres),
+          audit,
+          anchors: {
+            stagedAt: stage.stagedAt,
+            runStartedAt: stage.runStartedAt,
+            runEndedAt: stage.runEndedAt,
+            doneAt: stage.doneAt,
+          },
+          timeline: samples,
+        };
+      };
+      if (out) {
+        writeFileSync(
+          out,
+          `${JSON.stringify(await result([...runs, stageRun(null, ended)]), null, 2)}\n`,
+        );
+      }
       const audit = await awaitAudit(
         { pg, pgPostgres, triggers },
         baseUrl,
@@ -1037,43 +1102,7 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
       );
       const samples = await timeline.stop();
       timelineErrors.push(...samples.errors);
-      const admin = useBetween(samples.admin, stage.stagedAt, stage.doneAt);
-      const postgres = useBetween(samples.postgres, stage.stagedAt, stage.doneAt);
-      runs.push({
-        scenario,
-        runId: stage.runId,
-        wallMs: stage.wallMs,
-        answerLagMs: stage.answeredAt - stage.doneAt,
-        pageCount: stage.pageCount,
-        buildPlan: stage.buildPlan,
-        breakdown: breakdownOf(stage.phases),
-        phases: stage.phases,
-        adminPeakRssMb: Math.max(0, ...ownPhases.map((p) => p.peakRssMb ?? 0)) || null,
-        generatorPeakRssMb: generator?.peakRssMb ?? null,
-        admin,
-        postgres,
-        phaseUse:
-          sources.admin || sources.postgres
-            ? accountPhases({
-                phases: stage.phases,
-                stagedAt: stage.stagedAt,
-                runStartedAt: stage.runStartedAt,
-                runEndedAt: stage.runEndedAt,
-                doneAt: stage.doneAt,
-                timeline: samples,
-              })
-            : [],
-        database,
-        perPage: perPageOf(stage.pageCount, stage.buildPlan, admin, postgres),
-        audit,
-        anchors: {
-          stagedAt: stage.stagedAt,
-          runStartedAt: stage.runStartedAt,
-          runEndedAt: stage.runEndedAt,
-          doneAt: stage.doneAt,
-        },
-        timeline: samples,
-      });
+      runs.push(stageRun(audit, samples));
       // After every Stage: a job cut off by its time limit keeps what it measured.
       if (out) writeFileSync(out, `${JSON.stringify(await result(runs), null, 2)}\n`);
     }
