@@ -33,6 +33,9 @@
  * database.
  */
 
+import { realpathSync } from "node:fs";
+import { dirname } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { CAELO_VERSION, humaniseLinkRefs, type LinkHumaniseLookup } from "@caelo-cms/shared";
 import type {
   BatchConsumer,
@@ -45,6 +48,7 @@ import { CORE_FACT_CHECK_IDS, CORE_FACTS_SHARED, coreFactSteps } from "../checks
 import { sourceDigestOf } from "../checks/page-facts-code.js";
 import { splitFacts } from "../checks/page-facts-parts.js";
 import { AUDIT_FACTS_EPOCH, type StepFailure, takeFacts } from "../checks/page-facts-pipeline.js";
+import { STRUCTURE_CHECK_ID, type StructurePageFacts } from "../checks/structure.js";
 import {
   entryKeysOfListType,
   type FactsStructure,
@@ -72,6 +76,37 @@ export function stageFactsStamp(): FactsStamp {
 /** `CAELO_VERSION` off a release tag: the version then says nothing about the code. */
 const UNRELEASED = "0.0.0";
 
+/** Where this module's source lies inside its package. */
+const SOURCE_IN_PACKAGE = "quality/stage-facts/consumer.ts";
+
+/**
+ * This module's source file, as a process finds it that loaded this code
+ * from `from`: the source itself, or a bundle of it (the admin's built
+ * server). A shard runs the source, so the digest both compare is the
+ * source's. The package resolves to its sources (`src/index.ts`) in every
+ * image and checkout; its real path, so the walk reads the files where a
+ * shard reads them.
+ */
+export function stageFactsSourceUrl(from: string = import.meta.url): string {
+  if (from.endsWith(`/${SOURCE_IN_PACKAGE}`)) return from;
+  const entry = realpathSync(
+    Bun.resolveSync("@caelo-cms/admin-core", dirname(fileURLToPath(from))),
+  );
+  return new URL(SOURCE_IN_PACKAGE, pathToFileURL(entry)).href;
+}
+
+/**
+ * The consumer's version as a process computes it that loaded this code
+ * from `from` (see {@link stageFactsVersion}). Exported for the image
+ * smoke, which holds the bundle's to the source's.
+ */
+export function stageFactsVersionFrom(from: string): string {
+  const stamp = `${AUDIT_FACTS_EPOCH}/${CAELO_VERSION}`;
+  return CAELO_VERSION === UNRELEASED
+    ? `${stamp}/${sourceDigestOf([stageFactsSourceUrl(from)]).slice(0, 24)}`
+    : stamp;
+}
+
 let version: string | null = null;
 
 /**
@@ -88,27 +123,8 @@ let version: string | null = null;
  * take that digest from the same source files.
  */
 export function stageFactsVersion(): string {
-  if (version !== null) return version;
-  const stamp = `${AUDIT_FACTS_EPOCH}/${CAELO_VERSION}`;
-  version =
-    CAELO_VERSION === UNRELEASED
-      ? `${stamp}/${sourceDigestOf([stageFactsSourceUrl()]).slice(0, 24)}`
-      : stamp;
+  version ??= stageFactsVersionFrom(import.meta.url);
   return version;
-}
-
-/** Where this module's source lies inside its package. */
-const SOURCE_IN_PACKAGE = "quality/stage-facts/consumer.ts";
-
-/**
- * This module's source file, also when the process runs the admin's
- * bundle: a shard runs the source, so the digest both compare is the
- * source's. The package resolves to its sources (`src/index.ts`) in every
- * image and checkout.
- */
-function stageFactsSourceUrl(): string {
-  if (import.meta.url.endsWith(`/${SOURCE_IN_PACKAGE}`)) return import.meta.url;
-  return new URL(SOURCE_IN_PACKAGE, import.meta.resolve("@caelo-cms/admin-core")).href;
 }
 
 /** What the steps of one run read of the bundle, prepared once per run. */
@@ -211,6 +227,7 @@ export function chunkFactsOf(
     parts: {},
     pages: {},
   };
+  const scripts: Record<string, string> = {};
   for (const page of batch) {
     const file = page.files[0];
     if (file === undefined) {
@@ -234,6 +251,13 @@ export function chunkFactsOf(
     const taken = takeFacts(staged, steps, failures);
     const split = splitFacts(taken.facts, CORE_FACTS_SHARED);
     for (const part of split.parts) body.parts[part.digest] ??= [...part.items];
+    // The module script the page names is a file of this batch: its text
+    // goes with the facts, so the audit reads no script from staging.
+    const script = scriptFileOf(taken.facts);
+    if (script !== null && !(script in scripts)) {
+      const text = ctx.sharedFile(script.replace(/^\/+/, ""));
+      if (text !== undefined) scripts[script] = text;
+    }
     body.pages[page.pageId] = {
       path: page.path,
       urlPath: urlPathOf(staged.url),
@@ -252,8 +276,15 @@ export function chunkFactsOf(
   }
   return encodeChunkFacts(
     { v: CHUNK_FACTS_FORMAT, taken: stageFactsStamp(), pages: batch.map((p) => p.pageId) },
-    body,
+    Object.keys(scripts).length > 0 ? { ...body, scripts } : body,
   );
+}
+
+/** The module script file a page's structure facts name (`js.bundle.file`), or null. */
+function scriptFileOf(facts: Readonly<Record<string, unknown>>): string | null {
+  const structure = facts[STRUCTURE_CHECK_ID] as Partial<StructurePageFacts> | undefined;
+  const bundle = structure?.js?.bundle;
+  return bundle && "file" in bundle ? bundle.file : null;
 }
 
 /**

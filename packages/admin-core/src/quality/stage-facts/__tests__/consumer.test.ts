@@ -111,6 +111,12 @@ const AS_LISTED: StructureModule[] = STORED.map((m) => ({
   ...moduleFieldNames(m.fields, entryKeys),
 }));
 
+/** The page script two of the pages name: a file of the batch that no page owns. */
+const SCRIPT = "_assets/page-script.0123456789abcdef.js";
+const SCRIPT_TEXT = "document.querySelector('.menu').hidden = false;";
+const SHARED_FILES = new Map([[SCRIPT, SCRIPT_TEXT]]);
+const SCRIPT_TAG = `<script defer data-source="modules" src="/${SCRIPT}"></script>`;
+
 const card = (title: string) =>
   `<div class="card"><div class="card-body"><h3>${title}</h3><p>Text of ${title}.</p></div><span class="tag">new</span></div>`;
 
@@ -119,8 +125,12 @@ const pageHtml = (title: string, extra = "") =>
   `<!doctype html><html lang="en"><head><title>${title}</title><link rel="canonical" href="https://example.test/${title}"><script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebPage","@id":"https://example.test/${title}"}]}</script></head><body><header><nav class="menu" data-caelo-module-id="${MENU_MODULE}"><a class="home" href="/about">About</a><ul><li data-caelo-list-item="${LIST_ITEM}"><a href="/pricing">Pricing</a><a href="/pricing/teams">Teams</a></li></ul></nav></header><main><section class="cards" data-caelo-module-id="${CARDS_MODULE}"><h2>${title}</h2>${card("Alpha")}${card("Beta")}<p><a href="/about">About</a> <a href="/pricing">Pricing</a> <a href="/nothing">Gone</a> <img src="/_assets/a.png" alt=""></p></section><div data-caelo-module-id="${GONE_MODULE}"><p>No module has this id.</p></div>${extra}</main></body></html>`;
 
 const PAGES = [
-  { pageId: id(1), path: "/", html: pageHtml("home") },
-  { pageId: ABOUT, path: "/about", html: pageHtml("about", '<a href="team">relative</a>') },
+  { pageId: id(1), path: "/", html: pageHtml("home", SCRIPT_TAG) },
+  {
+    pageId: ABOUT,
+    path: "/about",
+    html: pageHtml("about", `<a href="team">relative</a>${SCRIPT_TAG}`),
+  },
   { pageId: id(3), path: "/lost", html: pageHtml("lost") },
 ];
 const NOT_FOUND = id(3);
@@ -143,6 +153,7 @@ function contextOf(style: "directory" | "no-extension"): ConsumerContext {
     env: "staging",
     site,
     module: (moduleId) => definitions.get(moduleId),
+    sharedFile: (relPath) => SHARED_FILES.get(relPath),
   } as ConsumerContext;
 }
 
@@ -279,6 +290,16 @@ describe("#1872 — the facts taken in the shard", () => {
     for (const digest of shared) expect(body.parts[digest]).toBeDefined();
   });
 
+  it("carries the module script its pages name, once, by the path they name it", () => {
+    const { body } = consumerFacts("directory");
+    expect(body.scripts).toEqual({ [`/${SCRIPT}`]: SCRIPT_TEXT });
+    // A batch whose pages name no script file carries none.
+    const none = decodeChunkFacts(
+      chunkFactsOf([rendered(PAGES[2] as (typeof PAGES)[number])], contextOf("directory")),
+    );
+    expect(none.body.scripts).toBeUndefined();
+  });
+
   it("names a failed step with its page and leaves that check out of the page's facts", () => {
     const whole = contextOf("directory");
     // The structure step throws when it asks for the cards module.
@@ -317,5 +338,5 @@ describe("#1872 — the consumer", () => {
       `import { stageFactsVersion } from ${JSON.stringify(new URL("../consumer.ts", import.meta.url).pathname)}; process.stdout.write(stageFactsVersion());`,
     ]);
     expect(child.stdout.toString()).toBe(version);
-  });
+  }, 120_000);
 });

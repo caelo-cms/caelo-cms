@@ -35,7 +35,12 @@ const chunkOf = (pages: readonly number[], bytes: Uint8Array | null): ConsumerCh
   runId: id(900),
   gen: 1,
   chunk: 4,
-  pages: pages.map((n) => ({ pageId: id(n), path: `/p${n}`, outputHash: `h${n}`, value: undefined })),
+  pages: pages.map((n) => ({
+    pageId: id(n),
+    path: `/p${n}`,
+    outputHash: `h${n}`,
+    value: undefined,
+  })),
   attachment: bytes,
 });
 

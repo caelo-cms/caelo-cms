@@ -154,6 +154,9 @@ export async function collectStoredFacts(
 
   // Every part the audit holds, once: each page carrying it points at its items.
   const parts = new Map<string, readonly unknown[]>();
+  // The module scripts the pages name, by path: named by their content, so
+  // one path is one text in whichever chunk's object it lies.
+  const files = new Map<string, string>();
   const facts = new Map<string, Readonly<Record<string, unknown>>>();
   const failures = new Map<string, StepFailure>();
   const gone: StoredFactsPage[] = [];
@@ -187,6 +190,9 @@ export async function collectStoredFacts(
     }
     for (const [digest, items] of Object.entries(body.parts)) {
       if (!parts.has(digest)) parts.set(digest, items);
+    }
+    for (const [path, text] of Object.entries(body.scripts ?? {})) {
+      if (!files.has(path)) files.set(path, text);
     }
     for (const page of group.pages) {
       const kept = body.pages[page.pageId];
@@ -308,5 +314,6 @@ export async function collectStoredFacts(
     htmlBytes: 0,
     keptBytes,
     parts: parts.size,
+    files,
   };
 }

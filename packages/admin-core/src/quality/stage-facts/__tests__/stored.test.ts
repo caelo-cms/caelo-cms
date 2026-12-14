@@ -41,7 +41,13 @@ const CHECKS: QualityCheck[] = [
     facts: { prepare: async () => step, shared: ["links"] },
     run: () => [],
   },
-  { id: "plain", title: "Plain", scope: "site", facts: { prepare: async () => step }, run: () => [] },
+  {
+    id: "plain",
+    title: "Plain",
+    scope: "site",
+    facts: { prepare: async () => step },
+    run: () => [],
+  },
   { id: "none", title: "None", scope: "site", run: () => [] },
 ];
 const SHARED = new Map([["links", ["links"]]]);
@@ -52,7 +58,10 @@ const chrome = [
 ];
 
 /** One page's facts as the consumer writes them. */
-function entry(n: number, opts: { path?: string; hash?: string; failed?: Record<string, string> } = {}) {
+function entry(
+  n: number,
+  opts: { path?: string; hash?: string; failed?: Record<string, string> } = {},
+) {
   const path = opts.path ?? `/p${n}`;
   const facts = {
     links: { links: [...chrome, { raw: `/own-${n}`, moduleId: id(60 + n) }] },
@@ -160,7 +169,7 @@ describe("#1872 — every page's facts from the objects its Stage kept", () => {
       [pageOf(1, { runId: RUN_A, chunk: 0 }), pageOf(2, { runId: RUN_A, chunk: 1 })],
       source,
     );
-    const links = got.pages.map((p) => (p.facts?.links as { links: unknown[] }).links);
+    const links = got.pages.map((p) => (p.facts as { links: { links: unknown[] } }).links.links);
     // The two pages' chrome items are the same objects.
     expect(links[0]?.[0]).toBe(links[1]?.[0]);
     // The chrome's part and each page's own.

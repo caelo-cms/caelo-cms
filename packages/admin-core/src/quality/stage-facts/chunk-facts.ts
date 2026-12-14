@@ -22,7 +22,9 @@
  * as shared cut into runs of one module, and each run once per object
  * under the digest of its JSON. The chrome's facts are in a chunk's object
  * once, not once per page, and every object is whole by itself: a page's
- * facts never need another chunk's object.
+ * facts never need another chunk's object. The same holds for the module
+ * script a page names: its text is in the object of every chunk whose
+ * pages name it, once.
  */
 
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -87,14 +89,19 @@ const pageSchema = z
     failed: z.record(z.string().min(1).max(100), z.string().max(4000)).optional(),
   })
   .strict();
-/** One page's facts in a chunk's object. */
-export type ChunkFactsPage = z.infer<typeof pageSchema>;
 
 const bodySchema = z
   .object({
     /** Part digest → its items (page-facts-parts.ts). */
     parts: z.record(z.string().regex(/^[A-Za-z0-9_-]{22}$/), z.array(z.unknown())),
     pages: z.record(uuid, pageSchema),
+    /**
+     * The module script files the chunk's pages name (their facts'
+     * `js.bundle.file`), by that path, with their text: files of the build
+     * named by their content, which the `structure` check reads. Carried
+     * here, the audit reads none of them from staging.
+     */
+    scripts: z.record(z.string().min(1).max(2048), z.string()).optional(),
   })
   .strict();
 /** The gzipped part of a chunk's facts object. */
@@ -166,7 +173,10 @@ export function decodeChunkFacts(bytes: Uint8Array): {
     throw new Error(`the body of a chunk's facts is not valid: ${parsed.error.message}`);
   }
   const held = Object.keys(parsed.data.pages);
-  if (held.length !== header.pages.length || header.pages.some((id) => !(id in parsed.data.pages))) {
+  if (
+    held.length !== header.pages.length ||
+    header.pages.some((id) => !(id in parsed.data.pages))
+  ) {
     throw new Error("a chunk's facts do not hold the pages their header names");
   }
   return { header, body: parsed.data };

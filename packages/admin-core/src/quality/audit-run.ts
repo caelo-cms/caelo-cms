@@ -38,6 +38,7 @@ import type { BrowserOrigin } from "./lighthouse-protocol.js";
 import type { AuditedPage, AuditJobResult } from "./lighthouse-runner.js";
 import { createLoopbackTls } from "./loopback-tls.js";
 import { renderedTextFindings } from "./rendered-text.js";
+import type { FactsPack, StoredFactsSource } from "./stage-facts/stored.js";
 import type { StagedBuildSource } from "./staged-build-source.js";
 import {
   localBuildSource,
@@ -46,7 +47,6 @@ import {
   serveStagedBuild,
   stagingSlotSource,
 } from "./staged-origin.js";
-import type { FactsPack, StoredFactsSource } from "./stage-facts/stored.js";
 import { stagedUrlOfPage } from "./staged-url.js";
 
 export { stagedPageUrl, stagedUrlOfPage } from "./staged-url.js";

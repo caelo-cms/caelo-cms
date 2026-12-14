@@ -34,6 +34,8 @@ import {
   REPORTING_JOB_CTX,
   type ReportingJobKindDef,
 } from "../reporting-jobs/kind.js";
+import { pipelineKeptStore } from "../stage/pipeline/stage-build.js";
+import { pipelineKeys } from "../stage/pipeline/store.js";
 import {
   type AuditSourceRequest,
   type AuditStart,
@@ -58,8 +60,6 @@ import {
 import { moduleContractAnswer } from "./checks/plugin-module-contract-source.js";
 import { MAX_FINDINGS_PER_CALL } from "./checks/runner.js";
 import { structureSourcesFromOps } from "./checks/structure-sources.js";
-import { pipelineKeptStore } from "../stage/pipeline/stage-build.js";
-import { pipelineKeys } from "../stage/pipeline/store.js";
 import { holdForFeed } from "./feed-hold.js";
 import { pluginCallKeyOf, pluginCallOnce, recordedPluginCall } from "./plugin-call-ledger.js";
 import { STAGE_FACTS_CONSUMER } from "./stage-facts/chunk-facts.js";

@@ -253,7 +253,9 @@ export const auditStoredFactsSchema = z
   .object({
     packs: z
       .array(
-        z.object({ runId: z.string().uuid(), chunk: z.number().int().min(0).max(1_000_000) }).strict(),
+        z
+          .object({ runId: z.string().uuid(), chunk: z.number().int().min(0).max(1_000_000) })
+          .strict(),
       )
       .min(1)
       .max(STORED_FACTS_MAX_PACKS),

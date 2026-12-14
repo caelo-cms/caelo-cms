@@ -165,6 +165,12 @@ export interface CollectedPages {
   readonly parts: number;
   /** Most pages' HTML held at once (tests: never more than the readers). */
   readonly peakHeld: number;
+  /**
+   * Epic #1872 — files of the build whose text came with the pages' facts
+   * (the module scripts a pipeline Stage's pages name), by path: a check
+   * that asks the staged build for one is answered from here.
+   */
+  readonly files?: ReadonlyMap<string, string>;
 }
 
 /** The file hash the generator records of `html` written as UTF-8 ({@link fileHash}). */

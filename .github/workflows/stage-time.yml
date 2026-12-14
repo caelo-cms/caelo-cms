@@ -59,9 +59,13 @@ on:
         type: boolean
         default: false
       shards:
-        description: "With pipeline: how many shards render (1 to 5)."
+        description: "With pipeline or pipeline_after: how many shards render (1 to 5)."
         type: string
         default: "3"
+      pipeline_after:
+        description: "With the scenarios, plugins none and without pipeline: after the Stages on the generator, the same Stages again on the Stage pipeline in the same job (runners differ by about a quarter; this compares both on one machine)."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -114,6 +118,8 @@ jobs:
       # Epic #1872 — "1": the Stages build on the pipeline; its shards.
       STAGE_PIPELINE: ${{ inputs.pipeline && '1' || '' }}
       STAGE_SHARDS: ${{ inputs.shards || '3' }}
+      # "1": after the generator's Stages, the same ones on the pipeline.
+      STAGE_PIPELINE_AFTER: ${{ inputs.pipeline_after && '1' || '' }}
       ORIGIN: http://localhost:4391
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -136,6 +142,11 @@ jobs:
           esac
           if [ "$STAGE_SCENARIOS" != "1" ] && [ "$STAGE_PLUGINS" != "all" ]; then
             echo "the nightly run (3620 pages, no caps) runs with every plugin; plugins needs smallest_install or another page count"; exit 1
+          fi
+          if [ "$STAGE_PIPELINE_AFTER" = "1" ]; then
+            if [ "$STAGE_SCENARIOS" != "1" ] || [ "$STAGE_PLUGINS" != "none" ] || [ "$STAGE_PIPELINE" = "1" ]; then
+              echo "pipeline_after compares the generator with the pipeline: it needs the scenarios, plugins none, and pipeline off"; exit 1
+            fi
           fi
 
       # 50,000 pages of about 66 KB are some 3 GB a build and the self-hosted
@@ -353,6 +364,42 @@ jobs:
           df -h /
           exit "$status"
 
+      # Epic #1872 — the generator and the pipeline on one machine. Two
+      # jobs differ by about a quarter between runners, so a comparison of
+      # the two builds, or of the audits behind them, needs both in one job:
+      # the admin starts again with the pipeline switched on and stages the
+      # same sequence once more (its first Stage builds every page: the
+      # pipeline has no record yet). The changes go on counting in the same
+      # result file, so each differs from every earlier one; the summary
+      # holds the generator's Stages first, then the pipeline's.
+      - name: The same Stages again on the Stage pipeline
+        if: env.STAGE_SCENARIOS == '1' && env.STAGE_PIPELINE_AFTER == '1'
+        run: |
+          set -o pipefail
+          case "$STAGE_SHARDS" in [1-5]) ;; *) echo "::error::shards must be 1 to 5"; exit 1 ;; esac
+          docker rm -f stage-time-admin >/dev/null 2>&1 || true
+          limits=""
+          if [ "$SMALLEST_INSTALL" = "1" ]; then limits="--cpus=1 --memory=2g --memory-swap=2g"; fi
+          export CAELO_STAGE_PIPELINE=1 CAELO_PIPELINE_SHARDS="$STAGE_SHARDS"
+          export CAELO_SHARD_CLI=/workspace/scripts/scale-gate/docker-shard.ts
+          export CAELO_BENCH_HOST_WORKSPACE="$PWD"
+          limits="$limits -e CAELO_STAGE_PIPELINE -e CAELO_PIPELINE_SHARDS -e CAELO_SHARD_CLI -e CAELO_BENCH_HOST_WORKSPACE -v /var/run/docker.sock:/var/run/docker.sock"
+          # shellcheck disable=SC2086 # the limits are separate options
+          scripts/scale-gate/stage-time-admin.sh stage-time-admin $limits
+          status=0
+          bun scripts/scale-gate/stage-time.ts --scenarios --append \
+            --sequence "cold,$STAGE_SEQUENCE" \
+            --fixture stage-time/fixture.json --base-url "$ORIGIN" --out stage-time/scenarios.json \
+            --pg-container stage-time-pg --admin-container stage-time-admin \
+            --audit-timeout-minutes 30 2>&1 | tee stage-time/verdict-pipeline.txt || status=$?
+          {
+            echo "### The same Stages on the Stage pipeline ($STAGE_SHARDS shards; the generator's Stages come first in each table)"
+            sed -n '/^[0-9]* pages, /,$p' stage-time/verdict-pipeline.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker stop -t 120 stage-time-admin || true
+          df -h /
+          exit "$status"
+
       - name: Stage four times and hold the time per page
         if: env.STAGE_SCENARIOS != '1'
         run: |
@@ -396,6 +443,7 @@ jobs:
             stage-time/settle-diagnostics.json
             stage-time/profiles
             stage-time/verdict.txt
+            stage-time/verdict-pipeline.txt
             stage-time/admin.log
           if-no-files-found: warn
           retention-days: 14

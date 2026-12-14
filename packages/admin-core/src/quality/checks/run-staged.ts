@@ -8,13 +8,17 @@
  * worker calls it with the staged origin it resolved for Lighthouse.
  */
 
+import {
+  collectStoredFacts,
+  type FactsPack,
+  type StoredFactsSource,
+} from "../stage-facts/stored.js";
 import type { StagedBuild } from "./check.js";
 import type { ChecksOutcome } from "./outcome.js";
 import { collectPageFacts, type FactsStore, type PageToCheck } from "./page-facts-pipeline.js";
 import type { RegisteredCheck } from "./registry.js";
 import { type CheckDeadline, runFindingChecks } from "./runner.js";
 import { stagedBuildAt } from "./staged-build.js";
-import { collectStoredFacts, type FactsPack, type StoredFactsSource } from "../stage-facts/stored.js";
 
 type FindingsEntry = Extract<RegisteredCheck, { kind: "findings" }>;
 
@@ -66,6 +70,19 @@ export interface StagedCheckStats {
     readonly texts: number;
     readonly textMs: number;
   };
+}
+
+/**
+ * `build` answering the text of `files` from memory: the files whose text
+ * came with the pages' facts are files of the build named by their
+ * content, so the text is what the build serves at that path.
+ */
+function withFiles(
+  build: StagedBuild,
+  files: ReadonlyMap<string, string> | undefined,
+): StagedBuild {
+  if (files === undefined || files.size === 0) return build;
+  return { ...build, text: async (path) => files.get(path) ?? build.text(path) };
 }
 
 /** `build` with its questions counted and timed. */
@@ -149,11 +166,13 @@ export async function runChecksOnStagedBuild(
   // anywhere (none of its acceptances move, record-checks.ts).
   const factsMs = performance.now() - factsAt;
   const broken = new Set(collected.checkErrors.map((e) => e.checkId));
+  // Counted: the questions that reach the staged build, not the ones the
+  // facts answered.
   const staged = counted(stagedBuildAt(input.origin, fetcher));
   const result = await runFindingChecks(
     checks.filter((c) => !broken.has(c.id)),
     collected.pages,
-    staged.build,
+    withFiles(staged.build, collected.files),
     input.deadline,
   );
   return {

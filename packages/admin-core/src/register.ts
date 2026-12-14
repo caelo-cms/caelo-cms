@@ -572,7 +572,6 @@ import {
   rebuildPageFactsOp,
   writePageFactsOp,
 } from "./ops/quality/page-facts.js";
-import { storedFactsTargetOp } from "./ops/quality/stored-facts.js";
 import {
   beginExecuteQualityProposalOp,
   endExecuteQualityProposalOp,
@@ -591,6 +590,7 @@ import {
 import { getAuditOp, listAcceptancesOp, listAuditsOp } from "./ops/quality/read.js";
 import { recordAuditResultOp } from "./ops/quality/record-result.js";
 import { auditReferenceCheckOp } from "./ops/quality/reference-check.js";
+import { storedFactsTargetOp } from "./ops/quality/stored-facts.js";
 import { redirectSyncStatusOp, syncRedirectsProviderOp } from "./ops/redirect_sync.js";
 import {
   createRedirectOp,
