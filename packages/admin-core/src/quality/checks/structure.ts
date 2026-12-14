@@ -75,13 +75,20 @@ import {
   stripMustache,
   truncateKeepingIds,
 } from "@caelo-cms/shared";
-import { type AuditPage, factsOf, type SiteCheck, type StagedPage } from "./check.js";
+import {
+  type AuditPage,
+  factsOf,
+  type PreparedFacts,
+  type SiteCheck,
+  type StagedPage,
+} from "./check.js";
 import type { Finding } from "./findings.js";
 import { siteHostsOf } from "./links-analysis.js";
 import { MAX_FINDINGS_PER_CALL } from "./runner.js";
 import {
   type AnalysisPageFacts,
   analysisPageFacts,
+  type FactsStructure,
   foldStructure,
   type LinkGroup,
   type PatternOccurrence,
@@ -159,7 +166,7 @@ export interface StructurePageFacts extends AnalysisPageFacts {
 /** The structure facts of one page (see {@link StructurePageFacts}). */
 export function structurePageFacts(
   page: StagedPage,
-  prepared: PreparedStructure,
+  prepared: FactsStructure,
   note: (moduleId: string) => void,
 ): StructurePageFacts {
   const analysis = analysisPageFacts(page, parseMarkup(page.html), prepared, note);
@@ -169,6 +176,28 @@ export function structurePageFacts(
     weight: [...weight.parts].map(([part, w]) => [part, w.elements, w.svg] as const),
     renderedClasses: [...classes],
     js: moduleJsPageFacts(page.html),
+  };
+}
+
+/** The array fields of the structure facts kept as parts (`PageFactsExtractor.shared`). */
+export const STRUCTURE_FACTS_SHARED: readonly string[] = ["roots", "listing"];
+
+/**
+ * The check's facts step over the templates `structure` answers. One step
+ * for the audit that reads pages (every module's template parsed once,
+ * `prepareStructure`) and for the Stage pipeline's shard (a module parsed
+ * when a page first renders it), so both take the same facts.
+ *
+ * @param digestOf - the digest of what a page's facts read of a module
+ *   (`moduleDigest`); a module no longer there reads as "".
+ */
+export function structureFactsStep(
+  structure: FactsStructure,
+  digestOf: (moduleId: string) => string,
+): PreparedFacts {
+  return {
+    extract: (page, note) => structurePageFacts(page, structure, (id) => note(`module:${id}`)),
+    digest: (dep) => digestOf(dep.slice("module:".length)),
   };
 }
 
@@ -190,13 +219,10 @@ export function createStructureCheck(sources: StructureSources): SiteCheck {
     facts: {
       async prepare() {
         const prepared = prepareStructure(await sources.modules());
-        return {
-          extract: (page, note) => structurePageFacts(page, prepared, (id) => note(`module:${id}`)),
-          // A module no longer there reads as none: its template is unknown.
-          digest: (dep) => prepared.digests.get(dep.slice("module:".length)) ?? "",
-        };
+        // A module no longer there reads as none: its template is unknown.
+        return structureFactsStep(prepared, (id) => prepared.digests.get(id) ?? "");
       },
-      shared: ["roots", "listing"],
+      shared: STRUCTURE_FACTS_SHARED,
     },
     async run({ pages, build }) {
       const [modules, layouts, pageIndex] = await Promise.all([

@@ -45,6 +45,7 @@ import { truncateKeepingIds } from "@caelo-cms/shared";
 import {
   type AuditPage,
   factsOf,
+  type PreparedFacts,
   type SiteCheck,
   type StagedBuild,
   type StagedPage,
@@ -189,6 +190,17 @@ export function linkFacts(page: StagedPage): LinkFacts {
   return { links, baseHref: extracted.baseHref, truncated: extracted.truncated };
 }
 
+/** The array fields of the link facts kept as parts (`PageFactsExtractor.shared`). */
+export const LINKS_FACTS_SHARED: readonly string[] = ["links"];
+
+/**
+ * The check's facts step: the same for the audit that reads pages and for
+ * the Stage pipeline's shard. It notes no dependency.
+ */
+export function linksFactsStep(): PreparedFacts {
+  return { extract: (page) => linkFacts(page), digest: () => "" };
+}
+
 interface Occurrence {
   readonly page: AuditPage;
   /** How often the page carries this very link. */
@@ -211,8 +223,8 @@ export function createLinksCheck(sources: LinkSources): SiteCheck {
     scope: "site",
     timeoutMs: LINKS_CHECK_TIMEOUT_MS,
     facts: {
-      prepare: async () => ({ extract: (page) => linkFacts(page), digest: () => "" }),
-      shared: ["links"],
+      prepare: async () => linksFactsStep(),
+      shared: LINKS_FACTS_SHARED,
     },
     async run({ pages, build }) {
       const [modules, layouts, redirects, siteUrls, reportedDraftLinks] = await Promise.all([

@@ -24,7 +24,6 @@
  */
 
 import { existsSync } from "node:fs";
-import { NOT_FOUND_PAGE_FILE } from "@caelo-cms/static-generator";
 import type { RenderFailure } from "../deploy/render-failures.js";
 import { trimTrailingSlashes, verifyStagedBuildServed } from "../deploy/verify-staged-serve.js";
 import { localBuildArchiveDir } from "../ops/deploy-common.js";
@@ -46,6 +45,9 @@ import {
   serveStagedBuild,
   stagingSlotSource,
 } from "./staged-origin.js";
+import { stagedUrlOfPage } from "./staged-url.js";
+
+export { stagedPageUrl, stagedUrlOfPage } from "./staged-url.js";
 
 /** A run as `quality_audits.claim` hands it out. */
 export interface ClaimedAuditRun {
@@ -268,34 +270,6 @@ export function toDisplayUrl(url: string, baseUrl: string, displayBaseUrl: strin
   const base = trimTrailingSlashes(baseUrl);
   if (url !== base && !url.startsWith(`${base}/`) && !url.startsWith(`${base}?`)) return url;
   return `${trimTrailingSlashes(displayBaseUrl)}${url.slice(base.length)}`;
-}
-
-/** URL of a page on the staged origin, matching the generator's output
- *  layout (directory style ends in `/`, so no redirect is audited). */
-export function stagedPageUrl(
-  baseUrl: string,
-  currentPath: string,
-  style: "directory" | "no-extension",
-): string {
-  const base = trimTrailingSlashes(baseUrl);
-  const path = currentPath.startsWith("/") ? currentPath : `/${currentPath}`;
-  if (path === "/") return `${base}/`;
-  const trimmed = trimTrailingSlashes(path);
-  return style === "directory" ? `${base}${trimmed}/` : `${base}${trimmed}`;
-}
-
-/**
- * #802 — where the staged build serves `page`: the designated 404 page is
- * written to `/404.html` and nowhere else (its own path answers 404 by
- * design), every other page at {@link stagedPageUrl}.
- */
-export function stagedUrlOfPage(
-  baseUrl: string,
-  page: Pick<ClaimedAuditPage, "currentPath" | "isNotFoundPage">,
-  style: "directory" | "no-extension",
-): string {
-  if (page.isNotFoundPage) return `${trimTrailingSlashes(baseUrl)}/${NOT_FOUND_PAGE_FILE}`;
-  return stagedPageUrl(baseUrl, page.currentPath, style);
 }
 
 /** What one audit needs besides the run: its checks and how it reaches staging. */

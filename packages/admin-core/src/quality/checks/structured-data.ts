@@ -24,7 +24,13 @@
  */
 
 import { type JsonLdBlock, type JsonLdProblem, jsonLdIntegrityProblems } from "@caelo-cms/shared";
-import { type AuditPage, factsOf, type SiteCheck, type StagedPage } from "./check.js";
+import {
+  type AuditPage,
+  factsOf,
+  type PreparedFacts,
+  type SiteCheck,
+  type StagedPage,
+} from "./check.js";
 import type { Finding } from "./findings.js";
 import { extractPageFacts } from "./page-facts.js";
 
@@ -66,6 +72,14 @@ export function structuredDataFacts(page: StagedPage): StructuredDataFacts {
   if (page.redirectedTo !== undefined) return null;
   const { blocks, moduleIds } = jsonLdBlocksOf(page);
   return { problems: jsonLdIntegrityProblems(blocks), moduleIds: [...moduleIds] };
+}
+
+/**
+ * The check's facts step: the same for the audit that reads pages and for
+ * the Stage pipeline's shard. It notes no dependency.
+ */
+export function structuredDataFactsStep(): PreparedFacts {
+  return { extract: (page) => structuredDataFacts(page), digest: () => "" };
 }
 
 /** The finding of one problem on one page. */
@@ -137,7 +151,7 @@ export function createStructuredDataCheck(): SiteCheck {
     title: "Structured data",
     scope: "site",
     facts: {
-      prepare: async () => ({ extract: (page) => structuredDataFacts(page), digest: () => "" }),
+      prepare: async () => structuredDataFactsStep(),
     },
     run({ pages }) {
       const findings: Finding[] = [];
