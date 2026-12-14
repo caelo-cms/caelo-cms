@@ -608,13 +608,21 @@ export class SiteAssembly {
       // they are links the passes made, and the base's are there too.
       if (output.local) {
         const delivered = new Set(assetPaths.delivered);
-        for (const path of args.base.assets.delivered) {
-          if (!delivered.has(path)) await rm(join(buildDir, path), { force: true });
-        }
+        const before = new Set(args.base.assets.delivered);
+        const goneAssets = args.base.assets.delivered.filter((path) => !delivered.has(path));
+        for (const path of goneAssets) await rm(join(buildDir, path), { force: true });
+        // The output did not see these links come and go: its account of
+        // what this build changed against the base needs them.
+        output.noteChanged?.([
+          ...goneAssets,
+          ...assetPaths.delivered.filter((path) => !before.has(path)),
+        ]);
       }
     }
     lap("headers-redirects-assets");
     await output.flush();
+    // Every file is written, kept or removed: the build is whole.
+    await output.complete?.();
     lap("flush");
     if (args.syncCurrent) {
       args.onServing?.();

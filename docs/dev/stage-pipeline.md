@@ -854,11 +854,35 @@ took over stays), a site-level file the base had and this build has not
 base holds is not written again), a page script no page names any more (the
 entries object names the build's shared assets). Media and fonts are not
 the output's files: a publisher delivers what the asset references name;
-in a local build directory the assembly drops the links that are gone. The
-disk output takes the base's tree over as hard links in one pass and never
-writes into the base; a publisher's upload carries the served build's file
-list over. Where an output cannot start from the base, and in a Stage that
-renders most pages, every kept file is taken over by a `keep`, as before.
+in a local build directory the assembly drops the links that are gone. A
+publisher's upload carries the served build's file list over. Where an
+output cannot start from the base, and in a Stage that renders most pages,
+every kept file is taken over by a `keep`, as before.
+
+**The disk output takes an older directory over.** Making the new directory
+a copy of the served one, every file a hard link (`cp -al`), is one pass,
+but it makes a directory and a link per page: 0.94 s at 7,240 pages, about
+6.5 s at 50,000, for a Stage that changes one page. And a self-hosted
+target keeps five build directories, so each Stage also deleted the oldest
+tree. So the disk output does neither where it can. Every build writes
+beside its directory what it changed against its base
+(`builds/<runId>.base.json`: the base's run and the paths written, removed
+or, for media and fonts, linked and dropped; a build that wrote or kept
+every file says the paths are not known). A build that starts from the
+served one follows these records back from the served build to the newest
+older directory that is still there, renames it into its own (one
+operation) and repairs only the paths recorded in between: each is linked
+from the served build's directory, or removed when the served build has no
+such file. After that the directory is the served build's tree, and the
+Stage's own writes and removals go on as above. No directory is added, so
+the pruning deletes none; two directories take turns. The build whose
+directory was taken is gone, as it would be once pruned: staging serves the
+base, and an older build's audit is superseded once staging serves a newer
+one. Where no such directory exists (the base wrote every file, or a Stage
+that took a directory over failed and lost it) the tree is copied as links,
+once. A directory removed with its last file goes too, so a tree that is
+taken over again and again collects no empty directories. Neither way
+writes into a file the base holds.
 
 **The build's file list.** The assembly knows every file of a local build
 directory (the pages' files, the scripts, the site-level files, the media
@@ -930,6 +954,13 @@ backfill: without a record the first Stage builds every page.
   host keeps is found through the page rows and deleted with them, a kept
   page is not handed over again, and a shard that does not know the consumer
   refuses the run.
+- **A build that starts from the served one:** `build-output-base.test.ts`
+  (the disk output: the base stays intact, a copy while no older directory
+  can be repaired, then a takeover; a chain through a build whose directory
+  is gone; links the build made itself; a build of every page and an
+  unreadable record end the chain). In `pipeline-stage.integration.test.ts`
+  consecutive small Stages (an edit, a new page, its deletion) each take a
+  directory over and equal a build of every page.
 - **Formats:** `formats.test.ts`, `bundle.test.ts`, `store.test.ts`.
 
 ## 14. Measurements

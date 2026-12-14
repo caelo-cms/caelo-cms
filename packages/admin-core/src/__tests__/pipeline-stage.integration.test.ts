@@ -485,12 +485,24 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     expect(staged.plan.kind).toBe("incremental");
   }, 240_000);
 
-  it("a Stage of few pages starts from the served build: kept files are the same files, dropped ones go", async () => {
+  it("a Stage of few pages starts from the served build: kept files are the same files, dropped ones go, and an older directory is taken over", async () => {
     // Without sampled pages most pages are kept, so the build starts from
     // the served one (`BuildOutput.startFrom`) instead of keeping file by file.
     process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+    /** How a Stage made its directory the served build's: by its run's phases. */
+    const startedBy = async (stage: OracleStage): Promise<string[]> => {
+      const [run] = (await site.sql(
+        (tx) => tx`SELECT phase_timings FROM deploy_runs WHERE id = ${stage.runId}::uuid`,
+      )) as { phase_timings: { phase: string }[] }[];
+      return (run?.phase_timings ?? [])
+        .map((p) => p.phase)
+        .filter((phase) => /take-over-directory|copy-served-tree/.test(phase));
+    };
     try {
       const before = await site.stage();
+      // The Stage before it kept its files one by one, so nothing is known
+      // about what it changed: this one copies the served tree.
+      expect(await startedBy(before)).toEqual(["generator.kept-pages.copy-served-tree"]);
       const [{ current_path: homePath }] = (await site.sql(
         (tx) => tx`SELECT current_path FROM pages WHERE id = ${site.ids.home}::uuid`,
       )) as [{ current_path: string }];
@@ -501,6 +513,9 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
       );
       expect(rendered(edited.plan)).toBe(1);
       expect((await stat(homeFile(edited))).ino).toBe((await stat(homeFile(before))).ino);
+      // It copied nothing: it took the directory of the build before the
+      // served one and repaired the paths the served build had changed.
+      expect(await startedBy(edited)).toEqual(["generator.kept-pages.take-over-directory"]);
       // The served build keeps its own bytes of the page that changed.
       const [{ current_path: teamPath }] = (await site.sql(
         (tx) => tx`SELECT current_path FROM pages WHERE id = ${site.ids.team}::uuid`,
@@ -516,8 +531,15 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
         await site.body(created, "News 6", null);
       });
       expect(added.plan.kind).toBe("incremental");
+      // That Stage took the directory of `before` (two Stages back).
+      expect(await startedBy(added)).toEqual(["generator.kept-pages.take-over-directory"]);
+      expect(await stat(before.buildDir).catch(() => null)).toBeNull();
       const removed = await mutateAndCompare(() => site.run("pages.delete", { pageId: created }));
       expect(removed.plan.kind === "incremental" && removed.plan.removed).toBe(1);
+      expect(await startedBy(removed)).toEqual(["generator.kept-pages.take-over-directory"]);
+      expect(await stat(edited.buildDir).catch(() => null)).toBeNull();
+      // The served build and the one before it are whole; no directory was added.
+      expect((await stat(added.buildDir)).isDirectory()).toBe(true);
     } finally {
       delete process.env.CAELO_STAGE_SAMPLE_PAGES;
     }

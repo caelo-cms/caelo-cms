@@ -993,7 +993,15 @@ export async function runPipelineBuild(
       kept.length > renders.length
         ? await args.output.startFrom(planned.baseRunId)
         : false;
-    keptParts.lap("start-from-served");
+    // Named by how it was done: an older directory taken over and
+    // repaired (no work per kept file), or one pass over the served tree.
+    keptParts.lap(
+      !linked
+        ? "start-from-served"
+        : args.output.startedBy === "repair"
+          ? "take-over-directory"
+          : "copy-served-tree",
+    );
     const assembly = new SiteAssembly({
       runId,
       root: args.root,
