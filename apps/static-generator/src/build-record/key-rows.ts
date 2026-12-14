@@ -106,6 +106,12 @@ const KEY_ROWS_CHUNK = 5000;
 const REBUILD_PAGES = 500;
 
 /**
+ * Pages whose own rows a drop reads per chunk (`dropKeyRowsOf`): about
+ * 4,500 rows at a first Stage's 45 a page, so one statement a chunk.
+ */
+const DROP_PAGES = 100;
+
+/**
  * The shares of a write's pages a key must be read by to be a candidate
  * for a group, coarsest first: the chrome of every page, then of one
  * language or one section, then of a small language. Each yields the
@@ -634,8 +640,11 @@ export async function applyKeyRows(
 
 /**
  * The rows of pages whose arrays a statement deleted (its `RETURNING
- * page_id, key_group`): their own rows, by their primary key's page prefix,
- * and the groups no page names any more.
+ * page_id, key_group`): their own rows, a chunk of pages at a time by their
+ * primary key's page prefix and never more than {@link KEY_ROWS_CHUNK} rows
+ * a statement (a full build drops every page of the runs it does not keep,
+ * a check every page that left its scope), and the groups no page names
+ * any more.
  */
 export async function dropKeyRowsOf(
   tx: TransactionRunner,
@@ -644,10 +653,28 @@ export async function dropKeyRowsOf(
   gone: readonly { readonly page_id: string; readonly key_group: string | null }[],
 ): Promise<void> {
   if (gone.length === 0) return;
-  await tx.execute(sql`
-    DELETE FROM ${sql.raw(SOURCES[source].own)}
-    WHERE target_id = ${targetId}::uuid AND page_id = ANY(${uuidArray(gone.map((r) => r.page_id))})
-  `);
+  const own = sql.raw(SOURCES[source].own);
+  const pages = [...new Set(gone.map((r) => r.page_id))].sort();
+  for (let at = 0; at < pages.length; at += DROP_PAGES) {
+    const chunk = uuidArray(pages.slice(at, at + DROP_PAGES));
+    for (;;) {
+      // By the rows' places (equality on `ctid` is leakproof, so row
+      // security leaves the TID scan to it): a chunk's rows up to the bound.
+      const [d] = (await tx.execute(sql`
+        WITH d AS (
+          DELETE FROM ${own}
+          WHERE target_id = ${targetId}::uuid AND ctid = ANY(ARRAY(
+            SELECT ctid FROM ${own}
+            WHERE target_id = ${targetId}::uuid AND page_id = ANY(${chunk})
+            LIMIT ${KEY_ROWS_CHUNK}
+          ))
+          RETURNING 1
+        )
+        SELECT count(*)::int AS n FROM d
+      `)) as unknown as { n: number }[];
+      if ((d?.n ?? 0) < KEY_ROWS_CHUNK) break;
+    }
+  }
   await dropUnnamedGroups(tx, source, targetId, [
     ...new Set(gone.flatMap((r) => (r.key_group === null ? [] : [r.key_group]))),
   ]);
@@ -914,26 +941,9 @@ export async function rebuildKeyRows(
     );
     await setKeyGroups(tx, source, targetId, plan.groupOf);
     await applyKeyRows(tx, source, targetId, plan);
-    if (rows.length < REBUILD_PAGES) break;
+    if (rows.length < REBUILD_PAGES) return;
     after = rows[rows.length - 1]?.page_id as string;
   }
-  await analyzeKeyRows(tx, source);
-}
-
-/**
- * Statistics for the rows a rebuild just wrote (a first build's or check's
- * whole site), as after any bulk load. Without them the planner takes a
- * key's readers for 5 % of the rows and reads every own row of the target
- * through the page-keyed primary key, where the hash index on the key reads
- * a few (the flow budget's one-page Stage until autovacuum would analyze
- * the tables; it runs with autovacuum off). A sample of 30,000 rows per
- * table, and of the arrays' table only the column the readers' join reads.
- */
-async function analyzeKeyRows(tx: TransactionRunner, source: KeySource): Promise<void> {
-  const { arrays, own, groups, groupKeys } = SOURCES[source];
-  await tx.execute(
-    sql`ANALYZE ${sql.raw(own)}, ${sql.raw(groupKeys)}, ${sql.raw(groups)}, ${sql.raw(arrays)} (key_group)`,
-  );
 }
 
 /** Set the pages' `key_group` (a rebuild's; a write sets it with the arrays). */

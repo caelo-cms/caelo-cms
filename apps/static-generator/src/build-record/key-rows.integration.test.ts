@@ -28,7 +28,8 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { DatabaseAdapter, type TransactionRunner } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
-import { readersOf, rebuildKeyRows } from "./key-rows.js";
+import { sql } from "drizzle-orm";
+import { dropKeyRowsOf, readersOf, rebuildKeyRows } from "./key-rows.js";
 import { type RecordRow, writeRecordRows } from "./record-io.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
@@ -316,4 +317,22 @@ describe("#2001 — the key rows of a big chrome: a few rows per page, a chunk a
     )) as { missing: number; extra: number }[];
     expect(d).toEqual({ missing: 0, extra: 0 });
   }, 120_000);
+
+  it("pages that leave the record together drop their own rows a bounded statement at a time", async () => {
+    // As a full build drops the pages of the runs it does not keep, and a
+    // check the pages that left its scope: every page at once.
+    await raw((tx) => tx`TRUNCATE key_rows_2001_statements`);
+    await adapter.withAdminTransaction(SYS, async (tx: TransactionRunner) => {
+      const gone = (await tx.execute(sql`
+        DELETE FROM stage_page_deps WHERE target_id = ${TARGET}::uuid
+        RETURNING page_id::text AS page_id, key_group
+      `)) as unknown as { page_id: string; key_group: string | null }[];
+      expect(gone).toHaveLength(PAGES - 1);
+      await dropKeyRowsOf(tx, "deps", TARGET, gone);
+    });
+    expect(await counts()).toEqual({ own: 0, groupRows: 0, groups: 0 });
+    const own = (await written()).filter((w) => w.table === "stage_page_dep_own_keys");
+    expect(own.map((w) => w.op)).toEqual(["DELETE"]);
+    for (const w of await written()) expect(w.most).toBeLessThanOrEqual(STATEMENT_ROWS);
+  }, 60_000);
 });
