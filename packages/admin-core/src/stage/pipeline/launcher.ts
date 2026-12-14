@@ -16,7 +16,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { availableParallelism } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { runShard } from "@caelo-cms/static-generator";
 
 /** How one shard ended. */
@@ -96,30 +96,25 @@ export const MAX_LOCAL_SHARDS = 5;
 export const SINGLE_SHARD_PAGES = 1500;
 
 /**
- * The shard's command line. It lies beside the generator's
- * (`resolveGeneratorCli`, generator-subprocess.ts): an explicit
- * `CAELO_SHARD_CLI`, else next to `CAELO_GENERATOR_CLI` where an image
- * names that, else `apps/static-generator/src/pipeline/shard-cli.ts` found
- * by walking up from the working directory (the admin runs from
- * `apps/admin/`), else relative to this package (tests).
+ * The shard's command line: this package's `shard-cli.ts`, the generator's
+ * shard with the install's consumers. An explicit `CAELO_SHARD_CLI` wins;
+ * else it is found by walking up from the working directory (the admin
+ * runs from `apps/admin/`, an image from `/app`), as the generator's
+ * command line is (`resolveGeneratorCli`); else beside this file (tests).
  */
 export function resolveShardCli(): string {
   const override = process.env.CAELO_SHARD_CLI;
   if (override) return override;
-  const generator = process.env.CAELO_GENERATOR_CLI;
-  if (generator) return join(dirname(generator), "pipeline", "shard-cli.ts");
+  const entry = "packages/admin-core/src/stage/pipeline/shard-cli.ts";
   let dir = process.cwd();
   for (let i = 0; i < 8; i += 1) {
-    const candidate = resolve(dir, "apps/static-generator/src/pipeline/shard-cli.ts");
+    const candidate = resolve(dir, entry);
     if (existsSync(candidate)) return candidate;
     const parent = resolve(dir, "..");
     if (parent === dir) break;
     dir = parent;
   }
-  return resolve(
-    import.meta.dirname,
-    "../../../../../apps/static-generator/src/pipeline/shard-cli.ts",
-  );
+  return resolve(import.meta.dirname, "shard-cli.ts");
 }
 
 /** A child's environment: the parent's without anything that names a database. */

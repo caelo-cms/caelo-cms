@@ -24,8 +24,9 @@
  */
 
 import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
-import type { PageSetPredicate, ReadKey } from "@caelo-cms/shared";
+import { collectNestedRefs, type PageSetPredicate, type ReadKey } from "@caelo-cms/shared";
 import {
+  type ChunkInput,
   type Finding,
   type KeyGroup,
   type KeyState,
@@ -94,14 +95,120 @@ function jsonb(value: unknown): ReturnType<typeof sql> {
   return sql`(${JSON.stringify(value)}::text)::jsonb`;
 }
 
+const INSTANCE_KEY = "instance:";
+
 /**
- * The read keys the record stores for a page: all its render read, but its
- * own `page:` key, whose only reader is the page itself (the reader adds it
- * back, {@link recordReader}).
+ * The content instances a page holds by the site's own structure: the ones
+ * placed on it and the ones those list in their stored values, at any
+ * depth, whether the listed row exists or not. Who reads such an instance
+ * is in the site's data (`page_modules`, `content_instance_refs`), so the
+ * record stores no key for it ({@link storedKeys}) and the reader finds the
+ * page there ({@link structuralReaders}).
+ *
+ * An instance a page reaches another way (a module field's default, a
+ * shared list's entry, the layout's chrome) is not among them: no row of
+ * the page says so, and its key is stored.
  */
-export function storedKeys(pageId: string, keys: readonly string[]): string[] {
+export function structuralInstancesOf(input: ChunkInput): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const page of input.pages) {
+    const held = new Set<string>();
+    let frontier: (Readonly<Record<string, unknown>> | null)[] = [];
+    for (const placed of page.placements) {
+      held.add(placed.i);
+      frontier.push(placed.v);
+    }
+    while (frontier.length > 0) {
+      const next: (Readonly<Record<string, unknown>> | null)[] = [];
+      for (const values of frontier) {
+        if (values === null) continue;
+        for (const ref of collectNestedRefs(values)) {
+          if (held.has(ref.contentInstanceId)) continue;
+          held.add(ref.contentInstanceId);
+          next.push(input.instances[ref.contentInstanceId]?.v ?? null);
+        }
+      }
+      frontier = next;
+    }
+    out.set(page.id, held);
+  }
+  return out;
+}
+
+/**
+ * The read keys the record stores for a page: all its render read, but
+ *
+ * - its own `page:` key, whose only reader is the page itself, and
+ * - the keys of the content instances it holds by structure
+ *   ({@link structuralInstancesOf}).
+ *
+ * The reader adds both back ({@link recordReader}).
+ */
+export function storedKeys(
+  pageId: string,
+  keys: readonly string[],
+  structural: ReadonlySet<string> = new Set(),
+): string[] {
   const own = `page:${pageId}`;
-  return [...new Set(keys)].filter((k) => k !== own).sort();
+  return [...new Set(keys)]
+    .filter(
+      (k) =>
+        k !== own && !(k.startsWith(INSTANCE_KEY) && structural.has(k.slice(INSTANCE_KEY.length))),
+    )
+    .sort();
+}
+
+/** How far up the reader follows "listed in the values of" (the renderer stops at 8). */
+const MAX_PARENT_LEVELS = 16;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * The pages that hold any of `instanceIds` by structure now: the pages an
+ * instance is placed on, and the pages a parent that lists it in its values
+ * is placed on, at any depth.
+ *
+ * At least the pages whose record left the key out for that reason: a page
+ * that held the instance when it was built and holds it no longer lost a
+ * placement or had a parent's values changed, and either is a changed key
+ * that reaches the page by itself. `content_instance_refs` names every id
+ * in an instance's values (migration 0458, maintained in the writer's
+ * transaction), so a parent found there may not render the instance: such
+ * a page is built once more than it had to be, never once less.
+ */
+async function structuralReaders(
+  tx: TransactionRunner,
+  instanceIds: readonly string[],
+): Promise<Set<string>> {
+  const seen = new Set(instanceIds.filter((id) => UUID.test(id)));
+  let frontier = [...seen];
+  for (let level = 0; level < MAX_PARENT_LEVELS && frontier.length > 0; level += 1) {
+    const next: string[] = [];
+    for (let at = 0; at < frontier.length; at += ROWS_PER_STATEMENT) {
+      const rows = (await tx.execute(sql`
+        SELECT DISTINCT r.content_instance_id::text AS parent
+        FROM content_instance_refs r
+        WHERE r.ref_kind = 'id'
+          AND r.ref = ANY(${textArray(frontier.slice(at, at + ROWS_PER_STATEMENT))})
+      `)) as unknown as { parent: string }[];
+      for (const r of rows) {
+        if (seen.has(r.parent)) continue;
+        seen.add(r.parent);
+        next.push(r.parent);
+      }
+    }
+    frontier = next;
+  }
+  const pages = new Set<string>();
+  const ids = [...seen];
+  for (let at = 0; at < ids.length; at += ROWS_PER_STATEMENT) {
+    const rows = (await tx.execute(sql`
+      SELECT DISTINCT pm.page_id::text AS page_id
+      FROM page_modules pm
+      WHERE pm.content_instance_id = ANY(${uuidArray(ids.slice(at, at + ROWS_PER_STATEMENT))})
+    `)) as unknown as { page_id: string }[];
+    for (const r of rows) pages.add(r.page_id);
+  }
+  return pages;
 }
 
 /** The record's state; a target without a row has none yet (generation 0). */
@@ -221,9 +328,10 @@ export async function collectSuperseded(
 /**
  * Begin generation `gen + 1` for run `runId`: the state row is locked for
  * the transaction and names the run. A run that began before and did not
- * commit is named in `leftover`: the caller discards what it wrote
- * ({@link discardRun}) before it writes; `uncollected` names the committed
- * run whose superseded rows were not all collected.
+ * commit (this one included, when it builds a second time) is named in
+ * `leftover`: the caller discards what it wrote ({@link discardRun}) before
+ * it writes; `uncollected` names the committed run whose superseded rows
+ * were not all collected.
  */
 export async function openGeneration(
   tx: TransactionRunner,
@@ -252,9 +360,68 @@ export async function openGeneration(
         `)) as unknown as unknown[]);
   return {
     state,
-    leftover: before?.building && before.building !== runId ? before.building : null,
+    // The same run opening again (the Stage builds every page after its
+    // sample check failed) left rows of its first attempt, like any other.
+    leftover: before?.building ?? null,
     uncollected: pending.length > 0 ? committed : null,
   };
+}
+
+/** One built page of the committed record, as a reader outside the Stage sees it. */
+export interface CommittedPage {
+  readonly pageId: string;
+  /** The run and chunk it was last rendered in: where what a consumer kept of it lies. */
+  readonly runId: string;
+  readonly chunk: number;
+  /** The hash of its own file as staged. */
+  readonly outputHash: string | null;
+}
+
+/**
+ * The record's committed state for a reader outside the Stage (the quality
+ * audit): the run whose Stage is the record, or null when there is none.
+ */
+export async function readCommittedRun(
+  tx: TransactionRunner,
+  targetId: string,
+): Promise<{ readonly runId: string; readonly gen: number } | null> {
+  const state = await loadState(tx, targetId);
+  return state.runId === null || state.gen === 0 ? null : { runId: state.runId, gen: state.gen };
+}
+
+/**
+ * The built pages of the committed record, by page id: at most `limit`
+ * after `after` (null: from the start). A Stage that is building writes
+ * the next generation beside these rows; a reader here never sees it.
+ */
+export async function readCommittedPages(
+  tx: TransactionRunner,
+  targetId: string,
+  after: string | null,
+  limit: number,
+): Promise<CommittedPage[]> {
+  const rows = (await tx.execute(sql`
+    SELECT p.page_id::text AS page_id, p.run_id::text AS run_id, p.chunk, p.output_hash
+    FROM stage_pipeline_state s
+    JOIN stage_pipeline_pages p ON p.target_id = s.target_id
+    WHERE s.target_id = ${targetId}::uuid
+      AND p.page_id > ${after ?? "00000000-0000-0000-0000-000000000000"}::uuid
+      AND p.built AND p.chunk IS NOT NULL
+      AND p.gen_from <= s.gen AND (p.gen_to IS NULL OR p.gen_to > s.gen)
+    ORDER BY p.page_id
+    LIMIT ${limit}
+  `)) as unknown as {
+    page_id: string;
+    run_id: string;
+    chunk: number;
+    output_hash: string | null;
+  }[];
+  return rows.map((r) => ({
+    pageId: r.page_id,
+    runId: r.run_id,
+    chunk: r.chunk,
+    outputHash: r.output_hash,
+  }));
 }
 
 /** Every page row of the record as a plan reads it, a page of pages per statement. */
@@ -334,8 +501,9 @@ export async function pagesWithFindings(
  * The planner's reads of the record (plan.ts `RecordReader`), at plan time:
  * no run is writing, so the record is the rows that are not closed.
  *
- * @param built the built pages of the record: a page's own `page:` key is
- *   not stored ({@link storedKeys}); its reader is the page.
+ * @param built the built pages of the record: a page's own `page:` key and
+ *   the keys of the instances it holds by structure are not stored
+ *   ({@link storedKeys}); their readers are found without a row.
  * @param setFaces the set faces the committed Stage kept (its faces object).
  */
 export function recordReader(
@@ -348,11 +516,15 @@ export function recordReader(
     setFaces,
     async readersOf(keys: readonly ReadKey[]) {
       const out = new Set<string>();
+      const instances: string[] = [];
       for (const key of keys) {
+        if (key.startsWith(INSTANCE_KEY)) instances.push(key.slice(INSTANCE_KEY.length));
         if (!key.startsWith("page:")) continue;
         const id = key.slice("page:".length);
         if (built.has(id)) out.add(id);
       }
+      // The pages that hold a changed instance by structure store no key for it.
+      for (const id of await structuralReaders(tx, instances)) if (built.has(id)) out.add(id);
       for (let at = 0; at < keys.length; at += ROWS_PER_STATEMENT) {
         const slice = keys.slice(at, at + ROWS_PER_STATEMENT);
         // The own rows are asked by key alone, behind a fence, and the

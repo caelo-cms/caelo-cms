@@ -215,7 +215,7 @@ describe("ensureRenderJob", () => {
 
   it("points the job at a task script the admin image ships", () => {
     const repoRoot = join(import.meta.dir, "..", "..", "..");
-    expect(RENDER_TASK_SCRIPT.startsWith("/app/apps/static-generator/")).toBe(true);
+    expect(RENDER_TASK_SCRIPT.startsWith("/app/packages/admin-core/")).toBe(true);
     expect(existsSync(join(repoRoot, RENDER_TASK_SCRIPT.slice("/app/".length)))).toBe(true);
   });
 

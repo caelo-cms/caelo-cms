@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * The render task's `gs` transport and entry point (gcs-transport.ts,
- * render-task.ts) against a fake Cloud Storage that answers as the render
- * job's account: it reads and lists the bucket, creates under a run's
- * `out/`, and replaces nothing.
+ * The render task's `gs` transport (gcs-transport.ts) against a fake Cloud
+ * Storage that answers as the render job's account: it reads and lists the
+ * bucket, creates under a run's `out/`, and replaces nothing.
  *
  * What a shard relies on (docs/dev/stage-pipeline.md, section 3): `null`
  * only for an object that is not there yet, a throw for everything it may
@@ -12,11 +11,9 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { transportFor } from "../transports.js";
 import { type FakeGcsCaller, fakeGcs } from "./fake-gcs.js";
 import { GcsError } from "./gcs-objects.js";
-import { gcsTransport, PIPELINE_BUCKET_ENV_VAR } from "./gcs-transport.js";
-import { renderTaskMain } from "./render-task.js";
+import { gcsTransport } from "./gcs-transport.js";
 
 const BUCKET = "acme-caelo-production-pipeline";
 const RUN = "0b8f6c1e-6c55-4c6e-9d0a-0d6a3a0f7a11";
@@ -88,25 +85,5 @@ describe("gcsTransport", () => {
       "not a gs://<bucket>/<object> URL",
     );
     expect(gcs.requests).toHaveLength(0);
-  });
-});
-
-describe("renderTaskMain", () => {
-  it("ends with 2 when the job does not name its bucket", async () => {
-    expect(await renderTaskMain([], {})).toBe(2);
-  });
-
-  it("registers the gs transport, then runs the shard's command line with its refusals", async () => {
-    // A database URL in the environment: the shard refuses before it reads
-    // anything, so no call leaves the process.
-    const code = await renderTaskMain([], {
-      [PIPELINE_BUCKET_ENV_VAR]: BUCKET,
-      CAELO_SHARD_MANIFEST: url(`runs/${RUN}/in/manifest.json`),
-      CLOUD_RUN_TASK_INDEX: "0",
-      ADMIN_DATABASE_URL: "postgresql://admin_role@db/cms_admin",
-    });
-    expect(code).toBe(2);
-    expect(transportFor(url("x"))).toBeDefined();
-    expect(() => transportFor("s3://bucket/x")).toThrow();
   });
 });

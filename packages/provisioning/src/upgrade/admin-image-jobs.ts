@@ -3,8 +3,8 @@
 /**
  * The Cloud Run jobs that run the admin image: the quality-audit job (#875,
  * admin-core quality/audit-task.ts), the capture job (#1217, admin-core
- * capture/capture-task.ts), the render job (epic #1872, static-generator
- * pipeline/gcp/render-task.ts) and every reporting job of the catalog
+ * capture/capture-task.ts), the render job (epic #1872, admin-core
+ * stage/pipeline/gcp/render-task.ts) and every reporting job of the catalog
  * (reporting-job-catalog.ts: the quality-audit runner, the site-import
  * crawler, the build carrier, the collection index job, the plugin batch
  * job; all run admin-core reporting-jobs/job-entry.ts).

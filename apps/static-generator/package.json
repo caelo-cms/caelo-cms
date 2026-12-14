@@ -8,6 +8,8 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./shard": "./src/pipeline/shard-api.ts",
+    "./gcs": "./src/pipeline/gcp/gcs-api.ts",
     "./testing/fake-gcs": "./src/pipeline/gcp/fake-gcs.ts"
   },
   "bin": {

@@ -65,6 +65,11 @@ export const chunkRefSchema = z
     pack: url,
     packIndex: url,
     result: url,
+    /**
+     * Per consumer that attaches (by name): where the shard writes its
+     * attachment for this chunk, when it answers one.
+     */
+    attachments: z.record(z.string(), url).optional(),
   })
   .strict();
 /** One chunk of a run: where its input is read and its outputs are written. */
@@ -79,6 +84,13 @@ export const runManifestSchema = z
     chunks: z.array(chunkRefSchema),
     summaries: z.array(url),
     inputWaitMs: z.number().int().positive(),
+    /**
+     * `name@version` of every consumer the run's batches go through, in
+     * order (`consumerVersions`). A shard that has other consumers than
+     * these refuses the run: its answers would not be what the coordinator
+     * planned and recorded. Absent (a manifest written by hand): unchecked.
+     */
+    consumers: z.array(z.string()).optional(),
   })
   .strict()
   .superRefine((m, ctx) => {
@@ -290,6 +302,18 @@ export const chunkResultSchema = z.discriminatedUnion("ok", [
       files: z.number().int().nonnegative(),
       pack: objectDigest,
       packIndex: objectDigest,
+      /** The attachments the chunk's consumers wrote, each with its digest. */
+      attachments: z
+        .array(
+          z
+            .object({
+              consumer: z.string(),
+              bytes: z.number().int().nonnegative(),
+              sha256: sha256Hex,
+            })
+            .strict(),
+        )
+        .optional(),
       phases: z.array(phaseTimingSchema),
     })
     .strict(),

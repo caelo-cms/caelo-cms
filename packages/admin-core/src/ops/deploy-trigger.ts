@@ -167,6 +167,7 @@ import {
   buildRecordSummarySchema,
   hasBuildRecord,
 } from "../stage/build-record.js";
+import type { RecordedReads } from "../stage/later-changes.js";
 import {
   collectPipelineRecord,
   commitPipelineRecord,
@@ -1023,12 +1024,14 @@ async function explainedByLaterChanges(
   targetId: string,
   mark: string | null,
   pageIds: readonly string[],
+  reads?: readonly RecordedReads[],
 ): Promise<ReadonlySet<string>> {
   if (mark === null) return new Set(pageIds);
   const r = await execute(steps.registry, steps.adapter, sys, "stage_build.later_changes_reach", {
     targetId,
     mark,
     pageIds: [...new Set(pageIds)],
+    ...(reads ? { reads } : {}),
   });
   if (!r.ok) return new Set(pageIds);
   const v = r.value as { known: boolean; reached: string[] };
@@ -1397,6 +1400,8 @@ async function runTrigger(
           plan.target.id,
           keysThrough,
           mismatch.map((m) => m.pageId),
+          // The pipeline hands over what each sampled page read.
+          "sampleReads" in subprocess ? subprocess.sampleReads : undefined,
         );
         const missed = mismatch.filter((m) => !explained.has(m.pageId));
         if (missed.length > 0)

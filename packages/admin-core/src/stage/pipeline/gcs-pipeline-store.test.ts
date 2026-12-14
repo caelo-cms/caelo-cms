@@ -8,7 +8,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { gcsObjects } from "@caelo-cms/static-generator";
+import { gcsObjects } from "@caelo-cms/static-generator/gcs";
 import { type FakeGcsCaller, fakeGcs } from "@caelo-cms/static-generator/testing/fake-gcs";
 import { gcsPipelineStore } from "./gcs-pipeline-store.js";
 import { keyClass, pipelineKeys } from "./store.js";
@@ -36,8 +36,11 @@ function everyKey(run: string): string[] {
     pipelineKeys.pack(run, 3),
     pipelineKeys.packIndex(run, 3),
     pipelineKeys.result(run, 3),
+    pipelineKeys.attachment(run, 3, "core:references"),
     pipelineKeys.summary(run, 1),
     pipelineKeys.keptIndex(run, 3),
+    pipelineKeys.consumerKept(run, 3, "core:references"),
+    pipelineKeys.faces(run),
   ];
 }
 
@@ -116,11 +119,18 @@ describe("gcsPipelineStore", () => {
       gcs.objects.set(`${BUCKET}/${key}`, new Uint8Array([1]));
     }
     await store.deletePrefix(pipelineKeys.runPrefix(RUN));
-    expect([...gcs.objects.keys()].filter((k) => k.includes(RUN))).toEqual([
+    // What outlives a run stays: the kept indexes, a consumer's kept object, the faces.
+    expect([...gcs.objects.keys()].filter((k) => k.includes(RUN)).sort()).toEqual([
+      `${BUCKET}/faces/${RUN}.json`,
+      `${BUCKET}/packs/${RUN}/3.core.references`,
       `${BUCKET}/packs/${RUN}/3.json`,
     ]);
-    expect([...gcs.objects.keys()].filter((k) => k.includes(OTHER))).toHaveLength(8);
+    expect([...gcs.objects.keys()].filter((k) => k.includes(OTHER))).toHaveLength(11);
     await store.deletePrefix(pipelineKeys.keptPrefix(RUN));
+    expect([...gcs.objects.keys()].filter((k) => k.includes(RUN))).toEqual([
+      `${BUCKET}/faces/${RUN}.json`,
+    ]);
+    await store.delete([pipelineKeys.faces(RUN)]);
     expect([...gcs.objects.keys()].some((k) => k.includes(RUN))).toBe(false);
     // A run that left nothing is fine.
     await store.deletePrefix(pipelineKeys.runPrefix(RUN));

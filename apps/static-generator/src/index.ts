@@ -62,6 +62,8 @@ export {
   runsKeptKeyRows,
   stageConsumerName,
 } from "./build-record/record-io.js";
+// #1881 — the sample check's pick, shared with the Stage pipeline.
+export { samplePagesOf, stratifiedSample } from "./build-record/sample.js";
 export { SiteFiles } from "./build-record/site-files.js";
 export { RENDER_EPOCH, siteKeyOf } from "./build-record/site-key.js";
 export { BuildRefusal } from "./build-refusal.js";
@@ -157,7 +159,13 @@ export { readChunkInput } from "./pipeline/chunk-read.js";
 export {
   type BatchConsumer,
   CORE_CONSUMERS,
+  type ConsumerContext,
+  type ConsumerOutput,
   consumersFingerprint,
+  consumerVersions,
+  type RenderedPage,
+  registerConsumer,
+  stageConsumers,
 } from "./pipeline/consumers.js";
 export {
   CHUNK_PAGES,
@@ -178,17 +186,6 @@ export {
   type ShardSummary,
   shardSummarySchema,
 } from "./pipeline/formats.js";
-// Epic #1872 — the pipeline's Google Cloud side: a bucket's objects, as the
-// admin's run store and a render task's `gs` transport read and write them.
-export {
-  defaultGcsDeps,
-  type GcsDeps,
-  GcsError,
-  type GcsObjects,
-  gcsObjects,
-  gsUrl,
-} from "./pipeline/gcp/gcs-objects.js";
-export { PIPELINE_BUCKET_ENV_VAR } from "./pipeline/gcp/gcs-transport.js";
 export { packFileBytes } from "./pipeline/pack.js";
 export {
   type FaceDigests,

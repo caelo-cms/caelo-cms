@@ -76,7 +76,7 @@ import {
 import type { GcpProvider } from "./stack-contract.js";
 
 /** Where the admin image ships the task's entry point. */
-export const RENDER_TASK_SCRIPT = "/app/apps/static-generator/src/pipeline/gcp/render-task.ts";
+export const RENDER_TASK_SCRIPT = "/app/packages/admin-core/src/stage/pipeline/gcp/render-task.ts";
 
 /** One task: a shard holds the bundle and one chunk, whatever the site's size. */
 export const RENDER_TASK_CPU = 1;

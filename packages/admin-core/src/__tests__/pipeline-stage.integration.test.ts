@@ -18,6 +18,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { localBuildPluginServicesFor, resetPluginHost } from "@caelo-cms/plugin-host";
 import { type BuildOutput, type DeployTarget, DiskOutput } from "@caelo-cms/static-generator";
@@ -195,7 +196,10 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
   it("a Stage without a change renders no page", async () => {
     const staged = await mutateAndCompare(async () => {});
     expect(rendered(staged.plan)).toBe(0);
-    expect(staged.plan.kind === "incremental" && staged.plan.kept).toBe(PAGES);
+    // Some of the pages it keeps are built again by the sample check.
+    const plan = staged.plan.kind === "incremental" ? staged.plan : null;
+    expect((plan?.kept ?? 0) + (plan?.sampled ?? 0)).toBe(PAGES);
+    expect(plan?.sampled).toBeGreaterThan(0);
   }, 240_000);
 
   it("one page's content reaches that page only", async () => {
@@ -332,6 +336,72 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     expect(rendered(staged.plan)).toBe(1);
   }, 240_000);
 
+  it("content nested in a placed section reaches its page, and the record stores no key for it", async () => {
+    const section = await site.run<{ moduleId: string }>("modules.create", {
+      slug: `${PFX}-section`,
+      displayName: "Section",
+      description: "A titled section listing cards.",
+      html: "<section><h2>{{section_title}}</h2>{{#cards}}{{>.}}{{/cards}}</section>",
+      fields: [
+        { name: "section_title", kind: "text", label: "Title", default: "Section" },
+        { name: "cards", kind: "module-list", label: "Cards" },
+      ],
+    });
+    const card = await site.run<{ moduleId: string }>("modules.create", {
+      slug: `${PFX}-card`,
+      displayName: "Card",
+      description: "One card of a section.",
+      html: '<article class="card"><h3>{{card_title}}</h3></article>',
+      fields: [{ name: "card_title", kind: "text", label: "Title", default: "Card" }],
+    });
+    const team = site.ids.team as string;
+    const [{ current_path: teamPath }] = (await site.sql(
+      (tx) => tx`SELECT current_path FROM pages WHERE id = ${team}::uuid`,
+    )) as [{ current_path: string }];
+    const teamHtml = (stage: OracleStage): Promise<string> =>
+      readFile(join(stage.buildDir, teamPath, "index.html"), "utf8");
+    const cardInstance = crypto.randomUUID();
+    const sectionInstance = crypto.randomUUID();
+    const placed = await mutateAndCompare(() =>
+      site.sql(async (tx) => {
+        await tx`INSERT INTO content_instances (id, module_id, "values")
+                 VALUES (${cardInstance}::uuid, ${card.moduleId}::uuid,
+                         ${JSON.stringify({ card_title: "First card" })}::text::jsonb)`;
+        await tx`INSERT INTO content_instances (id, module_id, "values")
+                 VALUES (${sectionInstance}::uuid, ${section.moduleId}::uuid,
+                         ${JSON.stringify({
+                           section_title: "Cards",
+                           cards: [{ moduleId: card.moduleId, contentInstanceId: cardInstance }],
+                         })}::text::jsonb)`;
+        await tx`INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
+                 VALUES (${team}::uuid, 'content', 7, ${section.moduleId}::uuid,
+                         ${sectionInstance}::uuid, 'unsynced')`;
+      }),
+    );
+    expect(rendered(placed.plan)).toBe(1);
+    expect(await teamHtml(placed)).toContain("First card");
+    // Neither the section nor its card has a key row: the page holds them
+    // by its placements and their values.
+    const stored = (await site.sql(
+      (tx) => tx`
+        SELECT k.key FROM stage_pipeline_keys k
+        WHERE k.target_id = ${site.stagingTargetId}::uuid AND k.gen_to IS NULL
+          AND k.key = ANY(${[`instance:${cardInstance}`, `instance:${sectionInstance}`]})`,
+    )) as { key: string }[];
+    expect(stored).toEqual([]);
+    // The card changes: its page is found through the section that lists it.
+    const changed = await mutateAndCompare(() =>
+      site.sql(
+        (tx) => tx`UPDATE content_instances
+                   SET "values" = ${JSON.stringify({ card_title: "Second card" })}::text::jsonb,
+                       updated_at = clock_timestamp()
+                   WHERE id = ${cardInstance}::uuid`,
+      ),
+    );
+    expect(rendered(changed.plan)).toBe(1);
+    expect(await teamHtml(changed)).toContain("Second card");
+  }, 300_000);
+
   it("what the incremental Stages maintained is what a build of every page writes, and nothing superseded is left", async () => {
     const maintained = await recordOf();
     expect(await supersededRows()).toBe(0);
@@ -352,4 +422,41 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     await expectOracleEquals(staged);
     expect(await supersededRows()).toBe(0);
   }, 240_000);
+
+  it("a planted mismatch: the sample check files a bug and the same Stage builds every page", async () => {
+    // The record claims a kept page built to other bytes: the planner's
+    // word for it is wrong, as when it misses a read.
+    await site.sql(
+      (tx) => tx`UPDATE stage_pipeline_pages SET files_digest = 'planted'
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${site.ids.team}::uuid
+                   AND gen_to IS NULL`,
+    );
+    const bugs = async (): Promise<number> =>
+      (
+        (await site.sql(
+          (tx) =>
+            tx`SELECT count(*)::int AS n FROM ai_bug_reports WHERE title LIKE '%sample check%'`,
+        )) as { n: number }[]
+      )[0]?.n ?? 0;
+    const before = await bugs();
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "1000";
+    try {
+      const staged = await site.stage();
+      expect(staged.plan).toMatchObject({ kind: "full" });
+      expect(staged.plan.kind === "full" && staged.plan.cause).toContain(
+        "the sample check built 1 kept page(s) differently",
+      );
+      await expectOracleEquals(staged);
+      expect(await bugs()).toBe(before + 1);
+      // The record is right again: the next Stage builds every kept page
+      // again and finds each as recorded.
+      const next = await site.stage();
+      expect(next.plan).toMatchObject({ kind: "incremental", rendered: 0, kept: 0 });
+      expect(next.plan.kind === "incremental" && next.plan.sampled).toBe(PAGES);
+      await expectOracleEquals(next);
+      expect(await supersededRows()).toBe(0);
+    } finally {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    }
+  }, 300_000);
 });

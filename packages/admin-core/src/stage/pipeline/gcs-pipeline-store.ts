@@ -24,7 +24,7 @@
  * kept one under `runs/`, which the bucket would delete after a day.
  */
 
-import { defaultGcsDeps, type GcsDeps, gcsObjects, gsUrl } from "@caelo-cms/static-generator";
+import { defaultGcsDeps, type GcsDeps, gcsObjects, gsUrl } from "@caelo-cms/static-generator/gcs";
 import { keyClass, type PipelineStore } from "./store.js";
 
 /** Objects deleted at once: enough to clear a run in about a second. */

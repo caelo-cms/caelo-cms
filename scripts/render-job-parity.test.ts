@@ -59,16 +59,45 @@ const RUN = "0b8f6c1e-6c55-4c6e-9d0a-0d6a3a0f7a11";
 const BUCKET = gcpBucketName("acme", "production", "pipeline");
 const JOB = renderJobResource("acme", "europe-west1", "production");
 
+/**
+ * The argument shapes a key builder takes after the run: a chunk or shard
+ * number; a bundle segment and its digest; a chunk and a consumer's name.
+ * A builder with another shape fails here and gets its line.
+ */
+const KEY_ARGUMENTS: readonly (readonly unknown[])[] = [
+  [],
+  [3],
+  ["site", "a".repeat(64)],
+  [3, "core:references"],
+];
+
 /** Every key the pipeline makes for one run, and the prefixes it deletes whole. */
 function pipelineNames(): { keys: string[]; prefixes: string[] } {
   const keys: string[] = [];
   const prefixes: string[] = [];
   for (const [name, build] of Object.entries(pipelineKeys)) {
-    const made = (build as (...args: unknown[]) => string)(
-      ...[RUN, build.length === 3 ? "site" : 3, "a".repeat(64)].slice(0, build.length),
+    const candidates = KEY_ARGUMENTS.filter((args) => args.length === build.length - 1).map(
+      (args) => (build as (...a: unknown[]) => string)(RUN, ...args),
     );
-    if (name.endsWith("Prefix")) prefixes.push(made);
-    else keys.push(made);
+    if (name.endsWith("Prefix")) {
+      prefixes.push(...candidates);
+      continue;
+    }
+    // The shape that fits makes a key `keyClass` knows.
+    const made = candidates.filter((key) => {
+      try {
+        keyClass(key);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (made.length !== 1) {
+      throw new Error(
+        `pipelineKeys.${name} takes arguments this test does not know: add their shape to KEY_ARGUMENTS`,
+      );
+    }
+    keys.push(made[0] as string);
   }
   return { keys, prefixes };
 }
@@ -101,7 +130,8 @@ describe("the pipeline's keys and the bucket's grants", () => {
   const { keys, prefixes } = pipelineNames();
 
   it("knows every key builder", () => {
-    expect(keys.length).toBeGreaterThanOrEqual(8);
+    expect(keys.length).toBe(Object.keys(pipelineKeys).length - prefixes.length);
+    expect(keys.length).toBeGreaterThanOrEqual(11);
     expect(prefixes).toEqual([`runs/${RUN}`, `packs/${RUN}`]);
     for (const key of keys) expect(["run-in", "run-out", "kept"]).toContain(keyClass(key));
   });
@@ -177,12 +207,17 @@ describe("the names the admin, the job and provisioning share", () => {
     ).toBe(BUILD_CARRIER_VCPU);
   });
 
-  it("the job's entry point is the static generator's render task, shipped in the admin image", () => {
-    expect(RENDER_TASK_SCRIPT).toBe("/app/apps/static-generator/src/pipeline/gcp/render-task.ts");
+  it("the job's entry point is the admin's render task, shipped in the admin image", () => {
+    expect(RENDER_TASK_SCRIPT).toBe(
+      "/app/packages/admin-core/src/stage/pipeline/gcp/render-task.ts",
+    );
     const source = readFileSync(join(REPO_ROOT, RENDER_TASK_SCRIPT.slice("/app/".length)), "utf8");
     expect(source).toContain('registerTransport("gs"');
-    // The image copies the generator's sources whole.
+    // A shard holds the coordinator's consumers, or it refuses the run.
+    expect(source).toContain("installStageConsumers();");
+    // The image copies the packages and the generator (the task's transport) whole.
     const dockerfile = readFileSync(join(REPO_ROOT, "apps/admin/Dockerfile"), "utf8");
+    expect(dockerfile).toContain("COPY --from=builder /repo/packages ./packages");
     expect(dockerfile).toContain(
       "COPY --from=builder /repo/apps/static-generator ./apps/static-generator",
     );

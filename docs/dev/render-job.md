@@ -23,7 +23,7 @@ Status: built on `program/stage-pipeline`, **not yet run on a real Google Cloud 
 5. **End.** When every task succeeded, every shard is ok. Otherwise the launcher lists the tasks and says for each failed shard where it ran (task, execution, job, log link) and what to do. It gives the vCPU back.
 6. **Stop.** When the run is aborted, the launcher cancels the execution at once and waits up to 30 seconds for it to end.
 
-A task's entry point is `apps/static-generator/src/pipeline/gcp/render-task.ts`. It registers the `gs` transport for the install's bucket and runs the shard's command line, nothing else.
+A task's entry point is `packages/admin-core/src/stage/pipeline/gcp/render-task.ts`. It is the install's shard (`stage/pipeline/shard-cli.ts`) with one thing before it: it registers the `gs` transport for the install's bucket. Then it installs the install's consumers and runs the shard's command line, nothing else. The transport and its Cloud Storage client live in the static generator (`@caelo-cms/static-generator/gcs`) and import nothing of the admin.
 
 ## How the tasks reach their objects
 

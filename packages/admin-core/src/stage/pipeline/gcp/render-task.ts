@@ -4,23 +4,27 @@
 /**
  * Epic #1872 (the Stage pipeline) — the entry point of the render job on
  * Google Cloud (`caelo-<env>-render`, provisioning render-job-setup.ts):
- * one task is one shard. It registers the `gs` transport for the install's
- * pipeline bucket and runs the shard's command line, nothing else.
+ * one task is one shard. It is the install's shard (`../shard-cli.ts`)
+ * with one thing before it: the `gs` transport for the install's pipeline
+ * bucket. So it registers the transport, installs the install's consumers
+ * (a shard must hold the same list as the coordinator, or it refuses the
+ * run) and runs the shard's command line, nothing else.
  *
  * The admin starts one execution per Stage with `CAELO_SHARD_MANIFEST` as
  * its only override; Cloud Run gives each task `CLOUD_RUN_TASK_INDEX` (its
  * shard number) and `CLOUD_RUN_TASK_COUNT`. The job's account reads the
  * pipeline bucket and creates a run's outputs in it; it holds no database
  * URL, no secret and no way to call the admin, and the shard refuses to run
- * with a database URL in its environment (`shard-cli.ts`).
+ * with a database URL in its environment.
  *
- * Exit codes are the shard's (0 rendered, 1 a chunk failed, 2 it could not
- * start); a task without its bucket is 2.
+ * Like `../stage-consumers.ts`, this module and what it imports open no
+ * database. Exit codes are the shard's (0 rendered, 1 a chunk failed, 2 it
+ * could not start); a task without its bucket is 2.
  */
 
-import { main } from "../shard-cli.js";
-import { registerTransport } from "../transports.js";
-import { gcsTransport, PIPELINE_BUCKET_ENV_VAR } from "./gcs-transport.js";
+import { gcsTransport, PIPELINE_BUCKET_ENV_VAR } from "@caelo-cms/static-generator/gcs";
+import { registerTransport, shardMain } from "@caelo-cms/static-generator/shard";
+import { installStageConsumers } from "../stage-consumers.js";
 
 /**
  * Run one render task.
@@ -39,7 +43,8 @@ export async function renderTaskMain(
     return 2;
   }
   registerTransport("gs", gcsTransport({ bucket }));
-  return main(argv, env);
+  installStageConsumers();
+  return shardMain(argv, env);
 }
 
 if (import.meta.main) {

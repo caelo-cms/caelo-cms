@@ -20,7 +20,7 @@
  */
 
 import { hostInfra } from "@caelo-cms/plugin-host";
-import { type GcsDeps, PIPELINE_BUCKET_ENV_VAR } from "@caelo-cms/static-generator";
+import { type GcsDeps, PIPELINE_BUCKET_ENV_VAR } from "@caelo-cms/static-generator/gcs";
 import { type CapacityReading, quotaBudget } from "../../job-capacity/budget.js";
 import { bookRender, type RenderBooking, recordBudget } from "../../job-capacity/ledger.js";
 import { readRunQuota } from "../../reporting-jobs/run-capacity.js";
