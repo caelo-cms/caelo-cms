@@ -221,6 +221,8 @@ export interface ScenarioRun {
 /** The measurement's file (`--out`). */
 export interface ScenarioResult {
   readonly pages: number;
+  /** The runner's processor (`/proc/cpuinfo`): runners of one label differ, and CPU seconds with them. */
+  readonly cpuModel: string | null;
   /** The active plugins' slugs (none: the core alone). */
   readonly plugins: readonly string[];
   /** Where the containers' cgroups were read (`host`: free; `exec`: inside their quota). */
@@ -892,7 +894,7 @@ export function formatScenarios(result: ScenarioResult): string {
   };
   const plugins = result.plugins.length === 0 ? "no plugin" : result.plugins.join(", ");
   const lines = [
-    `${result.pages} pages, ${caps}, plugins: ${plugins}. Change consumers and draft feeds settled in ${result.settleSeconds} s before the first Stage.`,
+    `${result.pages} pages, ${caps}, plugins: ${plugins}${result.cpuModel ? `, runner ${result.cpuModel}` : ""}. Change consumers and draft feeds settled in ${result.settleSeconds} s before the first Stage.`,
     "",
     "| Stage | built | wall | ms/page | admin peak MB (container / process / generator) | admin CPU s | Postgres CPU s (throttled) | audit: wait + run, status | search index ready after |",
     "|---|---|---|---|---|---|---|---|---|",
@@ -1031,6 +1033,10 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
         : null;
     const settleSeconds = earlier?.settleSeconds ?? settled;
     const plugins = await activePlugins(pg);
+    const cpuModel = existsSync("/proc/cpuinfo")
+      ? (/^model name\s*:\s*(.+)$/m.exec(readFileSync("/proc/cpuinfo", "utf8"))?.[1]?.trim() ??
+        null)
+      : null;
     const sources = {
       admin: containers.admin ? await openCgroup(containers.admin) : null,
       postgres: containers.postgres ? await openCgroup(containers.postgres) : null,
@@ -1042,6 +1048,7 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
     let failure: StageFailure | null = null;
     const result = async (runs: readonly ScenarioRun[]): Promise<ScenarioResult> => ({
       pages: fixture.pages,
+      cpuModel,
       plugins,
       cgroups: { admin: sources.admin?.via ?? null, postgres: sources.postgres?.via ?? null },
       timelineErrors,

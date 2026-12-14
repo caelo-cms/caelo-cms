@@ -230,6 +230,7 @@ describe("the Stage scenarios at the smallest install's caps (#1872, decision 20
     };
     const text = formatScenarios({
       pages: 50_000,
+      cpuModel: null,
       plugins: [],
       cgroups: { admin: "host", postgres: "host" },
       timelineErrors: [],
