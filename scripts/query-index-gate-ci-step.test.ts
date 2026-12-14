@@ -15,9 +15,10 @@
  *      the Postgres started with `enable_seqscan=off` and auto_explain.
  * QG2: each shard uploads its file list, plan log, stats and catalog dumps
  *      with `if: always()`.
- * QG3: the gate job needs the shards, always runs, checks that the shards'
- *      file lists are the whole tier with each file once, analyzes every
- *      downloaded shard, and fails unless every shard passed.
+ * QG3: the gate job needs the shards, runs when one failed (`!cancelled()`,
+ *      so a run a newer commit cancelled does not wait for a runner), checks
+ *      that the shards' file lists are the whole tier with each file once,
+ *      analyzes every downloaded shard, and fails unless every shard passed.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -85,7 +86,8 @@ describe("query index gate CI wiring (#1293)", () => {
 
   it("QG3: the gate judges every shard as one run and fails unless every shard passed", () => {
     expect(gateJob?.needs).toBe("query-index-gate-shard");
-    expect(gateJob?.if).toBe("always()");
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal GitHub Actions expression we match against
+    expect(gateJob?.if).toBe("${{ !cancelled() }}");
     const download = gateSteps.find((s) => s.uses?.startsWith("actions/download-artifact"));
     expect(download?.with?.pattern).toBe("query-index-gate-shard-*");
     const complete = gateSteps.find((s) => s.run?.includes("diff"));
