@@ -71,24 +71,19 @@ import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-a
 import {
   assertNoPageParts,
   type BuildSearchFeed,
-  buildMediaUrl,
   ChromeRenders,
   ComposeError,
   type ComposeFonts,
-  type ComposeTheme,
-  type ComposeThemeAsset,
   collectListModuleRefs,
   composePageWithLayout,
   composeSiteHeaders,
   createListRenderContext,
-  FAVICON_VARIANT,
   FEED_CONTENT_TYPE,
   FEED_FILE,
   fontUnresolvableMarker,
   formatStaticFilesManifest,
   hasPageUpdatedToken,
   indexNowKeyFile,
-  isRasterImageMime,
   LIST_QUERY_MAX_LIMIT,
   type ListRenderContext,
   linkMarkersOf,
@@ -125,8 +120,6 @@ import {
   staticFileContentTypeHeader,
   stripContentInstances,
   stripPageParts,
-  type ThemeDocument,
-  themeFaviconRendition,
   trimSlashes,
   useVerdictStore,
   WEBSUB_HUB_URL,
@@ -199,14 +192,7 @@ import {
   notFoundPageBuildError,
   readNotFoundPageId,
 } from "./not-found-page.js";
-import {
-  type LayoutModule,
-  type LoadedBatch,
-  loadBatch,
-  type PageRow,
-  parseModuleFields,
-  resolveDeferredModules,
-} from "./page-batch.js";
+import { type LoadedBatch, loadBatch, type PageRow, resolveDeferredModules } from "./page-batch.js";
 import {
   type BuildPageData,
   buildPageUrls,
@@ -231,6 +217,14 @@ import {
   readSeoSettings,
   requireSiteLanguage,
 } from "./seo-pass.js";
+import {
+  composeThemeOf,
+  layoutModulesOf,
+  readActiveThemeRow,
+  readBuildPageRows,
+  readLayoutModuleRows,
+  readTemplatesAndLayouts,
+} from "./site-reads.js";
 import { ExtraSitemaps } from "./structured-data-pass.js";
 import { syncContents } from "./sync-contents.js";
 
@@ -466,20 +460,6 @@ export interface CrossVariantLink {
   readonly targetPageId: string;
   readonly targetUrl: string;
   readonly variant: string;
-}
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-/**
- * An id list as a SQL array literal. v0.2.80 — drizzle's bound-array
- * interpolation through bun-sql produced invalid SQL inside transactions
- * (`ANY(($1)::uuid[])` with a scalar parameter), so the ids are inlined;
- * each is checked to be a UUID first, so nothing else reaches the SQL.
- */
-function uuidArrayLiteral(ids: ReadonlyArray<string>): string {
-  for (const id of ids) {
-    if (!UUID_RE.test(id)) throw new Error(`uuidArrayLiteral: not a UUID: ${id}`);
-  }
-  return `ARRAY[${ids.map((id) => `'${id}'`).join(",")}]`;
 }
 
 /** Optional progress callback so the parent process can show pagesDone/total. */
@@ -883,28 +863,7 @@ async function buildSite(
   const statusFilter = target.env === "dev" ? sql.raw("") : PUBLISHED_PAGES_FILTER;
   // #1271 — one lean row per page; each template's and layout's HTML is
   // loaded once (below), not repeated in every page's row.
-  const pageRows = (await tx.execute(sql`
-    SELECT p.id::text AS page_id,
-           p.slug, p.current_path, p.title, p.status,
-           t.id::text AS template_id,
-           l.id::text AS layout_id
-    FROM pages p
-    JOIN templates t ON t.id = p.template_id
-    JOIN layouts l   ON l.id = t.layout_id
-    WHERE p.deleted_at IS NULL
-      AND t.deleted_at IS NULL
-      AND l.deleted_at IS NULL
-      ${statusFilter}
-      -- v0.9.0 — main-only. Branched-create entities (pages /
-      -- templates / layouts tagged with chat_branch_id) are
-      -- chat-scoped previews and MUST NOT ship to production or
-      -- staging. The picker / chat.merge_to_main is the only path
-      -- that promotes branched entities to main.
-      AND p.chat_branch_id IS NULL
-      AND t.chat_branch_id IS NULL
-      AND l.chat_branch_id IS NULL
-    ORDER BY p.slug ASC
-  `)) as unknown as PageRow[];
+  const pageRows = await readBuildPageRows(tx, statusFilter);
 
   const zeroPageError = zeroPageBuildError({ pageCount: pageRows.length, env: target.env });
   if (zeroPageError !== null) throw new BuildRefusal(zeroPageError);
@@ -961,25 +920,7 @@ async function buildSite(
     env: target.env,
   });
   if (rootError !== null) throw new BuildRefusal(rootError);
-  const templates = new Map<string, { html: string; css: string }>();
-  const layouts = new Map<string, { slug: string; html: string; css: string }>();
-  {
-    const templateIds = [...new Set(pageRows.map((p) => p.template_id))];
-    const layoutIds = [...new Set(pageRows.map((p) => p.layout_id))];
-    const ids = (list: string[]) => sql.raw(uuidArrayLiteral(list));
-    if (templateIds.length > 0) {
-      const rows = (await tx.execute(sql`
-        SELECT id::text AS id, html, css FROM templates WHERE id = ANY(${ids(templateIds)}::uuid[])
-      `)) as unknown as { id: string; html: string; css: string }[];
-      for (const r of rows) templates.set(r.id, { html: r.html, css: r.css });
-    }
-    if (layoutIds.length > 0) {
-      const rows = (await tx.execute(sql`
-        SELECT id::text AS id, slug, html, css FROM layouts WHERE id = ANY(${ids(layoutIds)}::uuid[])
-      `)) as unknown as { id: string; slug: string; html: string; css: string }[];
-      for (const r of rows) layouts.set(r.id, { slug: r.slug, html: r.html, css: r.css });
-    }
-  }
+  const { templates, layouts } = await readTemplatesAndLayouts(tx, pageRows);
   // Review of #1972 — what dates the pages' content besides their batch's
   // modules and instances (content-times.ts).
   const siteContentTimes = await readSiteContentTimes(tx, {
@@ -994,135 +935,15 @@ async function buildSite(
   // layout_id. Per-page composition picks its layout's set — re-querying
   // per page would be wasteful and could surface rebuild-mid-deploy races
   // where some pages saw the old chrome and some the new.
-  const layoutModRows = (await tx.execute(sql`
-    SELECT lm.layout_id::text AS layout_id,
-           lm.block_name AS block_name,
-           lm.position   AS position,
-           m.id::text    AS module_id,
-           m.slug        AS slug,
-           m.display_name AS display_name,
-           m.html        AS html,
-           m.css         AS css,
-           m.js          AS js,
-           m.fields::text AS fields,
-           m.updated_at  AS updated_at
-    FROM layout_modules lm JOIN modules m ON m.id = lm.module_id
-    WHERE m.deleted_at IS NULL
-      -- v0.9.0 — main-only; branched modules don't ship.
-      AND m.chat_branch_id IS NULL
-    ORDER BY lm.layout_id, lm.block_name ASC, lm.position ASC
-  `)) as unknown as {
-    layout_id: string;
-    block_name: string;
-    position: number;
-    module_id: string;
-    slug: string;
-    display_name: string;
-    html: string;
-    css: string;
-    js: string;
-    fields: string | null;
-    updated_at: string | Date;
-  }[];
-  const layoutModulesByLayout = new Map<string, Map<string, LayoutModule[]>>();
-  // Review of #1972 — the chrome's modules date the pages that show them.
-  const layoutModuleTimes: ContentTimes = new Map(
-    layoutModRows.map((r) => [readKey.module(r.module_id), new Date(r.updated_at).getTime()]),
-  );
-  for (const r of layoutModRows) {
-    let perLayout = layoutModulesByLayout.get(r.layout_id);
-    if (!perLayout) {
-      perLayout = new Map();
-      layoutModulesByLayout.set(r.layout_id, perLayout);
-    }
-    const arr = perLayout.get(r.block_name) ?? [];
-    arr.push({
-      moduleId: r.module_id,
-      slug: r.slug,
-      displayName: r.display_name,
-      html: r.html,
-      css: r.css,
-      js: r.js,
-      fields: parseModuleFields(r.fields),
-    });
-    perLayout.set(r.block_name, arr);
-  }
+  const layoutModRows = await readLayoutModuleRows(tx);
+  const { layoutModulesByLayout, layoutModuleTimes } = layoutModulesOf(layoutModRows);
 
   // v0.11.0 — load the active theme once for the whole build. The
   // renderer emits <style data-source="theme"> from these tokens; the
   // four asset URLs feed the `{{theme_*_url}}` placeholders and the
   // composer's `<link rel="icon">` head tag.
-  //
-  // Asset URLs are built from the media SLUG (`/_caelo/media/<slug>`),
-  // never the id: the media pass classifies a bare single-segment ref
-  // as a slug, so an id-built `/_caelo/media/<uuid>` would be looked up
-  // as a slug and fail the deploy as unresolved. Same join as the
-  // preview's `loadActiveThemeForCompose`, so both surfaces emit the
-  // same URL. A deleted asset (no live media row) drops the binding.
-  const themeRows = (await tx.execute(sql`
-    SELECT
-      t.tokens                       AS tokens,
-      t.logo_media_id::text          AS logo_media_id,
-      la.slug                        AS logo_slug,
-      la.mime                        AS logo_mime,
-      t.logo_dark_media_id::text     AS logo_dark_media_id,
-      lda.slug                       AS logo_dark_slug,
-      lda.mime                       AS logo_dark_mime,
-      t.favicon_media_id::text       AS favicon_media_id,
-      fa.slug                        AS favicon_slug,
-      fa.mime                        AS favicon_mime,
-      EXISTS (
-        SELECT 1 FROM media_variants fv
-        WHERE fv.asset_id = fa.id AND fv.variant = ${FAVICON_VARIANT}
-      )                              AS favicon_has_rendition,
-      t.social_share_media_id::text  AS social_share_media_id,
-      ssa.slug                       AS social_share_slug,
-      ssa.mime                       AS social_share_mime
-    FROM themes t
-    LEFT JOIN media_assets la  ON la.id  = t.logo_media_id         AND la.deleted_at  IS NULL
-    LEFT JOIN media_assets lda ON lda.id = t.logo_dark_media_id    AND lda.deleted_at IS NULL
-    LEFT JOIN media_assets fa  ON fa.id  = t.favicon_media_id      AND fa.deleted_at  IS NULL
-    LEFT JOIN media_assets ssa ON ssa.id = t.social_share_media_id AND ssa.deleted_at IS NULL
-    WHERE t.is_active = true
-    LIMIT 1
-  `)) as unknown as Array<{
-    tokens: unknown;
-    logo_media_id: string | null;
-    logo_slug: string | null;
-    logo_mime: string | null;
-    logo_dark_media_id: string | null;
-    logo_dark_slug: string | null;
-    logo_dark_mime: string | null;
-    favicon_media_id: string | null;
-    favicon_slug: string | null;
-    favicon_mime: string | null;
-    favicon_has_rendition: boolean;
-    social_share_media_id: string | null;
-    social_share_slug: string | null;
-    social_share_mime: string | null;
-  }>;
-  let activeTheme: ComposeTheme | undefined;
-  const tr = themeRows[0];
-  if (tr) {
-    const tokens = tr.tokens as ThemeDocument;
-    const asset = (
-      id: string | null,
-      slug: string | null,
-      mime: string | null,
-    ): ComposeThemeAsset | null =>
-      id === null || slug === null || mime === null
-        ? null
-        : { mediaId: id, url: buildMediaUrl(slug, "orig"), mime };
-    activeTheme = {
-      tokens,
-      assets: {
-        logo: asset(tr.logo_media_id, tr.logo_slug, tr.logo_mime),
-        logoDark: asset(tr.logo_dark_media_id, tr.logo_dark_slug, tr.logo_dark_mime),
-        favicon: faviconAsset(tr),
-        socialShare: asset(tr.social_share_media_id, tr.social_share_slug, tr.social_share_mime),
-      },
-    };
-  }
+  const tr = await readActiveThemeRow(tx);
+  const activeTheme = tr ? composeThemeOf(tr) : undefined;
 
   // issue #150 — font pass. Resolve the theme's web fonts ONCE per
   // build (self-hosted: hotlinking fonts.googleapis.com is a GDPR
@@ -3099,39 +2920,6 @@ async function pruneOldBuilds(
   } catch {
     // Builds dir doesn't exist yet, nothing to prune.
   }
-}
-
-/**
- * The bound favicon as the `<link rel="icon">` links it: a raster favicon
- * ships its small PNG rendition (`FAVICON_VARIANT`), ICO/SVG their own
- * bytes. `themes.set_asset` creates the rendition when the favicon is
- * bound, and `deploy.trigger` creates it (`themes.ensure_favicon_rendition`)
- * before the generator starts for a favicon bound before that rule. A
- * rendition still missing here means the build was started outside that
- * path: fail loudly instead of shipping the multi-MB original (CLAUDE.md
- * §2 — that original cost the page its LCP).
- */
-export function faviconAsset(row: {
-  favicon_media_id: string | null;
-  favicon_slug: string | null;
-  favicon_mime: string | null;
-  favicon_has_rendition: boolean;
-}): ComposeThemeAsset | null {
-  if (row.favicon_media_id === null || row.favicon_slug === null || row.favicon_mime === null) {
-    return null;
-  }
-  if (isRasterImageMime(row.favicon_mime) && !row.favicon_has_rendition) {
-    throw new Error(
-      `static-generator: the theme favicon (media ${row.favicon_slug}, ${row.favicon_mime}) has no ${FAVICON_VARIANT} rendition, ` +
-        "so the page would link the full-size original as its icon (a large download on every page load). " +
-        "Stage creates it before the build (themes.ensure_favicon_rendition); this build was started without that step. " +
-        `Next step: Stage again, or bind the favicon again (AI tool: set_theme_asset with slot "favicon" and mediaId ${row.favicon_media_id}).`,
-    );
-  }
-  return {
-    mediaId: row.favicon_media_id,
-    ...themeFaviconRendition(row.favicon_slug, row.favicon_mime),
-  };
 }
 
 /** #1647 — the modules of one page's composition with their zone, each once. */

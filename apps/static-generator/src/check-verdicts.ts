@@ -103,12 +103,19 @@ export class BuildVerdicts implements VerdictStore {
 
   /** The clean verdicts the checks of this fingerprint found, installed for this process. */
   static async open(tx: TransactionRunner): Promise<BuildVerdicts> {
-    const rows = (await tx.execute(sql`
-      SELECT id::text AS id, keys FROM check_verdicts
-      WHERE checks = ${VERDICT_CHECKS_FINGERPRINT}
-      ORDER BY id
-    `)) as unknown as { id: string; keys: Uint8Array }[];
-    const runs = rows.map((row) => {
+    return BuildVerdicts.over(await readVerdictRuns(tx));
+  }
+
+  /**
+   * Epic #1872 (the Stage pipeline) — the store over runs already read,
+   * installed for this process: a shard gets them from its bundle, the
+   * coordinator from {@link readVerdictRuns}.
+   */
+  static over(
+    stored: readonly VerdictRun[],
+    opts: { readonly install?: boolean } = {},
+  ): BuildVerdicts {
+    const runs = stored.map((row) => {
       const keys = Buffer.from(row.keys);
       if (keys.length % KEY_BYTES !== 0) {
         throw new Error(
@@ -119,8 +126,51 @@ export class BuildVerdicts implements VerdictStore {
       return { id: row.id, keys, count, used: new Uint8Array(Math.ceil(count / 8)) };
     });
     const store = new BuildVerdicts(runs);
-    useVerdictStore(store);
+    if (opts.install !== false) useVerdictStore(store);
     return store;
+  }
+
+  /**
+   * Epic #1872 — what this process's checks did with the store: the keys
+   * they found clean that it did not hold (sorted, back to back) and which
+   * of its keys they asked for (one bit per key, run after run). A shard
+   * reports it; the coordinator takes every shard's with {@link absorb}.
+   */
+  usage(): { readonly added: Buffer; readonly used: Buffer } {
+    return {
+      added: Buffer.concat([...this.#added.values()].sort(Buffer.compare)),
+      used: Buffer.concat(this.#runs.map((run) => Buffer.from(run.used))),
+    };
+  }
+
+  /** Take a {@link usage} another process reported over the same runs. */
+  absorb(usage: { readonly added: Uint8Array; readonly used: Uint8Array }): void {
+    const added = Buffer.from(usage.added);
+    if (added.length % KEY_BYTES !== 0) {
+      throw new Error(`a verdict report holds a key that is not ${KEY_BYTES} bytes long`);
+    }
+    const bytes = this.#runs.reduce((n, run) => n + run.used.length, 0);
+    if (usage.used.length !== bytes) {
+      throw new Error(
+        `a verdict report marks ${usage.used.length} bytes of keys, the store it was made over holds ${bytes}`,
+      );
+    }
+    for (let at = 0; at < added.length; at += KEY_BYTES) {
+      const key = added.subarray(at, at + KEY_BYTES);
+      if (this.#runs.some((run) => find(run.keys, run.count, key) !== -1)) continue;
+      this.#added.set(key.toString("base64"), Buffer.from(key));
+    }
+    let offset = 0;
+    for (const run of this.#runs) {
+      for (let i = 0; i < run.used.length; i += 1) {
+        const before = run.used[i] as number;
+        const now = before | (usage.used[offset + i] as number);
+        if (now === before) continue;
+        this.#hits += bitCount(now & ~before);
+        run.used[i] = now;
+      }
+      offset += run.used.length;
+    }
   }
 
   knownClean(check: VerdictCheck, input: string): boolean {
@@ -181,6 +231,28 @@ export class BuildVerdicts implements VerdictStore {
     this.#lastKey = key;
     return key;
   }
+}
+
+/** One stored run of clean-verdict keys: its row id and its keys, sorted, back to back. */
+export interface VerdictRun {
+  readonly id: string;
+  readonly keys: Uint8Array;
+}
+
+/** The stored runs of the current checks' fingerprint, oldest first. */
+export async function readVerdictRuns(tx: TransactionRunner): Promise<VerdictRun[]> {
+  return (await tx.execute(sql`
+    SELECT id::text AS id, keys FROM check_verdicts
+    WHERE checks = ${VERDICT_CHECKS_FINGERPRINT}
+    ORDER BY id
+  `)) as unknown as VerdictRun[];
+}
+
+/** How many bits of a byte are set. */
+function bitCount(byte: number): number {
+  let n = 0;
+  for (let b = byte; b !== 0; b &= b - 1) n += 1;
+  return n;
 }
 
 /** The index of `key` in a sorted run of `count` keys, or -1 (binary search, exact match only). */

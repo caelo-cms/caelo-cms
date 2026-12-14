@@ -321,6 +321,66 @@ function pageTypeSeoOf(pageId: string, raw: unknown): PageTypeSeo | undefined {
   return parsed.data;
 }
 
+/** A page's SEO row as {@link prepareSeoPass} reads it ({@link readSeoBundleRows}). */
+export type SeoBundleRow = HeadFieldRow & {
+  page_id: string;
+  slug: string;
+  current_path: string;
+  title: string;
+  short_title: string;
+  type_seo: unknown;
+  page_type_id: string;
+  changefreq: string;
+  priority: number | string;
+  canonical_override: string | null;
+  og_image_asset_id: string | null;
+  updated_at: Date | string;
+  first_published_at: Date | string | null;
+  own_rows_at: Date | string;
+};
+
+/**
+ * The SEO rows of `ids` (one statement, the ids bound as jsonb): each page
+ * with its `pages_seo` row, its page type's SEO and the latest date of
+ * those rows. A page without a `pages_seo` row reads as the column defaults
+ * (migrations 0027, 0894): the coalesces spell those defaults where the
+ * LEFT JOIN finds no row.
+ */
+export async function readSeoBundleRows(
+  tx: TransactionRunner,
+  ids: readonly string[],
+): Promise<SeoBundleRow[]> {
+  if (ids.length === 0) return [];
+  return (await tx.execute(sql`
+    SELECT
+      p.id::text AS page_id, p.slug, p.current_path, p.title, p.short_title,
+      coalesce(s.seo_title, '') AS seo_title,
+      coalesce(s.meta_description, '') AS meta_description,
+      coalesce(s.og_title, '') AS og_title,
+      coalesce(s.og_description, '') AS og_description,
+      coalesce(s.noindex, false) AS noindex,
+      coalesce(s.nofollow, false) AS nofollow,
+      coalesce(s.noarchive, false) AS noarchive,
+      coalesce(s.nosnippet, false) AS nosnippet,
+      coalesce(s.noimageindex, false) AS noimageindex,
+      s.max_snippet, coalesce(s.max_image_preview, 'large') AS max_image_preview,
+      s.max_video_preview, coalesce(s.value_origins, '{}'::jsonb) AS value_origins,
+      s.autofilled_at, s.optimized_at,
+      coalesce(s.changefreq, 'weekly') AS changefreq,
+      coalesce(s.priority, 0.5) AS priority,
+      s.canonical_url AS canonical_override,
+      s.og_image_asset_id::text AS og_image_asset_id,
+      pt.definition->'seo' AS type_seo, pt.id::text AS page_type_id,
+      p.updated_at, p.first_published_at,
+      GREATEST(p.updated_at, s.updated_at, pt.updated_at) AS own_rows_at
+    FROM pages p
+    JOIN page_types pt ON pt.id = p.page_type_id
+    LEFT JOIN pages_seo s ON s.page_id = p.id
+    WHERE p.id IN (SELECT jsonb_array_elements_text(${jsonb(ids)})::uuid)
+      AND p.deleted_at IS NULL
+  `)) as unknown as SeoBundleRow[];
+}
+
 /**
  * Prepare the SEO pass of a build (#1271: so pages can be written batch by
  * batch instead of all held for one pass). Loads every page's SEO row in
@@ -338,6 +398,12 @@ export async function prepareSeoPass(args: {
   media: MediaPass;
   /** Every page this build renders (page 1 of each paginated overview). */
   pageIds: readonly string[];
+  /**
+   * Epic #1872 (the Stage pipeline) — the pages' SEO rows, read already
+   * ({@link readSeoBundleRows}): a shard gets them with its chunk. Absent:
+   * the pass reads them.
+   */
+  rows?: readonly SeoBundleRow[];
   settings: SiteSeoSettings;
   /** The target's page emission style (v0.2.85). Every URL of the pass
    *  — canonical, sitemap `<loc>`, plugin hreflang — follows it (#590). */
@@ -374,57 +440,16 @@ export async function prepareSeoPass(args: {
   const urlArgs = { siteBaseUrl: settings.siteBaseUrl, pageUrlStyle };
 
   // Every page's sidecar SEO row — by id: slugs repeat across parents
-  // once pages nest (epic #690). One statement, the ids bound as jsonb.
+  // once pages nest (epic #690).
   const seoBundles: PageSeoBundle[] = [];
   const BUNDLE_BATCH = 1000;
   for (let at = 0; at < args.pageIds.length; at += BUNDLE_BATCH) {
     const ids = args.pageIds.slice(at, at + BUNDLE_BATCH);
-    // A page without a row reads as the column defaults (migrations 0027,
-    // 0894): the coalesces below spell those defaults where the LEFT JOIN
-    // finds no row.
-    const rows = (await tx.execute(sql`
-      SELECT
-        p.id::text AS page_id, p.slug, p.current_path, p.title, p.short_title,
-        coalesce(s.seo_title, '') AS seo_title,
-        coalesce(s.meta_description, '') AS meta_description,
-        coalesce(s.og_title, '') AS og_title,
-        coalesce(s.og_description, '') AS og_description,
-        coalesce(s.noindex, false) AS noindex,
-        coalesce(s.nofollow, false) AS nofollow,
-        coalesce(s.noarchive, false) AS noarchive,
-        coalesce(s.nosnippet, false) AS nosnippet,
-        coalesce(s.noimageindex, false) AS noimageindex,
-        s.max_snippet, coalesce(s.max_image_preview, 'large') AS max_image_preview,
-        s.max_video_preview, coalesce(s.value_origins, '{}'::jsonb) AS value_origins,
-        s.autofilled_at, s.optimized_at,
-        coalesce(s.changefreq, 'weekly') AS changefreq,
-        coalesce(s.priority, 0.5) AS priority,
-        s.canonical_url AS canonical_override,
-        s.og_image_asset_id::text AS og_image_asset_id,
-        pt.definition->'seo' AS type_seo, pt.id::text AS page_type_id,
-        p.updated_at, p.first_published_at,
-        GREATEST(p.updated_at, s.updated_at, pt.updated_at) AS own_rows_at
-      FROM pages p
-      JOIN page_types pt ON pt.id = p.page_type_id
-      LEFT JOIN pages_seo s ON s.page_id = p.id
-      WHERE p.id IN (SELECT jsonb_array_elements_text(${jsonb(ids)})::uuid)
-        AND p.deleted_at IS NULL
-    `)) as unknown as (HeadFieldRow & {
-      page_id: string;
-      slug: string;
-      current_path: string;
-      title: string;
-      short_title: string;
-      type_seo: unknown;
-      page_type_id: string;
-      changefreq: string;
-      priority: number | string;
-      canonical_override: string | null;
-      og_image_asset_id: string | null;
-      updated_at: Date | string;
-      first_published_at: Date | string | null;
-      own_rows_at: Date | string;
-    })[];
+    const wanted = args.rows === undefined ? null : new Set(ids);
+    const rows =
+      wanted === null
+        ? await readSeoBundleRows(tx, ids)
+        : (args.rows ?? []).filter((r) => wanted.has(r.page_id));
     const iso = (v: Date | string): string => (v instanceof Date ? v.toISOString() : String(v));
     for (const r of rows) {
       seoBundles.push({

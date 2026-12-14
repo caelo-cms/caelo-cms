@@ -24,6 +24,7 @@ import {
   createSiteLinkIndex,
   type LinkIndexMedia,
   type LinkIndexPage,
+  type LinkPageVariant,
   type LinkRenderEnv,
   type PageUrlStyle,
   type SiteLinkIndex,
@@ -80,13 +81,28 @@ export async function loadBuildLinkIndex(
     pages.length > 0 && (await plugins.hasLinkResolveContributors())
       ? await plugins.resolveLinkVariants(pages.map((p) => p.id))
       : undefined;
+  return buildLinkIndexOf({ pages, media, targetEnv, pageUrlStyle, pageVariants });
+}
+
+/**
+ * Epic #1872 (the Stage pipeline) — the link index of a build over rows
+ * already read: a shard builds it from its bundle's tables.
+ */
+export function buildLinkIndexOf(args: {
+  readonly pages: readonly (LinkIndexPage & { readonly title: string })[];
+  readonly media: readonly LinkIndexMedia[];
+  readonly targetEnv: "dev" | "staging" | "production";
+  readonly pageUrlStyle: PageUrlStyle;
+  readonly pageVariants?: ReadonlyMap<string, LinkPageVariant> | undefined;
+}): BuildLinkIndex {
+  const { pages, media, pageVariants } = args;
   const titles = new Map(pages.map((p) => [p.id, p.title]));
   return {
     ...createSiteLinkIndex({
       pages,
       media,
-      env: linkEnvOfTarget(targetEnv),
-      pageUrlStyle,
+      env: linkEnvOfTarget(args.targetEnv),
+      pageUrlStyle: args.pageUrlStyle,
       ...(pageVariants ? { pageVariants } : {}),
     }),
     titleOf: (pageId) => titles.get(pageId) ?? null,

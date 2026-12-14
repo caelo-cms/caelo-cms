@@ -146,6 +146,26 @@ export async function loadNestedModules(
 }
 
 /**
+ * Epic #1872 (the Stage pipeline) — a batch's nested modules over rows
+ * already read: a shard builds them from its chunk's instances and its
+ * bundle's module definitions. `modules` lists the definitions the batch's
+ * refs name, as {@link loadNestedModules} would have loaded them.
+ */
+export function nestedModulesOf(
+  modules: ReadonlyMap<string, NestedModuleResource>,
+  instances: ReadonlyMap<string, NestedContentInstanceResource>,
+  contentTimes: ContentTimes,
+): LoadedNestedModules {
+  return {
+    getModule: (id) => modules.get(id) ?? null,
+    getContentInstance: (id) => instances.get(id) ?? null,
+    modules: [...modules.values()],
+    contentInstanceIds: [...instances.keys()],
+    contentTimes,
+  };
+}
+
+/**
  * A batch's nested modules: the resolver, plus what it loaded — the
  * batch's `list-resolve` scope reads which of them show lists (#1307).
  */

@@ -252,6 +252,19 @@ export class ContentStates {
     );
   }
 
+  /**
+   * Epic #1872 (the Stage pipeline) — the record these states were read
+   * from, as {@link fromRecord} takes it: the coordinator reads it once
+   * and ships it to the shards with the bundle.
+   */
+  liveRecord(): {
+    readonly base: number | null;
+    readonly live: ReadonlyMap<string, LiveState>;
+    readonly latestLiveAt: string | null;
+  } {
+    return { base: this.base, live: this.live, latestLiveAt: this.latestLiveAt };
+  }
+
   /** Record one indexable page (page 1 of a paginated overview). */
   record(page: RecordedPage): void {
     if (this.recorded.has(page.pageId)) {

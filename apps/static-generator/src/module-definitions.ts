@@ -186,6 +186,40 @@ function definitionOf(row: DefinitionRow): ModuleDefinition {
   };
 }
 
+/**
+ * Epic #1872 (the Stage pipeline) — a definition from the columns a bundle
+ * or a chunk carries it by.
+ */
+export function moduleDefinitionOf(row: {
+  readonly id: string;
+  readonly version: string;
+  readonly slug: string;
+  readonly displayName: string;
+  readonly html: string;
+  readonly css: string;
+  readonly js: string;
+  readonly fields: string | null;
+  readonly updatedAt: number;
+}): ModuleDefinition {
+  if (row.fields === null) {
+    throw new Error(
+      `static-generator: module ${row.id} at version ${row.version} carries no fields column (a Caelo bug)`,
+    );
+  }
+  return {
+    moduleId: row.id,
+    version: row.version,
+    slug: row.slug,
+    displayName: row.displayName,
+    html: row.html,
+    css: row.css,
+    js: row.js,
+    fieldsJson: row.fields,
+    fields: parseModuleFields(row.fields),
+    updatedAt: row.updatedAt,
+  };
+}
+
 /** The build's module definitions (see the file header). */
 export class ModuleDefinitions {
   readonly #maxChars: number;
@@ -289,6 +323,33 @@ export class ModuleDefinitions {
       definitions.set(r.id, def);
     }
     return definitions;
+  }
+
+  /**
+   * Epic #1872 (the Stage pipeline) — every live main-line module's
+   * definition, read once (one statement): the coordinator ships them with
+   * the bundle and holds them here, so a chunk's read asks for a module's
+   * code again only when its version moved since.
+   */
+  async all(tx: TransactionRunner): Promise<ModuleDefinition[]> {
+    const rows = await this.#read(
+      tx,
+      sql`
+        SELECT id::text AS id, xmin::text AS version,
+               slug, display_name, html, css, js, fields::text AS fields, updated_at
+        FROM modules
+        WHERE deleted_at IS NULL
+          AND chat_branch_id IS NULL
+        ORDER BY id
+      `,
+    );
+    return rows.map((r) => this.#hold(definitionOf(r)));
+  }
+
+  /** The cached definition of `id` at `version`, or undefined when the cache holds another or none. */
+  heldAt(id: string, version: string): ModuleDefinition | undefined {
+    const def = this.#byId.get(id);
+    return def?.version === version ? def : undefined;
   }
 
   /** How many statements read definitions (for the statement-count tests). */
