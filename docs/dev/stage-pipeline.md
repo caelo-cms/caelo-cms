@@ -396,9 +396,12 @@ summary. It prints one JSON line per chunk on stdout
 | 1 | a chunk failed; its result says why, when it could be written |
 | 2 | bad invocation, unreadable manifest, a URL scheme without a transport, a bundle segment that does not match its digest, other consumers than the manifest names |
 
-A shard that is started again (a retried task) renders all its chunks again.
-Its outputs are deterministic for a run, so writing an object a second time
-is harmless; the coordinator takes the first result it sees.
+A shard runs once per run. The coordinator deletes a chunk's input, pack,
+index and result as soon as it has taken the chunk in, so a shard started
+again would wait for an input that never comes back and fail only after
+`inputWaitMs`. A launcher therefore starts each shard exactly once (the
+render job runs with no task retries); a shard that dies fails the run at
+once, and the next Stage discards what the run left.
 
 Resources: one vCPU and 2 GiB. A shard holds the bundle, one chunk input and
 the chunk it renders (in pieces of 8 MB of HTML), whatever the site's size.
@@ -851,6 +854,14 @@ writes into the base; a publisher's upload carries the served build's file
 list over. Where an output cannot start from the base, and in a Stage that
 renders most pages, every kept file is taken over by a `keep`, as before.
 
+**The build's file list.** The assembly knows every file of a local build
+directory (the pages' files, the scripts, the site-level files, the media
+and fonts linked into it) and returns the list (`AssembledSite.files`).
+`deploy.trigger` hands it to the publisher (`publishStaging({ files })`),
+and the self-hosted publisher writes the manifest staging is served by from
+it instead of walking a directory per page. The Stage tests compare the
+manifest with a walk of the directory after every Stage.
+
 **Derived state** (CLAUDE.md §2): rebuilt from source by a build of every
 page (`stage_pipeline.rebuild` empties the record; "Build everything again"
 does it for one Stage); maintained == rebuilt is
@@ -873,6 +884,14 @@ backfill: without a record the first Stage builds every page.
   first Stage after an update render every page again, from kept content.
 - The quality audit keeps its per-page facts by the generator's record
   (`stage_page_records`); after a pipeline Stage it reads every page.
+- A shard's process loads more than it uses: the generator's render code
+  imports the entry points of `@caelo-cms/query-api` (for the SQL helpers)
+  and `@caelo-cms/plugin-host`, so a shard loads about 500 modules, the
+  Query API's adapter and its driver module among them. It holds no
+  address to open a connection with (section 13). Taking the adapter out
+  of what a shard loads needs a driver-free entry of the Query API and a
+  render path that does not import the plugin host's entry; it would also
+  shorten a shard's start.
 
 ## 13. Parity and tests
 
@@ -895,7 +914,9 @@ backfill: without a record the first Stage builds every page.
 - **No database in a shard:** the shard CLI refuses to start with a database
   URL in its environment (`shard-cli.test.ts`); the passes' one transaction
   handle in a shard throws on use; the child launcher strips every database
-  and secret variable.
+  and secret variable; `shard-imports.test.ts` follows every module the
+  shard's entry loads and fails on a database driver other than the Query
+  API adapter's, or on a second module that loads one.
 - **Consumers:** `consumers.test.ts` (the registry, attachments);
   `pipeline-consumers.integration.test.ts` runs real Stages with a consumer
   from outside the generator and its host part: the per-page value and the

@@ -115,6 +115,14 @@ export interface AssembledSite {
   readonly siteFiles: Readonly<Record<string, string>>;
   /** The build's shared assets by path ({@link BuildAssets}). */
   readonly assets: BuildAssets;
+  /**
+   * Every file of a local build directory, by path: the pages' files, the
+   * scripts, the site-level files and the media and fonts linked into it.
+   * The build's own description is among them. A publisher that serves
+   * the directory takes this list and does not walk a directory of every
+   * page. Null for an output without a directory.
+   */
+  readonly files: readonly string[] | null;
   readonly unpublishedLinkTargets: readonly UnpublishedLinkTarget[];
   readonly crossVariantLinks: readonly CrossVariantLink[];
   readonly truncatedLists: readonly TruncatedListReport[];
@@ -565,6 +573,9 @@ export class SiteAssembly {
     }
 
     // #1271 — the build's description: what the publisher delivers from the stores.
+    // Written on every build, never skipped as "the base holds the same
+    // bytes": an upload that starts from the served build refuses a build
+    // that sent no asset references.
     await output.write({
       relPath: ASSET_REFERENCES_FILE,
       content: serializeAssetReferences({
@@ -636,6 +647,16 @@ export class SiteAssembly {
       },
       siteFiles: siteHashes,
       assets: assetPaths,
+      files: output.local
+        ? [
+            ...new Set([
+              ...servedPaths,
+              ASSET_REFERENCES_FILE,
+              // Linked into the directory; a referencing build has none there.
+              ...(args.delivery === "link" ? assetPaths.delivered : []),
+            ]),
+          ]
+        : null,
       unpublishedLinkTargets: reports.unpublishedLinkTargets,
       crossVariantLinks: reports.crossVariantLinks,
       truncatedLists: reports.truncatedLists,

@@ -1536,6 +1536,7 @@ async function runTrigger(
         target,
         servedStagingLocation,
         ...(upload ? { upload } : {}),
+        ...(subprocess.files ? { files: subprocess.files } : {}),
       });
       publishSummary = summary as Record<string, unknown>;
       timer.include("publish", publishPhases ?? []);

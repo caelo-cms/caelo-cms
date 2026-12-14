@@ -310,6 +310,32 @@ class Turn {
   }
 }
 
+/**
+ * The parts of one step, timed: wall and this process's CPU. Each of the
+ * steps measured this way grows with the site, so a Stage of one page pays
+ * every part (`<step>.<part>` in the run's phases).
+ */
+class Parts {
+  readonly phases: PhaseTiming[] = [];
+  readonly #step: string;
+  #at = performance.now();
+  #cpu = process.cpuUsage();
+  constructor(step: string) {
+    this.#step = step;
+  }
+  /** Close the part that ran since the previous one (or construction). */
+  lap(part: string): void {
+    const cpu = process.cpuUsage(this.#cpu);
+    this.phases.push({
+      phase: `${this.#step}.${part}`,
+      ms: Math.round(performance.now() - this.#at),
+      cpuMs: Math.round((cpu.user + cpu.system) / 1000),
+    });
+    this.#at = performance.now();
+    this.#cpu = process.cpuUsage();
+  }
+}
+
 function parseJson(bytes: Uint8Array, what: string): unknown {
   try {
     return JSON.parse(Buffer.from(bytes).toString("utf8"));
@@ -399,6 +425,8 @@ interface PlannedRecord {
   readonly noReuse: string | null;
   /** The kept content objects were written by another code of the content read: all of them go. */
   readonly contentReset: boolean;
+  /** Where the plan spent its time (`plan.<part>`). */
+  readonly phases: readonly PhaseTiming[];
 }
 
 /** Delete `entries` of a purge list from `store`: keys, and prefixes (written with a trailing slash). */
@@ -429,6 +457,7 @@ async function planRun(
 ): Promise<PlannedRecord> {
   const { runId } = args;
   const { targetId } = args.record;
+  const parts = new Parts("plan");
   const opened = await deps.inTx("stage_pipeline.open", (tx) =>
     openGeneration(tx, targetId, runId),
   );
@@ -466,9 +495,11 @@ async function planRun(
     }
   }
 
+  parts.lap("open");
   const faces = facesOf(inputs);
   const siteKey = pipelineSiteKey(inputs, ctx);
   const now = planNowOf(inputs, faces, siteKey);
+  parts.lap("faces");
   const base =
     state.gen === 0 || state.runId === null || state.siteKey === null
       ? null
@@ -520,13 +551,16 @@ async function planRun(
       if (answer !== "more") ownChanged = answer;
     }
   }
+  parts.lap("own-changes");
 
   return deps.inTx("stage_pipeline.plan", async (tx) => {
     const recorded = await loadRecordedPages(tx, targetId);
+    parts.lap("record-rows");
     const groups = await loadKeyGroups(tx, targetId);
     const withFindings = await pagesWithFindings(tx, targetId);
     const changes = await loadChanges(tx, targetId, args.record.keysThrough);
     const built = new Set([...recorded].filter(([, r]) => r.built).map(([id]) => id));
+    parts.lap("groups-findings-changes");
     let force = args.record.force;
     if (force === null && base !== null) {
       const served = await newestStagedBuild(tx, targetId);
@@ -552,6 +586,7 @@ async function planRun(
       if (!(e instanceof RecordUnreadable)) throw e;
       plan = await planWith(`the pipeline's record cannot be planned from: ${e.message}`);
     }
+    parts.lap("reach");
     // #1881 — the sample check: a few pages the plan keeps are built again
     // and must come out as the record says.
     const reached = plan.kind === "incremental" ? plan.render : null;
@@ -577,6 +612,7 @@ async function planRun(
       reached === null ? null : [...reached, ...sample],
     );
     if (missing.count > 0) throw new MissingMetaDescriptionRefusal(missing);
+    parts.lap("sample");
     const renders = reached === null ? inputs.host.pageRows.length : reached.size + sample.size;
     // Whether a page may be rendered from its kept content, and why not.
     const noReuse =
@@ -611,6 +647,7 @@ async function planRun(
               })
               .map((p) => p.page_id),
           );
+    parts.lap("reusable");
     return {
       session: {
         targetId,
@@ -631,6 +668,7 @@ async function planRun(
       reusable,
       noReuse,
       contentReset,
+      phases: parts.phases,
     };
   });
 }
@@ -868,11 +906,14 @@ export async function runPipelineBuild(
     timer.lap("read-site");
 
     // 2. The plan: the pages the changes reach, in chunks by page id.
+    const contextParts = new Parts("plan");
     const ctx = siteContextOf(inputs);
+    contextParts.lap("site-context");
     const planned =
       args.record === undefined
         ? null
         : await planRun(deps, { ...args, record: args.record }, inputs, ctx);
+    const chunkParts = new Parts("plan");
     const session = planned?.session ?? null;
     const plan = planned?.plan ?? null;
     const built: readonly PageRow[] = inputs.host.pageRows;
@@ -912,6 +953,9 @@ export async function runPipelineBuild(
     const store = backend.store;
     runStore = store;
     timer.lap("plan");
+    chunkParts.lap("chunks");
+    timer.record([...contextParts.phases, ...(planned?.phases ?? []), ...chunkParts.phases]);
+    const keptParts = new Parts("kept-pages");
 
     // What the last Stage kept of its pages: their entries for the site
     // files and their files' paths, and the build's shared assets.
@@ -925,6 +969,7 @@ export async function runPipelineBuild(
       }
       baseLines = entryLinesOf(Buffer.from(bytes).toString("utf8"));
     }
+    keptParts.lap("read-entries");
     const assetsLine = baseLines?.get(ASSETS_LINE);
     const baseAssets: BuildAssets =
       assetsLine === undefined
@@ -943,6 +988,7 @@ export async function runPipelineBuild(
       kept.length > renders.length
         ? await args.output.startFrom(planned.baseRunId)
         : false;
+    keptParts.lap("start-from-served");
     const assembly = new SiteAssembly({
       runId,
       root: args.root,
@@ -1017,6 +1063,8 @@ export async function runPipelineBuild(
       }
     }
     timer.lap("kept-pages");
+    keptParts.lap("entries");
+    timer.record(keptParts.phases);
 
     // Content reuse is checked on every Stage that uses it: a few of the
     // pages rendered from kept content are read from Postgres, and what
@@ -1505,6 +1553,7 @@ export async function runPipelineBuild(
     const retire: string[] = [];
     const retireRuns = new Set<string>();
     if (session !== null && planned !== null) {
+      const recordParts = new Parts("record");
       const builtIds = new Set(built.map((p) => p.page_id));
       const unbuilt: IngestPage[] = [];
       for (const [pageId, face] of planned.faces) {
@@ -1557,6 +1606,7 @@ export async function runPipelineBuild(
           }
         });
       }
+      recordParts.lap("unbuilt-and-gone");
       // What page sets read of every page now: the next plan's "before".
       await deps.backend.store.put(
         pipelineKeys.faces(runId),
@@ -1564,6 +1614,7 @@ export async function runPipelineBuild(
           Object.fromEntries([...planned.faces].map(([id, f]) => [id, setFaceOf(f.face)])),
         ),
       );
+      recordParts.lap("faces");
       // What the consumers kept of a chunk goes once no row names the
       // chunk: a whole run's by its prefix when no kept page is of that
       // run, else chunk by chunk.
@@ -1618,6 +1669,8 @@ export async function runPipelineBuild(
         retire.push(pipelineKeys.content(row.contentRun as string, row.contentChunk as number));
       }
       timer.lap("record");
+      recordParts.lap("retire");
+      timer.record(recordParts.phases);
     }
     // The Stage's link check: the reference findings that stand for the
     // pages it rendered and the pages it kept, recorded on the run.
@@ -1634,6 +1687,7 @@ export async function runPipelineBuild(
           });
 
     // 7. The site files, from every built page's entries.
+    timer.lap("reference-check");
     const assembled = await deps.inTx("stage_pipeline.site_files", (tx) => assembly.finish(tx));
     timer.lap("site-files");
     timer.record([...assembled.phases]);
@@ -1642,6 +1696,7 @@ export async function runPipelineBuild(
     if (session !== null) {
       entryLines.push(`${ASSETS_LINE}\t${JSON.stringify(assembled.assets)}`);
       await deps.backend.store.put(pipelineKeys.entries(runId), entryLines.join("\n"));
+      timer.lap("entries");
     }
 
     // The check verdicts, after the build, in a transaction of their own.

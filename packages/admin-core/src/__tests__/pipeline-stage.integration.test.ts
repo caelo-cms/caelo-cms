@@ -21,7 +21,12 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { localBuildPluginServicesFor, resetPluginHost } from "@caelo-cms/plugin-host";
-import { type BuildOutput, type DeployTarget, DiskOutput } from "@caelo-cms/static-generator";
+import {
+  BUILD_INTERNAL_FILES,
+  type BuildOutput,
+  type DeployTarget,
+  DiskOutput,
+} from "@caelo-cms/static-generator";
 import { resolveGeneratorCli, runGenerator } from "../deploy/generator-subprocess.js";
 import { readStagedChanges } from "../search-feed/live-versions.js";
 import { runPipelineBuild } from "../stage/pipeline/coordinator.js";
@@ -100,6 +105,14 @@ async function expectOracleEquals(staged: OracleStage): Promise<void> {
   const oracleDir = join(site.root, "output/oracle/builds", runId);
   const stageFiles = await filesOf(staged.buildDir);
   expect(stageFiles).toEqual(await filesOf(oracleDir));
+  // The manifest staging is served by names the directory's files, as the
+  // Stage listed them: the publisher walked nothing.
+  const manifest = JSON.parse(await readFile(`${staged.buildDir}.manifest.json`, "utf8")) as {
+    files: Record<string, unknown>;
+  };
+  expect(Object.keys(manifest.files).sort()).toEqual(
+    stageFiles.filter((file) => !BUILD_INTERNAL_FILES.has(file)),
+  );
   for (const file of stageFiles) {
     expect({ file, bytes: await comparable(staged.buildDir, file) }).toEqual({
       file,
