@@ -1088,6 +1088,14 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
             probe: async (elapsedMs) => {
               const probe = await probeStage(pg, elapsedMs);
               probes.push(probe);
+              // A process the kernel killed for memory (the generator child,
+              // the largest) leaves the Stage waiting without a word.
+              const killed = timeline.oomKillsSince();
+              if (killed.admin > 0 || killed.postgres > 0) {
+                throw new Error(
+                  `the kernel killed ${killed.admin} process(es) in the admin container and ${killed.postgres} in Postgres's for memory during the Stage (memory.events oom_kill); it would wait without a word`,
+                );
+              }
               console.log(
                 `[scenarios] ${scenario} after ${probe.t} s: ${JSON.stringify(probe).slice(0, 4000)}`,
               );
