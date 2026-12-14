@@ -173,9 +173,16 @@ export async function runShard(args: {
       try {
         const input = await awaitInput(chunk, manifest.inputWaitMs, args.signal);
         const rendered = await renderer.render(input);
+        const sharedText = new Map(rendered.shared.map((f) => [f.relPath, f.content]));
         const checked = await runConsumers(
           rendered.pages.map(renderedPageOf),
-          { targets: ctx.targets, env: "staging", site: ctx.site, module: rendered.moduleOf },
+          {
+            targets: ctx.targets,
+            env: "staging",
+            site: ctx.site,
+            module: rendered.moduleOf,
+            sharedFile: (relPath) => sharedText.get(relPath),
+          },
           consumers,
         );
         const pack = buildPack({ runId: manifest.runId, chunk: chunk.index }, rendered, checked);
@@ -202,7 +209,7 @@ export async function runShard(args: {
           pack: { bytes: pack.files.length, sha256: sha256Hex(pack.files) },
           packIndex: { bytes: index.length, sha256: sha256Hex(index) },
           ...(attachments.length > 0 ? { attachments } : {}),
-          phases: [...rendered.phases],
+          phases: [...rendered.phases, ...checked.phases],
         };
       } catch (e) {
         ok = false;

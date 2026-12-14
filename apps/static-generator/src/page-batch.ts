@@ -9,7 +9,7 @@
  */
 
 import type { BuildPluginServices, PageDataCut } from "@caelo-cms/plugin-host";
-import type { TransactionRunner } from "@caelo-cms/query-api";
+import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import {
   type ComposeField,
   type NestedRefValue,
@@ -249,6 +249,12 @@ export async function readPlacements(
   modules: ModuleDefinitions,
 ): Promise<ModuleRow[]> {
   for (let attempt = 1; ; attempt += 1) {
+    // The placements are found by their pages (the primary key's index)
+    // and put in order while a row is still narrow; the joins keep that
+    // order, so the content values are never sorted. Asking for the pages
+    // through a set-returning subquery made the planner scan every
+    // placement of the site once per batch, and the order was taken over
+    // rows that carried the values: together 60 % of the statement.
     const placed = (await tx.execute(sql`
       SELECT pm.page_id::text AS page_id, pm.block_name, pm.position,
              pm.module_id::text AS module_id,
@@ -256,29 +262,39 @@ export async function readPlacements(
              ci.values::text AS content_values,
              ci.updated_at AS content_updated_at,
              pm.content_instance_id::text AS content_instance_id,
-             pm.sync_mode,
-             -- #1752 — decided on the stored content, before content variants.
-             EXISTS (
-               SELECT 1 FROM pages_seo s
-                WHERE s.page_id = pm.page_id
-                  AND s.nosnippet_content ? pm.content_instance_id::text
-             ) AS nosnippet
-      FROM page_modules pm
+             pm.sync_mode
+      FROM (
+        SELECT pm.page_id, pm.block_name, pm.position, pm.module_id, pm.content_instance_id,
+               pm.sync_mode
+        FROM page_modules pm
+        WHERE pm.page_id = ANY(${uuidArray(pageIds)})
+        ORDER BY pm.page_id, pm.block_name ASC, pm.position ASC
+        OFFSET 0
+      ) pm
         JOIN modules m            ON m.id  = pm.module_id
         -- PR #61 follow-up — every placement carries a
         -- content_instance_id (page_modules schema, v0.12.0); join
         -- is INNER because the column is NOT NULL. ci.values fills
         -- the module's curly-brace placeholders.
         JOIN content_instances ci ON ci.id = pm.content_instance_id
-      WHERE pm.page_id IN (SELECT jsonb_array_elements_text(${jsonb(pageIds)})::uuid)
-        AND m.deleted_at IS NULL
+      WHERE m.deleted_at IS NULL
         -- v0.9.0 — main-only.
         AND m.chat_branch_id IS NULL
       ORDER BY pm.page_id, pm.block_name ASC, pm.position ASC
-    `)) as unknown as (Omit<ModuleRow, "module"> & {
-      module_version: string;
-      nosnippet: boolean;
-    })[];
+    `)) as unknown as (Omit<ModuleRow, "module" | "nosnippet"> & { module_version: string })[];
+    // #1752 — the contents a page keeps out of snippets, decided on the
+    // stored content, before content variants: few pages name any, so they
+    // are read per page, not looked up per placement.
+    const withheld = new Map(
+      (
+        (await tx.execute(sql`
+          SELECT s.page_id::text AS page_id, s.nosnippet_content::text AS contents
+          FROM pages_seo s
+          WHERE s.page_id = ANY(${uuidArray(pageIds)})
+            AND s.nosnippet_content <> '[]'::jsonb
+        `)) as unknown as { page_id: string; contents: string }[]
+      ).map((r) => [r.page_id, new Set(JSON.parse(r.contents) as unknown[])]),
+    );
     const { definitions, moved } = await modules.atVersions(
       tx,
       new Map(placed.map((r) => [r.module_id, r.module_version])),
@@ -291,7 +307,11 @@ export async function readPlacements(
             `static-generator: the definition of placed module ${r.module_id} was not taken (a Caelo bug)`,
           );
         }
-        return { ...r, module };
+        return {
+          ...r,
+          nosnippet: withheld.get(r.page_id)?.has(r.content_instance_id) === true,
+          module,
+        };
       });
     }
     if (attempt === PLACEMENT_READS) {
