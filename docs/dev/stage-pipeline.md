@@ -486,10 +486,24 @@ Beside them, in the store, and never read by a shard:
 | `packs/<run>/<chunk>.json` | the coordinator's validated copy of a pack index: each page's entries, read keys in full, references, findings | while a page row names it |
 | `faces/<run>.json` | what page sets read of every page when the run's Stage was built: the next plan's "before" for a page whose face changed | while that Stage is the record |
 
-**What is stored of a page's read keys.** All of them but its own `page:`
-key, whose only reader is the page itself. The keys many pages share (the
-chrome's modules, the menu's link targets) are a group, stored once and named
-by each page's row; the groups are chosen by the build record's own
+**What is stored of a page's read keys.** All of them but two kinds whose
+readers the site's own data names:
+
+- its own `page:` key, whose only reader is the page itself;
+- the keys of the content instances it holds by structure: the instances
+  placed on it and the ones those list in their stored values, at any depth
+  (`structuralInstancesOf`). When such an instance changes, the planner
+  finds the page by walking up `content_instance_refs` (who lists it) to the
+  placements in `page_modules` (`structuralReaders`). A page that no longer
+  holds the instance lost a placement or had a parent's values changed, and
+  either is a changed key that reaches the page by itself. On the
+  measurement's fixture this takes a page's stored keys from 37 to fewer
+  than one.
+
+An instance a page reaches another way (a module field's default, a shared
+list's entry, the layout's chrome) keeps its key. The keys many pages share
+(the chrome's modules, the menu's link targets) are a group, stored once and
+named by each page's row; the groups are chosen by the build record's own
 `planKeyRows`. A page that reads the same keys again (its `keys_digest`)
 writes no key row and reads none.
 
@@ -523,6 +537,14 @@ No walk over stored values runs before the build. A target whose link face
 moves (its path, its status) re-renders the pages that link to it, by their
 `target:` read keys, so a kept page's findings are never stale.
 
+**The sample check** (#1881) is the generator's: a few kept pages at random
+and one of every template and page type are built again, in the run's first
+chunks, and must come out as the record says (the same files by their
+digest, the same entries as the kept index holds). A difference stops the
+run before a file is kept; `deploy.trigger` files the bug and builds every
+page in the same Stage. The sampled pages' reads go with the mismatch, so a
+change that landed while the Stage built is told apart from a planner miss.
+
 **Derived state** (CLAUDE.md §2): rebuilt from source by a build of every
 page (`stage_pipeline.rebuild` empties the record; "Build everything again"
 does it for one Stage); maintained == rebuilt is
@@ -532,15 +554,9 @@ backfill: without a record the first Stage builds every page.
 
 **Not yet:**
 
-- The sample check: the generator's Stage renders a few kept pages again and
-  compares them with the record (`build-record/sample.ts`). The pipeline does
-  not yet.
 - Content reuse and the chrome splice: a change every page shows (the header
   menu) and the first Stage after an update render every page from a full
   content read.
-- The read keys of a page's own content instances are stored as rows (about
-  40 a page on the measurement's fixture). They follow from the site's
-  structure and could be resolved at plan time instead.
 - The quality audit keeps its per-page facts by the generator's record
   (`stage_page_records`); after a pipeline Stage it reads every page.
 
@@ -555,7 +571,7 @@ backfill: without a record the first Stage builds every page.
   the generator's build of every page from the same state: the first Stage, a
   Stage without a change, one page's content, a title, the shared menu, a
   link to an unpublished page, a new and a deleted page, a build that fails,
-  the rebuild.
+  content nested in a placed section, the rebuild, a planted sample mismatch.
 - **No database in a shard:** the shard CLI refuses to start with a database
   URL in its environment (`shard-cli.test.ts`); the passes' one transaction
   handle in a shard throws on use; the child launcher strips every database

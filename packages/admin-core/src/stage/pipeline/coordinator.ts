@@ -93,6 +93,7 @@ import {
   type RecordSession,
   recordReader,
   storedKeys,
+  structuralInstancesOf,
 } from "./record.js";
 import {
   linkWarningsOf,
@@ -511,9 +512,10 @@ function ingestPageOf(
   page: PackPage,
   face: FaceDigests,
   hashes: ReadonlyMap<string, string>,
+  structural: ReadonlySet<string> | undefined,
 ): IngestPage {
   const files = page.files.map((f) => ({ path: f.path, hash: hashes.get(f.path) ?? "" }));
-  const keys = storedKeys(page.pageId, page.reads.keys);
+  const keys = storedKeys(page.pageId, page.reads.keys, structural);
   return {
     pageId: page.pageId,
     faceDigest: face.digest,
@@ -744,6 +746,8 @@ export async function runPipelineBuild(
       let written = 0;
       let takenIn = 0;
       let sampleTaken = 0;
+      /** Per chunk in flight: the instances each of its pages holds by structure. */
+      const structural = new Map<number, Map<string, Set<string>>>();
       const window = readAheadOf(shards);
 
       const writeInput = async (index: number): Promise<void> => {
@@ -757,6 +761,9 @@ export async function runPipelineBuild(
             bundleVersions,
           }),
         );
+        // The instances each page holds by structure: the record stores no
+        // key for them (record.ts `structuralInstancesOf`).
+        if (session !== null) structural.set(index, structuralInstancesOf(input));
         await store.put(pipelineKeys.input(runId, index), JSON.stringify(input));
         streamMs += Date.now() - at;
       };
@@ -841,11 +848,13 @@ export async function runPipelineBuild(
         }
         if (session !== null && planned !== null) {
           const recordAt = Date.now();
+          const held = structural.get(index);
           const rows = packIndex.pages.map((page) => {
             const face = planned.faces.get(page.pageId);
             if (!face) throw new PipelineRunError(`page ${page.pageId} has no face (a Caelo bug)`);
-            return ingestPageOf(page, face, hashes);
+            return ingestPageOf(page, face, hashes, held?.get(page.pageId));
           });
+          structural.delete(index);
           // #1881 — a sampled page must come out as its record says: the
           // same files, byte for byte, and the same entries for the site files.
           for (const [at, page] of packIndex.pages.entries()) {

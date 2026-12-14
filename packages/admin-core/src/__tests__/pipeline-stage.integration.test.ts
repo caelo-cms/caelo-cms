@@ -18,6 +18,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { localBuildPluginServicesFor, resetPluginHost } from "@caelo-cms/plugin-host";
 import { type BuildOutput, type DeployTarget, DiskOutput } from "@caelo-cms/static-generator";
@@ -334,6 +335,72 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     const staged = await mutateAndCompare(async () => {});
     expect(rendered(staged.plan)).toBe(1);
   }, 240_000);
+
+  it("content nested in a placed section reaches its page, and the record stores no key for it", async () => {
+    const section = await site.run<{ moduleId: string }>("modules.create", {
+      slug: `${PFX}-section`,
+      displayName: "Section",
+      description: "A titled section listing cards.",
+      html: "<section><h2>{{section_title}}</h2>{{#cards}}{{>.}}{{/cards}}</section>",
+      fields: [
+        { name: "section_title", kind: "text", label: "Title", default: "Section" },
+        { name: "cards", kind: "module-list", label: "Cards" },
+      ],
+    });
+    const card = await site.run<{ moduleId: string }>("modules.create", {
+      slug: `${PFX}-card`,
+      displayName: "Card",
+      description: "One card of a section.",
+      html: '<article class="card"><h3>{{card_title}}</h3></article>',
+      fields: [{ name: "card_title", kind: "text", label: "Title", default: "Card" }],
+    });
+    const team = site.ids.team as string;
+    const [{ current_path: teamPath }] = (await site.sql(
+      (tx) => tx`SELECT current_path FROM pages WHERE id = ${team}::uuid`,
+    )) as [{ current_path: string }];
+    const teamHtml = (stage: OracleStage): Promise<string> =>
+      readFile(join(stage.buildDir, teamPath, "index.html"), "utf8");
+    const cardInstance = crypto.randomUUID();
+    const sectionInstance = crypto.randomUUID();
+    const placed = await mutateAndCompare(() =>
+      site.sql(async (tx) => {
+        await tx`INSERT INTO content_instances (id, module_id, "values")
+                 VALUES (${cardInstance}::uuid, ${card.moduleId}::uuid,
+                         ${JSON.stringify({ card_title: "First card" })}::text::jsonb)`;
+        await tx`INSERT INTO content_instances (id, module_id, "values")
+                 VALUES (${sectionInstance}::uuid, ${section.moduleId}::uuid,
+                         ${JSON.stringify({
+                           section_title: "Cards",
+                           cards: [{ moduleId: card.moduleId, contentInstanceId: cardInstance }],
+                         })}::text::jsonb)`;
+        await tx`INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
+                 VALUES (${team}::uuid, 'content', 7, ${section.moduleId}::uuid,
+                         ${sectionInstance}::uuid, 'unsynced')`;
+      }),
+    );
+    expect(rendered(placed.plan)).toBe(1);
+    expect(await teamHtml(placed)).toContain("First card");
+    // Neither the section nor its card has a key row: the page holds them
+    // by its placements and their values.
+    const stored = (await site.sql(
+      (tx) => tx`
+        SELECT k.key FROM stage_pipeline_keys k
+        WHERE k.target_id = ${site.stagingTargetId}::uuid AND k.gen_to IS NULL
+          AND k.key = ANY(${[`instance:${cardInstance}`, `instance:${sectionInstance}`]})`,
+    )) as { key: string }[];
+    expect(stored).toEqual([]);
+    // The card changes: its page is found through the section that lists it.
+    const changed = await mutateAndCompare(() =>
+      site.sql(
+        (tx) => tx`UPDATE content_instances
+                   SET "values" = ${JSON.stringify({ card_title: "Second card" })}::text::jsonb,
+                       updated_at = clock_timestamp()
+                   WHERE id = ${cardInstance}::uuid`,
+      ),
+    );
+    expect(rendered(changed.plan)).toBe(1);
+    expect(await teamHtml(changed)).toContain("Second card");
+  }, 300_000);
 
   it("what the incremental Stages maintained is what a build of every page writes, and nothing superseded is left", async () => {
     const maintained = await recordOf();
