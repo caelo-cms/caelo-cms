@@ -23,8 +23,9 @@ import {
   familiesOf,
   familyOf,
   firstWriteTarget,
+  RECORD_WRITE,
+  runWindows,
   type StatementCost,
-  topLevelWindows,
   useBetween,
   valueAt,
 } from "./scale-gate/stage-accounting.ts";
@@ -211,6 +212,8 @@ describe("the Stage scenarios at the smallest install's caps (#1872, decision 20
         postgres: null,
         database: null,
       },
+      anchors: { stagedAt: 0, runStartedAt: 1000, runEndedAt: 299_000, doneAt: 300_000 },
+      timeline: { admin: [], postgres: [], errors: [] },
     };
     const text = formatScenarios({
       pages: 50_000,
@@ -427,7 +430,7 @@ describe("a Stage's resources phase by phase (stage-accounting.ts)", () => {
     expect(useBetween(admin, 3100, 3300)?.peakMemoryMb).toBe(102);
   });
 
-  it("lays the run's top-level phases back from its end", () => {
+  it("lays the run's laps out from its start; the record write fills the rest until its end", () => {
     const phases = [
       { phase: "stage.merge", ms: 1000 },
       { phase: "start.seo", ms: 200 },
@@ -437,12 +440,19 @@ describe("a Stage's resources phase by phase (stage-accounting.ts)", () => {
       { phase: "generator", ms: 5000 },
       { phase: "finish", ms: 500 },
     ];
-    expect(topLevelWindows(phases, 10_000)).toEqual([
+    // `start` is timed from the run's started_at (4000); the Stage's own
+    // steps end where it begins; deploy.finish_trigger writes the record
+    // after the last lap, until finished_at (11000).
+    expect(runWindows(phases, { startedAt: 4000, endedAt: 11_000 })).toEqual([
       { phase: "stage.merge", from: 3000, to: 4000 },
       { phase: "start", from: 4000, to: 4500 },
       { phase: "generator", from: 4500, to: 9500 },
       { phase: "finish", from: 9500, to: 10_000 },
+      { phase: RECORD_WRITE, from: 10_000, to: 11_000 },
     ]);
+    expect(() => runWindows([{ phase: "generator", ms: 1 }], { startedAt: 0, endedAt: 1 })).toThrow(
+      "no start phase",
+    );
     const rows = accountPhases({
       phases: phases.map((p) =>
         p.phase.startsWith("generator.")
@@ -450,8 +460,9 @@ describe("a Stage's resources phase by phase (stage-accounting.ts)", () => {
           : { ...p, cpuMs: 100 },
       ),
       stagedAt: 2000,
-      runEndedAt: 10_000,
-      doneAt: 10_500,
+      runStartedAt: 4000,
+      runEndedAt: 11_000,
+      doneAt: 11_500,
       timeline: { admin, postgres, errors: [] },
     });
     expect(rows.map((r) => [r.phase, r.level, r.ms])).toEqual([
@@ -462,6 +473,7 @@ describe("a Stage's resources phase by phase (stage-accounting.ts)", () => {
       ["generator.compose", 1, 3000],
       ["generator.record", 1, 1000],
       ["finish", 0, 500],
+      [RECORD_WRITE, 0, 1000],
       ["(after the run)", 0, 500],
     ]);
     const generator = rows.find((r) => r.phase === "generator");

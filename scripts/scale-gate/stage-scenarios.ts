@@ -206,6 +206,14 @@ export interface ScenarioRun {
   readonly database: DatabaseTime;
   readonly perPage: PerPage;
   readonly audit: AuditTiming | null;
+  /** The Stage's instants (ms since the epoch) and both containers' samples through its audit, so the windows can be laid again. */
+  readonly anchors: {
+    readonly stagedAt: number;
+    readonly runStartedAt: number;
+    readonly runEndedAt: number;
+    readonly doneAt: number;
+  };
+  readonly timeline: TimelineSamples;
 }
 
 /** The measurement's file (`--out`). */
@@ -1049,6 +1057,7 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
             ? accountPhases({
                 phases: stage.phases,
                 stagedAt: stage.stagedAt,
+                runStartedAt: stage.runStartedAt,
                 runEndedAt: stage.runEndedAt,
                 doneAt: stage.doneAt,
                 timeline: samples,
@@ -1057,6 +1066,13 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
         database,
         perPage: perPageOf(stage.pageCount, stage.buildPlan, admin, postgres),
         audit,
+        anchors: {
+          stagedAt: stage.stagedAt,
+          runStartedAt: stage.runStartedAt,
+          runEndedAt: stage.runEndedAt,
+          doneAt: stage.doneAt,
+        },
+        timeline: samples,
       });
       // After every Stage: a job cut off by its time limit keeps what it measured.
       if (out) writeFileSync(out, `${JSON.stringify(await result(runs), null, 2)}\n`);

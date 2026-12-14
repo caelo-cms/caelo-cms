@@ -34,11 +34,12 @@ export interface FinishedStage {
   /** How the run planned its pages (`deploy_runs.build_plan`): full, or which pages it rendered. */
   readonly buildPlan: unknown;
   /**
-   * In ms since the epoch: when `stage_changes` was called, the run ended
-   * (`deploy_runs.finished_at`), the build order was done (its
-   * `finished_at`: the Stage's end) and the tool answered.
+   * In ms since the epoch: when `stage_changes` was called, the run started
+   * and ended (`deploy_runs.started_at`, `finished_at`), the build order was
+   * done (its `finished_at`: the Stage's end) and the tool answered.
    */
   readonly stagedAt: number;
+  readonly runStartedAt: number;
   readonly runEndedAt: number;
   readonly doneAt: number;
   readonly answeredAt: number;
@@ -128,6 +129,7 @@ export async function stageUntilDone(
     }[];
     const rows = (await pg`
       SELECT id::text AS id, status, page_count, error_message, phase_timings, build_plan,
+             (extract(epoch FROM started_at) * 1000)::float8 AS started_ms,
              (extract(epoch FROM finished_at) * 1000)::float8 AS ended_ms
         FROM deploy_runs
        WHERE build_kind = 'site' AND started_at >= ${since}
@@ -138,6 +140,7 @@ export async function stageUntilDone(
       error_message: string | null;
       phase_timings: RunPhase[] | null;
       build_plan: unknown;
+      started_ms: number;
       ended_ms: number | null;
     }[];
     const run = rows[0];
@@ -160,6 +163,7 @@ export async function stageUntilDone(
         phases: run.phase_timings ?? [],
         buildPlan: run.build_plan,
         stagedAt,
+        runStartedAt: Math.round(run.started_ms),
         runEndedAt: Math.round(run.ended_ms ?? doneAt),
         doneAt,
         answeredAt: answeredAt ?? Date.now(),

@@ -10,9 +10,10 @@
  * not readable it falls back to `docker exec` once a second and says so.
  *
  * The run's top-level phases (`deploy_runs.phase_timings`) are laps of one
- * clock, so laid back from the run's end they give each phase its window
- * on the timeline: the containers' CPU in the window, the throttled time
- * and the highest memory sampled. The generator's own phases interleave
+ * clock that starts at the run's `started_at`, so laid out from there they
+ * give each phase its window on the timeline ({@link runWindows}): the
+ * containers' CPU in the window, the throttled time and the highest memory
+ * sampled. The generator's own phases interleave
  * batch by batch (a batch's reading, then its composing, …), so they get
  * no window: they carry the generator process's own CPU time and peak RSS
  * from its phase timer, and the database time under them is told by the
@@ -268,20 +269,40 @@ function nestedIn(name: string, names: ReadonlySet<string>): boolean {
 }
 
 /**
- * The run's top-level phases as windows, laid back from `endMs` (the
- * run's end): they are laps of one clock, each closing where the next
- * begins.
+ * The time between the run timer's last lap and the run's end:
+ * `deploy.finish_trigger`, which writes the run's record (pages, keys,
+ * staged changes) and sets `finished_at`, after the `finish` lap closed.
  */
-export function topLevelWindows(phases: readonly RunPhase[], endMs: number): PhaseWindow[] {
+export const RECORD_WRITE = "(record write: deploy.finish_trigger)";
+
+/**
+ * The run's top-level phases as windows. The checks before the build
+ * (`start`) are timed from the run's `started_at`; the run timer's laps
+ * follow it back to back; what is left until `finished_at` is the record
+ * write ({@link RECORD_WRITE}); the Stage's own steps before the build
+ * (`stage.*`) end where `start` begins.
+ */
+export function runWindows(
+  phases: readonly RunPhase[],
+  anchors: { readonly startedAt: number; readonly endedAt: number },
+): PhaseWindow[] {
   const names = new Set(phases.map((p) => p.phase));
   const top = phases.filter((p) => !nestedIn(p.phase, names));
+  const startAt = top.findIndex((p) => /^(deploy\.)?start$/.test(p.phase));
+  if (startAt < 0) throw new Error("the run has no start phase to anchor its phases at");
   const out: PhaseWindow[] = [];
-  let to = endMs;
-  for (let i = top.length - 1; i >= 0; i -= 1) {
+  let t = anchors.startedAt;
+  for (let i = startAt - 1; i >= 0; i -= 1) {
     const p = top[i] as RunPhase;
-    out.unshift({ phase: p.phase, from: to - p.ms, to });
-    to -= p.ms;
+    out.unshift({ phase: p.phase, from: t - p.ms, to: t });
+    t -= p.ms;
   }
+  t = anchors.startedAt;
+  for (const p of top.slice(startAt)) {
+    out.push({ phase: p.phase, from: t, to: t + p.ms });
+    t += p.ms;
+  }
+  if (anchors.endedAt > t) out.push({ phase: RECORD_WRITE, from: t, to: anchors.endedAt });
   return out;
 }
 
@@ -317,14 +338,15 @@ export const AFTER_RUN = "(after the run)";
  */
 export function accountPhases(input: {
   readonly phases: readonly RunPhase[];
-  /** When the Stage was called, the run ended and the harness saw it done (ms since the epoch). */
+  /** When the Stage was called, the run started and ended, and its build order was done (ms since the epoch). */
   readonly stagedAt: number;
+  readonly runStartedAt: number;
   readonly runEndedAt: number;
   readonly doneAt: number;
   readonly timeline: TimelineSamples;
 }): PhaseUse[] {
   const { phases, timeline } = input;
-  const windows = topLevelWindows(phases, input.runEndedAt);
+  const windows = runWindows(phases, { startedAt: input.runStartedAt, endedAt: input.runEndedAt });
   const byName = new Map<string, RunPhase[]>();
   for (const p of phases) byName.set(p.phase, [...(byName.get(p.phase) ?? []), p]);
   const generatorPhases = phases.filter((p) => /^(deploy\.)?generator\./.test(p.phase));
