@@ -886,8 +886,11 @@ base, and an older build's audit is superseded once staging serves a newer
 one. Where no such directory exists (the base wrote every file, or a Stage
 that took a directory over failed and lost it) the tree is copied as links,
 once. A directory removed with its last file goes too, so a tree that is
-taken over again and again collects no empty directories. Neither way
-writes into a file the base holds.
+taken over again and again collects no empty directories. Where a page
+became a folder of pages or a folder became a page (URLs without an
+extension), what the base has in the way of a written file goes with the
+write, and the repair removes every recorded path before it links any.
+Neither way writes into a file the base holds.
 
 **The build's file list.** The assembly knows every file of a local build
 directory (the pages' files, the scripts, the site-level files, the media
@@ -963,7 +966,8 @@ backfill: without a record the first Stage builds every page.
   (the disk output: the base stays intact, a copy while no older directory
   can be repaired, then a takeover; a chain through a build whose directory
   is gone; links the build made itself; a build of every page and an
-  unreadable record end the chain). In `pipeline-stage.integration.test.ts`
+  unreadable record end the chain; a page that became a folder and back).
+  In `pipeline-stage.integration.test.ts`
   consecutive small Stages (an edit, a new page, its deletion) each take a
   directory over and equal a build of every page.
 - **Formats:** `formats.test.ts`, `bundle.test.ts`, `store.test.ts`.

@@ -180,6 +180,12 @@ export interface PipelineRecordSummary {
         readonly cause: string;
         /** The pages rendered from their kept content (not read from Postgres), when there are any. */
         readonly reused?: number;
+        /**
+         * The size of what this Stage wrote for the next one that holds a
+         * line per page of the site (the entries object, the faces), in
+         * KiB: every Stage reads and writes them whole.
+         */
+        readonly storedKb?: { readonly entries: number; readonly faces: number };
       }
     | {
         readonly kind: "incremental";
@@ -189,6 +195,7 @@ export interface PipelineRecordSummary {
         readonly removed: number;
         readonly reasons: Readonly<Record<string, number>>;
         readonly reused?: number;
+        readonly storedKb?: { readonly entries: number; readonly faces: number };
       };
   /** The run whose files the kept pages come from; null: none kept. */
   readonly baseRunId: string | null;
@@ -1574,6 +1581,8 @@ export async function runPipelineBuild(
     // are linked to) and pages that left the site.
     const retire: string[] = [];
     const retireRuns = new Set<string>();
+    /** What this Stage writes for the next one that grows with the site, in KiB. */
+    const storedKb = { entries: 0, faces: 0 };
     if (session !== null && planned !== null) {
       const recordParts = new Parts("record");
       const builtIds = new Set(built.map((p) => p.page_id));
@@ -1630,12 +1639,11 @@ export async function runPipelineBuild(
       }
       recordParts.lap("unbuilt-and-gone");
       // What page sets read of every page now: the next plan's "before".
-      await deps.backend.store.put(
-        pipelineKeys.faces(runId),
-        JSON.stringify(
-          Object.fromEntries([...planned.faces].map(([id, f]) => [id, setFaceOf(f.face)])),
-        ),
+      const facesText = JSON.stringify(
+        Object.fromEntries([...planned.faces].map(([id, f]) => [id, setFaceOf(f.face)])),
       );
+      storedKb.faces = Math.ceil(Buffer.byteLength(facesText) / 1024);
+      await deps.backend.store.put(pipelineKeys.faces(runId), facesText);
       recordParts.lap("faces");
       // What the consumers kept of a chunk goes once no row names the
       // chunk: a whole run's by its prefix when no kept page is of that
@@ -1717,7 +1725,9 @@ export async function runPipelineBuild(
     // Stage that keeps pages of this one.
     if (session !== null) {
       entryLines.push(`${ASSETS_LINE}\t${JSON.stringify(assembled.assets)}`);
-      await deps.backend.store.put(pipelineKeys.entries(runId), entryLines.join("\n"));
+      const entriesText = entryLines.join("\n");
+      storedKb.entries = Math.ceil(Buffer.byteLength(entriesText) / 1024);
+      await deps.backend.store.put(pipelineKeys.entries(runId), entriesText);
       timer.lap("entries");
     }
 
@@ -1754,6 +1764,7 @@ export async function runPipelineBuild(
                       kind: "full",
                       cause: plan.cause,
                       ...(reusedPages > 0 ? { reused: reusedPages } : {}),
+                      storedKb,
                     }
                   : {
                       kind: "incremental",
@@ -1763,6 +1774,7 @@ export async function runPipelineBuild(
                       removed: plan.remove.size,
                       reasons: plan.reasons,
                       ...(reusedPages > 0 ? { reused: reusedPages } : {}),
+                      storedKb,
                     },
               baseRunId: planned.baseRunId,
               siteKey: planned.siteKey,

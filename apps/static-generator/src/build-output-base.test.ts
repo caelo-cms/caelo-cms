@@ -259,4 +259,51 @@ describe("a disk build that takes an older build's directory over", () => {
     expect(third.startedBy).toBe("copy");
     expect(await tree(join(root, "run-3"))).toEqual({ "index.html": "home 2" });
   });
+
+  it("a page that became a folder of pages, and a folder that became a page", async () => {
+    const root = await mkdtemp(join(tmpdir(), "caelo-chain-"));
+    dirs.push(root);
+    // Pages without an extension: `a` is a file, `x` a folder with a page in it.
+    await build(root, "run-1", null, async (o) => {
+      await o.write({ relPath: "a", content: "a, a page" });
+      await o.write({ relPath: "x/y", content: "y, under x" });
+      await o.write({ relPath: "keep", content: "kept" });
+    });
+    // `a` becomes a folder (`a/b`), `x` becomes a page: the files are
+    // written before the pages that left are removed, as a Stage does.
+    const second = await build(root, "run-2", "run-1", async (o) => {
+      await o.write({ relPath: "a/b", content: "b, under a" });
+      await o.write({ relPath: "x", content: "x, a page" });
+      await o.flush();
+      await o.remove("a");
+      await o.remove("x/y");
+    });
+    expect(second.startedBy).toBe("copy");
+    const after = { "a/b": "b, under a", x: "x, a page", keep: "kept" };
+    expect(await tree(join(root, "run-2"))).toEqual(after);
+    expect(await tree(join(root, "run-1"))).toEqual({
+      a: "a, a page",
+      "x/y": "y, under x",
+      keep: "kept",
+    });
+    // The build after it takes run-1's directory, where the old shapes still are.
+    const third = await build(root, "run-3", "run-2", async () => {});
+    expect(third.startedBy).toBe("repair");
+    expect(await tree(join(root, "run-3"))).toEqual(after);
+    // And back again, repaired into the directory of run-2.
+    const fourth = await build(root, "run-4", "run-3", async (o) => {
+      await o.write({ relPath: "a", content: "a, a page again" });
+      await o.write({ relPath: "x/y", content: "y, under x again" });
+      await o.flush();
+      await o.remove("a/b");
+      await o.remove("x");
+    });
+    expect(fourth.startedBy).toBe("repair");
+    const back = { a: "a, a page again", "x/y": "y, under x again", keep: "kept" };
+    expect(await tree(join(root, "run-4"))).toEqual(back);
+    const fifth = await build(root, "run-5", "run-4", async () => {});
+    expect(fifth.startedBy).toBe("repair");
+    expect(await tree(join(root, "run-5"))).toEqual(back);
+    expect(await tree(join(root, "run-4"))).toEqual(back);
+  });
 });
