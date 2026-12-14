@@ -472,14 +472,14 @@ function depsHold(
 }
 
 /** A check's facts step failing on pages: how often, and on which page first. */
-interface StepFailure {
+export interface StepFailure {
   first: string;
   message: string;
   pages: number;
 }
 
 /** One error per check whose facts step failed on a page (see {@link FactsCheckError}). */
-function stepErrors(failures: ReadonlyMap<string, StepFailure>): FactsCheckError[] {
+export function stepErrors(failures: ReadonlyMap<string, StepFailure>): FactsCheckError[] {
   return [...failures].map(([checkId, f]) => ({
     checkId,
     message:
@@ -489,8 +489,14 @@ function stepErrors(failures: ReadonlyMap<string, StepFailure>): FactsCheckError
   }));
 }
 
-/** Every check's facts of one read page, with the dependencies they noted. */
-function takeFacts(
+/**
+ * Every check's facts of one page, with the dependencies they noted. A step
+ * that throws is counted in `failures` and leaves its check out of the
+ * page's facts. The one way facts are taken: by the audit that reads a
+ * page from staging and by the Stage pipeline's shard, right behind the
+ * render (stage-facts/consumer.ts).
+ */
+export function takeFacts(
   page: StagedPage,
   prepared: ReadonlyMap<string, PreparedFacts>,
   failures: Map<string, StepFailure>,

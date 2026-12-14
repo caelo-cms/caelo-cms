@@ -13,13 +13,23 @@ import { collectPageFacts, type FactsStore, type PageToCheck } from "./page-fact
 import type { RegisteredCheck } from "./registry.js";
 import { type CheckDeadline, runFindingChecks } from "./runner.js";
 import { stagedBuildAt } from "./staged-build.js";
+import { collectStoredFacts, type FactsPack, type StoredFactsSource } from "../stage-facts/stored.js";
 
 type FindingsEntry = Extract<RegisteredCheck, { kind: "findings" }>;
 
 /** What the findings checks of one audit read, besides its checks. */
 export interface StagedCheckInput {
-  /** Every published page with its URL on the staged origin and its file's hash. */
-  readonly pages: readonly PageToCheck[];
+  /**
+   * Every published page with its URL on the staged origin and its file's
+   * hash; with `stored`, also where the facts the Stage took of it are kept.
+   */
+  readonly pages: readonly (PageToCheck & { readonly pack?: FactsPack | null })[];
+  /**
+   * Epic #1872 — the facts a pipeline Stage took while it rendered
+   * (stage-facts/stored.ts). Set: the checks judge from them, no page is
+   * read and `store` is not used.
+   */
+  readonly stored?: StoredFactsSource;
   /** The staged origin the pages live on (and the one shown to operators). */
   readonly origin: { readonly baseUrl: string; readonly displayBaseUrl?: string };
   /** Where facts are kept; null: every page is read (see page-facts-pipeline.ts). */
@@ -61,15 +71,22 @@ export async function runChecksOnStagedBuild(
     };
   }
   const fetcher = input.fetcher ?? fetch;
-  const collected = await collectPageFacts(
-    checks.map((c) => c.check),
-    input.pages,
-    {
-      store: input.store,
-      fetcher,
-      ...(input.deadline ? { deadline: input.deadline } : {}),
-    },
-  );
+  const collected = input.stored
+    ? await collectStoredFacts(
+        checks.map((c) => c.check),
+        input.pages.map((p) => ({ ...p, pack: p.pack ?? null })),
+        input.stored,
+        input.deadline ? { deadline: input.deadline } : {},
+      )
+    : await collectPageFacts(
+        checks.map((c) => c.check),
+        input.pages,
+        {
+          store: input.store,
+          fetcher,
+          ...(input.deadline ? { deadline: input.deadline } : {}),
+        },
+      );
   // A check whose facts step threw has failed already: it does not run on
   // facts it lacks, and its error names no page, so it measured nothing
   // anywhere (none of its acceptances move, record-checks.ts).

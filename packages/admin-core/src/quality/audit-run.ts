@@ -45,6 +45,7 @@ import {
   serveStagedBuild,
   stagingSlotSource,
 } from "./staged-origin.js";
+import type { FactsPack, StoredFactsSource } from "./stage-facts/stored.js";
 import { stagedUrlOfPage } from "./staged-url.js";
 
 export { stagedPageUrl, stagedUrlOfPage } from "./staged-url.js";
@@ -77,6 +78,13 @@ export interface ClaimedAuditRun {
   readonly renderFailures?: readonly RenderFailure[];
   /** How many render failures the run recorded in all. */
   readonly renderFailureCount?: number;
+  /**
+   * Epic #1872 — set when the Stage was built by the pipeline and its
+   * record still describes it: the chunks whose kept facts objects hold
+   * the pages' facts (stage-facts/). The audit then judges from them and
+   * reads no page.
+   */
+  readonly factsPacks?: readonly FactsPack[];
 }
 
 /** A page of a claimed audit run. */
@@ -95,6 +103,11 @@ export interface ClaimedCheckPage extends ClaimedAuditPage {
    * record does not describe that Stage: the page is then read.
    */
   readonly outputHash?: string | null;
+  /**
+   * Epic #1872 — with `factsPacks`: which of them holds the facts the
+   * Stage took of the page; null when the Stage's record holds no such page.
+   */
+  readonly pack?: number | null;
 }
 
 export type StagingOrigin =
@@ -285,6 +298,12 @@ export interface AuditRunDeps {
    * job's reports). Absent: every page is read and nothing is kept.
    */
   readonly factsStore?: FactsStore;
+  /**
+   * Epic #1872 — where the facts a pipeline Stage took while it rendered
+   * are read (the admin, through the job's reports). Absent: the pages of
+   * such a Stage are read from staging like any other's.
+   */
+  readonly storedFacts?: StoredFactsSource;
   /** Override provider env (tests). */
   readonly env?: OriginEnv;
   /**
@@ -357,6 +376,9 @@ export async function auditClaimedRun(
     stagedUrlOfPage(origin.baseUrl, page, run.pageUrlStyle);
   let result: AuditJobResult | null = null;
   let checked: Awaited<ReturnType<typeof runChecksOnStagedBuild>>;
+  // Epic #1872 — a pipeline Stage's facts were taken while it rendered:
+  // the checks judge from the kept objects and no page is read.
+  const packs = deps.storedFacts ? run.factsPacks : undefined;
   try {
     checked = await runChecksOnStagedBuild(checks.findingChecks(), {
       pages: run.checkPages.map((p) => ({
@@ -365,11 +387,13 @@ export async function auditClaimedRun(
         url: pageUrl(p),
         ...(p.isNotFoundPage ? { notFoundPage: true as const } : {}),
         outputHash: p.outputHash ?? null,
+        ...(packs ? { pack: p.pack == null ? null : (packs[p.pack] ?? null) } : {}),
       })),
       origin: {
         baseUrl: origin.baseUrl,
         ...(origin.displayBaseUrl ? { displayBaseUrl: origin.displayBaseUrl } : {}),
       },
+      ...(packs && deps.storedFacts ? { stored: deps.storedFacts } : {}),
       // Facts are kept only where the origin serves the files as built.
       store: origin.servesBuildFiles ? (deps.factsStore ?? null) : null,
       ...(deps.fetchPage ? { fetcher: deps.fetchPage } : {}),

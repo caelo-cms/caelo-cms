@@ -96,6 +96,65 @@ export interface StructureModule {
   readonly entryKeys: Readonly<Record<string, readonly string[]>>;
 }
 
+/** A list type's definition as the entry keys need it. */
+export interface ListTypeNodes {
+  readonly nodes: Readonly<
+    Record<
+      string,
+      {
+        readonly fields: readonly {
+          readonly name: string;
+          readonly type?: string;
+          readonly options?: readonly string[];
+        }[];
+        readonly children?: { readonly name: string };
+      }
+    >
+  >;
+}
+
+/**
+ * The keys the entries of a list type carry: node field names, the
+ * `<select>_<option>` flags of select fields, and children loop names.
+ */
+export function entryKeysOfListType(definition: ListTypeNodes): string[] {
+  return Object.values(definition.nodes).flatMap((n) => [
+    ...n.fields.flatMap((f) => [
+      f.name,
+      ...(f.type === "select" ? (f.options ?? []).map((o) => `${f.name}_${o}`) : []),
+    ]),
+    ...(n.children ? [n.children.name] : []),
+  ]);
+}
+
+/** The `kind`s of fields whose sections render entries (#1256). */
+const LIST_KINDS = new Set(["list", "module-list"]);
+
+/**
+ * What a module's declared fields say of its template: which sections
+ * render entries, and the keys those entries carry. One function for the
+ * audit's read of the modules (structure-sources.ts) and for the Stage
+ * pipeline's shard (stage-facts/consumer.ts), which has the stored
+ * definition: both name a module's fields alike.
+ *
+ * @param entryKeysOf - list type slug → {@link entryKeysOfListType}.
+ */
+export function moduleFieldNames(
+  fields: readonly { readonly name: string; readonly kind: string; readonly listType?: string }[],
+  entryKeysOf: ReadonlyMap<string, readonly string[]>,
+): Pick<StructureModule, "listFields" | "moduleListFields" | "fieldNames" | "entryKeys"> {
+  return {
+    listFields: fields.filter((f) => LIST_KINDS.has(f.kind)).map((f) => f.name),
+    moduleListFields: fields.filter((f) => f.kind === "module-list").map((f) => f.name),
+    fieldNames: fields.map((f) => f.name),
+    entryKeys: Object.fromEntries(
+      fields.flatMap((f) =>
+        f.kind === "list" && f.listType ? [[f.name, entryKeysOf.get(f.listType) ?? []]] : [],
+      ),
+    ),
+  };
+}
+
 /** A pattern found in free markup on one page. */
 export interface PatternOccurrence {
   readonly pageId: string;

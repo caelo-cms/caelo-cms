@@ -572,6 +572,7 @@ import {
   rebuildPageFactsOp,
   writePageFactsOp,
 } from "./ops/quality/page-facts.js";
+import { storedFactsTargetOp } from "./ops/quality/stored-facts.js";
 import {
   beginExecuteQualityProposalOp,
   endExecuteQualityProposalOp,
@@ -1070,6 +1071,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(readPageFactsOp);
   registry.register(writePageFactsOp);
   registry.register(rebuildPageFactsOp);
+  registry.register(storedFactsTargetOp);
   registry.register(readFactPartsOp);
   registry.register(findUnusedFactPartsOp);
   registry.register(deleteUnusedFactPartsOp);

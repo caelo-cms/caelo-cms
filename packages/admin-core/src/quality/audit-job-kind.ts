@@ -23,7 +23,9 @@ import {
 import { execute } from "@caelo-cms/query-api";
 import { z } from "zod";
 import { describeError } from "../ai/tools/_describe-error.js";
+import { resolveOutputRoot } from "../deploy/output-root.js";
 import { AUDIT_RUNNER_VCPU } from "../job-capacity/plan.js";
+import { effectiveOutDir, type targetRow } from "../ops/deploy-common.js";
 import { auditOutcomeSchema } from "../ops/quality/record-result.js";
 import {
   ActionRefusal,
@@ -42,7 +44,10 @@ import {
   auditPluginCallSchema,
   auditPluginRecordedSchema,
   auditSourceRequestSchema,
+  auditStoredFactsSchema,
   pageIndexToWire,
+  STORED_FACTS_ANSWER_CHARS,
+  type WireStoredFacts,
 } from "./audit-job-wire.js";
 import type { ClaimedAuditRun } from "./audit-run.js";
 import {
@@ -53,8 +58,11 @@ import {
 import { moduleContractAnswer } from "./checks/plugin-module-contract-source.js";
 import { MAX_FINDINGS_PER_CALL } from "./checks/runner.js";
 import { structureSourcesFromOps } from "./checks/structure-sources.js";
+import { pipelineKeptStore } from "../stage/pipeline/stage-build.js";
+import { pipelineKeys } from "../stage/pipeline/store.js";
 import { holdForFeed } from "./feed-hold.js";
 import { pluginCallKeyOf, pluginCallOnce, recordedPluginCall } from "./plugin-call-ledger.js";
+import { STAGE_FACTS_CONSUMER } from "./stage-facts/chunk-facts.js";
 
 /** The admin env var naming the audit's Cloud Run job (Google Cloud). */
 export const AUDIT_RUNNER_JOB_ENV_VAR = "CAELO_AUDIT_RUNNER_JOB";
@@ -239,6 +247,38 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
             parts: input.parts,
           }),
         };
+      },
+    },
+    // Epic #1872 — the facts a pipeline Stage took while it rendered: one
+    // kept object per chunk, handed over as kept (the admin reads none of
+    // them). The job names a chunk by its run and number, both of which
+    // only shape the key (a UUID and an integer), inside the store of the
+    // target its own audit audits.
+    "stored-facts": {
+      input: auditStoredFactsSchema,
+      async handle(deps, subjectId, input: z.infer<typeof auditStoredFactsSchema>) {
+        const { target } = await op<{ target: z.infer<typeof targetRow> }>(
+          deps,
+          "quality_audits.stored_facts_target",
+          { auditRunId: subjectId },
+        );
+        const store = pipelineKeptStore(resolveOutputRoot(), {
+          ...target,
+          outDir: effectiveOutDir(process.env.CAELO_PROVIDER, target.env, target.outDir),
+        });
+        const value: WireStoredFacts[] = [];
+        let chars = 0;
+        for (const pack of input.packs) {
+          const bytes = await store.get(
+            pipelineKeys.consumerKept(pack.runId, pack.chunk, STAGE_FACTS_CONSUMER),
+          );
+          const facts = bytes === null ? null : Buffer.from(bytes).toString("base64");
+          // At least one answer; the job asks for what is left again.
+          if (value.length > 0 && chars + (facts?.length ?? 0) > STORED_FACTS_ANSWER_CHARS) break;
+          value.push({ runId: pack.runId, chunk: pack.chunk, facts });
+          chars += facts?.length ?? 0;
+        }
+        return { value };
       },
     },
     // #1843 — a plugin's one whole-site call (`siteAuditOperation`). Its
