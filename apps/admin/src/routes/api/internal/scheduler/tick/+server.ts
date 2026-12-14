@@ -28,7 +28,14 @@ import { authorizeSchedulerTick, runAdminSchedulerTick } from "#lib/server/sched
  * before it; Cloud Scheduler's workflow sends `{}`.
  */
 const tickBody = z
-  .object({ nextTickInSeconds: z.number().int().min(60).max(15 * 60).optional() })
+  .object({
+    nextTickInSeconds: z
+      .number()
+      .int()
+      .min(60)
+      .max(15 * 60)
+      .optional(),
+  })
   .strict();
 
 export const POST: RequestHandler = async ({ request }) => {
@@ -46,7 +53,10 @@ export const POST: RequestHandler = async ({ request }) => {
       { status: 400 },
     );
   const next = body.data.nextTickInSeconds;
-  const report = await runAdminSchedulerTick(process.env, next === undefined ? undefined : next * 1000);
+  const report = await runAdminSchedulerTick(
+    process.env,
+    next === undefined ? undefined : next * 1000,
+  );
   const failed = report.ran.filter((r) => r.outcome !== "ok");
   if (failed.length > 0) {
     console.error(
