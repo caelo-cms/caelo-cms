@@ -33,9 +33,10 @@ The tasks read and write the bucket **as the job's own service account**. The ma
 |---|---|---|---|
 | `runs/<run>/in/…` (manifest, bundle, chunk inputs) | the admin | the tasks | until the run ends |
 | `runs/<run>/out/…` (packs, pack indexes, results, summaries) | the tasks | the admin | until the run ends |
-| `packs/<run>/<chunk>.json` (the admin's own copy of a pack index), `faces/<run>.json` | the admin | the admin | while the record names it |
+| `content/<run>/<chunk>.json` (the pages' content, read again by later runs) | the admin | the tasks, of that run and of later ones | while a page row names it |
+| `packs/<run>/…` (the admin's own copy of a pack index, what a consumer keeps), `faces/<run>.json` | the admin | the admin | while the record names it |
 
-The admin deletes `runs/<run>/` when the run ends. The bucket deletes whatever is left under `runs/` after a day (a run whose admin died); it never deletes by age outside `runs/`.
+The admin deletes `runs/<run>/` when the run ends, and a kept object when nothing names it any more. The bucket deletes whatever is left under `runs/` after a day (a run whose admin died); it never deletes by age outside `runs/`.
 
 ### What the `gs` transport reports
 
@@ -72,12 +73,12 @@ Measured for 1,010 URLs with the library against local stand-ins for the metadat
 |---|---|---|
 | Calls before the job starts, 50,000 pages | about 3,000 | none |
 | Standing right of the job's account | none | read on the pipeline bucket, create under `runs/<run>/out/` |
-| What a compromised task can read | every input of its run | every object in the bucket: its run, and any earlier run's that the admin has not collected (the same site's content) |
+| What a compromised task can read | every input of its run | every object in the bucket: its run, and each page's content as it was last staged, which the bucket keeps for later Stages |
 | What it can replace | every output of its run until the URLs expire, also after the admin read them | nothing: create-only, enforced by IAM |
 | Bearer secrets | about 1,000 URLs in the manifest; the manifest's own URL sits in the execution's override, so in the execution record and the audit log; valid for the longest run | none |
 | Database, secrets, VPC, IAP, calls to the admin | none | none |
 
-The cost is the read right. It covers only content that is being staged for publication, which a full run hands the tasks anyway, and it is narrower than the audit job's read on the whole staged build.
+The cost is the read right. It covers only content as it is staged for publication, which a full run hands the tasks anyway, and it is narrower than the audit job's read on the whole staged build.
 
 ## Trust boundary
 
@@ -88,7 +89,7 @@ The cost is the read right. It covers only content that is being staged for publ
 | Upgrader SA | `actAs` on the job SA, so the app-roll can move the job's image (`upgrade/admin-image-jobs.ts`). |
 
 - **Why the read grant is unconditional and includes listing.** A shard waits for an input the admin has not written yet, so it must tell "not there yet" from "not allowed". Google documents 404 for a missing object and says 403 applies "even if the resource being acted on doesn't exist"; it does not say which of the two a caller gets that may read objects but not list them. A caller that may do both is answered 404. Object names in this bucket are run ids and chunk numbers.
-- **What a compromised task can do.** It can read the bucket, and it can create objects under some run's `out/`. It cannot create an input, cannot touch a kept index and cannot replace anything. Because it can list, it could create an output for another run that is rendering at that moment. An install has one staging target and a Stage holds its publication lease from plan to end, so two runs do not overlap. The coordinator validates every result and index and checks the digests of what it publishes.
+- **What a compromised task can do.** It can read the bucket, and it can create objects under some run's `out/`. It cannot create an input, cannot touch kept content or a kept index and cannot replace anything. Because it can list, it could create an output for another run that is rendering at that moment. An install has one staging target and a Stage holds its publication lease from plan to end, so two runs do not overlap. The coordinator validates every result and index and checks the digests of what it publishes.
 - **The condition on the create grant** is `resource.name.startsWith("projects/_/buckets/<bucket>/objects/runs/") && resource.name.extract("/objects/runs/{run}/out/") != ""`. `scripts/render-job-parity.test.ts` evaluates it against every key `pipelineKeys` makes: every shard-written key passes, no other does. The condition does not hold the run to one path segment, so a task could also create a name like `runs/<run>/in/x/out/y`. Nothing reads such a name, and it is deleted with its run.
 - **The admin may run the job with overrides** (it passes the manifest). A compromised admin can point the tasks at another manifest, but the job's account reaches only this bucket, which the admin's own account reaches anyway.
 
@@ -111,7 +112,7 @@ Cloud Run bills a task at 1 vCPU / 2 GiB about $0.0013 per minute.
 | first Stage of 50,000 pages | 5 | about 15 task-minutes, $0.02, plus about $0.01 of storage operations |
 | every page again after an update, 50,000 pages | 5 | about 8 task-minutes, $0.01 |
 
-The task-minutes are the design's estimates (13 ms of CPU per page on a first Stage), not measurements. The bucket keeps about 2 KB per page between Stages, which is 100 MB and a fraction of a cent a month for 50,000 pages.
+The task-minutes are the design's estimates (13 ms of CPU per page on a first Stage), not measurements. The bucket keeps each page's content between Stages, about 30 KB a page on the measurement's fixture: about 1.5 GB and $0.03 a month for 50,000 pages.
 
 ## Not verified on a real cloud
 

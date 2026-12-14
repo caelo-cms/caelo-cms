@@ -25,15 +25,15 @@
  * identity, `caelo-<env>-render`, holds:
  *
  *   - `roles/storage.objectViewer` on the pipeline bucket: it reads its
- *     run's inputs. The grant covers the whole bucket and includes listing
- *     on purpose. A shard waits for an input the admin has not written yet,
+ *     run's inputs and the pages' kept content. The grant covers the whole
+ *     bucket and includes listing on purpose. A shard waits for an input the admin has not written yet,
  *     and it tells "not there yet" from "not allowed" by the status: 404
  *     waits, 403 fails at once. Google documents 404 for a missing object
  *     and says 403 applies "even if the resource being acted on doesn't
  *     exist"; it does not say which of the two a caller gets that may read
  *     objects but not list them. A caller that may do both is answered 404.
  *     The bucket holds nothing but run ids and chunk numbers as names, and
- *     only this site's content being staged;
+ *     only this site's content as it is staged;
  *   - `roles/storage.objectCreator` on the pipeline bucket, conditioned to
  *     a run's `out/` prefix ({@link renderOutputsCondition}): it creates
  *     its outputs and can replace or delete nothing, not even its own
@@ -128,8 +128,8 @@ export const RENDER_FORBIDDEN_ROLES = [
  * The backstop for runs the admin did not collect: the admin deletes
  * `runs/<run>/` when the run ends, and whatever a run that died left there
  * goes after a day. Only under `runs/`: what the admin keeps beyond a run
- * (the pack indexes a page row names) lives outside it and is never deleted
- * by age.
+ * (each page's content, which later runs read again, and the pack indexes a
+ * page row names) lives outside it and is never deleted by age.
  */
 export const PIPELINE_BUCKET_LIFECYCLE = {
   rule: [

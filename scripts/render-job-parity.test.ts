@@ -131,26 +131,30 @@ describe("the pipeline's keys and the bucket's grants", () => {
 
   it("knows every key builder", () => {
     expect(keys.length).toBe(Object.keys(pipelineKeys).length - prefixes.length);
-    expect(keys.length).toBeGreaterThanOrEqual(11);
-    expect(prefixes).toEqual([`runs/${RUN}`, `packs/${RUN}`]);
-    for (const key of keys) expect(["run-in", "run-out", "kept"]).toContain(keyClass(key));
+    expect(keys.length).toBeGreaterThanOrEqual(13);
+    expect(prefixes).toEqual([`runs/${RUN}`, `packs/${RUN}`, `content/${RUN}`]);
+    for (const key of keys) {
+      expect(["run-in", "run-out", "kept", "kept-in"]).toContain(keyClass(key));
+    }
   });
 
-  it("lets the job create exactly what a shard writes: every run-out key, no run-in and no kept key", () => {
+  it("lets the job create exactly what a shard writes: every run-out key, no input and no kept key", () => {
     for (const key of keys) {
       expect([key, jobMayCreate(key)]).toEqual([key, keyClass(key) === "run-out"]);
     }
   });
 
-  it("deletes by age exactly what ends with a run: every run-in and run-out key, no kept key", () => {
+  it("deletes by age exactly what ends with a run: every run-in and run-out key, nothing that is kept", () => {
     const aged = PIPELINE_BUCKET_LIFECYCLE.rule.flatMap((r) => r.condition.matchesPrefix);
     expect(aged).toEqual([PIPELINE_RUNS_PREFIX]);
     for (const key of keys) {
-      expect([key, aged.some((p) => key.startsWith(p))]).toEqual([key, keyClass(key) !== "kept"]);
+      const endsWithItsRun = keyClass(key) === "run-in" || keyClass(key) === "run-out";
+      expect([key, aged.some((p) => key.startsWith(p))]).toEqual([key, endsWithItsRun]);
     }
     // And the admin's own delete of a run is inside that prefix too.
     expect(pipelineKeys.runPrefix(RUN).startsWith(PIPELINE_RUNS_PREFIX)).toBe(true);
     expect(pipelineKeys.keptPrefix(RUN).startsWith(PIPELINE_RUNS_PREFIX)).toBe(false);
+    expect(pipelineKeys.contentPrefix(RUN).startsWith(PIPELINE_RUNS_PREFIX)).toBe(false);
   });
 });
 

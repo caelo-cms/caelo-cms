@@ -10,7 +10,10 @@
  *
  *   runs/<run>/in/…    the admin writes, the tasks read
  *   runs/<run>/out/…   the tasks create (never replace), the admin reads
- *   packs/<run>/…      the admin's own kept pack indexes
+ *   content/<run>/…    the admin writes and keeps, the tasks read (a page's
+ *                      content, read again by later runs)
+ *   packs/<run>/…      the admin's own kept objects (pack indexes, what a
+ *   faces/<run>.json   consumer keeps, the faces)
  *
  * No URL is signed. A keyless account signs through one IAM call per URL,
  * about 1,000 of them before the job of a 50,000-page Stage could start
@@ -30,8 +33,8 @@ import { keyClass, type PipelineStore } from "./store.js";
 /** Objects deleted at once: enough to clear a run in about a second. */
 const DELETES_AT_ONCE = 32;
 
-/** A run's prefix or its kept prefix: what {@link PipelineStore.deletePrefix} takes. */
-const RUN_PREFIX = /^(runs|packs)\/[0-9a-f-]{36}\/?$/;
+/** A run's prefix or one of its kept prefixes: what {@link PipelineStore.deletePrefix} takes. */
+const RUN_PREFIX = /^(runs|packs|content)\/[0-9a-f-]{36}\/?$/;
 
 /** Run `fn` over `items`, at most `width` at once; the first failure is thrown after all ended. */
 async function eachLimited<T>(
@@ -101,7 +104,7 @@ export function gcsPipelineStore(bucket: string, deps: GcsDeps = defaultGcsDeps(
     async deletePrefix(prefix) {
       if (!RUN_PREFIX.test(prefix)) {
         throw new Error(
-          `pipeline store: "${prefix}" is no run's prefix; only runs/<run> and packs/<run> are deleted whole`,
+          `pipeline store: "${prefix}" is no run's prefix; only runs/<run>, packs/<run> and content/<run> are deleted whole`,
         );
       }
       // The prefix names a directory: `runs/<run>` must not reach a longer
@@ -111,9 +114,10 @@ export function gcsPipelineStore(bucket: string, deps: GcsDeps = defaultGcsDeps(
       await eachLimited(names, DELETES_AT_ONCE, (object) => objects.remove(bucket, object));
     },
     async readUrl(key) {
-      if (keyClass(key) !== "run-in") {
+      const cls = keyClass(key);
+      if (cls !== "run-in" && cls !== "kept-in") {
         throw new Error(
-          `pipeline store: a shard reads only a run's inputs, and "${key}" is none (runs/<run>/in/…)`,
+          `pipeline store: a shard reads only a run's inputs and kept content, and "${key}" is neither (runs/<run>/in/…, content/<run>/…)`,
         );
       }
       return gsUrl(bucket, key);
