@@ -39,7 +39,7 @@ function everyKey(run: string): string[] {
     pipelineKeys.result(run, 3),
     pipelineKeys.attachment(run, 3, "core:references"),
     pipelineKeys.summary(run, 1),
-    pipelineKeys.keptIndex(run, 3),
+    pipelineKeys.entries(run),
     pipelineKeys.consumerKept(run, 3, "core:references"),
     pipelineKeys.faces(run),
     pipelineKeys.content(run, 3),
@@ -65,9 +65,9 @@ describe("gcsPipelineStore", () => {
   it("replaces what the admin writes again", async () => {
     const gcs = fakeGcs();
     const store = gcsPipelineStore(BUCKET, gcs.deps);
-    await store.put(pipelineKeys.keptIndex(RUN, 1), "one");
-    await store.put(pipelineKeys.keptIndex(RUN, 1), "two");
-    expect(text(await store.get(pipelineKeys.keptIndex(RUN, 1)))).toBe("two");
+    await store.put(pipelineKeys.entries(RUN), "one");
+    await store.put(pipelineKeys.entries(RUN), "two");
+    expect(text(await store.get(pipelineKeys.entries(RUN)))).toBe("two");
   });
 
   it("hands a shard gs:// URLs: read for a run's inputs and kept content, write for its outputs, nothing else", async () => {
@@ -115,29 +115,31 @@ describe("gcsPipelineStore", () => {
     expect([...gcs.objects.keys()]).toEqual([`${BUCKET}/runs/${RUN}/in/chunks/1.json`]);
   });
 
-  it("deletes a run whole and leaves the other runs and the kept indexes", async () => {
+  it("deletes a run whole and leaves the other runs and what the admin keeps", async () => {
     const gcs = fakeGcs({ pageSize: 3 });
     const store = gcsPipelineStore(BUCKET, gcs.deps);
     for (const key of [...everyKey(RUN), ...everyKey(OTHER)]) {
       gcs.objects.set(`${BUCKET}/${key}`, new Uint8Array([1]));
     }
     await store.deletePrefix(pipelineKeys.runPrefix(RUN));
-    // What outlives a run stays: the kept content, the kept indexes, a
+    // What outlives a run stays: the kept content, the pages' entries, a
     // consumer's kept object, the faces.
     expect([...gcs.objects.keys()].filter((k) => k.includes(RUN)).sort()).toEqual([
       `${BUCKET}/content/${RUN}/3.json`,
+      `${BUCKET}/entries/${RUN}.jsonl`,
       `${BUCKET}/faces/${RUN}.json`,
       `${BUCKET}/packs/${RUN}/3.core.references`,
-      `${BUCKET}/packs/${RUN}/3.json`,
     ]);
     expect([...gcs.objects.keys()].filter((k) => k.includes(OTHER))).toHaveLength(13);
     await store.deletePrefix(pipelineKeys.keptPrefix(RUN));
     // A run that never committed: its content goes whole too.
     await store.deletePrefix(pipelineKeys.contentPrefix(RUN));
-    expect([...gcs.objects.keys()].filter((k) => k.includes(RUN))).toEqual([
+    // The one-object keeps are deleted by key.
+    expect([...gcs.objects.keys()].filter((k) => k.includes(RUN)).sort()).toEqual([
+      `${BUCKET}/entries/${RUN}.jsonl`,
       `${BUCKET}/faces/${RUN}.json`,
     ]);
-    await store.delete([pipelineKeys.faces(RUN)]);
+    await store.delete([pipelineKeys.faces(RUN), pipelineKeys.entries(RUN)]);
     expect([...gcs.objects.keys()].some((k) => k.includes(RUN))).toBe(false);
     // A run that left nothing is fine.
     await store.deletePrefix(pipelineKeys.runPrefix(RUN));
@@ -156,6 +158,7 @@ describe("gcsPipelineStore", () => {
       `runs/${RUN}/in`,
       "runs/abc",
       `faces/${RUN}`,
+      `entries/${RUN}`,
     ]) {
       await expect(store.deletePrefix(prefix)).rejects.toThrow("is no run's prefix");
     }
@@ -209,7 +212,7 @@ describe("one run through the store and the render job's account", () => {
     await shard.write(BUCKET, name(resultUrl), new TextEncoder().encode('{"ok":true}'), {
       createOnly: true,
     });
-    // It cannot replace its own output, write an input or touch a kept index.
+    // It cannot replace its own output, write an input or touch what the admin keeps.
     expect(
       await shard.write(BUCKET, name(resultUrl), new TextEncoder().encode('{"ok":false}'), {
         createOnly: true,
@@ -219,21 +222,21 @@ describe("one run through the store and the render job's account", () => {
       shard.write(BUCKET, pipelineKeys.input(RUN, 1), new Uint8Array([1]), { createOnly: true }),
     ).rejects.toThrow("was refused (403)");
     await expect(
-      shard.write(BUCKET, pipelineKeys.keptIndex(RUN, 0), new Uint8Array([1]), {
+      shard.write(BUCKET, pipelineKeys.entries(RUN), new Uint8Array([1]), {
         createOnly: true,
       }),
     ).rejects.toThrow("was refused (403)");
     await expect(shard.remove(BUCKET, name(packUrl))).rejects.toThrow("was refused (403)");
 
-    // The admin reads the outputs and keeps its own copy of the index.
+    // The admin reads the outputs and keeps the pages' entries.
     gcs.as({ read: true, create: () => true, replace: true });
     expect(text(await store.get(pipelineKeys.result(RUN, 0)))).toBe('{"ok":true}');
     expect(text(await store.getRange(pipelineKeys.pack(RUN, 0), 1, 2))).toBe("AC");
-    await store.put(pipelineKeys.keptIndex(RUN, 0), "{}");
+    await store.put(pipelineKeys.entries(RUN), "{}");
     await store.deletePrefix(pipelineKeys.runPrefix(RUN));
     expect([...gcs.objects.keys()].sort()).toEqual([
       `${BUCKET}/content/${OTHER}/0.json`,
-      `${BUCKET}/packs/${RUN}/0.json`,
+      `${BUCKET}/entries/${RUN}.jsonl`,
     ]);
   });
 });

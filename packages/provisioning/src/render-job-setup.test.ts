@@ -166,7 +166,10 @@ describe("ensureRenderJob", () => {
       `runs/${run}/in/manifest.json`,
       `runs/${run}/in/bundle/site.0123456789abcdef`,
       `runs/${run}/in/chunks/12.json`,
-      `packs/${run}/12.json`,
+      `packs/${run}/12.core.references`,
+      `entries/${run}.jsonl`,
+      `faces/${run}.json`,
+      `content/${run}/12.json`,
       `out/chunks/0.pack`,
       `runs/out/`,
       // A name outside runs/ that only contains the pattern further in.

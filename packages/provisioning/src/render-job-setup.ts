@@ -128,8 +128,9 @@ export const RENDER_FORBIDDEN_ROLES = [
  * The backstop for runs the admin did not collect: the admin deletes
  * `runs/<run>/` when the run ends, and whatever a run that died left there
  * goes after a day. Only under `runs/`: what the admin keeps beyond a run
- * (each page's content, which later runs read again, and the pack indexes a
- * page row names) lives outside it and is never deleted by age.
+ * (each page's content, which later runs read again, each built page's
+ * entries for the site files, what a consumer keeps of a chunk, the faces)
+ * lives outside it and is never deleted by age.
  */
 export const PIPELINE_BUCKET_LIFECYCLE = {
   rule: [

@@ -15,8 +15,8 @@
  *
  * A Google Cloud install whose job or bucket is not configured is refused,
  * never rendered locally instead: the admin's disk is gone with its
- * instance, and the kept pack indexes a later Stage reads would be gone
- * with it (no fallbacks pre-1.0).
+ * instance, and what a Stage keeps for the next one (the pages' content
+ * and entries, the faces) would be gone with it (no fallbacks pre-1.0).
  */
 
 import { hostInfra } from "@caelo-cms/plugin-host";

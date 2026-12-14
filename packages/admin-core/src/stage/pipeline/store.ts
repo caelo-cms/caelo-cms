@@ -110,9 +110,11 @@ export class DirectoryStore implements PipelineStore {
  *   needed until the run ends.
  * - `runs/<run>/out/…`: written by the shards, read by the coordinator,
  *   needed until the run ends. Untrusted.
- * - `packs/<run>/<chunk>.json`: the coordinator's own copy of a pack index
- *   it validated, kept for as long as a page row names it (a Stage that
- *   keeps the page reads its entries there).
+ * - `entries/<run>.jsonl`: every built page's entries for the site files
+ *   and its files' paths, as the run's Stage had them (a Stage that keeps
+ *   a page reads them there), kept while that Stage is the record.
+ * - `packs/<run>/<chunk>.<owner>.<check>`: what a consumer's host part
+ *   keeps of a chunk, for as long as a page row names the chunk.
  * - `faces/<run>.json`: what page sets read of every page when the run's
  *   Stage was built, kept while that Stage is the record.
  */
@@ -138,9 +140,14 @@ export const pipelineKeys = {
   attachment: (runId: string, chunk: number, consumer: string): string =>
     `runs/${runId}/out/chunks/${chunk}.att.${consumer.replace(":", ".")}`,
   summary: (runId: string, shard: number): string => `runs/${runId}/out/shards/${shard}.json`,
-  /** The kept pack indexes of one run. */
+  /** What the consumers' host parts kept of one run's chunks. */
   keptPrefix: (runId: string): string => `packs/${runId}`,
-  keptIndex: (runId: string, chunk: number): string => `packs/${runId}/${chunk}.json`,
+  /**
+   * What a Stage keeps of every built page for the Stage that keeps the
+   * page: its entries for the site files and its files' paths, a line per
+   * page. Kept while that Stage is the record.
+   */
+  entries: (runId: string): string => `entries/${runId}.jsonl`,
   /**
    * What the host part of consumer `<owner>:<check>` keeps of a chunk
    * (`ConsumerHost.keep`): it lives while a page row names the chunk.
@@ -186,7 +193,8 @@ export function keyClass(key: string): "run-in" | "run-out" | "kept" | "kept-in"
     )
   )
     return "run-out";
-  if (/^packs\/[0-9a-f-]{36}\/\d+\.(json|[a-z0-9-]+\.[a-z0-9-]+)$/.test(key)) return "kept";
+  if (/^packs\/[0-9a-f-]{36}\/\d+\.[a-z0-9-]+\.[a-z0-9-]+$/.test(key)) return "kept";
+  if (/^entries\/[0-9a-f-]{36}\.jsonl$/.test(key)) return "kept";
   if (/^faces\/[0-9a-f-]{36}\.json$/.test(key)) return "kept";
   if (/^content\/[0-9a-f-]{36}\/\d+\.json$/.test(key)) return "kept-in";
   throw new Error(`pipeline store: "${key}" is no key of the Stage pipeline`);

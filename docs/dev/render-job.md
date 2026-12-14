@@ -12,7 +12,7 @@ Status: built on `program/stage-pipeline`, **not yet run on a real Google Cloud 
 | self-hosted, dev | child processes of the admin, as many as the machine has cores, at most 5 | a directory beside the builds | `stage/pipeline/launcher.ts`, `store.ts` |
 | `aws`, `azure` | the admin's own child: no render task exists yet (#749, #750). Correct, and slow on a large site | the admin's directory | `stage/pipeline/install-backend.ts` says so in its `note` |
 
-`installPipelineBackendFromEnv` picks the row, and `stage-build.ts` builds each Stage on it. A Google Cloud install whose job or bucket is not configured is refused with the step to take (`cms-provision upgrade`), never rendered locally instead: the admin's disk goes with its instance, and so would the pack indexes a later Stage reads.
+`installPipelineBackendFromEnv` picks the row, and `stage-build.ts` builds each Stage on it. A Google Cloud install whose job or bucket is not configured is refused with the step to take (`cms-provision upgrade`), never rendered locally instead: the admin's disk goes with its instance, and so would what a Stage keeps for the next one (the pages' content and entries, the faces).
 
 ## One run
 
@@ -34,7 +34,7 @@ The tasks read and write the bucket **as the job's own service account**. The ma
 | `runs/<run>/in/…` (manifest, bundle, chunk inputs) | the admin | the tasks | until the run ends |
 | `runs/<run>/out/…` (packs, pack indexes, results, summaries) | the tasks | the admin | until the run ends |
 | `content/<run>/<chunk>.json` (the pages' content, read again by later runs) | the admin | the tasks, of that run and of later ones | while a page row names it |
-| `packs/<run>/…` (the admin's own copy of a pack index, what a consumer keeps), `faces/<run>.json` | the admin | the admin | while the record names it |
+| `packs/<run>/…` (what a consumer keeps of a chunk), `entries/<run>.jsonl` (every built page's entries for the site files), `faces/<run>.json` | the admin | the admin | while the record names it |
 
 The admin deletes `runs/<run>/` when the run ends, and a kept object when nothing names it any more. The bucket deletes whatever is left under `runs/` after a day (a run whose admin died); it never deletes by age outside `runs/`.
 
@@ -89,7 +89,7 @@ The cost is the read right. It covers only content as it is staged for publicati
 | Upgrader SA | `actAs` on the job SA, so the app-roll can move the job's image (`upgrade/admin-image-jobs.ts`). |
 
 - **Why the read grant is unconditional and includes listing.** A shard waits for an input the admin has not written yet, so it must tell "not there yet" from "not allowed". Google documents 404 for a missing object and says 403 applies "even if the resource being acted on doesn't exist"; it does not say which of the two a caller gets that may read objects but not list them. A caller that may do both is answered 404. Object names in this bucket are run ids and chunk numbers.
-- **What a compromised task can do.** It can read the bucket, and it can create objects under some run's `out/`. It cannot create an input, cannot touch kept content or a kept index and cannot replace anything. Because it can list, it could create an output for another run that is rendering at that moment. An install has one staging target and a Stage holds its publication lease from plan to end, so two runs do not overlap. The coordinator validates every result and index and checks the digests of what it publishes.
+- **What a compromised task can do.** It can read the bucket, and it can create objects under some run's `out/`. It cannot create an input, cannot touch what the admin keeps beyond a run (content, entries, faces) and cannot replace anything. Because it can list, it could create an output for another run that is rendering at that moment. An install has one staging target and a Stage holds its publication lease from plan to end, so two runs do not overlap. The coordinator validates every result and index and checks the digests of what it publishes.
 - **The condition on the create grant** is `resource.name.startsWith("projects/_/buckets/<bucket>/objects/runs/") && resource.name.extract("/objects/runs/{run}/out/") != ""`. `scripts/render-job-parity.test.ts` evaluates it against every key `pipelineKeys` makes: every shard-written key passes, no other does. The condition does not hold the run to one path segment, so a task could also create a name like `runs/<run>/in/x/out/y`. Nothing reads such a name, and it is deleted with its run.
 - **The admin may run the job with overrides** (it passes the manifest). A compromised admin can point the tasks at another manifest, but the job's account reaches only this bucket, which the admin's own account reaches anyway.
 

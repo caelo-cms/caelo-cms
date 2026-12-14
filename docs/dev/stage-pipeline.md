@@ -97,8 +97,9 @@ runs/<run>/out/chunks/<index>.index.json
 runs/<run>/out/chunks/<index>.result.json
 runs/<run>/out/chunks/<index>.att.<owner>.<check>   a consumer's attachment (section 10)
 runs/<run>/out/shards/<shard>.json
-packs/<run>/<index>.json               the coordinator's validated copy of a pack index;
-                                       kept while a page row names it
+entries/<run>.jsonl                    every built page's entries for the site files and its
+                                       files' paths, a line per page; kept while that Stage
+                                       is the record
 packs/<run>/<index>.<owner>.<check>    what a consumer's host part keeps of a chunk;
                                        kept while a page row names the chunk
 faces/<run>.json                       what page sets read of every page at that Stage;
@@ -320,10 +321,10 @@ file's bytes in `pack`.
 
 The pack's files are needed until they are published, and a later Stage
 never reads them: the files of a page it keeps come from the build staging
-serves. The coordinator validates the index and keeps its own copy of it
-(`packs/<run>/<index>.json`) for as long as a page row names it: a Stage that
-keeps the page reads its entries from there. What a shard wrote ends with the
-run.
+serves. The coordinator validates the index and takes from it what outlives
+the run: the record's rows, and each page's entries and file paths, which go
+into the Stage's entries object (section 12). What a shard wrote ends with
+the run.
 
 ## 8. The chunk result and the shard summary
 
@@ -451,7 +452,8 @@ interface ShardRun {
 The coordinator (`coordinator.ts`, `runPipelineBuild`) takes the install's
 store and launcher and, optionally, a local pair: when the install's
 `shardsFor` answers 0, the run's objects stay in a directory on the admin's
-own disk and the admin's child renders them; only the kept pack indexes go to
+own disk and the admin's child renders them; what outlives the run (the
+entries object, the faces, the content objects, what consumers keep) goes to
 the install's store. A launcher without `onChunk` is polled: one read per
 shard and poll, for that shard's next result.
 
@@ -729,18 +731,20 @@ a page lives in its pack index (migration 1210,
 | Table | Row | Holds |
 |---|---|---|
 | `stage_pipeline_state` | per target | the committed generation, the run that built it, the site key and facts, the run that writes the next generation, the code of the content read the kept content was written by, and the store keys a commit left to delete (`purge`) |
-| `stage_pipeline_pages` | per page and generation span | face digest, link digest, built, clock, its page sets (few pages have any), the hash of its own file, the digests of its files, of their paths and of its read keys, the run and chunk of the kept pack index that holds its entries, the run and chunk of the content object that holds its own rows as last read, the key group it names |
+| `stage_pipeline_pages` | per page and generation span | face digest, link digest, built, clock, its page sets (few pages have any), the hash of its own file, the digests of its files, of their paths and of its read keys, the run and chunk it was last rendered in (where what a consumer kept of it lies), the run and chunk of the content object that holds its own rows as last read, the key group it names |
 | `stage_pipeline_key_groups`, `stage_pipeline_group_keys` | per set of keys many pages share | the keys, once (the shape of migration 1197) |
 | `stage_pipeline_keys` | per page and key outside its group, and generation span | the readers of a changed key |
 | `stage_pipeline_findings` | per finding and generation span | only pages that have one |
 | `stage_pipeline_run_chunks` | per run and chunk | the pages the chunk wrote: the run's log |
+| `stage_pipeline_changes` | per page that differs from what is live, and generation span | what the Stage changes for that page against the live record (`docs/dev/search-engine-feed.md`): kind, URL, fingerprint, title, summary, date |
+| `stage_pipeline_gens` | per Stage of the two newest generations | its generation and the live record's head its changes are against |
 | `stage_run_pages` | per run and changed page | the page changes (added, changed, moved, removed); pages rendered to the files the record held are counted on the run (`deploy_runs.build_plan.same`), not stored |
 
 Beside them, in the store, and never read by a shard:
 
 | Object | Holds | Lives |
 |---|---|---|
-| `packs/<run>/<chunk>.json` | the coordinator's validated copy of a pack index: each page's entries, read keys in full, references, findings | while a page row names it |
+| `entries/<run>.jsonl` | every built page's entries for the site files (`PageEntries`) and its files' paths, a line per page (`<page id>`, a tab, JSON). A Stage reads the record's Stage's object once, takes the kept pages' lines over as they are and adds a line per page it rendered | while that Stage is the record |
 | `faces/<run>.json` | what page sets read of every page when the run's Stage was built: the next plan's "before" for a page whose face changed | while that Stage is the record |
 | `content/<run>/<chunk>.json` | a content object (section 6) | while a page row names it |
 | `packs/<run>/<chunk>.<owner>.<check>` | what a consumer's host part keeps of a chunk (section 10) | while a page row names the chunk |
@@ -791,6 +795,20 @@ off the Stage's path; a Stage that finds some left (the collection was cut
 short) collects them before it writes. The kept objects no row names any
 more go with them.
 
+**What a Stage changes against live** (the set Publish live ships with it)
+is kept by generation too (`staged-changes.ts`, migration 1212). The
+generator's Stage writes the whole set per run, one row per page that
+differs from live, which on a site that was never published is every page
+at every Stage. A pipeline Stage writes a row only for a page whose change
+is another one than the Stage before recorded. Which pages can have another
+change: the ones it rendered or dropped, while the live record is the one
+the Stage before compared with; when live moved in between, or the Stage
+rendered every page, every page's change is compared. The invariant, held
+by `pipeline-staged-changes.integration.test.ts`: a Stage's run reads back
+exactly the set its build reported. The two newest Stages keep their sets
+(the Stage before the newest may still be going live), and so does a Stage
+a running Publish live ships.
+
 **The plan** is the build record's planner (`build-record/plan.ts`,
 `docs/dev/build-record.md`): the same faces, changed keys, page sets and
 clock pages decide which pages a change reaches. The pipeline changes where
@@ -809,7 +827,7 @@ moves (its path, its status) re-renders the pages that link to it, by their
 **The sample check** (#1881) is the generator's: a few kept pages at random
 and one of every template and page type are built again, in the run's first
 chunks, and must come out as the record says (the same files by their
-digest, the same entries as the kept index holds). A difference stops the
+digest, the same entries as the entries object holds). A difference stops the
 run before a file is kept; `deploy.trigger` files the bug and builds every
 page in the same Stage. The sampled pages' reads go with the mismatch, so a
 change that landed while the Stage built is told apart from a planner miss.

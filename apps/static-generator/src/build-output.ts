@@ -24,7 +24,7 @@
  * complete by construction.
  */
 
-import { copyFile, link, mkdir, stat } from "node:fs/promises";
+import { copyFile, link, mkdir, rm, rmdir, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 /** One file the build writes. */
@@ -66,6 +66,24 @@ export interface BuildOutput {
   canKeepFrom?(runId: string): Promise<boolean>;
   /** Take `relPath` over, byte for byte, from the build of run `runId`. */
   keep?(relPath: string, runId: string): Promise<void>;
+  /**
+   * Epic #1872 — make this build the build of run `baseRunId`, except for
+   * what is written or removed after this call. Called once, before the
+   * first file, with the run staging serves. A Stage of few pages then
+   * hands over those pages' files and nothing about the others: no
+   * {@link keep} per kept file.
+   *
+   * False: the output has no such base; the caller hands over every file
+   * (or keeps them one by one). Undefined: it cannot start from a base.
+   */
+  startFrom?(baseRunId: string): Promise<boolean>;
+  /**
+   * With a base ({@link startFrom}): `relPath` is not part of this build
+   * (a deleted page's file, a sitemap part that is gone). The output
+   * cannot tell a removal by itself: it no longer sees every file. A path
+   * is written or removed at most once.
+   */
+  remove?(relPath: string): Promise<void>;
   /**
    * #1883 — at a chunk's end: the files of the chunks before it are at
    * their destination and recorded there (a provider slot's checkpoint),
@@ -156,6 +174,8 @@ export class DiskOutput implements BuildOutput {
   static readonly WINDOW = 32;
   readonly local = true;
   readonly #window = new FilesInFlight(DiskOutput.WINDOW, 64 * 1024 * 1024);
+  /** The directory is a hard-linked copy of an earlier build's ({@link startFrom}). */
+  #linked = false;
 
   constructor(readonly buildDir: string) {}
 
@@ -166,12 +186,59 @@ export class DiskOutput implements BuildOutput {
     }
     const size = byteLengthOf(file.content);
     await this.#window.enter(size);
+    // A file taken over from the base is the base's own file under a second
+    // name: writing into it would change the base's build. The name goes
+    // first, then the new file is written.
+    const unlinked = this.#linked ? rm(path, { force: true }) : Promise.resolve();
     // Bun.write creates the parent directories: one call per file instead of
     // a mkdir and a write (#1877: 0.34 against 0.59 ms per 68 KB page).
-    Bun.write(path, file.content).then(
-      () => this.#window.leave(size, null),
-      (e: unknown) => this.#window.leave(size, e instanceof Error ? e : new Error(String(e))),
-    );
+    unlinked
+      .then(() => Bun.write(path, file.content))
+      .then(
+        () => this.#window.leave(size, null),
+        (e: unknown) => this.#window.leave(size, e instanceof Error ? e : new Error(String(e))),
+      );
+  }
+
+  /**
+   * The build directory becomes a copy of the base's in which every file
+   * is a hard link: one pass of the file system over the tree, no byte
+   * read or written, whatever the number of pages. Neither directory is
+   * written in place afterwards ({@link write} replaces a name,
+   * {@link remove} drops one), so both builds stay intact.
+   */
+  async startFrom(baseRunId: string): Promise<boolean> {
+    const base = this.#baseDir(baseRunId);
+    if (!(await this.canKeepFrom(baseRunId))) return false;
+    // `cp -al` makes the destination; an empty one a caller made goes first.
+    await rmdir(this.buildDir).catch((e: NodeJS.ErrnoException) => {
+      if (e.code !== "ENOENT") throw e;
+    });
+    await mkdir(dirname(this.buildDir), { recursive: true });
+    const copy = Bun.spawn(["cp", "-al", base, this.buildDir], {
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [code, stderr] = await Promise.all([copy.exited, new Response(copy.stderr).text()]);
+    if (code !== 0) {
+      // Another file system than the base's cannot link: the caller hands
+      // over every file instead.
+      await rm(this.buildDir, { recursive: true, force: true });
+      if (/cross-device|Invalid cross-device link|EXDEV/i.test(stderr)) return false;
+      throw new Error(
+        `static-generator: the build of run ${baseRunId} could not be taken over into ${this.buildDir}: ${stderr.trim()}`,
+      );
+    }
+    this.#linked = true;
+    return true;
+  }
+
+  async remove(relPath: string): Promise<void> {
+    const path = resolve(this.buildDir, relPath);
+    if (!path.startsWith(`${this.buildDir}/`)) {
+      throw new Error(`static-generator: removed path "${relPath}" escapes build directory`);
+    }
+    await rm(path, { force: true });
   }
 
   flush(): Promise<void> {

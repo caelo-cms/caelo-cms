@@ -12,8 +12,9 @@
  *   runs/<run>/out/…   the tasks create (never replace), the admin reads
  *   content/<run>/…    the admin writes and keeps, the tasks read (a page's
  *                      content, read again by later runs)
- *   packs/<run>/…      the admin's own kept objects (pack indexes, what a
- *   faces/<run>.json   consumer keeps, the faces)
+ *   packs/<run>/…      what the admin keeps beyond a run, for itself: what
+ *   entries/<run>.jsonl  a consumer keeps of a chunk, every built page's
+ *   faces/<run>.json   entries for the site files, the faces
  *
  * No URL is signed. A keyless account signs through one IAM call per URL,
  * about 1,000 of them before the job of a 50,000-page Stage could start
@@ -21,8 +22,8 @@
  * and are built in any order.
  *
  * The bucket deletes by age only under `runs/`; the admin deletes a run
- * when it ends ({@link PipelineStore.deletePrefix}) and its kept indexes
- * when no page row names them. So every key this store takes must be one
+ * when it ends ({@link PipelineStore.deletePrefix}) and what it keeps
+ * when the record no longer names it. So every key this store takes must be one
  * `keyClass` knows: an object under a name nobody classified could be a
  * kept one under `runs/`, which the bucket would delete after a day.
  */
