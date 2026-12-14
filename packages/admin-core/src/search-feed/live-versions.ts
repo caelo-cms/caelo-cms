@@ -36,6 +36,7 @@ import {
   type PageVersionKind,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
+import { readPipelineChanges } from "../stage/pipeline/staged-changes.js";
 
 /** A page's state in the record; `url` null when it is not live. */
 interface RecordState {
@@ -256,6 +257,16 @@ export async function readStagedChanges(
   if (!run) throw new Error(`deploy run ${runId} not found — cannot read what its Stage changed`);
   // Missing rows of such a Stage are not "every page removed".
   if (!run.page_changes_recorded) return null;
+  // Epic #1872 — a Stage the pipeline built keeps its changes by generation.
+  const byGeneration = await readPipelineChanges(tx, runId);
+  if (byGeneration !== null) {
+    return {
+      base: run.base === null ? null : Number(run.base),
+      changes: [...byGeneration],
+      feedUrl: run.feed_url,
+      indexNowKey: run.indexnow_key,
+    };
+  }
   const rows = (await tx.execute(sql`
     SELECT page_id::text AS page_id, kind, url, fingerprint, fingerprint_version,
            plugin_fingerprint, title, summary, prev_url, changed_at
