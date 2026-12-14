@@ -461,6 +461,12 @@ interface ConsumerContext {
    * undefined when the module is gone.
    */
   readonly module: (id: string) => ModuleDefinition | undefined;
+  /**
+   * The text of a file of this batch that no single page owns (a page
+   * script the batch's pages reference), by its served path; undefined for
+   * any other path.
+   */
+  readonly sharedFile: (relPath: string) => string | undefined;
 }
 
 interface ConsumerOutput {
@@ -512,6 +518,11 @@ run with exit 2. So a consumer is registered in one module both sides load:
 A consumer outside the generator's package imports its types from
 `@caelo-cms/static-generator/shard`, which loads the shard and nothing of
 the generator beside it.
+
+**What a consumer costs** is in every chunk result: one phase per consumer,
+`consumer.<name>`, with its wall time and the process's CPU meanwhile. The
+coordinator sums them with the shard's other phases, so a Stage's timings
+carry `shard.consumer.<name>`.
 
 #### The host part (in the admin)
 

@@ -264,11 +264,11 @@ export async function readPlacements(
              pm.content_instance_id::text AS content_instance_id,
              pm.sync_mode
       FROM (
-        SELECT o.page_id, o.block_name, o.position, o.module_id, o.content_instance_id,
-               o.sync_mode
-        FROM page_modules o
-        WHERE o.page_id = ANY(${uuidArray(pageIds)})
-        ORDER BY o.page_id, o.block_name ASC, o.position ASC
+        SELECT pm.page_id, pm.block_name, pm.position, pm.module_id, pm.content_instance_id,
+               pm.sync_mode
+        FROM page_modules pm
+        WHERE pm.page_id = ANY(${uuidArray(pageIds)})
+        ORDER BY pm.page_id, pm.block_name ASC, pm.position ASC
         OFFSET 0
       ) pm
         JOIN modules m            ON m.id  = pm.module_id
