@@ -378,7 +378,7 @@ export class GcsSlotSync {
     if (this.#carried !== null) {
       throw new Error(`staging slot: ${path} was removed after the base's files were carried over`);
     }
-    if (!(path in from.files)) {
+    if (!Object.hasOwn(from.files, path)) {
       throw new Error(
         `staging slot: ${path} was to be removed, but the build staging serves does not list it. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
       );
@@ -400,12 +400,28 @@ export class GcsSlotSync {
    * The manifest names these apart: a later build that starts from this one
    * takes its own references, so one this build no longer names is gone
    * from that build without anyone removing it.
+   *
+   * Where the served build this one starts from has a file of its own at
+   * `path`, the build must have removed that file (the path is the asset's
+   * now); a file it took over cannot also be an asset.
    */
   async takeAsset(
     path: string,
     entry: StagedFileEntry,
     write: (destination: File) => Promise<void>,
   ): Promise<void> {
+    const from = this.#startedFrom;
+    if (
+      from !== null &&
+      !this.#files.has(path) &&
+      Object.hasOwn(from.files, path) &&
+      !from.assets.has(path) &&
+      !this.#removed.delete(path)
+    ) {
+      throw new Error(
+        `staging slot: ${path} is both a file the build took over from the served build and a media file or font it references. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+      );
+    }
     this.#assets.add(path);
     await this.take(path, entry, write);
   }
@@ -427,24 +443,25 @@ export class GcsSlotSync {
    *   of a build (Hosting); empty for a build that hands over every file.
    */
   carryBaseOver(): Promise<readonly CarriedFile[]> {
-    if (this.#carried !== null) return this.#carried;
+    // Asked twice (the publisher, then finish): carried once.
+    this.#carried ??= this.#carryBaseOver();
+    return this.#carried;
+  }
+
+  async #carryBaseOver(): Promise<readonly CarriedFile[]> {
     if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
     const from = this.#startedFrom;
     const served = this.#served;
-    const carry = async (): Promise<readonly CarriedFile[]> => {
-      if (from === null || served === null) return [];
-      const carried: CarriedFile[] = [];
-      for (const [path, entry] of Object.entries(from.files)) {
-        if (this.#files.has(path) || this.#removed.has(path) || from.assets.has(path)) continue;
-        carried.push([path, entry]);
-        await this.#take(path, entry, async (destination) => {
-          await this.#bucket.file(stagedFileKey(served.location, path)).copy(destination);
-        });
-      }
-      return carried;
-    };
-    this.#carried = carry();
-    return this.#carried;
+    if (from === null || served === null) return [];
+    const carried: CarriedFile[] = [];
+    for (const [path, entry] of Object.entries(from.files)) {
+      if (this.#files.has(path) || this.#removed.has(path) || from.assets.has(path)) continue;
+      carried.push([path, entry]);
+      await this.#take(path, entry, async (destination) => {
+        await this.#bucket.file(stagedFileKey(served.location, path)).copy(destination);
+      });
+    }
+    return carried;
   }
 
   /** Whether the build names `path` (a file taken so far, or carried over). */

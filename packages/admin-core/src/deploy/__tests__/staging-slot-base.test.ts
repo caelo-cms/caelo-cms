@@ -256,6 +256,36 @@ describe("epic #1872 — media and fonts of a build that starts from the served 
     expect(Object.keys(built.files)).toHaveLength(5);
   });
 
+  it("an asset takes the path of a file the build removed, never of one it took over", async () => {
+    const b = fakeStagingBucket();
+    await stageAll(b, null, RUN_A, { ...pages(2), "logo.png": "as a file" });
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/a");
+    sync.startFrom(RUN_A);
+    // The served build's own file is still part of this build: no asset may shadow it.
+    await expect(asset(sync, "logo.png", "as media")).rejects.toThrow(
+      /both a file the build took over .* and a media file or font/,
+    );
+    sync.remove("logo.png");
+    await asset(sync, "logo.png", "as media");
+    await finish(sync, RUN_B);
+
+    expect(manifest(b, "b").files["logo.png"]).toEqual(image("as media"));
+    expect(manifest(b, "b").assets).toEqual(["logo.png"]);
+    expect(b.objects.get("_slots/b/logo.png")?.toString()).toBe("as media");
+  });
+
+  it("knows a path by the served build's own list, not by what every object has", async () => {
+    const b = fakeStagingBucket();
+    // A no-extension page can be named like a property every object inherits.
+    await stageAll(b, null, RUN_A, { constructor: "a page", "p0.html": "0" });
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/a");
+    sync.startFrom(RUN_A);
+    expect(() => sync.remove("toString")).toThrow(/does not list it/);
+    sync.remove("constructor");
+    await finish(sync, RUN_B);
+    expect(Object.keys(manifest(b, "b").files)).toEqual(["p0.html"]);
+  });
+
   it("a build staged before manifests named their assets is no base", async () => {
     const b = fakeStagingBucket();
     await stageAll(b, null, RUN_A, pages(3), { "media/x.png": "x" });
