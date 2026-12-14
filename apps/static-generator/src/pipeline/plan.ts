@@ -29,8 +29,12 @@ import type { SiteInputs } from "./site-inputs.js";
  * The version of the pipeline's record: raise it when what the record
  * stores of a page, or what a pack index holds, changes its meaning. It is
  * part of the site key, so the next Stage builds every page.
+ *
+ * 2: the record's facts hold every site-level file of the build (they held
+ * the sitemap parts), and the entries object names the build's shared
+ * assets: a Stage that starts from the served build removes what is gone.
  */
-export const PIPELINE_RECORD = 1;
+export const PIPELINE_RECORD = 2;
 
 /** A page's face with its digests. */
 export interface FaceDigests {

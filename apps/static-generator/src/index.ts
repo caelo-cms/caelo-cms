@@ -208,6 +208,7 @@ export { runShard, type ShardChunkEvent, ShardSetupError } from "./pipeline/shar
 export {
   type AssembledSite,
   type AssemblyPage,
+  type BuildAssets,
   SiteAssembly,
 } from "./pipeline/site-assembly.js";
 export { type SiteContext, siteContextOf } from "./pipeline/site-context.js";

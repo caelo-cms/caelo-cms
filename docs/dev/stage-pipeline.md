@@ -831,6 +831,25 @@ run before a file is kept; `deploy.trigger` files the bug and builds every
 page in the same Stage. The sampled pages' reads go with the mismatch, so a
 change that landed while the Stage built is told apart from a planner miss.
 
+**A build that starts from the served one.** A Stage that keeps most pages
+does not take their files over one by one. It asks the output to start from
+the build staging serves (`BuildOutput.startFrom(baseRun)`): every file of
+that build is part of the new one until it is written or removed. The
+coordinator then hands over the files of the pages it rendered, each path
+once, and names what is gone (`remove`): the files of pages that left the
+build, a file a page rendered again no longer has (from the paths the
+entries object holds, once every page is written, so a path another page
+took over stays), a site-level file the base had and this build has not
+(the record's facts hold every site-level file's hash; one whose bytes the
+base holds is not written again), a page script no page names any more (the
+entries object names the build's shared assets). Media and fonts are not
+the output's files: a publisher delivers what the asset references name;
+in a local build directory the assembly drops the links that are gone. The
+disk output takes the base's tree over as hard links in one pass and never
+writes into the base; a publisher's upload carries the served build's file
+list over. Where an output cannot start from the base, and in a Stage that
+renders most pages, every kept file is taken over by a `keep`, as before.
+
 **Derived state** (CLAUDE.md §2): rebuilt from source by a build of every
 page (`stage_pipeline.rebuild` empties the record; "Build everything again"
 does it for one Stage); maintained == rebuilt is
@@ -840,21 +859,15 @@ backfill: without a record the first Stage builds every page.
 
 **Not yet:**
 
-- The site assembly still writes the site files from every page's entries
-  and takes every kept file over with one `keep` call
-  (`site-assembly.ts`, `finish`): the parts are timed as
-  `site-files.<part>`, and each grows with the site. The way out is fixed
-  as an interface and not wired in: `BuildOutput.startFrom(baseRun)` makes
-  a build the served build except for what is written or removed after it
-  (`remove(path)`), so the assembly hands over the changed pages' files, the
-  site files whose bytes changed and the removals. For the removals the
-  record must hold every site-level file and shared asset of the base (its
-  facts hold the sitemap parts today; the entries object already holds
-  each page's file paths). The site files themselves (sitemap parts, the
-  routing manifest, the content types, the security headers' facts, the
-  reports) are then patched from the changed pages' entries instead of
-  being assembled from all of them.
-
+- The site files are still assembled from every built page's entries at
+  every Stage (the sitemap, the feed, the routing manifest, the content
+  types, the security headers' facts, the reports). Measured, that is small
+  (0.1 s of a one-page Stage at 7,240 pages); what grew with the site in
+  the assembly was the file-by-file keep, which a build that starts from
+  the served one no longer does (below).
+- The plan reads every page's face and every page's row of the record at
+  every Stage, to compare them: about 1.3 s and 1.2 s of a one-page Stage
+  at 50,000 pages.
 - The chrome splice: a change every page shows (the header menu) and the
   first Stage after an update render every page again, from kept content.
 - The quality audit keeps its per-page facts by the generator's record
