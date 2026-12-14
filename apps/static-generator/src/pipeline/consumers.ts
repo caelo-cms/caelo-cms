@@ -17,7 +17,7 @@
  * outcomes it recorded and never walks the stored values a second time.
  */
 
-import type { ObservedLinkResolution } from "@caelo-cms/shared";
+import type { ObservedLinkResolution, PhaseTiming } from "@caelo-cms/shared";
 import type { PageEntries } from "../build-record/entries.js";
 import type { ModuleDefinition } from "../module-definitions.js";
 import type { RenderFailure } from "../nested-modules-pass.js";
@@ -70,6 +70,12 @@ export interface ConsumerContext {
    * undefined when the module is gone.
    */
   readonly module: (id: string) => ModuleDefinition | undefined;
+  /**
+   * The text of a file of this batch that no single page owns (a page
+   * script the batch's pages reference), by its served path; undefined for
+   * any other path. A page's own files are in {@link RenderedPage.files}.
+   */
+  readonly sharedFile: (relPath: string) => string | undefined;
 }
 
 /** What a consumer answers for one batch. */
@@ -346,13 +352,24 @@ export async function runConsumers(
   readonly perPage: ReadonlyMap<string, Record<string, unknown>>;
   /** Per consumer that answered one: its attachment. */
   readonly attachments: ReadonlyMap<string, Uint8Array>;
+  /** What each consumer took: `consumer.<name>`, wall and the process's CPU meanwhile. */
+  readonly phases: readonly PhaseTiming[];
 }> {
   const known = new Set(batch.map((p) => p.pageId));
   const findings = new Map<string, Finding[]>();
   const perPage = new Map<string, Record<string, unknown>>();
   const attachments = new Map<string, Uint8Array>();
+  const phases: PhaseTiming[] = [];
   for (const consumer of consumers) {
+    const startedAt = performance.now();
+    const cpuBefore = process.cpuUsage();
     const out = await consumer.consume(batch, ctx);
+    const cpu = process.cpuUsage(cpuBefore);
+    phases.push({
+      phase: `consumer.${consumer.name}`,
+      ms: Math.round(performance.now() - startedAt),
+      cpuMs: Math.round((cpu.user + cpu.system) / 1000),
+    });
     if (out.attachment !== undefined) {
       if (consumer.attaches !== true) {
         throw new Error(
@@ -376,5 +393,5 @@ export async function runConsumers(
       perPage.set(pageId, { ...(perPage.get(pageId) ?? {}), [consumer.name]: kept });
     }
   }
-  return { findings, perPage, attachments };
+  return { findings, perPage, attachments, phases };
 }

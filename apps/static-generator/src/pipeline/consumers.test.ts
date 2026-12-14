@@ -80,6 +80,9 @@ describe("what a consumer answers", () => {
     expect(out.perPage.get("b")).toEqual({ "test:facts": 9 });
     expect(out.findings.get("a")?.[0]?.consumer).toBe("test:facts");
     expect([...(out.attachments.get("test:facts") ?? [])]).toEqual([1, 2, 3]);
+    // What the consumer took is a phase of the chunk, by its name.
+    expect(out.phases.map((p) => p.phase)).toEqual(["consumer.test:facts"]);
+    expect(out.phases[0]?.cpuMs).toBeGreaterThanOrEqual(0);
   });
 
   it("refuses an attachment from a consumer that does not declare it", async () => {
