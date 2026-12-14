@@ -132,7 +132,7 @@ interface RunState {
   /** List type slug → the keys its entries carry. */
   readonly entryKeysOf: ReadonlyMap<string, readonly string[]>;
   /** `<module id>@<version>` → the module as a page's facts read it. */
-  readonly modules: Map<string, PreparedFactsModule | null>;
+  readonly modules: Map<string, PreparedFactsModule>;
 }
 
 /**
@@ -182,7 +182,7 @@ function templatesOf(
     if (def === undefined) return undefined;
     const key = `${id}@${def.version}`;
     const known = state.modules.get(key);
-    if (known !== undefined) return known ?? undefined;
+    if (known !== undefined) return known;
     const prepared = prepareFactsModule({
       id,
       html: humaniseLinkRefs(def.html, lookup),
@@ -227,7 +227,7 @@ export function chunkFactsOf(
     parts: {},
     pages: {},
   };
-  const scripts: Record<string, string> = {};
+  const scripts = new Map<string, string>();
   for (const page of batch) {
     const file = page.files[0];
     if (file === undefined) {
@@ -254,9 +254,9 @@ export function chunkFactsOf(
     // The module script the page names is a file of this batch: its text
     // goes with the facts, so the audit reads no script from staging.
     const script = scriptFileOf(taken.facts);
-    if (script !== null && !(script in scripts)) {
+    if (script !== null && !scripts.has(script)) {
       const text = ctx.sharedFile(script.replace(/^\/+/, ""));
-      if (text !== undefined) scripts[script] = text;
+      if (text !== undefined) scripts.set(script, text);
     }
     body.pages[page.pageId] = {
       path: page.path,
@@ -276,7 +276,7 @@ export function chunkFactsOf(
   }
   return encodeChunkFacts(
     { v: CHUNK_FACTS_FORMAT, taken: stageFactsStamp(), pages: batch.map((p) => p.pageId) },
-    Object.keys(scripts).length > 0 ? { ...body, scripts } : body,
+    scripts.size > 0 ? { ...body, scripts: Object.fromEntries(scripts) } : body,
   );
 }
 

@@ -64,6 +64,9 @@ import { holdForFeed } from "./feed-hold.js";
 import { pluginCallKeyOf, pluginCallOnce, recordedPluginCall } from "./plugin-call-ledger.js";
 import { STAGE_FACTS_CONSUMER } from "./stage-facts/chunk-facts.js";
 
+/** Kept facts objects the admin reads from the pipeline's store at once for one report. */
+const STORED_FACTS_READS_AT_ONCE = 8;
+
 /** The admin env var naming the audit's Cloud Run job (Google Cloud). */
 export const AUDIT_RUNNER_JOB_ENV_VAR = "CAELO_AUDIT_RUNNER_JOB";
 
@@ -268,15 +271,25 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
         });
         const value: WireStoredFacts[] = [];
         let chars = 0;
-        for (const pack of input.packs) {
-          const bytes = await store.get(
-            pipelineKeys.consumerKept(pack.runId, pack.chunk, STAGE_FACTS_CONSUMER),
+        // A few objects at a time: on a bucket each is a round trip, and a
+        // site of 50,000 pages keeps a few hundred of them.
+        for (let at = 0; at < input.packs.length; at += STORED_FACTS_READS_AT_ONCE) {
+          const group = input.packs.slice(at, at + STORED_FACTS_READS_AT_ONCE);
+          const read = await Promise.all(
+            group.map((pack) =>
+              store.get(pipelineKeys.consumerKept(pack.runId, pack.chunk, STAGE_FACTS_CONSUMER)),
+            ),
           );
-          const facts = bytes === null ? null : Buffer.from(bytes).toString("base64");
-          // At least one answer; the job asks for what is left again.
-          if (value.length > 0 && chars + (facts?.length ?? 0) > STORED_FACTS_ANSWER_CHARS) break;
-          value.push({ runId: pack.runId, chunk: pack.chunk, facts });
-          chars += facts?.length ?? 0;
+          for (const [i, pack] of group.entries()) {
+            const bytes = read[i] ?? null;
+            const facts = bytes === null ? null : Buffer.from(bytes).toString("base64");
+            // At least one answer; the job asks for what is left again.
+            if (value.length > 0 && chars + (facts?.length ?? 0) > STORED_FACTS_ANSWER_CHARS) {
+              return { value };
+            }
+            value.push({ runId: pack.runId, chunk: pack.chunk, facts });
+            chars += facts?.length ?? 0;
+          }
         }
         return { value };
       },
