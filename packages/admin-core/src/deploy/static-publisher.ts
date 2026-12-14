@@ -153,6 +153,13 @@ export interface StaticPublisher {
      * description. Omitted: the publisher reads the files from `buildDir`.
      */
     upload?: BuildUpload;
+    /**
+     * Epic #1872 — every file of `buildDir` by path, when the builder
+     * knows them (a pipeline Stage, `AssembledSite.files`). A publisher
+     * that serves the directory takes the list and does not walk a
+     * directory of every page. Omitted: the publisher walks.
+     */
+    files?: readonly string[];
   }): Promise<PublishSummary>;
 
   /**
