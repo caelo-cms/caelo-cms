@@ -1574,6 +1574,9 @@ export async function runPipelineBuild(
     // The files the served build has and their pages no longer have, now
     // that every page is written: a path another page took over stays.
     if (linked) {
+      // Written means at its destination: a removal next to a file still
+      // on its way could take the directory from under it.
+      if (dropped.size > 0) await args.output.flush();
       for (const path of dropped) {
         if (!handedOver.has(path)) await args.output.remove?.(path);
       }

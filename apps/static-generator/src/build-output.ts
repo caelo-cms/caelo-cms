@@ -277,8 +277,11 @@ export class DiskOutput implements BuildOutput {
     if (!(await this.#unlinkFile(path))) await rm(path, { recursive: true, force: true });
     try {
       await Bun.write(path, content);
-    } catch (e) {
-      if (!(await this.#dropFileAbove(path))) throw e;
+    } catch {
+      // A file where the path needs a directory. Another write of the
+      // window may have cleared it already, so the write is tried again
+      // either way: what it fails with then is the error.
+      await this.#dropFileAbove(path);
       await Bun.write(path, content);
     }
   }
@@ -345,7 +348,6 @@ export class DiskOutput implements BuildOutput {
     this.#base = baseRunId;
     const older = await this.#olderDirectory(baseRunId);
     if (older !== null) {
-      await rename(this.#baseDir(older.runId), this.buildDir);
       const paths = [...older.differs].map((relPath) => {
         const to = resolve(this.buildDir, relPath);
         const from = resolve(base, relPath);
@@ -356,6 +358,7 @@ export class DiskOutput implements BuildOutput {
         }
         return { from, to };
       });
+      await rename(this.#baseDir(older.runId), this.buildDir);
       // First every recorded path goes, with the directories that leaves
       // empty: a path that is a file in one build and a directory in the
       // other is then free whichever comes first. Then the base's files
