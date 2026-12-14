@@ -26,6 +26,8 @@ import {
   type BuildProgress,
   depKeyRowsInStep,
   type FaceChange,
+  holdsDepKeyRows,
+  holdsDepKeys,
   loadBuildRuns,
   loadChanges,
   loadFaceChanges,
@@ -146,13 +148,14 @@ export interface BuildPlan {
    */
   readonly faceChanges: readonly Omit<FaceChange, "runId">[];
   /**
-   * #1964 — whether the keys as rows are in step with the arrays. Always
-   * for a plan that keeps pages (it brought them in step to read the
-   * readers of the changed keys); for a plan of every page only when a
-   * writer kept them. A build of every page whose rows are not in step
-   * writes them in bulk when it ends instead (generate.ts).
+   * #2001 — whether the build's chunks write the key rows with the arrays.
+   * False for a build of every page of a target that holds no key rows yet
+   * (its first Stage, the first after the update to them) or holds rows no
+   * writer kept: the Stage that ends it writes them once, from the arrays,
+   * in page order (`key-rows.ts` `rebuildKeyRows`), which fills the
+   * page-ordered index in sequence instead of a page here and there.
    */
-  readonly keyRowsInStep: boolean;
+  readonly keyRowsByChunk: boolean;
 }
 
 /** Runs one build may span (the progress row's `run_ids` holds at most 100). */
@@ -208,20 +211,20 @@ export async function planBuild(
   // stops an incremental build from continuing: a build of every page
   // does not depend on the base.
   const progress = await loadProgress(tx, args.targetId);
-  // #1964 — the planner's readers and every write of a build that keeps
-  // pages diff against the keys as rows: rebuilt from the arrays when a
-  // writer did not keep them (another Caelo, or none yet), but only when
-  // this plan reads them. A plan of every page reads no readers, and its
-  // build writes the rows in bulk when it ends (the first Stage after an
-  // update, whose site key changed, pays them once there).
+  // #1964, #2001 — the planner's readers and every chunk's write diff
+  // against the keys' rows: rebuilt from the arrays, a chunk of pages at a
+  // time, when a writer did not keep them (a release before them, after a
+  // rollback; the first Stage after the update to this release), before
+  // the plan reads them or the build writes. A target without any record
+  // has nothing to rebuild.
   let keyRowsInStep = depKeyRowsInStep(
-    loaded?.keyRows ?? null,
+    loaded?.keyGroups ?? null,
     progress === null ? null : await runsKeptKeyRows(tx, progress.runIds),
-    (loaded?.recorded.size ?? 0) > 0,
+    await holdsDepKeys(tx, args.targetId),
   );
   const keyRowsReady = async (): Promise<void> => {
     if (keyRowsInStep) return;
-    await rebuildDepKeyRows(tx, args.targetId);
+    await rebuildDepKeyRows(tx, args.targetId, progress?.runIds ?? []);
     keyRowsInStep = true;
   };
   let force = args.force;
@@ -403,10 +406,15 @@ export async function planBuild(
     reader,
     points,
   });
-  // A build that keeps pages writes diffs against the rows.
-  if (plan.kind !== "full") await keyRowsReady();
+  // #2001 — a build that keeps pages diffs against the rows (rebuilt from
+  // the arrays first when a writer did not keep them). A build of every page
+  // over rows that are in step does too (it writes only what changed); one
+  // over none, or over rows nobody kept, leaves them to its end.
+  const keyRowsByChunk =
+    plan.kind !== "full" || (keyRowsInStep && (await holdsDepKeyRows(tx, args.targetId)));
+  if (keyRowsByChunk) await keyRowsReady();
   return {
-    keyRowsInStep,
+    keyRowsByChunk,
     plan,
     base,
     throughSeq: changes.throughSeq,

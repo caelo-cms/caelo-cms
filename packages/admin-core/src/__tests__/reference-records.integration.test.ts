@@ -186,11 +186,20 @@ async function records(): Promise<unknown[]> {
   );
 }
 
-/** #1964 — the reference keys as rows, which the readers come from. */
+/**
+ * #1964, #2001 — what the reference key rows say each page reads (its own
+ * rows and its group's), which the readers come from. The groups a write
+ * chose may differ between two writers; what the rows say may not.
+ */
 async function keyRows(): Promise<unknown[]> {
   return site.sql(
-    (tx) => tx`SELECT page_id::text AS page_id, key::text AS key FROM stage_reference_keys
-               WHERE target_id = ${site.stagingTargetId}::uuid ORDER BY page_id, key`,
+    (tx) => tx`SELECT page_id::text AS page_id, key::text AS key FROM stage_reference_own_keys
+               WHERE target_id = ${site.stagingTargetId}::uuid
+               UNION
+               SELECT p.page_id::text, g.key::text FROM stage_reference_pages p
+               JOIN stage_reference_group_keys g ON g.target_id = p.target_id AND g.hash = p.key_group
+               WHERE p.target_id = ${site.stagingTargetId}::uuid
+               ORDER BY 1, 2`,
   );
 }
 
@@ -394,23 +403,56 @@ describe("#1926 — the reference check kept per page", () => {
     );
   });
 
+  it("review of #2002 — the key rows' rebuild is refused while a Stage holds the staging publication, and runs once it has ended", async () => {
+    // A Stage writes the rows chunk by chunk under the lease; a rebuild in
+    // between would write a page's group from an array it read before.
+    const runId = crypto.randomUUID();
+    await site.sql(async (tx) => {
+      await tx`INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at)
+               VALUES (${runId}::uuid, ${site.stagingTargetId}::uuid, ${SYSTEM_ACTOR_ID}::uuid,
+                       'running', clock_timestamp())`;
+      await tx`INSERT INTO deploy_leases (name) VALUES ('staging-publication') ON CONFLICT DO NOTHING`;
+      await tx`UPDATE deploy_leases
+               SET holder_run_id = ${runId}::uuid, acquired_at = clock_timestamp(),
+                   expires_at = clock_timestamp() + interval '5 minutes'
+               WHERE name = 'staging-publication'`;
+    });
+    try {
+      await expect(
+        site.run("stage_build.rebuild_read_keys", { targetId: site.stagingTargetId }),
+      ).rejects.toThrow(`holds the staging publication (run ${runId})`);
+    } finally {
+      await site.sql(async (tx) => {
+        await tx`UPDATE deploy_leases SET holder_run_id = NULL, expires_at = NULL
+                 WHERE name = 'staging-publication'`;
+        await tx`UPDATE deploy_runs SET status = 'failed', finished_at = clock_timestamp()
+                 WHERE id = ${runId}::uuid`;
+      });
+    }
+    await site.run("stage_build.rebuild_read_keys", { targetId: site.stagingTargetId });
+    expect((await site.keyRowsDrift()).references).toEqual([0, 0]);
+  }, 120_000);
+
   it("review of #1972 — negative control: without its image keys, a page whose linked image is deleted is not checked again, and its record misses the broken link", async () => {
     const picture = await site.media("control-picture");
     const linker = await site.page("control-linker");
     await mediaLinkBody(linker, picture);
     await check();
-    // The page's image keys taken from its record: arrays and rows alike,
-    // so the rows stay in step with the arrays.
-    const taken = (await site.sql(async (tx) => {
-      await tx`UPDATE stage_reference_pages
-               SET keys = ARRAY(SELECT k FROM unnest(keys) AS k WHERE k NOT LIKE 'media%')
-               WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${linker}::uuid`;
-      return tx`DELETE FROM stage_reference_keys
-                WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${linker}::uuid
-                  AND key LIKE 'media%'
-                RETURNING key`;
-    })) as { key: string }[];
-    expect(taken.map((t) => t.key)).toContain(`media:${picture}`);
+    // The page's image keys taken from its record: arrays and rows alike
+    // (#2001: the rows written anew from the arrays, the key may sit in a
+    // group), so the rows stay in step with the arrays.
+    const [had] = (await site.sql(
+      (tx) => tx`SELECT keys FROM stage_reference_pages
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${linker}::uuid`,
+    )) as { keys: string[] }[];
+    expect(had?.keys).toContain(`media:${picture}`);
+    await site.sql(
+      (tx) => tx`UPDATE stage_reference_pages
+                 SET keys = ARRAY(SELECT k FROM unnest(keys) AS k WHERE k NOT LIKE 'media%')
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${linker}::uuid`,
+    );
+    await site.run("stage_build.rebuild_read_keys", { targetId: site.stagingTargetId });
+    expect((await site.keyRowsDrift()).references).toEqual([0, 0]);
     await site.run("media.delete", { assetId: picture, force: true }, ORACLE_HUMAN);
     const blind = await check();
     // Nothing else reaches the page: it keeps a record without the finding.
@@ -515,7 +557,7 @@ describe("#1926 — the reference check kept per page", () => {
     await check();
     const maintained = await records();
     const maintainedKeys = await keyRows();
-    // #1964 — the keys as rows the checks maintained equal their arrays.
+    // #1964, #2001 — the key rows the checks maintained hold their arrays.
     expect(maintainedKeys.length).toBeGreaterThan(0);
     expect((await site.keyRowsDrift()).references).toEqual([0, 0]);
     const rebuilt = await site.run<{ checked: number }>("links.rebuild_reference_records", {
@@ -529,14 +571,17 @@ describe("#1926 — the reference check kept per page", () => {
     expect(next.everyPage).toBeNull();
   }, 300_000);
 
-  it("#1964 — records whose writer did not keep the keys as rows: the next check rebuilds the rows from the arrays", async () => {
+  it("#1964, #2001 — records whose writer did not keep the key rows: the next check rebuilds the rows from the arrays", async () => {
     await check();
-    // As a check that predates the rows leaves them: it moves updated_at,
-    // not the mark, and keeps no row (here: every row lost).
+    // As a check of v0.12.33 leaves them after a rollback: it moves
+    // updated_at, not the mark, and keeps no row of these tables (here:
+    // every row lost, the pages' groups left named).
     await site.sql(async (tx) => {
       await tx`UPDATE stage_reference_state SET updated_at = clock_timestamp()
                WHERE target_id = ${site.stagingTargetId}::uuid`;
-      await tx`DELETE FROM stage_reference_keys WHERE target_id = ${site.stagingTargetId}::uuid`;
+      await tx`DELETE FROM stage_reference_own_keys WHERE target_id = ${site.stagingTargetId}::uuid`;
+      await tx`DELETE FROM stage_reference_group_keys WHERE target_id = ${site.stagingTargetId}::uuid`;
+      await tx`DELETE FROM stage_reference_key_groups WHERE target_id = ${site.stagingTargetId}::uuid`;
     });
     expect((await site.keyRowsDrift()).references[0]).toBeGreaterThan(0);
     const next = await check();
