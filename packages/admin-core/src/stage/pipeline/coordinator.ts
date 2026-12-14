@@ -1002,12 +1002,14 @@ export async function runPipelineBuild(
         : false;
     // Named by how it was done: an older directory taken over and
     // repaired (no work per kept file), or one pass over the served tree.
+    // An upload carries the served build's files over when it publishes,
+    // and does not say here.
     keptParts.lap(
-      !linked
-        ? "start-from-served"
-        : args.output.startedBy === "repair"
-          ? "take-over-directory"
-          : "copy-served-tree",
+      linked && args.output.startedBy === "repair"
+        ? "take-over-directory"
+        : linked && args.output.startedBy === "copy"
+          ? "copy-served-tree"
+          : "start-from-served",
     );
     const assembly = new SiteAssembly({
       runId,
