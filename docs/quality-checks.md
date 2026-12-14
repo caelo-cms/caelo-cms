@@ -43,6 +43,22 @@ A Stage the pipeline builds ([dev/stage-pipeline.md](./dev/stage-pipeline.md): n
 - **Derived state.** The kept objects follow the record's page rows; `stage_pipeline.rebuild` empties the record, and the next Stage renders every page and takes every page's facts again. The parity test compares the facts a series of incremental Stages kept with the facts that rebuild takes (maintained == rebuilt).
 - **The staged build's files.** The `links` check asks whether the build serves each asset a page references. On the audit's loopback origin that was a HEAD request the origin answered by reading the whole file (a download from the staging slot on Google Cloud), for every distinct asset of the site, on every audit. The origin's source now answers whether it holds a key (`StagedFileSource.has`: the slot's manifest, a stat on disk), and the checks ask it directly (`probeStagedSource`); `staged-origin.test.ts` holds the answers to the origin's own.
 
+**Measured** (stage-time workflow, generator and pipeline in one job on one runner; 7,240 pages of about 65 KB, plugins off, Postgres 0.2 vCPU, admin 1 vCPU, three shards of 1 vCPU; run 49299834898):
+
+| Stage | Generator: the audit's findings checks | Pipeline: the audit's findings checks | of it: loading the kept facts | judging (`structure` + `links`) |
+|---|---|---|---|---|
+| cold | 29.5 s | 3.6 s | 0.30 s | 2.0 s |
+| first after an update | 27.9 s | 2.9 s | 0.25 s | 1.7 s |
+| header menu | 28.3 s | 3.1 s | 0.17 s | 1.7 s |
+| one page | 3.7 s | 2.6 s | 0.14 s | 1.5 s |
+
+The times are the audit's whole run without Lighthouse (its job's start, the claim and the recording of the result included). The pipeline's audit read no page in any of them and 1.4 MB of kept facts (148 bytes a page; the generator's audit keeps about 1.1 KB a page in Postgres).
+
+Two things this leaves, both measured in that run:
+
+- **A one-page Stage's check still judges the whole site.** Loading is cheap; `run` of `structure` and `links` takes every page's facts. After that run the two were profiled at 7,240 pages and lost three costs that grew with the site for nothing (the listing rule listed a page type's pages once per module root that links three of them, which made a menu on every page cost the site's pages squared; the link walk built a key per link and page): judging went from about 1.5 s to about 0.5 s on a laptop, with the same findings. It stays linear in the site: making it follow what changed needs each rule across pages kept as a fold (per-page entries, groups kept by the host, only changed groups judged).
+- **Taking the facts costs more shard CPU than rendering.** `shard.consumer.quality:facts` took 30 to 32 s of shard CPU for the 7,240 pages (4.2 ms a page) beside about 23 s for compose and every pass. Each of the four readers (`parseMarkup`, the page weight, the links, the JSON-LD) parses the whole page, and three quarters of a page is chrome every page shares. The Stage's wall time did not grow in that run, because the shards still wait for content from the capped database; once they do not, it is about 10 s per full Stage on three shards. "Chrome once per part" holds for what is kept and judged, not yet for taking: that needs each reader's facts as a sum over the page's parts, and the parts' boundaries from the render.
+
 ### The budget at 50,000 pages (#1885)
 
 Accepted as the working target (maintainer, 2026-12-05), on the smallest install (admin 1 vCPU, db-f1-micro):
