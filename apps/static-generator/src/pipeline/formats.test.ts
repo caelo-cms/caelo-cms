@@ -20,6 +20,7 @@ function chunk(index: number): ChunkRef {
     index,
     pages: 200,
     input: `${at}.in.json`,
+    content: `${at}.content.json`,
     pack: `${at}.pack`,
     packIndex: `${at}.index.json`,
     result: `${at}.result.json`,

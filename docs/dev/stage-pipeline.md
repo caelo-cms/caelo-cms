@@ -103,10 +103,14 @@ packs/<run>/<index>.<owner>.<check>    what a consumer's host part keeps of a ch
                                        kept while a page row names the chunk
 faces/<run>.json                       what page sets read of every page at that Stage;
                                        kept while that Stage is the record
+content/<run>/<index>.json             a content object (section 6): the coordinator writes
+                                       it, shards of this and later runs read it; kept
+                                       while a page row names it
+runs/<run>/in/content/<index>.json     a content object for this run alone
 ```
 
 A store hands out a write URL only for `runs/<run>/out/` keys and a read URL
-only for `runs/<run>/in/` keys. Everything under `runs/` may be deleted once
+only for `runs/<run>/in/` and `content/` keys. Everything under `runs/` may be deleted once
 its run has ended (the coordinator does; a bucket's lifecycle rule is the
 backstop); every other prefix outlives runs and is collected by the
 coordinator alone. One run per staging target is in flight at a time (the
@@ -138,7 +142,8 @@ pins the rendered pages to the exact tables the coordinator shipped.
 |---|---|
 | `index` | the chunk's number |
 | `pages` | how many pages its input holds (for progress; the input decides) |
-| `input` | URL of the chunk input (read) |
+| `input` | URL of the chunk's head (read; section 6) |
+| `content` | URL of the content object its pages are in (read); written by this run or kept from an earlier one |
 | `pack` | URL of the pack's files (write) |
 | `packIndex` | URL of the pack's index (write) |
 | `result` | URL of the chunk result (write, last) |
@@ -147,9 +152,9 @@ pins the rendered pages to the exact tables the coordinator shipped.
 A chunk is at most 200 pages. The plan decides which pages a chunk holds; the
 coordinator may write the inputs in any order and while shards already run.
 
-Reserved for a later version: `ChunkRef.reuse`, the chunk inputs of an earlier
-run that hold pages of this chunk unchanged (content reuse, so that the first
-Stage after a Caelo update reads no content from the database).
+A chunk whose pages are rendered from kept content names an earlier run's
+content object and needs no read of the database (section 6, "Content
+reuse").
 
 ## 5. The bundle
 
@@ -169,36 +174,120 @@ default implementation is the run-wide `targets` table. A lookup that is handed 
 targets of one batch satisfies the same interface, so where targets come from
 can change without touching the renderer.
 
-## 6. The chunk input
+## 6. The chunk input: a head and a content object
 
-One JSON object, `ChunkInput`:
+A chunk's render reads two objects beyond the bundle.
+
+**The content object** (`ChunkContent`, `ChunkRef.content`) holds the own
+rows of up to 200 pages, and nothing else:
+
+```jsonc
+{
+  "v": 1,
+  // The code of the read that wrote it (`CONTENT_READ_CODE`).
+  "code": "fb8f…",
+  "pages": {
+    "<page id>": {
+      // The page's `pages` and `pages_seo` columns as the SEO pass reads
+      // them, without what its page type adds; `page_rows_at` is the later
+      // of the two rows' `updated_at`.
+      "seo": { "page_id": "…", "slug": "…", "page_type_id": "…", "page_rows_at": "…" /* … */ },
+      // Every placement of the page, whatever its module's state.
+      "placements": [
+        { "b": "content", "p": 0, "m": "<module id>", "i": "<instance id>",
+          "u": "<updated_at>", "s": "unsynced", "n": false,
+          "v": { /* the placement's content values, inline */ } }
+      ]
+    }
+  },
+  // The content instances those placements list in their stored values, at
+  // any depth; one that several pages list is here once.
+  "instances": { "<instance id>": { "m": "<module id>", "u": "<updated_at>", "v": { /* values */ } } }
+}
+```
+
+**The head** (`ChunkHead`, `ChunkRef.input`) says which pages of the content
+object this chunk renders, with what each page's row says now:
 
 ```jsonc
 {
   "v": 1, "runId": "…", "chunk": 12,
+  // The content object was read by an earlier run (below).
+  "reuse": false,
   // Definitions that differ from the bundle's (a module changed after the
-  // bundle was read): the chunk's pages render with these.
+  // bundle was read): the chunk's pages render with these. Empty with reuse.
   "modules": [ /* ModuleDefinitionRow */ ],
-  // Content instances the chunk's pages reach through module and
-  // module-list fields, at any depth; one that several pages reach is here once.
-  "instances": { "<instance id>": { "m": "<module id>", "u": "<updated_at>", "v": { /* values */ } } },
+  // Modules the bundle holds that are no main-line module any more.
+  "gone": [ "<module id>" ],
   "pages": [
-    {
-      "id": "…", "slug": "…", "path": "/…", "title": "…", "status": "published",
-      "templateId": "…", "layoutId": "…",
-      "seo": { /* the page's SEO row with its page type's SEO and its own rows' date */ },
-      "placements": [
-        { "b": "content", "p": 0, "m": "<module id>", "mv": "<module version>",
-          "i": "<instance id>", "u": "<updated_at>", "s": "unsynced", "n": false,
-          "v": { /* the placement's content values, inline */ } }
-      ]
-    }
+    { "id": "…", "slug": "…", "path": "/…", "title": "…", "status": "published",
+      "templateId": "…", "layoutId": "…" }
   ]
 }
 ```
 
-A page's own placements carry their values inline; nothing in a chunk input
-refers to another chunk. Pages are in page-id order.
+A shard waits for the head; the content object is there before the head is.
+The content object may hold more pages than the head names.
+
+**What is never in a content object,** because it follows from a row another
+page shares: the page type's SEO and its date (the bundle's `pageTypeSeo`;
+the shard adds them to the page's SEO row), the content instances a module's
+field default lists (the bundle's shared instances), every module's code
+(the bundle, or the head's `modules`), and whether a placement's module is a
+main-line module (a placement whose module the shard has no definition for
+is not placed, as the generator's read leaves it out). So a content object
+holds for a page exactly as long as none of the page's own rows changed.
+
+### Content reuse
+
+The coordinator keeps the content objects it writes
+(`content/<run>/<chunk>.json`), and each page's row of the record names the
+object that holds the page's content as last read (section 12). A later
+Stage renders a page from its kept object, and asks Postgres nothing for it,
+when all of this holds:
+
+- the Stage has a record to plan from and was not asked to build everything
+  again, and what changed since the last Stage can be followed page by page;
+- the kept objects were written by this release's content read
+  (`CONTENT_READ_CODE`, a digest of the files that decide what an object
+  holds; `content-code.test.ts`);
+- none of the page's own keys changed: its `page:` key (the page's row, its
+  SEO row, its terms, its placements) and the keys of the content instances
+  it holds by structure. This is asked after the bundle is read, against
+  every change journaled up to then, so a change that lands while the Stage
+  starts is seen and its page is read from Postgres;
+- its face is the one the record holds.
+
+Chunks follow the content: the pages rendered from one kept object are one
+chunk, whose head says `reuse: true`. The pages that are read are packed
+into chunks of their own, by page id, and their content objects are kept in
+turn. A kept object few of whose pages a Stage renders (fewer than 20, or a
+quarter of a chunk) is not worth a chunk: its pages are read again, which
+also keeps the kept content from fraying into small objects.
+
+So a Stage that renders every page because of something every page shares
+(the header menu, a module's code, the first Stage after a Caelo update)
+reads no content from Postgres.
+
+**Checked on every Stage that uses it:** a few of the pages rendered from
+kept content (the sample check's count) are read from Postgres, and what
+Postgres holds must equal what their kept object holds: the page's own rows
+and the instances it holds. A difference stops the run before a shard
+starts; `deploy.trigger` files the bug (unless a change that landed since
+explains it) and builds every page in the same Stage, read from Postgres.
+The pages the sample check builds again (section 12) are always read.
+
+**The rebuild:** after `stage_pipeline.rebuild`, and when a person asks to
+build everything again, every page is read from Postgres and kept anew; the
+objects kept before go with that Stage's commit. `CAELO_PIPELINE_REUSE=0`
+switches reuse off (tests compare a Stage with and without it).
+
+**Where the objects are:** in the store that outlives runs. Shards read them
+there by URL (`kept-in` keys: the one kind of kept object a shard reads). A
+run whose shards read another store (a small Stage rendered beside the admin
+on an install with a render job) gets a copy under its own prefix
+(`runs/<run>/in/content/<chunk>.json`), and so does a build without a
+record.
 
 ## 7. The pack
 
@@ -224,7 +313,7 @@ file's bytes in `pack`.
 | `pageId` | the page |
 | `files` | its files: page 1 first, then the follow-up pages of a paginated overview |
 | `entries` | what it gives the site files (`PageEntries`, `build-record/entries.ts`): URL, sitemap entries, live state, media, scripts, CSP facts, the Stage's reports |
-| `reads` | what its render read: `keys` (read keys in full), `pageSets`, `clock` |
+| `reads` | what its render read: `keys` (its read keys, without the content instances it holds by structure), `held` (those instances, by id: placed on it, or listed in a placed instance's stored values; their read keys are `instance:<id>`), `pageSets`, `clock` |
 | `references` | the pages and media its render resolved a reference to: `{ pages: string[], media: string[] }` |
 | `findings` | what the consumers found on it (`Finding[]`, section 10) |
 | `consumers` | per consumer name, what that consumer keeps for the page (optional) |
@@ -638,8 +727,8 @@ a page lives in its pack index (migration 1210,
 
 | Table | Row | Holds |
 |---|---|---|
-| `stage_pipeline_state` | per target | the committed generation, the run that built it, the site key and facts, the run that writes the next generation |
-| `stage_pipeline_pages` | per page and generation span | face digest, link digest, built, clock, its page sets (few pages have any), the hash of its own file, the digests of its files, of their paths and of its read keys, the run and chunk of the kept pack index that holds its entries, the key group it names |
+| `stage_pipeline_state` | per target | the committed generation, the run that built it, the site key and facts, the run that writes the next generation, the code of the content read the kept content was written by, and the store keys a commit left to delete (`purge`) |
+| `stage_pipeline_pages` | per page and generation span | face digest, link digest, built, clock, its page sets (few pages have any), the hash of its own file, the digests of its files, of their paths and of its read keys, the run and chunk of the kept pack index that holds its entries, the run and chunk of the content object that holds its own rows as last read, the key group it names |
 | `stage_pipeline_key_groups`, `stage_pipeline_group_keys` | per set of keys many pages share | the keys, once (the shape of migration 1197) |
 | `stage_pipeline_keys` | per page and key outside its group, and generation span | the readers of a changed key |
 | `stage_pipeline_findings` | per finding and generation span | only pages that have one |
@@ -652,6 +741,17 @@ Beside them, in the store, and never read by a shard:
 |---|---|---|
 | `packs/<run>/<chunk>.json` | the coordinator's validated copy of a pack index: each page's entries, read keys in full, references, findings | while a page row names it |
 | `faces/<run>.json` | what page sets read of every page when the run's Stage was built: the next plan's "before" for a page whose face changed | while that Stage is the record |
+| `content/<run>/<chunk>.json` | a content object (section 6) | while a page row names it |
+| `packs/<run>/<chunk>.<owner>.<check>` | what a consumer's host part keeps of a chunk (section 10) | while a page row names the chunk |
+
+**Deleting from the store survives a crash.** The store is not part of a
+transaction. So the keys a Stage leaves without a row naming them (kept
+indexes, content objects, consumers' objects, the faces of the Stage before)
+are written to the target's `purge` list in the transaction that commits the
+Stage, deleted afterwards, and taken off the list once they are gone. A
+deletion that was cut short is finished by the next Stage before it plans.
+What a run that never committed wrote is deleted by its prefixes when the
+next Stage discards it.
 
 **What is stored of a page's read keys.** All of them but two kinds whose
 readers the site's own data names:
@@ -659,7 +759,8 @@ readers the site's own data names:
 - its own `page:` key, whose only reader is the page itself;
 - the keys of the content instances it holds by structure: the instances
   placed on it and the ones those list in their stored values, at any depth
-  (`structuralInstancesOf`). When such an instance changes, the planner
+  (`heldInstancesOf`; the shard names them in the pack as `reads.held`, not
+  as keys). When such an instance changes, the planner
   finds the page by walking up `content_instance_refs` (who lists it) to the
   placements in `page_modules` (`structuralReaders`). A page that no longer
   holds the instance lost a placement or had a parent's values changed, and
@@ -721,9 +822,8 @@ backfill: without a record the first Stage builds every page.
 
 **Not yet:**
 
-- Content reuse and the chrome splice: a change every page shows (the header
-  menu) and the first Stage after an update render every page from a full
-  content read.
+- The chrome splice: a change every page shows (the header menu) and the
+  first Stage after an update render every page again, from kept content.
 - The quality audit keeps its per-page facts by the generator's record
   (`stage_page_records`); after a pipeline Stage it reads every page.
 
@@ -739,6 +839,12 @@ backfill: without a record the first Stage builds every page.
   Stage without a change, one page's content, a title, the shared menu, a
   link to an unpublished page, a new and a deleted page, a build that fails,
   content nested in a placed section, the rebuild, a planted sample mismatch.
+  Content reuse in the same file: a Stage that renders every page reads no
+  content and equals the oracle; a page whose own rows changed is read and
+  the others are not; the same Stage with reuse switched off builds the same
+  files; a kept content object that differs from Postgres stops the Stage,
+  files the bug and reads everything; every kept content object is named by
+  a row and none is left over.
 - **No database in a shard:** the shard CLI refuses to start with a database
   URL in its environment (`shard-cli.test.ts`); the passes' one transaction
   handle in a shard throws on use; the child launcher strips every database

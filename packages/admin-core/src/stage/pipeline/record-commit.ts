@@ -16,14 +16,21 @@
 
 import { defineOperation, type TransactionRunner } from "@caelo-cms/query-api";
 import { err, ok } from "@caelo-cms/shared";
+import { CONTENT_READ_CODE } from "@caelo-cms/static-generator";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { lockLeaseRow } from "../../deploy/deploy-lease.js";
 import { clearPlannedKeys } from "../build-record.js";
 import { consumerHosts } from "./consumer-hosts.js";
 import { installConsumerHosts } from "./consumer-hosts-install.js";
-import type { PipelineRecordSummary } from "./coordinator.js";
-import { collectSuperseded, commitRecord, dropRecord } from "./record.js";
+import { type PipelineRecordSummary, purgeStore } from "./coordinator.js";
+import {
+  collectSuperseded,
+  commitRecord,
+  dropRecord,
+  forgetKeptContent,
+  purged,
+} from "./record.js";
 import { type PipelineStore, pipelineKeys } from "./store.js";
 
 /** A {@link PipelineRecordSummary} as `deploy.finish_trigger` takes it. */
@@ -32,7 +39,13 @@ export const pipelineRecordSummarySchema: z.ZodType<PipelineRecordSummary> = z
     targetId: z.string().uuid(),
     gen: z.number().int().min(1),
     plan: z.union([
-      z.object({ kind: z.literal("full"), cause: z.string() }).strict(),
+      z
+        .object({
+          kind: z.literal("full"),
+          cause: z.string(),
+          reused: z.number().int().positive().optional(),
+        })
+        .strict(),
       z
         .object({
           kind: z.literal("incremental"),
@@ -41,6 +54,7 @@ export const pipelineRecordSummarySchema: z.ZodType<PipelineRecordSummary> = z
           kept: z.number().int().nonnegative(),
           removed: z.number().int().nonnegative(),
           reasons: z.record(z.string(), z.number()),
+          reused: z.number().int().positive().optional(),
         })
         .strict(),
     ]),
@@ -56,8 +70,14 @@ export const pipelineRecordSummarySchema: z.ZodType<PipelineRecordSummary> = z
     same: z.number().int().nonnegative(),
     retire: z.array(z.string().max(300)),
     retireRuns: z.array(z.string().uuid()),
+    contentReset: z.boolean(),
   })
   .strict();
+
+/** What the store holds that no row names once `record` is committed: keys, and prefixes with a trailing slash. */
+function purgeOf(record: PipelineRecordSummary): string[] {
+  return [...record.retire, ...record.retireRuns.map((run) => `${pipelineKeys.keptPrefix(run)}/`)];
+}
 
 /**
  * Commit the generation run `runId` wrote as the record of its target.
@@ -74,7 +94,10 @@ export async function commitPipelineRecord(
     gen: record.gen,
     siteKey: record.siteKey,
     facts: record.facts,
+    contentCode: CONTENT_READ_CODE,
+    purge: purgeOf(record),
   });
+  if (record.contentReset) await forgetKeptContent(tx, record.targetId, runId);
   // The run keeps how it was planned (why every page, or how many), with
   // the pages it rendered to the files the record already held.
   await tx.execute(sql`
@@ -109,10 +132,11 @@ export async function collectPipelineRecord(
   ) {
     // A few chunks of the log per transaction.
   }
-  for (let at = 0; at < record.retire.length; at += 200) {
-    await deps.store.delete(record.retire.slice(at, at + 200));
-  }
-  for (const run of record.retireRuns) await deps.store.deletePrefix(pipelineKeys.keptPrefix(run));
+  // The store's part: the commit put these on the target's purge list, so
+  // a deletion that is cut short here is finished by the next Stage.
+  const purge = purgeOf(record);
+  await purgeStore(deps.store, purge);
+  await deps.inTx("stage_pipeline.collect", (tx) => purged(tx, record.targetId, purge));
 }
 
 /**

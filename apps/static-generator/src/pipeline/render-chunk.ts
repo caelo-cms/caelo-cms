@@ -748,23 +748,24 @@ function loadedBatchOf(
     }
   >();
   for (const page of input.pages) {
-    const rows = page.placements.map((pl) => {
+    const rows = page.placements.flatMap((pl) => {
+      // A content object holds every placement of a page; one whose module
+      // is no main-line module (deleted, or of a chat) is not placed, as
+      // the generator's read leaves it out.
       const module = definitionOf(pl.m);
-      if (module === undefined || module.version !== pl.mv) {
-        throw new Error(
-          `static-generator: chunk ${input.chunk} places module ${pl.m} at version ${pl.mv}, which neither the chunk nor the bundle carries (a Caelo bug)`,
-        );
-      }
+      if (module === undefined) return [];
       times.set(readKey.instance(pl.i), Date.parse(pl.u));
-      return {
-        block_name: pl.b,
-        position: pl.p,
-        module_id: pl.m,
-        module,
-        content_instance_id: pl.i,
-        nosnippet: pl.n,
-        values: contentValuesOf(pl.v),
-      };
+      return [
+        {
+          block_name: pl.b,
+          position: pl.p,
+          module_id: pl.m,
+          module,
+          content_instance_id: pl.i,
+          nosnippet: pl.n,
+          values: contentValuesOf(pl.v),
+        },
+      ];
     });
     const applied = applyContentVariants(
       page.id,

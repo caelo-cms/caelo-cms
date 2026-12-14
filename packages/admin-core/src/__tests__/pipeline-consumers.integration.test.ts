@@ -25,6 +25,7 @@ import {
   readCommittedPages,
   readCommittedRun,
 } from "../stage/pipeline/record.js";
+import { installStageConsumers } from "../stage/pipeline/stage-consumers.js";
 import { pipelineKeys } from "../stage/pipeline/store.js";
 import { ORACLE_SYS, OracleSite } from "./fixtures/incremental-oracle.js";
 import { TEST_CONSUMER } from "./fixtures/pipeline-test-consumer.js";
@@ -99,6 +100,10 @@ beforeAll(async () => {
     envBefore[name] = process.env[name];
     process.env[name] = value;
   }
+  // The install's consumers first, as the shard's entry point registers
+  // them (`fixtures/pipeline-test-shard.ts`): the two lists are compared in
+  // order.
+  installStageConsumers();
   undo.push(registerConsumer(TEST_CONSUMER), registerConsumerHost(host));
   site = await OracleSite.open(PFX);
   await site.seed();

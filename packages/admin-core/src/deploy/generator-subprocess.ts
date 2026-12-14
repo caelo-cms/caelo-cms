@@ -130,7 +130,9 @@ const sampleMismatchSchema = z
   .object({
     pageId: z.string(),
     path: z.string(),
-    differs: z.array(z.enum(["files", "entries"])).min(1),
+    // `content`: the Stage pipeline's check of a page it renders from kept
+    // content (`stage/pipeline/coordinator.ts`); the generator names the others.
+    differs: z.array(z.enum(["files", "entries", "content"])).min(1),
   })
   .strict();
 

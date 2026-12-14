@@ -18,10 +18,13 @@ import { BuildRefusal } from "../build-refusal.js";
 import { BuildVerdicts } from "../check-verdicts.js";
 import { decodeBundle, sha256Hex } from "./bundle.js";
 import { consumerVersions, renderedPageOf, runConsumers, stageConsumers } from "./consumers.js";
+import { chunkInputOf, heldInstancesOf, type PageTypeSeo } from "./content.js";
 import {
   type ChunkInput,
   type ChunkRef,
   type ChunkResult,
+  chunkContentSchema,
+  chunkHeadSchema,
   chunksOfShard,
   INPUT_POLL_MS,
   PIPELINE_FORMAT,
@@ -69,23 +72,37 @@ export async function readManifest(manifestUrl: string): Promise<RunManifest> {
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-/** The chunk's input, waited for while the coordinator still writes it. */
+/** A JSON object of a run, parsed. */
+function parsed(bytes: Uint8Array): unknown {
+  return JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown;
+}
+
+/**
+ * The chunk's input, waited for while the coordinator still writes it: its
+ * head, and the content object the head's pages are in (there before the
+ * head is).
+ */
 async function awaitInput(
   chunk: ChunkRef,
   waitMs: number,
   signal: AbortSignal | undefined,
+  pageTypes: ReadonlyMap<string, PageTypeSeo>,
 ): Promise<ChunkInput> {
   const deadline = Date.now() + waitMs;
   for (;;) {
     const bytes = await readObject(chunk.input);
     if (bytes !== null) {
-      const input = JSON.parse(Buffer.from(bytes).toString("utf8")) as ChunkInput;
-      if (input.v !== PIPELINE_FORMAT || input.chunk !== chunk.index) {
+      const head = chunkHeadSchema.parse(parsed(bytes));
+      if (head.chunk !== chunk.index) {
+        throw new Error(`the input of chunk ${chunk.index} names chunk ${head.chunk}`);
+      }
+      const content = await readObject(chunk.content);
+      if (content === null) {
         throw new Error(
-          `the input of chunk ${chunk.index} is of format ${String(input.v)} and names chunk ${String(input.chunk)}`,
+          `the content object of chunk ${chunk.index} is not where the manifest names it`,
         );
       }
-      return input;
+      return chunkInputOf(head, chunkContentSchema.parse(parsed(content)), pageTypes);
     }
     if (signal?.aborted) throw new Error("the shard was stopped while it waited for a chunk");
     if (Date.now() >= deadline) {
@@ -171,7 +188,7 @@ export async function runShard(args: {
       } as const;
       let result: ChunkResult;
       try {
-        const input = await awaitInput(chunk, manifest.inputWaitMs, args.signal);
+        const input = await awaitInput(chunk, manifest.inputWaitMs, args.signal, ctx.pageTypeSeo);
         const rendered = await renderer.render(input);
         const sharedText = new Map(rendered.shared.map((f) => [f.relPath, f.content]));
         const checked = await runConsumers(
@@ -185,7 +202,15 @@ export async function runShard(args: {
           },
           consumers,
         );
-        const pack = buildPack({ runId: manifest.runId, chunk: chunk.index }, rendered, checked);
+        const held = new Map(
+          input.pages.map((page) => [page.id, heldInstancesOf(page, input.instances)]),
+        );
+        const pack = buildPack(
+          { runId: manifest.runId, chunk: chunk.index },
+          rendered,
+          checked,
+          held,
+        );
         const index = Buffer.from(JSON.stringify(pack.index), "utf8");
         await writeObject(chunk.pack, pack.files);
         await writeObject(chunk.packIndex, index);

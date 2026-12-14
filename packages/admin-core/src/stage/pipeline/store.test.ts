@@ -14,15 +14,20 @@ describe("the pipeline's keys", () => {
     const made: Record<keyof typeof pipelineKeys, string | null> = {
       runPrefix: null,
       keptPrefix: null,
+      contentPrefix: null,
       manifest: pipelineKeys.manifest(RUN),
       segment: pipelineKeys.segment(RUN, "pages", SHA),
       input: pipelineKeys.input(RUN, 12),
+      runContent: pipelineKeys.runContent(RUN, 12),
       pack: pipelineKeys.pack(RUN, 12),
       packIndex: pipelineKeys.packIndex(RUN, 12),
       result: pipelineKeys.result(RUN, 12),
+      attachment: pipelineKeys.attachment(RUN, 12, "quality:facts"),
       summary: pipelineKeys.summary(RUN, 3),
       keptIndex: pipelineKeys.keptIndex(RUN, 12),
+      consumerKept: pipelineKeys.consumerKept(RUN, 12, "quality:facts"),
       faces: pipelineKeys.faces(RUN),
+      content: pipelineKeys.content(RUN, 12),
     };
     const classes = Object.fromEntries(
       Object.entries(made).flatMap(([name, key]) => (key === null ? [] : [[name, keyClass(key)]])),
@@ -31,23 +36,36 @@ describe("the pipeline's keys", () => {
       manifest: "run-in",
       segment: "run-in",
       input: "run-in",
+      runContent: "run-in",
       pack: "run-out",
       packIndex: "run-out",
       result: "run-out",
+      attachment: "run-out",
       summary: "run-out",
       keptIndex: "kept",
+      consumerKept: "kept",
       faces: "kept",
+      // Kept, and read by shards: a content object.
+      content: "kept-in",
     });
     // What ends with a run sits under its prefix; what outlives it does not.
     for (const [name, key] of Object.entries(made)) {
       if (key === null) continue;
       expect({ name, underRun: key.startsWith(`${pipelineKeys.runPrefix(RUN)}/`) }).toEqual({
         name,
-        underRun: classes[name] !== "kept",
+        underRun: classes[name] !== "kept" && classes[name] !== "kept-in",
       });
     }
     expect(
       pipelineKeys.keptIndex(RUN, 1).startsWith(`${pipelineKeys.keptPrefix(RUN)}/`),
+    ).toBeTrue();
+    expect(
+      pipelineKeys
+        .consumerKept(RUN, 1, "quality:facts")
+        .startsWith(`${pipelineKeys.keptPrefix(RUN)}/`),
+    ).toBeTrue();
+    expect(
+      pipelineKeys.content(RUN, 1).startsWith(`${pipelineKeys.contentPrefix(RUN)}/`),
     ).toBeTrue();
   });
 

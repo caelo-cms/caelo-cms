@@ -44,6 +44,7 @@ import {
   composeThemeOf,
   layoutModulesOf,
 } from "../site-reads.js";
+import type { PageTypeSeo } from "./content.js";
 import type { ChunkInstance } from "./formats.js";
 import { noPluginServices } from "./no-plugins.js";
 import {
@@ -94,6 +95,8 @@ export interface SiteContext {
   readonly definitions: ReadonlyMap<string, ModuleDefinition>;
   /** The instances the layouts' modules and shared list entries embed. */
   readonly sharedInstances: ReadonlyMap<string, NestedContentInstanceResource>;
+  /** What each page type adds to a page's SEO row (`content.ts`). */
+  readonly pageTypeSeo: ReadonlyMap<string, PageTypeSeo>;
   /** The dates of the site's rows, the chrome's modules and the shared instances. */
   readonly siteTimes: readonly ContentTimes[];
   readonly media: MediaVariantSource;
@@ -220,6 +223,7 @@ export function siteContextOf(bundle: {
     shippedFonts: new Set(site.fonts?.shipped ?? []),
     definitions,
     sharedInstances: shared.instances,
+    pageTypeSeo: new Map(Object.entries(site.pageTypeSeo)),
     siteTimes: [new Map(site.contentTimes) as ContentTimes, layoutModuleTimes, shared.times],
     media: table.source,
     mediaRow: table.row,

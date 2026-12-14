@@ -36,7 +36,7 @@ import {
   type DeployTarget,
   DiskOutput,
   encodeBundle,
-  readChunkInput,
+  readChunkContent,
   readSiteInputs,
 } from "@caelo-cms/static-generator";
 import { SQL } from "bun";
@@ -147,19 +147,17 @@ async function main(): Promise<void> {
     let bytes = 0;
     let instances = 0;
     let placements = 0;
-    for (const [index, pages] of chunks.entries()) {
-      const input = await inTx("stage_pipeline.read_chunk", (tx) =>
-        readChunkInput(tx, {
-          runId,
-          chunk: index,
+    for (const pages of chunks) {
+      const { content } = await inTx("stage_pipeline.read_chunk", (tx) =>
+        readChunkContent(tx, {
           pages,
           modules: inputs.host.moduleDefinitions,
           bundleVersions,
         }),
       );
-      bytes += Buffer.byteLength(JSON.stringify(input));
-      instances += Object.keys(input.instances).length;
-      placements += input.pages.reduce((n, p) => n + p.placements.length, 0);
+      bytes += Buffer.byteLength(JSON.stringify(content));
+      instances += Object.keys(content.instances).length;
+      placements += Object.values(content.pages).reduce((n, p) => n + p.placements.length, 0);
     }
     report = {
       mode: "stream-only",
