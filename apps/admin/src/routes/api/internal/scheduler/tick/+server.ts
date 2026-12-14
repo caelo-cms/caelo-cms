@@ -48,7 +48,7 @@ export const POST: RequestHandler = async ({ request }) => {
       {
         ok: false,
         error:
-          'the tick takes a JSON object: {} or {"nextTickInSeconds": <60–900>} (when the caller waits for each tick before the next)',
+          'the tick was not run: its body must be a JSON object — send `{}` with Content-Type: application/json (a caller that waits for each tick before the next may send {"nextTickInSeconds": <60–900>} instead)',
       },
       { status: 400 },
     );

@@ -276,11 +276,13 @@ describe("the draft feed's full pass on a large site (#1998)", () => {
     expect(await pass()).toMatchObject({ passing: false });
   });
 
-  it("the scheduler tick runs a pass on until it ends; an ordinary round moves it one chunk", async () => {
+  it("the scheduler tick runs a pass on until it ends; a caller's round moves it one chunk", async () => {
     await requestPass();
+    callMs = 200;
     const loop = await startChangeConsumers({ adapter, registry });
     try {
-      // The loop's start drains once too: a slice each, one chunk.
+      // The loop's start drains once (a round nobody waits for, which hands
+      // over to this caller's round before its next chunk).
       await loop.drain();
       const first = await pass();
       expect(first.passing).toBe(true);
@@ -309,9 +311,37 @@ describe("the draft feed's full pass on a large site (#1998)", () => {
       });
       expect(idle.ran.map((r) => r.key)).toEqual(["core:plugin-change-consumers"]);
     } finally {
+      callMs = 0;
       await loop.stop();
     }
   }, 120_000);
+
+  it("a round a caller waits for runs one chunk of a pass; one nobody waits for hands over to a caller within two chunks", async () => {
+    await requestPass();
+    callMs = 300;
+    // The production limits.
+    const loop = await startChangeConsumers({ adapter, registry });
+    try {
+      // The loop's start runs a round nobody waits for (its wake-up): up to
+      // 2 s of the pass. A caller that arrives meanwhile is released within
+      // the chunk under way and its own round's one chunk.
+      await Bun.sleep(400);
+      const t0 = Date.now();
+      await loop.drain();
+      expect(Date.now() - t0).toBeLessThan(2 * callMs + 1_000);
+      // Quiet now: a caller's round runs one chunk of the pass.
+      const before = await pass();
+      expect(before.passing).toBe(true);
+      await loop.drain();
+      const after = await pass();
+      expect(after.done - before.done).toBe(CHUNK);
+    } finally {
+      callMs = 0;
+      await loop.stop();
+    }
+    await drainChangeConsumers({ adapter, registry }, SLUG, { passSliceMs: 60_000 });
+    expect(await pass()).toMatchObject({ passing: false });
+  }, 60_000);
 
   it("a caller waiting for a round is released within two chunks while the tick runs the pass on (production pacing)", async () => {
     await requestPass();
@@ -386,6 +416,7 @@ describe("the draft feed's full pass on a large site (#1998)", () => {
 
   it("a round that fails as a whole ends the tick's continuation: the loop's backoff decides the retry", async () => {
     await requestPass();
+    callMs = 200;
     const loop = await startChangeConsumers({ adapter, registry });
     const lookup = registry.lookup.bind(registry);
     try {
@@ -402,6 +433,7 @@ describe("the draft feed's full pass on a large site (#1998)", () => {
       expect(r.rounds).toBeLessThanOrEqual(1);
       expect(loop.passesPending()).toBe(false);
     } finally {
+      callMs = 0;
       registry.lookup = lookup;
       await loop.stop();
     }

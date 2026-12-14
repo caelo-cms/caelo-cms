@@ -17,6 +17,7 @@ import {
   ordinaryPassBudget,
   PASS_TICK_SLICE_MS,
   type PassBudget,
+  wakePassBudget,
 } from "./change-consumers.js";
 import { drainDraftFeed } from "./content-feed/draft.js";
 import { type LoadedPlugin, loadedPlugins } from "./dispatch.js";
@@ -100,14 +101,14 @@ export interface ChangeConsumersHandle {
    * #1998 — run drain rounds while a draft-feed pass has work left, until
    * `until` (ms since the epoch): the scheduler tick's request gives the
    * passes the time the tick has left, so a pass over a large site ends in
-   * a bounded number of ticks instead of a chunk per wake-up. Each such
+   * a bounded number of ticks instead of a slice per wake-up. Each such
    * round gives a passing subscriber up to {@link PASS_TICK_SLICE_MS} and
    * hands over before its next chunk once a write, a Stage or a tool call
-   * wants the loop; the round one of those gets runs a chunk per passing
-   * subscriber. Nothing waits for the pass: a caller of {@link drain} is
-   * released after its round as before. Does nothing (no round, no
-   * statement) when the last round this process finished left no pass with
-   * work: an idle tick stays free.
+   * wants the loop; a caller's round runs a chunk per passing subscriber.
+   * Nothing waits for the pass: a caller of {@link drain} is released after
+   * its round as before. Does nothing (no round, no statement) when the last
+   * round this process finished left no pass with work: an idle tick stays
+   * free.
    */
   continuePasses(until: number): Promise<PassContinuation>;
   /** #1998 — whether the last round this process finished left a pass with work. */
@@ -374,11 +375,15 @@ export async function startChangeConsumers(
   // #1998 — until when the scheduler tick runs rounds on for the passes
   // (`continuePasses`); 0 when no tick does.
   let passUntil = 0;
-  // #1998 — a wake-up or a caller of `drain` asked for a round: the round it
-  // gets runs one chunk per passing subscriber, and a round of the tick's
-  // continuation in progress hands over before its next chunk. Only the
+  // #1998 — a wake-up or a caller of `drain` asked for a round: a round of
+  // the tick's continuation in progress hands over before its next chunk,
+  // and the next round is not one of the continuation. Only the
   // continuation itself leaves it unset.
   let wanted = false;
+  // #1998 — a caller of `drain` arrived during the round: a round nobody
+  // waited for hands over before its next chunk, so the caller's round
+  // comes at once.
+  let callerArrived = false;
   // #1998 — the reports of the last round that finished: whether a pass has
   // work left. Kept while the next round runs (a wake-up during the tick's
   // own drain starts one at once, and the tick must still see the pass);
@@ -411,10 +416,14 @@ export async function startChangeConsumers(
           const now = Date.now();
           roundsStarted += 1;
           inRound = true;
-          // #1998 — a round for the tick's passes alone works longer on each
-          // pass; one somebody asked for runs a chunk per passing subscriber.
+          // #1998 — the passes' share of the round, by who waits for it
+          // (PASS_TICK_SLICE_MS explains): the tick's continuation works
+          // longest, a round nobody waits for 2 s, a round a caller waits
+          // for one chunk.
           const forPasses = !wanted && now < passUntil;
+          const awaited = roundWaiters.some((w) => w.after <= roundsStarted);
           wanted = false;
+          callerArrived = false;
           const budget: PassBudget = forPasses
             ? {
                 sliceMs: PASS_TICK_SLICE_MS,
@@ -422,7 +431,9 @@ export async function startChangeConsumers(
                 yieldNow: () => wanted,
                 atLeastOneChunk: false,
               }
-            : ordinaryPassBudget(limits);
+            : awaited
+              ? ordinaryPassBudget(limits)
+              : wakePassBudget(limits, () => callerArrived);
           // A consumer with more than one round's budget left: a caller
           // waits until its backlog is drained, not only this round.
           let backlog = false;
@@ -486,6 +497,7 @@ export async function startChangeConsumers(
       roundWaiters.push({ after: roundsStarted + 1, resolve });
     });
     wanted = true;
+    callerArrived = true;
     void run(options.coalesce === true);
     return done;
   }

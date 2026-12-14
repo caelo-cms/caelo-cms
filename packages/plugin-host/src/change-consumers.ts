@@ -82,21 +82,30 @@ export const BATCH = 500;
  */
 export const MAX_BATCHES = 40;
 /**
- * #1998 — the slice of a round that runs for the passes alone, inside the
- * scheduler tick's request (change-consumer-loop.ts `continuePasses`): up
- * to this long per passing subscriber, so what a round reads once (the
- * states, each claim, the run inputs) is paid per many chunks. It ends at
- * the next chunk as soon as a write, a Stage or a tool call wants the loop.
+ * #1998 — how a drain round shares its time with the subscribers' full
+ * passes, by who is waiting for the round (change-consumer-loop.ts):
  *
- * Every other round (a journal wake-up, the end of a tool call, a Stage
- * after its merge, a request start's retry) gives a passing subscriber one
- * chunk: a subscriber gets no batch until its pass ends, so a caller that
- * waits for such a round gains nothing from more pass work there, and the
- * tick runs the pass on. Paced by time, not by chunks: #1729 decision Q11
- * ran 10 chunks a drain whatever a chunk cost, and a pass of a 50,000-page
- * site waited for 950 wake-ups.
+ * - the scheduler tick's continuation (`continuePasses`): up to
+ *   {@link PASS_TICK_SLICE_MS} per passing subscriber, so what a round reads
+ *   once (the states, each claim, the run inputs) is paid per many chunks;
+ * - a round nobody waits for (a journal wake-up, a request start's retry,
+ *   the round that starts a pass after an activation or new settings): up to
+ *   {@link PASS_WAKE_SLICE_MS}, so a small site's pass (2,000 items is four
+ *   chunks) ends in the round that started it, as it did with #1729's ten
+ *   chunks of 200;
+ * - a round a caller waits for (the end of a tool call, a Stage after its
+ *   merge, the tick's own drain): one chunk per passing subscriber. A
+ *   subscriber gets no batch until its pass ends, so the caller gains
+ *   nothing from more pass work, and the tick runs the pass on.
+ *
+ * The first two hand over before their next chunk as soon as a caller wants
+ * the loop. Paced by time, not by chunks: #1729 decision Q11 ran 10 chunks a
+ * round whatever a chunk cost, and a pass of a 50,000-page site waited for
+ * 950 wake-ups.
  */
 export const PASS_TICK_SLICE_MS = 20_000;
+/** #1998 — a round nobody waits for: its slice per passing subscriber ({@link PASS_TICK_SLICE_MS}). */
+export const PASS_WAKE_SLICE_MS = 2_000;
 /**
  * The single-instance claim. Renewed every third of it while a dispatch or a
  * rebuild runs, so a long one keeps it; every state update (batch commit,
@@ -116,9 +125,11 @@ export interface DrainLimits {
    */
   readonly claimRenewMs?: number;
   /**
-   * #1998 — how long a round other than the tick's continuation works on
-   * one subscriber's full pass; 0 (the default) runs one chunk a round.
-   * Tests set it long to run a whole pass in one drain.
+   * #1998 — how long a drain called directly, or a round of the loop that
+   * is not the tick's continuation, works on one subscriber's full pass:
+   * one chunk by default for a direct drain and a round a caller waits for,
+   * {@link PASS_WAKE_SLICE_MS} for a round nobody waits for. Tests set it
+   * long to run a whole pass in one drain.
    */
   readonly passSliceMs?: number;
   /** First retry delay of a failed consumer (change-consumer-loop.ts). */
@@ -150,12 +161,28 @@ export interface PassBudget {
   readonly atLeastOneChunk: boolean;
 }
 
-/** The budget of a round that is not the tick's continuation: one chunk per passing subscriber. */
+/**
+ * The budget of a round a caller waits for, and of a drain called directly:
+ * one chunk per passing subscriber ({@link PASS_TICK_SLICE_MS} explains).
+ */
 export function ordinaryPassBudget(limits: DrainLimits): PassBudget {
   return {
     sliceMs: limits.passSliceMs ?? 0,
     until: Number.POSITIVE_INFINITY,
     yieldNow: () => false,
+    atLeastOneChunk: true,
+  };
+}
+
+/**
+ * The budget of a round nobody waits for: {@link PASS_WAKE_SLICE_MS} per
+ * passing subscriber, handed over before the next chunk once `callerWaits`.
+ */
+export function wakePassBudget(limits: DrainLimits, callerWaits: () => boolean): PassBudget {
+  return {
+    sliceMs: limits.passSliceMs ?? PASS_WAKE_SLICE_MS,
+    until: Number.POSITIVE_INFINITY,
+    yieldNow: callerWaits,
     atLeastOneChunk: true,
   };
 }
