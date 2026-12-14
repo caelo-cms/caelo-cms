@@ -6,6 +6,18 @@ on:
   pull_request:
     branches: [main]
 
+# A new commit on a pull request cancels the CI run of its older commit:
+# nothing else did, so every push queued a whole run (16 jobs), and on
+# 2026-12-14 five runs of one branch and four of another sat in the queue
+# with a release run behind them. Grouped by the pull request's number.
+# A push to main is never cancelled nor made to wait: its group is the run
+# itself, so every merge commit gets its own run (a group by ref, as the
+# admin image job below has, would cancel a pending main run when the next
+# merge queues behind it).
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # Opt every JavaScript-based action into Node 24 ahead of GitHub's
   # June-2026 cutover. Action authors haven't yet bumped action.yml
