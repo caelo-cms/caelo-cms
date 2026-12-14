@@ -148,7 +148,11 @@ export const PIPELINE_BUCKET_LIFECYCLE = {
  *
  * `extract("/objects/runs/{run}/out/")` is the text between the first
  * `/objects/runs/` and the next `/out/`, and empty when either is missing
- * (Google's IAM Conditions attribute reference).
+ * (Google's IAM Conditions attribute reference). It does not hold the run
+ * to one path segment, so a name like `runs/<run>/in/x/out/y` passes too.
+ * Nothing reads such a name: no input's key holds `/out/`
+ * (scripts/render-job-parity.test.ts checks every key builder), and the
+ * object goes with its run.
  */
 export function renderOutputsExpression(bucket: string): string {
   const objects = `projects/_/buckets/${bucket}/objects/${PIPELINE_RUNS_PREFIX}`;

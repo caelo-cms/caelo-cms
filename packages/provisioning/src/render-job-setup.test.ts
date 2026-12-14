@@ -176,6 +176,11 @@ describe("ensureRenderJob", () => {
     ]) {
       expect([refused, mayCreate(BUCKET, refused)]).toEqual([refused, false]);
     }
+    // The run segment is not held to one path segment: a name under a
+    // run's in/ that itself has an /out/ segment passes. Nothing reads such
+    // a name (no input's key holds /out/, which the parity test checks
+    // against every key builder), and it goes with its run.
+    expect(mayCreate(BUCKET, `runs/${run}/in/chunks/x/out/y`)).toBe(true);
     // The expression names this install's bucket and no other.
     expect(renderOutputsExpression(BUCKET)).toContain(
       `"projects/_/buckets/${BUCKET}/objects/runs/"`,
