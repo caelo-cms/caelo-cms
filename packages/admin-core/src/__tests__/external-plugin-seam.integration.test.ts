@@ -312,7 +312,7 @@ it("an installed plugin's worker runs on the scheduler tick, sandboxed, with pri
     { installationId: staged.installationId, capability: "background_workers" },
     await owner(),
   );
-  const after = await tasks[0]?.run().then(
+  const after = await tasks[0]?.run({ deadline: Date.now() + 60_000 }).then(
     () => "ran",
     (e: Error) => e.message,
   );

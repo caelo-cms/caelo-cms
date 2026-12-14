@@ -58,4 +58,24 @@ describe("get_plugin's line for a draft-feed pass (#1998)", () => {
       "international-site is re-reading every draft item for its new version, 0 of 50000 done (its end is estimated after its first chunk)",
     );
   });
+
+  it("says a rebuild that is not a draft pass (a publish-now table's) rebuilds, without a pass's words", () => {
+    const [line] = pluginBackgroundLines(
+      {
+        consumerBackoff: null,
+        consumerRebuild: {
+          resumable: false,
+          since: "2026-12-13T10:00:00.000Z",
+          done: 0,
+          total: 0,
+          reason: null,
+          expectedEndAt: null,
+        },
+        callCost: quiet,
+      },
+      "comments",
+    );
+    expect(line).toStartWith("change consumer rebuilding (last progress");
+    expect(line).not.toContain("draft item");
+  });
 });

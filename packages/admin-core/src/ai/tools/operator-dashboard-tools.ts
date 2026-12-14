@@ -218,24 +218,29 @@ export function pluginBackgroundLines(
   }
   const r = h.consumerRebuild;
   if (r) {
-    // #1998 — the words the Stage audit's wait uses: how far its draft
-    // feed's pass is and when it is expected to end.
-    const progress =
-      r.total !== undefined && r.total > 0 && r.reason
-        ? describeFeedWait([
-            {
-              slug,
-              reason: r.reason,
-              done: r.done ?? 0,
-              total: r.total,
-              feed: "draft",
-              expectedEndAt: r.expectedEndAt ?? null,
-            },
-          ]) + (r.expectedEndAt ? "" : " (its end is estimated after its first chunk)")
-        : `${slug} is re-reading every draft item`;
-    lines.push(
-      `change consumer: ${progress} (last progress ${r.since}${r.resumable ? ", resumes from its stored cursor" : ""}). It runs on every scheduler tick in the time the tick has left; no site change reaches the plugin and a Stage's quality check waits for it (it starts on its own when the pass ends, no second Stage needed). Other plugins are unaffected.`,
-    );
+    const since = `last progress ${r.since}${r.resumable ? ", resumes from its stored cursor" : ""}`;
+    if (r.total !== undefined && r.total > 0 && r.reason) {
+      // #1998 — its draft feed's pass, in the words the Stage audit's wait
+      // uses: how far it is and when it is expected to end.
+      const progress =
+        describeFeedWait([
+          {
+            slug,
+            reason: r.reason,
+            done: r.done ?? 0,
+            total: r.total,
+            feed: "draft",
+            expectedEndAt: r.expectedEndAt ?? null,
+          },
+        ]) + (r.expectedEndAt ? "" : " (its end is estimated after its first chunk)");
+      lines.push(
+        `change consumer: ${progress} (${since}). It runs on every scheduler tick in the time the tick has left; no site change reaches the plugin and a Stage's quality check waits for it (it starts on its own when the pass ends, no second Stage needed). Other plugins are unaffected.`,
+      );
+    } else {
+      lines.push(
+        `change consumer rebuilding (${since}): no site change reaches it until the rebuild is done (other plugins unaffected)`,
+      );
+    }
   }
   const c = h.callCost;
   if (c.calls === 0) {

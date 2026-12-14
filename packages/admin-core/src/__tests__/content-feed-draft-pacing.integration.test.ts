@@ -422,17 +422,44 @@ describe("the draft feed's full pass on a large site (#1998)", () => {
     expect(words).toMatch(
       /expected to end (in about \d+(\.\d)? (min|h) \(by \d{4}-\d\d-\d\d \d\d:\d\d UTC\)|within a minute)/,
     );
-    const got = await ok<{
-      plugin: {
-        health: {
-          consumerRebuild: { done: number; total: number; expectedEndAt: string | null } | null;
-        };
-      };
-    }>("plugins.get", { slug: SLUG });
-    expect(got.plugin.health.consumerRebuild).toMatchObject({ done: CHUNK });
-    expect(got.plugin.health.consumerRebuild?.total).toBeGreaterThanOrEqual(INSTANCES);
-    expect(got.plugin.health.consumerRebuild?.expectedEndAt).not.toBeNull();
-    await drainChangeConsumers({ adapter, registry }, SLUG, { passSliceMs: 60_000 });
-    expect(await pass()).toMatchObject({ passing: false });
+    // A publish-now table's consumer of the same plugin rebuilds too: the
+    // draft feed's pass is the one shown (review of #2000).
+    await sqlSystem(
+      (tx) => tx`
+        INSERT INTO change_consumers (name, plugin_id, cursor_snapshot, rebuild_pending)
+        VALUES (${`publish-now:${pluginId}`}, ${pluginId}::uuid, pg_current_snapshot(), true)`,
+    );
+    type Rebuild = {
+      done: number;
+      total: number;
+      reason: string | null;
+      expectedEndAt: string | null;
+    } | null;
+    const health = async () =>
+      (
+        await ok<{ plugin: { health: { consumerRebuild: Rebuild } } }>("plugins.get", {
+          slug: SLUG,
+        })
+      ).plugin.health.consumerRebuild;
+    try {
+      const got = await health();
+      expect(got).toMatchObject({ done: CHUNK, reason: "request" });
+      expect(got?.total).toBeGreaterThanOrEqual(INSTANCES);
+      expect(got?.expectedEndAt).not.toBeNull();
+      await drainChangeConsumers({ adapter, registry }, SLUG, { passSliceMs: 60_000 });
+      expect(await pass()).toMatchObject({ passing: false });
+      // Only the publish-now consumer rebuilds now: no draft pass progress
+      // is claimed for it.
+      expect(await health()).toMatchObject({
+        done: 0,
+        total: 0,
+        reason: null,
+        expectedEndAt: null,
+      });
+    } finally {
+      await sqlSystem(
+        (tx) => tx`DELETE FROM change_consumers WHERE name = ${`publish-now:${pluginId}`}`,
+      );
+    }
   });
 });

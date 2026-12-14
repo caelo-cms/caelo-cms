@@ -398,10 +398,12 @@ export async function readPluginHealth(
     since: string | Date | null;
   }[];
 
-  // #1729 — consumers with a rebuild pending: one row per plugin at most
-  // (plugins.slug unique, change_consumers_plugin_idx).
-  const rebuilding = (await tx.execute(sql`
-    SELECT p.slug AS plugin_slug, p.id::text AS plugin_id,
+  // #1729 — consumers with a rebuild pending (change_consumers_plugin_idx).
+  // A plugin has its draft feed's consumer (`feed:<id>`) and may have a
+  // publish-now table's (`publish-now:<id>`); the draft feed's is the one
+  // shown when both rebuild, since only its pass has a progress to show.
+  const rebuildingRows = (await tx.execute(sql`
+    SELECT p.slug AS plugin_slug, p.id::text AS plugin_id, c.name AS consumer,
            (c.rebuild_cursor IS NOT NULL) AS resumable, c.updated_at AS since
     FROM plugins p
     JOIN change_consumers c ON c.plugin_id = p.id
@@ -409,19 +411,29 @@ export async function readPluginHealth(
   `)) as unknown as {
     plugin_slug: string;
     plugin_id: string;
+    consumer: string;
     resumable: boolean;
     since: string | Date;
   }[];
+  const isDraftFeed = (r: { consumer: string; plugin_id: string }) =>
+    r.consumer === `feed:${r.plugin_id}`;
+  const bySlug = new Map<string, (typeof rebuildingRows)[number]>();
+  for (const r of rebuildingRows) {
+    const had = bySlug.get(r.plugin_slug);
+    if (!had || (!isDraftFeed(had) && isDraftFeed(r))) bySlug.set(r.plugin_slug, r);
+  }
+  const rebuilding = [...bySlug.values()];
+  const draftPassing = rebuilding.filter(isDraftFeed);
   // #1998 — the draft feed's pass of those plugins, by its key: only read
   // while one rebuilds, so a plugin list at rest pays no statement for it.
   const passes =
-    rebuilding.length === 0
+    draftPassing.length === 0
       ? []
       : ((await tx.execute(sql`
     SELECT st.plugin_id::text AS plugin_id, st.pass_done AS done, st.pass_total AS total,
            st.pass_reason AS reason, ${draftPaceSinceSql}
     FROM plugin_draft_feed_states st
-    WHERE st.plugin_id = ANY(${uuidArray(rebuilding.map((r) => r.plugin_id))})
+    WHERE st.plugin_id = ANY(${uuidArray(draftPassing.map((r) => r.plugin_id))})
       AND st.pass_digest IS NOT NULL
   `)) as unknown as {
           plugin_id: string;
@@ -435,7 +447,7 @@ export async function readPluginHealth(
   const passOf = new Map(passes.map((p) => [p.plugin_id, p] as const));
   const rebuildBySlug = new Map(
     rebuilding.map((r) => {
-      const pass = passOf.get(r.plugin_id);
+      const pass = isDraftFeed(r) ? passOf.get(r.plugin_id) : undefined;
       return [
         r.plugin_slug,
         {
