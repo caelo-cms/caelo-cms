@@ -5,7 +5,8 @@
  * the job capacity ledger, as a pure function over the bookings.
  *
  * Every execution Caelo starts books its vCPU first (ledger.ts): every
- * reporting-job kind, every Lighthouse batch, every capture. The budget is
+ * reporting-job kind, every Lighthouse batch, every capture, every Stage's
+ * render tasks. The budget is
  * what the project's Cloud Run CPU quota leaves after the services (on
  * Google Cloud); inside the admin's process (self-hosted) there is none.
  * Cloud Run does not arbitrate between our jobs and the services that
@@ -14,9 +15,10 @@
  *
  *   1. Three classes, served in this order and first come first served
  *      inside one (decision 2026-11-27):
- *        immediate   someone waits now: a build's carrier, a capture, a
- *                    quality check (its runner and its Lighthouse runs), a
- *                    site import's crawl. These always start.
+ *        immediate   someone waits now: a build's carrier, a Stage's
+ *                    render tasks, a capture, a quality check (its runner
+ *                    and its Lighthouse runs), a site import's crawl. These
+ *                    always start.
  *        stage       a Stage's search index: Publish live waits for it.
  *        background  plugin jobs, scheduled work.
  *      A job that waits holds back every job behind it, so a large one is
@@ -46,8 +48,12 @@ import { MAX_LIGHTHOUSE_TASKS } from "../reporting-jobs/run-capacity.js";
 export const CAPACITY_CLASSES = ["immediate", "stage", "background"] as const;
 export type CapacityClass = (typeof CAPACITY_CLASSES)[number];
 
-/** What a booking is: a job's own execution, a helper of elastic work, a Lighthouse batch, a capture. */
-export const BOOKING_ROLES = ["lead", "helper", "lighthouse", "capture"] as const;
+/**
+ * What a booking is: a job's own execution, a helper of elastic work, a
+ * Lighthouse batch, a capture, or the render tasks of one Stage (epic
+ * #1872: one booking per run, as many tasks as the run has shards).
+ */
+export const BOOKING_ROLES = ["lead", "helper", "lighthouse", "capture", "render"] as const;
 export type BookingRole = (typeof BOOKING_ROLES)[number];
 
 /**
@@ -72,6 +78,12 @@ export const INDEX_TASK_VCPU = 2;
 
 /** vCPU of one capture (provisioning capture-job-setup.ts). */
 export const CAPTURE_VCPU = 1;
+
+/** vCPU of one render task, a Stage pipeline shard (provisioning render-job-setup.ts). */
+export const RENDER_TASK_VCPU = 1;
+
+/** The ledger's kind of a Stage's render tasks. */
+export const RENDER_KIND = "stage_render";
 
 /** One booking as the planner sees it. */
 export interface PlanBooking {
@@ -348,6 +360,7 @@ const KIND_LABELS: Readonly<Record<string, string>> = {
   site_import: "the site import",
   build: "a build",
   capture: "screenshots",
+  [RENDER_KIND]: "a Stage's render",
 };
 
 /** A wait reason in operator words. */
