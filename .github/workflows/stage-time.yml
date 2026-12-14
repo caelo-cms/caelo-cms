@@ -283,7 +283,7 @@ jobs:
           bun scripts/scale-gate/stage-time.ts --scenarios --sequence cold --append \
             --fixture stage-time/fixture.json --base-url "$ORIGIN" --out stage-time/scenarios.json \
             --pg-container stage-time-pg --admin-container stage-time-admin \
-            --audit-timeout-minutes 30 2>&1 | tee stage-time/verdict-cold.txt || status=$?
+            --audit-timeout-minutes 30 --stage-timeout-minutes 60 2>&1 | tee stage-time/verdict-cold.txt || status=$?
           # A cold Stage that did not finish still says where its time went.
           if [ "$status" != "0" ]; then
             {
@@ -314,7 +314,7 @@ jobs:
             --sequence "$STAGE_SEQUENCE" \
             --fixture stage-time/fixture.json --base-url "$ORIGIN" --out stage-time/scenarios.json \
             --pg-container stage-time-pg --admin-container stage-time-admin \
-            --audit-timeout-minutes 30 2>&1 | tee stage-time/verdict.txt || status=$?
+            --audit-timeout-minutes 30 --stage-timeout-minutes 60 2>&1 | tee stage-time/verdict.txt || status=$?
           served="stage-time/site/output/staging/current"
           size=""
           if [ -d "$served" ]; then

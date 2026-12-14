@@ -44,7 +44,7 @@
  *     [--pg-container NAME] [--admin-container NAME] [--repeat 2] \
  *     [--sequence cold,header-menu,one-page] [--append] [--settle-only] \
  *     [--settle-timeout-minutes 120] [--settle-diagnostics settle.json] \
- *     [--audit-timeout-minutes 60]
+ *     [--audit-timeout-minutes 60] [--stage-timeout-minutes 120]
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -252,6 +252,8 @@ export interface StageFailure {
   readonly admin: WindowUse | null;
   readonly postgres: WindowUse | null;
   readonly database: DatabaseTime;
+  /** The last probes before it gave up or failed. */
+  readonly probes: readonly StageProbe[];
 }
 
 function arg(argv: readonly string[], name: string): string | undefined {
@@ -641,6 +643,61 @@ async function awaitAudit(
   };
 }
 
+/** Where a running Stage stands, sampled once a minute (`--stage-timeout-minutes`). */
+export interface StageProbe {
+  /** Seconds since the Stage was called. */
+  readonly t: number;
+  readonly run: unknown;
+  readonly orders: unknown;
+  /** Backends that are not idle, oldest query first, with what they wait for. */
+  readonly activity: unknown;
+  /** Lock requests not granted. */
+  readonly blockedLocks: number;
+  readonly consumers: unknown;
+  readonly passes: unknown;
+}
+
+async function probeStage(pg: SQL, elapsedMs: number): Promise<StageProbe> {
+  return asSystem(pg, async (tx) => {
+    const run = await tx`
+      SELECT id::text AS id, status, progress,
+             jsonb_array_length(coalesce(phase_timings, '[]'::jsonb)) AS phases
+        FROM deploy_runs WHERE build_kind = 'site' ORDER BY started_at DESC LIMIT 1`;
+    const orders = await tx`
+      SELECT kind, state, created_at::text AS "createdAt" FROM build_orders
+       ORDER BY created_at DESC LIMIT 3`;
+    const activity = await tx`
+      SELECT pid, backend_type AS backend, state, wait_event_type AS "waitType", wait_event AS wait,
+             extract(epoch FROM now() - xact_start)::int AS "xactS",
+             extract(epoch FROM now() - query_start)::int AS "queryS",
+             left(regexp_replace(query, '\s+', ' ', 'g'), 200) AS query
+        FROM pg_stat_activity
+       WHERE state IS DISTINCT FROM 'idle' AND pid <> pg_backend_pid() AND datname IS NOT NULL
+       ORDER BY query_start NULLS LAST LIMIT 15`;
+    const [blocked] = (await tx`SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted`) as {
+      n: number;
+    }[];
+    const consumers = await tx`
+      SELECT c.name, p.slug AS plugin, c.rebuild_pending AS "rebuildPending",
+             left(c.rebuild_cursor, 80) AS cursor, c.page_target IS NOT NULL AS paging,
+             c.updated_at::text AS "updatedAt"
+        FROM change_consumers c LEFT JOIN plugins p ON p.id = c.plugin_id
+       WHERE c.rebuild_pending OR c.page_target IS NOT NULL`;
+    const passes = await tx`
+      SELECT p.slug AS plugin, s.pass_done AS done, s.pass_total AS total
+        FROM plugin_draft_feed_states s JOIN plugins p ON p.id = s.plugin_id`;
+    return {
+      t: Math.round(elapsedMs / 1000),
+      run,
+      orders,
+      activity,
+      blockedLocks: blocked?.n ?? 0,
+      consumers,
+      passes,
+    };
+  });
+}
+
 /** What a Stage that did not finish used, and the run it got to. */
 async function failureOf(
   scenario: Scenario,
@@ -653,6 +710,7 @@ async function failureOf(
     functionsBefore: FunctionCounters;
     triggers: ReadonlySet<string>;
   },
+  probes: readonly StageProbe[],
 ): Promise<StageFailure> {
   const ended = Date.now();
   const [run] = (await db.pg`
@@ -680,6 +738,7 @@ async function failureOf(
     admin: useBetween(samples.admin, stagedAt, ended),
     postgres: useBetween(samples.postgres, stagedAt, ended),
     database: await databaseTime(db.pg, db.pgPostgres, db.functionsBefore, db.triggers),
+    probes: [...probes, await probeStage(db.pg, ended - stagedAt)].slice(-10),
   };
 }
 
@@ -930,6 +989,7 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
   const settleOnly = argv.includes("--settle-only");
   const settleTimeoutMs = Number(arg(argv, "--settle-timeout-minutes") ?? "120") * 60_000;
   const auditTimeoutMs = Number(arg(argv, "--audit-timeout-minutes") ?? "60") * 60_000;
+  const stageTimeoutMs = Number(arg(argv, "--stage-timeout-minutes") ?? "120") * 60_000;
   const containers = {
     ...(arg(argv, "--admin-container") ? { admin: arg(argv, "--admin-container") } : {}),
     ...(arg(argv, "--pg-container") ? { postgres: arg(argv, "--pg-container") } : {}),
@@ -1012,22 +1072,40 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
       const stagedAt = Date.now();
       let stage: FinishedStage;
       const read: { database?: DatabaseTime } = {};
+      const probes: StageProbe[] = [];
       try {
         // The Stage's statements are read as soon as it is done, before the
         // audit that already runs beside it adds its own.
-        stage = await stageUntilDone(pg, tool, fixture.pages, async () => {
-          read.database = await databaseTime(pg, pgPostgres, functionsBefore, triggers);
-        });
+        stage = await stageUntilDone(
+          pg,
+          tool,
+          fixture.pages,
+          async () => {
+            read.database = await databaseTime(pg, pgPostgres, functionsBefore, triggers);
+          },
+          {
+            timeoutMs: stageTimeoutMs,
+            probe: async (elapsedMs) => {
+              const probe = await probeStage(pg, elapsedMs);
+              probes.push(probe);
+              console.log(
+                `[scenarios] ${scenario} after ${probe.t} s: ${JSON.stringify(probe).slice(0, 4000)}`,
+              );
+            },
+          },
+        );
       } catch (e) {
         // A Stage that cannot finish still says where its time went.
         const samples = await timeline.stop();
         timelineErrors.push(...samples.errors);
-        failure = await failureOf(scenario, e as Error, stagedAt, samples, {
-          pg,
-          pgPostgres,
-          functionsBefore,
-          triggers,
-        });
+        failure = await failureOf(
+          scenario,
+          e as Error,
+          stagedAt,
+          samples,
+          { pg, pgPostgres, functionsBefore, triggers },
+          probes,
+        );
         const partial = await result(runs);
         if (out) writeFileSync(out, `${JSON.stringify(partial, null, 2)}\n`);
         console.log(formatScenarios(partial));

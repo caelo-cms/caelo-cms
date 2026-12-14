@@ -104,6 +104,8 @@ export async function stageUntilDone(
   minPages: number,
   /** Run as soon as the Stage is seen done, before the tool's answer is awaited. */
   onDone?: () => Promise<void>,
+  /** Called once a minute while the Stage runs; past `timeoutMs` the wait gives up with an error. */
+  watch?: { readonly timeoutMs: number; readonly probe: (elapsedMs: number) => Promise<void> },
 ): Promise<FinishedStage> {
   const since = ((await pg`SELECT clock_timestamp() AS t`) as { t: Date }[])[0]?.t ?? new Date(0);
   const stagedAt = Date.now();
@@ -117,8 +119,18 @@ export async function stageUntilDone(
       toolError = e;
     },
   );
+  let lastProbe = Date.now();
   for (;;) {
     if (toolError !== null) throw toolError;
+    if (watch && Date.now() - lastProbe >= 60_000) {
+      lastProbe = Date.now();
+      await watch.probe(lastProbe - stagedAt);
+      if (lastProbe - stagedAt > watch.timeoutMs) {
+        throw new Error(
+          `the Stage did not finish within ${Math.round(watch.timeoutMs / 60_000)} min (the probes say where it waited)`,
+        );
+      }
+    }
     const [orders] = (await pg`
       SELECT count(*)::int AS orders, count(*) FILTER (WHERE state <> 'done')::int AS open,
              (extract(epoch FROM max(finished_at)) * 1000)::float8 AS done_ms
