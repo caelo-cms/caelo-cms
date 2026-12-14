@@ -609,10 +609,55 @@ export async function dropKeyRowsOf(
   await dropUnnamedGroups(tx, source, targetId, plan.left);
 }
 
+/** The groups of `source` that hold any of `keys`: each with the keys of them it holds. */
+async function groupsHolding(
+  tx: TransactionRunner,
+  source: KeySource,
+  targetId: string,
+  keys: readonly string[],
+): Promise<Map<string, string[]>> {
+  const held = new Map<string, string[]>();
+  for (const r of (await executeWithCustomPlan(
+    tx,
+    sql`
+      SELECT hash, key FROM ${sql.raw(SOURCES[source].groupKeys)}
+      WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
+    `,
+  )) as unknown as { hash: string; key: string }[]) {
+    const list = held.get(r.hash) ?? [];
+    list.push(r.key);
+    held.set(r.hash, list);
+  }
+  return held;
+}
+
 /**
- * The pages whose keys hold any of `keys`: their own rows, and the pages
- * whose group holds one. Two equality joins, leakproof under row security,
- * so their indexes serve them: the read costs the readers, not the site.
+ * The pages naming any of `hashes`, by the groups' hashes as values: a join
+ * would be estimated from the column's few distinct values and read every
+ * page's row, also for a group a handful of pages name.
+ */
+async function pagesNaming(
+  tx: TransactionRunner,
+  source: KeySource,
+  targetId: string,
+  hashes: readonly string[],
+): Promise<{ page_id: string; key_group: string }[]> {
+  if (hashes.length === 0) return [];
+  return (await executeWithCustomPlan(
+    tx,
+    sql`
+      SELECT page_id::text AS page_id, key_group FROM ${sql.raw(SOURCES[source].arrays)}
+      WHERE target_id = ${targetId}::uuid AND key_group = ANY(${textArray(hashes)})
+    `,
+  )) as unknown as { page_id: string; key_group: string }[];
+}
+
+/**
+ * The pages whose keys hold any of `keys`: their own rows, the groups that
+ * hold one, and the pages naming those groups, each once. Equality lookups,
+ * leakproof under row security, so their indexes serve them: the read costs
+ * the readers, not the site (and a page is listed once, however many of
+ * its group's keys changed).
  */
 export async function readersOf(
   tx: TransactionRunner,
@@ -620,10 +665,25 @@ export async function readersOf(
   targetId: string,
   keys: readonly string[],
 ): Promise<Set<string>> {
-  return new Set((await readerPairsOf(tx, source, targetId, keys)).map((r) => r.pageId));
+  const out = new Set<string>();
+  if (keys.length === 0) return out;
+  for (const r of (await executeWithCustomPlan(
+    tx,
+    sql`
+      SELECT DISTINCT page_id::text AS page_id FROM ${sql.raw(SOURCES[source].own)}
+      WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
+    `,
+  )) as unknown as { page_id: string }[])
+    out.add(r.page_id);
+  const held = await groupsHolding(tx, source, targetId, keys);
+  for (const r of await pagesNaming(tx, source, targetId, [...held.keys()])) out.add(r.page_id);
+  return out;
 }
 
-/** {@link readersOf}, with the key each page reads. */
+/**
+ * {@link readersOf}, with the key each page reads: for a caller that needs
+ * which key reached a page (the instances a stored issue names).
+ */
 export async function readerPairsOf(
   tx: TransactionRunner,
   source: KeySource,
@@ -631,7 +691,7 @@ export async function readerPairsOf(
   keys: readonly string[],
 ): Promise<KeyRow[]> {
   if (keys.length === 0) return [];
-  const { arrays, own, groupKeys } = SOURCES[source];
+  const { own } = SOURCES[source];
   const out = new Map<string, KeyRow>();
   const add = (key: string, pageId: string): void => {
     out.set(`${key}\u0000${pageId}`, { key, pageId });
@@ -644,31 +704,9 @@ export async function readerPairsOf(
     `,
   )) as unknown as { key: string; page_id: string }[])
     add(r.key, r.page_id);
-  // The groups that hold the keys (a few rows), then the pages naming them,
-  // by the groups' hashes as values: a join would be estimated from the
-  // column's few distinct values and read every page's row, also for a
-  // group a handful of pages name.
-  const held = new Map<string, string[]>();
-  for (const r of (await executeWithCustomPlan(
-    tx,
-    sql`
-      SELECT hash, key FROM ${sql.raw(groupKeys)}
-      WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
-    `,
-  )) as unknown as { hash: string; key: string }[]) {
-    const list = held.get(r.hash) ?? [];
-    list.push(r.key);
-    held.set(r.hash, list);
-  }
-  if (held.size > 0)
-    for (const r of (await executeWithCustomPlan(
-      tx,
-      sql`
-        SELECT page_id::text AS page_id, key_group FROM ${sql.raw(arrays)}
-        WHERE target_id = ${targetId}::uuid AND key_group = ANY(${textArray([...held.keys()])})
-      `,
-    )) as unknown as { page_id: string; key_group: string }[])
-      for (const key of held.get(r.key_group) ?? []) add(key, r.page_id);
+  const held = await groupsHolding(tx, source, targetId, keys);
+  for (const r of await pagesNaming(tx, source, targetId, [...held.keys()]))
+    for (const key of held.get(r.key_group) ?? []) add(key, r.page_id);
   return [...out.values()];
 }
 
