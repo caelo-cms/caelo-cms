@@ -32,6 +32,7 @@ import { PhaseTimer, type PhaseTiming, type StoredSetFace } from "@caelo-cms/sha
 import {
   type AssembledSite,
   assertServableSite,
+  type BuildAssets,
   type BuildOutput,
   BuildVerdicts,
   type ChunkContent,
@@ -203,6 +204,13 @@ export interface PipelineRecordSummary {
   readonly retireRuns: readonly string[];
   /** The kept content was of another code of the content read: the rows this run did not write lose their pointers. */
   readonly contentReset: boolean;
+  /**
+   * The pages the Stage rendered or dropped: the only ones whose change
+   * against live can be another one than the Stage before recorded
+   * (`staged-changes.ts`). Null: every page is compared (it rendered every
+   * page, or more than {@link TOUCHED_PAGES_MAX}).
+   */
+  readonly touched: readonly string[] | null;
 }
 
 /** What a finished pipeline build reports. */
@@ -402,6 +410,9 @@ export async function purgeStore(store: PipelineStore, entries: readonly string[
   }
 }
 
+/** More rendered and dropped pages than this are not named one by one: every page's change is compared. */
+export const TOUCHED_PAGES_MAX = 5000;
+
 /** Groups of kept content smaller than this are read again and packed anew (see `planChunks`). */
 const REUSE_FLOOR_PAGES = 20;
 
@@ -433,7 +444,7 @@ async function planRun(
     }
     await deps.backend.store.deletePrefix(pipelineKeys.keptPrefix(leftover));
     await deps.backend.store.deletePrefix(pipelineKeys.contentPrefix(leftover));
-    await deps.backend.store.delete([pipelineKeys.faces(leftover)]);
+    await deps.backend.store.delete([pipelineKeys.faces(leftover), pipelineKeys.entries(leftover)]);
     await deps.inTx("stage_pipeline.discard", async (tx) => {
       for (const host of consumerHosts()) await host.discarded?.(tx, { targetId, runId: leftover });
     });
@@ -622,6 +633,37 @@ async function planRun(
       contentReset,
     };
   });
+}
+
+/** What a Stage keeps of a built page for the Stage that keeps the page. */
+interface KeptEntry {
+  /** Its entries for the site files (`PageEntries`). */
+  readonly e: unknown;
+  /** The served paths of its files. */
+  readonly f: readonly string[];
+}
+
+/** The entries object's line that names the build's shared assets (`BuildAssets` as JSON). */
+const ASSETS_LINE = "#assets";
+
+/** The served paths of a page's files as its entries line has them; none for no line. */
+function pathsOf(line: string | undefined): readonly string[] {
+  if (line === undefined) return [];
+  return (JSON.parse(line.slice(line.indexOf("\t") + 1)) as KeptEntry).f;
+}
+
+/** The lines of an entries object by page id: `<page id>\t<JSON of a KeptEntry>`. */
+function entryLinesOf(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  let at = 0;
+  while (at < text.length) {
+    const end = text.indexOf("\n", at);
+    const line = text.slice(at, end === -1 ? text.length : end);
+    at = end === -1 ? text.length : end + 1;
+    const tab = line.indexOf("\t");
+    if (tab > 0) out.set(line.slice(0, tab), line);
+  }
+  return out;
 }
 
 /** One chunk of a run as the coordinator plans it. */
@@ -871,6 +913,36 @@ export async function runPipelineBuild(
     runStore = store;
     timer.lap("plan");
 
+    // What the last Stage kept of its pages: their entries for the site
+    // files and their files' paths, and the build's shared assets.
+    let baseLines: Map<string, string> | null = null;
+    if (session !== null && planned?.baseRunId != null) {
+      const bytes = await deps.backend.store.get(pipelineKeys.entries(planned.baseRunId));
+      if (bytes === null) {
+        throw new PipelineRunError(
+          `what the last Stage (build ${planned.baseRunId}) kept of its pages for the site files is gone. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+        );
+      }
+      baseLines = entryLinesOf(Buffer.from(bytes).toString("utf8"));
+    }
+    const assetsLine = baseLines?.get(ASSETS_LINE);
+    const baseAssets: BuildAssets =
+      assetsLine === undefined
+        ? { scripts: [], delivered: [] }
+        : (parseJson(
+            Buffer.from(assetsLine.slice(assetsLine.indexOf("\t") + 1)),
+            "the last Stage's assets",
+          ) as BuildAssets);
+    // The build starts from the one staging serves where the output can:
+    // every file of it is part of this build until it is written or removed.
+    // Only where most pages are kept: a Stage that renders most pages
+    // again would take every file over just to replace it.
+    const linked =
+      planned?.baseRunId != null &&
+      args.output.startFrom !== undefined &&
+      kept.length > renders.length
+        ? await args.output.startFrom(planned.baseRunId)
+        : false;
     const assembly = new SiteAssembly({
       runId,
       root: args.root,
@@ -882,7 +954,12 @@ export async function runPipelineBuild(
       base:
         planned?.baseRunId == null
           ? null
-          : { runId: planned.baseRunId, siteFiles: planned.baseSiteFiles },
+          : {
+              runId: planned.baseRunId,
+              siteFiles: planned.baseSiteFiles,
+              assets: baseAssets,
+              linked,
+            },
       syncCurrent: args.syncCurrent,
       ...(args.retainBuilds !== undefined ? { retainBuilds: args.retainBuilds } : {}),
       ...(args.onServing ? { onServing: args.onServing } : {}),
@@ -891,55 +968,52 @@ export async function runPipelineBuild(
     const pagesTotal = built.length;
     args.onProgress?.({ pagesDone: 0, pagesTotal });
 
-    // The pages this Stage keeps: their entries from the kept pack indexes.
-    // A sampled page's are what building it again must come out as.
+    // The pages this Stage keeps: their entries from the entries object the
+    // record's Stage kept, one object for the site with a line per page. A
+    // sampled page's are what building it again must come out as.
     const sampleRecorded = new Map<string, { row: RecordedRow; entries: unknown }>();
     const sampleMismatches: PipelineSampleMismatch[] = [];
-    if (kept.length + sampled.length > 0 && session !== null && planned?.baseRunId != null) {
-      const byPack = new Map<string, { run: string; chunk: number; ids: string[] }>();
+    /** This Stage's entries object: a line per built page (kept lines as they were). */
+    const entryLines: string[] = [];
+    /** Paths the served build has that their pages no longer have (a build that started from it). */
+    const dropped = new Set<string>();
+    /** The paths handed to the output, each once. */
+    const handedOver = new Set<string>();
+    if (baseLines !== null && session !== null && planned?.baseRunId != null) {
+      const from = planned.baseRunId;
+      const lines = baseLines;
       for (const p of [...kept, ...sampled]) {
         const row = session.recorded.get(p.page_id);
-        if (row === undefined || !row.built || row.chunk === null) {
+        const line = lines.get(p.page_id);
+        if (row === undefined || !row.built || line === undefined) {
           throw new PipelineRunError(
-            `the plan keeps page ${p.page_id}, which the record does not hold as built (a Caelo bug)`,
+            `the plan keeps page ${p.page_id}, which the record of build ${from} does not hold as built (a Caelo bug)`,
           );
         }
-        const key = `${row.runId}/${row.chunk}`;
-        const pack = byPack.get(key) ?? { run: row.runId, chunk: row.chunk, ids: [] };
-        pack.ids.push(p.page_id);
-        byPack.set(key, pack);
+        const entry = parseJson(
+          Buffer.from(line.slice(line.indexOf("\t") + 1)),
+          "a kept page's entries",
+        ) as KeptEntry;
+        if (sample.has(p.page_id)) {
+          sampleRecorded.set(p.page_id, { row, entries: entry.e });
+          continue;
+        }
+        assembly.add({
+          pageId: p.page_id,
+          entries: entry.e as unknown as PageEntries,
+          keptFrom: from,
+        });
+        entryLines.push(line);
+        pagesDone += 1;
       }
-      for (const pack of byPack.values()) {
-        const bytes = await deps.backend.store.get(pipelineKeys.keptIndex(pack.run, pack.chunk));
-        if (bytes === null) {
-          throw new PipelineRunError(
-            `the kept index of build ${pack.run}, chunk ${pack.chunk}, is gone, and ${pack.ids.length} page(s) this Stage keeps are in it. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
-          );
+      args.onProgress?.({ pagesDone, pagesTotal });
+      // On a build that started from the served one, the files of the
+      // pages that left the build are taken out by name, once every page
+      // is written (a page may now live where another one did).
+      if (linked && plan?.kind === "incremental") {
+        for (const pageId of plan.remove) {
+          for (const path of pathsOf(lines.get(pageId))) dropped.add(path);
         }
-        const index = parseJson(bytes, "a kept pack index") as PackIndex;
-        const pages = new Map(index.pages.map((page) => [page.pageId, page]));
-        for (const id of pack.ids) {
-          const page = pages.get(id);
-          if (page === undefined) {
-            throw new PipelineRunError(
-              `the kept index of build ${pack.run}, chunk ${pack.chunk}, does not hold page ${id}, which the record says it does (a Caelo bug)`,
-            );
-          }
-          if (sample.has(id)) {
-            sampleRecorded.set(id, {
-              row: session.recorded.get(id) as RecordedRow,
-              entries: page.entries,
-            });
-            continue;
-          }
-          assembly.add({
-            pageId: id,
-            entries: page.entries as unknown as PageEntries,
-            keptFrom: planned.baseRunId,
-          });
-          pagesDone += 1;
-        }
-        args.onProgress?.({ pagesDone, pagesTotal });
       }
     }
     timer.lap("kept-pages");
@@ -1187,6 +1261,10 @@ export async function runPipelineBuild(
         for (const file of [...packIndex.pages.flatMap((p) => p.files), ...packIndex.shared]) {
           const bytes = packFileBytes(pack, file);
           if (session !== null) hashes.set(file.path, fileHash(bytes));
+          // A path goes to the output once: a page script several chunks'
+          // packs carry is the same file.
+          if (handedOver.has(file.path)) continue;
+          handedOver.add(file.path);
           await args.output.write({
             relPath: file.path,
             content: bytes,
@@ -1210,6 +1288,24 @@ export async function runPipelineBuild(
         }
         if (session !== null && planned !== null) {
           const recordAt = Date.now();
+          // A page rendered again with fewer files (an overview that
+          // lost a follow-up page): on a build that started from the
+          // served one, the files it no longer has are taken out by name.
+          if (linked && baseLines !== null) {
+            for (const page of packIndex.pages) {
+              const now = new Set(page.files.map((f) => f.path));
+              // The record's digest of its paths says whether any changed.
+              const before = session.recorded.get(page.pageId);
+              if (
+                before === undefined ||
+                before.pathsDigest === digestOf(JSON.stringify([...now].sort()))
+              )
+                continue;
+              for (const path of pathsOf(baseLines.get(page.pageId))) {
+                if (!now.has(path)) dropped.add(path);
+              }
+            }
+          }
           // The content object that holds the chunk's pages as last read:
           // this run's, or the kept one the chunk was rendered from.
           const from = chunkPlan[index]?.kept ?? null;
@@ -1280,8 +1376,12 @@ export async function runPipelineBuild(
             return written;
           });
           same += wrote.same;
-          // The run's own copy of the validated index outlives it.
-          await deps.backend.store.put(pipelineKeys.keptIndex(runId, index), indexBytes);
+          // What the next Stage needs of a page it keeps: its entries for
+          // the site files, and its files' paths.
+          for (const page of packIndex.pages) {
+            const entry: KeptEntry = { e: page.entries, f: page.files.map((f) => f.path) };
+            entryLines.push(`${page.pageId}\t${JSON.stringify(entry)}`);
+          }
           recordMs += Date.now() - recordAt;
         }
         await store.delete([
@@ -1392,6 +1492,14 @@ export async function runPipelineBuild(
       }
     }
 
+    // The files the served build has and their pages no longer have, now
+    // that every page is written: a path another page took over stays.
+    if (linked) {
+      for (const path of dropped) {
+        if (!handedOver.has(path)) await args.output.remove?.(path);
+      }
+    }
+
     // The rest of the record: pages that are not built (their faces: drafts
     // are linked to) and pages that left the site.
     const retire: string[] = [];
@@ -1456,9 +1564,9 @@ export async function runPipelineBuild(
           Object.fromEntries([...planned.faces].map(([id, f]) => [id, setFaceOf(f.face)])),
         ),
       );
-      // What a chunk kept (its pack index, its consumers' objects) goes
-      // once no row names the chunk: a whole run's by its prefix when no
-      // kept page is of that run, else chunk by chunk.
+      // What the consumers kept of a chunk goes once no row names the
+      // chunk: a whole run's by its prefix when no kept page is of that
+      // run, else chunk by chunk.
       const keptPacks = new Set<string>();
       const keptRuns = new Set<string>([runId]);
       for (const p of kept) {
@@ -1478,13 +1586,12 @@ export async function runPipelineBuild(
           retireRuns.add(row.runId);
           continue;
         }
-        retire.push(pipelineKeys.keptIndex(row.runId, row.chunk as number));
         for (const host of keeping) {
           retire.push(pipelineKeys.consumerKept(row.runId, row.chunk as number, host.name));
         }
       }
       for (const run of new Set([...session.recorded.values()].map((r) => r.runId))) {
-        if (run !== runId) retire.push(pipelineKeys.faces(run));
+        if (run !== runId) retire.push(pipelineKeys.faces(run), pipelineKeys.entries(run));
       }
       // A kept content object goes once no row names it: the pages this
       // Stage kept and the pages it rendered from kept content still do,
@@ -1529,6 +1636,13 @@ export async function runPipelineBuild(
     // 7. The site files, from every built page's entries.
     const assembled = await deps.inTx("stage_pipeline.site_files", (tx) => assembly.finish(tx));
     timer.lap("site-files");
+    timer.record([...assembled.phases]);
+    // Every built page's entries and the build's shared assets, for the
+    // Stage that keeps pages of this one.
+    if (session !== null) {
+      entryLines.push(`${ASSETS_LINE}\t${JSON.stringify(assembled.assets)}`);
+      await deps.backend.store.put(pipelineKeys.entries(runId), entryLines.join("\n"));
+    }
 
     // The check verdicts, after the build, in a transaction of their own.
     const stored = await storeVerdictsAfterBuild(
@@ -1581,6 +1695,10 @@ export async function runPipelineBuild(
               retire,
               retireRuns: [...retireRuns],
               contentReset: planned.contentReset,
+              touched:
+                plan.kind !== "incremental" || renders.length + plan.remove.size > TOUCHED_PAGES_MAX
+                  ? null
+                  : [...renders.map((p) => p.page_id), ...plan.remove],
             },
     };
   } catch (e) {

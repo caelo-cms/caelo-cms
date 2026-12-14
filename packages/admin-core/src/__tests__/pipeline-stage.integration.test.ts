@@ -18,11 +18,12 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { localBuildPluginServicesFor, resetPluginHost } from "@caelo-cms/plugin-host";
 import { type BuildOutput, type DeployTarget, DiskOutput } from "@caelo-cms/static-generator";
 import { resolveGeneratorCli, runGenerator } from "../deploy/generator-subprocess.js";
+import { readStagedChanges } from "../search-feed/live-versions.js";
 import { runPipelineBuild } from "../stage/pipeline/coordinator.js";
 import { childProcessLauncher } from "../stage/pipeline/launcher.js";
 import { DirectoryStore, pipelineKeys } from "../stage/pipeline/store.js";
@@ -247,6 +248,24 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
       site.body(site.ids.team as string, "The team, in other words", null),
     );
     expect(rendered(staged.plan)).toBe(1);
+    // What the Stage changes against live is kept by generation: it wrote a
+    // row for the pages it rendered, not for every page of the site.
+    const [wrote] = (await site.sql(
+      (tx) => tx`
+        SELECT count(*)::int AS n FROM stage_pipeline_changes c
+        JOIN stage_pipeline_gens g ON g.target_id = c.target_id AND g.gen = c.gen_from
+        WHERE g.run_id = ${staged.runId}::uuid`,
+    )) as { n: number }[];
+    const sampledPages = staged.plan.kind === "incremental" ? staged.plan.sampled : 0;
+    expect(wrote?.n).toBeGreaterThanOrEqual(1);
+    expect(wrote?.n).toBeLessThanOrEqual(1 + sampledPages);
+    // And its run reads back a change for every page (none was ever live).
+    const set = await site.adapter.withAdminTransaction(
+      ORACLE_SYS,
+      (tx) => readStagedChanges(tx, staged.runId),
+      { holder: "test.staged_changes" },
+    );
+    expect(set?.changes).toHaveLength(PAGES);
   }, 240_000);
 
   it("a page's title reaches the pages that show it", async () => {
@@ -309,6 +328,15 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     expect(reused(next.plan)).toBe(PAGES);
     // Every kept content object is named by a page row, and none is left over.
     expect(await contentObjects()).toEqual(await contentPointers());
+    // One entries object and one faces object: the committed Stage's.
+    expect(await readdir(join(keptRoot(), "entries"))).toEqual([`${next.runId}.jsonl`]);
+    expect(await readdir(join(keptRoot(), "faces"))).toEqual([`${next.runId}.json`]);
+    // What the Stage left to delete in the store is deleted.
+    const [state] = (await site.sql(
+      (tx) =>
+        tx`SELECT purge FROM stage_pipeline_state WHERE target_id = ${site.stagingTargetId}::uuid`,
+    )) as { purge: string[] }[];
+    expect(state?.purge).toEqual([]);
   }, 300_000);
 
   it("with reuse switched off the same Stage reads every page, and builds the same files", async () => {
@@ -420,6 +448,44 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     const removed = await mutateAndCompare(() => site.run("pages.delete", { pageId: created }));
     expect(removed.plan.kind === "incremental" && removed.plan.removed).toBe(1);
   }, 240_000);
+
+  it("a Stage of few pages starts from the served build: kept files are the same files, dropped ones go", async () => {
+    // Without sampled pages most pages are kept, so the build starts from
+    // the served one (`BuildOutput.startFrom`) instead of keeping file by file.
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+    try {
+      const before = await site.stage();
+      const [{ current_path: homePath }] = (await site.sql(
+        (tx) => tx`SELECT current_path FROM pages WHERE id = ${site.ids.home}::uuid`,
+      )) as [{ current_path: string }];
+      const homeFile = (stage: OracleStage): string => join(stage.buildDir, homePath, "index.html");
+      // One page changes: the others' files are the served build's own.
+      const edited = await mutateAndCompare(() =>
+        site.body(site.ids.team as string, "The team, in a build that starts from the last", null),
+      );
+      expect(rendered(edited.plan)).toBe(1);
+      expect((await stat(homeFile(edited))).ino).toBe((await stat(homeFile(before))).ino);
+      // The served build keeps its own bytes of the page that changed.
+      const [{ current_path: teamPath }] = (await site.sql(
+        (tx) => tx`SELECT current_path FROM pages WHERE id = ${site.ids.team}::uuid`,
+      )) as [{ current_path: string }];
+      expect(await readFile(join(before.buildDir, teamPath, "index.html"), "utf8")).not.toContain(
+        "in a build that starts from the last",
+      );
+      // A new page and then its deletion: its files come and go, and each
+      // build equals a build of every page (the oracle compares the file list).
+      let created = "";
+      const added = await mutateAndCompare(async () => {
+        created = await site.page("n6", { parentPageId: site.ids.news });
+        await site.body(created, "News 6", null);
+      });
+      expect(added.plan.kind).toBe("incremental");
+      const removed = await mutateAndCompare(() => site.run("pages.delete", { pageId: created }));
+      expect(removed.plan.kind === "incremental" && removed.plan.removed).toBe(1);
+    } finally {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    }
+  }, 300_000);
 
   it("a build that fails leaves the record as it was", async () => {
     const before = await recordOf();

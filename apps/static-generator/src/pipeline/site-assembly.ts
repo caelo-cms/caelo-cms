@@ -18,7 +18,7 @@
  * redirects and the security policy are read here, never in a shard.
  */
 
-import { mkdir } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { type TransactionRunner, textArray } from "@caelo-cms/query-api";
 import {
@@ -28,6 +28,7 @@ import {
   FEED_FILE,
   formatStaticFilesManifest,
   indexNowKeyFile,
+  type PhaseTiming,
   type RobotsRules,
   runBatched,
   SECURITY_HEADERS_BUILD_FILE,
@@ -84,6 +85,21 @@ export interface AssemblyPage {
   readonly keptFrom: string | null;
 }
 
+/**
+ * A build's shared assets by served path, as the Stage that starts from
+ * the build needs them to tell what is gone.
+ */
+export interface BuildAssets {
+  /** Page scripts: files of the build like any page's, written from a pack. */
+  readonly scripts: readonly string[];
+  /**
+   * Media and fonts: not written by the build but delivered from their
+   * stores by the asset references (linked into a local build directory,
+   * copied by a publisher). A publisher takes them from that list alone.
+   */
+  readonly delivered: readonly string[];
+}
+
 /** What the assembly reports of the build. */
 export interface AssembledSite {
   /** Files the assembly wrote, kept and referenced, beyond the rendered pages' own. */
@@ -91,13 +107,25 @@ export interface AssembledSite {
   readonly securityHeaders: SiteHeaderSet;
   readonly robotsRules: RobotsRules;
   readonly searchFeed: BuildSearchFeed;
-  /** The hash of each sitemap part, by file (the next Stage keeps a part it would write again). */
+  /**
+   * The hash of each site-level file the assembly wrote or left as the
+   * base had it, by path (the next Stage writes none whose bytes it would
+   * write again, and removes one it no longer has).
+   */
   readonly siteFiles: Readonly<Record<string, string>>;
+  /** The build's shared assets by path ({@link BuildAssets}). */
+  readonly assets: BuildAssets;
   readonly unpublishedLinkTargets: readonly UnpublishedLinkTarget[];
   readonly crossVariantLinks: readonly CrossVariantLink[];
   readonly truncatedLists: readonly TruncatedListReport[];
   readonly renderFailures: readonly RenderFailure[];
   readonly renderFailureCount: number;
+  /**
+   * Where {@link SiteAssembly.finish} spent its time, part by part
+   * (`site-files.<part>`): each of them grows with the site, and a Stage
+   * of one page pays every one.
+   */
+  readonly phases: readonly PhaseTiming[];
 }
 
 /** What an assembly is given beside the pages. */
@@ -111,12 +139,20 @@ export interface AssemblyArgs {
   readonly output: BuildOutput;
   readonly delivery: MediaDelivery;
   /**
-   * The build staging serves, when this run keeps from it: its run and the
-   * hashes of the sitemap parts it shipped.
+   * The build staging serves, when this run keeps from it: its run, the
+   * hash of every site-level file it shipped and its shared assets.
+   *
+   * `linked`: the output started from that build
+   * (`BuildOutput.startFrom`), so every file of it is part of this build
+   * until it is written or removed. The assembly then hands over only the
+   * site files whose bytes changed and removes what the base had and this
+   * build has not; without it, every kept file is taken over by a `keep`.
    */
   readonly base: {
     readonly runId: string;
     readonly siteFiles: Readonly<Record<string, string>>;
+    readonly assets: BuildAssets;
+    readonly linked: boolean;
   } | null;
   /** Mirror the build into `<outDir>/current/` (a publisher that serves it). */
   readonly syncCurrent: boolean;
@@ -205,6 +241,20 @@ export class SiteAssembly {
     const buildDir = join(buildsDir, runId);
     const mediaRoot = resolve(args.root, process.env.MEDIA_ROOT_DIR ?? "data/media");
     let fileCount = 0;
+    // The parts of the assembly, timed: wall and this process's CPU.
+    const phases: PhaseTiming[] = [];
+    let lapAt = performance.now();
+    let lapCpu = process.cpuUsage();
+    const lap = (part: string): void => {
+      const cpu = process.cpuUsage(lapCpu);
+      phases.push({
+        phase: `site-files.${part}`,
+        ms: Math.round(performance.now() - lapAt),
+        cpuMs: Math.round((cpu.user + cpu.system) / 1000),
+      });
+      lapAt = performance.now();
+      lapCpu = process.cpuUsage();
+    };
     const servedPaths = this.#servedPaths;
     const contentTypeOverrides = this.#contentTypeOverrides;
     const siteFiles = this.#siteFiles;
@@ -215,14 +265,22 @@ export class SiteAssembly {
     const keeps = this.#keeps;
     const scriptFrom = this.#scriptFrom;
     const pageCount = this.#pageCount;
+    const linked = args.base?.linked === true;
+    /** Every site-level file of this build, by path: its hash. */
+    const siteHashes: Record<string, string> = {};
     const writeBuildFile = async (
       relPath: string,
       content: string,
       contentType?: string,
       options: { readonly alwaysUpload?: true } = {},
     ): Promise<void> => {
-      await output.write({ relPath, content, ...(contentType ? { contentType } : {}), ...options });
+      const hash = fileHash(content);
+      siteHashes[relPath] = hash;
       servedPaths.add(relPath);
+      // On a build that started from the served one, a file whose bytes
+      // the base holds is there already.
+      if (linked && args.base?.siteFiles[relPath] === hash && !options.alwaysUpload) return;
+      await output.write({ relPath, content, ...(contentType ? { contentType } : {}), ...options });
     };
 
     // issue #302 / #1257 — a page file that other pages need as a folder.
@@ -234,7 +292,11 @@ export class SiteAssembly {
       );
       if (collision !== null) throw new BuildRefusal(collision);
     }
-    if (keeps.length > 0) {
+    if (linked) {
+      // The kept pages' files are the base's: nothing to hand over.
+      for (const f of keeps) servedPaths.add(f.path);
+      fileCount += keeps.length;
+    } else if (keeps.length > 0) {
       const keep = output.keep?.bind(output);
       if (!keep) {
         throw new Error("static-generator: an incremental Stage needs an output that keeps files");
@@ -245,6 +307,7 @@ export class SiteAssembly {
       });
       fileCount += keeps.length;
     }
+    lap("keep-pages");
 
     // What the pages reference stays part of the build: their media (every
     // variant), share images and scripts.
@@ -275,6 +338,12 @@ export class SiteAssembly {
     }
     for (const script of [...siteFiles.keptScripts].sort()) {
       if (servedPaths.has(script)) continue;
+      if (linked) {
+        // A script only kept pages use was served by the base.
+        servedPaths.add(script);
+        fileCount += 1;
+        continue;
+      }
       const from = scriptFrom.get(script) ?? args.base?.runId;
       const keep = output.keep?.bind(output);
       if (from === undefined || !keep) {
@@ -287,13 +356,14 @@ export class SiteAssembly {
       fileCount += 1;
     }
 
+    lap("media-fonts-scripts");
+
     // The Stage's reports cover every built page.
     const reports = siteFiles.reports();
     const reportedRenderFailures = stagedRenderFailures(reports.failures);
 
     const sitemapEmitted =
       pageCount > 0 && seoSettings.sitemapEnabled && seoSettings.siteBaseUrl.length > 0;
-    const sitemapHashes: Record<string, string> = {};
     const sitemapPartRefused = (file: string): BuildRefusal =>
       new BuildRefusal(
         `static-generator: a page is published at /${file}, where a part of the site's sitemap belongs. Give the page another URL, then Stage again.`,
@@ -306,10 +376,10 @@ export class SiteAssembly {
       for (const [file, xml] of sitemap.parts) {
         if (servedPaths.has(file)) throw sitemapPartRefused(file);
         const hash = fileHash(xml);
-        sitemapHashes[file] = hash;
-        if (args.base && args.base.siteFiles[file] === hash && output.keep) {
+        if (!linked && args.base && args.base.siteFiles[file] === hash && output.keep) {
           await output.keep(file, args.base.runId);
           servedPaths.add(file);
+          siteHashes[file] = hash;
         } else {
           await writeBuildFile(file, xml);
         }
@@ -323,17 +393,19 @@ export class SiteAssembly {
       const extra = await extraSitemaps.write(
         async (file, xml) => {
           if (servedPaths.has(file)) throw sitemapPartRefused(file);
-          if (args.base && args.base.siteFiles[file] === fileHash(xml) && output.keep) {
+          const hash = fileHash(xml);
+          if (!linked && args.base && args.base.siteFiles[file] === hash && output.keep) {
             await output.keep(file, args.base.runId);
             servedPaths.add(file);
+            siteHashes[file] = hash;
           } else await writeBuildFile(file, xml);
         },
         { partUrls: sitemapPartUrlsOf(process.env), hash: fileHash },
       );
-      Object.assign(sitemapHashes, extra.hashes);
       extraSitemapFiles.push(...extra.files);
     }
     fileCount += extraSitemapFiles.length;
+    lap("sitemap");
 
     // docs/dev/search-engine-feed.md — what this build changes live, the feed
     // of the latest changes, and the IndexNow key file.
@@ -372,6 +444,7 @@ export class SiteAssembly {
     if (indexNowKey !== null) {
       await writeSearchFile(indexNowKeyFile(indexNowKey), indexNowKey, "text/plain; charset=utf-8");
     }
+    lap("feed-and-changes");
     // cdn_manifest.json is always written.
     await media.finish(writeBuildFile);
     fileCount += 1;
@@ -416,6 +489,7 @@ export class SiteAssembly {
     await writeBuildFile(STATIC_FILES_MANIFEST_FILE, formatStaticFilesManifest(staticFileEntries));
     fileCount += 1;
 
+    lap("manifests-static-files");
     const builtIds = new Set(inputs.host.pageRows.map((p) => p.page_id));
     const manifest = {
       target: target.name,
@@ -434,6 +508,7 @@ export class SiteAssembly {
     };
     await writeBuildFile("routing-manifest.json", JSON.stringify(manifest, null, 2));
     fileCount += 1;
+    lap("routing-manifest");
 
     // #587 — the redirects table, served at the edge on every provider.
     const redirectRows = (await tx.execute(sql`
@@ -499,12 +574,45 @@ export class SiteAssembly {
         assets,
       }),
     });
+    // The build's shared assets, for the Stage that starts from this build.
+    const assetPaths: BuildAssets = {
+      scripts: [...siteFiles.keptScripts].sort(),
+      delivered: [...new Set(assets.map((a) => a.path))].sort(),
+    };
+    if (linked && args.base) {
+      // What the base had and this build has not: the output cannot tell.
+      const remove = output.remove?.bind(output);
+      if (!remove) {
+        throw new Error("static-generator: an output that starts from a build must remove files");
+      }
+      const scripts = new Set(assetPaths.scripts);
+      const gone = [
+        ...Object.keys(args.base.siteFiles).filter((path) => !Object.hasOwn(siteHashes, path)),
+        ...args.base.assets.scripts.filter((path) => !scripts.has(path)),
+      ];
+      // A path this build serves in another role stays.
+      for (const path of gone) if (!servedPaths.has(path)) await remove(path);
+      // Media and fonts are no files of the output's: a publisher delivers
+      // exactly what the asset references name. In a local build directory
+      // they are links the passes made, and the base's are there too.
+      if (output.local) {
+        const delivered = new Set(assetPaths.delivered);
+        for (const path of args.base.assets.delivered) {
+          if (!delivered.has(path)) await rm(join(buildDir, path), { force: true });
+        }
+      }
+    }
+    lap("headers-redirects-assets");
     await output.flush();
+    lap("flush");
     if (args.syncCurrent) {
       args.onServing?.();
       const currentLink = join(outDir, "current");
       await mkdir(currentLink, { recursive: true });
       await syncContents(buildDir, currentLink, [...servedPaths, ...assets.map((a) => a.path)]);
+      // Only where a serving layer reads `current/` (a development checkout
+      // without a staging gateway): no install with one, and no cloud, pays it.
+      lap("mirror-into-current");
     }
     const retainBuilds = args.retainBuilds ?? DEFAULT_RETAINED_BUILDS;
     if (retainBuilds > 0) {
@@ -514,6 +622,7 @@ export class SiteAssembly {
         retainBuilds,
       );
     }
+    lap("prune-builds");
 
     return {
       fileCount,
@@ -525,12 +634,14 @@ export class SiteAssembly {
         feedUrl: feed?.url ?? null,
         indexNowKey,
       },
-      siteFiles: sitemapHashes,
+      siteFiles: siteHashes,
+      assets: assetPaths,
       unpublishedLinkTargets: reports.unpublishedLinkTargets,
       crossVariantLinks: reports.crossVariantLinks,
       truncatedLists: reports.truncatedLists,
       renderFailures: reportedRenderFailures.failures,
       renderFailureCount: reportedRenderFailures.total,
+      phases,
     };
   }
 }

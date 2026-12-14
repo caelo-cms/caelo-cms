@@ -15,6 +15,7 @@
  */
 
 import { defineOperation, type TransactionRunner } from "@caelo-cms/query-api";
+import type { BuildSearchFeed } from "@caelo-cms/shared";
 import { err, ok } from "@caelo-cms/shared";
 import { CONTENT_READ_CODE } from "@caelo-cms/static-generator";
 import { sql } from "drizzle-orm";
@@ -23,7 +24,7 @@ import { lockLeaseRow } from "../../deploy/deploy-lease.js";
 import { clearPlannedKeys } from "../build-record.js";
 import { consumerHosts } from "./consumer-hosts.js";
 import { installConsumerHosts } from "./consumer-hosts-install.js";
-import { type PipelineRecordSummary, purgeStore } from "./coordinator.js";
+import { type PipelineRecordSummary, purgeStore, TOUCHED_PAGES_MAX } from "./coordinator.js";
 import {
   collectSuperseded,
   commitRecord,
@@ -31,6 +32,7 @@ import {
   forgetKeptContent,
   purged,
 } from "./record.js";
+import { recordPipelineChanges } from "./staged-changes.js";
 import { type PipelineStore, pipelineKeys } from "./store.js";
 
 /** A {@link PipelineRecordSummary} as `deploy.finish_trigger` takes it. */
@@ -71,6 +73,7 @@ export const pipelineRecordSummarySchema: z.ZodType<PipelineRecordSummary> = z
     retire: z.array(z.string().max(300)),
     retireRuns: z.array(z.string().uuid()),
     contentReset: z.boolean(),
+    touched: z.array(z.string().uuid()).max(TOUCHED_PAGES_MAX).nullable(),
   })
   .strict();
 
@@ -87,6 +90,7 @@ export async function commitPipelineRecord(
   tx: TransactionRunner,
   runId: string,
   record: PipelineRecordSummary,
+  feed: BuildSearchFeed,
 ): Promise<void> {
   await commitRecord(tx, {
     targetId: record.targetId,
@@ -98,6 +102,14 @@ export async function commitPipelineRecord(
     purge: purgeOf(record),
   });
   if (record.contentReset) await forgetKeptContent(tx, record.targetId, runId);
+  // What the Stage changes against live, for the Publish live that ships it.
+  await recordPipelineChanges(tx, {
+    runId,
+    targetId: record.targetId,
+    gen: record.gen,
+    feed,
+    touched: record.touched,
+  });
   // The run keeps how it was planned (why every page, or how many), with
   // the pages it rendered to the files the record already held.
   await tx.execute(sql`
