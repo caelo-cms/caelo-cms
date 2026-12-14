@@ -78,7 +78,7 @@ concurrency:
 
 jobs:
   stage-time:
-    name: ${{ (inputs.smallest_install || (inputs.pages || '3620') != '3620') && format('Stage scenarios ({0} pages{1}, plugins {2}{3})', inputs.pages || '3620', inputs.smallest_install && ', smallest install' || '', inputs.plugins || 'all', inputs.paired && format(', paired: generator, then pipeline with {0} shards', inputs.shards || '3') || inputs.pipeline && format(', pipeline with {0} shards', inputs.shards || '3') || '') || 'Full Stage time per page (3,620 pages)' }}
+    name: ${{ (inputs.smallest_install || (inputs.pages || '3620') != '3620') && format('Stage scenarios ({0} pages{1}, plugins {2}{3})', inputs.pages || '3620', inputs.smallest_install && ', smallest install' || '', inputs.plugins || 'all', inputs.paired && format(', paired, generator then pipeline with {0} shards', inputs.shards || '3') || inputs.pipeline && format(', pipeline with {0} shards', inputs.shards || '3') || '') || 'Full Stage time per page (3,620 pages)' }}
     # On a pull request only with the label; the nightly and manual runs always.
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'stage-time')
     runs-on: ubuntu-latest
