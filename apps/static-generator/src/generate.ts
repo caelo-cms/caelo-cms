@@ -144,7 +144,6 @@ import {
 } from "./build-record/build-plan.js";
 import { type PageEntries, type PageMediaRef, readPageEntries } from "./build-record/entries.js";
 import { setFaceOf } from "./build-record/faces.js";
-import { hasKeyRows } from "./build-record/key-rows.js";
 import {
   keptOffers,
   keptPages,
@@ -1468,22 +1467,15 @@ async function buildSite(
   // every page begins a new build.
   const progressRuns = [...(lineage?.runIds ?? []), runId];
   const fullProgress = plan?.kind === "full" || (lineage?.fullBuild ?? false);
-  // #1964 — a build of every page of a target with no keys as rows yet (its
-  // first Stage), or with rows no writer kept in step (the first Stage after
-  // an update), writes them once when it ends, in bulk (key-rows.ts); its
-  // run says so, so a Stage that continues it rebuilds them first.
-  const keyRowsByChunk = !(
-    recording !== null &&
-    plan?.kind === "full" &&
-    (!(buildPlan?.keyRowsInStep ?? false) ||
-      !(await hasKeyRows(tx, "stage_page_dep_keys", recording.targetId)))
-  );
+  // #2001 — every chunk keeps the keys' rows (key-rows.ts), a build of
+  // every page too: the plan brought them in step, and no statement writes
+  // them for the whole site at the build's end.
   if (recording !== null && buildPlan !== null && plan !== null && siteKey !== null) {
     await writeProgress(tx, recording.targetId, {
       runIds: progressRuns,
       siteKey: siteKey.key,
       fullBuild: fullProgress,
-      run: { runId, keysThrough: buildPlan.throughSeq, keyFacts, keyRows: keyRowsByChunk },
+      run: { runId, keysThrough: buildPlan.throughSeq, keyFacts },
       faceChanges: buildPlan.faceChanges.map((c) => ({ ...c, runId })),
     });
   }
@@ -1611,7 +1603,9 @@ async function buildSite(
     // A build of every page (also one continued incrementally) stamps its
     // run on every row it writes: when it ends, only its runs' rows stay.
     fullBuild: fullProgress,
-    keyRows: keyRowsByChunk,
+    // #2001 — the pages the build writes: a group its chunks share is
+    // stored when the whole build saves rows by it.
+    pages: plan?.kind === "incremental" ? plan.render.size : pageRows.length,
   };
   const writeRows = async (rows: RecordRow[]): Promise<void> => {
     if (recording === null || rows.length === 0) return;

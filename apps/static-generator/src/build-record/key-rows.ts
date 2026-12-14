@@ -1,132 +1,465 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * #1964 — the keys as rows: what a page's array of read keys holds, one row
- * per key, so the readers of a changed key are an equality join a btree
- * serves under row security (`docs/dev/build-record.md`, "Readers of
- * changed keys"). Two tables keep them, each beside the arrays it is
- * derived from:
+ * #2001 — the readers of a changed key, stored so that a site with a large
+ * chrome writes a few rows per page, not one per key.
  *
- * - `stage_page_dep_keys` beside `stage_page_deps.deps` (the build record);
- * - `stage_reference_keys` beside `stage_reference_pages.keys` (the
- *   reference check, admin-core `reference-records.ts`).
+ * Every page keeps its read keys as an array (`stage_page_deps.deps`, the
+ * build record; `stage_reference_pages.keys`, the reference check). The
+ * readers of a changed key cannot be found from the arrays: `&&` is not
+ * leakproof, so under the row security every table forces Postgres
+ * evaluates it row by row (#1964). They are found through rows instead,
+ * an equality join a btree serves. #1964 stored one row per key and page;
+ * a page that shows a mega menu, a footer and an article reads about 270
+ * keys, and some 230 of them are the same on every page, so a first Stage
+ * of 50,000 pages wrote 13.6 million rows per table in one statement and
+ * hit the statement timeout (#2001).
  *
- * A write of the arrays reads the arrays it replaces first, and the rows
- * follow the difference: a page whose keys stayed writes no row. The
- * difference is computed here, not in SQL: an anti-join over the arrays
- * unnested inside one statement was planned from default row estimates
- * (a nested loop over two function scans, quadratic in the keys of a
- * chunk). The rows themselves are written and deleted through parameter
- * arrays, under a custom plan, so the planner sees how many there are and
- * walks the primary key for a few.
+ * Here a page's keys are an exact union of two parts:
+ *
+ * - its **group**: a set of keys stored once for every page that names it
+ *   (`*_key_groups` holds the set, `*_group_keys` one row per key), named
+ *   by the page's row (`key_group`);
+ * - its **own keys**: the rest, one row per key (`*_own_keys`).
+ *
+ * The readers of a key are the pages with an own row of it, and the pages
+ * whose group holds it: two equality joins (`readersOf`). A group is only
+ * ever a subset of the keys of each page that names it, and the own keys
+ * are the page's keys outside its group, so the readers are exactly the
+ * pages whose array holds the key, however the groups were chosen. How
+ * they are chosen ({@link planKeyRows}) decides only how many rows are
+ * written: the keys most pages of a write share form a group (the chrome,
+ * also of one language or one section), and a page keeps its group while
+ * it still fits, so a Stage that changes no key writes no row.
+ *
+ * Every write follows the arrays in the same transaction, a chunk of pages
+ * at a time, and writes only what changed: a page whose keys stayed writes
+ * nothing; a key the whole site gains (a menu entry) is one new group, not
+ * a row per page. No statement reads or writes the whole site.
  */
 
+import { createHash } from "node:crypto";
 import {
   executeWithCustomPlan,
   type TransactionRunner,
   textArray,
   uuidArray,
 } from "@caelo-cms/query-api";
-import { sql } from "drizzle-orm";
+import { type SQL, sql } from "drizzle-orm";
 
-/** The tables of keys as rows, each with the arrays it is derived from. */
+/** The two records whose keys are stored this way, with their tables. */
 const SOURCES = {
-  stage_page_dep_keys: { arrays: "stage_page_deps", column: "deps" },
-  stage_reference_keys: { arrays: "stage_reference_pages", column: "keys" },
+  deps: {
+    arrays: "stage_page_deps",
+    column: "deps",
+    own: "stage_page_dep_own_keys",
+    groups: "stage_page_dep_key_groups",
+    groupKeys: "stage_page_dep_group_keys",
+  },
+  references: {
+    arrays: "stage_reference_pages",
+    column: "keys",
+    own: "stage_reference_own_keys",
+    groups: "stage_reference_key_groups",
+    groupKeys: "stage_reference_group_keys",
+  },
 } as const;
 
-/** A table of keys as rows. */
-export type KeyRowsTable = keyof typeof SOURCES;
+/** A record whose read keys are stored as groups and own rows. */
+export type KeySource = keyof typeof SOURCES;
 
-/** One row of such a table: the page reads the key. */
+/** One own row: the page reads the key outside its group. */
 export interface KeyRow {
   readonly pageId: string;
   readonly key: string;
 }
 
-/** The rows a write gains and loses. */
-export interface KeyRowsDiff {
-  readonly adds: readonly KeyRow[];
-  readonly drops: readonly KeyRow[];
+/** A set of keys stored once, by the hash of its keys. */
+export interface KeyGroup {
+  readonly hash: string;
+  /** Distinct and sorted. */
+  readonly keys: readonly string[];
+}
+
+/** A page's keys as the record holds them before a write: its array and the group it names. */
+export interface KeyState {
+  readonly keys: readonly string[];
+  readonly group: string | null;
+}
+
+/** What a write of pages' arrays changes in the rows. */
+export interface KeyRowsPlan {
+  /** For each page the write sets an array of (or drops it): the group it names now. */
+  readonly groupOf: ReadonlyMap<string, string | null>;
+  /** Groups to store: chosen by at least one page, not held by the target yet. */
+  readonly newGroups: readonly KeyGroup[];
+  readonly ownAdds: readonly KeyRow[];
+  readonly ownDrops: readonly KeyRow[];
+  /** Groups a page named before the write and names no more (they go when no page names them). */
+  readonly left: readonly string[];
 }
 
 /** Rows per statement: each array parameter stays small. */
 const KEY_ROWS_CHUNK = 5000;
 
+/** Pages per statement of a rebuild (`rebuildKeyRows`). */
+const REBUILD_PAGES = 500;
+
 /**
- * The arrays the rows of `table` derive from, of `pageIds` as they are now
- * (a page without one is left out). Read before a write replaces them.
+ * The shares of a write's pages a key must be read by to be a candidate
+ * for a group, coarsest first: the chrome of every page, then of one
+ * language or one section, then of a small language. Each yields the
+ * group candidates of {@link planKeyRows}; only those that save rows are
+ * stored.
  */
-export async function keyArraysOf(
+const GROUP_SHARES = [0.5, 0.2, 0.05] as const;
+
+/** The hash of a set of keys (distinct, sorted): a group's name. */
+export function keyGroupHash(keys: readonly string[]): string {
+  return createHash("sha256").update(JSON.stringify(keys)).digest("hex");
+}
+
+interface PlannedPage {
+  readonly id: string;
+  readonly keys: ReadonlySet<string>;
+  readonly ownBefore: ReadonlySet<string>;
+  readonly groupBefore: string | null;
+  /** Its keys are the ones the record holds: its row is rewritten only for a new group. */
+  readonly same: boolean;
+}
+
+/**
+ * The rows page `p` writes when it names `g` (null: none): the own rows it
+ * gains and loses, and its own row when only its group changes (a page
+ * whose keys changed rewrites that row anyway).
+ */
+function writesWith(p: PlannedPage, g: { hash: string; set: ReadonlySet<string> } | null): number {
+  let n = 0;
+  let keptOwn = 0;
+  for (const k of p.keys) {
+    if (g?.set.has(k)) continue;
+    if (p.ownBefore.has(k)) keptOwn += 1;
+    else n += 1;
+  }
+  n += p.ownBefore.size - keptOwn;
+  return n + (p.same && (g?.hash ?? null) !== p.groupBefore ? 1 : 0);
+}
+
+function sameKeys(a: readonly string[], b: ReadonlySet<string>): boolean {
+  const s = new Set(a);
+  if (s.size !== b.size) return false;
+  for (const k of s) if (!b.has(k)) return false;
+  return true;
+}
+
+function fits(g: { set: ReadonlySet<string> }, keys: ReadonlySet<string>): boolean {
+  for (const k of g.set) if (!keys.has(k)) return false;
+  return true;
+}
+
+/**
+ * Plan the rows of a write (pure). `now` holds each page the write sets
+ * the array of (null: the page holds none any more); `before`, the
+ * record's state of those pages as the rows hold it (a page absent from it
+ * has no own row and names no group: new, or after the rows were wiped);
+ * `groups`, the target's groups that may apply (at least every group
+ * `before` names).
+ *
+ * Each page names the group that makes it write the fewest rows, among the
+ * target's groups that are a subset of its keys and the candidates this
+ * write proposes: for each share of {@link GROUP_SHARES}, the keys of a
+ * page that at least that share of the write's pages read, where two or
+ * more pages have the same such keys. A candidate is stored only when the
+ * own rows it saves outnumber its own rows: the rows this write saves,
+ * times the chunks of `writePages` like it (the later chunks of a build find the
+ * group stored and name it too). A page keeps its group while no other
+ * saves a row.
+ *
+ * @param writePages the pages of the whole write this one is a chunk of (a
+ *   build's, a check's, a rebuild's); this write's own when absent.
+ * @throws when `before` names a group `groups` does not hold: the record
+ *   and its rows disagree, and a diff against them would be wrong.
+ */
+export function planKeyRows(
+  now: ReadonlyMap<string, readonly string[] | null>,
+  before: ReadonlyMap<string, KeyState>,
+  groups: ReadonlyMap<string, KeyGroup>,
+  writePages: number = now.size,
+): KeyRowsPlan {
+  const chunks = now.size === 0 ? 1 : Math.max(1, writePages / now.size);
+  const pool = new Map<
+    string,
+    { hash: string; set: ReadonlySet<string>; keys: readonly string[] }
+  >();
+  for (const g of groups.values())
+    pool.set(g.hash, { hash: g.hash, set: new Set(g.keys), keys: g.keys });
+  const pages: PlannedPage[] = [];
+  const gone: PlannedPage[] = [];
+  for (const [id, keys] of now) {
+    const was = before.get(id);
+    let ownBefore: ReadonlySet<string> = new Set();
+    if (was) {
+      const g = was.group === null ? null : pool.get(was.group);
+      if (was.group !== null && !g) {
+        throw new Error(
+          `the record of page ${id} names key group ${was.group}, which the target does not hold: its rows disagree with the record. Next step: stage_build.rebuild_read_keys writes them anew from the arrays`,
+        );
+      }
+      ownBefore = new Set(was.keys.filter((k) => !g?.set.has(k)));
+    }
+    const set = new Set(keys ?? []);
+    const p: PlannedPage = {
+      id,
+      keys: set,
+      ownBefore,
+      groupBefore: was?.group ?? null,
+      same: was !== undefined && sameKeys(was.keys, set),
+    };
+    (keys === null ? gone : pages).push(p);
+  }
+
+  type Choice = { hash: string | null; writes: number };
+  const choose = (
+    p: PlannedPage,
+    among: Iterable<{ hash: string; set: ReadonlySet<string> }>,
+  ): Choice => {
+    let best: Choice = { hash: null, writes: writesWith(p, null) };
+    let bestSize = 0;
+    for (const g of among) {
+      if (!fits(g, p.keys)) continue;
+      const w = writesWith(p, g);
+      // Fewer writes; then the group the page names already; then the larger.
+      const better =
+        w < best.writes ||
+        (w === best.writes &&
+          best.hash !== p.groupBefore &&
+          (g.hash === p.groupBefore || g.set.size > bestSize));
+      if (better) {
+        best = { hash: g.hash, writes: w };
+        bestSize = g.set.size;
+      }
+    }
+    return best;
+  };
+  const choice = new Map(pages.map((p) => [p.id, choose(p, pool.values())]));
+
+  // The candidates: per share, the pages' keys read by at least that share
+  // of the write, where two pages or more have the same.
+  const counts = new Map<string, number>();
+  for (const p of pages) for (const k of p.keys) counts.set(k, (counts.get(k) ?? 0) + 1);
+  const candidates = new Map<
+    string,
+    { hash: string; set: ReadonlySet<string>; keys: readonly string[] }
+  >();
+  if (pages.length >= 2) {
+    for (const share of GROUP_SHARES) {
+      const least = Math.max(2, Math.ceil(share * pages.length));
+      const bySignature = new Map<string, { keys: string[]; n: number }>();
+      for (const p of pages) {
+        const keys = [...p.keys].filter((k) => (counts.get(k) ?? 0) >= least).sort();
+        if (keys.length === 0) continue;
+        const sig = JSON.stringify(keys);
+        const at = bySignature.get(sig);
+        if (at) at.n += 1;
+        else bySignature.set(sig, { keys, n: 1 });
+      }
+      for (const { keys, n } of bySignature.values()) {
+        if (n < 2) continue;
+        const hash = keyGroupHash(keys);
+        if (!pool.has(hash) && !candidates.has(hash))
+          candidates.set(hash, { hash, set: new Set(keys), keys });
+      }
+    }
+  }
+  // Store a candidate while one saves more own rows than it costs; the
+  // best first, and the pages choose again with it.
+  const added = new Set<string>();
+  for (;;) {
+    let pick: { hash: string; set: ReadonlySet<string>; keys: readonly string[] } | null = null;
+    let pickGain = 0;
+    for (const c of candidates.values()) {
+      let saved = 0;
+      for (const p of pages) {
+        if (!fits(c, p.keys)) continue;
+        const was = choice.get(p.id) as Choice;
+        saved += Math.max(0, was.writes - writesWith(p, c));
+      }
+      // Its rows: one per key and the group's own, against what it saves
+      // in this write and in the write's other chunks like it.
+      const gain = saved * chunks - (c.keys.length + 1);
+      if (
+        gain > pickGain ||
+        (gain === pickGain && gain > 0 && pick !== null && c.hash < pick.hash)
+      ) {
+        pick = c;
+        pickGain = gain;
+      }
+    }
+    if (pick === null) break;
+    candidates.delete(pick.hash);
+    pool.set(pick.hash, pick);
+    added.add(pick.hash);
+    for (const p of pages) {
+      if (!fits(pick, p.keys)) continue;
+      const was = choice.get(p.id) as Choice;
+      const w = writesWith(p, pick);
+      if (w < was.writes) choice.set(p.id, { hash: pick.hash, writes: w });
+    }
+  }
+
+  const groupOf = new Map<string, string | null>();
+  const ownAdds: KeyRow[] = [];
+  const ownDrops: KeyRow[] = [];
+  const used = new Set<string>();
+  const left = new Set<string>();
+  for (const p of pages) {
+    const hash = choice.get(p.id)?.hash ?? null;
+    groupOf.set(p.id, hash);
+    if (hash !== null) used.add(hash);
+    const set = hash === null ? null : (pool.get(hash)?.set ?? null);
+    for (const k of p.keys)
+      if (!set?.has(k) && !p.ownBefore.has(k)) ownAdds.push({ pageId: p.id, key: k });
+    for (const k of p.ownBefore)
+      if (set?.has(k) || !p.keys.has(k)) ownDrops.push({ pageId: p.id, key: k });
+    if (p.groupBefore !== null && p.groupBefore !== hash) left.add(p.groupBefore);
+  }
+  for (const p of gone) {
+    groupOf.set(p.id, null);
+    for (const k of p.ownBefore) ownDrops.push({ pageId: p.id, key: k });
+    if (p.groupBefore !== null) left.add(p.groupBefore);
+  }
+  const newGroups = [...added]
+    .filter((h) => used.has(h))
+    .sort()
+    .map((h) => {
+      const g = pool.get(h) as { hash: string; keys: readonly string[] };
+      return { hash: g.hash, keys: g.keys };
+    });
+  for (const h of used) left.delete(h);
+  return { groupOf, newGroups, ownAdds, ownDrops, left: [...left].sort() };
+}
+
+/**
+ * The record's state of `pageIds` (their arrays and groups), as a write
+ * that replaces them reads it first. A page without an array is left out.
+ */
+export async function keyStatesOf(
   tx: TransactionRunner,
-  table: KeyRowsTable,
+  source: KeySource,
   targetId: string,
   pageIds: readonly string[],
-): Promise<Map<string, readonly string[]>> {
-  const out = new Map<string, readonly string[]>();
+): Promise<Map<string, KeyState>> {
+  const out = new Map<string, KeyState>();
   if (pageIds.length === 0) return out;
-  const { arrays, column } = SOURCES[table];
+  const { arrays, column } = SOURCES[source];
   const rows = (await tx.execute(sql`
-    SELECT page_id::text AS page_id, ${sql.raw(column)} AS keys FROM ${sql.raw(arrays)}
+    SELECT page_id::text AS page_id, ${sql.raw(column)} AS keys, key_group FROM ${sql.raw(arrays)}
     WHERE target_id = ${targetId}::uuid AND page_id = ANY(${uuidArray(pageIds)})
-  `)) as unknown as { page_id: string; keys: string[] }[];
-  for (const r of rows) out.set(r.page_id, r.keys);
+  `)) as unknown as { page_id: string; keys: string[]; key_group: string | null }[];
+  for (const r of rows) out.set(r.page_id, { keys: r.keys, group: r.key_group });
   return out;
 }
 
 /**
- * The rows that change when the arrays of pages go from `before` to
- * `after` (null or absent: the page holds no array any more).
+ * The target's groups a write may name: those `hashes` names (the pages'
+ * groups before it) and every group that holds one of `probe` (the keys
+ * its pages share). Each through its primary key.
  */
-export function keyRowsDiff(
-  before: ReadonlyMap<string, readonly string[]>,
-  after: ReadonlyMap<string, readonly string[] | null>,
-): KeyRowsDiff {
-  const adds: KeyRow[] = [];
-  const drops: KeyRow[] = [];
-  for (const [pageId, keys] of after) {
-    const was = new Set(before.get(pageId) ?? []);
-    const now = new Set(keys ?? []);
-    for (const key of now) if (!was.has(key)) adds.push({ pageId, key });
-    for (const key of was) if (!now.has(key)) drops.push({ pageId, key });
-  }
-  return { adds, drops };
+async function groupsFor(
+  tx: TransactionRunner,
+  source: KeySource,
+  targetId: string,
+  probe: readonly string[],
+  hashes: readonly string[],
+): Promise<Map<string, KeyGroup>> {
+  const out = new Map<string, KeyGroup>();
+  if (probe.length === 0 && hashes.length === 0) return out;
+  const { groups, groupKeys } = SOURCES[source];
+  const rows = (await executeWithCustomPlan(
+    tx,
+    sql`
+      SELECT g.hash, g.keys FROM ${sql.raw(groups)} g
+      WHERE g.target_id = ${targetId}::uuid AND g.hash IN (
+        SELECT ${sql.raw("k")}.hash FROM ${sql.raw(groupKeys)} k
+        WHERE k.target_id = ${targetId}::uuid AND k.key = ANY(${textArray(probe)})
+        UNION
+        SELECT unnest(${textArray(hashes)})
+      )
+    `,
+  )) as unknown as { hash: string; keys: string[] }[];
+  for (const r of rows) out.set(r.hash, { hash: r.hash, keys: r.keys });
+  return out;
 }
 
 /**
- * Write a difference to `table`: its lost rows deleted, its gained rows
- * inserted in the index's order (neighbouring inserts share its pages). An
- * insert of a row that exists already is skipped: the rows then held what
- * the arrays did not, and now hold both.
+ * The keys a write's groups are looked up by: those at least two of its
+ * pages read (the candidates' keys), or every key of a write of one page.
  */
-export async function applyKeyRows(
-  tx: TransactionRunner,
-  table: KeyRowsTable,
-  targetId: string,
-  diff: KeyRowsDiff,
-): Promise<void> {
-  const name = sql.raw(table);
-  for (let at = 0; at < diff.drops.length; at += KEY_ROWS_CHUNK) {
-    const slice = diff.drops.slice(at, at + KEY_ROWS_CHUNK);
-    await executeWithCustomPlan(
-      tx,
-      sql`
-        DELETE FROM ${name} k
-        USING unnest(${textArray(slice.map((r) => r.key))}, ${uuidArray(slice.map((r) => r.pageId))})
-          AS x(key, page_id)
-        WHERE k.target_id = ${targetId}::uuid AND k.key = x.key AND k.page_id = x.page_id
-      `,
-    );
+function probeKeys(now: ReadonlyMap<string, readonly string[] | null>): string[] {
+  const counts = new Map<string, number>();
+  let pages = 0;
+  for (const keys of now.values()) {
+    if (keys === null) continue;
+    pages += 1;
+    for (const k of new Set(keys)) counts.set(k, (counts.get(k) ?? 0) + 1);
   }
-  const adds = [...diff.adds].sort((a, b) =>
+  const least = pages < 2 ? 1 : 2;
+  return [...counts]
+    .filter(([, n]) => n >= least)
+    .map(([k]) => k)
+    .sort();
+}
+
+/**
+ * Read what a write needs and plan its rows ({@link planKeyRows}). Call it
+ * before the statement that writes the arrays, which sets each page's
+ * `key_group` to {@link KeyRowsPlan.groupOf}; then {@link applyKeyRows}.
+ *
+ * @param before the record's state of the pages ({@link keyStatesOf});
+ *   pass an empty map when the target holds no rows of them (a rebuild
+ *   after a wipe).
+ * @param writePages the pages of the whole write this is a chunk of
+ *   ({@link planKeyRows}).
+ */
+export async function prepareKeyRows(
+  tx: TransactionRunner,
+  source: KeySource,
+  targetId: string,
+  now: ReadonlyMap<string, readonly string[] | null>,
+  before: ReadonlyMap<string, KeyState>,
+  writePages: number = now.size,
+): Promise<KeyRowsPlan> {
+  const named = [
+    ...new Set([...before.values()].flatMap((s) => (s.group === null ? [] : [s.group]))),
+  ];
+  const groups = await groupsFor(tx, source, targetId, probeKeys(now), named);
+  return planKeyRows(now, before, groups, writePages);
+}
+
+/** Sort rows in the primary key's order: neighbouring writes share its pages. */
+function inKeyOrder(rows: readonly KeyRow[]): KeyRow[] {
+  return [...rows].sort((a, b) =>
     a.key < b.key ? -1 : a.key > b.key ? 1 : a.pageId < b.pageId ? -1 : a.pageId > b.pageId ? 1 : 0,
   );
-  for (let at = 0; at < adds.length; at += KEY_ROWS_CHUNK) {
-    const slice = adds.slice(at, at + KEY_ROWS_CHUNK);
+}
+
+/** Insert own rows, a chunk at a time, in the index's order. */
+async function insertOwn(
+  tx: TransactionRunner,
+  source: KeySource,
+  targetId: string,
+  rows: readonly KeyRow[],
+): Promise<void> {
+  const own = sql.raw(SOURCES[source].own);
+  const sorted = inKeyOrder(rows);
+  for (let at = 0; at < sorted.length; at += KEY_ROWS_CHUNK) {
+    const slice = sorted.slice(at, at + KEY_ROWS_CHUNK);
+    // A row that exists already is kept: the rows then held what the arrays
+    // did not, and now hold both (the readers can only gain a page).
     await executeWithCustomPlan(
       tx,
       sql`
-        INSERT INTO ${name} (target_id, key, page_id)
+        INSERT INTO ${own} (target_id, key, page_id)
         SELECT ${targetId}::uuid, x.key, x.page_id
         FROM unnest(${textArray(slice.map((r) => r.key))}, ${uuidArray(slice.map((r) => r.pageId))})
           AS x(key, page_id)
@@ -136,43 +469,337 @@ export async function applyKeyRows(
   }
 }
 
-/**
- * Whether the target holds any row of `table`. A build of every page that
- * starts without any (a target's first Stage) writes them once in bulk when
- * it ends ({@link rebuildKeyRows}): one sorted insert into an empty index
- * costs about half the buffers a row of the inserts chunk by chunk.
- */
-export async function hasKeyRows(
+/** Delete own rows, a chunk at a time. */
+async function deleteOwn(
   tx: TransactionRunner,
-  table: KeyRowsTable,
+  source: KeySource,
+  targetId: string,
+  rows: readonly KeyRow[],
+): Promise<void> {
+  const own = sql.raw(SOURCES[source].own);
+  for (let at = 0; at < rows.length; at += KEY_ROWS_CHUNK) {
+    const slice = rows.slice(at, at + KEY_ROWS_CHUNK);
+    await executeWithCustomPlan(
+      tx,
+      sql`
+        DELETE FROM ${own} o
+        USING unnest(${textArray(slice.map((r) => r.key))}, ${uuidArray(slice.map((r) => r.pageId))})
+          AS x(key, page_id)
+        WHERE o.target_id = ${targetId}::uuid AND o.key = x.key AND o.page_id = x.page_id
+      `,
+    );
+  }
+}
+
+/** Store groups: the set, and one row per key in the index's order. */
+async function insertGroups(
+  tx: TransactionRunner,
+  source: KeySource,
+  targetId: string,
+  groups: readonly KeyGroup[],
+): Promise<void> {
+  if (groups.length === 0) return;
+  const { groups: table, groupKeys } = SOURCES[source];
+  await tx.execute(sql`
+    INSERT INTO ${sql.raw(table)} (target_id, hash, keys)
+    SELECT ${targetId}::uuid, g.hash, g.keys
+    FROM jsonb_to_recordset((${JSON.stringify(groups)}::text)::jsonb) AS g(hash text, keys text[])
+    ON CONFLICT DO NOTHING
+  `);
+  const rows = groups
+    .flatMap((g) => g.keys.map((key) => ({ key, hash: g.hash })))
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : a.hash < b.hash ? -1 : 1));
+  for (let at = 0; at < rows.length; at += KEY_ROWS_CHUNK) {
+    const slice = rows.slice(at, at + KEY_ROWS_CHUNK);
+    await executeWithCustomPlan(
+      tx,
+      sql`
+        INSERT INTO ${sql.raw(groupKeys)} (target_id, key, hash)
+        SELECT ${targetId}::uuid, x.key, x.hash
+        FROM unnest(${textArray(slice.map((r) => r.key))}, ${textArray(slice.map((r) => r.hash))})
+          AS x(key, hash)
+        ON CONFLICT DO NOTHING
+      `,
+    );
+  }
+}
+
+/**
+ * Delete the groups of `hashes` that no page names any more, with their
+ * rows. Run after the statement that moved the pages' `key_group`.
+ */
+async function dropUnnamedGroups(
+  tx: TransactionRunner,
+  source: KeySource,
+  targetId: string,
+  hashes: readonly string[],
+): Promise<void> {
+  if (hashes.length === 0) return;
+  const { arrays, groups, groupKeys } = SOURCES[source];
+  // Whether a page still names it: one probe per group, by its hash as a
+  // value (a join's estimate from the column's few distinct values would
+  // read every page's row; a group many pages name is found at once).
+  const unnamed: string[] = [];
+  for (const hash of hashes) {
+    const [r] = (await executeWithCustomPlan(
+      tx,
+      sql`
+        SELECT EXISTS (
+          SELECT 1 FROM ${sql.raw(arrays)}
+          WHERE target_id = ${targetId}::uuid AND key_group = ${hash}
+        ) AS named
+      `,
+    )) as unknown as { named: boolean }[];
+    if (r?.named !== true) unnamed.push(hash);
+  }
+  if (unnamed.length === 0) return;
+  await executeWithCustomPlan(
+    tx,
+    sql`
+      WITH gone AS (
+        DELETE FROM ${sql.raw(groups)} g
+        WHERE g.target_id = ${targetId}::uuid AND g.hash = ANY(${textArray(unnamed)})
+        RETURNING g.hash, g.keys
+      )
+      DELETE FROM ${sql.raw(groupKeys)} k
+      USING gone CROSS JOIN LATERAL unnest(gone.keys) AS x(key)
+      WHERE k.target_id = ${targetId}::uuid AND k.key = x.key AND k.hash = gone.hash
+    `,
+  );
+}
+
+/**
+ * Write a plan's rows, after the statement that wrote the arrays and the
+ * pages' `key_group`: its new groups, its own rows lost and gained, and the
+ * groups no page names any more.
+ */
+export async function applyKeyRows(
+  tx: TransactionRunner,
+  source: KeySource,
+  targetId: string,
+  plan: KeyRowsPlan,
+): Promise<void> {
+  await insertGroups(tx, source, targetId, plan.newGroups);
+  await deleteOwn(tx, source, targetId, plan.ownDrops);
+  await insertOwn(tx, source, targetId, plan.ownAdds);
+  await dropUnnamedGroups(tx, source, targetId, plan.left);
+}
+
+/**
+ * The rows of pages whose arrays a statement deleted (its `RETURNING
+ * page_id, <keys> AS keys, key_group`): their own rows, and the groups no
+ * page names any more.
+ */
+export async function dropKeyRowsOf(
+  tx: TransactionRunner,
+  source: KeySource,
+  targetId: string,
+  gone: readonly {
+    readonly page_id: string;
+    readonly keys: readonly string[];
+    readonly key_group: string | null;
+  }[],
+): Promise<void> {
+  if (gone.length === 0) return;
+  const before = new Map(gone.map((r) => [r.page_id, { keys: r.keys, group: r.key_group }]));
+  const named = [...new Set(gone.flatMap((r) => (r.key_group === null ? [] : [r.key_group])))];
+  const groups = await groupsFor(tx, source, targetId, [], named);
+  const plan = planKeyRows(new Map(gone.map((r) => [r.page_id, null])), before, groups);
+  await deleteOwn(tx, source, targetId, plan.ownDrops);
+  await dropUnnamedGroups(tx, source, targetId, plan.left);
+}
+
+/**
+ * The pages whose keys hold any of `keys`: their own rows, and the pages
+ * whose group holds one. Two equality joins, leakproof under row security,
+ * so their indexes serve them: the read costs the readers, not the site.
+ */
+export async function readersOf(
+  tx: TransactionRunner,
+  source: KeySource,
+  targetId: string,
+  keys: readonly string[],
+): Promise<Set<string>> {
+  return new Set((await readerPairsOf(tx, source, targetId, keys)).map((r) => r.pageId));
+}
+
+/** {@link readersOf}, with the key each page reads. */
+export async function readerPairsOf(
+  tx: TransactionRunner,
+  source: KeySource,
+  targetId: string,
+  keys: readonly string[],
+): Promise<KeyRow[]> {
+  if (keys.length === 0) return [];
+  const { arrays, own, groupKeys } = SOURCES[source];
+  const out = new Map<string, KeyRow>();
+  const add = (key: string, pageId: string): void => {
+    out.set(`${key}\u0000${pageId}`, { key, pageId });
+  };
+  for (const r of (await executeWithCustomPlan(
+    tx,
+    sql`
+      SELECT key, page_id::text AS page_id FROM ${sql.raw(own)}
+      WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
+    `,
+  )) as unknown as { key: string; page_id: string }[])
+    add(r.key, r.page_id);
+  // The groups that hold the keys (a few rows), then the pages naming them,
+  // by the groups' hashes as values: a join would be estimated from the
+  // column's few distinct values and read every page's row, also for a
+  // group a handful of pages name.
+  const held = new Map<string, string[]>();
+  for (const r of (await executeWithCustomPlan(
+    tx,
+    sql`
+      SELECT hash, key FROM ${sql.raw(groupKeys)}
+      WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
+    `,
+  )) as unknown as { hash: string; key: string }[]) {
+    const list = held.get(r.hash) ?? [];
+    list.push(r.key);
+    held.set(r.hash, list);
+  }
+  if (held.size > 0)
+    for (const r of (await executeWithCustomPlan(
+      tx,
+      sql`
+        SELECT page_id::text AS page_id, key_group FROM ${sql.raw(arrays)}
+        WHERE target_id = ${targetId}::uuid AND key_group = ANY(${textArray([...held.keys()])})
+      `,
+    )) as unknown as { page_id: string; key_group: string }[])
+      for (const key of held.get(r.key_group) ?? []) add(key, r.page_id);
+  return [...out.values()];
+}
+
+/**
+ * Whether the target holds any keys of `source`: an array, an own row or a
+ * group. With none, nothing needs vouching for (no record yet).
+ */
+export async function holdsKeys(
+  tx: TransactionRunner,
+  source: KeySource,
   targetId: string,
 ): Promise<boolean> {
+  const { arrays, own, groups } = SOURCES[source];
   const rows = (await tx.execute(sql`
-    SELECT EXISTS (SELECT 1 FROM ${sql.raw(table)} WHERE target_id = ${targetId}::uuid) AS has
+    SELECT EXISTS (SELECT 1 FROM ${sql.raw(arrays)} WHERE target_id = ${targetId}::uuid)
+        OR EXISTS (SELECT 1 FROM ${sql.raw(own)} WHERE target_id = ${targetId}::uuid)
+        OR EXISTS (SELECT 1 FROM ${sql.raw(groups)} WHERE target_id = ${targetId}::uuid) AS has
   `)) as unknown as { has: boolean }[];
   return rows[0]?.has === true;
 }
 
 /**
- * Write the target's rows of `table` anew from their arrays: the
+ * Delete the target's rows of a table keyed `(target_id, key, <second>)` a
+ * range of its primary key at a time: each statement walks forward from the
+ * last row it deleted, so none reads what an earlier one deleted, and none
+ * deletes more than {@link KEY_ROWS_CHUNK} rows.
+ */
+async function wipeByKey(
+  tx: TransactionRunner,
+  table: string,
+  second: "page_id" | "hash",
+  targetId: string,
+): Promise<void> {
+  const t = sql.raw(table);
+  const col = sql.raw(second);
+  // A row of the primary key's order, as a row comparison its index serves.
+  const at = (r: { key: string; second: string }): SQL =>
+    second === "page_id"
+      ? sql`(${r.key}::text, ${r.second}::uuid)`
+      : sql`(${r.key}::text, ${r.second}::text)`;
+  let after: { key: string; second: string } | null = null;
+  for (;;) {
+    const past = after === null ? sql`` : sql`AND (key, ${col}) > ${at(after)}`;
+    const bound = (await tx.execute(sql`
+      SELECT key, ${col}::text AS second FROM ${t}
+      WHERE target_id = ${targetId}::uuid ${past}
+      ORDER BY key, ${col} OFFSET ${KEY_ROWS_CHUNK - 1} LIMIT 1
+    `)) as unknown as { key: string; second: string }[];
+    const upTo = bound[0] ?? null;
+    await tx.execute(sql`
+      DELETE FROM ${t}
+      WHERE target_id = ${targetId}::uuid ${past}
+        ${upTo === null ? sql`` : sql`AND (key, ${col}) <= ${at(upTo)}`}
+    `);
+    if (upTo === null) return;
+    after = upTo;
+  }
+}
+
+/**
+ * Delete the target's rows of `source` (own rows, groups), a range at a
+ * time. The pages' `key_group` is left as it was: the caller writes every
+ * page's anew in the same transaction, each planned as a write of a page
+ * with no rows (`before` empty), so none is read in between.
+ */
+export async function wipeKeyRows(
+  tx: TransactionRunner,
+  source: KeySource,
+  targetId: string,
+): Promise<void> {
+  const { own, groups, groupKeys } = SOURCES[source];
+  await wipeByKey(tx, own, "page_id", targetId);
+  await wipeByKey(tx, groupKeys, "hash", targetId);
+  // A few rows: one per group.
+  await tx.execute(sql`DELETE FROM ${sql.raw(groups)} WHERE target_id = ${targetId}::uuid`);
+}
+
+/**
+ * Write the target's rows of `source` anew from its arrays: the
  * rebuild-from-source (CLAUDE.md §2), run when a writer since did not keep
- * them.
+ * them (a release before them, after a rollback). The rows go first, a
+ * range at a time; then the arrays are read a chunk of pages at a time, in
+ * page order, and each chunk's groups and own rows are planned as a write
+ * of new pages and written with the pages' `key_group`.
  */
 export async function rebuildKeyRows(
   tx: TransactionRunner,
-  table: KeyRowsTable,
+  source: KeySource,
   targetId: string,
 ): Promise<void> {
-  const { arrays, column } = SOURCES[table];
-  await tx.execute(sql`DELETE FROM ${sql.raw(table)} WHERE target_id = ${targetId}::uuid`);
-  // Into the target's emptied range: distinct, in the index's order, and
-  // without the conflict check an insert into existing rows needs (5.6
-  // buffers a row without it, 9.1 with it, at 362 pages).
+  const { arrays, column } = SOURCES[source];
+  await wipeKeyRows(tx, source, targetId);
+  const [count] = (await tx.execute(sql`
+    SELECT count(*)::int AS n FROM ${sql.raw(arrays)} WHERE target_id = ${targetId}::uuid
+  `)) as unknown as { n: number }[];
+  let after = "00000000-0000-0000-0000-000000000000";
+  for (;;) {
+    const rows = (await tx.execute(sql`
+      SELECT page_id::text AS page_id, ${sql.raw(column)} AS keys FROM ${sql.raw(arrays)}
+      WHERE target_id = ${targetId}::uuid AND page_id > ${after}::uuid
+      ORDER BY page_id LIMIT ${REBUILD_PAGES}
+    `)) as unknown as { page_id: string; keys: string[] }[];
+    if (rows.length === 0) return;
+    const plan = await prepareKeyRows(
+      tx,
+      source,
+      targetId,
+      new Map(rows.map((r) => [r.page_id, r.keys])),
+      new Map(),
+      count?.n ?? rows.length,
+    );
+    await setKeyGroups(tx, source, targetId, plan.groupOf);
+    await applyKeyRows(tx, source, targetId, plan);
+    if (rows.length < REBUILD_PAGES) return;
+    after = rows[rows.length - 1]?.page_id as string;
+  }
+}
+
+/** Set the pages' `key_group` (a rebuild's; a write sets it with the arrays). */
+async function setKeyGroups(
+  tx: TransactionRunner,
+  source: KeySource,
+  targetId: string,
+  groupOf: ReadonlyMap<string, string | null>,
+): Promise<void> {
+  const rows = [...groupOf].map(([page_id, key_group]) => ({ page_id, key_group }));
+  if (rows.length === 0) return;
   await tx.execute(sql`
-    INSERT INTO ${sql.raw(table)} (target_id, key, page_id)
-    SELECT DISTINCT a.target_id, k.key, a.page_id
-    FROM ${sql.raw(arrays)} a CROSS JOIN LATERAL unnest(a.${sql.raw(column)}) AS k(key)
-    WHERE a.target_id = ${targetId}::uuid
-    ORDER BY 2, 3
+    UPDATE ${sql.raw(SOURCES[source].arrays)} a SET key_group = x.key_group
+    FROM jsonb_to_recordset((${JSON.stringify(rows)}::text)::jsonb) AS x(page_id uuid, key_group text)
+    WHERE a.target_id = ${targetId}::uuid AND a.page_id = x.page_id
+      AND a.key_group IS DISTINCT FROM x.key_group
   `);
 }

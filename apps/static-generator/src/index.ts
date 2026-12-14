@@ -22,12 +22,16 @@ export {
 export type { PageEntries } from "./build-record/entries.js";
 export {
   applyKeyRows,
-  hasKeyRows,
-  type KeyRowsDiff,
-  type KeyRowsTable,
-  keyArraysOf,
-  keyRowsDiff,
+  dropKeyRowsOf,
+  holdsKeys,
+  type KeySource,
+  type KeyState,
+  keyStatesOf,
+  prepareKeyRows,
+  readerPairsOf,
+  readersOf,
   rebuildKeyRows,
+  wipeKeyRows,
 } from "./build-record/key-rows.js";
 export type { PlanReason, StagePlan } from "./build-record/plan.js";
 export {

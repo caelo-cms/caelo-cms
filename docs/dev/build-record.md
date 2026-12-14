@@ -14,12 +14,14 @@ Per staging target (migration 1130):
 | `stage_build_state` | the run whose files the record describes (`base_run_id`), the site key and its parts, what plugins' per-page render points read, the build facts (`keyFacts`: placement counts and withheld-module verdicts by read key; `siteFiles`: the hash of each sitemap part) |
 | `stage_page_records` | per page: its face digest and link digest, its stored set face, whether it is built, its files with their hashes, the page sets it showed (`page_sets`), whether it showed the run's time (`clock`), and its entries for the site files (`entries`). A row the Stage wrote as it was is not rewritten |
 | `stage_page_deps` | per built page: the read keys its build read, rewritten only when they changed — a Stage rebuilds many pages whose keys stay the same |
-| `stage_page_dep_keys` | migration 1192 (#1964): the same keys one per row, `(target_id, key, page_id)`, the planner's readers of the changed keys (see "Readers of changed keys") |
+| `stage_page_dep_key_groups`, `stage_page_dep_group_keys`, `stage_page_dep_own_keys` | migration 1197 (#2001): the same keys as rows, the planner's readers of the changed keys: the sets of keys many pages share, stored once (`key_groups`, one row per key in `group_keys`), named by each page's `stage_page_deps.key_group`, and each page's keys outside its set (`own_keys`) (see "Readers of changed keys") |
+| `stage_page_dep_keys` | migration 1192 (#1964): one row per key and page; written by v0.12.33 only, dropped by a later contract migration |
 | `stage_page_records_pending` | unused since #1883 (the record is written per chunk); dropped by a later contract migration |
 | `stage_build_progress` | migration 1150 (#1883): the build that has not ended yet — its runs (oldest first), its site key, whether its first run built every page |
 | `stage_build_runs`, `stage_build_face_changes` | migration 1150 (#1883): per run of that build, the changed-key mark and the key facts it planned with, and the faces it saw change as it began (see "Continuing") |
 | `stage_reference_pages`, `stage_reference_state` | migration 1152 (#1926): per page, its link issues and what its references read; per target, which Stage brought them up to date (see "The reference check") |
-| `stage_reference_keys` | migration 1192 (#1964): what each page's references read, one key per row: the reference check's readers |
+| `stage_reference_key_groups`, `stage_reference_group_keys`, `stage_reference_own_keys` | migration 1197 (#2001): what each page's references read, as groups and own rows the same way: the reference check's readers |
+| `stage_reference_keys` | migration 1192 (#1964): one row per key and page; written by v0.12.33 only, dropped by a later contract migration |
 | `stage_run_plugin_reads` | migration 1150 (#1883): per run, what its plugins' per-page calls read so far, for the Stage that continues it |
 | `stage_changed_keys` | the read keys the journal reports changed since the record's build, numbered; a Stage plans from them and clears what it read |
 | `stage_run_pages` | per run, each page's change (added, changed, moved, same, removed) for the Publish live review |
@@ -267,68 +269,101 @@ the run's time, and new pages; built pages no longer shipped are removed.
 Faces are compared for every page on every Stage (cheap digests), which
 catches what the journal does not report as a change of the page itself.
 
-### Readers of changed keys (#1964)
+### Readers of changed keys (#1964, #2001)
 
-The pages whose record holds a changed key are an indexed equality join:
-`stage_page_dep_keys WHERE target_id = $1 AND key = ANY($keys)`, served by
-its primary key `(target_id, key, page_id)`, so the read costs what the
-changed keys' readers are, not the site. The arrays they were asked of
+The pages whose record holds a changed key are found through rows an
+equality on `(target_id, key)` reads, served by a btree: the read costs what
+the changed keys' readers are, not the site. The arrays they were asked of
 before (`deps && $keys`) could not use an index: `&&` is not leakproof, and
 under the row security every table has forced, Postgres evaluates a
 non-leakproof condition only after the policy, row by row (the GIN index
 on the array was never used; about 11,000 buffers at 3,620 pages, 150,000
 at 50,000, per Stage and per draft link check). Text equality is leakproof.
-The reference check keeps its keys the same way (`stage_reference_keys`).
+The reference check keeps its keys the same way.
+
+**Groups and own keys** (`key-rows.ts`, migration 1197). #1964 stored one
+row per key and page. A page that shows a mega menu, a footer and an
+article reads about 270 keys, about 230 of them the same on every page, so
+the first Stage of 50,000 pages wrote 13.6 million rows per table, in one
+statement, and hit the statement timeout (#2001). Now a page's keys are an
+exact union of two parts:
+
+- its **group**: a set of keys stored once per target (`*_key_groups`, by
+  the hash of its keys, and one row per key in `*_group_keys`), named by
+  the page's row of the arrays (`key_group`);
+- its **own keys**: the rest, one row per key (`*_own_keys`).
+
+The readers of a key are the pages with an own row of it, and the pages
+naming a group that holds it: two equality joins, each leakproof and
+indexed (`readersOf`; `stage_page_deps_key_group_idx` for the second). A
+group is only ever a subset of the keys of each page that names it, and the
+own keys are a page's keys outside its group, so the readers are exactly
+the pages whose array holds the key, however the groups were chosen. Their
+choice (`planKeyRows`) decides only how many rows are written:
+
+- each write (a chunk of pages) proposes groups from the keys its pages
+  share: for a half, a fifth and a twentieth of the write's pages, the keys
+  that many pages read, where two or more pages have the same such keys
+  (the chrome of every page, of one language, of one section);
+- a proposed group is stored only when the own rows it saves outnumber its
+  own rows, counting the write's other chunks (a build's later chunks find
+  the group stored and name it);
+- each page names the stored or proposed group that makes it write the
+  fewest rows, among those that are a subset of its keys; it keeps its
+  group while no other saves a row.
+
+So a Stage that changes no key writes no row, a page whose own keys change
+writes only those, a key the whole site gains (a menu entry) is one new
+group and a changed `key_group` per page, not a row per page, and a group
+no page names any more goes with the write that left it. At 3,620 pages of
+the stage-time fixture, a first Stage writes about 300,000 rows for both
+records, not 1.93 million.
 
 The rows are derived from the arrays, which stay each page's own list (the
 per-page reads: the sample's strata, the later-changes check, the oracle).
-A write of a chunk's arrays reads the arrays it replaces first and writes
-the difference to the rows (`key-rows.ts`): the keys a page gained are
-inserted, the keys it lost deleted, a page whose keys stayed writes no row.
-The difference is computed in the generator, and the rows go to Postgres
-as parameter arrays under a custom plan: an anti-join of the unnested
-arrays inside one statement was planned from default row estimates as a
-nested loop, quadratic in a chunk's keys (a layout change that gave every
-page new keys took minutes at 3,620 pages).
+A write of a chunk's arrays reads the arrays and groups it replaces first,
+plans the rows, writes each page's `key_group` with its array, then the
+groups it stores, the own keys lost and gained, and drops the groups no
+page names. Every write is a chunk of pages (a page batch of the build, a
+slice of the reference check), every own-row statement at most 5,000 rows:
+a build of every page writes them chunk by chunk, never in bulk at its end.
 
 Each writer says whether it kept the rows in step with the arrays: the
-Stage that ended last (`stage_build_state.build_facts.keyRows`), each run
-of a build that has not ended (`stage_build_runs.key_rows`), the check
-that wrote the reference records (`stage_reference_state.key_rows_at`, the
-same instant as its `updated_at`; a writer that predates the rows moves
-only `updated_at`). Migration 1192 sets no mark and writes no row, so
+Stage that ended last (`stage_build_state.build_facts.keyGroups`), each run
+of a build that has not ended (`stage_build_runs.key_groups`), the check
+that wrote the reference records (`stage_reference_state.key_groups_at`,
+the same instant as its `updated_at`; a writer that predates the rows moves
+only `updated_at`). Migration 1197 sets no mark and writes no row, so
 nothing vouches for rows a writer of another release may still change.
-Rows nobody kept are written anew only when a reader needs them:
+Rows nobody kept are written anew before anything reads or diffs them:
 
-- a Stage that keeps pages rebuilds them from the arrays (`rebuildDepKeyRows`)
-  the first time its plan reads the readers of changed keys, or before it
-  writes when its plan read none;
-- a build of every page reads no reader: it writes no row chunk by chunk
-  (its run says so, `stage_build_runs.key_rows` false) and the Stage that
-  ends it writes them all once, in bulk and in the index's order, from the
-  arrays (one distinct insert without a conflict check: 5.2 to 5.6 buffers
-  a row, where the chunk by chunk inserts cost 10 to 11, measured at 362
-  and 3,620 pages). A target's first Stage, and the first Stage after an
-  update (its site key carries the release), take this path. A Stage that
-  continues such a run rebuilds them first;
+- a Stage rebuilds them from the arrays (`rebuildDepKeyRows`) when it plans,
+  a range of rows deleted at a time, then a chunk of pages planned and
+  written at a time, and marks the rows kept for the Stage that ended and
+  the runs it continues; the first Stage after the update to 1197 takes
+  this path once (a target with no record at all has nothing to rebuild);
 - a reference check of the reached pages rebuilds them first
-  (`rebuildReferenceKeyRows`); a check of every page writes them in bulk
-  when it ends; a branch's check does not plan from such records.
+  (`rebuildReferenceKeyRows`); a check of every page deletes them and writes
+  every page's anew with its records; a branch's check does not plan from
+  such records.
 
 `stage_build.rebuild_read_keys` rebuilds both. That is what makes a
-rollback safe: v0.12.29 to v0.12.32 write only the arrays and none of the
-marks, and the next Stage after the update back writes the rows anew from
-them. A
-release that keeps the rows rewrites nothing.
+rollback safe both ways. v0.12.33 writes only the arrays and its own rows
+(1192), and this release never sets v0.12.33's marks (`build_facts.keyRows`,
+`stage_build_runs.key_rows`, `stage_reference_state.key_rows_at`), so after
+a rollback v0.12.33 writes its rows anew from the arrays, and after the
+update back this release does the same with its own.
 
 The key tables have no foreign key to `deploy_targets`: one would check
-every row written (a target's first Stage writes about 87 a page, and the
-check was about half of their cost). A deleted deploy target takes its
-rows with it through a statement trigger on `deploy_targets`
-(`caelo_stage_key_rows_target_delete`, migration 1192), in the deleting
-statement and under its caller's row security.
-Maintained == rebuilt: the oracle compares the rows with the arrays after
-every Stage (`keyRowsDrift`), the reference test with a rebuild.
+every row written. A deleted deploy target takes its rows with it through
+a statement trigger on `deploy_targets`
+(`caelo_stage_key_rows_target_delete`, migrations 1192 and 1197), in the
+deleting statement and under its caller's row security.
+Maintained == rebuilt, by what the readers see (own rows and group rows
+expanded, no own row its group also holds, no group without a page, no
+group whose rows differ from its set): the oracle compares the rows with
+the arrays after every Stage (`keyRowsDrift`), the reference test with a
+rebuild, `key-rows.integration.test.ts` after each kind of write.
 
 ## Precise only where proven
 

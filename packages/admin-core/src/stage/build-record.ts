@@ -60,14 +60,14 @@ import {
   STAGE_CLASSES,
 } from "@caelo-cms/shared";
 import {
-  applyKeyRows,
+  dropKeyRowsOf,
   loadRunPluginReads,
   mergeReads,
   rebuildKeyRows,
   runsKeptKeyRows,
   stageConsumerName,
 } from "@caelo-cms/static-generator";
-import { sql } from "drizzle-orm";
+import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { referenceRecordsMark } from "../links/reference-records.js";
 import { jsonbParam } from "../sql-helpers.js";
@@ -292,20 +292,35 @@ export async function clearPlannedKeys(
   `);
 }
 
+/** Pages per statement when a build's arrays are dropped with their key rows. */
+const DROP_DEPS_PAGES = 500;
+
 /**
- * #1964 — the keys as rows of the record rows a statement deleted (its
- * `RETURNING page_id, deps`): every key of each array, dropped.
+ * #1964, #2001 — drop the arrays of the target's pages that `which` names
+ * (a condition on `stage_page_records r`), with their key rows: a chunk of
+ * pages at a time, so no statement deletes or returns the arrays of a
+ * whole site (a discarded build of every page holds every page).
  */
-async function dropDepKeyRowsOf(
-  tx: TransactionRunner,
-  target: string,
-  gone: unknown,
-): Promise<void> {
-  const rows = gone as { page_id: string; deps: string[] }[];
-  await applyKeyRows(tx, "stage_page_dep_keys", target, {
-    adds: [],
-    drops: rows.flatMap((r) => r.deps.map((key) => ({ pageId: r.page_id, key }))),
-  });
+async function dropDepsOf(tx: TransactionRunner, target: string, which: SQL): Promise<void> {
+  let after = "00000000-0000-0000-0000-000000000000";
+  for (;;) {
+    const ids = (
+      (await tx.execute(sql`
+        SELECT r.page_id::text AS page_id FROM stage_page_records r
+        WHERE r.target_id = ${target}::uuid AND ${which} AND r.page_id > ${after}::uuid
+        ORDER BY r.page_id LIMIT ${DROP_DEPS_PAGES}
+      `)) as unknown as { page_id: string }[]
+    ).map((r) => r.page_id);
+    if (ids.length === 0) return;
+    const gone = (await tx.execute(sql`
+      DELETE FROM stage_page_deps d
+      WHERE d.target_id = ${target}::uuid AND d.page_id = ANY(${uuidArray(ids)})
+      RETURNING d.page_id::text AS page_id, d.deps AS keys, d.key_group
+    `)) as unknown as { page_id: string; keys: string[]; key_group: string | null }[];
+    await dropKeyRowsOf(tx, "deps", target, gone);
+    if (ids.length < DROP_DEPS_PAGES) return;
+    after = ids[ids.length - 1] as string;
+  }
 }
 
 /** `stage_build.drain_changes` — drain one staging target's Stage consumer. */
@@ -327,12 +342,15 @@ export const drainStageChangesOp = defineOperation({
 });
 
 /**
- * `stage_build.rebuild_read_keys` — #1964: a staging target's read keys as
- * rows written anew from the arrays they are derived from (the build
- * record's `stage_page_deps`, the reference check's `stage_reference_pages`):
- * the rebuild-from-source of `stage_page_dep_keys` and `stage_reference_keys`
- * (CLAUDE.md §2). A Stage rebuilds them itself when another Caelo wrote the
- * record; maintained == rebuilt is tested (incremental and reference oracles).
+ * `stage_build.rebuild_read_keys` — #1964, #2001: a staging target's key
+ * rows (each page's group and own keys, static-generator `key-rows.ts`)
+ * written anew from the arrays they are derived from (the build record's
+ * `stage_page_deps`, the reference check's `stage_reference_pages`), a chunk
+ * of pages at a time: the rebuild-from-source (CLAUDE.md §2). A Stage
+ * rebuilds them itself when another Caelo wrote the record; maintained ==
+ * rebuilt is tested (incremental and reference oracles). The marks are
+ * left alone: what a rebuild writes is what the arrays say, whoever kept
+ * them before.
  */
 export const rebuildReadKeyRowsOp = defineOperation({
   name: "stage_build.rebuild_read_keys",
@@ -344,8 +362,8 @@ export const rebuildReadKeyRowsOp = defineOperation({
   input: z.object({ targetId: z.string().uuid() }).strict(),
   output: z.object({}),
   handler: async (_ctx, input, tx) => {
-    await rebuildKeyRows(tx, "stage_page_dep_keys", input.targetId);
-    await rebuildKeyRows(tx, "stage_reference_keys", input.targetId);
+    await rebuildKeyRows(tx, "deps", input.targetId);
+    await rebuildKeyRows(tx, "references", input.targetId);
     return ok({});
   },
 });
@@ -418,32 +436,22 @@ export async function applyBuildRecord(
   await tx.execute(sql`
     DELETE FROM stage_run_plugin_reads WHERE run_id = ANY(${uuidArray(summary.progress.runIds)})
   `);
-  // #1964 — whether every run of the build kept the keys as rows chunk by
-  // chunk; a build of every page that began without any wrote none (its
-  // first Stage), and they are written in bulk below.
+  // #2001 — every run of the build kept the key rows chunk by chunk (the
+  // plan of a run rebuilt them first when an earlier writer did not); a
+  // run of another release in the lineage would not have.
   const keyRowsKept = await runsKeptKeyRows(tx, summary.progress.runIds);
   // #1883 — the generator wrote the rows and the run's page changes chunk
   // by chunk. A build of every page leaves no other page's row: only the
   // rows of its runs (the stopped ones it continued, and itself) stay.
   if (summary.progress.fullBuild) {
     const runs = uuidArray(summary.progress.runIds);
-    // #1964 — with their keys as rows, which follow the arrays.
-    await dropDepKeyRowsOf(
-      tx,
-      target,
-      await tx.execute(sql`
-        DELETE FROM stage_page_deps d USING stage_page_records r
-        WHERE r.target_id = ${target}::uuid AND d.target_id = r.target_id AND d.page_id = r.page_id
-          AND NOT (r.run_id = ANY(${runs}))
-        RETURNING d.page_id::text AS page_id, d.deps
-      `),
-    );
+    // #1964, #2001 — with their key rows, which follow the arrays.
+    await dropDepsOf(tx, target, sql`NOT (r.run_id = ANY(${runs}))`);
     await tx.execute(sql`
       DELETE FROM stage_page_records r
       WHERE r.target_id = ${target}::uuid AND NOT (r.run_id = ANY(${runs}))
     `);
   }
-  if (!keyRowsKept) await rebuildKeyRows(tx, "stage_page_dep_keys", target);
   await foldLineagePageChanges(tx, summary.progress.runIds);
   // Second review of #1883 — the rows the stopped runs wrote are this
   // build's: the next Stage keeps their pages from the build staging serves
@@ -469,8 +477,10 @@ export async function applyBuildRecord(
             ${jsonbParam({
               keyFacts: summary.keyFacts,
               siteFiles: summary.siteFiles,
-              // #1964 — this build kept the keys as rows (record-io `depKeyRowsInStep`).
-              keyRows: true,
+              // #2001 — this build kept the key rows (record-io
+              // `depKeyRowsInStep`). The rows of 1192 it did not keep:
+              // no `keyRows`, so v0.12.33 rebuilds them after a rollback.
+              keyGroups: keyRowsKept,
             })}, clock_timestamp())
     ON CONFLICT (target_id) DO UPDATE SET
       base_run_id = EXCLUDED.base_run_id, site_key = EXCLUDED.site_key,
@@ -636,17 +646,8 @@ export const discardStageRunRecordOp = defineOperation({
     `)) as unknown as { target_id: string }[];
     const target = run[0]?.target_id;
     if (target !== undefined) {
-      // #1964 — with their keys as rows, which follow the arrays.
-      await dropDepKeyRowsOf(
-        tx,
-        target,
-        await tx.execute(sql`
-          DELETE FROM stage_page_deps d USING stage_page_records r
-          WHERE r.target_id = ${target}::uuid AND r.run_id = ${input.runId}::uuid
-            AND d.target_id = r.target_id AND d.page_id = r.page_id
-          RETURNING d.page_id::text AS page_id, d.deps
-        `),
-      );
+      // #1964, #2001 — with their key rows, which follow the arrays.
+      await dropDepsOf(tx, target, sql`r.run_id = ${input.runId}::uuid`);
       await tx.execute(sql`
         DELETE FROM stage_page_records
         WHERE target_id = ${target}::uuid AND run_id = ${input.runId}::uuid

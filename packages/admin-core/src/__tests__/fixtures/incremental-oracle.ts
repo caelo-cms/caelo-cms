@@ -533,9 +533,9 @@ export class OracleSite {
       ORACLE_TARGET_ID,
     );
     same(record, oracle);
-    // #1964 — the keys as rows the readers come from equal the arrays they
-    // derive from, for the build record and the reference check alike
-    // (maintained == rebuilt).
+    // #1964, #2001 — the key rows the readers come from hold exactly the
+    // arrays they derive from, for the build record and the reference check
+    // alike (maintained == rebuilt).
     expect(await this.keyRowsDrift()).toEqual({ deps: [0, 0], references: [0, 0] });
     // Review of #1927 — the record's facts too: the site key, the facts by
     // read key, the sitemap parts' hashes; what plugins read covers the
@@ -625,7 +625,9 @@ export class OracleSite {
     await this.sql(async (tx) => {
       for (const table of [
         "stage_page_deps",
-        "stage_page_dep_keys",
+        "stage_page_dep_own_keys",
+        "stage_page_dep_group_keys",
+        "stage_page_dep_key_groups",
         "stage_page_records",
         "stage_build_runs",
         "stage_build_progress",
@@ -635,28 +637,58 @@ export class OracleSite {
   }
 
   /**
-   * #1964 — how far the staging target's keys as rows are from the arrays
-   * they derive from: per table, [keys an array holds that no row does,
-   * rows no array holds].
+   * #1964, #2001 — how far the staging target's key rows are from the
+   * arrays they derive from: per record, [keys an array holds that the rows
+   * do not, rows that hold what no array does]. The rows of a page are its
+   * own rows and the rows of the group it names; an own row its group also
+   * holds, a group row of a group no page names and a group whose rows
+   * differ from its set count as rows no array holds (maintained == rebuilt
+   * by what the readers see, whichever groups were chosen).
    */
   async keyRowsDrift(): Promise<{ deps: [number, number]; references: [number, number] }> {
-    const drift = async (arrays: string, column: string, rows: string): Promise<[number, number]> => {
+    const drift = async (
+      arrays: string,
+      column: string,
+      prefix: string,
+    ): Promise<[number, number]> => {
+      const own = `${prefix}_own_keys`;
+      const groupKeys = `${prefix}_group_keys`;
+      const groups = `${prefix}_key_groups`;
       const [r] = (await this.sql((tx) =>
         tx.unsafe(
           `WITH expected AS (SELECT a.page_id, k.key FROM ${arrays} a
                                CROSS JOIN LATERAL unnest(a.${column}) AS k(key)
                               WHERE a.target_id = $1::uuid),
-                maintained AS (SELECT page_id, key::text AS key FROM ${rows} WHERE target_id = $1::uuid)
+                own AS (SELECT page_id, key::text AS key FROM ${own} WHERE target_id = $1::uuid),
+                grouped AS (SELECT a.page_id, g.key::text AS key FROM ${arrays} a
+                              JOIN ${groupKeys} g ON g.target_id = a.target_id AND g.hash = a.key_group
+                             WHERE a.target_id = $1::uuid),
+                maintained AS (SELECT * FROM own UNION SELECT * FROM grouped),
+                sets AS (SELECT g.hash, k.key FROM ${groups} g
+                           CROSS JOIN LATERAL unnest(g.keys) AS k(key) WHERE g.target_id = $1::uuid),
+                rows AS (SELECT hash::text AS hash, key::text AS key FROM ${groupKeys}
+                          WHERE target_id = $1::uuid)
            SELECT (SELECT count(*)::int FROM (SELECT * FROM expected EXCEPT SELECT * FROM maintained) m) AS missing,
-                  (SELECT count(*)::int FROM (SELECT * FROM maintained EXCEPT SELECT * FROM expected) m) AS extra`,
+                  (SELECT count(*)::int FROM (SELECT * FROM maintained EXCEPT SELECT * FROM expected) m)
+                  + (SELECT count(*)::int FROM (SELECT * FROM own INTERSECT SELECT * FROM grouped) m)
+                  + (SELECT count(*)::int FROM ${groups} g WHERE g.target_id = $1::uuid
+                       AND NOT EXISTS (SELECT 1 FROM ${arrays} a
+                                        WHERE a.target_id = g.target_id AND a.key_group = g.hash))
+                  + (SELECT count(*)::int FROM ${arrays} a WHERE a.target_id = $1::uuid
+                       AND a.key_group IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM ${groups} g
+                                        WHERE g.target_id = a.target_id AND g.hash = a.key_group))
+                  + (SELECT count(*)::int FROM ((SELECT * FROM sets EXCEPT SELECT * FROM rows)
+                                                UNION ALL (SELECT * FROM rows EXCEPT SELECT * FROM sets)) m)
+                  AS extra`,
           [this.stagingTargetId],
         ),
       )) as { missing: number; extra: number }[];
       return [r?.missing ?? -1, r?.extra ?? -1];
     };
     return {
-      deps: await drift("stage_page_deps", "deps", "stage_page_dep_keys"),
-      references: await drift("stage_reference_pages", "keys", "stage_reference_keys"),
+      deps: await drift("stage_page_deps", "deps", "stage_page_dep"),
+      references: await drift("stage_reference_pages", "keys", "stage_reference"),
     };
   }
 

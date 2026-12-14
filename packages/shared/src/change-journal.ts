@@ -335,6 +335,18 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "derived build record of a Stage (#1964): each built page's read keys as rows, derived from stage_page_deps in the same statement; rebuilt from it by stage_build.rebuild_read_keys",
   stage_reference_keys:
     "derived state of the Stage's reference check (#1964): each page's reference read keys as rows, derived from stage_reference_pages in the same statement; rebuilt from it by stage_build.rebuild_read_keys",
+  stage_page_dep_key_groups:
+    "derived build record of a Stage (#2001): the sets of read keys many built pages share, stored once, derived from stage_page_deps in the same transaction; rebuilt from it by stage_build.rebuild_read_keys",
+  stage_page_dep_group_keys:
+    "derived build record of a Stage (#2001): each shared set's read keys as rows, derived from stage_page_dep_key_groups in the same transaction; rebuilt from stage_page_deps by stage_build.rebuild_read_keys",
+  stage_page_dep_own_keys:
+    "derived build record of a Stage (#2001): each built page's read keys outside its shared set as rows, derived from stage_page_deps in the same transaction; rebuilt from it by stage_build.rebuild_read_keys",
+  stage_reference_key_groups:
+    "derived state of the Stage's reference check (#2001): the sets of reference read keys many pages share, stored once, derived from stage_reference_pages in the same transaction; rebuilt from it by stage_build.rebuild_read_keys",
+  stage_reference_group_keys:
+    "derived state of the Stage's reference check (#2001): each shared set's reference read keys as rows, derived from stage_reference_key_groups in the same transaction; rebuilt from stage_reference_pages by stage_build.rebuild_read_keys",
+  stage_reference_own_keys:
+    "derived state of the Stage's reference check (#2001): each page's reference read keys outside its shared set as rows, derived from stage_reference_pages in the same transaction; rebuilt from it by stage_build.rebuild_read_keys",
   stage_reference_state:
     "derived state of the Stage's reference check (#1926): which Stage brought the per-page records up to date",
   stage_run_plugin_reads:
