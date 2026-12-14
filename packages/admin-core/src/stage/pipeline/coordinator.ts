@@ -63,13 +63,17 @@ import {
   readSiteInputs,
   type ShardSummary,
   SiteAssembly,
+  type SiteContext,
   type SiteInputs,
   type StagePlan,
+  samplePagesOf,
   setFaceOf,
   sha256Hex,
   shardSummarySchema,
   siteContextOf,
+  stableJson,
   storeVerdictsAfterBuild,
+  stratifiedSample,
 } from "@caelo-cms/static-generator";
 import { newestStagedBuild } from "../../deploy/release-runs.js";
 import type { RecordedReferenceCheck } from "../../ops/content/link-integrity.js";
@@ -212,6 +216,32 @@ export class PipelineRunError extends Error {
   }
 }
 
+/** One sampled page that did not build as its record says (`build-record/sample.ts`). */
+export interface PipelineSampleMismatch {
+  readonly pageId: string;
+  /** Its public path. */
+  readonly path: string;
+  readonly differs: readonly ("files" | "entries")[];
+  /** What the page read when it was built again: whether a later change explains it. */
+  readonly reads: { readonly deps: readonly string[]; readonly pageSets: boolean };
+}
+
+/**
+ * The sample check failed: kept pages built again came out differently from
+ * the record. The run stops before it keeps a file, and the admin builds
+ * every page in the same Stage (`deploy.trigger`).
+ */
+export class PipelineSampleError extends PipelineRunError {
+  constructor(readonly mismatches: readonly PipelineSampleMismatch[]) {
+    super(
+      `the sample check built ${mismatches.length} kept page(s) differently from the build record (${mismatches
+        .slice(0, 5)
+        .map((m) => `${m.path}: ${m.differs.join(" and ")}`)
+        .join("; ")}): the planner missed what reaches them`,
+    );
+  }
+}
+
 /** How long a shard waits for a chunk input before it fails the chunk. */
 const INPUT_WAIT_MS = 10 * 60_000;
 
@@ -318,6 +348,11 @@ interface PlannedRecord {
   /** The run the kept pages' files come from; null: none kept. */
   readonly baseRunId: string | null;
   readonly baseSiteFiles: Readonly<Record<string, string>>;
+  /**
+   * #1881 — the kept pages this Stage builds again to check them against
+   * the record: a few at random and one of every template and page type.
+   */
+  readonly sample: ReadonlySet<string>;
 }
 
 /**
@@ -329,6 +364,7 @@ async function planRun(
   deps: PipelineDeps,
   args: PipelineArgs & { readonly record: NonNullable<PipelineArgs["record"]> },
   inputs: SiteInputs,
+  ctx: SiteContext,
 ): Promise<PlannedRecord> {
   const { runId } = args;
   const { targetId } = args.record;
@@ -359,7 +395,6 @@ async function planRun(
     }
   }
 
-  const ctx = siteContextOf(inputs);
   const faces = facesOf(inputs);
   const siteKey = pipelineSiteKey(inputs, ctx);
   const now = planNowOf(inputs, faces, siteKey);
@@ -424,14 +459,32 @@ async function planRun(
       if (!(e instanceof RecordUnreadable)) throw e;
       plan = await planWith(`the pipeline's record cannot be planned from: ${e.message}`);
     }
+    // #1881 — the sample check: a few pages the plan keeps are built again
+    // and must come out as the record says.
+    const reached = plan.kind === "incremental" ? plan.render : null;
+    const sample = new Set(
+      reached === null
+        ? []
+        : stratifiedSample(
+            inputs.host.pageRows
+              .filter((p) => !reached.has(p.page_id))
+              .map((p) => ({
+                id: p.page_id,
+                template: p.template_id,
+                pageType: ctx.listData.pages.get(p.page_id)?.pageTypeSlug ?? "",
+              })),
+            [],
+            samplePagesOf(process.env),
+          ),
+    );
     // SEO fill-once (CLAUDE.md §2), by reach (#1882): a Stage refuses a page
     // it builds without a meta description.
     const missing = await pagesMissingMetaDescription(
       tx,
-      plan.kind === "incremental" ? [...plan.render] : null,
+      reached === null ? null : [...reached, ...sample],
     );
     if (missing.count > 0) throw new MissingMetaDescriptionRefusal(missing);
-    const renders = plan.kind === "incremental" ? plan.render.size : inputs.host.pageRows.length;
+    const renders = reached === null ? inputs.host.pageRows.length : reached.size + sample.size;
     return {
       session: {
         targetId,
@@ -448,6 +501,7 @@ async function planRun(
       throughSeq: changes.throughSeq,
       baseRunId: plan.kind === "incremental" && base !== null ? base.runId : null,
       baseSiteFiles: plan.kind === "incremental" && base !== null ? base.siteFiles : {},
+      sample,
     };
   });
 }
@@ -467,7 +521,12 @@ function ingestPageOf(
     built: true,
     clock: page.reads.clock,
     pageSets: page.reads.pageSets as IngestPage["pageSets"],
-    outputHash: files[0]?.hash ?? null,
+    // The page's own file (its entries' `outputPath`): what the quality
+    // audit keeps a page's facts by.
+    outputHash:
+      hashes.get((page.entries as { outputPath?: string }).outputPath ?? "") ??
+      files[0]?.hash ??
+      null,
     filesDigest: digestOf(JSON.stringify(files)),
     pathsDigest: digestOf(JSON.stringify(files.map((f) => f.path).sort())),
     keys,
@@ -508,18 +567,27 @@ export async function runPipelineBuild(
     timer.lap("read-site");
 
     // 2. The plan: the pages the changes reach, in chunks by page id.
+    const ctx = siteContextOf(inputs);
     const planned =
       args.record === undefined
         ? null
-        : await planRun(deps, { ...args, record: args.record }, inputs);
+        : await planRun(deps, { ...args, record: args.record }, inputs, ctx);
     const session = planned?.session ?? null;
     const plan = planned?.plan ?? null;
     const built: readonly PageRow[] = inputs.host.pageRows;
-    const renders =
+    const sample: ReadonlySet<string> = planned?.sample ?? new Set();
+    const sampled = built.filter((p) => sample.has(p.page_id));
+    const reached =
       plan?.kind === "incremental" ? built.filter((p) => plan.render.has(p.page_id)) : built;
+    const renders = [...sampled, ...reached];
     const kept =
-      plan?.kind === "incremental" ? built.filter((p) => !plan.render.has(p.page_id)) : [];
-    const chunks = chunksOf(renders, chunkPagesOf(process.env));
+      plan?.kind === "incremental"
+        ? built.filter((p) => !plan.render.has(p.page_id) && !sample.has(p.page_id))
+        : [];
+    // The sampled pages' chunks come first: a record that does not hold
+    // stops the run before the pages the changes reach are rendered.
+    const sampleChunks = chunksOf(sampled, chunkPagesOf(process.env));
+    const chunks = [...sampleChunks, ...chunksOf(reached, chunkPagesOf(process.env))];
     const asked = await deps.backend.launcher.shardsFor(renders.length);
     const backend = asked === 0 && deps.local ? deps.local : deps.backend;
     const shards =
@@ -536,7 +604,6 @@ export async function runPipelineBuild(
     runStore = store;
     timer.lap("plan");
 
-    const ctx = siteContextOf(inputs);
     const assembly = new SiteAssembly({
       runId,
       root: args.root,
@@ -558,9 +625,12 @@ export async function runPipelineBuild(
     args.onProgress?.({ pagesDone: 0, pagesTotal });
 
     // The pages this Stage keeps: their entries from the kept pack indexes.
-    if (kept.length > 0 && session !== null && planned?.baseRunId != null) {
+    // A sampled page's are what building it again must come out as.
+    const sampleRecorded = new Map<string, { row: RecordedRow; entries: unknown }>();
+    const sampleMismatches: PipelineSampleMismatch[] = [];
+    if (kept.length + sampled.length > 0 && session !== null && planned?.baseRunId != null) {
       const byPack = new Map<string, { run: string; chunk: number; ids: string[] }>();
-      for (const p of kept) {
+      for (const p of [...kept, ...sampled]) {
         const row = session.recorded.get(p.page_id);
         if (row === undefined || !row.built || row.chunk === null) {
           throw new PipelineRunError(
@@ -588,13 +658,20 @@ export async function runPipelineBuild(
               `the kept index of build ${pack.run}, chunk ${pack.chunk}, does not hold page ${id}, which the record says it does (a Caelo bug)`,
             );
           }
+          if (sample.has(id)) {
+            sampleRecorded.set(id, {
+              row: session.recorded.get(id) as RecordedRow,
+              entries: page.entries,
+            });
+            continue;
+          }
           assembly.add({
             pageId: id,
             entries: page.entries as unknown as PageEntries,
             keptFrom: planned.baseRunId,
           });
+          pagesDone += 1;
         }
-        pagesDone += pack.ids.length;
         args.onProgress?.({ pagesDone, pagesTotal });
       }
     }
@@ -666,6 +743,7 @@ export async function runPipelineBuild(
       watch.listen(run.onChunk?.bind(run));
       let written = 0;
       let takenIn = 0;
+      let sampleTaken = 0;
       const window = readAheadOf(shards);
 
       const writeInput = async (index: number): Promise<void> => {
@@ -768,6 +846,30 @@ export async function runPipelineBuild(
             if (!face) throw new PipelineRunError(`page ${page.pageId} has no face (a Caelo bug)`);
             return ingestPageOf(page, face, hashes);
           });
+          // #1881 — a sampled page must come out as its record says: the
+          // same files, byte for byte, and the same entries for the site files.
+          for (const [at, page] of packIndex.pages.entries()) {
+            const recorded = sampleRecorded.get(page.pageId);
+            if (recorded === undefined) continue;
+            const row = rows[at] as IngestPage;
+            const differs: ("files" | "entries")[] = [];
+            if (row.filesDigest !== recorded.row.filesDigest) differs.push("files");
+            if (stableJson(recorded.entries) !== stableJson(page.entries)) differs.push("entries");
+            if (differs.length > 0) {
+              sampleMismatches.push({
+                pageId: page.pageId,
+                path: ctx.targets.page(page.pageId)?.path ?? "",
+                differs,
+                reads: { deps: page.reads.keys, pageSets: page.reads.pageSets !== null },
+              });
+            }
+          }
+          // The Stage stops once every sampled page is compared, before a
+          // single file is kept.
+          if (index < sampleChunks.length) sampleTaken += 1;
+          if (sampleTaken === sampleChunks.length && sampleMismatches.length > 0) {
+            throw new PipelineSampleError(sampleMismatches);
+          }
           // The chunk's statement group. The generation stays unseen until
           // the Stage commits, so its files need not be at their
           // destination yet.
@@ -1010,8 +1112,8 @@ export async function runPipelineBuild(
                   ? { kind: "full", cause: plan.cause }
                   : {
                       kind: "incremental",
-                      rendered: renders.length,
-                      sampled: 0,
+                      rendered: reached.length,
+                      sampled: sampled.length,
                       kept: kept.length,
                       removed: plan.remove.size,
                       reasons: plan.reasons,

@@ -41,10 +41,12 @@ import {
 } from "../../deploy/generator-subprocess.js";
 import { ProgressThrottle } from "../../deploy/progress-throttle.js";
 import type { BuildUpload } from "../../deploy/static-publisher.js";
+import type { RecordedReads } from "../later-changes.js";
 import {
   type PipelineBackend,
   type PipelineRecordSummary,
   PipelineRunError,
+  PipelineSampleError,
   runPipelineBuild,
 } from "./coordinator.js";
 import { childProcessLauncher } from "./launcher.js";
@@ -131,6 +133,8 @@ export type StagePipelineOutcome = GeneratorOutcome & {
   readonly pipelineRecord?: PipelineRecordSummary;
   /** The warnings of its link check. */
   readonly linkWarnings?: readonly string[];
+  /** With `sampleMismatch`: what each of those pages read when it was built again. */
+  readonly sampleReads?: readonly RecordedReads[];
 };
 
 /** Build one Stage on the pipeline, as `runGenerator` builds one in its subprocess. */
@@ -207,6 +211,19 @@ export async function runStagePipeline(
     await progress.flush();
     if (e instanceof MissingMetaDescriptionRefusal) {
       return { ok: false, message: e.message, stderr: "", refusal: true, missingSeo: e.missing };
+    }
+    if (e instanceof PipelineSampleError) {
+      return {
+        ok: false,
+        message: e.message,
+        stderr: "",
+        sampleMismatch: e.mismatches.map((m) => ({
+          pageId: m.pageId,
+          path: m.path,
+          differs: [...m.differs],
+        })),
+        sampleReads: e.mismatches.map((m) => ({ pageId: m.pageId, ...m.reads })),
+      };
     }
     if (e instanceof BuildRefusal || (e instanceof PipelineRunError && e.refusal)) {
       return { ok: false, message: e.message, stderr: "", refusal: true };

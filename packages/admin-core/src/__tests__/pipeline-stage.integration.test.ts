@@ -195,7 +195,10 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
   it("a Stage without a change renders no page", async () => {
     const staged = await mutateAndCompare(async () => {});
     expect(rendered(staged.plan)).toBe(0);
-    expect(staged.plan.kind === "incremental" && staged.plan.kept).toBe(PAGES);
+    // Some of the pages it keeps are built again by the sample check.
+    const plan = staged.plan.kind === "incremental" ? staged.plan : null;
+    expect((plan?.kept ?? 0) + (plan?.sampled ?? 0)).toBe(PAGES);
+    expect(plan?.sampled).toBeGreaterThan(0);
   }, 240_000);
 
   it("one page's content reaches that page only", async () => {
@@ -352,4 +355,41 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     await expectOracleEquals(staged);
     expect(await supersededRows()).toBe(0);
   }, 240_000);
+
+  it("a planted mismatch: the sample check files a bug and the same Stage builds every page", async () => {
+    // The record claims a kept page built to other bytes: the planner's
+    // word for it is wrong, as when it misses a read.
+    await site.sql(
+      (tx) => tx`UPDATE stage_pipeline_pages SET files_digest = 'planted'
+                 WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${site.ids.team}::uuid
+                   AND gen_to IS NULL`,
+    );
+    const bugs = async (): Promise<number> =>
+      (
+        (await site.sql(
+          (tx) =>
+            tx`SELECT count(*)::int AS n FROM ai_bug_reports WHERE title LIKE '%sample check%'`,
+        )) as { n: number }[]
+      )[0]?.n ?? 0;
+    const before = await bugs();
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "1000";
+    try {
+      const staged = await site.stage();
+      expect(staged.plan).toMatchObject({ kind: "full" });
+      expect(staged.plan.kind === "full" && staged.plan.cause).toContain(
+        "the sample check built 1 kept page(s) differently",
+      );
+      await expectOracleEquals(staged);
+      expect(await bugs()).toBe(before + 1);
+      // The record is right again: the next Stage builds every kept page
+      // again and finds each as recorded.
+      const next = await site.stage();
+      expect(next.plan).toMatchObject({ kind: "incremental", rendered: 0, kept: 0 });
+      expect(next.plan.kind === "incremental" && next.plan.sampled).toBe(PAGES);
+      await expectOracleEquals(next);
+      expect(await supersededRows()).toBe(0);
+    } finally {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    }
+  }, 300_000);
 });

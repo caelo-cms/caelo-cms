@@ -221,9 +221,10 @@ export async function collectSuperseded(
 /**
  * Begin generation `gen + 1` for run `runId`: the state row is locked for
  * the transaction and names the run. A run that began before and did not
- * commit is named in `leftover`: the caller discards what it wrote
- * ({@link discardRun}) before it writes; `uncollected` names the committed
- * run whose superseded rows were not all collected.
+ * commit (this one included, when it builds a second time) is named in
+ * `leftover`: the caller discards what it wrote ({@link discardRun}) before
+ * it writes; `uncollected` names the committed run whose superseded rows
+ * were not all collected.
  */
 export async function openGeneration(
   tx: TransactionRunner,
@@ -252,7 +253,9 @@ export async function openGeneration(
         `)) as unknown as unknown[]);
   return {
     state,
-    leftover: before?.building && before.building !== runId ? before.building : null,
+    // The same run opening again (the Stage builds every page after its
+    // sample check failed) left rows of its first attempt, like any other.
+    leftover: before?.building ?? null,
     uncollected: pending.length > 0 ? committed : null,
   };
 }
