@@ -804,10 +804,11 @@ export async function rebuildKeyRows(
   `)) as unknown as { n: number }[];
   let after = "00000000-0000-0000-0000-000000000000";
   for (;;) {
+    // Ordered by the column, not the text the select gives it (#1995).
     const rows = (await tx.execute(sql`
-      SELECT page_id::text AS page_id, ${sql.raw(column)} AS keys FROM ${sql.raw(arrays)}
-      WHERE target_id = ${targetId}::uuid AND page_id > ${after}::uuid
-      ORDER BY page_id LIMIT ${REBUILD_PAGES}
+      SELECT a.page_id::text AS page_id, a.${sql.raw(column)} AS keys FROM ${sql.raw(arrays)} a
+      WHERE a.target_id = ${targetId}::uuid AND a.page_id > ${after}::uuid
+      ORDER BY a.page_id LIMIT ${REBUILD_PAGES}
     `)) as unknown as { page_id: string; keys: string[] }[];
     if (rows.length === 0) return;
     const plan = await prepareKeyRows(
