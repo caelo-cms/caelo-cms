@@ -653,6 +653,20 @@ export async function dropKeyRowsOf(
   ]);
 }
 
+/**
+ * The own rows of `keys`, through the hash index on the key. A fence
+ * (`OFFSET 0`) keeps the target's condition outside: with it inside,
+ * Postgres 17 costs the page-keyed primary key as if `key = ANY` could skip
+ * to each key (a few pages) and reads every own row of the target instead
+ * (3,000 buffers for one row at 3,620 pages, where the hash index reads 3).
+ */
+function ownByKey(own: string, keys: readonly string[]): SQL {
+  return sql`
+    SELECT target_id, key, page_id FROM ${sql.raw(own)}
+    WHERE key = ANY(${textArray(keys)}) OFFSET 0
+  `;
+}
+
 /** The groups of `source` that hold any of `keys`: each with the keys of them it holds. */
 async function groupsHolding(
   tx: TransactionRunner,
@@ -661,13 +675,10 @@ async function groupsHolding(
   keys: readonly string[],
 ): Promise<Map<string, string[]>> {
   const held = new Map<string, string[]>();
-  for (const r of (await executeWithCustomPlan(
-    tx,
-    sql`
-      SELECT hash, key FROM ${sql.raw(SOURCES[source].groupKeys)}
-      WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
-    `,
-  )) as unknown as { hash: string; key: string }[]) {
+  for (const r of (await tx.execute(sql`
+    SELECT hash, key FROM ${sql.raw(SOURCES[source].groupKeys)}
+    WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
+  `)) as unknown as { hash: string; key: string }[]) {
     const list = held.get(r.hash) ?? [];
     list.push(r.key);
     held.set(r.hash, list);
@@ -711,16 +722,20 @@ export async function readersOf(
 ): Promise<Set<string>> {
   const out = new Set<string>();
   if (keys.length === 0) return out;
-  for (const r of (await executeWithCustomPlan(
-    tx,
-    sql`
-      SELECT DISTINCT page_id::text AS page_id FROM ${sql.raw(SOURCES[source].own)}
-      WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
-    `,
-  )) as unknown as { page_id: string }[])
-    out.add(r.page_id);
-  const held = await groupsHolding(tx, source, targetId, keys);
-  for (const r of await pagesNaming(tx, source, targetId, [...held.keys()])) out.add(r.page_id);
+  const { own, groupKeys } = SOURCES[source];
+  // The own rows' pages and the groups that hold a key, in one statement.
+  const hashes = new Set<string>();
+  for (const r of (await tx.execute(sql`
+    SELECT DISTINCT o.page_id::text AS ref, false AS grouped FROM (${ownByKey(own, keys)}) o
+    WHERE o.target_id = ${targetId}::uuid
+    UNION ALL
+    SELECT DISTINCT hash, true FROM ${sql.raw(groupKeys)}
+    WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
+  `)) as unknown as { ref: string; grouped: boolean }[]) {
+    if (r.grouped) hashes.add(r.ref);
+    else out.add(r.ref);
+  }
+  for (const r of await pagesNaming(tx, source, targetId, [...hashes])) out.add(r.page_id);
   return out;
 }
 
@@ -740,13 +755,10 @@ export async function readerPairsOf(
   const add = (key: string, pageId: string): void => {
     out.set(`${key}\u0000${pageId}`, { key, pageId });
   };
-  for (const r of (await executeWithCustomPlan(
-    tx,
-    sql`
-      SELECT key, page_id::text AS page_id FROM ${sql.raw(own)}
-      WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
-    `,
-  )) as unknown as { key: string; page_id: string }[])
+  for (const r of (await tx.execute(sql`
+    SELECT o.key, o.page_id::text AS page_id FROM (${ownByKey(own, keys)}) o
+    WHERE o.target_id = ${targetId}::uuid
+  `)) as unknown as { key: string; page_id: string }[])
     add(r.key, r.page_id);
   const held = await groupsHolding(tx, source, targetId, keys);
   for (const r of await pagesNaming(tx, source, targetId, [...held.keys()]))
@@ -902,9 +914,26 @@ export async function rebuildKeyRows(
     );
     await setKeyGroups(tx, source, targetId, plan.groupOf);
     await applyKeyRows(tx, source, targetId, plan);
-    if (rows.length < REBUILD_PAGES) return;
+    if (rows.length < REBUILD_PAGES) break;
     after = rows[rows.length - 1]?.page_id as string;
   }
+  await analyzeKeyRows(tx, source);
+}
+
+/**
+ * Statistics for the rows a rebuild just wrote (a first build's or check's
+ * whole site), as after any bulk load. Without them the planner takes a
+ * key's readers for 5 % of the rows and reads every own row of the target
+ * through the page-keyed primary key, where the hash index on the key reads
+ * a few (the flow budget's one-page Stage until autovacuum would analyze
+ * the tables; it runs with autovacuum off). A sample of 30,000 rows per
+ * table, and of the arrays' table only the column the readers' join reads.
+ */
+async function analyzeKeyRows(tx: TransactionRunner, source: KeySource): Promise<void> {
+  const { arrays, own, groups, groupKeys } = SOURCES[source];
+  await tx.execute(
+    sql`ANALYZE ${sql.raw(own)}, ${sql.raw(groupKeys)}, ${sql.raw(groups)}, ${sql.raw(arrays)} (key_group)`,
+  );
 }
 
 /** Set the pages' `key_group` (a rebuild's; a write sets it with the arrays). */
