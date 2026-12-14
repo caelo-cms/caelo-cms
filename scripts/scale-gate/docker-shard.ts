@@ -78,7 +78,7 @@ async function main(): Promise<number> {
       Cmd: [
         "bun",
         "run",
-        `${workspace}/apps/static-generator/src/pipeline/shard-cli.ts`,
+        `${workspace}/packages/admin-core/src/stage/pipeline/shard-cli.ts`,
         "--manifest",
         manifest,
         "--shard",

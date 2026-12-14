@@ -127,10 +127,19 @@ export const pipelineKeys = {
   packIndex: (runId: string, chunk: number): string =>
     `runs/${runId}/out/chunks/${chunk}.index.json`,
   result: (runId: string, chunk: number): string => `runs/${runId}/out/chunks/${chunk}.result.json`,
+  /** What consumer `<owner>:<check>` attached to a chunk, in the consumer's own format. */
+  attachment: (runId: string, chunk: number, consumer: string): string =>
+    `runs/${runId}/out/chunks/${chunk}.att.${consumer.replace(":", ".")}`,
   summary: (runId: string, shard: number): string => `runs/${runId}/out/shards/${shard}.json`,
   /** The kept pack indexes of one run. */
   keptPrefix: (runId: string): string => `packs/${runId}`,
   keptIndex: (runId: string, chunk: number): string => `packs/${runId}/${chunk}.json`,
+  /**
+   * What the host part of consumer `<owner>:<check>` keeps of a chunk
+   * (`ConsumerHost.keep`): it lives while a page row names the chunk.
+   */
+  consumerKept: (runId: string, chunk: number, consumer: string): string =>
+    `packs/${runId}/${chunk}.${consumer.replace(":", ".")}`,
   /** What page sets read of every page as the run's Stage saw it (the next plan's "before"). */
   faces: (runId: string): string => `faces/${runId}.json`,
 } as const;
@@ -155,12 +164,12 @@ export function keyClass(key: string): "run-in" | "run-out" | "kept" {
   )
     return "run-in";
   if (
-    /^runs\/[0-9a-f-]{36}\/out\/(chunks\/\d+\.(pack|index\.json|result\.json)|shards\/\d+\.json)$/.test(
+    /^runs\/[0-9a-f-]{36}\/out\/(chunks\/\d+\.(pack|index\.json|result\.json|att\.[a-z0-9-]+\.[a-z0-9-]+)|shards\/\d+\.json)$/.test(
       key,
     )
   )
     return "run-out";
-  if (/^packs\/[0-9a-f-]{36}\/\d+\.json$/.test(key)) return "kept";
+  if (/^packs\/[0-9a-f-]{36}\/\d+\.(json|[a-z0-9-]+\.[a-z0-9-]+)$/.test(key)) return "kept";
   if (/^faces\/[0-9a-f-]{36}\.json$/.test(key)) return "kept";
   throw new Error(`pipeline store: "${key}" is no key of the Stage pipeline`);
 }

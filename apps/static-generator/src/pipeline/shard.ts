@@ -17,7 +17,7 @@ import { useVerdictStore } from "@caelo-cms/shared";
 import { BuildRefusal } from "../build-refusal.js";
 import { BuildVerdicts } from "../check-verdicts.js";
 import { decodeBundle, sha256Hex } from "./bundle.js";
-import { CORE_CONSUMERS, renderedPageOf, runConsumers } from "./consumers.js";
+import { consumerVersions, renderedPageOf, runConsumers, stageConsumers } from "./consumers.js";
 import {
   type ChunkInput,
   type ChunkRef,
@@ -121,6 +121,17 @@ export async function runShard(args: {
       `this shard was started as one of ${args.expectedShards}, the manifest plans ${manifest.shards}`,
     );
   }
+  // The consumers behind every batch are this process's: the coordinator
+  // planned and recorded with the ones the manifest names.
+  const consumers = stageConsumers();
+  if (manifest.consumers !== undefined) {
+    const mine = consumerVersions(consumers);
+    if (mine.join(",") !== manifest.consumers.join(",")) {
+      throw new ShardSetupError(
+        `this shard checks its batches with ${mine.join(", ")}, and the run was planned with ${manifest.consumers.join(", ")}: the shard was started from another entry point or release than the admin`,
+      );
+    }
+  }
   if (!Number.isInteger(args.shard) || args.shard < 0 || args.shard >= manifest.shards) {
     throw new ShardSetupError(
       `shard ${args.shard} is not one of the run's ${manifest.shards} shards (0 to ${manifest.shards - 1})`,
@@ -164,13 +175,24 @@ export async function runShard(args: {
         const rendered = await renderer.render(input);
         const checked = await runConsumers(
           rendered.pages.map(renderedPageOf),
-          { targets: ctx.targets, env: "staging" },
-          CORE_CONSUMERS,
+          { targets: ctx.targets, env: "staging", site: ctx.site, module: rendered.moduleOf },
+          consumers,
         );
         const pack = buildPack({ runId: manifest.runId, chunk: chunk.index }, rendered, checked);
         const index = Buffer.from(JSON.stringify(pack.index), "utf8");
         await writeObject(chunk.pack, pack.files);
         await writeObject(chunk.packIndex, index);
+        const attachments: { consumer: string; bytes: number; sha256: string }[] = [];
+        for (const [consumer, bytes] of checked.attachments) {
+          const to = chunk.attachments?.[consumer];
+          if (to === undefined) {
+            throw new Error(
+              `consumer ${consumer} answered an attachment and the manifest names no place for it`,
+            );
+          }
+          await writeObject(to, bytes);
+          attachments.push({ consumer, bytes: bytes.length, sha256: sha256Hex(bytes) });
+        }
         result = {
           ...base,
           ok: true,
@@ -179,6 +201,7 @@ export async function runShard(args: {
             pack.index.pages.reduce((n, p) => n + p.files.length, 0) + pack.index.shared.length,
           pack: { bytes: pack.files.length, sha256: sha256Hex(pack.files) },
           packIndex: { bytes: index.length, sha256: sha256Hex(index) },
+          ...(attachments.length > 0 ? { attachments } : {}),
           phases: [...rendered.phases],
         };
       } catch (e) {

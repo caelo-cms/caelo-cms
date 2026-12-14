@@ -19,10 +19,12 @@
 
 import type { ObservedLinkResolution } from "@caelo-cms/shared";
 import type { PageEntries } from "../build-record/entries.js";
+import type { ModuleDefinition } from "../module-definitions.js";
 import type { RenderFailure } from "../nested-modules-pass.js";
 import type { Finding } from "./formats.js";
-import type { RenderedChunkPage } from "./render-chunk.js";
+import { fileHash, type RenderedChunkPage } from "./render-chunk.js";
 import type { LinkTargets } from "./site-context.js";
+import type { SiteSegment } from "./site-inputs.js";
 
 /** One rendered page as a consumer sees it. */
 export interface RenderedPage {
@@ -32,8 +34,14 @@ export interface RenderedPage {
   /** Its files as they are written: page 1 first. */
   readonly files: readonly {
     readonly relPath: string;
+    /** The file's text; its bytes on staging are this text in UTF-8. */
     readonly html: string;
     readonly followUp: boolean;
+    /**
+     * The hash the record keeps of the file's bytes (`fileHash`): the
+     * first file's is the page's `output_hash`. Computed when first read.
+     */
+    readonly hash: string;
   }[];
   readonly entries: PageEntries;
   /** What the render extracted while it rendered. */
@@ -47,25 +55,53 @@ export interface RenderedPage {
   };
 }
 
-/** What a consumer may read beside its batch. */
+/**
+ * What a consumer may read beside its batch: the run's bundle, never the
+ * database and never another batch.
+ */
 export interface ConsumerContext {
   readonly targets: LinkTargets;
   readonly env: "staging";
+  /** The bundle's site segment: settings, target, theme, templates, layouts, modules, lists. */
+  readonly site: SiteSegment;
+  /**
+   * A module's definition as the batch rendered with it: the bundle's, or
+   * the chunk's own where the module moved since the bundle was read;
+   * undefined when the module is gone.
+   */
+  readonly module: (id: string) => ModuleDefinition | undefined;
 }
 
 /** What a consumer answers for one batch. */
 export interface ConsumerOutput {
   readonly findings: readonly Finding[];
-  /** Kept per page in the pack index under `consumers[name]`. */
+  /**
+   * A small JSON value per page, carried in the pack index under
+   * `consumers[name]` and handed to the consumer's host part with the
+   * page. For a few hundred bytes a page; anything larger is an attachment.
+   */
   readonly perPage?: ReadonlyMap<string, unknown>;
+  /**
+   * One object for the whole batch, in a format of the consumer's own. The
+   * shard writes it beside the pack, the coordinator checks its digest and
+   * hands the bytes to the consumer's host part without reading them. Only
+   * a consumer that declares {@link BatchConsumer.attaches} may answer one.
+   */
+  readonly attachment?: Uint8Array;
 }
 
 /** One check of the rendered batches. */
 export interface BatchConsumer {
-  /** `core:<check>`; later `<plugin slug>:<point>`. */
+  /** `<owner>:<check>`, lower case with dashes: `core:references`, `quality:facts`. */
   readonly name: string;
-  /** Moves when its findings for the same input would: part of the site key. */
+  /**
+   * Moves when its answer for the same input would. Part of the site key:
+   * a Stage after it moved renders every page, so every page has an answer
+   * of this version.
+   */
   readonly version: string;
+  /** It may answer an attachment: every chunk gets a place for one. */
+  readonly attaches?: boolean;
   consume(
     batch: readonly RenderedPage[],
     ctx: ConsumerContext,
@@ -78,7 +114,18 @@ export function renderedPageOf(p: RenderedChunkPage): RenderedPage {
     pageId: p.pageId,
     path: p.path,
     title: p.title,
-    files: p.files.map((f) => ({ relPath: f.relPath, html: f.content, followUp: f.followUp })),
+    files: p.files.map((f) => {
+      let hash: string | null = null;
+      return {
+        relPath: f.relPath,
+        html: f.content,
+        followUp: f.followUp,
+        get hash(): string {
+          hash ??= fileHash(Buffer.from(f.content, "utf8"));
+          return hash;
+        },
+      };
+    }),
     entries: p.entries,
     extracted: { links: p.links, failures: p.failures, keys: p.reads.keys },
   };
@@ -241,25 +288,79 @@ export const CORE_CONSUMERS: readonly BatchConsumer[] = [
   outputConsumer,
 ];
 
-/** The consumers' names and versions, for the site key: a changed check reads every page again. */
-export function consumersFingerprint(consumers: readonly BatchConsumer[] = CORE_CONSUMERS): string {
-  return consumers.map((c) => `${c.name}@${c.version}`).join(",");
+const CONSUMER_NAME = /^[a-z0-9-]+:[a-z0-9-]+$/;
+
+/** The consumers a process registered beside the built-in ones, in order. */
+const registered: BatchConsumer[] = [];
+
+/**
+ * Add a consumer to the ones every Stage runs.
+ *
+ * Both sides of a Stage must know the same consumers: the coordinator puts
+ * their names and versions into the site key and into the run manifest,
+ * and a shard refuses a manifest that names other consumers than it has.
+ * So a consumer is registered where both the admin and the shard's entry
+ * point load it (`admin-core` `stage/pipeline/stage-consumers.ts`).
+ *
+ * @returns a function that removes it again (tests).
+ * @throws when the name is not `<owner>:<check>` or is taken.
+ */
+export function registerConsumer(consumer: BatchConsumer): () => void {
+  if (!CONSUMER_NAME.test(consumer.name)) {
+    throw new Error(`a consumer is named <owner>:<check> in lower case, not "${consumer.name}"`);
+  }
+  if (stageConsumers().some((c) => c.name === consumer.name)) {
+    throw new Error(`a consumer named ${consumer.name} is registered already`);
+  }
+  registered.push(consumer);
+  return () => {
+    const at = registered.indexOf(consumer);
+    if (at !== -1) registered.splice(at, 1);
+  };
 }
 
-/** Run `consumers` over one rendered batch: every finding, and what each keeps per page. */
+/** The consumers this process runs behind every batch: the built-in ones, then the registered. */
+export function stageConsumers(): readonly BatchConsumer[] {
+  return [...CORE_CONSUMERS, ...registered];
+}
+
+/** `name@version` of each consumer, in order: what a run manifest names. */
+export function consumerVersions(consumers: readonly BatchConsumer[] = stageConsumers()): string[] {
+  return consumers.map((c) => `${c.name}@${c.version}`);
+}
+
+/** The consumers' names and versions, for the site key: a changed check reads every page again. */
+export function consumersFingerprint(
+  consumers: readonly BatchConsumer[] = stageConsumers(),
+): string {
+  return consumerVersions(consumers).join(",");
+}
+
+/** Run `consumers` over one rendered batch: every finding, what each keeps per page, and its attachment. */
 export async function runConsumers(
   batch: readonly RenderedPage[],
   ctx: ConsumerContext,
-  consumers: readonly BatchConsumer[] = CORE_CONSUMERS,
+  consumers: readonly BatchConsumer[] = stageConsumers(),
 ): Promise<{
   readonly findings: ReadonlyMap<string, Finding[]>;
   readonly perPage: ReadonlyMap<string, Record<string, unknown>>;
+  /** Per consumer that answered one: its attachment. */
+  readonly attachments: ReadonlyMap<string, Uint8Array>;
 }> {
   const known = new Set(batch.map((p) => p.pageId));
   const findings = new Map<string, Finding[]>();
   const perPage = new Map<string, Record<string, unknown>>();
+  const attachments = new Map<string, Uint8Array>();
   for (const consumer of consumers) {
     const out = await consumer.consume(batch, ctx);
+    if (out.attachment !== undefined) {
+      if (consumer.attaches !== true) {
+        throw new Error(
+          `consumer ${consumer.name} answered an attachment and does not declare that it attaches`,
+        );
+      }
+      attachments.set(consumer.name, out.attachment);
+    }
     for (const f of out.findings) {
       if (!known.has(f.pageId)) {
         throw new Error(
@@ -275,5 +376,5 @@ export async function runConsumers(
       perPage.set(pageId, { ...(perPage.get(pageId) ?? {}), [consumer.name]: kept });
     }
   }
-  return { findings, perPage };
+  return { findings, perPage, attachments };
 }

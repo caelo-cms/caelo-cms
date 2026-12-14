@@ -20,9 +20,11 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { lockLeaseRow } from "../../deploy/deploy-lease.js";
 import { clearPlannedKeys } from "../build-record.js";
+import { consumerHosts } from "./consumer-hosts.js";
+import { installConsumerHosts } from "./consumer-hosts-install.js";
 import type { PipelineRecordSummary } from "./coordinator.js";
 import { collectSuperseded, commitRecord, dropRecord } from "./record.js";
-import type { PipelineStore } from "./store.js";
+import { type PipelineStore, pipelineKeys } from "./store.js";
 
 /** A {@link PipelineRecordSummary} as `deploy.finish_trigger` takes it. */
 export const pipelineRecordSummarySchema: z.ZodType<PipelineRecordSummary> = z
@@ -53,6 +55,7 @@ export const pipelineRecordSummarySchema: z.ZodType<PipelineRecordSummary> = z
     throughSeq: z.string().regex(/^\d+$/).nullable(),
     same: z.number().int().nonnegative(),
     retire: z.array(z.string().max(300)),
+    retireRuns: z.array(z.string().uuid()),
   })
   .strict();
 
@@ -80,6 +83,11 @@ export async function commitPipelineRecord(
     WHERE id = ${runId}::uuid
   `);
   if (record.throughSeq !== null) await clearPlannedKeys(tx, record.targetId, record.throughSeq);
+  // From here on the run's answers are the target's (consumer-hosts.ts).
+  installConsumerHosts();
+  for (const host of consumerHosts()) {
+    await host.committed?.(tx, { targetId: record.targetId, runId, gen: record.gen });
+  }
 }
 
 /**
@@ -104,6 +112,7 @@ export async function collectPipelineRecord(
   for (let at = 0; at < record.retire.length; at += 200) {
     await deps.store.delete(record.retire.slice(at, at + 200));
   }
+  for (const run of record.retireRuns) await deps.store.deletePrefix(pipelineKeys.keptPrefix(run));
 }
 
 /**
@@ -138,6 +147,8 @@ export const rebuildPipelineRecordOp = defineOperation({
       });
     }
     await dropRecord(tx, input.targetId);
+    installConsumerHosts();
+    for (const host of consumerHosts()) await host.dropped?.(tx, { targetId: input.targetId });
     return ok({});
   },
 });
