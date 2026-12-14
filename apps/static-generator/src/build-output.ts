@@ -244,6 +244,7 @@ export class DiskOutput implements BuildOutput {
   #base: string | null = null;
   /** With a base: every path written, removed or noted since. */
   readonly #changed = new Set<string>();
+  /** How {@link startFrom} made this build the base's ({@link BuildOutput.startedBy}). */
   startedBy: "repair" | "copy" | null = null;
 
   constructor(readonly buildDir: string) {}
@@ -475,6 +476,7 @@ export class DiskOutput implements BuildOutput {
     }
   }
 
+  /** Links the build made in the directory itself, or dropped from it ({@link BuildOutput.noteChanged}). */
   noteChanged(relPaths: readonly string[]): void {
     if (!this.#linked) return;
     for (const relPath of relPaths) this.#changed.add(relPath);

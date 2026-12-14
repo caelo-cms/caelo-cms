@@ -907,29 +907,38 @@ does it for one Stage); maintained == rebuilt is
 series of incremental Stages with the one a build of every page writes; no
 backfill: without a record the first Stage builds every page.
 
-**Not yet:**
+**Not yet:** what a Stage of one page still does for every page of the
+site. Seconds are at 50,000 pages on the smallest install's caps (section
+14).
 
-- The site files are still assembled from every built page's entries at
-  every Stage (the sitemap, the feed, the routing manifest, the content
-  types, the security headers' facts, the reports). Measured, that is small
-  (0.1 s of a one-page Stage at 7,240 pages); what grew with the site in
-  the assembly was the file-by-file keep, which a build that starts from
-  the served one no longer does (below).
-- The plan reads every page's face and every page's row of the record at
-  every Stage, to compare them: about 1.3 s and 1.2 s of a one-page Stage
-  at 50,000 pages.
+- The site read, the plan and the bundle: every page's row is read from
+  Postgres (1.4 s), every face is digested and every row of the record is
+  read to compare them (1.6 s), and the bundle is encoded and written again
+  (0.7 s). The way out is the one content reuse took: keep each page's site
+  row with the record and read only the pages the journal names.
+- The entries object (76.5 MB) and the faces (10.4 MB) are read and
+  written whole (about 0.7 s on a disk; on a bucket store those bytes cross
+  the network at every Stage; `storedKb` in the plan summary says how large
+  they are), and the site files are assembled from every page's entries
+  (about 0.3 s).
+- The shard of a small Stage is a process start: 1.6 s for six pages, 0.8
+  of it loading its modules. A shard loads about 500 modules, the plugin host, the AI SDK, the search
+  model loader and the Query API's adapter with its driver module among
+  them. It holds no address to open a connection with (section 13). The
+  plugin host's render helpers themselves pull in 370 of these modules, so
+  slimming a shard is an untangling inside the plugin host and the Query
+  API's entry, not a second entry point.
+- `deploy.trigger`'s start writes the render fingerprint with a row per
+  published page into the run row (1.1 s, #553), and the quality audit
+  lists every page when it starts (1.3 s after the run; the audit keeps its
+  per-page facts by the generator's record until the audit-facts work
+  lands).
 - The chrome splice: a change every page shows (the header menu) and the
   first Stage after an update render every page again, from kept content.
-- The quality audit keeps its per-page facts by the generator's record
-  (`stage_page_records`); after a pipeline Stage it reads every page.
-- A shard's process loads more than it uses: the generator's render code
-  imports the entry points of `@caelo-cms/query-api` (for the SQL helpers)
-  and `@caelo-cms/plugin-host`, so a shard loads about 500 modules, the
-  Query API's adapter and its driver module among them. It holds no
-  address to open a connection with (section 13). Taking the adapter out
-  of what a shard loads needs a driver-free entry of the Query API and a
-  render path that does not import the plugin host's entry; it would also
-  shorten a shard's start.
+  At 50,000 pages with three shards that is 102 s.
+- The coordinator holds about 20 KB a page in memory: 1.3 GB at its peak
+  in a cold Stage of 50,000 pages, in an admin started for it (0.3 GB
+  before the Stage).
 
 ## 13. Parity and tests
 
@@ -1020,6 +1029,40 @@ read 1.4, `deploy.trigger`'s start 1.1, the bundle 0.7, after the run 1.3.
 The copy, the deletion and the walk are what the directory takeover and the
 file list remove (the next table). Shard peak RSS 726 to 820 MB (268 MB in
 the one-page Stage); the generator's child peaked at 1,020 to 1,863 MB.
+
+**After the directory takeover and the file list, 50,000 pages, 5 shards**
+(run 49328099529, pipeline only, Intel Xeon 6975P-C, head 278d0530b; the
+runner has four cores, so five shards, the admin and Postgres share them):
+
+| Stage | wall | Postgres CPU s | admin CPU s | shard CPU s |
+|---|---|---|---|---|
+| cold | 180.8 s | 34.0 | 56.4 | 257.1 |
+| update | 92.1 s | 5.4 | 34.4 | 220.6 |
+| header menu | 88.7 s | 4.9 | 34.3 | 217.0 |
+| one page, the first (it copied the served tree) | 16.4 s | 1.0 | 8.5 | 0.5 |
+| one page, the second (it took a directory over) | 13.1 s | 0.9 | 7.0 | 0.4 |
+| one page, the third (the same) | 13.0 s | 0.9 | 7.0 | 0.4 |
+
+Five shards on four cores cost more CPU for the same pages (217 s against
+193 s with three) and gain about 7 s; the publisher's walk that is gone
+was another 6 s of the earlier run. The cold Stage waits for Postgres
+either way.
+
+The one-page Stage, in seconds, first against second: take the served
+build over 5.07 (a copy) against 0.02 (a takeover), the kept entries 0.5
+against 1.0, the mirror into `current/` 2.4 against 4.6, its shard 1.7
+against 1.6 (0.8 of it the process loading its modules, 0.2 its bundle,
+0.1 its context), the plan 1.6 against 1.2, the site read 1.3 against 1.2,
+`deploy.trigger`'s start 0.9, after the run 1.0, publish 0.1. Without the
+mirror, which only a development checkout runs, the second and the third
+took 8.5 and 8.3 s. The mirror relinks only changed files after a takeover
+as after a copy (checked on a small tree); it and the entries step were
+slower in the later Stages because the admin of this measurement also runs
+the audit, whose heap (1.1 GB) was still there when they began.
+
+What these Stages keep for the next one: the entries object 76.5 MB (1.6 KB
+a page) and the faces 10.4 MB. The coordinator's process, started for the
+cold Stage, held 305 MB before it and 1,330 MB at its peak.
 
 **A Stage of one page, part by part** (pipeline only, 7,240 pages, run
 49325193375, AMD EPYC 7763; three such Stages in a row, 5.8 s, 5.2 s and
