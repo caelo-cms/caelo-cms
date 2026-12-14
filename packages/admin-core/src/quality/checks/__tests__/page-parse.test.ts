@@ -11,7 +11,7 @@
 import { describe, expect, it } from "bun:test";
 import { auditPageFactsSink } from "@caelo-cms/plugin-host";
 import { markupReader, parseMarkup } from "@caelo-cms/shared";
-import type { StagedPage } from "../check.js";
+import type { PreparedFacts, StagedPage } from "../check.js";
 import { coreFactSteps } from "../core-facts.js";
 import { linkFacts } from "../links.js";
 import { extractLinks, linkReader } from "../links-analysis.js";
@@ -114,6 +114,37 @@ describe("#1872 — one parse for three readers", () => {
       expect(JSON.parse(JSON.stringify(taken.facts))).toEqual(JSON.parse(JSON.stringify(alone)));
     });
   }
+
+  it("is the parse every core step reads the page through when the facts are taken", () => {
+    const prepared = prepareStructure(MODULES);
+    const steps = coreFactSteps(prepared, (m) => prepared.digests.get(m) ?? "");
+    expect([...steps.keys()].sort()).toEqual(["links", "structure", "structured-data"]);
+    for (const [checkId, step] of steps) {
+      // A probe that runs before the step: it sees the page the steps are
+      // handed, with a shared parse set up and nothing parsed yet.
+      let handed: PageParse | undefined;
+      const probe: PreparedFacts = {
+        extract(page) {
+          handed = pageParseOf(page);
+          expect(handed?.parsed).toBe(false);
+          return {};
+        },
+        digest: () => "",
+      };
+      const failures = new Map<string, StepFailure>();
+      takeFacts(
+        pageOf("handed", PAGES.ordinary as string),
+        new Map([
+          ["probe", probe],
+          [checkId, step],
+        ]),
+        failures,
+      );
+      expect(failures.size).toBe(0);
+      // The step asked the shared parse: it made no parse of its own.
+      expect(handed?.parsed).toBe(true);
+    }
+  });
 
   it("parses a page once, however many readers ask", () => {
     const page = pageOf("once", PAGES.ordinary as string);

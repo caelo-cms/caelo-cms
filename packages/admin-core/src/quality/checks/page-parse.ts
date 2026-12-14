@@ -75,6 +75,11 @@ export class PageParse {
     this.#readers = readers;
   }
 
+  /** Whether the page was parsed yet: a step asked for a reading. */
+  get parsed(): boolean {
+    return this.#done !== null;
+  }
+
   /** The page's markup forest (`parseMarkup(page.html)`). */
   markup(): MarkupNode[] {
     return readingOf(this.#read().markup);
