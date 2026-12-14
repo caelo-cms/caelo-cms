@@ -133,6 +133,8 @@ export type StagePipelineOutcome = GeneratorOutcome & {
   readonly pipelineRecord?: PipelineRecordSummary;
   /** The warnings of its link check. */
   readonly linkWarnings?: readonly string[];
+  /** Every file of its build directory, by path (`AssembledSite.files`); absent without a directory. */
+  readonly files?: readonly string[];
   /** With `sampleMismatch`: what each of those pages read when it was built again. */
   readonly sampleReads?: readonly RecordedReads[];
 };
@@ -206,6 +208,7 @@ export async function runStagePipeline(
       result,
       ...(done.record ? { pipelineRecord: done.record } : {}),
       linkWarnings: done.linkWarnings,
+      ...(done.files ? { files: done.files } : {}),
     };
   } catch (e) {
     await progress.flush();
