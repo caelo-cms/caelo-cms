@@ -840,6 +840,21 @@ backfill: without a record the first Stage builds every page.
 
 **Not yet:**
 
+- The site assembly still writes the site files from every page's entries
+  and takes every kept file over with one `keep` call
+  (`site-assembly.ts`, `finish`): the parts are timed as
+  `site-files.<part>`, and each grows with the site. The way out is fixed
+  as an interface and not wired in: `BuildOutput.startFrom(baseRun)` makes
+  a build the served build except for what is written or removed after it
+  (`remove(path)`), so the assembly hands over the changed pages' files, the
+  site files whose bytes changed and the removals. For the removals the
+  record must hold every site-level file and shared asset of the base (its
+  facts hold the sitemap parts today; the entries object already holds
+  each page's file paths). The site files themselves (sitemap parts, the
+  routing manifest, the content types, the security headers' facts, the
+  reports) are then patched from the changed pages' entries instead of
+  being assembled from all of them.
+
 - The chrome splice: a change every page shows (the header menu) and the
   first Stage after an update render every page again, from kept content.
 - The quality audit keeps its per-page facts by the generator's record
