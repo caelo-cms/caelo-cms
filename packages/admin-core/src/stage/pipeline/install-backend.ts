@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Epic #1872 (the Stage pipeline) — where this install's Stages render, and
+ * where their run objects live.
+ *
+ *   gcp, gcp-firebase  the pipeline bucket and the render job: a Stage that
+ *                      renders enough pages runs them in 3 to 5 job tasks
+ *                      (gcs-pipeline-store.ts, cloud-run-shard-launcher.ts).
+ *   self-hosted, dev   a directory beside the builds and child processes of
+ *                      the admin (store.ts, launcher.ts).
+ *   aws, azure         the same local pair for now: their render tasks do
+ *                      not exist yet (#749, #750), so a Stage renders in
+ *                      the admin, and the note says so.
+ *
+ * A Google Cloud install whose job or bucket is not configured is refused,
+ * never rendered locally instead: the admin's disk is gone with its
+ * instance, and the kept pack indexes a later Stage reads would be gone
+ * with it (no fallbacks pre-1.0).
+ */
+
+import { hostInfra } from "@caelo-cms/plugin-host";
+import { type GcsDeps, PIPELINE_BUCKET_ENV_VAR } from "@caelo-cms/static-generator";
+import { type CapacityReading, quotaBudget } from "../../job-capacity/budget.js";
+import { bookRender, type RenderBooking, recordBudget } from "../../job-capacity/ledger.js";
+import { readRunQuota } from "../../reporting-jobs/run-capacity.js";
+import type { GoogleDeps } from "../../security/operator-access/google-iam.js";
+import { cloudRunShardLauncher, RENDER_JOB_ENV_VAR } from "./cloud-run-shard-launcher.js";
+import type { PipelineBackend } from "./coordinator.js";
+import { gcsPipelineStore } from "./gcs-pipeline-store.js";
+
+/** Where an install's Stages render. */
+export type InstallPipelineBackend =
+  /** The admin's own directory and child processes; `note` says when that is a gap. */
+  | { readonly kind: "local"; readonly note?: string }
+  /** The install's bucket and render job. */
+  | { readonly kind: "job"; readonly backend: PipelineBackend }
+  | { readonly kind: "unavailable"; readonly message: string };
+
+/** Where each provider's missing render task is tracked (its stack's FIXME). */
+const PENDING_RENDER_JOB_ISSUE: Readonly<Record<string, string>> = {
+  aws: "issue #749: a Fargate task per shard",
+  azure: "issue #750: a Container Apps job with a task per shard",
+};
+
+/** Test seams of {@link installPipelineBackendFromEnv}. */
+export interface InstallPipelineBackendDeps {
+  readonly gcs?: GcsDeps;
+  readonly google?: GoogleDeps;
+  readonly readBudget?: () => Promise<CapacityReading>;
+  readonly book?: (runId: string, tasks: number, leaseSeconds: number) => Promise<RenderBooking>;
+}
+
+/** The backend for an admin with this environment. Pure apart from building clients. */
+export function installPipelineBackendFromEnv(
+  env: Readonly<Record<string, string | undefined>>,
+  deps: InstallPipelineBackendDeps = {},
+): InstallPipelineBackend {
+  const provider = env.CAELO_PROVIDER ?? "";
+  if (provider === "" || provider === "self-hosted") return { kind: "local" };
+  if (provider === "gcp" || provider === "gcp-firebase") {
+    const job = env[RENDER_JOB_ENV_VAR]?.trim();
+    const bucket = env[PIPELINE_BUCKET_ENV_VAR]?.trim();
+    if (!job || !bucket) {
+      return {
+        kind: "unavailable",
+        message: `the Stage pipeline is not set up on this install (${RENDER_JOB_ENV_VAR} / ${PIPELINE_BUCKET_ENV_VAR} missing on the admin) — the operator runs \`cms-provision upgrade\``,
+      };
+    }
+    const ledger = () => {
+      const infra = hostInfra();
+      return { adapter: infra.adapter, registry: infra.registry };
+    };
+    try {
+      return {
+        kind: "job",
+        backend: {
+          store: gcsPipelineStore(bucket, deps.gcs),
+          launcher: cloudRunShardLauncher(job, {
+            ...(deps.google ? { google: deps.google } : {}),
+            // The quota is read at every sizing, so a raised one counts
+            // from the next Stage on, and recorded for the ledger's claims.
+            readBudget:
+              deps.readBudget ??
+              (async () => {
+                const reading = quotaBudget(await readRunQuota(job, deps.google));
+                await recordBudget(ledger(), reading);
+                return reading;
+              }),
+            book:
+              deps.book ??
+              ((runId, tasks, leaseSeconds) => bookRender(ledger(), runId, tasks, leaseSeconds)),
+          }),
+        },
+      };
+    } catch (e) {
+      return { kind: "unavailable", message: e instanceof Error ? e.message : String(e) };
+    }
+  }
+  return {
+    kind: "local",
+    note: `Stages render in the admin on provider "${provider}": it has no render job yet (${PENDING_RENDER_JOB_ISSUE[provider] ?? "no tracking issue"})`,
+  };
+}
