@@ -59,9 +59,13 @@ on:
         type: boolean
         default: false
       shards:
-        description: "With pipeline: how many shards render (1 to 5)."
+        description: "With pipeline or paired: how many shards render (1 to 5)."
         type: string
         default: "3"
+      paired:
+        description: "With the scenarios and plugins none: the cold Stage and the sequence built by the generator, then the same again built by the pipeline, in this job on this runner and this database. A comparison between two jobs is no comparison: runners of one label differ by a third in CPU."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -74,7 +78,7 @@ concurrency:
 
 jobs:
   stage-time:
-    name: ${{ (inputs.smallest_install || (inputs.pages || '3620') != '3620') && format('Stage scenarios ({0} pages{1}, plugins {2}{3})', inputs.pages || '3620', inputs.smallest_install && ', smallest install' || '', inputs.plugins || 'all', inputs.pipeline && format(', pipeline with {0} shards', inputs.shards || '3') || '') || 'Full Stage time per page (3,620 pages)' }}
+    name: ${{ (inputs.smallest_install || (inputs.pages || '3620') != '3620') && format('Stage scenarios ({0} pages{1}, plugins {2}{3})', inputs.pages || '3620', inputs.smallest_install && ', smallest install' || '', inputs.plugins || 'all', inputs.paired && format(', paired, generator then pipeline with {0} shards', inputs.shards || '3') || inputs.pipeline && format(', pipeline with {0} shards', inputs.shards || '3') || '') || 'Full Stage time per page (3,620 pages)' }}
     # On a pull request only with the label; the nightly and manual runs always.
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'stage-time')
     runs-on: ubuntu-latest
@@ -112,8 +116,11 @@ jobs:
       STAGE_PLUGINS: ${{ inputs.plugins || 'all' }}
       STAGE_SEQUENCE: ${{ inputs.sequence || 'update,header-menu,one-page' }}
       # Epic #1872 — "1": the Stages build on the pipeline; its shards.
-      STAGE_PIPELINE: ${{ inputs.pipeline && '1' || '' }}
+      STAGE_PIPELINE: ${{ inputs.pipeline && !inputs.paired && '1' || '' }}
       STAGE_SHARDS: ${{ inputs.shards || '3' }}
+      # "1": a paired measurement. The first pass builds with the generator;
+      # the admin is then started again on the pipeline for the second.
+      STAGE_PAIRED: ${{ inputs.paired && '1' || '' }}
       ORIGIN: http://localhost:4391
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -305,7 +312,7 @@ jobs:
           bun scripts/scale-gate/stage-time.ts --scenarios --sequence cold --append \
             --fixture stage-time/fixture.json --base-url "$ORIGIN" --out stage-time/scenarios.json \
             --pg-container stage-time-pg --admin-container stage-time-admin \
-            --audit-timeout-minutes 30 2>&1 | tee stage-time/verdict-cold.txt || status=$?
+            --audit-timeout-minutes 30 --stage-timeout-minutes 60 2>&1 | tee stage-time/verdict-cold.txt || status=$?
           # A cold Stage that did not finish still says where its time went.
           if [ "$status" != "0" ]; then
             {
@@ -336,7 +343,7 @@ jobs:
             --sequence "$STAGE_SEQUENCE" \
             --fixture stage-time/fixture.json --base-url "$ORIGIN" --out stage-time/scenarios.json \
             --pg-container stage-time-pg --admin-container stage-time-admin \
-            --audit-timeout-minutes 30 2>&1 | tee stage-time/verdict.txt || status=$?
+            --audit-timeout-minutes 30 --stage-timeout-minutes 60 2>&1 | tee stage-time/verdict.txt || status=$?
           served="stage-time/site/output/staging/current"
           size=""
           if [ -d "$served" ]; then
@@ -349,6 +356,41 @@ jobs:
             sed -n '/^[0-9]* pages, /,$p' stage-time/verdict.txt
           } >> "$GITHUB_STEP_SUMMARY"
           # Time for a graceful exit, in which Bun writes the admin's profile.
+          docker stop -t 120 stage-time-admin || true
+          df -h /
+          exit "$status"
+
+      # A paired measurement's second pass: the admin is started again at the
+      # same caps with the pipeline on, and stages cold and the same sequence
+      # on the same runner and database. The pipeline's first Stage has no
+      # record of its own and builds every page, as the generator's did. Each
+      # run of the result says what built it.
+      - name: The same Stages built by the pipeline (paired)
+        if: env.STAGE_SCENARIOS == '1' && env.STAGE_PAIRED == '1'
+        run: |
+          set -o pipefail
+          case "$STAGE_SHARDS" in [1-5]) ;; *) echo "::error::shards must be 1 to 5"; exit 1 ;; esac
+          docker rm -f stage-time-admin >/dev/null 2>&1 || true
+          limits=""
+          if [ "$SMALLEST_INSTALL" = "1" ]; then
+            limits="--cpus=1 --memory=2g --memory-swap=2g"
+          fi
+          export CAELO_STAGE_PIPELINE=1 CAELO_PIPELINE_SHARDS="$STAGE_SHARDS"
+          export CAELO_SHARD_CLI=/workspace/scripts/scale-gate/docker-shard.ts
+          export CAELO_BENCH_HOST_WORKSPACE="$PWD"
+          limits="$limits -e CAELO_STAGE_PIPELINE -e CAELO_PIPELINE_SHARDS -e CAELO_SHARD_CLI -e CAELO_BENCH_HOST_WORKSPACE -v /var/run/docker.sock:/var/run/docker.sock"
+          # shellcheck disable=SC2086 # the limits are separate options
+          scripts/scale-gate/stage-time-admin.sh stage-time-admin $limits
+          status=0
+          bun scripts/scale-gate/stage-time.ts --scenarios --append \
+            --sequence "cold,$STAGE_SEQUENCE" \
+            --fixture stage-time/fixture.json --base-url "$ORIGIN" --out stage-time/scenarios.json \
+            --pg-container stage-time-pg --admin-container stage-time-admin \
+            --audit-timeout-minutes 30 --stage-timeout-minutes 60 2>&1 | tee stage-time/verdict-paired.txt || status=$?
+          {
+            echo "### The same Stages built by the pipeline, $STAGE_SHARDS shards ($SCALE_GATE_PAGES pages${SMALLEST_INSTALL:+, smallest install}, same runner)"
+            sed -n '/^[0-9]* pages, /,$p' stage-time/verdict-paired.txt
+          } >> "$GITHUB_STEP_SUMMARY"
           docker stop -t 120 stage-time-admin || true
           df -h /
           exit "$status"
@@ -396,6 +438,7 @@ jobs:
             stage-time/settle-diagnostics.json
             stage-time/profiles
             stage-time/verdict.txt
+            stage-time/verdict-paired.txt
             stage-time/admin.log
           if-no-files-found: warn
           retention-days: 14

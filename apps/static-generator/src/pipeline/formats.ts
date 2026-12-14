@@ -62,6 +62,12 @@ export const chunkRefSchema = z
     index: z.number().int().nonnegative(),
     pages: z.number().int().positive().max(CHUNK_PAGES),
     input: url,
+    /**
+     * The content object the chunk's pages are in (section 6): written by
+     * this run, or kept from an earlier one. It may hold more pages than
+     * the chunk renders. It is there once the chunk's input is.
+     */
+    content: url,
     pack: url,
     packIndex: url,
     result: url,
@@ -147,8 +153,6 @@ export const chunkPlacementSchema = z
     p: z.number().int(),
     /** Module id. */
     m: uuid,
-    /** The module's row version the values were read with. */
-    mv: z.string(),
     /** Content instance id. */
     i: uuid,
     /** The instance's `updated_at`, ISO. */
@@ -188,11 +192,84 @@ export const chunkPageSchema = z
   .strict();
 export type ChunkPage = z.infer<typeof chunkPageSchema>;
 
+/** One page of a chunk as the chunk's input names it: what the page's row says now. */
+export const chunkHeadPageSchema = z
+  .object({
+    id: uuid,
+    slug: z.string(),
+    path: z.string(),
+    title: z.string(),
+    status: z.enum(["draft", "published"]),
+    templateId: uuid,
+    layoutId: uuid,
+  })
+  .strict();
+
+/**
+ * The input of one chunk of a run: which pages of its content object the
+ * chunk renders, with what each page's row says now, and the module
+ * definitions that moved since the bundle was read.
+ */
+export const chunkHeadSchema = z
+  .object({
+    v: z.literal(PIPELINE_FORMAT),
+    runId: uuid,
+    chunk: z.number().int().nonnegative(),
+    /**
+     * The content object was read by an earlier run: its pages' own rows
+     * have not changed since, and every module's code is the bundle's.
+     */
+    reuse: z.boolean(),
+    modules: z.array(moduleDefinitionRowSchema),
+    /** Modules the chunk's pages name that are gone since the bundle was read. */
+    gone: z.array(uuid),
+    pages: z.array(chunkHeadPageSchema).min(1).max(CHUNK_PAGES),
+  })
+  .strict();
+export type ChunkHead = z.infer<typeof chunkHeadSchema>;
+
+/**
+ * A page's own rows as a content object keeps them: its `pages` and
+ * `pages_seo` columns (the SEO pass's row without what the page type adds)
+ * and its placements with their values.
+ */
+export const contentPageSchema = z
+  .object({
+    /**
+     * `readSeoBundleRows`' row without `type_seo` and `own_rows_at`, which
+     * follow the page type and are added from the bundle; `page_rows_at` is
+     * the later of the page's and its SEO row's `updated_at`.
+     */
+    seo: seoRow,
+    placements: z.array(chunkPlacementSchema),
+  })
+  .strict();
+export type ContentPage = z.infer<typeof contentPageSchema>;
+
+/**
+ * A content object: the own rows of up to 200 pages and the content
+ * instances their placements list in their stored values, at any depth.
+ * Nothing in it follows from a row another page shares, so it holds for a
+ * page exactly as long as none of the page's own rows changed.
+ */
+export const chunkContentSchema = z
+  .object({
+    v: z.literal(PIPELINE_FORMAT),
+    /** The code of the read that wrote it (`CONTENT_READ_CODE`). */
+    code: z.string(),
+    pages: z.record(z.string(), contentPageSchema),
+    instances: z.record(z.string(), chunkInstanceSchema),
+  })
+  .strict();
+export type ChunkContent = z.infer<typeof chunkContentSchema>;
+
 export const chunkInputSchema = z
   .object({
     v: z.literal(PIPELINE_FORMAT),
     runId: uuid,
     chunk: z.number().int().nonnegative(),
+    /** Its content was read by an earlier run ({@link chunkHeadSchema}). */
+    reuse: z.boolean(),
     modules: z.array(moduleDefinitionRowSchema),
     /** Modules the chunk's pages name that are gone since the bundle was read. */
     gone: z.array(uuid),
@@ -200,7 +277,11 @@ export const chunkInputSchema = z
     pages: z.array(chunkPageSchema).max(CHUNK_PAGES),
   })
   .strict();
-/** What one chunk's render reads beyond the bundle. */
+/**
+ * What one chunk's render reads beyond the bundle. Not an object of its
+ * own: the shard puts it together from the chunk's head and its content
+ * object (`content.ts` `chunkInputOf`).
+ */
 export type ChunkInput = z.infer<typeof chunkInputSchema>;
 
 // ─── Pack ───────────────────────────────────────────────────────────────────
@@ -259,7 +340,18 @@ export const packPageSchema = z
     entries: pageEntriesSchema,
     reads: z
       .object({
+        /**
+         * The read keys of its render, without the keys of the content
+         * instances it holds by structure (`held`).
+         */
         keys: z.array(z.string()),
+        /**
+         * The content instances it read that it holds by structure (placed
+         * on it, or listed in a placed instance's stored values): their
+         * read keys are `instance:<id>`. The record stores no key row for
+         * them; who holds an instance is in the site's own data.
+         */
+        held: z.array(z.string()),
         pageSets: z.array(pageSet).nullable(),
         clock: z.boolean(),
       })

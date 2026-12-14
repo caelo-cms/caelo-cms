@@ -24,9 +24,8 @@
  */
 
 import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
-import { collectNestedRefs, type PageSetPredicate, type ReadKey } from "@caelo-cms/shared";
+import type { PageSetPredicate, ReadKey } from "@caelo-cms/shared";
 import {
-  type ChunkInput,
   type Finding,
   type KeyGroup,
   type KeyState,
@@ -59,6 +58,10 @@ export interface RecordState {
   readonly siteKey: string | null;
   readonly siteKeyParts: Readonly<Record<string, string>>;
   readonly facts: RecordFacts;
+  /** The code of the content read the kept content objects were written by; null: none kept. */
+  readonly contentCode: string | null;
+  /** Keys and prefixes of the store a committed Stage left to delete ({@link commitRecord}). */
+  readonly purge: readonly string[];
 }
 
 /** One page's row of the record, as a plan reads every one of them. */
@@ -72,6 +75,9 @@ export interface RecordedRow extends RecordedPage {
   /** The run and chunk whose kept pack index holds its entries; null chunk: not built. */
   readonly runId: string;
   readonly chunk: number | null;
+  /** The run and chunk whose content object holds its own rows as last read; null: none kept. */
+  readonly contentRun: string | null;
+  readonly contentChunk: number | null;
 }
 
 /** One page a chunk's statement group writes. */
@@ -89,6 +95,8 @@ export interface IngestPage {
   readonly keys: readonly string[] | null;
   readonly keysDigest: string | null;
   readonly findings: readonly Finding[];
+  /** The content object that holds its own rows as last read; null: none (not built). */
+  readonly content: { readonly runId: string; readonly chunk: number } | null;
 }
 
 function jsonb(value: unknown): ReturnType<typeof sql> {
@@ -98,64 +106,16 @@ function jsonb(value: unknown): ReturnType<typeof sql> {
 const INSTANCE_KEY = "instance:";
 
 /**
- * The content instances a page holds by the site's own structure: the ones
- * placed on it and the ones those list in their stored values, at any
- * depth, whether the listed row exists or not. Who reads such an instance
- * is in the site's data (`page_modules`, `content_instance_refs`), so the
- * record stores no key for it ({@link storedKeys}) and the reader finds the
- * page there ({@link structuralReaders}).
- *
- * An instance a page reaches another way (a module field's default, a
- * shared list's entry, the layout's chrome) is not among them: no row of
- * the page says so, and its key is stored.
+ * The read keys the record stores for a page: all a pack names for it
+ * (`reads.keys`: its render's keys without the content instances it holds
+ * by structure, `reads.held`) but its own `page:` key, whose only reader is
+ * the page itself. The reader adds both back ({@link recordReader}): the
+ * page for its own key, and the pages that hold a changed instance by
+ * structure through the site's own data ({@link structuralReaders}).
  */
-export function structuralInstancesOf(input: ChunkInput): Map<string, Set<string>> {
-  const out = new Map<string, Set<string>>();
-  for (const page of input.pages) {
-    const held = new Set<string>();
-    let frontier: (Readonly<Record<string, unknown>> | null)[] = [];
-    for (const placed of page.placements) {
-      held.add(placed.i);
-      frontier.push(placed.v);
-    }
-    while (frontier.length > 0) {
-      const next: (Readonly<Record<string, unknown>> | null)[] = [];
-      for (const values of frontier) {
-        if (values === null) continue;
-        for (const ref of collectNestedRefs(values)) {
-          if (held.has(ref.contentInstanceId)) continue;
-          held.add(ref.contentInstanceId);
-          next.push(input.instances[ref.contentInstanceId]?.v ?? null);
-        }
-      }
-      frontier = next;
-    }
-    out.set(page.id, held);
-  }
-  return out;
-}
-
-/**
- * The read keys the record stores for a page: all its render read, but
- *
- * - its own `page:` key, whose only reader is the page itself, and
- * - the keys of the content instances it holds by structure
- *   ({@link structuralInstancesOf}).
- *
- * The reader adds both back ({@link recordReader}).
- */
-export function storedKeys(
-  pageId: string,
-  keys: readonly string[],
-  structural: ReadonlySet<string> = new Set(),
-): string[] {
+export function storedKeys(pageId: string, keys: readonly string[]): string[] {
   const own = `page:${pageId}`;
-  return [...new Set(keys)]
-    .filter(
-      (k) =>
-        k !== own && !(k.startsWith(INSTANCE_KEY) && structural.has(k.slice(INSTANCE_KEY.length))),
-    )
-    .sort();
+  return [...new Set(keys)].filter((k) => k !== own).sort();
 }
 
 /** How far up the reader follows "listed in the values of" (the renderer stops at 8). */
@@ -214,7 +174,8 @@ async function structuralReaders(
 /** The record's state; a target without a row has none yet (generation 0). */
 export async function loadState(tx: TransactionRunner, targetId: string): Promise<RecordState> {
   const rows = (await tx.execute(sql`
-    SELECT gen::text AS gen, run_id::text AS run_id, site_key, site_key_parts, facts
+    SELECT gen::text AS gen, run_id::text AS run_id, site_key, site_key_parts, facts,
+           content_code, purge
     FROM stage_pipeline_state WHERE target_id = ${targetId}::uuid
   `)) as unknown as {
     gen: string;
@@ -222,6 +183,8 @@ export async function loadState(tx: TransactionRunner, targetId: string): Promis
     site_key: string | null;
     site_key_parts: Record<string, string>;
     facts: Partial<RecordFacts>;
+    content_code: string | null;
+    purge: string[];
   }[];
   const row = rows[0];
   return {
@@ -230,6 +193,8 @@ export async function loadState(tx: TransactionRunner, targetId: string): Promis
     siteKey: row?.site_key ?? null,
     siteKeyParts: row?.site_key_parts ?? {},
     facts: { keyFacts: row?.facts.keyFacts ?? {}, siteFiles: row?.facts.siteFiles ?? {} },
+    contentCode: row?.content_code ?? null,
+    purge: row?.purge ?? [],
   };
 }
 
@@ -435,7 +400,7 @@ export async function loadRecordedPages(
     const rows = (await tx.execute(sql`
       SELECT p.page_id::text AS page_id, p.face_digest, p.link_digest, p.built, p.files_digest,
              p.paths_digest, p.keys_digest, p.key_group, p.output_hash, p.run_id::text AS run_id,
-             p.chunk
+             p.chunk, p.content_run::text AS content_run, p.content_chunk
       FROM stage_pipeline_pages p
       WHERE p.target_id = ${targetId}::uuid AND p.page_id > ${after}::uuid AND p.gen_to IS NULL
       ORDER BY p.page_id
@@ -452,6 +417,8 @@ export async function loadRecordedPages(
       output_hash: string | null;
       run_id: string;
       chunk: number | null;
+      content_run: string | null;
+      content_chunk: number | null;
     }[];
     for (const r of rows) {
       out.set(r.page_id, {
@@ -465,6 +432,8 @@ export async function loadRecordedPages(
         outputHash: r.output_hash,
         runId: r.run_id,
         chunk: r.chunk,
+        contentRun: r.content_run,
+        contentChunk: r.content_chunk,
       });
     }
     const last = rows[rows.length - 1];
@@ -670,10 +639,12 @@ export async function ingestChunk(
   await tx.execute(sql`
     INSERT INTO stage_pipeline_pages
       (target_id, page_id, gen_from, face_digest, link_digest, built, clock, page_sets,
-       output_hash, files_digest, paths_digest, keys_digest, key_group, run_id, chunk)
+       output_hash, files_digest, paths_digest, keys_digest, key_group, run_id, chunk,
+       content_run, content_chunk)
     SELECT ${targetId}::uuid, x.page_id, ${gen}, x.face_digest, x.link_digest, x.built, x.clock,
            x.page_sets::jsonb, x.output_hash, x.files_digest, x.paths_digest, x.keys_digest,
-           x.key_group, ${runId}::uuid, CASE WHEN x.built THEN ${chunk}::integer END
+           x.key_group, ${runId}::uuid, CASE WHEN x.built THEN ${chunk}::integer END,
+           x.content_run::uuid, x.content_chunk::integer
     FROM unnest(
       ${uuidArray(ids)},
       ${textArray(pages.map((p) => p.faceDigest))},
@@ -685,9 +656,11 @@ export async function ingestChunk(
       ${nullableTextArray(pages.map((p) => p.filesDigest))},
       ${nullableTextArray(pages.map((p) => p.pathsDigest))},
       ${nullableTextArray(pages.map((p) => p.keysDigest))},
-      ${nullableTextArray(pages.map(groupOf))}
+      ${nullableTextArray(pages.map(groupOf))},
+      ${nullableTextArray(pages.map((p) => p.content?.runId ?? null))},
+      ${nullableTextArray(pages.map((p) => (p.content === null ? null : String(p.content.chunk))))}
     ) AS x(page_id, face_digest, link_digest, built, clock, page_sets, output_hash, files_digest,
-           paths_digest, keys_digest, key_group)
+           paths_digest, keys_digest, key_group, content_run, content_chunk)
   `);
 
   if (plan !== null) {
@@ -836,12 +809,22 @@ export async function commitRecord(
     readonly gen: number;
     readonly siteKey: { readonly key: string; readonly parts: Readonly<Record<string, string>> };
     readonly facts: RecordFacts;
+    /** The code of the content read this Stage kept content by. */
+    readonly contentCode: string;
+    /**
+     * Keys and prefixes of the store no row names once this generation is
+     * the record. They join the target's purge list in the commit, so their
+     * deletion survives a process that ends right after it ({@link purged}).
+     */
+    readonly purge: readonly string[];
   },
 ): Promise<void> {
   const rows = (await tx.execute(sql`
     UPDATE stage_pipeline_state
     SET gen = ${args.gen}, run_id = ${args.runId}::uuid, site_key = ${args.siteKey.key},
         site_key_parts = ${jsonb(args.siteKey.parts)}, facts = ${jsonb(args.facts)},
+        content_code = ${args.contentCode},
+        purge = purge || ${textArray(args.purge)},
         building_run_id = NULL, updated_at = clock_timestamp()
     WHERE target_id = ${args.targetId}::uuid AND building_run_id = ${args.runId}::uuid
       AND gen = ${args.gen - 1}
@@ -852,6 +835,71 @@ export async function commitRecord(
       `the Stage pipeline's record of target ${args.targetId} moved while build ${args.runId} wrote generation ${args.gen}: another Stage began meanwhile. Stage again.`,
     );
   }
+}
+
+/**
+ * Take `keys` off the target's purge list: the store no longer holds them.
+ * Keys another commit added meanwhile stay.
+ */
+export async function purged(
+  tx: TransactionRunner,
+  targetId: string,
+  keys: readonly string[],
+): Promise<void> {
+  if (keys.length === 0) return;
+  await tx.execute(sql`
+    UPDATE stage_pipeline_state s
+    SET purge = ARRAY(
+      SELECT p FROM unnest(s.purge) AS p WHERE p <> ALL(${textArray(keys)})
+    )
+    WHERE s.target_id = ${targetId}::uuid
+  `);
+}
+
+/**
+ * The built pages whose own rows changed, by every key the Stage's change
+ * consumer holds now (whatever its number): a page's own `page:` key, and
+ * the content instances it holds by structure ({@link structuralReaders}).
+ * A page that is not among them reads from Postgres what its kept content
+ * object holds.
+ */
+export async function pagesWithOwnChanges(
+  tx: TransactionRunner,
+  targetId: string,
+): Promise<Set<string>> {
+  const out = new Set<string>();
+  const instances: string[] = [];
+  // The target's changed keys are few (what changed since its last Stage),
+  // and a Stage's plan reads them all as well.
+  const rows = (await tx.execute(sql`
+    SELECT c.key FROM stage_changed_keys c
+    WHERE c.target_id = ${targetId}::uuid
+      AND (c.key LIKE 'instance:%' OR c.key LIKE 'page:%')
+  `)) as unknown as { key: string }[];
+  for (const { key } of rows) {
+    if (key.startsWith(INSTANCE_KEY)) instances.push(key.slice(INSTANCE_KEY.length));
+    else out.add(key.slice("page:".length));
+  }
+  for (const id of await structuralReaders(tx, instances)) out.add(id);
+  return out;
+}
+
+/**
+ * Take the content pointers off every row of the committed record that
+ * run `runId` did not write: the kept objects they name were written by
+ * another code of the content read ({@link RecordState.contentCode}).
+ */
+export async function forgetKeptContent(
+  tx: TransactionRunner,
+  targetId: string,
+  runId: string,
+): Promise<void> {
+  await tx.execute(sql`
+    UPDATE stage_pipeline_pages
+    SET content_run = NULL, content_chunk = NULL
+    WHERE target_id = ${targetId}::uuid AND content_run IS NOT NULL
+      AND run_id <> ${runId}::uuid
+  `);
 }
 
 /** Empty the record of `targetId`: the next Stage builds every page (the rebuild op). */
