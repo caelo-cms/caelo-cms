@@ -84,6 +84,7 @@ import {
 } from "./check.js";
 import type { Finding } from "./findings.js";
 import { siteHostsOf } from "./links-analysis.js";
+import { pageParseOf } from "./page-parse.js";
 import { MAX_FINDINGS_PER_CALL } from "./runner.js";
 import {
   type AnalysisPageFacts,
@@ -169,7 +170,10 @@ export function structurePageFacts(
   prepared: FactsStructure,
   note: (moduleId: string) => void,
 ): StructurePageFacts {
-  const analysis = analysisPageFacts(page, parseMarkup(page.html), prepared, note);
+  // The page's markup: from the parse the facts steps share, when one is
+  // set up for the page (page-parse.ts), else from a parse of its own.
+  const markup = pageParseOf(page)?.markup() ?? parseMarkup(page.html);
+  const analysis = analysisPageFacts(page, markup, prepared, note);
   const { weight, classes } = measurePage(page.pageId, page.path, page.html);
   return {
     ...analysis,

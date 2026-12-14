@@ -52,6 +52,7 @@ import {
 } from "./fetch-pages.js";
 import { factsCodeIdentity } from "./page-facts-code.js";
 import { type FactsPart, joinFacts, partDigest, partRefs, splitFacts } from "./page-facts-parts.js";
+import { sharePageParse } from "./page-parse.js";
 import type { CheckDeadline } from "./runner.js";
 
 /**
@@ -511,6 +512,8 @@ export function takeFacts(
   const deps: Record<string, string> = {};
   // The facts see the page on a fixed origin: they never hold the audit's.
   const atFactsOrigin: StagedPage = { ...page, url: `${FACTS_ORIGIN}${urlPath(page.url)}` };
+  // The steps that read the page alike share one parse of it (page-parse.ts).
+  sharePageParse(atFactsOrigin);
   let failed = false;
   for (const [checkId, check] of prepared) {
     try {

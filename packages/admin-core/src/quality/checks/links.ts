@@ -74,6 +74,7 @@ import {
   type OriginContext,
   pluginRowsOf,
 } from "./links-fix.js";
+import { pageParseOf } from "./page-parse.js";
 import { MAX_FINDINGS_PER_CALL } from "./runner.js";
 
 export const LINKS_CHECK_ID = "links";
@@ -165,7 +166,7 @@ export interface LinkFacts {
 
 /** The facts of one page (pure in its HTML). */
 export function linkFacts(page: StagedPage): LinkFacts {
-  const extracted = extractLinks(page.html);
+  const extracted = pageParseOf(page)?.links() ?? extractLinks(page.html);
   const at = new Map<string, number>();
   const links: (ExtractedLink & { n?: number })[] = [];
   for (const l of extracted.links) {
