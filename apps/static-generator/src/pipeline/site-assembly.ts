@@ -28,6 +28,7 @@ import {
   FEED_FILE,
   formatStaticFilesManifest,
   indexNowKeyFile,
+  type PhaseTiming,
   type RobotsRules,
   runBatched,
   SECURITY_HEADERS_BUILD_FILE,
@@ -98,6 +99,12 @@ export interface AssembledSite {
   readonly truncatedLists: readonly TruncatedListReport[];
   readonly renderFailures: readonly RenderFailure[];
   readonly renderFailureCount: number;
+  /**
+   * Where {@link SiteAssembly.finish} spent its time, part by part
+   * (`site-files.<part>`): each of them grows with the site, and a Stage
+   * of one page pays every one.
+   */
+  readonly phases: readonly PhaseTiming[];
 }
 
 /** What an assembly is given beside the pages. */
@@ -205,6 +212,20 @@ export class SiteAssembly {
     const buildDir = join(buildsDir, runId);
     const mediaRoot = resolve(args.root, process.env.MEDIA_ROOT_DIR ?? "data/media");
     let fileCount = 0;
+    // The parts of the assembly, timed: wall and this process's CPU.
+    const phases: PhaseTiming[] = [];
+    let lapAt = performance.now();
+    let lapCpu = process.cpuUsage();
+    const lap = (part: string): void => {
+      const cpu = process.cpuUsage(lapCpu);
+      phases.push({
+        phase: `site-files.${part}`,
+        ms: Math.round(performance.now() - lapAt),
+        cpuMs: Math.round((cpu.user + cpu.system) / 1000),
+      });
+      lapAt = performance.now();
+      lapCpu = process.cpuUsage();
+    };
     const servedPaths = this.#servedPaths;
     const contentTypeOverrides = this.#contentTypeOverrides;
     const siteFiles = this.#siteFiles;
@@ -245,6 +266,7 @@ export class SiteAssembly {
       });
       fileCount += keeps.length;
     }
+    lap("keep-pages");
 
     // What the pages reference stays part of the build: their media (every
     // variant), share images and scripts.
@@ -286,6 +308,8 @@ export class SiteAssembly {
       servedPaths.add(script);
       fileCount += 1;
     }
+
+    lap("media-fonts-scripts");
 
     // The Stage's reports cover every built page.
     const reports = siteFiles.reports();
@@ -334,6 +358,7 @@ export class SiteAssembly {
       extraSitemapFiles.push(...extra.files);
     }
     fileCount += extraSitemapFiles.length;
+    lap("sitemap");
 
     // docs/dev/search-engine-feed.md — what this build changes live, the feed
     // of the latest changes, and the IndexNow key file.
@@ -372,6 +397,7 @@ export class SiteAssembly {
     if (indexNowKey !== null) {
       await writeSearchFile(indexNowKeyFile(indexNowKey), indexNowKey, "text/plain; charset=utf-8");
     }
+    lap("feed-and-changes");
     // cdn_manifest.json is always written.
     await media.finish(writeBuildFile);
     fileCount += 1;
@@ -416,6 +442,7 @@ export class SiteAssembly {
     await writeBuildFile(STATIC_FILES_MANIFEST_FILE, formatStaticFilesManifest(staticFileEntries));
     fileCount += 1;
 
+    lap("manifests-static-files");
     const builtIds = new Set(inputs.host.pageRows.map((p) => p.page_id));
     const manifest = {
       target: target.name,
@@ -434,6 +461,7 @@ export class SiteAssembly {
     };
     await writeBuildFile("routing-manifest.json", JSON.stringify(manifest, null, 2));
     fileCount += 1;
+    lap("routing-manifest");
 
     // #587 — the redirects table, served at the edge on every provider.
     const redirectRows = (await tx.execute(sql`
@@ -499,12 +527,17 @@ export class SiteAssembly {
         assets,
       }),
     });
+    lap("headers-redirects-assets");
     await output.flush();
+    lap("flush");
     if (args.syncCurrent) {
       args.onServing?.();
       const currentLink = join(outDir, "current");
       await mkdir(currentLink, { recursive: true });
       await syncContents(buildDir, currentLink, [...servedPaths, ...assets.map((a) => a.path)]);
+      // Only where a serving layer reads `current/` (a development checkout
+      // without a staging gateway): no install with one, and no cloud, pays it.
+      lap("mirror-into-current");
     }
     const retainBuilds = args.retainBuilds ?? DEFAULT_RETAINED_BUILDS;
     if (retainBuilds > 0) {
@@ -514,6 +547,7 @@ export class SiteAssembly {
         retainBuilds,
       );
     }
+    lap("prune-builds");
 
     return {
       fileCount,
@@ -531,6 +565,7 @@ export class SiteAssembly {
       truncatedLists: reports.truncatedLists,
       renderFailures: reportedRenderFailures.failures,
       renderFailureCount: reportedRenderFailures.total,
+      phases,
     };
   }
 }

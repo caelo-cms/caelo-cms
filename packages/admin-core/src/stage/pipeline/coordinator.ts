@@ -1529,6 +1529,7 @@ export async function runPipelineBuild(
     // 7. The site files, from every built page's entries.
     const assembled = await deps.inTx("stage_pipeline.site_files", (tx) => assembly.finish(tx));
     timer.lap("site-files");
+    timer.record([...assembled.phases]);
 
     // The check verdicts, after the build, in a transaction of their own.
     const stored = await storeVerdictsAfterBuild(
