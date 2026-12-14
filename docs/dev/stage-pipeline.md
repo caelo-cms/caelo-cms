@@ -1,0 +1,456 @@
+# The Stage pipeline
+
+Epic #1872, rung 2. A Stage of a site with no active plugin is built by a
+pipeline in which **the admin is the only process that talks to the
+database**: it plans, reads content once in chunks, ingests one statement
+group per chunk, takes in the files and commits. **Shards** render the chunks
+and run the Stage's internal checks on the same batches. A shard has no
+database access, no secret and no way to call the admin: it reads and writes
+objects through the URLs its run's manifest names.
+
+This page is the contract between the three parts: the coordinator (admin),
+the shard, and whatever starts shards (a child process on a self-hosted
+install, a container job on a cloud install). Status: **work in progress on
+`program/stage-pipeline`**. The formats of sections 3 to 8 and the interfaces
+of sections 9 and 10 are version 1 and fixed; a change to them raises the
+version and is announced. Sections 11 to 13 describe the admin's own side and
+still move.
+
+The schemas live in `apps/static-generator/src/pipeline/formats.ts` (Zod);
+this page describes them, the code decides.
+
+## 1. When the pipeline builds
+
+- A Stage (a staging target's build with a build record) of an install on
+  which **no plugin is active** runs on the pipeline. With a plugin active the
+  generator of `docs/dev/build-record.md` builds, as before. The two never
+  share a record: which one builds is part of the site key, so a switch
+  between them builds every page.
+- While the program runs, the pipeline is switched on with
+  `CAELO_STAGE_PIPELINE=1`; without it the old generator builds everything.
+- Production builds, dev builds and the plugin-data build are not Stages and
+  do not use it.
+
+## 2. The parts
+
+| Part | Runs | Holds |
+|---|---|---|
+| **Coordinator** | in the admin, inside the request that carries the build | the database (through named operations), the publisher, the run's store |
+| **Shard** `i` of `N` | self-hosted: a child process of the admin; cloud: one task of a container job | nothing: the manifest's URL and its shard number |
+| **Run store** | a directory (self-hosted) or a bucket prefix (cloud) | the run's objects: manifest, bundle, chunk inputs, packs, results |
+
+One Stage:
+
+1. **Plan** (coordinator): which pages to render, in how many chunks, on how
+   many shards.
+2. **Bundle** (coordinator): the run's shared inputs, written once.
+3. **Manifest** (coordinator): names every object of the run by URL; the
+   shards start with its URL.
+4. **Content stream** (coordinator): one read of the planned pages in page-id
+   order, a chunk at a time; each chunk input is written to the store.
+5. **Render** (shards): per chunk, compose, run the passes and the consumers,
+   write the pack and then the result.
+6. **Ingest** (coordinator): per result, one statement group; the pack's files
+   go to the publisher.
+7. **Site files** (coordinator): sitemap, feed, robots, redirects, headers,
+   routing, from every built page's entries.
+8. **Commit** (coordinator): the record's generation moves; a run that fails
+   leaves the record and the staged site as they were.
+
+Steps 4 to 6 overlap: a shard waits for a chunk input that is not written yet,
+and the coordinator ingests results as they appear.
+
+## 3. Objects and URLs
+
+Every object of a run is named in the manifest by a URL the shard uses as it
+is. Two schemes:
+
+| Scheme | Read | Write |
+|---|---|---|
+| `file://<absolute path>` | read the file; a missing file is "not there yet" | write `<path>.tmp-<random>` and rename it over `<path>` |
+| `https://…` (a signed URL) | `GET`; `404` is "not there yet"; any other status but `200` fails the chunk | `PUT` with `Content-Type: application/octet-stream` and no other header; any status but `200`/`201` fails the chunk |
+
+A shard never builds a URL, never lists, and never deletes. All JSON is
+UTF-8 without a byte order mark. Objects are not compressed in version 1.
+
+The coordinator's key names (a shard does not depend on them):
+
+```
+<run>/manifest.json
+<run>/bundle/<segment>.<sha256, 16 hex>
+<run>/chunks/<index>.in.json
+<run>/chunks/<index>.pack
+<run>/chunks/<index>.index.json
+<run>/chunks/<index>.result.json
+<run>/shards/<shard>.json
+```
+
+## 4. The run manifest
+
+Written once, before the shards start. `RunManifest`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `v` | `1` | format version |
+| `runId` | string | the deploy run |
+| `shards` | integer ≥ 1 | `N`. Shard `i` (0-based) renders the chunks with `index % N === i`, in ascending `index` |
+| `bundle` | `SegmentRef[]` | the shared inputs (section 5) |
+| `chunks` | `ChunkRef[]` | every chunk of the run, by `index` from 0 without gaps |
+| `summaries` | string[] | per shard, the URL its summary is written to (section 8); length `N` |
+| `inputWaitMs` | integer | how long a shard waits for a chunk input that is not there yet before it fails that chunk |
+
+`SegmentRef`: `{ name, url, sha256, bytes }`. `name` is one of `site`,
+`pages`, `media`, `verdicts`. `sha256` is the hex digest of the object; the
+shard verifies it and fails before its first chunk when it differs. That
+pins the rendered pages to the exact tables the coordinator shipped.
+
+`ChunkRef`:
+
+| Field | Meaning |
+|---|---|
+| `index` | the chunk's number |
+| `pages` | how many pages its input holds (for progress; the input decides) |
+| `input` | URL of the chunk input (read) |
+| `pack` | URL of the pack's files (write) |
+| `packIndex` | URL of the pack's index (write) |
+| `result` | URL of the chunk result (write, last) |
+
+A chunk is at most 200 pages. The plan decides which pages a chunk holds; the
+coordinator may write the inputs in any order and while shards already run.
+
+Reserved for a later version: `ChunkRef.reuse`, the chunk inputs of an earlier
+run that hold pages of this chunk unchanged (content reuse, so that the first
+Stage after a Caelo update reads no content from the database).
+
+## 5. The bundle
+
+What every chunk needs and no chunk owns. Each segment is content-addressed:
+a Stage whose segment did not change names the object the last Stage wrote.
+
+| Segment | Format | Holds |
+|---|---|---|
+| `site` | one JSON object, `SiteSegment` | the target and the run's start, SEO settings, site language and home page, the active theme and its resolved fonts, templates, layouts and layout modules, every module's definition at its version, lists, list types and page types, the dates of the site's rows, media settings, the names of plugin list sources of installed plugins that are not active, the live record's head, the render settings |
+| `pages` | JSON lines, one `PageFaceRow` per live main-line page (drafts too) | **the valid-targets table**: id, path, status, title, short title, parent, page type, properties, terms, dates, summary, share image, canonical override, noindex, and what is live of the page. Link targets, page queries, breadcrumbs and `{{page.updated_at}}` all read it |
+| `media` | JSON lines, one `MediaRow` per live asset | id, slug, alt, size, visibility, date, and its variants with their stored digests |
+| `verdicts` | binary | the clean check verdicts of earlier builds: stored runs back to back, each `u32 LE count` then `count` × 32-byte keys, sorted |
+
+**Link targets are behind one lookup** (`LinkTargets`, section 10). The
+default implementation is this run-wide table. A lookup that is handed the
+targets of one batch satisfies the same interface, so where targets come from
+can change without touching the renderer.
+
+## 6. The chunk input
+
+One JSON object, `ChunkInput`:
+
+```jsonc
+{
+  "v": 1, "runId": "…", "chunk": 12,
+  // Definitions that differ from the bundle's (a module changed after the
+  // bundle was read): the chunk's pages render with these.
+  "modules": [ /* ModuleDefinitionRow */ ],
+  // Content instances the chunk's pages reach through module and
+  // module-list fields, at any depth; one that several pages reach is here once.
+  "instances": { "<instance id>": { "m": "<module id>", "u": "<updated_at>", "v": { /* values */ } } },
+  "pages": [
+    {
+      "id": "…", "slug": "…", "path": "/…", "title": "…", "status": "published",
+      "templateId": "…", "layoutId": "…",
+      "seo": { /* the page's SEO row with its page type's SEO and its own rows' date */ },
+      "placements": [
+        { "b": "content", "p": 0, "m": "<module id>", "mv": "<module version>",
+          "i": "<instance id>", "u": "<updated_at>", "s": "unsynced", "n": false,
+          "v": { /* the placement's content values, inline */ } }
+      ]
+    }
+  ]
+}
+```
+
+A page's own placements carry their values inline; nothing in a chunk input
+refers to another chunk. Pages are in page-id order.
+
+## 7. The pack
+
+What one chunk's render produced, in two objects.
+
+**`pack`** is the files' bytes back to back, nothing else.
+
+**`packIndex`** is one JSON object, `PackIndex`:
+
+| Field | Meaning |
+|---|---|
+| `v`, `runId`, `chunk` | as in the input |
+| `shared` | `PackFile[]`: files no single page owns (page scripts named by their hash) |
+| `pages` | `PackPage[]`, in the input's page order |
+
+`PackFile`: `{ path, start, length, contentType? }`: the served path, and the
+file's bytes in `pack`.
+
+`PackPage`:
+
+| Field | Meaning |
+|---|---|
+| `pageId` | the page |
+| `files` | its files: page 1 first, then the follow-up pages of a paginated overview |
+| `entries` | what it gives the site files (`PageEntries`, `build-record/entries.ts`): URL, sitemap entries, live state, media, scripts, CSP facts, the Stage's reports |
+| `reads` | what its render read: `keys` (read keys in full), `pageSets`, `clock` |
+| `references` | the pages and media its render resolved a reference to: `{ pages: string[], media: string[] }` |
+| `findings` | what the consumers found on it (`Finding[]`, section 10) |
+| `consumers` | per consumer name, what that consumer keeps for the page (optional) |
+
+The pack's files are needed until they are published; the index is kept for
+as long as a page row names it (a Stage that keeps the page reads its entries
+from there).
+
+## 8. The chunk result and the shard summary
+
+**The result** is written after both pack objects, so a result that exists
+means the pack is complete. `ChunkResult`:
+
+```jsonc
+// success
+{ "v": 1, "runId": "…", "chunk": 12, "shard": 0, "ok": true,
+  "pages": 200, "files": 203,
+  "pack": { "bytes": 13207114, "sha256": "…" },
+  "packIndex": { "bytes": 412004, "sha256": "…" },
+  "phases": [ { "phase": "compose", "ms": 412, "cpuMs": 398 } ] }
+// failure
+{ "v": 1, "runId": "…", "chunk": 12, "shard": 0, "ok": false,
+  "error": { "kind": "refusal" | "failure", "message": "…" } }
+```
+
+`refusal` is the site's content (the message names what to change);
+`failure` is anything else. A failed chunk fails the run.
+
+**The summary** is written once per shard, after its last chunk:
+`{ v, runId, shard, chunks: number[], peakRssMb, cpuMs, phases,
+verdicts: { added, used } }`. `added` is the keys the checks found clean in
+this shard that the bundle did not hold (base64 of sorted 32-byte keys);
+`used` is one bit per shipped key, in the bundle's order (base64).
+
+Packs and results are **untrusted input** to the coordinator: it validates
+every index and result against the schema, takes each file's hash from the
+bytes it publishes, and a shard can spoil only its own run.
+
+## 9. The shard
+
+Entry point: `apps/static-generator/src/pipeline/shard-cli.ts`.
+
+```
+bun run apps/static-generator/src/pipeline/shard-cli.ts --manifest <url> --shard <i>
+```
+
+- `--manifest` or `CAELO_SHARD_MANIFEST`: the manifest's URL.
+- `--shard` or `CLOUD_RUN_TASK_INDEX`: its number, `0 ≤ i < manifest.shards`.
+  When `CLOUD_RUN_TASK_COUNT` is set it must equal `manifest.shards`.
+- It refuses to start (exit 2) when its environment holds a database URL
+  (`ADMIN_DATABASE_URL`, `PUBLIC_ADMIN_DATABASE_URL`, `PUBLIC_DATABASE_URL`,
+  the staging pair): a shard is started without them.
+
+What it does: read and verify the bundle; then for each of its chunks in
+order: wait for the input (poll every 250 ms, at most `inputWaitMs`), render,
+write `pack`, `packIndex`, then `result`; after the last chunk write its
+summary. It prints one JSON line per chunk on stdout
+(`{"kind":"chunk","index":12,"ok":true,"ms":1830}`) and nothing else there.
+
+| Exit | Meaning |
+|---|---|
+| 0 | every chunk of this shard has an `ok: true` result, and the summary is written |
+| 1 | a chunk failed; its result says why, when it could be written |
+| 2 | bad invocation, unreadable manifest, a bundle segment that does not match its digest |
+
+A shard that is started again (a retried task) renders all its chunks again.
+Its outputs are deterministic for a run, so writing an object a second time
+is harmless; the coordinator takes the first result it sees.
+
+Resources: one vCPU and 2 GiB. A shard holds the bundle, one chunk input and
+the chunk it renders (in pieces of 8 MB of HTML), whatever the site's size.
+
+## 10. Interfaces
+
+### For whatever starts shards (`packages/admin-core/src/stage/pipeline/launcher.ts`)
+
+```ts
+/** Where a run's objects live, and how a shard reaches them. */
+interface PipelineStore {
+  put(key: string, body: Uint8Array | string): Promise<void>;
+  /** The object, or null when it is not there. */
+  get(key: string): Promise<Uint8Array | null>;
+  /** `length` bytes of an object from `start` (the coordinator reads a pack file by file). */
+  getRange(key: string, start: number, length: number): Promise<Uint8Array>;
+  delete(keys: readonly string[]): Promise<void>;
+  /** The URL a shard reads `key` from, valid for the run. */
+  readUrl(key: string): Promise<string>;
+  /** The URL a shard writes `key` to, valid for the run. */
+  writeUrl(key: string): Promise<string>;
+}
+
+/** Starts the shards of one run. */
+interface ShardLauncher {
+  /** How many shards this install may run for a Stage of `pages` pages (0: render in the coordinator's own child). */
+  shardsFor(pages: number): Promise<number>;
+  start(args: {
+    readonly runId: string;
+    readonly manifestUrl: string;
+    readonly shards: number;
+    /** Aborted when the run fails or is stopped: every shard ends. */
+    readonly signal: AbortSignal;
+  }): Promise<ShardRun>;
+}
+
+interface ShardRun {
+  /** Resolves when every shard has ended, with each one's outcome. */
+  readonly ended: Promise<readonly { shard: number; ok: boolean; message?: string }[]>;
+  /** Optional: called for each result a shard reports written; without it the coordinator polls the store. */
+  onChunk?(listener: (index: number) => void): void;
+}
+```
+
+Self-hosted has both in this repo: a directory store with `file://` URLs and
+a launcher that spawns the shard CLI (as many shards as the machine has
+cores, at most 5). A cloud install supplies a bucket store with signed URLs
+and a launcher that starts one execution of its render job with `N` tasks and
+the manifest URL as its only override; it books the execution in the job
+capacity ledger (class `immediate`).
+
+### Link targets (`packages/shared`)
+
+```ts
+/** The targets a render may link to. */
+interface LinkTargets {
+  page(id: string): { readonly id: string; readonly path: string; readonly status: "draft" | "published"; readonly title: string } | undefined;
+  media(id: string): { readonly id: string; readonly slug: string } | undefined;
+}
+```
+
+`createSiteLinkIndex` takes a `LinkTargets`. The run-wide table of the bundle
+is one implementation.
+
+### Consumers (`apps/static-generator/src/pipeline/consumers.ts`)
+
+The Stage's internal check runs in the shard, right behind each rendered
+batch, through one interface. Its input is the rendered batch and what the
+render extracted; it reads nothing else, and never the database.
+
+```ts
+/** One rendered page as a consumer sees it. */
+interface RenderedPage {
+  readonly pageId: string;
+  readonly path: string;
+  readonly title: string;
+  /** Its files as they are written: page 1 first. */
+  readonly files: readonly { readonly relPath: string; readonly html: string; readonly followUp: boolean }[];
+  readonly entries: PageEntries;
+  /** What the render extracted while it rendered. */
+  readonly extracted: {
+    /** Every reference it resolved, with the outcome. */
+    readonly links: readonly ObservedLinkResolution[];
+    /** The spots it could not render. */
+    readonly failures: readonly RenderFailure[];
+    /** The read keys of its render. */
+    readonly keys: readonly string[];
+  };
+}
+
+interface BatchConsumer {
+  /** `core:<check>`; later `<plugin slug>:<point>`. */
+  readonly name: string;
+  /** Moves when its findings for the same input would: part of the site key. */
+  readonly version: string;
+  consume(batch: readonly RenderedPage[], ctx: ConsumerContext): ConsumerOutput | Promise<ConsumerOutput>;
+}
+
+interface ConsumerContext {
+  readonly targets: LinkTargets;
+  readonly env: "staging";
+}
+
+interface ConsumerOutput {
+  readonly findings: readonly Finding[];
+  /** Kept per page in the pack index under `consumers[name]`. */
+  readonly perPage?: ReadonlyMap<string, unknown>;
+}
+
+interface Finding {
+  readonly pageId: string;
+  readonly consumer: string;
+  /** Stable, e.g. `missing-target`, `unpublished-target`, `render-failure`. */
+  readonly code: string;
+  /** `block`: Publish live refuses the Stage while the finding stands. */
+  readonly severity: "block" | "warning";
+  readonly target?: { readonly kind: "page" | "media" | "list" | "term" | "module"; readonly id: string };
+  readonly message: string;
+  readonly detail?: unknown;
+}
+```
+
+Built-in consumers:
+
+| Consumer | Finds | From |
+|---|---|---|
+| `core:references` | links to a page or medium that is gone, to a page that is not published, to a page with no version in the linking page's language | the references the render resolved, against the run's `LinkTargets` |
+| `core:render` | content that could not render: a broken nested module, a missing image or variant, a list that is gone, markup left open | the render's failure markers |
+| `core:lists` | a page list cut at the query cap, a paginated overview that cannot render | the list context |
+| `core:output` | the page's output paths | its files; uniqueness across the site is the coordinator's (section 12) |
+
+What CLAUDE.md fixes stays where it is: a Stage refuses a page it builds
+without a meta description before it renders anything.
+
+## 11. The coordinator's database steps
+
+Every step is a named operation (`stage_pipeline.*`,
+`packages/admin-core/src/ops/stage-pipeline.ts`), each one transaction:
+
+| Operation | Reads / writes |
+|---|---|
+| `stage_pipeline.read_site` | the bundle's inputs: settings, theme, templates, layouts, modules, lists, every page's face, the media table, the verdicts, the live record |
+| `stage_pipeline.plan` | the record's state and page rows, the changed keys, the readers of changed keys; opens generation `gen + 1` |
+| `stage_pipeline.read_chunk` | one chunk's pages, their placements with values and the instances they nest |
+| `stage_pipeline.ingest_chunk` | **the statement group**: the chunk's page rows, the reader keys that changed, its findings, its page changes |
+| `stage_pipeline.commit` | moves the target's generation; clears the changed keys the plan read |
+| `stage_pipeline.rebuild` | empties the record: the next Stage builds every page |
+
+## 12. The record (lean bookkeeping)
+
+Postgres keeps what an incremental Stage must look up; everything else about
+a page lives in its pack index.
+
+| Table | Row | Holds |
+|---|---|---|
+| `stage_pipeline_state` | per target | the committed generation, the run that built it, the site key and facts, the generation a running Stage writes |
+| `stage_pipeline_pages` | per page and generation span | face digest, link digest, built, clock, whether it has page sets, its output hash and files digest, the pack that holds its index (run and chunk), the key group it names |
+| `stage_pipeline_key_groups`, `stage_pipeline_group_keys` | per set of keys many pages share | the keys, once |
+| `stage_pipeline_keys` | per page and key outside its group | the readers of a changed key |
+| `stage_pipeline_findings` | per finding | only pages that have one |
+| `stage_run_pages` | per run and changed page | the Publish live review's page changes; unchanged pages are counted on the run, not stored |
+
+**Generations.** A row is valid from `gen_from` until `gen_to` (null: still
+valid). The record a reader sees is the rows valid at the target's committed
+generation. A Stage writes generation `gen + 1`: a page it renders gets a new
+row and its old row is closed; a page it keeps is not touched. Commit is one
+update of the state row. A run that fails leaves rows no reader sees; the
+next Stage removes them before it writes. So a failed Stage never costs a
+build of every page, and nothing is copied.
+
+**Derived state** (CLAUDE.md §2): the record is rebuilt from source by a
+build of every page (`stage_pipeline.rebuild`, "Build everything again");
+maintained == rebuilt is what the oracle tests compare (an incremental
+Stage's record and files against a build of every page from the same state);
+no backfill: without a record the first Stage builds every page.
+
+## 13. Parity and tests
+
+- **Byte-for-byte parity:** `pipeline-parity.integration.test.ts` builds the
+  same site with the old generator and with the pipeline, plugins off, and
+  compares every file.
+- **Incremental oracle:** the oracle catalogue of `docs/dev/build-record.md`
+  runs against the pipeline with its own record.
+- **No database in a shard:** the shard CLI's test starts it with database
+  URLs in its environment and expects exit 2; the shard's module graph is
+  checked to import no database adapter.
+
+## 14. Measurements
+
+Filled in at each milestone (7,240 and 50,000 pages, Postgres at 0.2 vCPU and
+614 MB, each process at 1 vCPU).
