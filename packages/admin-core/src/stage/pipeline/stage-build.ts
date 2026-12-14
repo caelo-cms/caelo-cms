@@ -47,6 +47,7 @@ import {
   PipelineRunError,
   runPipelineBuild,
 } from "./coordinator.js";
+import { type InstallPipelineBackend, installPipelineBackendFromEnv } from "./install-backend.js";
 import { childProcessLauncher } from "./launcher.js";
 import { DirectoryStore, type PipelineStore } from "./store.js";
 
@@ -54,17 +55,25 @@ import { DirectoryStore, type PipelineStore } from "./store.js";
 const PROGRESS_INTERVAL_MS = 1000;
 
 /**
- * The install's own store and launcher, when it has one (a cloud install's
- * bucket and render job). Without one the admin's disk and its children
- * render every run.
+ * Where this install's Stages render (install-backend.ts): a cloud
+ * install's bucket and render job, or the admin's own disk and children.
+ * Read from the environment once.
  */
-let installBackend: ((target: DeployTarget) => PipelineBackend | null) | null = null;
+let installBackend: InstallPipelineBackend | null = null;
 
-/** Register the install's pipeline backend (a provider's store and launcher). */
-export function setPipelineBackend(
-  backend: ((target: DeployTarget) => PipelineBackend | null) | null,
-): void {
-  installBackend = backend;
+function install(): InstallPipelineBackend {
+  if (installBackend === null) {
+    installBackend = installPipelineBackendFromEnv(process.env);
+    if (installBackend.kind === "local" && installBackend.note) {
+      console.warn(`[stage-pipeline] ${installBackend.note}`);
+    }
+  }
+  return installBackend;
+}
+
+/** Test seam — pin the install's backend (null re-reads the environment). */
+export function setInstallPipelineBackendForTests(next: InstallPipelineBackend | null): void {
+  installBackend = next;
 }
 
 /** The directory store of a target on the admin's own disk, with child-process shards. */
@@ -77,10 +86,17 @@ function localBackend(repoRoot: string, target: DeployTarget): PipelineBackend {
 
 /**
  * The store that keeps what outlives a run (the kept pack indexes, the
- * faces): the install's, or the target's directory on the admin's disk.
+ * faces): the install's bucket, or the target's directory on the admin's
+ * disk. It is the store the build kept them in, so `deploy.trigger`
+ * collects the superseded ones through it.
+ *
+ * @throws on an install whose pipeline is not set up: it has no kept store,
+ *   and the admin's disk is not one (no fallbacks pre-1.0).
  */
 export function pipelineKeptStore(repoRoot: string, target: DeployTarget): PipelineStore {
-  return (installBackend?.(target) ?? localBackend(repoRoot, target)).store;
+  const where = install();
+  if (where.kind === "unavailable") throw new Error(where.message);
+  return where.kind === "job" ? where.backend.store : localBackend(repoRoot, target).store;
 }
 
 /**
@@ -143,20 +159,28 @@ export async function runStagePipeline(
   if (args.signal?.aborted) {
     return { ok: false, message: abortMessage(args.signal), stderr: "" };
   }
+  // An install whose pipeline is not set up is refused before anything is
+  // read: its message names the step (`cms-provision upgrade`).
+  const where = install();
+  if (where.kind === "unavailable") {
+    return { ok: false, message: where.message, stderr: "", refusal: true };
+  }
   const sys = systemContextOf(ctx);
   const progress = new ProgressThrottle<{ pagesDone: number; pagesTotal: number }>(
     (p) => execute(registry, adapter, sys, "deploy.update_progress", { runId: args.runId, ...p }),
     PROGRESS_INTERVAL_MS,
   );
   const buildDir = join(resolve(args.repoRoot, args.target.outDir), "builds", args.runId);
+  // The admin's own directory and children render alone on an install
+  // without a render job, and render a run the job's launcher plans no
+  // shard for (a small Stage) on one that has it.
   const local = localBackend(args.repoRoot, args.target);
-  const install = installBackend?.(args.target) ?? null;
   try {
     const done = await runPipelineBuild(
       {
         inTx: (holder, fn) => adapter.withAdminTransaction(sys, fn, { holder }),
-        backend: install ?? local,
-        ...(install ? { local } : {}),
+        backend: where.kind === "job" ? where.backend : local,
+        ...(where.kind === "job" ? { local } : {}),
         plugins: localBuildPluginServicesFor(args.runId),
       },
       {

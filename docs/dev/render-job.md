@@ -12,7 +12,7 @@ Status: built on `program/stage-pipeline`, **not yet run on a real Google Cloud 
 | self-hosted, dev | child processes of the admin, as many as the machine has cores, at most 5 | a directory beside the builds | `stage/pipeline/launcher.ts`, `store.ts` |
 | `aws`, `azure` | the admin's own child: no render task exists yet (#749, #750). Correct, and slow on a large site | the admin's directory | `stage/pipeline/install-backend.ts` says so in its `note` |
 
-`installPipelineBackendFromEnv` picks the row. A Google Cloud install whose job or bucket is not configured is refused with the step to take (`cms-provision upgrade`), never rendered locally instead: the admin's disk goes with its instance, and so would the pack indexes a later Stage reads.
+`installPipelineBackendFromEnv` picks the row, and `stage-build.ts` builds each Stage on it. A Google Cloud install whose job or bucket is not configured is refused with the step to take (`cms-provision upgrade`), never rendered locally instead: the admin's disk goes with its instance, and so would the pack indexes a later Stage reads.
 
 ## One run
 
@@ -33,7 +33,7 @@ The tasks read and write the bucket **as the job's own service account**. The ma
 |---|---|---|---|
 | `runs/<run>/in/…` (manifest, bundle, chunk inputs) | the admin | the tasks | until the run ends |
 | `runs/<run>/out/…` (packs, pack indexes, results, summaries) | the tasks | the admin | until the run ends |
-| `packs/<run>/<chunk>.json` (the admin's own copy of a pack index) | the admin | the admin | while a page row names it |
+| `packs/<run>/<chunk>.json` (the admin's own copy of a pack index), `faces/<run>.json` | the admin | the admin | while the record names it |
 
 The admin deletes `runs/<run>/` when the run ends. The bucket deletes whatever is left under `runs/` after a day (a run whose admin died); it never deletes by age outside `runs/`.
 
@@ -54,9 +54,9 @@ Writes are create-only (`ifGenerationMatch=0`), so a shard can never replace an 
 
 The capture job gets its input through a signed URL. For the render job we measured what that would cost and decided against it.
 
-A keyless account (Cloud Run holds no key) signs through one IAM Credentials `signBlob` call per URL. With `@google-cloud/storage` that is three HTTP calls per URL: `signBlob` and two metadata-server lookups of the account's email. A first Stage of 50,000 pages has 250 chunks, so 1,010 URLs: four per chunk, four bundle segments, the manifest and five summaries.
+A keyless account (Cloud Run holds no key) signs through one IAM Credentials `signBlob` call per URL. With `@google-cloud/storage` that is three HTTP calls per URL: `signBlob` and two metadata-server lookups of the account's email. A first Stage of 50,000 pages has 250 chunks, so 1,011 URLs: four per chunk, five bundle segments, the manifest and five summaries.
 
-Measured with the library against local stand-ins for the metadata server and `signBlob`, with an injected latency per signature. The real latency of `signBlob` is not measured.
+Measured for 1,010 URLs with the library against local stand-ins for the metadata server and `signBlob`, with an injected latency per signature. The real latency of `signBlob` is not measured.
 
 | `signBlob` latency | one at a time | 32 at once | 64 at once | 128 at once |
 |---|---|---|---|---|
