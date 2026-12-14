@@ -129,6 +129,12 @@ export async function runShard(args: {
   readonly signal?: AbortSignal;
   /** How many shards whoever started this one runs (`CLOUD_RUN_TASK_COUNT`): must be the manifest's. */
   readonly expectedShards?: number;
+  /**
+   * How long the shard's process took to get here (its runtime and the
+   * modules it loads), for the summary. Absent for a shard in the
+   * caller's own process.
+   */
+  readonly bootMs?: number;
 }): Promise<{ readonly ok: boolean }> {
   const started = Date.now();
   const cpuStarted = process.cpuUsage();
@@ -176,8 +182,10 @@ export async function runShard(args: {
   const done: number[] = [];
   let ok = true;
   try {
+    const contextAt = Date.now();
     const renderer = new ChunkRenderer(siteContextOf(bundle));
     const ctx = renderer.context;
+    const contextMs = Date.now() - contextAt;
     for (const chunk of mine) {
       const at = Date.now();
       const base = {
@@ -263,7 +271,13 @@ export async function runShard(args: {
         chunks: done,
         peakRssMb: Math.round(process.resourceUsage().maxRSS / 1024),
         cpuMs: Math.round((cpu.user + cpu.system) / 1000),
-        phases: [{ phase: "bundle", ms: setupMs }],
+        // What a shard does before its first chunk: each part is paid by
+        // every shard of every run, and the last two grow with the site.
+        phases: [
+          ...(args.bootMs === undefined ? [] : [{ phase: "boot", ms: args.bootMs }]),
+          { phase: "bundle", ms: setupMs },
+          { phase: "context", ms: contextMs },
+        ],
         verdicts: { added: usage.added.toString("base64"), used: usage.used.toString("base64") },
       };
       await writeObject(manifest.summaries[args.shard] as string, JSON.stringify(summary));

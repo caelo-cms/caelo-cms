@@ -352,7 +352,12 @@ means the pack is complete. `ChunkResult`:
 `{ v, runId, shard, chunks: number[], peakRssMb, cpuMs, phases,
 verdicts: { added, used } }`. `added` is the keys the checks found clean in
 this shard that the bundle did not hold (base64 of sorted 32-byte keys);
-`used` is one bit per shipped key, in the bundle's order (base64).
+`used` is one bit per shipped key, in the bundle's order (base64). `phases`
+is what the shard did before its first chunk: `boot` (its runtime and the
+modules it loads; absent for a shard in the caller's process), `bundle`
+(read, verify and decode) and `context` (the site's context from the
+bundle). The coordinator records the slowest shard's as
+`shard.start.<part>`.
 
 Packs and results are **untrusted input** to the coordinator: it validates
 every index and result against the schema, takes each file's hash from the

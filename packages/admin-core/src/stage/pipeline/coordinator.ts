@@ -1533,7 +1533,9 @@ export async function runPipelineBuild(
         })),
       ]);
 
-      // The shards' summaries: what their checks did with the verdict store.
+      // The shards' summaries: what their checks did with the verdict
+      // store, and how long each took to its first chunk.
+      const shardStart = new Map<string, number>();
       for (let shard = 0; shard < shards; shard += 1) {
         const bytes = await store.get(pipelineKeys.summary(runId, shard));
         if (bytes === null) throw new PipelineRunError(`shard ${shard} ended without its summary`);
@@ -1552,7 +1554,12 @@ export async function runPipelineBuild(
         });
         shardPeakRssMb = Math.max(shardPeakRssMb, summary.peakRssMb);
         shardCpuMs += summary.cpuMs;
+        for (const p of summary.phases) {
+          shardStart.set(p.phase, Math.max(shardStart.get(p.phase) ?? 0, p.ms));
+        }
       }
+      // The shards start side by side: the slowest one's time counts.
+      timer.record([...shardStart].map(([phase, ms]) => ({ phase: `shard.start.${phase}`, ms })));
     }
 
     // The files the served build has and their pages no longer have, now
