@@ -886,11 +886,15 @@ export const finishTriggerOp = defineOperation({
     // live record and queues its WebSub ping and IndexNow submission (sent
     // after this commit, deploy.trigger).
     if (input.env === "staging") {
-      await recordStagedChanges(tx, {
-        runId: input.runId,
-        targetId: input.targetId,
-        feed: input.searchFeed,
-      });
+      // A Stage the pipeline built keeps its changes by generation, with
+      // its record (below); the generator's Stage writes its set whole.
+      if (input.pipelineRecord === null) {
+        await recordStagedChanges(tx, {
+          runId: input.runId,
+          targetId: input.targetId,
+          feed: input.searchFeed,
+        });
+      }
       // #1878 — the record now describes what staging serves.
       if (input.record !== null) {
         await applyBuildRecord(tx, {
@@ -902,7 +906,7 @@ export const finishTriggerOp = defineOperation({
       // Epic #1872 — the pipeline's record: the generation the build wrote
       // is the record from this commit on.
       if (input.pipelineRecord !== null) {
-        await commitPipelineRecord(tx, input.runId, input.pipelineRecord);
+        await commitPipelineRecord(tx, input.runId, input.pipelineRecord, input.searchFeed);
       }
     }
     if (input.env === "production") {

@@ -23,6 +23,7 @@ import { join } from "node:path";
 import { localBuildPluginServicesFor, resetPluginHost } from "@caelo-cms/plugin-host";
 import { type BuildOutput, type DeployTarget, DiskOutput } from "@caelo-cms/static-generator";
 import { resolveGeneratorCli, runGenerator } from "../deploy/generator-subprocess.js";
+import { readStagedChanges } from "../search-feed/live-versions.js";
 import { runPipelineBuild } from "../stage/pipeline/coordinator.js";
 import { childProcessLauncher } from "../stage/pipeline/launcher.js";
 import { DirectoryStore, pipelineKeys } from "../stage/pipeline/store.js";
@@ -247,6 +248,24 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
       site.body(site.ids.team as string, "The team, in other words", null),
     );
     expect(rendered(staged.plan)).toBe(1);
+    // What the Stage changes against live is kept by generation: it wrote a
+    // row for the pages it rendered, not for every page of the site.
+    const [wrote] = (await site.sql(
+      (tx) => tx`
+        SELECT count(*)::int AS n FROM stage_pipeline_changes c
+        JOIN stage_pipeline_gens g ON g.target_id = c.target_id AND g.gen = c.gen_from
+        WHERE g.run_id = ${staged.runId}::uuid`,
+    )) as { n: number }[];
+    const sampledPages = staged.plan.kind === "incremental" ? staged.plan.sampled : 0;
+    expect(wrote?.n).toBeGreaterThanOrEqual(1);
+    expect(wrote?.n).toBeLessThanOrEqual(1 + sampledPages);
+    // And its run reads back a change for every page (none was ever live).
+    const set = await site.adapter.withAdminTransaction(
+      ORACLE_SYS,
+      (tx) => readStagedChanges(tx, staged.runId),
+      { holder: "test.staged_changes" },
+    );
+    expect(set?.changes).toHaveLength(PAGES);
   }, 240_000);
 
   it("a page's title reaches the pages that show it", async () => {

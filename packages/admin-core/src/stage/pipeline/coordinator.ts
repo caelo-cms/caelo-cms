@@ -203,6 +203,13 @@ export interface PipelineRecordSummary {
   readonly retireRuns: readonly string[];
   /** The kept content was of another code of the content read: the rows this run did not write lose their pointers. */
   readonly contentReset: boolean;
+  /**
+   * The pages the Stage rendered or dropped: the only ones whose change
+   * against live can be another one than the Stage before recorded
+   * (`staged-changes.ts`). Null: every page is compared (it rendered every
+   * page, or more than {@link TOUCHED_PAGES_MAX}).
+   */
+  readonly touched: readonly string[] | null;
 }
 
 /** What a finished pipeline build reports. */
@@ -401,6 +408,9 @@ export async function purgeStore(store: PipelineStore, entries: readonly string[
     await store.deletePrefix(prefix.slice(0, -1));
   }
 }
+
+/** More rendered and dropped pages than this are not named one by one: every page's change is compared. */
+export const TOUCHED_PAGES_MAX = 5000;
 
 /** Groups of kept content smaller than this are read again and packed anew (see `planChunks`). */
 const REUSE_FLOOR_PAGES = 20;
@@ -1600,6 +1610,10 @@ export async function runPipelineBuild(
               retire,
               retireRuns: [...retireRuns],
               contentReset: planned.contentReset,
+              touched:
+                plan.kind !== "incremental" || renders.length + plan.remove.size > TOUCHED_PAGES_MAX
+                  ? null
+                  : [...renders.map((p) => p.page_id), ...plan.remove],
             },
     };
   } catch (e) {

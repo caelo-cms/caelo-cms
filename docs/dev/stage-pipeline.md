@@ -735,6 +735,8 @@ a page lives in its pack index (migration 1210,
 | `stage_pipeline_keys` | per page and key outside its group, and generation span | the readers of a changed key |
 | `stage_pipeline_findings` | per finding and generation span | only pages that have one |
 | `stage_pipeline_run_chunks` | per run and chunk | the pages the chunk wrote: the run's log |
+| `stage_pipeline_changes` | per page that differs from what is live, and generation span | what the Stage changes for that page against the live record (`docs/dev/search-engine-feed.md`): kind, URL, fingerprint, title, summary, date |
+| `stage_pipeline_gens` | per Stage of the two newest generations | its generation and the live record's head its changes are against |
 | `stage_run_pages` | per run and changed page | the page changes (added, changed, moved, removed); pages rendered to the files the record held are counted on the run (`deploy_runs.build_plan.same`), not stored |
 
 Beside them, in the store, and never read by a shard:
@@ -791,6 +793,20 @@ collected after it, by the committed run's log, a few chunks per transaction,
 off the Stage's path; a Stage that finds some left (the collection was cut
 short) collects them before it writes. The kept objects no row names any
 more go with them.
+
+**What a Stage changes against live** (the set Publish live ships with it)
+is kept by generation too (`staged-changes.ts`, migration 1212). The
+generator's Stage writes the whole set per run, one row per page that
+differs from live, which on a site that was never published is every page
+at every Stage. A pipeline Stage writes a row only for a page whose change
+is another one than the Stage before recorded. Which pages can have another
+change: the ones it rendered or dropped, while the live record is the one
+the Stage before compared with; when live moved in between, or the Stage
+rendered every page, every page's change is compared. The invariant, held
+by `pipeline-staged-changes.integration.test.ts`: a Stage's run reads back
+exactly the set its build reported. The two newest Stages keep their sets
+(the Stage before the newest may still be going live), and so does a Stage
+a running Publish live ships.
 
 **The plan** is the build record's planner (`build-record/plan.ts`,
 `docs/dev/build-record.md`): the same faces, changed keys, page sets and

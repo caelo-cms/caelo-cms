@@ -64,7 +64,16 @@ export async function stampFirstPublished(
   const recorded =
     dates.from === "staged"
       ? sql`SELECT c.page_id, c.changed_at FROM staged_page_changes c
-             WHERE c.run_id = r.id AND c.kind = 'added'`
+             WHERE c.run_id = r.id AND c.kind = 'added'
+            UNION ALL
+            -- Epic #1872 — a Stage the pipeline built keeps its changes by
+            -- generation (stage/pipeline/staged-changes.ts).
+            SELECT c.page_id, c.changed_at
+              FROM stage_pipeline_gens g
+              JOIN stage_pipeline_changes c
+                ON c.target_id = g.target_id AND c.gen_from <= g.gen
+               AND (c.gen_to IS NULL OR c.gen_to > g.gen)
+             WHERE g.run_id = r.id AND c.kind = 'added'`
       : sql`SELECT x.page_id, x.changed_at
               FROM jsonb_to_recordset(${jsonbParam(
                 dates.changes
