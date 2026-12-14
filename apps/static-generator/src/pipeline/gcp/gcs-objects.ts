@@ -16,9 +16,9 @@
  * What the statuses mean here:
  *
  *   404 on a read          the object is not there (yet): `null`.
- *   412 on a create-only   the object exists already: `"exists"`. A retried
- *   write                  render task meets this; the first writer's bytes
- *                          stay.
+ *   412 on a create-only   the object exists already: `"exists"`. A write
+ *   write                  tried again after its answer was lost meets
+ *                          this; the first bytes stay.
  *   401, 403               not allowed: thrown at once as a
  *                          {@link GcsError} that names the grant, never
  *                          waited out and never retried.

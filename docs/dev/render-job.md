@@ -20,7 +20,7 @@ Status: built on `program/stage-pipeline`, **not yet run on a real Google Cloud 
 2. **Book.** The launcher books the tasks in the capacity ledger ([job-capacity.md](./job-capacity.md)): kind `stage_render`, role `render`, class `immediate`, one vCPU per task. Immediate jobs always start; a search index's helpers stop after their piece when the budget is over.
 3. **Start.** ONE execution with `taskCount` = the shards and one override, `CAELO_SHARD_MANIFEST` = the manifest's `gs://` URL. Cloud Run gives each task `CLOUD_RUN_TASK_INDEX`, its shard number.
 4. **Wait.** The launcher asks Cloud Run for the execution's state once a second, inside the request that carries the build, and renews the booking's lease every minute. Nothing calls the admin. The coordinator reads results from the bucket by itself.
-5. **End.** When every task succeeded, every shard is ok. Otherwise the launcher lists the tasks and says for each failed shard where it ran (task, execution, job, log link) and what to do. It gives the vCPU back.
+5. **End.** When every task succeeded, every shard is ok. Otherwise the launcher lists the tasks and says for each failed shard where it ran (task, execution, job, log link) and what to do. It gives the vCPU back. A task that dies is not started again (`--max-retries=0`): the coordinator deletes a chunk's input once it took the chunk in, and a shard begins at its first chunk, so a second start would wait ten minutes for an input that is gone and fail then. The Stage fails at once instead, and the operator Stages again.
 6. **Stop.** When the run is aborted, the launcher cancels the execution at once and waits up to 30 seconds for it to end.
 
 A task's entry point is `packages/admin-core/src/stage/pipeline/gcp/render-task.ts`. It is the install's shard (`stage/pipeline/shard-cli.ts`) with one thing before it: it registers the `gs` transport for the install's bucket. Then it installs the install's consumers and runs the shard's command line, nothing else. The transport and its Cloud Storage client live in the static generator (`@caelo-cms/static-generator/gcs`) and import nothing of the admin.
@@ -46,7 +46,7 @@ The admin deletes `runs/<run>/` when the run ends, and a kept object when nothin
 | read, 404 | `null` | not there yet: wait |
 | read or write, 401 or 403 | throws at once, with the grant to fix | not allowed: the chunk fails now, it is not waited out |
 | write, 200 | written | |
-| write of an object that exists (412, or 403 with the object there) | done | a task that was started again: the first writer's bytes stay |
+| write of an object that exists (412, or 403 with the object there) | done | a write tried again after its answer was lost: the first bytes stay |
 | 408, 429, 5xx, a network error | tried again after 0.2 s, 0.8 s and 2 s, then thrown | |
 
 Writes are create-only (`ifGenerationMatch=0`), so a shard can never replace an object, not even its own.
@@ -98,7 +98,7 @@ The cost is the read right. It covers only content as it is staged for publicati
 `ensureRenderJob` (provisioning `render-job-setup.ts`) is CLI-owned like the audit and capture jobs, because `upgrade` never runs Pulumi. The install wizard runs it after `pulumi up`, and every converge runs it again.
 
 - **Bucket:** private (uniform bucket-level access, public access prevention), in the install's region, no soft delete, lifecycle: delete under `runs/` after 1 day.
-- **Job:** the admin image by digest, 1 vCPU / 2 GiB per task, no fixed width (`--parallelism=0`; Cloud Run refuses a job whose width exceeds the quota, #1764), one retry per task, task timeout one hour (the admin's request limit), env `CAELO_PROVIDER` and `CAELO_PIPELINE_BUCKET`.
+- **Job:** the admin image by digest, 1 vCPU / 2 GiB per task, no fixed width (`--parallelism=0`; Cloud Run refuses a job whose width exceeds the quota, #1764), no retry of a task, task timeout one hour (the admin's request limit), env `CAELO_PROVIDER` and `CAELO_PIPELINE_BUCKET`.
 - **Admin env:** `CAELO_RENDER_JOB`, `CAELO_PIPELINE_BUCKET`.
 - **Infrastructure contract 34, roll configuration 5.** A release with this needs a converge; the converge job installs it from Settings → Updates.
 

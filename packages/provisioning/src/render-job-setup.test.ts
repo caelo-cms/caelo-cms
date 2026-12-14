@@ -235,8 +235,10 @@ describe("ensureRenderJob", () => {
     // (#1764): each execution names its own number of tasks.
     expect(flag(deploy, "parallelism")).toBe("0");
     expect(deploy.some((a) => a.startsWith("--tasks"))).toBe(false);
-    // A task that died starts once more; its outputs are never replaced.
-    expect(flag(deploy, "max-retries")).toBe("1");
+    // A task that dies is not started again: a second start would wait for
+    // chunk inputs the coordinator already took in and deleted, and fail the
+    // Stage ten minutes later instead of at once.
+    expect(flag(deploy, "max-retries")).toBe("0");
     expect(flag(deploy, "set-env-vars")).toBe(`CAELO_PROVIDER=gcp,CAELO_PIPELINE_BUCKET=${BUCKET}`);
     const line = deploy.join(" ");
     for (const banned of [

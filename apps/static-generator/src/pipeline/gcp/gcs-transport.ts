@@ -11,9 +11,9 @@
  *          refusal (401, 403) throws at once: the shard fails the chunk
  *          instead of waiting for an input it may never read.
  *   write  create-only. An object that exists is left as it is and the
- *          write counts as done: a task that was started again writes the
- *          same outputs, and the first writer's bytes stay. So nothing a
- *          shard wrote changes after the admin read it. The job's account
+ *          write counts as done: a write tried again after its answer was
+ *          lost finds its own object, and the first bytes stay. So nothing
+ *          a shard wrote changes after the admin read it. The job's account
  *          could not replace an object anyway (it may create, not delete).
  *
  * The transport takes URLs of its own bucket only (`CAELO_PIPELINE_BUCKET`

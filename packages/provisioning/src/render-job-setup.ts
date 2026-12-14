@@ -89,11 +89,15 @@ export const RENDER_TASK_MEMORY = "2Gi";
 const TASK_TIMEOUT = "3600s";
 
 /**
- * A task that died (its instance was lost, it ran out of memory) is started
- * once more. That is harmless: a shard's outputs are the same for a run,
- * and an output that exists is never replaced.
+ * A task that dies is not started again: the Stage fails at once, with
+ * where the task ran. A second start could not finish. The coordinator
+ * deletes a chunk's input once it took the chunk's output in, and a shard
+ * begins at its first chunk, so a restarted task would wait out the input
+ * wait (ten minutes) for an input that is gone and fail then, with the build's
+ * request and its CPU booking held meanwhile. Raise this only when a shard
+ * can skip the chunks the coordinator already has.
  */
-const MAX_RETRIES = 1;
+const MAX_RETRIES = 0;
 
 /**
  * Where a run's objects live in the pipeline bucket: everything of one run
