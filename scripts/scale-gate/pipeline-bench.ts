@@ -40,7 +40,6 @@ import {
   readSiteInputs,
 } from "@caelo-cms/static-generator";
 import { SQL } from "bun";
-import { sql } from "drizzle-orm";
 import { runPipelineBuild } from "../../packages/admin-core/src/stage/pipeline/coordinator.ts";
 import {
   childProcessLauncher,
@@ -95,21 +94,23 @@ async function main(): Promise<void> {
     : null;
   const inTx = <T>(holder: string, fn: (tx: TransactionRunner) => Promise<T>): Promise<T> =>
     adapter.withAdminTransaction(SYS, fn, { holder });
-  const [row] = await inTx(
-    "pipeline_bench.target",
-    async (tx) =>
-      (await tx.execute(sql`
-        SELECT id::text AS id, name, env, out_dir, base_url, robots_default, page_url_style
-        FROM deploy_targets WHERE name = 'staging'`)) as unknown as {
-        id: string;
-        name: string;
-        env: "staging";
-        out_dir: string;
-        base_url: string;
-        robots_default: "index" | "noindex";
-        page_url_style: "directory" | "no-extension";
-      }[],
-  );
+  // The target's row, as the system actor (the table is under row security).
+  const raw = new SQL(adminUrl, { max: 1 });
+  const [row] = (await raw.begin(async (tx) => {
+    await tx`SELECT set_config('caelo.actor_kind', 'system', true)`;
+    return tx`
+      SELECT id::text AS id, name, env, out_dir, base_url, robots_default, page_url_style
+      FROM deploy_targets WHERE name = 'staging'`;
+  })) as {
+    id: string;
+    name: string;
+    env: "staging";
+    out_dir: string;
+    base_url: string;
+    robots_default: "index" | "noindex";
+    page_url_style: "directory" | "no-extension";
+  }[];
+  await raw.end();
   if (!row) throw new Error("the database has no staging target");
   const target: DeployTarget = {
     id: row.id,
