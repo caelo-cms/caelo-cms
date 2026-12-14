@@ -403,6 +403,36 @@ describe("#1926 — the reference check kept per page", () => {
     );
   });
 
+  it("review of #2002 — the key rows' rebuild is refused while a Stage holds the staging publication, and runs once it has ended", async () => {
+    // A Stage writes the rows chunk by chunk under the lease; a rebuild in
+    // between would write a page's group from an array it read before.
+    const runId = crypto.randomUUID();
+    await site.sql(async (tx) => {
+      await tx`INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at)
+               VALUES (${runId}::uuid, ${site.stagingTargetId}::uuid, ${SYSTEM_ACTOR_ID}::uuid,
+                       'running', clock_timestamp())`;
+      await tx`INSERT INTO deploy_leases (name) VALUES ('staging-publication') ON CONFLICT DO NOTHING`;
+      await tx`UPDATE deploy_leases
+               SET holder_run_id = ${runId}::uuid, acquired_at = clock_timestamp(),
+                   expires_at = clock_timestamp() + interval '5 minutes'
+               WHERE name = 'staging-publication'`;
+    });
+    try {
+      await expect(
+        site.run("stage_build.rebuild_read_keys", { targetId: site.stagingTargetId }),
+      ).rejects.toThrow(`holds the staging publication (run ${runId})`);
+    } finally {
+      await site.sql(async (tx) => {
+        await tx`UPDATE deploy_leases SET holder_run_id = NULL, expires_at = NULL
+                 WHERE name = 'staging-publication'`;
+        await tx`UPDATE deploy_runs SET status = 'failed', finished_at = clock_timestamp()
+                 WHERE id = ${runId}::uuid`;
+      });
+    }
+    await site.run("stage_build.rebuild_read_keys", { targetId: site.stagingTargetId });
+    expect((await site.keyRowsDrift()).references).toEqual([0, 0]);
+  }, 120_000);
+
   it("review of #1972 — negative control: without its image keys, a page whose linked image is deleted is not checked again, and its record misses the broken link", async () => {
     const picture = await site.media("control-picture");
     const linker = await site.page("control-linker");

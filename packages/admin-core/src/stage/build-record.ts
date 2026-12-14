@@ -55,6 +55,7 @@ import {
 import {
   changeKeys,
   type ExecutionContext,
+  err,
   JOURNAL_KINDS,
   ok,
   STAGE_CLASSES,
@@ -69,6 +70,7 @@ import {
 } from "@caelo-cms/static-generator";
 import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
+import { lockLeaseRow } from "../deploy/deploy-lease.js";
 import { referenceRecordsMark } from "../links/reference-records.js";
 import { jsonbParam } from "../sql-helpers.js";
 
@@ -351,6 +353,14 @@ export const drainStageChangesOp = defineOperation({
  * rebuilt is tested (incremental and reference oracles). The marks are
  * left alone: what a rebuild writes is what the arrays say, whoever kept
  * them before.
+ *
+ * Review of #2002 — a Stage writes these rows chunk by chunk while it
+ * holds the staging publication lease, each chunk planned from the arrays
+ * it replaces. A rebuild between a chunk's commit and its own read of the
+ * arrays would write a page's group from the array it read before, and
+ * lose a reader. So the rebuild locks the lease's row for its transaction,
+ * as the preview keep-alive does: a Stage that starts meanwhile waits for
+ * it, and while a Stage holds the lease the rebuild is refused.
  */
 export const rebuildReadKeyRowsOp = defineOperation({
   name: "stage_build.rebuild_read_keys",
@@ -362,6 +372,15 @@ export const rebuildReadKeyRowsOp = defineOperation({
   input: z.object({ targetId: z.string().uuid() }).strict(),
   output: z.object({}),
   handler: async (_ctx, input, tx) => {
+    const lock = await lockLeaseRow(tx, "staging-publication", { skipLocked: false });
+    if (!lock.locked) {
+      return err({
+        kind: "HandlerError",
+        operation: "stage_build.rebuild_read_keys",
+        message: `A Stage holds the staging publication${lock.heldBy ? ` (run ${lock.heldBy.runId})` : ""} and writes these rows itself. Run the rebuild again once it has ended.`,
+        refusal: true,
+      });
+    }
     await rebuildKeyRows(tx, "deps", input.targetId);
     await rebuildKeyRows(tx, "references", input.targetId);
     return ok({});

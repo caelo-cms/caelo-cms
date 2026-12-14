@@ -282,6 +282,29 @@ describe("#2001 — the key rows of a big chrome: a few rows per page, a chunk a
     expect(await readers("target:chrome-new")).toHaveLength(PAGES - 1);
   }, 60_000);
 
+  it("review of #2002 — a page that loses a key of its group is no longer that key's reader; every other page still is", async () => {
+    const lost = shared[10] as string;
+    const write = (deps: readonly string[]) =>
+      adapter.withAdminTransaction(SYS, (tx: TransactionRunner) =>
+        writeRecordRows(tx, { runId: RUN, targetId: TARGET, fullBuild: false, keyRows: true }, [
+          rowOf(7, deps),
+        ]),
+      );
+    const everyPageBut = (...gone: number[]) =>
+      Array.from({ length: PAGES }, (_, i) => i)
+        .filter((i) => !gone.includes(i))
+        .map(pageId)
+        .sort();
+    await write(depsOf(7, ["target:chrome-new"]).filter((k) => k !== lost));
+    expect(await readers(lost)).toEqual(everyPageBut(6, 7));
+    // Its other shared keys still reach it, from wherever they sit now.
+    expect(await readers(shared[11] as string)).toEqual(everyPageBut(6));
+    expect(await readers("target:chrome-new")).toEqual(everyPageBut(6));
+    // The page takes the key again: back among its readers.
+    await write(depsOf(7, ["target:chrome-new"]));
+    expect(await readers(lost)).toEqual(everyPageBut(6));
+  }, 60_000);
+
   it("rows nobody kept are written anew from the arrays, a chunk at a time", async () => {
     await raw(async (tx) => {
       await tx`TRUNCATE key_rows_2001_statements`;
@@ -333,6 +356,38 @@ describe("#2001 — the key rows of a big chrome: a few rows per page, a chunk a
     expect(await counts()).toEqual({ own: 0, groupRows: 0, groups: 0 });
     const own = (await written()).filter((w) => w.table === "stage_page_dep_own_keys");
     expect(own.map((w) => w.op)).toEqual(["DELETE"]);
+    for (const w of await written()) expect(w.most).toBeLessThanOrEqual(STATEMENT_ROWS);
+  }, 60_000);
+
+  it("review of #2002 — many groups no page names any more go a bounded statement at a time", async () => {
+    // 25 groups of 270 keys, each named by one page: 6,750 group rows, more
+    // than one statement may delete.
+    const GROUPS = 25;
+    await raw(async (tx) => {
+      for (let g = 0; g < GROUPS; g++) {
+        const keys = Array.from({ length: SHARED + OWN }, (_, k) => `target:group-${g}-${k}`);
+        const hash = new Bun.CryptoHasher("sha256").update(`group-${g}`).digest("hex");
+        await tx`INSERT INTO stage_page_dep_key_groups (target_id, hash, keys)
+                 VALUES (${TARGET}::uuid, ${hash}, ${keys}::text[])`;
+        await tx`INSERT INTO stage_page_dep_group_keys (target_id, key, hash)
+                 SELECT ${TARGET}::uuid, k, ${hash} FROM unnest(${keys}::text[]) AS k`;
+        await tx`INSERT INTO stage_page_deps (target_id, page_id, deps, key_group)
+                 VALUES (${TARGET}::uuid, ${pageId(5000 + g)}::uuid, ${keys}::text[], ${hash})`;
+      }
+      await tx`TRUNCATE key_rows_2001_statements`;
+    });
+    expect((await counts()).groupRows).toBe(GROUPS * (SHARED + OWN));
+    await adapter.withAdminTransaction(SYS, async (tx: TransactionRunner) => {
+      const gone = (await tx.execute(sql`
+        DELETE FROM stage_page_deps WHERE target_id = ${TARGET}::uuid
+        RETURNING page_id::text AS page_id, key_group
+      `)) as unknown as { page_id: string; key_group: string | null }[];
+      expect(gone).toHaveLength(GROUPS);
+      await dropKeyRowsOf(tx, "deps", TARGET, gone);
+    });
+    expect(await counts()).toEqual({ own: 0, groupRows: 0, groups: 0 });
+    const deleted = (await written()).filter((w) => w.table === "stage_page_dep_group_keys");
+    expect(deleted.map((w) => w.op)).toEqual(["DELETE"]);
     for (const w of await written()) expect(w.most).toBeLessThanOrEqual(STATEMENT_ROWS);
   }, 60_000);
 });

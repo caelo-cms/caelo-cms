@@ -308,9 +308,11 @@ come back: with both conditions in one scan, Postgres 17 costs the
 page-keyed primary key as if it could skip to each key and reads every own
 row of the target (3,000 buffers for one reader at 3,620 pages, where the
 hash index reads 3 to 6, with statistics or without). The pages naming the
-groups are asked by the groups' hashes as values
-(`stage_page_deps_key_group_idx`): a join would be estimated from the
-column's few distinct values and read every page's row. A
+groups are looked up per group, by its hash, in a fenced lateral
+(`stage_page_deps_key_group_idx`): a plain join would be estimated from the
+column's few distinct values and read every page's row. All three lookups
+are one statement, so one snapshot: a check that read them in two could
+miss the pages a Stage moved from one group to another in between. A
 group is only ever a subset of the keys of each page that names it, and the
 own keys are a page's keys outside its group, so the readers are exactly
 the pages whose array holds the key, however the groups were chosen. Their

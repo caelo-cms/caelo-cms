@@ -606,19 +606,32 @@ async function dropUnnamedGroups(
     if (r?.named !== true) unnamed.push(hash);
   }
   if (unnamed.length === 0) return;
-  await executeWithCustomPlan(
-    tx,
-    sql`
-      WITH gone AS (
-        DELETE FROM ${sql.raw(groups)} g
-        WHERE g.target_id = ${targetId}::uuid AND g.hash = ANY(${textArray(unnamed)})
-        RETURNING g.hash, g.keys
-      )
-      DELETE FROM ${sql.raw(groupKeys)} k
-      USING gone CROSS JOIN LATERAL unnest(gone.keys) AS x(key)
-      WHERE k.target_id = ${targetId}::uuid AND k.key = x.key AND k.hash = gone.hash
-    `,
-  );
+  // Review of #2002 — their key rows by the primary key, at most
+  // KEY_ROWS_CHUNK a statement (a group holds hundreds of keys, and a write
+  // can leave many), then the sets themselves (one row each).
+  const sets = (await tx.execute(sql`
+    SELECT hash, keys FROM ${sql.raw(groups)}
+    WHERE target_id = ${targetId}::uuid AND hash = ANY(${textArray(unnamed)})
+  `)) as unknown as { hash: string; keys: string[] }[];
+  const rows = sets
+    .flatMap((g) => g.keys.map((key) => ({ key, hash: g.hash })))
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : a.hash < b.hash ? -1 : 1));
+  for (let at = 0; at < rows.length; at += KEY_ROWS_CHUNK) {
+    const slice = rows.slice(at, at + KEY_ROWS_CHUNK);
+    await executeWithCustomPlan(
+      tx,
+      sql`
+        DELETE FROM ${sql.raw(groupKeys)} k
+        USING unnest(${textArray(slice.map((r) => r.key))}, ${textArray(slice.map((r) => r.hash))})
+          AS x(key, hash)
+        WHERE k.target_id = ${targetId}::uuid AND k.key = x.key AND k.hash = x.hash
+      `,
+    );
+  }
+  await tx.execute(sql`
+    DELETE FROM ${sql.raw(groups)}
+    WHERE target_id = ${targetId}::uuid AND hash = ANY(${textArray(unnamed)})
+  `);
 }
 
 /**
@@ -694,44 +707,31 @@ function ownByKey(own: string, keys: readonly string[]): SQL {
   `;
 }
 
-/** The groups of `source` that hold any of `keys`: each with the keys of them it holds. */
-async function groupsHolding(
-  tx: TransactionRunner,
-  source: KeySource,
-  targetId: string,
-  keys: readonly string[],
-): Promise<Map<string, string[]>> {
-  const held = new Map<string, string[]>();
-  for (const r of (await tx.execute(sql`
-    SELECT hash, key FROM ${sql.raw(SOURCES[source].groupKeys)}
-    WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
-  `)) as unknown as { hash: string; key: string }[]) {
-    const list = held.get(r.hash) ?? [];
-    list.push(r.key);
-    held.set(r.hash, list);
-  }
-  return held;
-}
-
 /**
- * The pages naming any of `hashes`, by the groups' hashes as values: a join
+ * The groups holding any of `keys` (each with the keys of them it holds)
+ * and, per group, the pages naming it: a fenced group lookup and, for each
+ * group it finds, the pages by the group's hash (a lateral, fenced, so the
+ * planner looks the hash up in `*_key_group_idx` per group; a plain join
  * would be estimated from the column's few distinct values and read every
- * page's row, also for a group a handful of pages name.
+ * page's row, also for a group a handful of pages name). Part of one
+ * statement with the own rows (review of #2002): a check reading in two
+ * would miss the pages a Stage moved from one group to another between
+ * them.
  */
-async function pagesNaming(
-  tx: TransactionRunner,
-  source: KeySource,
-  targetId: string,
-  hashes: readonly string[],
-): Promise<{ page_id: string; key_group: string }[]> {
-  if (hashes.length === 0) return [];
-  return (await executeWithCustomPlan(
-    tx,
-    sql`
-      SELECT page_id::text AS page_id, key_group FROM ${sql.raw(SOURCES[source].arrays)}
-      WHERE target_id = ${targetId}::uuid AND key_group = ANY(${textArray(hashes)})
-    `,
-  )) as unknown as { page_id: string; key_group: string }[];
+function groupReaders(source: KeySource, targetId: string, keys: readonly string[]): SQL {
+  const { arrays, groupKeys } = SOURCES[source];
+  return sql`
+    SELECT a.page_id, h.keys
+    FROM (
+      SELECT g.hash, array_agg(g.key) AS keys FROM ${sql.raw(groupKeys)} g
+      WHERE g.target_id = ${targetId}::uuid AND g.key = ANY(${textArray(keys)})
+      GROUP BY g.hash OFFSET 0
+    ) h
+    CROSS JOIN LATERAL (
+      SELECT p.page_id FROM ${sql.raw(arrays)} p
+      WHERE p.target_id = ${targetId}::uuid AND p.key_group = h.hash OFFSET 0
+    ) a
+  `;
 }
 
 /**
@@ -749,20 +749,15 @@ export async function readersOf(
 ): Promise<Set<string>> {
   const out = new Set<string>();
   if (keys.length === 0) return out;
-  const { own, groupKeys } = SOURCES[source];
-  // The own rows' pages and the groups that hold a key, in one statement.
-  const hashes = new Set<string>();
+  const { own } = SOURCES[source];
   for (const r of (await tx.execute(sql`
-    SELECT DISTINCT o.page_id::text AS ref, false AS grouped FROM (${ownByKey(own, keys)}) o
-    WHERE o.target_id = ${targetId}::uuid
-    UNION ALL
-    SELECT DISTINCT hash, true FROM ${sql.raw(groupKeys)}
-    WHERE target_id = ${targetId}::uuid AND key = ANY(${textArray(keys)})
-  `)) as unknown as { ref: string; grouped: boolean }[]) {
-    if (r.grouped) hashes.add(r.ref);
-    else out.add(r.ref);
-  }
-  for (const r of await pagesNaming(tx, source, targetId, [...hashes])) out.add(r.page_id);
+    SELECT DISTINCT r.page_id::text AS page_id FROM (
+      SELECT o.page_id FROM (${ownByKey(own, keys)}) o WHERE o.target_id = ${targetId}::uuid
+      UNION ALL
+      SELECT g.page_id FROM (${groupReaders(source, targetId, keys)}) g
+    ) r
+  `)) as unknown as { page_id: string }[])
+    out.add(r.page_id);
   return out;
 }
 
@@ -782,14 +777,15 @@ export async function readerPairsOf(
   const add = (key: string, pageId: string): void => {
     out.set(`${key}\u0000${pageId}`, { key, pageId });
   };
+  // One statement (review of #2002, see groupReaders): an own row's key, or
+  // the keys of the group a page names.
   for (const r of (await tx.execute(sql`
-    SELECT o.key, o.page_id::text AS page_id FROM (${ownByKey(own, keys)}) o
+    SELECT ARRAY[o.key] AS keys, o.page_id::text AS page_id FROM (${ownByKey(own, keys)}) o
     WHERE o.target_id = ${targetId}::uuid
-  `)) as unknown as { key: string; page_id: string }[])
-    add(r.key, r.page_id);
-  const held = await groupsHolding(tx, source, targetId, keys);
-  for (const r of await pagesNaming(tx, source, targetId, [...held.keys()]))
-    for (const key of held.get(r.key_group) ?? []) add(key, r.page_id);
+    UNION ALL
+    SELECT g.keys::text[], g.page_id::text FROM (${groupReaders(source, targetId, keys)}) g
+  `)) as unknown as { keys: string[]; page_id: string }[])
+    for (const key of r.keys) add(key, r.page_id);
   return [...out.values()];
 }
 
