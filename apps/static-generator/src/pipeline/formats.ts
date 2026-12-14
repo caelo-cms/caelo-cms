@@ -182,6 +182,8 @@ export const chunkInputSchema = z
     runId: uuid,
     chunk: z.number().int().nonnegative(),
     modules: z.array(moduleDefinitionRowSchema),
+    /** Modules the chunk's pages name that are gone since the bundle was read. */
+    gone: z.array(uuid),
     instances: z.record(z.string(), chunkInstanceSchema),
     pages: z.array(chunkPageSchema).max(CHUNK_PAGES),
   })

@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Epic #1872 (the Stage pipeline) — the shard: renders the chunks of one
+ * run that its number names, with no database access
+ * (`docs/dev/stage-pipeline.md`, section 9).
+ *
+ * Its inputs are the run's manifest, the bundle the manifest names and one
+ * chunk input per chunk; its outputs are a pack and a result per chunk and
+ * one summary. It reads and writes them by the manifest's URLs, verifies
+ * the bundle against the manifest's digests, and never builds a URL of its
+ * own. The same function runs in the admin's child on a self-hosted
+ * install and in a task of a cloud install's render job.
+ */
+
+import { useVerdictStore } from "@caelo-cms/shared";
+import { BuildRefusal } from "../build-refusal.js";
+import { BuildVerdicts } from "../check-verdicts.js";
+import { decodeBundle, sha256Hex } from "./bundle.js";
+import { CORE_CONSUMERS, renderedPageOf, runConsumers } from "./consumers.js";
+import {
+  type ChunkInput,
+  type ChunkRef,
+  type ChunkResult,
+  chunksOfShard,
+  INPUT_POLL_MS,
+  PIPELINE_FORMAT,
+  type RunManifest,
+  runManifestSchema,
+  type SegmentName,
+  type ShardSummary,
+} from "./formats.js";
+import { buildPack } from "./pack.js";
+import { ChunkRenderer } from "./render-chunk.js";
+import { siteContextOf } from "./site-context.js";
+import { readObject, writeObject } from "./transports.js";
+
+/** A shard could not start: its invocation, manifest or bundle is not usable (exit 2). */
+export class ShardSetupError extends Error {
+  override readonly name = "ShardSetupError";
+}
+
+/** What a shard says of each chunk as it ends. */
+export interface ShardChunkEvent {
+  readonly kind: "chunk";
+  readonly index: number;
+  readonly ok: boolean;
+  readonly ms: number;
+}
+
+/** Read and check a run's manifest. */
+export async function readManifest(manifestUrl: string): Promise<RunManifest> {
+  const bytes = await readObject(manifestUrl);
+  if (bytes === null) throw new ShardSetupError(`the manifest is not at ${manifestUrl}`);
+  let json: unknown;
+  try {
+    json = JSON.parse(Buffer.from(bytes).toString("utf8"));
+  } catch {
+    throw new ShardSetupError("the manifest is not JSON");
+  }
+  const parsed = runManifestSchema.safeParse(json);
+  if (!parsed.success) {
+    throw new ShardSetupError(
+      `the manifest is not a version ${PIPELINE_FORMAT} manifest: ${parsed.error.message}`,
+    );
+  }
+  return parsed.data;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/** The chunk's input, waited for while the coordinator still writes it. */
+async function awaitInput(
+  chunk: ChunkRef,
+  waitMs: number,
+  signal: AbortSignal | undefined,
+): Promise<ChunkInput> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const bytes = await readObject(chunk.input);
+    if (bytes !== null) {
+      const input = JSON.parse(Buffer.from(bytes).toString("utf8")) as ChunkInput;
+      if (input.v !== PIPELINE_FORMAT || input.chunk !== chunk.index) {
+        throw new Error(
+          `the input of chunk ${chunk.index} is of format ${String(input.v)} and names chunk ${String(input.chunk)}`,
+        );
+      }
+      return input;
+    }
+    if (signal?.aborted) throw new Error("the shard was stopped while it waited for a chunk");
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `the input of chunk ${chunk.index} was not written within ${Math.round(waitMs / 1000)} s`,
+      );
+    }
+    await sleep(INPUT_POLL_MS);
+  }
+}
+
+/**
+ * Run shard `shard` of the run whose manifest is at `manifestUrl`.
+ *
+ * @returns whether every chunk of the shard rendered. A chunk that fails
+ *   ends the shard: its result names the failure, the later chunks are not
+ *   rendered (the run has failed).
+ * @throws ShardSetupError when the shard cannot start.
+ */
+export async function runShard(args: {
+  readonly manifestUrl: string;
+  readonly shard: number;
+  readonly onChunk?: (event: ShardChunkEvent) => void;
+  readonly signal?: AbortSignal;
+  /** How many shards whoever started this one runs (`CLOUD_RUN_TASK_COUNT`): must be the manifest's. */
+  readonly expectedShards?: number;
+}): Promise<{ readonly ok: boolean }> {
+  const started = Date.now();
+  const cpuStarted = process.cpuUsage();
+  const manifest = await readManifest(args.manifestUrl);
+  if (args.expectedShards !== undefined && args.expectedShards !== manifest.shards) {
+    throw new ShardSetupError(
+      `this shard was started as one of ${args.expectedShards}, the manifest plans ${manifest.shards}`,
+    );
+  }
+  if (!Number.isInteger(args.shard) || args.shard < 0 || args.shard >= manifest.shards) {
+    throw new ShardSetupError(
+      `shard ${args.shard} is not one of the run's ${manifest.shards} shards (0 to ${manifest.shards - 1})`,
+    );
+  }
+  const segments = new Map<SegmentName, Uint8Array>();
+  for (const ref of manifest.bundle) {
+    const bytes = await readObject(ref.url);
+    if (bytes === null) throw new ShardSetupError(`the bundle's "${ref.name}" segment is missing`);
+    if (bytes.length !== ref.bytes || sha256Hex(bytes) !== ref.sha256) {
+      throw new ShardSetupError(
+        `the bundle's "${ref.name}" segment is not the one the manifest names (its digest differs)`,
+      );
+    }
+    segments.set(ref.name, bytes);
+  }
+  const bundle = decodeBundle(segments);
+  segments.clear();
+  if (bundle.site.runId !== manifest.runId) {
+    throw new ShardSetupError("the bundle belongs to another run than the manifest");
+  }
+  const verdicts = BuildVerdicts.over(bundle.verdicts);
+  const setupMs = Date.now() - started;
+  const mine = chunksOfShard(manifest, args.shard);
+  const done: number[] = [];
+  let ok = true;
+  try {
+    const renderer = new ChunkRenderer(siteContextOf(bundle));
+    const ctx = renderer.context;
+    for (const chunk of mine) {
+      const at = Date.now();
+      const base = {
+        v: PIPELINE_FORMAT,
+        runId: manifest.runId,
+        chunk: chunk.index,
+        shard: args.shard,
+      } as const;
+      let result: ChunkResult;
+      try {
+        const input = await awaitInput(chunk, manifest.inputWaitMs, args.signal);
+        const rendered = await renderer.render(input);
+        const checked = await runConsumers(
+          rendered.pages.map(renderedPageOf),
+          { targets: ctx.targets, env: "staging" },
+          CORE_CONSUMERS,
+        );
+        const pack = buildPack({ runId: manifest.runId, chunk: chunk.index }, rendered, checked);
+        const index = Buffer.from(JSON.stringify(pack.index), "utf8");
+        await writeObject(chunk.pack, pack.files);
+        await writeObject(chunk.packIndex, index);
+        result = {
+          ...base,
+          ok: true,
+          pages: pack.index.pages.length,
+          files:
+            pack.index.pages.reduce((n, p) => n + p.files.length, 0) + pack.index.shared.length,
+          pack: { bytes: pack.files.length, sha256: sha256Hex(pack.files) },
+          packIndex: { bytes: index.length, sha256: sha256Hex(index) },
+          phases: [...rendered.phases],
+        };
+      } catch (e) {
+        ok = false;
+        result = {
+          ...base,
+          ok: false,
+          error: {
+            kind: e instanceof BuildRefusal ? "refusal" : "failure",
+            message: (e instanceof Error ? (e.stack ?? e.message) : String(e)).slice(0, 20_000),
+          },
+        };
+      }
+      // Last: a result that exists means its pack is complete.
+      await writeObject(chunk.result, JSON.stringify(result));
+      args.onChunk?.({ kind: "chunk", index: chunk.index, ok: result.ok, ms: Date.now() - at });
+      if (!result.ok) break;
+      done.push(chunk.index);
+    }
+    if (ok) {
+      const usage = verdicts.usage();
+      const cpu = process.cpuUsage(cpuStarted);
+      const summary: ShardSummary = {
+        v: PIPELINE_FORMAT,
+        runId: manifest.runId,
+        shard: args.shard,
+        chunks: done,
+        peakRssMb: Math.round(process.resourceUsage().maxRSS / 1024),
+        cpuMs: Math.round((cpu.user + cpu.system) / 1000),
+        phases: [{ phase: "bundle", ms: setupMs }],
+        verdicts: { added: usage.added.toString("base64"), used: usage.used.toString("base64") },
+      };
+      await writeObject(manifest.summaries[args.shard] as string, JSON.stringify(summary));
+    }
+  } finally {
+    useVerdictStore(null);
+  }
+  return { ok };
+}

@@ -41,7 +41,7 @@ export const ORACLE_SYS: ExecutionContext = {
 export const ORACLE_HUMAN: ExecutionContext = { ...ORACLE_SYS, actorKind: "human" };
 const HUMAN = ORACLE_HUMAN;
 const BASE = "https://www.example.com";
-const ORACLE_TARGET_ID = "00000000-0000-4000-8000-000000001881";
+export const ORACLE_TARGET_ID = "00000000-0000-4000-8000-000000001881";
 
 /** How a Stage was planned, as deploy.trigger answers it. */
 export type OracleStagePlan =
@@ -724,7 +724,7 @@ export class OracleSite {
 }
 
 /** Every file under `dir`, relative, sorted. */
-async function filesOf(dir: string): Promise<string[]> {
+export async function filesOf(dir: string): Promise<string[]> {
   const out: string[] = [];
   const walk = async (d: string): Promise<void> => {
     for (const e of await readdir(d, { withFileTypes: true })) {
@@ -738,7 +738,7 @@ async function filesOf(dir: string): Promise<string[]> {
 }
 
 /** A file's bytes as compared: the routing manifest without what names the run. */
-async function comparable(dir: string, rel: string): Promise<string> {
+export async function comparable(dir: string, rel: string): Promise<string> {
   const text = await readFile(join(dir, rel), "utf8");
   if (rel !== "routing-manifest.json") return text;
   const { runId: _r, builtAt: _b, target: _t, ...rest } = JSON.parse(text) as Record<

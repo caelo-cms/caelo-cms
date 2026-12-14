@@ -84,17 +84,28 @@ the store's choice.
 A shard never builds a URL, never lists, and never deletes. All JSON is
 UTF-8 without a byte order mark. Objects are not compressed in version 1.
 
-The coordinator's key names (a shard does not depend on them):
+The coordinator's key names (`pipelineKeys` and `keyClass` in
+`packages/admin-core/src/stage/pipeline/store.ts`; a shard does not depend on
+them). A key's first segments say who writes it and how long it lives:
 
 ```
-<run>/manifest.json
-<run>/bundle/<segment>.<sha256, 16 hex>
-<run>/chunks/<index>.in.json
-<run>/chunks/<index>.pack
-<run>/chunks/<index>.index.json
-<run>/chunks/<index>.result.json
-<run>/shards/<shard>.json
+runs/<run>/in/manifest.json            coordinator writes, shards read; ends with the run
+runs/<run>/in/bundle/<segment>.<sha256, 16 hex>
+runs/<run>/in/chunks/<index>.json
+runs/<run>/out/chunks/<index>.pack     shards write, the coordinator reads; ends with the run
+runs/<run>/out/chunks/<index>.index.json
+runs/<run>/out/chunks/<index>.result.json
+runs/<run>/out/shards/<shard>.json
+packs/<run>/<index>.json               the coordinator's validated copy of a pack index;
+                                       kept while a page row names it
 ```
+
+A store hands out a write URL only for `runs/<run>/out/` keys and a read URL
+only for `runs/<run>/in/` keys. Everything under `runs/` may be deleted once
+its run has ended (the coordinator does; a bucket's lifecycle rule is the
+backstop); every other prefix outlives runs and is collected by the
+coordinator alone. One run per staging target is in flight at a time (the
+staging publication lease).
 
 ## 4. The run manifest
 
@@ -210,9 +221,12 @@ file's bytes in `pack`.
 | `findings` | what the consumers found on it (`Finding[]`, section 10) |
 | `consumers` | per consumer name, what that consumer keeps for the page (optional) |
 
-The pack's files are needed until they are published; the index is kept for
-as long as a page row names it (a Stage that keeps the page reads its entries
-from there).
+The pack's files are needed until they are published, and a later Stage
+never reads them: the files of a page it keeps come from the build staging
+serves. The coordinator validates the index and keeps its own copy of it
+(`packs/<run>/<index>.json`) for as long as a page row names it: a Stage that
+keeps the page reads its entries from there. What a shard wrote ends with the
+run.
 
 ## 8. The chunk result and the shard summary
 
@@ -280,7 +294,7 @@ the chunk it renders (in pieces of 8 MB of HTML), whatever the site's size.
 
 ## 10. Interfaces
 
-### For whatever starts shards (`packages/admin-core/src/stage/pipeline/launcher.ts`)
+### For whatever starts shards (`packages/admin-core/src/stage/pipeline/store.ts`, `launcher.ts`)
 
 ```ts
 /** Where a run's objects live, and how a shard reaches them. */
@@ -291,6 +305,8 @@ interface PipelineStore {
   /** `length` bytes of an object from `start` (the coordinator reads a pack file by file). */
   getRange(key: string, start: number, length: number): Promise<Uint8Array>;
   delete(keys: readonly string[]): Promise<void>;
+  /** Everything under a key prefix (a run's objects when it ends). */
+  deletePrefix(prefix: string): Promise<void>;
   /** The URL a shard reads `key` from, valid for the run. */
   readUrl(key: string): Promise<string>;
   /** The URL a shard writes `key` to, valid for the run. */
@@ -317,6 +333,13 @@ interface ShardRun {
   onChunk?(listener: (index: number) => void): void;
 }
 ```
+
+The coordinator (`coordinator.ts`, `runPipelineBuild`) takes the install's
+store and launcher and, optionally, a local pair: when the install's
+`shardsFor` answers 0, the run's objects stay in a directory on the admin's
+own disk and the admin's child renders them; only the kept pack indexes go to
+the install's store. A launcher without `onChunk` is polled: one read per
+shard and poll, for that shard's next result.
 
 Self-hosted has both in this repo: a directory store with `file://` URLs and
 a launcher that spawns the shard CLI (as many shards as the machine has

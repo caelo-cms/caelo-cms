@@ -15,6 +15,7 @@ export {
 export {
   type BuildFileWrite,
   type BuildOutput,
+  DiskOutput,
   FilesInFlight,
 } from "./build-output.js";
 // Epic #1872 (#1878–#1881) — the Stage's build record: the site files
@@ -44,8 +45,14 @@ export {
 } from "./build-record/record-io.js";
 export { SiteFiles } from "./build-record/site-files.js";
 export { RENDER_EPOCH } from "./build-record/site-key.js";
+export { BuildRefusal } from "./build-refusal.js";
 // #1875 D2 — the check verdicts a build leaves, stored after its transaction.
-export { storeVerdicts, type VerdictWrites } from "./check-verdicts.js";
+export {
+  BuildVerdicts,
+  storeVerdicts,
+  storeVerdictsAfterBuild,
+  type VerdictWrites,
+} from "./check-verdicts.js";
 export { withChunkTransactions } from "./chunk-transactions.js";
 // docs/dev/search-engine-feed.md — what a build changes live per page.
 export {
@@ -105,18 +112,74 @@ export {
 export { type MediaDelivery, MediaPass } from "./media-pass.js";
 // SEO fill-once at the build: the admin's start gate and a Stage by reach (#1882).
 export {
+  MissingMetaDescriptionRefusal,
   type MissingMetaDescriptions,
   pagesMissingMetaDescription,
 } from "./missing-meta-descriptions.js";
 // #802 — the file the designated 404 page ships as (the quality audit
 // loads it there, not at the page's own path).
 export { NOT_FOUND_PAGE_FILE } from "./not-found-page.js";
+export type { PageRow } from "./page-batch.js";
 export {
   axisSpecHash,
   cachedPinnedFaceSlices,
   type PinnedSlice,
   type SliceManifest,
 } from "./pinned-font-delivery.js";
+// Epic #1872 — the Stage pipeline (docs/dev/stage-pipeline.md): the formats
+// of a run's objects, the coordinator's reads and assembly, and the shard.
+export {
+  decodeBundle,
+  type EncodedSegment,
+  encodeBundle,
+  sha256Hex,
+} from "./pipeline/bundle.js";
+export { readChunkInput } from "./pipeline/chunk-read.js";
+export {
+  type BatchConsumer,
+  CORE_CONSUMERS,
+  consumersFingerprint,
+} from "./pipeline/consumers.js";
+export {
+  CHUNK_PAGES,
+  type ChunkInput,
+  type ChunkRef,
+  type ChunkResult,
+  chunkResultSchema,
+  type Finding,
+  INPUT_POLL_MS,
+  type PackFile,
+  type PackIndex,
+  type PackPage,
+  PIPELINE_FORMAT,
+  packIndexSchema,
+  type RunManifest,
+  runManifestSchema,
+  type SegmentRef,
+  type ShardSummary,
+  shardSummarySchema,
+} from "./pipeline/formats.js";
+export { packFileBytes } from "./pipeline/pack.js";
+export { assertServableSite, chunkPagesOf, chunksOf } from "./pipeline/preflight.js";
+export { fileHash } from "./pipeline/render-chunk.js";
+export { runShard, type ShardChunkEvent, ShardSetupError } from "./pipeline/shard.js";
+export {
+  type AssembledSite,
+  type AssemblyPage,
+  SiteAssembly,
+} from "./pipeline/site-assembly.js";
+export { type SiteContext, siteContextOf } from "./pipeline/site-context.js";
+export {
+  type MediaRow,
+  type PageFaceRow,
+  readSiteInputs,
+  type SiteInputs,
+  type SiteSegment,
+} from "./pipeline/site-inputs.js";
+export {
+  type ObjectTransport,
+  registerTransport,
+} from "./pipeline/transports.js";
 export {
   chunkedFileStream,
   digestBytes,

@@ -103,20 +103,41 @@ function jsonb(value: unknown): ReturnType<typeof sql> {
  * substitution semantics. Returns undefined on null / malformed /
  * non-object so compose falls back to field defaults.
  */
-function parseContentValues(raw: string | null): Record<string, unknown> | undefined {
+export function parseContentValues(raw: string | null): Record<string, unknown> | undefined {
   if (!raw) return undefined;
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    const obj = parsed as Record<string, unknown>;
-    return Object.keys(obj).length > 0 ? obj : undefined;
+    return contentValuesOf(JSON.parse(raw) as unknown);
   } catch {
     return undefined;
   }
 }
 
+/**
+ * Parsed `content_instances.values` as the composer takes them: the object
+ * when it has a key, else undefined (see {@link parseContentValues}).
+ */
+export function contentValuesOf(parsed: unknown): Record<string, unknown> | undefined {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const obj = parsed as Record<string, unknown>;
+  return Object.keys(obj).length > 0 ? obj : undefined;
+}
+
 /** Placements grouped into composer blocks. */
 export function groupModulesByBlock(rows: readonly ModuleRow[]): ComposeBlock[] {
+  return composeBlocksOf(rows.map((r) => ({ ...r, values: parseContentValues(r.content_values) })));
+}
+
+/**
+ * Placements with their values parsed, grouped into composer blocks: the
+ * Stage pipeline's shards (epic #1872) get the values parsed with their
+ * chunk.
+ */
+export function composeBlocksOf(
+  rows: readonly (Pick<
+    ModuleRow,
+    "block_name" | "module_id" | "module" | "content_instance_id" | "nosnippet" | "variant"
+  > & { readonly values: Record<string, unknown> | undefined })[],
+): ComposeBlock[] {
   const grouped = new Map<string, ComposeBlock["modules"]>();
   for (const r of rows) {
     const arr = grouped.get(r.block_name) ?? [];
@@ -128,7 +149,7 @@ export function groupModulesByBlock(rows: readonly ModuleRow[]): ComposeBlock[] 
       css: r.module.css,
       js: r.module.js,
       fields: r.module.fields,
-      contentValues: parseContentValues(r.content_values),
+      contentValues: r.values,
       ...(r.variant
         ? { sourceInstanceId: r.content_instance_id }
         : { contentInstanceId: r.content_instance_id }),
@@ -222,7 +243,7 @@ const PLACEMENT_READS = 3;
  * the values are those of the code that renders them. The join keeps the
  * filters: a placement of a deleted or chat-branch module renders nothing.
  */
-async function readPlacements(
+export async function readPlacements(
   tx: TransactionRunner,
   pageIds: readonly string[],
   modules: ModuleDefinitions,

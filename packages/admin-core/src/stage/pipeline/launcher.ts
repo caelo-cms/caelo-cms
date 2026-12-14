@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Epic #1872 (the Stage pipeline) — what starts the shards of one run
+ * (`docs/dev/stage-pipeline.md`, section 10).
+ *
+ * The coordinator plans how many shards a run gets and hands the launcher
+ * the manifest's URL; the launcher starts them and says when each has
+ * ended. Here: one shard in the coordinator's own process
+ * ({@link inProcessLauncher}, the first milestone and the tests) and shards
+ * as child processes of the admin ({@link childProcessLauncher}, a
+ * self-hosted install). A cloud install starts one execution of its render
+ * job instead.
+ */
+
+import { spawn } from "node:child_process";
+import { availableParallelism } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { runShard } from "@caelo-cms/static-generator";
+
+/** How one shard ended. */
+export interface ShardEnd {
+  readonly shard: number;
+  readonly ok: boolean;
+  readonly message?: string;
+}
+
+/** The shards of one run, started. */
+export interface ShardRun {
+  /** Resolves when every shard has ended, with each one's outcome. Never rejects. */
+  readonly ended: Promise<readonly ShardEnd[]>;
+  /** Called for each chunk whose result a shard reports written; without it the coordinator polls the store. */
+  onChunk?(listener: (index: number) => void): void;
+}
+
+/** Starts the shards of one run. */
+export interface ShardLauncher {
+  /** How many shards this install runs for a Stage that renders `pages` pages. */
+  shardsFor(pages: number): Promise<number>;
+  start(args: {
+    readonly runId: string;
+    readonly manifestUrl: string;
+    readonly shards: number;
+    /** Aborted when the run fails or is stopped: every shard ends. */
+    readonly signal: AbortSignal;
+  }): Promise<ShardRun>;
+}
+
+/** A listener list a run's `onChunk` feeds. */
+class ChunkEvents {
+  readonly #listeners: ((index: number) => void)[] = [];
+  readonly #seen: number[] = [];
+  emit(index: number): void {
+    this.#seen.push(index);
+    for (const l of this.#listeners) l(index);
+  }
+  listen(listener: (index: number) => void): void {
+    this.#listeners.push(listener);
+    for (const index of this.#seen) listener(index);
+  }
+}
+
+/**
+ * One shard, in this process. No process boundary and no second heap: for
+ * tests and for measuring what the pipeline costs without one. The shard
+ * still reads and writes every object through its URLs.
+ */
+export const inProcessLauncher: ShardLauncher = {
+  shardsFor: async () => 1,
+  async start({ manifestUrl, shards, signal }) {
+    const events = new ChunkEvents();
+    const one = (shard: number): Promise<ShardEnd> =>
+      runShard({ manifestUrl, shard, signal, onChunk: (e) => events.emit(e.index) }).then(
+        ({ ok }) => ({ shard, ok, ...(ok ? {} : { message: "a chunk failed" }) }),
+        (e: unknown) => ({
+          shard,
+          ok: false,
+          message: e instanceof Error ? e.message : String(e),
+        }),
+      );
+    // In one process the shards take turns: the verdict store is the process's.
+    const ended = (async () => {
+      const out: ShardEnd[] = [];
+      for (let shard = 0; shard < shards; shard += 1) out.push(await one(shard));
+      return out;
+    })();
+    return { ended, onChunk: (listener) => events.listen(listener) };
+  },
+};
+
+/** The most shards a self-hosted install runs. */
+export const MAX_LOCAL_SHARDS = 5;
+
+/** Pages below which one shard renders: a second one would start for nothing. */
+export const SINGLE_SHARD_PAGES = 1500;
+
+/** The shard's command line, from this package's place in the workspace. */
+export function resolveShardCli(): string {
+  const override = process.env.CAELO_SHARD_CLI;
+  if (override) return override;
+  const here = dirname(fileURLToPath(import.meta.url));
+  return join(here, "../../../../../apps/static-generator/src/pipeline/shard-cli.ts");
+}
+
+/** A child's environment: the parent's without anything that names a database. */
+export function shardEnv(parent: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(parent)) {
+    if (/DATABASE|PGPASS|PGHOST|PGUSER|PGPORT|_ROLE_PASSWORD|SECRET|KEK|TOKEN/i.test(name))
+      continue;
+    env[name] = value;
+  }
+  return env;
+}
+
+/**
+ * Shards as child processes of the admin, each without database access:
+ * as many as the machine has cores, at most {@link MAX_LOCAL_SHARDS}
+ * (`CAELO_PIPELINE_SHARDS` fixes the number).
+ */
+export function childProcessLauncher(cliPath: string = resolveShardCli()): ShardLauncher {
+  return {
+    async shardsFor(pages) {
+      const asked = Number(process.env.CAELO_PIPELINE_SHARDS);
+      if (Number.isInteger(asked) && asked >= 1) return Math.min(asked, 64);
+      if (pages < SINGLE_SHARD_PAGES) return 1;
+      return Math.max(1, Math.min(MAX_LOCAL_SHARDS, availableParallelism()));
+    },
+    async start({ manifestUrl, shards, signal }) {
+      const events = new ChunkEvents();
+      const one = (shard: number): Promise<ShardEnd> =>
+        new Promise((done) => {
+          const child = spawn(
+            "bun",
+            ["run", cliPath, "--manifest", manifestUrl, "--shard", String(shard)],
+            { stdio: ["ignore", "pipe", "pipe"], env: shardEnv(process.env) },
+          );
+          let stderr = "";
+          let buffered = "";
+          child.stdout.setEncoding("utf8");
+          child.stdout.on("data", (text: string) => {
+            buffered += text;
+            for (;;) {
+              const end = buffered.indexOf("\n");
+              if (end === -1) break;
+              const line = buffered.slice(0, end);
+              buffered = buffered.slice(end + 1);
+              try {
+                const event = JSON.parse(line) as { kind?: unknown; index?: unknown };
+                if (event.kind === "chunk" && typeof event.index === "number")
+                  events.emit(event.index);
+              } catch {
+                // Not a line of the shard's protocol: nothing depends on it.
+              }
+            }
+          });
+          child.stderr.setEncoding("utf8");
+          child.stderr.on("data", (text: string) => {
+            stderr = (stderr + text).slice(-8000);
+          });
+          const stop = (): void => {
+            child.kill("SIGTERM");
+          };
+          signal.addEventListener("abort", stop, { once: true });
+          child.on("error", (e) => {
+            signal.removeEventListener("abort", stop);
+            done({ shard, ok: false, message: `the shard could not start: ${e.message}` });
+          });
+          child.on("close", (code, killedBy) => {
+            signal.removeEventListener("abort", stop);
+            if (code === 0) done({ shard, ok: true });
+            else
+              done({
+                shard,
+                ok: false,
+                message: `shard ${shard} ended with ${killedBy ?? `exit ${code}`}${stderr ? `: ${stderr.trim()}` : ""}`,
+              });
+          });
+        });
+      const ended = Promise.all(Array.from({ length: shards }, (_, shard) => one(shard)));
+      return { ended, onChunk: (listener) => events.listen(listener) };
+    },
+  };
+}

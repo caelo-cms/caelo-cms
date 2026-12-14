@@ -2785,7 +2785,7 @@ function parsePluginCspSources(asset: {
 }
 
 /** #1454 — the Owner's stored policy (a stored default, migration 0639; no fallback here). */
-async function readSiteSecurityPolicy(tx: TransactionRunner): Promise<SiteSecurityPolicy> {
+export async function readSiteSecurityPolicy(tx: TransactionRunner): Promise<SiteSecurityPolicy> {
   const rows = (await tx.execute(sql`
     SELECT security_headers FROM site_settings WHERE id = 1
   `)) as unknown as { security_headers: unknown }[];
@@ -2799,14 +2799,14 @@ async function readSiteSecurityPolicy(tx: TransactionRunner): Promise<SiteSecuri
 }
 
 /** #1461 — one row of `static_files` as the build ships it. */
-interface StaticFileRow {
+export interface StaticFileRow {
   readonly path: string;
   readonly content_type: StaticFileContentType;
   readonly body: string;
 }
 
 /** #1461 — the site's static files. The table is capped, so this stays small. */
-async function loadStaticFiles(tx: TransactionRunner): Promise<StaticFileRow[]> {
+export async function loadStaticFiles(tx: TransactionRunner): Promise<StaticFileRow[]> {
   return (await tx.execute(sql`
     SELECT path, content_type, body FROM static_files WHERE deleted_at IS NULL ORDER BY path
   `)) as unknown as StaticFileRow[];
@@ -2852,7 +2852,7 @@ export function assertStaticFilesFit(
 }
 
 /** #1257 — every page path of the build's env (the follow-up collision check). */
-async function loadAllPagePaths(
+export async function loadAllPagePaths(
   tx: TransactionRunner,
   statusFilter: ReturnType<typeof sql.raw>,
 ): Promise<string[]> {
@@ -2896,7 +2896,7 @@ interface BuiltPage {
 /** Builds a self-hosted target keeps under `builds/` for rollback. */
 export const DEFAULT_RETAINED_BUILDS = 5;
 
-async function pruneOldBuilds(
+export async function pruneOldBuilds(
   buildsDir: string,
   keep: ReadonlySet<string>,
   retain: number,

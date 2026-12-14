@@ -34,7 +34,11 @@ import {
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import type { ContentTimes } from "./content-times.js";
-import { type ModuleDefinitions, nestedResourceOf } from "./module-definitions.js";
+import {
+  type ModuleDefinition,
+  type ModuleDefinitions,
+  nestedResourceOf,
+} from "./module-definitions.js";
 
 /**
  * The renderer stops at depth 8, so 8 rounds of reference-following is
@@ -79,6 +83,8 @@ export async function loadNestedModules(
   listRefs: readonly NestedRefValue[] = [],
 ): Promise<LoadedNestedModules> {
   const modules = new Map<string, NestedModuleResource>();
+  const definitionsRead = new Map<string, ModuleDefinition>();
+  const modulesAsked = new Set<string>();
   const instances = new Map<string, NestedContentInstanceResource>();
   const times = new Map<ReadKey, number>();
   const tried = new Set<string>();
@@ -105,8 +111,10 @@ export async function loadNestedModules(
     if (moduleIds.length > 0) {
       // #1876 S3 — the build's definitions at the modules' current
       // versions: the code is read only where the cache does not hold it.
+      for (const id of moduleIds) modulesAsked.add(id);
       for (const [id, def] of await definitions.current(tx, moduleIds)) {
         modules.set(id, nestedResourceOf(def));
+        definitionsRead.set(id, def);
         times.set(readKey.module(id), def.updatedAt);
       }
     }
@@ -142,6 +150,7 @@ export async function loadNestedModules(
     modules: [...modules.values()],
     contentInstanceIds: [...instances.keys()],
     contentTimes: times,
+    read: { definitions: definitionsRead, modulesAsked },
   };
 }
 
@@ -174,6 +183,16 @@ export interface LoadedNestedModules extends NestedRenderResolver {
   readonly contentInstanceIds: readonly string[];
   /** Review of #1972 — the nested modules' and instances' dates (content-times.ts). */
   readonly contentTimes: ContentTimes;
+  /**
+   * Epic #1872 (the Stage pipeline) — what {@link loadNestedModules} read:
+   * each nested module's definition at its version, and every module id the
+   * refs named (one without a definition is gone). The coordinator writes a
+   * chunk from them; absent on a resolver built over rows already read.
+   */
+  readonly read?: {
+    readonly definitions: ReadonlyMap<string, ModuleDefinition>;
+    readonly modulesAsked: ReadonlySet<string>;
+  };
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

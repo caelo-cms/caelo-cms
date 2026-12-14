@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Epic #1872 (the Stage pipeline) — where a run's objects live, and how a
+ * shard reaches them (`docs/dev/stage-pipeline.md`, section 10).
+ *
+ * The coordinator writes the manifest, the bundle and the chunk inputs and
+ * reads the packs and results; a shard reads and writes the same objects by
+ * the URLs the store hands out. A self-hosted install keeps them in a
+ * directory beside the target's builds and hands out `file://` URLs
+ * ({@link DirectoryStore}); a cloud install supplies a bucket.
+ */
+
+import { randomUUID } from "node:crypto";
+import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
+
+/** Where a run's objects live. Keys are `/`-separated and relative. */
+export interface PipelineStore {
+  put(key: string, body: Uint8Array | string): Promise<void>;
+  /** The object, or null when it is not there. */
+  get(key: string): Promise<Uint8Array | null>;
+  /** `length` bytes of an object from `start`. */
+  getRange(key: string, start: number, length: number): Promise<Uint8Array>;
+  delete(keys: readonly string[]): Promise<void>;
+  /** Everything under a key prefix (a run's objects, once nothing names them). */
+  deletePrefix(prefix: string): Promise<void>;
+  /** The URL a shard reads `key` from, valid for the run. */
+  readUrl(key: string): Promise<string>;
+  /** The URL a shard writes `key` to, valid for the run. */
+  writeUrl(key: string): Promise<string>;
+}
+
+/** {@link PipelineStore} in a directory, with `file://` URLs. */
+export class DirectoryStore implements PipelineStore {
+  readonly #root: string;
+
+  /** @param root the directory the keys resolve in; created on first write. */
+  constructor(root: string) {
+    this.#root = resolve(root);
+  }
+
+  /** The file of `key`, refusing a key that leaves the store. */
+  #path(key: string): string {
+    const path = resolve(this.#root, key);
+    if (!path.startsWith(`${this.#root}${sep}`)) {
+      throw new Error(`pipeline store: key "${key}" leaves the store`);
+    }
+    return path;
+  }
+
+  async put(key: string, body: Uint8Array | string): Promise<void> {
+    const path = this.#path(key);
+    await mkdir(dirname(path), { recursive: true });
+    // A reader (a shard polling for a chunk input) never sees a part of it.
+    const tmp = `${path}.tmp-${randomUUID()}`;
+    await writeFile(tmp, body);
+    await rename(tmp, path);
+  }
+
+  async get(key: string): Promise<Uint8Array | null> {
+    try {
+      return await readFile(this.#path(key));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw e;
+    }
+  }
+
+  async getRange(key: string, start: number, length: number): Promise<Uint8Array> {
+    const file = await open(this.#path(key), "r");
+    try {
+      const out = Buffer.alloc(length);
+      const { bytesRead } = await file.read(out, 0, length, start);
+      if (bytesRead !== length) {
+        throw new Error(
+          `pipeline store: "${key}" holds ${bytesRead} of the ${length} bytes asked from ${start}`,
+        );
+      }
+      return out;
+    } finally {
+      await file.close();
+    }
+  }
+
+  async delete(keys: readonly string[]): Promise<void> {
+    await Promise.all(keys.map((key) => rm(this.#path(key), { force: true })));
+  }
+
+  async deletePrefix(prefix: string): Promise<void> {
+    await rm(this.#path(prefix), { recursive: true, force: true });
+  }
+
+  async readUrl(key: string): Promise<string> {
+    return pathToFileURL(this.#path(key)).href;
+  }
+
+  async writeUrl(key: string): Promise<string> {
+    return pathToFileURL(this.#path(key)).href;
+  }
+}
+
+/**
+ * The keys of the pipeline's objects. A key's first segments say who
+ * writes it and how long it lives ({@link keyClass}); a shard does not
+ * depend on the names, the manifest hands it URLs.
+ *
+ * - `runs/<run>/in/…`: written by the coordinator, read by the shards,
+ *   needed until the run ends.
+ * - `runs/<run>/out/…`: written by the shards, read by the coordinator,
+ *   needed until the run ends. Untrusted.
+ * - `packs/<run>/<chunk>.json`: the coordinator's own copy of a pack index
+ *   it validated, kept for as long as a page row names it (a Stage that
+ *   keeps the page reads its entries there).
+ */
+export const pipelineKeys = {
+  /** Everything of one run that ends with it. */
+  runPrefix: (runId: string): string => `runs/${runId}`,
+  manifest: (runId: string): string => `runs/${runId}/in/manifest.json`,
+  segment: (runId: string, name: string, sha256: string): string =>
+    `runs/${runId}/in/bundle/${name}.${sha256.slice(0, 16)}`,
+  input: (runId: string, chunk: number): string => `runs/${runId}/in/chunks/${chunk}.json`,
+  pack: (runId: string, chunk: number): string => `runs/${runId}/out/chunks/${chunk}.pack`,
+  packIndex: (runId: string, chunk: number): string =>
+    `runs/${runId}/out/chunks/${chunk}.index.json`,
+  result: (runId: string, chunk: number): string => `runs/${runId}/out/chunks/${chunk}.result.json`,
+  summary: (runId: string, shard: number): string => `runs/${runId}/out/shards/${shard}.json`,
+  /** The kept pack indexes of one run. */
+  keptPrefix: (runId: string): string => `packs/${runId}`,
+  keptIndex: (runId: string, chunk: number): string => `packs/${runId}/${chunk}.json`,
+} as const;
+
+/**
+ * Who writes a key and how long it lives:
+ * - `run-in`: the coordinator writes it, shards read it, it ends with its run;
+ * - `run-out`: a shard writes it, it ends with its run;
+ * - `kept`: the coordinator writes it, and it outlives its run.
+ *
+ * A store hands out a write URL only for `run-out` keys and a read URL only
+ * for `run-in` keys; a lifecycle rule may delete under `runs/` and must
+ * leave every other prefix alone.
+ *
+ * @throws for a key no builder of {@link pipelineKeys} makes.
+ */
+export function keyClass(key: string): "run-in" | "run-out" | "kept" {
+  if (
+    /^runs\/[0-9a-f-]{36}\/in\/(manifest\.json|bundle\/[a-z]+\.[0-9a-f]{16}|chunks\/\d+\.json)$/.test(
+      key,
+    )
+  )
+    return "run-in";
+  if (
+    /^runs\/[0-9a-f-]{36}\/out\/(chunks\/\d+\.(pack|index\.json|result\.json)|shards\/\d+\.json)$/.test(
+      key,
+    )
+  )
+    return "run-out";
+  if (/^packs\/[0-9a-f-]{36}\/\d+\.json$/.test(key)) return "kept";
+  throw new Error(`pipeline store: "${key}" is no key of the Stage pipeline`);
+}
