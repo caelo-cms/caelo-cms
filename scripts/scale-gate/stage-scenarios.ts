@@ -256,6 +256,8 @@ export interface StageFailure {
   readonly database: DatabaseTime;
   /** The last probes before it gave up or failed. */
   readonly probes: readonly StageProbe[];
+  /** Both containers as docker reports them when it failed (a stopped admin: why). */
+  readonly containers: { readonly admin: string | null; readonly postgres: string | null };
 }
 
 function arg(argv: readonly string[], name: string): string | undefined {
@@ -266,10 +268,28 @@ function arg(argv: readonly string[], name: string): string | undefined {
 /** The CPU share a container runs under, from `cpu.max`; null when unlimited. */
 async function cpusOf(container: string | undefined): Promise<number | null> {
   if (!container) return null;
-  const [quota, period] = (await dockerExec(container, ["cat", "/sys/fs/cgroup/cpu.max"]))
-    .trim()
-    .split(/\s+/);
+  // A container that stopped (the failure records why) has no share to read.
+  const text = await dockerExec(container, ["cat", "/sys/fs/cgroup/cpu.max"]).catch(() => null);
+  if (text === null) return null;
+  const [quota, period] = text.trim().split(/\s+/);
   return quota === "max" ? null : Number(quota) / Number(period);
+}
+
+/** A container's state as docker reports it: status, whether it was killed for memory, its exit code. */
+async function containerState(container: string | undefined): Promise<string | null> {
+  if (!container) return null;
+  const child = Bun.spawn(
+    [
+      "docker",
+      "inspect",
+      "-f",
+      "{{.State.Status}} oomKilled={{.State.OOMKilled}} exitCode={{.State.ExitCode}} finishedAt={{.State.FinishedAt}} {{.State.Error}}",
+      container,
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  const [out, code] = await Promise.all([Bun.readableStreamToText(child.stdout), child.exited]);
+  return code === 0 ? out.trim() : null;
 }
 
 /** The `postgres` database of the superuser URL: where the statement statistics live. */
@@ -508,16 +528,35 @@ async function settle(
   const samples: ConsumerSample[] = [];
   let lastTick = 0;
   let lastSample = -Infinity;
+  /** Since when nothing has been busy; null while something is. */
+  let quietSince: number | null = null;
   for (;;) {
     const [state] = (await asSystem(
       pg,
       (tx) => tx`
-        SELECT count(*) FILTER (WHERE rebuild_pending OR page_target IS NOT NULL)::int AS busy,
-               count(*) FILTER (WHERE name LIKE 'feed:%')::int AS feeds
-          FROM change_consumers`,
-    )) as { busy: number; feeds: number }[];
+        SELECT (SELECT count(*) FILTER (WHERE rebuild_pending OR page_target IS NOT NULL)::int
+                  FROM change_consumers) AS busy,
+               (SELECT count(*) FILTER (WHERE name LIKE 'feed:%')::int FROM change_consumers) AS feeds,
+               (SELECT count(*)::int FROM plugin_draft_feed_states s
+                  JOIN plugins p ON p.id = s.plugin_id
+                 WHERE p.status = 'active' AND coalesce(s.pass_done, 0) < coalesce(s.pass_total, 0)) AS passing`,
+    )) as { busy: number; feeds: number; passing: number }[];
     const seconds = Math.round((Date.now() - started) / 1000);
-    if (state && state.busy === 0 && state.feeds >= feedsExpected) return seconds;
+    // Settled: no consumer busy, every feed there, and no feed's pass short
+    // of its total (a pass between two of its drains marks no consumer
+    // busy), for a quiet minute: an admin that just started may begin a
+    // pass after the first quiet look, and a Stage beside a pass at the
+    // caps measures the pass.
+    const quiet =
+      state !== undefined &&
+      state.busy === 0 &&
+      state.feeds >= feedsExpected &&
+      state.passing === 0;
+    if (!quiet) quietSince = null;
+    else if (quietSince === null) quietSince = Date.now();
+    if (quietSince !== null && (feedsExpected === 0 || Date.now() - quietSince >= 60_000)) {
+      return seconds;
+    }
     const timedOut = Date.now() - started > timeoutMs;
     if (timedOut || Date.now() - lastSample >= 30_000) {
       samples.push(await sampleConsumers(pg, seconds));
@@ -711,6 +750,7 @@ async function failureOf(
     pgPostgres: SQL;
     functionsBefore: FunctionCounters;
     triggers: ReadonlySet<string>;
+    containers: { admin?: string; postgres?: string };
   },
   probes: readonly StageProbe[],
 ): Promise<StageFailure> {
@@ -741,6 +781,10 @@ async function failureOf(
     postgres: useBetween(samples.postgres, stagedAt, ended),
     database: await databaseTime(db.pg, db.pgPostgres, db.functionsBefore, db.triggers),
     probes: [...probes, await probeStage(db.pg, ended - stagedAt)].slice(-10),
+    containers: {
+      admin: await containerState(db.containers.admin),
+      postgres: await containerState(db.containers.postgres),
+    },
   };
 }
 
@@ -951,6 +995,8 @@ export function formatScenarios(result: ScenarioResult): string {
           : ""
       }`,
       "",
+      `Containers when it failed: admin ${f.containers?.admin ?? "–"}; Postgres ${f.containers?.postgres ?? "–"}.`,
+      "",
       ...formatDatabaseTime("Until then", f.database, f.postgres),
     );
   }
@@ -1103,6 +1149,13 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
                   `the kernel killed ${killed.admin} process(es) in the admin container and ${killed.postgres} in Postgres's for memory during the Stage (memory.events oom_kill); it would wait without a word`,
                 );
               }
+              // A container that stopped answers no read: the Stage it ran is over.
+              const lost = timeline.snapshot().errors;
+              if (lost.length > 0) {
+                throw new Error(
+                  `a container stopped during the Stage (admin: ${await containerState(containers.admin)}; postgres: ${await containerState(containers.postgres)}): ${lost.join("; ")}`,
+                );
+              }
               console.log(
                 `[scenarios] ${scenario} after ${probe.t} s: ${JSON.stringify(probe).slice(0, 4000)}`,
               );
@@ -1118,7 +1171,7 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
           e as Error,
           stagedAt,
           samples,
-          { pg, pgPostgres, functionsBefore, triggers },
+          { pg, pgPostgres, functionsBefore, triggers, containers },
           probes,
         );
         const partial = await result(runs);

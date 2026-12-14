@@ -84,8 +84,8 @@ function sampleOf(
 async function command(args: readonly string[]): Promise<string> {
   const child = Bun.spawn([...args], { stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
+    Bun.readableStreamToText(child.stdout),
+    Bun.readableStreamToText(child.stderr),
     child.exited,
   ]);
   if (code !== 0) throw new Error(`${args.join(" ")} exited ${code}: ${err.trim()}`);
