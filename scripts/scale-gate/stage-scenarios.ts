@@ -137,7 +137,7 @@ export interface DatabaseTime {
   readonly families: readonly FamilyCost[];
   /** The trigger functions' time, inside the writes that fired them (not added to the families), ms. */
   readonly triggerFunctionsMs: number;
-  /** The 25 statements with the most time. */
+  /** Every statement, the most time first (the summary lists 25), so the families can be derived again. */
   readonly statements: readonly StatementCost[];
   /** The 10 SQL functions with the most own time. */
   readonly functions: readonly FunctionCost[];
@@ -294,7 +294,8 @@ async function allStatements(pgPostgres: SQL): Promise<StatementCost[]> {
     readMs: r.readMs,
     rows: r.rows,
     family: familyOf(r.query),
-    query: r.query.slice(0, 300),
+    // Whole: the families can be derived again from the file.
+    query: r.query,
   }));
 }
 
@@ -361,7 +362,7 @@ async function databaseTime(
     triggerFunctionsMs: functions
       .filter((f) => triggers.has(f.name))
       .reduce((sum, f) => sum + f.totalMs, 0),
-    statements: statements.slice(0, 25),
+    statements,
     functions: functions.slice(0, 10),
   };
 }
@@ -718,7 +719,8 @@ const cell = (v: number | null | undefined, digits = 1) =>
   v === null || v === undefined ? "–" : v.toFixed(digits);
 
 /** A statement for a markdown table cell. */
-const statementCell = (query: string) => `\`${query.replace(/\|/g, "\\|").replace(/`/g, "'")}\``;
+const statementCell = (query: string) =>
+  `\`${query.slice(0, 300).replace(/\|/g, "\\|").replace(/`/g, "'")}\``;
 
 /** One run's phase table: wall, CPU, throttled time and peak memory per phase. */
 export function formatPhaseUse(rows: readonly PhaseUse[]): string[] {
@@ -759,14 +761,16 @@ export function formatDatabaseTime(
         `| ${f.family} | ${seconds(f.totalMs)} | ${f.share} % | ${f.calls} | ${f.rows} | ${f.statements} |`,
     ),
     "",
-    `<details><summary>${label}: the ${db.statements.length} statements and ${db.functions.length} functions with the most time</summary>`,
+    `<details><summary>${label}: the ${Math.min(25, db.statements.length)} statements and ${db.functions.length} functions with the most time</summary>`,
     "",
     "| ms | mean ms | read ms | calls | rows | family | database | statement |",
     "|---|---|---|---|---|---|---|---|",
-    ...db.statements.map(
-      (st) =>
-        `| ${st.totalMs} | ${st.meanMs} | ${st.readMs} | ${st.calls} | ${st.rows} | ${st.family} | ${st.database} | ${statementCell(st.query)} |`,
-    ),
+    ...db.statements
+      .slice(0, 25)
+      .map(
+        (st) =>
+          `| ${st.totalMs} | ${st.meanMs} | ${st.readMs} | ${st.calls} | ${st.rows} | ${st.family} | ${st.database} | ${statementCell(st.query)} |`,
+      ),
     "",
     "| own ms | total ms | calls | function |",
     "|---|---|---|---|",

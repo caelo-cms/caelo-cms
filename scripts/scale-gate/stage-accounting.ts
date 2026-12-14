@@ -402,49 +402,55 @@ export type StatementFamily = (typeof STATEMENT_FAMILIES)[number];
 const CONTENT_TABLES =
   /\b(pages|page_modules|content_instances|modules|lists|list_types|layouts|layout_modules|templates|page_terms|pages_seo|page_types|media_assets|media_variants|themes|site_defaults|site_texts|redirects|page_search_words|content_value_hashes|(page|module|list|content_instance|page_layout|template|layout)_snapshots|site_snapshots|draft_\w+)\b/;
 
+/** The Stage's tables and plugin data, by family: the first rule that matches wins. */
+const TABLE_RULES: ReadonlyArray<readonly [StatementFamily, RegExp]> = [
+  [
+    "key rows",
+    /\bstage_(page_dep|reference)_(keys|key_groups|group_keys|own_keys)\b|\bstage_changed_keys\b|\bstage_page_deps\b/,
+  ],
+  ["reference records", /\bstage_reference_(pages|state)\b/],
+  [
+    "page store/facts",
+    /\bstage_page_(store|store_pending|facts|fact_sets|sets)\b|\bstage_chrome_part(s|_sets)\b|\bquality_(page_facts|fact_parts)\b/,
+  ],
+  [
+    "build record",
+    /\bstage_(page_records|page_records_pending|build_\w+|run_pages|pages|output_commits|run_plugin_reads)\b|\bstaged_page_changes\b|\bdeploy_(runs|leases)\b|\bbuild_orders\b/,
+  ],
+  ["feed deliveries/findings", /\bplugin_feed_\w+|\bplugin_draft_feed_states\b/],
+  [
+    "plugin storage",
+    /\bplugin_[a-z0-9_]+\.[a-z_]+|\bplugin_row_snapshots\b|\bplugin_storage_keys\b|\bpublished_plugin_rows\b|\bcollection_(changes|releases|release_changes)\b/,
+  ],
+  ["journal triggers", /\bentity_changes\b|\bchange_consumers\b/],
+];
+
+function ruleFor(text: string): StatementFamily | null {
+  return TABLE_RULES.find(([, re]) => re.test(text))?.[0] ?? null;
+}
+
+/** The first table a statement writes (`INSERT INTO`, `UPDATE`, `DELETE FROM`); null for a read. */
+export function firstWriteTarget(query: string): string | null {
+  const m =
+    /\binsert\s+into\s+([a-z_][\w.]*)|\bdelete\s+from\s+([a-z_][\w.]*)|\bupdate\s+(?!(?:set|of|skip|nowait|returning)\b)([a-z_][\w.]*)/.exec(
+      query.toLowerCase(),
+    );
+  return m ? ((m[1] ?? m[2] ?? m[3]) as string) : null;
+}
+
 /**
- * The family of one statement, by the first rule its tables match: the
- * Stage's own tables first (a statement joining a build record to the
- * pages is the build record's), then plugin data, the journal, and the
- * content it reads.
+ * The family of one statement. A write belongs to the family of the
+ * first table it writes (the build record's upsert also names the key
+ * rows it replaces); a read to the first rule its tables match, the
+ * Stage's own tables first (a read joining a build record to the pages
+ * is the build record's), then plugin data, the journal, and the content
+ * it reads.
  */
 export function familyOf(query: string): StatementFamily {
   const q = query.toLowerCase();
-  if (
-    /\bstage_(page_dep|reference)_(keys|key_groups|group_keys|own_keys)\b|\bstage_changed_keys\b|\bstage_page_deps\b/.test(
-      q,
-    )
-  ) {
-    return "key rows";
-  }
-  if (/\bstage_reference_(pages|state)\b/.test(q)) return "reference records";
-  if (
-    /\bstage_page_(store|store_pending|facts|fact_sets|sets)\b|\bstage_chrome_part(s|_sets)\b|\bquality_(page_facts|fact_parts)\b/.test(
-      q,
-    )
-  ) {
-    return "page store/facts";
-  }
-  if (
-    /\bstage_(page_records|page_records_pending|build_\w+|run_pages|pages|output_commits|run_plugin_reads)\b|\bstaged_page_changes\b|\bdeploy_(runs|leases)\b|\bbuild_orders\b/.test(
-      q,
-    )
-  ) {
-    return "build record";
-  }
-  if (/\bplugin_feed_\w+|\bplugin_draft_feed_states\b/.test(q)) return "feed deliveries/findings";
-  if (
-    /\bplugin_[a-z0-9_]+\.[a-z_]+|\bplugin_row_snapshots\b|\bplugin_storage_keys\b|\bpublished_plugin_rows\b|\bcollection_(changes|releases|release_changes)\b/.test(
-      q,
-    )
-  ) {
-    return "plugin storage";
-  }
-  if (/\bentity_changes\b|\bchange_consumers\b/.test(q)) return "journal triggers";
-  const writes =
-    /^\s*(insert|update|delete)\b|\b(insert\s+into|update\s+\w+\s+set|delete\s+from)\b/.test(q);
-  if (!writes && CONTENT_TABLES.test(q)) return "content reads";
-  return "other";
+  const target = firstWriteTarget(q);
+  if (target !== null) return ruleFor(target) ?? "other";
+  return ruleFor(q) ?? (CONTENT_TABLES.test(q) ? "content reads" : "other");
 }
 
 /** One normalised statement's cost over a window (`pg_stat_statements`). */

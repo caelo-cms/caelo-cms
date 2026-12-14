@@ -22,6 +22,7 @@ import {
   type CgroupSample,
   familiesOf,
   familyOf,
+  firstWriteTarget,
   type StatementCost,
   topLevelWindows,
   useBetween,
@@ -520,8 +521,25 @@ describe("a Stage's statement families", () => {
       ],
       ["UPDATE site_snapshots SET staged_at = $1 WHERE chat_branch_id = $2", "other"],
       ["COMMIT", "other"],
+      // A write is its first target's: the build record's upsert names the
+      // key rows it replaces after the pages it records.
+      [
+        "WITH r AS (SELECT * FROM jsonb_to_recordset($1) AS r(page_id uuid, deps text[])), a AS (INSERT INTO stage_run_pages (run_id) SELECT 1 ON CONFLICT (run_id) DO UPDATE SET x = 1), d AS (INSERT INTO stage_page_deps (page_id) SELECT 1) SELECT 1",
+        "build record",
+      ],
+      ["SELECT id FROM pages WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED", "content reads"],
     ];
     for (const [query, family] of cases) expect([query, familyOf(query)]).toEqual([query, family]);
+  });
+
+  it("finds the first table a statement writes, past lock clauses and upserts", () => {
+    expect(firstWriteTarget("INSERT INTO a (x) SELECT 1 ON CONFLICT (x) DO UPDATE SET x = 2")).toBe(
+      "a",
+    );
+    expect(firstWriteTarget("UPDATE public.b SET x = 1")).toBe("public.b");
+    expect(firstWriteTarget("WITH d AS (DELETE FROM c RETURNING id) SELECT 1")).toBe("c");
+    expect(firstWriteTarget("SELECT 1 FROM t FOR UPDATE OF t SKIP LOCKED")).toBeNull();
+    expect(firstWriteTarget("SELECT 1 FROM t FOR NO KEY UPDATE")).toBeNull();
   });
 
   it("adds every statement up in its family, largest first, with its share", () => {
