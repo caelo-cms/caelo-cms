@@ -74,5 +74,14 @@ export function uploadOutput(
     checkpoint: async (final) => {
       await upload.checkpoint?.({ final });
     },
+    // Epic #1872 — the build as the served one except what it writes and removes.
+    startFrom: (runId) => around(async () => (await upload.startFrom?.(runId)) ?? false),
+    remove: (relPath) =>
+      around(async () => {
+        if (!upload.remove) {
+          throw new Error(`the upload cannot remove ${relPath}: it takes no base build`);
+        }
+        await upload.remove(relPath);
+      }),
   };
 }

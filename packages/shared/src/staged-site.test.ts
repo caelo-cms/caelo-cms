@@ -115,4 +115,23 @@ describe("#1330 staged paths and locations", () => {
       }).success,
     ).toBe(false);
   });
+
+  it("names the build's media and fonts apart; a build staged before that has no list (epic #1872)", () => {
+    const base = {
+      version: 1,
+      runId: "0b7c0d6e-1111-4111-8111-111111111111",
+      pageUrlStyle: "directory",
+      files: {
+        "index.html": { type: "text/html", hash: "x" },
+        "_assets/logo.png": { type: "image/png", hash: "y" },
+      },
+    };
+    const older = stagedManifestSchema.parse(base);
+    // No list, not an empty one: a later Stage must not take it for "no media".
+    expect(older.assets).toBeUndefined();
+    expect(stagedManifestSchema.parse({ ...base, assets: [] }).assets).toEqual([]);
+    expect(stagedManifestSchema.parse({ ...base, assets: ["_assets/logo.png"] }).assets).toEqual([
+      "_assets/logo.png",
+    ]);
+  });
 });

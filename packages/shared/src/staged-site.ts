@@ -107,6 +107,13 @@ export const stagedManifestSchema = z.object({
   securityHeaders: z.record(z.string(), z.string()).optional(),
   /** #1454 — `SiteCspFacts.originBoundScripts`: this gateway hashes them for its host. */
   originBoundScripts: z.array(z.string()).optional(),
+  /**
+   * Epic #1872 — the paths among `files` that are media and fonts the build
+   * references, not files it wrote. A later build that starts from this one
+   * takes its own references and carries none of these over. Absent on a
+   * build staged before base builds existed: such a build is no base.
+   */
+  assets: z.array(z.string()).optional(),
 });
 
 export type StagedManifest = z.infer<typeof stagedManifestSchema>;

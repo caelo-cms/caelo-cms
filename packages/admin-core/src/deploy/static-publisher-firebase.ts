@@ -80,7 +80,7 @@ import {
   withCurrentFixedHeaders,
 } from "./firebase-version-headers.js";
 import { retryingWrite } from "./provider-writes.js";
-import { GcsSlotSync, stagedSlotFiles, stagingBucket } from "./staging-slots.js";
+import { type CarriedFile, GcsSlotSync, stagedSlotFiles, stagingBucket } from "./staging-slots.js";
 import { contentTypeFor } from "./static-file-policy.js";
 import type {
   BuildUpload,
@@ -669,6 +669,12 @@ interface PendingFile {
  * {@link HELD_BYTES} of gzipped files, plus the staging slot's writes in
  * flight, whatever the site's size. The first failure fails the next `put`
  * and {@link finish}.
+ *
+ * Epic #1872 — a Stage's build can start from the one staging serves
+ * ({@link startFrom}): it then puts what changed and names what it removed.
+ * The staging slot carries the rest over without a call per file
+ * (staging-slots.ts); the version still names every file
+ * ({@link #nameCarriedFiles}).
  */
 class FirebaseBuildUpload implements BuildUpload {
   readonly #site: string;
@@ -769,6 +775,64 @@ class FirebaseBuildUpload implements BuildUpload {
     if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
     if (this.#failure) throw this.#failure;
     await this.#slot?.checkpoint(opts);
+  }
+
+  /**
+   * Epic #1872 — the build is the one staging serves, except what is put,
+   * kept or removed. Only a Stage has such a build: the staging slots hold
+   * its file list and its bytes.
+   */
+  async startFrom(baseRunId: string): Promise<boolean> {
+    if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
+    if (this.#failure) throw this.#failure;
+    return this.#slot?.startFrom(baseRunId) ?? false;
+  }
+
+  async remove(relPath: string): Promise<void> {
+    if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
+    if (this.#failure) throw this.#failure;
+    const slot = this.#slot;
+    if (!slot) {
+      throw new Error(
+        "static-publisher-firebase: only a Stage starts from a build and removes files from it",
+      );
+    }
+    slot.remove(relPath);
+  }
+
+  /**
+   * Epic #1872 — name in the version the files the build took over
+   * unchanged from the build it started from, each by the hash the served
+   * manifest holds. A Hosting version lists every file it serves, so this is
+   * one `populateFiles` entry per file of the site, however little the build
+   * changed; Hosting has their bytes (a version that serves them exists),
+   * and one it lost is read from the served slot. The only step of a
+   * started-from build that still costs per file of the site, kept in this
+   * one place: a version made as a copy of the served one would replace it.
+   */
+  async #nameCarriedFiles(carried: readonly CarriedFile[]): Promise<void> {
+    for (const [path, entry] of carried) {
+      this.#batch.push({ path, sha256: entry.hash, gzipped: null });
+      if (this.#batch.length >= POPULATE_BATCH) this.#launch();
+    }
+    await this.#drain();
+  }
+
+  /**
+   * A site file the version config is made from (`_redirects`, the static
+   * files' manifest, the security headers): what the build put, or, when it
+   * took the file over unchanged from the build it started from, the served
+   * slot's copy; null when the build has no such file.
+   */
+  async #siteFile<T>(
+    put: T | null,
+    relPath: string,
+    parse: (text: string) => T,
+  ): Promise<T | null> {
+    if (put !== null) return put;
+    const slot = this.#slot;
+    if (!slot || this.#paths.has(relPath) || !slot.has(relPath)) return null;
+    return parse((await slot.servedBytes(relPath)).toString("utf8"));
   }
 
   async keep(relPath: string, runId?: string): Promise<void> {
@@ -1050,7 +1114,7 @@ class FirebaseBuildUpload implements BuildUpload {
       const slot = this.#slot;
       for (const asset of assets) {
         const type = contentTypeFor(asset.path);
-        await slot.take(asset.path, { type, hash: asset.gzipSha256 }, (destination) =>
+        await slot.takeAsset(asset.path, { type, hash: asset.gzipSha256 }, (destination) =>
           pipeline(
             createReadStream(assetSourcePath(references, asset)),
             // Streamed from the store: the library checks its CRC32C.
@@ -1060,30 +1124,54 @@ class FirebaseBuildUpload implements BuildUpload {
       }
     }
 
+    // Epic #1872 — a build that started from the served one: what it neither
+    // put nor removed is carried over, after its last file and last asset,
+    // and the version names each of those files too.
+    const carried = (await this.#slot?.carryBaseOver()) ?? [];
+    if (carried.length > 0) {
+      await this.#nameCarriedFiles(carried);
+      timer.lap("base-files");
+    }
+
     // The redirects table rides the version config — Hosting ignores the
     // `_redirects` file the generator writes. Every build carries that
     // file; a build without it is not one the generator produced.
-    if (this.#redirectsFile === null) {
+    const redirectsFile = await this.#siteFile(this.#redirectsFile, "_redirects", (text) => text);
+    const staticFiles = await this.#siteFile(
+      this.#staticFiles,
+      STATIC_FILES_MANIFEST_FILE,
+      parseStaticFilesManifest,
+    );
+    const siteHeaders = await this.#siteFile(
+      this.#siteHeaders,
+      SECURITY_HEADERS_BUILD_FILE,
+      parseSiteHeaderSet,
+    );
+    if (redirectsFile === null) {
       throw new Error(
         "static-publisher-firebase: the build has no _redirects file. The static generator writes it on every build; re-run the build instead of deploying a partial one.",
       );
     }
-    if (this.#staticFiles === null) {
+    if (staticFiles === null) {
       throw new Error(
         `static-publisher-firebase: the build has no ${STATIC_FILES_MANIFEST_FILE}. The static generator writes it on every build; re-run the build instead of deploying a partial one.`,
       );
     }
-    if (this.#siteHeaders === null) {
+    if (siteHeaders === null) {
       throw new Error(
         `static-publisher-firebase: the build has no ${SECURITY_HEADERS_BUILD_FILE}. The static generator writes it on every build; re-run the build instead of deploying a partial one.`,
       );
     }
-    const served = new Set([...this.#paths, ...assets.map((a) => a.path)]);
+    const served = new Set([
+      ...this.#paths,
+      ...assets.map((a) => a.path),
+      ...carried.map(([path]) => path),
+    ]);
     const config = siteConfig(
       target,
-      firebaseRedirectsFromFile(this.#redirectsFile, target.pageUrlStyle ?? "directory", served),
-      this.#staticFiles,
-      this.#siteHeaders,
+      firebaseRedirectsFromFile(redirectsFile, target.pageUrlStyle ?? "directory", served),
+      staticFiles,
+      siteHeaders,
     );
     // Config and status in one update, as firebase-tools finalizes.
     await firebaseFetch(
@@ -1099,7 +1187,7 @@ class FirebaseBuildUpload implements BuildUpload {
       ? await this.#slot.finish({
           runId: args.runId,
           pageUrlStyle: target.pageUrlStyle ?? "directory",
-          siteHeaders: this.#siteHeaders,
+          siteHeaders,
         })
       : null;
     if (slot) timer.lap("staging-slot");

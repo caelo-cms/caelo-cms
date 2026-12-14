@@ -406,6 +406,16 @@ export interface BuildUpload {
    * next one keeps what was recorded.
    */
   checkpoint?(opts: { readonly final: boolean }): Promise<void>;
+  /**
+   * Epic #1872 — make this build the build of run `baseRunId` (the one
+   * staging serves), except for what is put, kept from another run or
+   * removed after this call: the build hands over only what changed, not a
+   * call per file of the site. Before the first file. False: the upload has
+   * no such base, and the build hands over every file.
+   */
+  startFrom?(baseRunId: string): Promise<boolean>;
+  /** With a base ({@link startFrom}): `relPath` is not part of this build. */
+  remove?(relPath: string): Promise<void>;
 }
 
 /** Input of {@link StaticPublisher.syncRedirects}. */

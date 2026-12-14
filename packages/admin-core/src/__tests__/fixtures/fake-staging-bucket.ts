@@ -17,6 +17,10 @@ export interface FakeStagingBucket {
   readonly writes: string[];
   /** #1881 — server-side copies into the slot (kept files), by destination. */
   readonly copies: string[];
+  /** Epic #1872 — objects read (`download`), by name, in order. */
+  readonly reads: string[];
+  /** Epic #1872 — objects deleted, by name, in order. */
+  readonly deletes: string[];
   /** #1877 — the options of every write (`save` or a write stream), in order. */
   readonly writeOptions: Record<string, unknown>[];
   /** #1877 — `getFiles` calls: a listing of the slot. */
@@ -67,6 +71,8 @@ export function fakeStagingBucket(
   let generation = 0;
   const writes: string[] = [];
   const copies: string[] = [];
+  const reads: string[] = [];
+  const deletes: string[] = [];
   const stored = (name: string, body: Buffer) => {
     objects.set(name, body);
     generations.set(name, ++generation);
@@ -78,11 +84,13 @@ export function fakeStagingBucket(
         return [objects.has(name)];
       },
       async download() {
+        reads.push(name);
         const body = objects.get(name);
         if (!body) throw Object.assign(new Error(`No such object: ${name}`), { code: 404 });
         return [body];
       },
       async delete() {
+        deletes.push(name);
         objects.delete(name);
         generations.delete(name);
         return [{}];
@@ -144,5 +152,5 @@ export function fakeStagingBucket(
       return [[...objects.keys()].filter((k) => k.startsWith(prefix ?? "")).map((k) => file(k))];
     },
   } as unknown as Bucket;
-  return { bucket, objects, writes, copies, writeOptions, listings, peak, faults };
+  return { bucket, objects, writes, copies, reads, deletes, writeOptions, listings, peak, faults };
 }
