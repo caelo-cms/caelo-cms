@@ -33,30 +33,32 @@ export interface FeedWaitText {
 }
 
 /**
- * #1998 — when a pass that started at `startedAt` and has done `done` of
- * about `total` items is expected to end, at the pace it kept so far: the
- * time between scheduler ticks counts, so the estimate holds on a quiet
- * install too. `total` may be an upper bound (the draft feed counts rows
- * it then skips), which makes the estimate an "at the latest". Null before
- * the pass did its first items.
+ * #1998 — when a pass that has done `done` of about `total` items is
+ * expected to end, at the pace it kept since `since` (the start of the
+ * window over its recent progress, or its own start): the time between
+ * scheduler ticks counts, so the estimate holds on a quiet install too.
+ * `total` may be an upper bound (the draft feed counts rows it then skips),
+ * which makes the estimate an "at the latest". Null while nothing was done
+ * in the window.
  *
- * @param now - ms since the epoch: the clock `startedAt` was written by
- * @example expectedPassEnd({ done: 100, total: 300, startedAt: "2026-12-13T10:00:00Z" },
- *   Date.parse("2026-12-13T10:10:00Z")) // → "2026-12-13T10:30:00.000Z"
+ * @param now - ms since the epoch: the clock `since.at` was written by
+ * @example expectedPassEnd({ done: 300, total: 500, since: { at: "2026-12-13T10:00:00Z", done: 100 } },
+ *   Date.parse("2026-12-13T10:10:00Z")) // → "2026-12-13T10:20:00.000Z"
  */
 export function expectedPassEnd(
   pass: {
     readonly done: number;
     readonly total: number;
-    readonly startedAt: string | Date | null;
+    readonly since: { readonly at: string | Date | null; readonly done: number };
   },
   now: number,
 ): string | null {
-  if (pass.startedAt === null || pass.done <= 0) return null;
-  const elapsed = now - new Date(pass.startedAt).getTime();
-  if (!(elapsed > 0)) return null;
+  if (pass.since.at === null) return null;
+  const elapsed = now - new Date(pass.since.at).getTime();
+  const gained = pass.done - pass.since.done;
+  if (!(elapsed > 0) || gained <= 0) return null;
   const left = Math.max(0, pass.total - pass.done);
-  return new Date(now + Math.round((elapsed * left) / pass.done)).toISOString();
+  return new Date(now + Math.round((elapsed * left) / gained)).toISOString();
 }
 
 /**
@@ -72,7 +74,9 @@ export function describeExpectedEnd(
   const ms = at.getTime() - now;
   if (Number.isNaN(ms)) return "";
   const clock = `${at.toISOString().slice(0, 10)} ${at.toISOString().slice(11, 16)} UTC`;
-  if (ms <= 60_000) return `, expected to end within a minute (by ${clock})`;
+  // A wait read some time after it was written can name a time that has passed.
+  if (ms < -60_000) return `, overdue: it was expected to end by ${clock}`;
+  if (ms <= 60_000) return ", expected to end within a minute";
   const minutes = Math.round(ms / 60_000);
   const span = minutes < 90 ? `${minutes} min` : `${Math.round(minutes / 6) / 10} h`;
   return `, expected to end in about ${span} (by ${clock})`;

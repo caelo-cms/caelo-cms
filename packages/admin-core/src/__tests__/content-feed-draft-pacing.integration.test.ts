@@ -276,9 +276,9 @@ describe("the draft feed's full pass on a large site (#1998)", () => {
     expect(await pass()).toMatchObject({ passing: false });
   });
 
-  it("the scheduler tick runs a pass on until it ends; an ordinary round moves it one slice", async () => {
+  it("the scheduler tick runs a pass on until it ends; an ordinary round moves it one chunk", async () => {
     await requestPass();
-    const loop = await startChangeConsumers({ adapter, registry }, { passSliceMs: 0 });
+    const loop = await startChangeConsumers({ adapter, registry });
     try {
       // The loop's start drains once too: a slice each, one chunk.
       await loop.drain();
@@ -313,12 +313,14 @@ describe("the draft feed's full pass on a large site (#1998)", () => {
     }
   }, 120_000);
 
-  it("a caller waiting for a round is released after a short round while the tick runs the pass on", async () => {
+  it("a caller waiting for a round is released within two chunks while the tick runs the pass on (production pacing)", async () => {
     await requestPass();
     callMs = 300;
     let loop: ChangeConsumersHandle | null = null;
     try {
-      loop = await startChangeConsumers({ adapter, registry }, { passSliceMs: 0 });
+      // The production limits: what a Power-MCP write's end and a Stage's
+      // merge wait for (#2000 review).
+      loop = await startChangeConsumers({ adapter, registry });
       await loop.drain();
       const continuing = loop.continuePasses(Date.now() + 60_000);
       await Bun.sleep(400);
@@ -327,8 +329,10 @@ describe("the draft feed's full pass on a large site (#1998)", () => {
       await loop.drain();
       const waited = Date.now() - t0;
       const now = await pass();
-      // The pass yields at its next chunk, and the caller's round runs one.
-      expect(waited).toBeLessThan(2_500);
+      // The tick's round hands over before its next chunk (at most the one
+      // under way), and the caller's round runs one chunk: two chunks of
+      // 300 ms, plus the rounds' own reads.
+      expect(waited).toBeLessThan(2 * callMs + 1_000);
       expect(now.passing).toBe(true);
       expect(now.done).toBeLessThan(now.total);
       const r = await continuing;
@@ -341,9 +345,48 @@ describe("the draft feed's full pass on a large site (#1998)", () => {
     }
   }, 120_000);
 
+  it("the instance's own claim renewal never makes its pass look taken over", async () => {
+    await requestPass();
+    // A renewal every 5 ms, so one is always under way when a chunk stores
+    // its progress (fenced on the claim, SKIP LOCKED): before, that read
+    // as another instance's claim, the pass stopped as taken over, and its
+    // chunk came again.
+    const reports = await drainChangeConsumers({ adapter, registry }, SLUG, {
+      passSliceMs: 60_000,
+      claimRenewMs: 5,
+    });
+    expect(reports.find((r) => r.slug === SLUG)).toMatchObject({ rebuilt: true, skipped: false });
+    expect(await pass()).toMatchObject({ passing: false });
+  });
+
+  it("a round under way does not hide a pass: the tick still runs it on after a wake-up during its drain", async () => {
+    await requestPass();
+    callMs = 200;
+    const loop = await startChangeConsumers({ adapter, registry });
+    try {
+      await loop.drain();
+      expect(loop.passesPending()).toBe(true);
+      // The tick's `core:plugin-change-consumers` round, and a wake-up while
+      // it runs: the loop starts the next round as soon as this one ends.
+      const first = loop.drain();
+      const second = loop.drain();
+      await first;
+      // The next round is under way now. The last round that finished still
+      // says a pass has work: the tick's task is not idle.
+      expect(loop.passesPending()).toBe(true);
+      expect(draftFeedPassesTask({ adapter, registry }).idle?.()).toBe(false);
+      await second;
+    } finally {
+      callMs = 0;
+      await loop.stop();
+    }
+    await drainChangeConsumers({ adapter, registry }, SLUG, { passSliceMs: 60_000 });
+    expect(await pass()).toMatchObject({ passing: false });
+  }, 60_000);
+
   it("a round that fails as a whole ends the tick's continuation: the loop's backoff decides the retry", async () => {
     await requestPass();
-    const loop = await startChangeConsumers({ adapter, registry }, { passSliceMs: 0 });
+    const loop = await startChangeConsumers({ adapter, registry });
     const lookup = registry.lookup.bind(registry);
     try {
       await loop.drain();
@@ -377,7 +420,7 @@ describe("the draft feed's full pass on a large site (#1998)", () => {
     const words = describeFeedWait(await draftAuditWait(auditRunId));
     expect(words).toContain(`${SLUG} is re-reading every draft item as it asked, ${CHUNK} of`);
     expect(words).toMatch(
-      /expected to end (in about \d+(\.\d)? (min|h)|within a minute) \(by \d{4}-\d\d-\d\d \d\d:\d\d UTC\)/,
+      /expected to end (in about \d+(\.\d)? (min|h) \(by \d{4}-\d\d-\d\d \d\d:\d\d UTC\)|within a minute)/,
     );
     const got = await ok<{
       plugin: {

@@ -47,6 +47,24 @@ import {
 /** How long one tick keeps claiming tasks. Below every scheduler's request timeout. */
 export const TICK_BUDGET_MS = 4 * 60 * 1000;
 
+/** How long before the caller's next tick this one ends ({@link tickBudgetFor}). */
+export const NEXT_TICK_SLACK_MS = 10 * 1000;
+
+/**
+ * #1998 — the budget of a tick whose caller waits for it before the next
+ * one: it ends {@link NEXT_TICK_SLACK_MS} before that one is due, so a task
+ * that works until the tick's end (the draft feed's passes) does not push
+ * the next tick, and a per-minute plugin worker keeps its cadence. Cloud
+ * Scheduler starts a tick every interval whatever the last one does, and
+ * gives no `nextTickInMs`: then {@link TICK_BUDGET_MS}.
+ *
+ * @example tickBudgetFor(60_000) // → 50_000 (the self-hosted clock at 1 minute)
+ */
+export function tickBudgetFor(nextTickInMs: number | undefined): number {
+  if (nextTickInMs === undefined) return TICK_BUDGET_MS;
+  return Math.max(0, Math.min(TICK_BUDGET_MS, nextTickInMs - NEXT_TICK_SLACK_MS));
+}
+
 /**
  * How far ahead the due-read looks. A task it leaves out cannot be claimed
  * for this long, so the tick skips it without asking; once this long has

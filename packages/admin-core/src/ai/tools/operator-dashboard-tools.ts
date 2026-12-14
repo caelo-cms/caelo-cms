@@ -17,7 +17,7 @@
 
 import { runningModuleTemplates } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
-import { describeExpectedEnd, type ExecutionContext } from "@caelo-cms/shared";
+import { describeFeedWait, type ExecutionContext } from "@caelo-cms/shared";
 import { z } from "zod";
 import type { listBugReportsOp } from "../../ops/ai/bug-reports.js";
 import { updateOffered } from "../../ops/content/module-templates.js";
@@ -187,24 +187,28 @@ function consentPurposesLine(raw: unknown): string {
  * operations and its own storage, pool wait included). Facts for the
  * operator; nothing here switches the plugin off or slows it down.
  */
-export function pluginBackgroundLines(h: {
-  consumerBackoff: { consecutiveFailures: number; nextRetryAt: string; lastError: string } | null;
-  /** #1729 — a pending rebuild of its change consumer; #1998: its pass's progress. */
-  consumerRebuild?: {
-    resumable: boolean;
-    since: string;
-    done?: number;
-    total?: number;
-    reason?: "new" | "version" | "settings" | "request" | null;
-    expectedEndAt?: string | null;
-  } | null;
-  callCost: {
-    since: string | null;
-    calls: number;
-    totalMs: number;
-    ops: ReadonlyArray<{ op: string; calls: number; totalMs: number; maxMs: number }>;
-  };
-}): string[] {
+export function pluginBackgroundLines(
+  h: {
+    consumerBackoff: { consecutiveFailures: number; nextRetryAt: string; lastError: string } | null;
+    /** #1729 — a pending rebuild of its change consumer; #1998: its pass's progress. */
+    consumerRebuild?: {
+      resumable: boolean;
+      since: string;
+      done?: number;
+      total?: number;
+      reason?: "new" | "version" | "settings" | "request" | null;
+      expectedEndAt?: string | null;
+    } | null;
+    callCost: {
+      since: string | null;
+      calls: number;
+      totalMs: number;
+      ops: ReadonlyArray<{ op: string; calls: number; totalMs: number; maxMs: number }>;
+    };
+  },
+  /** #1998 — the plugin, as its pass's line names it. */
+  slug = "the plugin",
+): string[] {
   const lines: string[] = [];
   const b = h.consumerBackoff;
   if (b) {
@@ -214,13 +218,23 @@ export function pluginBackgroundLines(h: {
   }
   const r = h.consumerRebuild;
   if (r) {
-    // #1998 — how far its draft feed's pass is and when it is expected to end.
+    // #1998 — the words the Stage audit's wait uses: how far its draft
+    // feed's pass is and when it is expected to end.
     const progress =
-      r.total !== undefined && r.total > 0
-        ? `: ${r.done ?? 0} of about ${r.total} items done${describeExpectedEnd(r.expectedEndAt)}${r.expectedEndAt ? "" : ", end estimated after its first chunk"}`
-        : "";
+      r.total !== undefined && r.total > 0 && r.reason
+        ? describeFeedWait([
+            {
+              slug,
+              reason: r.reason,
+              done: r.done ?? 0,
+              total: r.total,
+              feed: "draft",
+              expectedEndAt: r.expectedEndAt ?? null,
+            },
+          ]) + (r.expectedEndAt ? "" : " (its end is estimated after its first chunk)")
+        : `${slug} is re-reading every draft item`;
     lines.push(
-      `change consumer re-reading every draft item${r.reason ? ` (${r.reason})` : ""}${progress} (last progress ${r.since}${r.resumable ? ", resumes from its stored cursor" : ""}). It runs on every scheduler tick in the time the tick has left; no site change reaches the plugin and a Stage's quality check waits for it (it starts on its own when the pass ends, no second Stage needed). Other plugins are unaffected.`,
+      `change consumer: ${progress} (last progress ${r.since}${r.resumable ? ", resumes from its stored cursor" : ""}). It runs on every scheduler tick in the time the tick has left; no site change reaches the plugin and a Stage's quality check waits for it (it starts on its own when the pass ends, no second Stage needed). Other plugins are unaffected.`,
     );
   }
   const c = h.callCost;
@@ -404,7 +418,7 @@ export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
     }
     for (const line of collectTableProblems(h.collectTables)) lines.push(`table problem: ${line}`);
     for (const e of h.recentErrors) lines.push(`recent error: ${formatPluginError(e)}`);
-    lines.push(...pluginBackgroundLines(h));
+    lines.push(...pluginBackgroundLines(h, plugin.slug));
     if (plugin.rejectionReason) lines.push(`rejected: ${plugin.rejectionReason}`);
     for (const f of plugin.validationErrors) lines.push(`validator: ${JSON.stringify(f)}`);
     // #1843 — a plugin on the content feed catches up in the background.

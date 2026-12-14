@@ -1114,6 +1114,10 @@ interface Drained {
   passAfterBatches?: boolean;
   /** Its last batch is committed and nothing is left to do: the next drain may skip it. */
   finished?: boolean;
+  /** #1998 — its claim's renewal in flight (the drain's interval), if any. */
+  renewing?: Promise<unknown>;
+  /** #1998 — writes fenced on its claim in flight: no renewal starts meanwhile. */
+  fencing?: number;
 }
 
 /** One subscriber's part of a branch in a round: its items, and what brings more. */
@@ -1413,14 +1417,38 @@ export async function drainDraftFeed(
     );
   };
   // Every claimed subscriber's claim, renewed while the drain runs.
+  //
+  // #1998 — never beside a write fenced on the same claim. The renewal
+  // (`plugin_changes.claim`) holds the consumer's row until it commits, and
+  // the fenced writes take the claim back with `FOR UPDATE SKIP LOCKED`
+  // (`claimConsumer`): one that met this instance's own renewal read as
+  // taken over, so a pass stopped (and the tick's continuation with it)
+  // and its chunk came again. So a fenced write waits for the renewal in
+  // flight, and no renewal starts while one runs; each fenced write renews
+  // the claim itself.
+  const renew = (d: Drained) => {
+    if (d.renewing !== undefined || (d.fencing ?? 0) > 0) return;
+    d.renewing = op("plugin_changes.claim", claimInput(d))
+      .catch((e: unknown) =>
+        console.warn(
+          `[plugin-host] could not renew the draft feed claim of "${d.sub.plugin.slug}" (its commit takes it back): ${e instanceof Error ? e.message : String(e)}`,
+        ),
+      )
+      .finally(() => {
+        d.renewing = undefined;
+      });
+  };
+  const fenced = async <T>(d: Drained, write: () => Promise<T>): Promise<T> => {
+    d.fencing = (d.fencing ?? 0) + 1;
+    try {
+      await d.renewing;
+      return await write();
+    } finally {
+      d.fencing -= 1;
+    }
+  };
   const timer = setInterval(() => {
-    for (const d of drained)
-      if (d.claimed && !d.done)
-        op("plugin_changes.claim", claimInput(d)).catch((e: unknown) =>
-          console.warn(
-            `[plugin-host] could not renew the draft feed claim of "${d.sub.plugin.slug}" (its commit takes it back): ${e instanceof Error ? e.message : String(e)}`,
-          ),
-        );
+    for (const d of drained) if (d.claimed && !d.done) renew(d);
   }, claimRenewMs);
   try {
     for (const d of drained) {
@@ -1479,7 +1507,9 @@ export async function drainDraftFeed(
           cursor = null;
         }
         if (pending) {
-          const outcome = await runPass(d, cursor, pass, op, holder, claimMs);
+          // Its steps are fenced on the claim (the renewal above).
+          const passOp = <T>(name: string, input: unknown) => fenced(d, () => op<T>(name, input));
+          const outcome = await runPass(d, cursor, pass, passOp, holder, claimMs);
           if (outcome === "finished") d.delivered = true;
           if (outcome !== "finished") {
             d.done = true;
@@ -1588,13 +1618,15 @@ export async function drainDraftFeed(
         if (d.done) continue;
         const last = !batch.more || round === maxBatches - 1;
         try {
-          const { committed } = await op<{ committed: boolean }>("plugin_changes.commit", {
-            name: d.name,
-            token: batch.token,
-            holder,
-            leaseMs: claimMs,
-            ...(last ? { release: holder } : {}),
-          });
+          const { committed } = await fenced(d, () =>
+            op<{ committed: boolean }>("plugin_changes.commit", {
+              name: d.name,
+              token: batch.token,
+              holder,
+              leaseMs: claimMs,
+              ...(last ? { release: holder } : {}),
+            }),
+          );
           if (!committed) {
             d.skipped = true;
             d.done = true;
@@ -1721,7 +1753,7 @@ async function beginPass(
 
 /**
  * Runs a subscriber's draft pass from `from` for the slice `budget` gives
- * it (at least one chunk): each chunk of main's items delivered, then the
+ * it (see {@link PassBudget}): each chunk of main's items delivered, then the
  * consumer's rebuild cursor and the pass's progress stored together. At
  * the end the own rows of items that are gone go, then the final call,
  * then the digest and the consumer's rebuild are committed.
@@ -1736,15 +1768,15 @@ async function runPass(
 ): Promise<"finished" | "resume" | "taken-over"> {
   const started = Date.now();
   // #1998 — paced by time: a cheap chunk and a dear one take the same
-  // share of a round. Checked before each chunk after the first.
-  const sliceOver = () => {
+  // share of a round. Checked before each chunk; an ordinary round runs its
+  // first chunk whatever the slice says, the tick's hands over at once.
+  const sliceOver = (chunk: number) => {
+    if (chunk === 0 && budget.atLeastOneChunk) return false;
     const now = Date.now();
-    return (
-      now >= started + budget.sliceMs ||
-      now >= budget.until ||
-      (now >= started + budget.minMs && budget.yieldNow())
-    );
+    return now >= started + budget.sliceMs || now >= budget.until || budget.yieldNow();
   };
+  // A turn the tick's round hands over before its first chunk reads nothing.
+  if (sliceOver(0)) return "resume";
   const kinds = passKinds(d.sub);
   const query = draftQuery(d.sub.plugin, null, "rebuild");
   const run = await runInputsOf(d.sub, query);
@@ -1792,7 +1824,7 @@ async function runPass(
   // The cursor: `<kind>:<last id>`, or `<kind>:` at a kind's start.
   let [kind, after] = parseCursor(from, kinds);
   for (let chunk = 0; ; chunk++) {
-    if (chunk > 0 && sliceOver()) return "resume";
+    if (chunk > 0 && sliceOver(chunk)) return "resume";
     if (kind === null) {
       // Items deleted while the plugin did not follow: handed over first,
       // as their deletion would have come (an interrupted end hands them

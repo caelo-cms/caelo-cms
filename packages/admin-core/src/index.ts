@@ -366,6 +366,7 @@ export {
   runSchedulerTick,
   type SchedulerTickReport,
   type TaskRunReport,
+  tickBudgetFor,
 } from "./scheduler/tick.js";
 // #914 — Settings → Google sign-in: the install's one Google OAuth client
 // (IAP browser login, IAP programmatic access, remote-MCP broker).

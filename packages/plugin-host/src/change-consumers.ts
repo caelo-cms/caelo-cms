@@ -82,24 +82,19 @@ export const BATCH = 500;
  */
 export const MAX_BATCHES = 40;
 /**
- * #1998 — how long one drain round works on one subscriber's full pass
- * before the next subscriber's turn. A pass with more to do keeps its
- * cursor on the consumer and resumes at the next round, so a long pass
- * holds a round for about this long per passing subscriber: a round that
- * serves an editor's write, the end of a tool call or a Stage's merge
- * carries no more pass work than that. Paced by time, not by chunks
- * (#1729 decision Q11 ran 10 chunks a drain, whatever a chunk cost: on a
- * fifth of a core that was many seconds, on a fast database a pass of a
- * 50,000-page site needed 950 wake-ups).
- */
-export const PASS_SLICE_MS = 2_000;
-/**
  * #1998 — the slice of a round that runs for the passes alone, inside the
- * scheduler tick's request (change-consumer-loop.ts `continuePasses`).
- * Longer than {@link PASS_SLICE_MS}, so what a round reads once (the
- * states, each claim, the run inputs) is paid per many chunks; it still
- * ends after {@link PASS_SLICE_MS} as soon as a write, a Stage or a tool
- * call wants the loop.
+ * scheduler tick's request (change-consumer-loop.ts `continuePasses`): up
+ * to this long per passing subscriber, so what a round reads once (the
+ * states, each claim, the run inputs) is paid per many chunks. It ends at
+ * the next chunk as soon as a write, a Stage or a tool call wants the loop.
+ *
+ * Every other round (a journal wake-up, the end of a tool call, a Stage
+ * after its merge, a request start's retry) gives a passing subscriber one
+ * chunk: a subscriber gets no batch until its pass ends, so a caller that
+ * waits for such a round gains nothing from more pass work there, and the
+ * tick runs the pass on. Paced by time, not by chunks: #1729 decision Q11
+ * ran 10 chunks a drain whatever a chunk cost, and a pass of a 50,000-page
+ * site waited for 950 wake-ups.
  */
 export const PASS_TICK_SLICE_MS = 20_000;
 /**
@@ -121,9 +116,9 @@ export interface DrainLimits {
    */
   readonly claimRenewMs?: number;
   /**
-   * #1998 — how long a round works on one subscriber's full pass
-   * ({@link PASS_SLICE_MS}); 0 runs exactly one chunk a round (tests of a
-   * pass that resumes from its cursor).
+   * #1998 — how long a round other than the tick's continuation works on
+   * one subscriber's full pass; 0 (the default) runs one chunk a round.
+   * Tests set it long to run a whole pass in one drain.
    */
   readonly passSliceMs?: number;
   /** First retry delay of a failed consumer (change-consumer-loop.ts). */
@@ -133,26 +128,38 @@ export interface DrainLimits {
 }
 
 /**
- * #1998 — how much of a drain round goes to each subscriber's full pass.
- * Measured from the start of that subscriber's turn; at least one chunk
- * runs, so every round moves a pass on.
+ * #1998 — how much of a drain round goes to each subscriber's full pass,
+ * measured from the start of that subscriber's turn.
  */
 export interface PassBudget {
   /** The longest the pass runs in this round. */
   readonly sliceMs: number;
-  /** From this long on, the slice also ends as soon as {@link yieldNow} says so. */
-  readonly minMs: number;
   /** No chunk starts after this time (ms since the epoch): the tick's own end. */
   readonly until: number;
-  /** Someone wants the loop (a wake-up, a caller waiting for a round). */
+  /**
+   * Someone wants the loop (a wake-up, a caller waiting for a round): the
+   * slice ends before its next chunk.
+   */
   yieldNow(): boolean;
+  /**
+   * The round's turn runs at least one chunk however the slice stands (an
+   * ordinary round, so every round moves a pass on). The tick's rounds do
+   * not: when a caller wants the loop they hand over at once, and the round
+   * the caller gets runs a chunk.
+   */
+  readonly atLeastOneChunk: boolean;
 }
 
-/** The budget of an ordinary round: {@link PASS_SLICE_MS} per passing subscriber. */
+/** The budget of a round that is not the tick's continuation: one chunk per passing subscriber. */
 export function ordinaryPassBudget(limits: DrainLimits): PassBudget {
-  const ms = limits.passSliceMs ?? PASS_SLICE_MS;
-  return { sliceMs: ms, minMs: ms, until: Number.POSITIVE_INFINITY, yieldNow: () => false };
+  return {
+    sliceMs: limits.passSliceMs ?? 0,
+    until: Number.POSITIVE_INFINITY,
+    yieldNow: () => false,
+    atLeastOneChunk: true,
+  };
 }
+
 const journalFilterSchema = z
   .object({
     kinds: z.array(z.string().regex(/^[a-z_]{1,40}$/)).max(64),

@@ -46,6 +46,27 @@ import { hash, uuid } from "./content_feed_shared.js";
 /** Longest cursor a pass stores on its consumer (a kind and an id). */
 const REBUILD_CURSOR_MAX = 4096;
 
+/**
+ * #1998 — a pass's pace window (migration 1199). Its marks are stale when
+ * they are missing or older than the pass (a release before #1998 began
+ * it, or ran its chunks); the next mark becomes the window's start once it
+ * is half an hour old, so the window spans 30 to 60 minutes.
+ */
+const paceStale = sql`(pace_next_at IS NULL OR pace_at IS NULL OR pace_at < pass_started_at)`;
+const paceNextDue = sql`(pace_next_at <= now() - interval '30 minutes')`;
+
+/**
+ * #1998 — where a pass's pace window starts, as epoch milliseconds and
+ * items done, for {@link expectedPassEnd}: its window's start when it is
+ * this pass's, else the pass's own start. `st` names `plugin_draft_feed_states`.
+ */
+export const draftPaceSinceSql = sql`
+  (extract(epoch FROM CASE WHEN st.pace_at >= st.pass_started_at THEN st.pace_at
+                           ELSE st.pass_started_at END) * 1000)::float8 AS "paceSinceMs",
+  CASE WHEN st.pace_at >= st.pass_started_at THEN COALESCE(st.pace_done, 0) ELSE 0 END
+    AS "paceSinceDone",
+  (extract(epoch FROM clock_timestamp()) * 1000)::float8 AS "nowMs"`;
+
 /** A kind of draft item, and the table it lives in. */
 const draftKind = z.enum(["modules", "sharedContent", "lists", "pages"]);
 type DraftKind = z.infer<typeof draftKind>;
@@ -392,11 +413,21 @@ export const contentFeedDraftStepOp = defineOperation({
         return ok({ applied: false });
       if (!(await saveConsumerRebuildCursor(tx, consumer, input.holder, input.cursor)))
         return ok({ applied: false });
+      // The pace window (migration 1199): marks a release before #1998 left,
+      // or of an earlier pass, start afresh here; a next mark half an hour
+      // old becomes the window's start. SET reads the row as it was.
       if (input.delivered > 0)
         await tx.execute(sql`
           UPDATE plugin_draft_feed_states SET pass_done = pass_done + ${input.delivered},
             pass_total = GREATEST(pass_total, pass_done + ${input.delivered}),
-            pass_updated_at = now(), pass_error = NULL
+            pass_updated_at = now(), pass_error = NULL,
+            pace_at = CASE WHEN ${paceStale} THEN now()
+                           WHEN ${paceNextDue} THEN pace_next_at ELSE pace_at END,
+            pace_done = CASE WHEN ${paceStale} THEN pass_done
+                             WHEN ${paceNextDue} THEN pace_next_done ELSE pace_done END,
+            pace_next_at = CASE WHEN ${paceStale} OR ${paceNextDue} THEN now() ELSE pace_next_at END,
+            pace_next_done = CASE WHEN ${paceStale} OR ${paceNextDue} THEN pass_done
+                                  ELSE pace_next_done END
           WHERE plugin_id = ${input.pluginId}::uuid AND pass_digest = ${input.digest}`);
       return ok({ applied: true });
     }
@@ -418,13 +449,15 @@ export const contentFeedDraftStepOp = defineOperation({
       // A request is consumed by the pass it starts.
       await tx.execute(sql`
         INSERT INTO plugin_draft_feed_states (plugin_id, pass_digest, pass_version, pass_reason,
-          pass_done, pass_total, pass_started_at, pass_updated_at, pass_error, pass_requested_at)
+          pass_done, pass_total, pass_started_at, pass_updated_at, pass_error, pass_requested_at,
+          pace_at, pace_done, pace_next_at, pace_next_done)
         VALUES (${input.pluginId}::uuid, ${input.digest}, ${input.version}, ${input.reason}, 0,
-          ${input.total}, now(), now(), NULL, NULL)
+          ${input.total}, now(), now(), NULL, NULL, now(), 0, now(), 0)
         ON CONFLICT (plugin_id) DO UPDATE SET pass_digest = EXCLUDED.pass_digest,
           pass_version = EXCLUDED.pass_version, pass_reason = EXCLUDED.pass_reason, pass_done = 0,
           pass_total = EXCLUDED.pass_total, pass_started_at = now(), pass_updated_at = now(),
-          pass_error = NULL, pass_requested_at = NULL
+          pass_error = NULL, pass_requested_at = NULL,
+          pace_at = now(), pace_done = 0, pace_next_at = now(), pace_next_done = 0
       `);
       return ok({ applied: true });
     }
@@ -492,8 +525,7 @@ export const contentFeedDraftAuditWaitOp = defineOperation({
     const rows = (await tx.execute(sql`
       WITH m AS (SELECT journal_mark::text AS s FROM quality_audit_runs WHERE id = ${input.auditRunId}::uuid)
       SELECT x.plugin_id::text AS "pluginId", m.s AS mark, ${journalHorizonSql} AS horizon,
-             (extract(epoch FROM clock_timestamp()) * 1000)::float8 AS "nowMs",
-             (extract(epoch FROM st.pass_started_at) * 1000)::float8 AS "passStartedMs",
+             ${draftPaceSinceSql},
              (c.name IS NOT NULL) AS consumer,
              c.cursor_snapshot::text AS cursor, COALESCE(c.rebuild_pending, true) AS "rebuildPending",
              st.digest, st.pass_digest AS "passDigest", st.pass_reason AS "passReason",
@@ -509,7 +541,8 @@ export const contentFeedDraftAuditWaitOp = defineOperation({
       mark: string | null;
       horizon: string | null;
       nowMs: number;
-      passStartedMs: number | null;
+      paceSinceMs: number | null;
+      paceSinceDone: number;
       consumer: boolean;
       cursor: string | null;
       rebuildPending: boolean;
@@ -571,7 +604,10 @@ export const contentFeedDraftAuditWaitOp = defineOperation({
                   {
                     done: r.passDone,
                     total: r.passTotal,
-                    startedAt: r.passStartedMs === null ? null : new Date(Number(r.passStartedMs)),
+                    since: {
+                      at: r.paceSinceMs === null ? null : new Date(Number(r.paceSinceMs)),
+                      done: Number(r.paceSinceDone),
+                    },
                   },
                   Number(r.nowMs),
                 ),

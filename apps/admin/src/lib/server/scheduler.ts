@@ -39,6 +39,7 @@ import {
   pluginWorkerTasks,
   runSchedulerTick,
   type SchedulerTickReport,
+  tickBudgetFor,
 } from "@caelo-cms/admin-core";
 import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext, PlatformUpdateAgentStatus } from "@caelo-cms/shared";
@@ -105,6 +106,8 @@ let ticks = 0;
  */
 export async function runAdminSchedulerTick(
   env: Record<string, string | undefined> = process.env,
+  /** #1998 — when the caller's next tick comes, if it waits for this one (the self-hosted clock). */
+  nextTickInMs?: number,
 ): Promise<SchedulerTickReport> {
   const { adapter, registry } = getQueryContext();
   const provider = updatesProvider(env);
@@ -156,5 +159,6 @@ export async function runAdminSchedulerTick(
       draftFeedPassesTask({ adapter, registry }),
     ],
     holder: `${instance}/${ticks++}`.slice(0, 200),
+    budgetMs: tickBudgetFor(nextTickInMs),
   });
 }

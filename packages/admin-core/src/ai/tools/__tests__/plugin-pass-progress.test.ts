@@ -14,37 +14,48 @@ const quiet = { since: null, calls: 0, totalMs: 0, ops: [] };
 describe("get_plugin's line for a draft-feed pass (#1998)", () => {
   it("names the progress, the expected end and what waits for it", () => {
     const end = new Date(Date.now() + 25 * 60_000).toISOString();
-    const [line] = pluginBackgroundLines({
-      consumerBackoff: null,
-      consumerRebuild: {
-        resumable: true,
-        since: "2026-12-13T10:00:00.000Z",
-        done: 120_000,
-        total: 1_900_000,
-        reason: "new",
-        expectedEndAt: end,
+    const [line] = pluginBackgroundLines(
+      {
+        consumerBackoff: null,
+        consumerRebuild: {
+          resumable: true,
+          since: "2026-12-13T10:00:00.000Z",
+          done: 120_000,
+          total: 1_900_000,
+          reason: "new",
+          expectedEndAt: end,
+        },
+        callCost: quiet,
       },
-      callCost: quiet,
-    });
-    expect(line).toContain("re-reading every draft item (new): 120000 of about 1900000 items done");
+      "consent-manager",
+    );
+    // The wording of the Stage audit's wait, not the reason's enum.
+    expect(line).toContain(
+      "consent-manager is re-reading every draft item after its activation, 120000 of 1900000 done",
+    );
     expect(line).toMatch(/expected to end in about 2[45] min \(by \d{4}-\d\d-\d\d \d\d:\d\d UTC\)/);
     expect(line).toContain("a Stage's quality check waits for it");
     expect(line).toContain("no second Stage needed");
   });
 
   it("says the end is estimated after the first chunk while it cannot say yet", () => {
-    const [line] = pluginBackgroundLines({
-      consumerBackoff: null,
-      consumerRebuild: {
-        resumable: false,
-        since: "2026-12-13T10:00:00.000Z",
-        done: 0,
-        total: 50_000,
-        reason: "version",
-        expectedEndAt: null,
+    const [line] = pluginBackgroundLines(
+      {
+        consumerBackoff: null,
+        consumerRebuild: {
+          resumable: false,
+          since: "2026-12-13T10:00:00.000Z",
+          done: 0,
+          total: 50_000,
+          reason: "version",
+          expectedEndAt: null,
+        },
+        callCost: quiet,
       },
-      callCost: quiet,
-    });
-    expect(line).toContain("0 of about 50000 items done, end estimated after its first chunk");
+      "international-site",
+    );
+    expect(line).toContain(
+      "international-site is re-reading every draft item for its new version, 0 of 50000 done (its end is estimated after its first chunk)",
+    );
   });
 });

@@ -7,26 +7,46 @@ const START = "2026-12-13T10:00:00.000Z";
 const at = (iso: string) => Date.parse(iso);
 
 describe("expectedPassEnd (#1998)", () => {
-  it("projects the pace kept so far, the time between ticks included", () => {
+  it("projects the pace kept since the window's start, the time between ticks included", () => {
     // A third done in ten minutes: twenty minutes left.
     expect(
-      expectedPassEnd({ done: 100, total: 300, startedAt: START }, at("2026-12-13T10:10:00Z")),
+      expectedPassEnd(
+        { done: 100, total: 300, since: { at: START, done: 0 } },
+        at("2026-12-13T10:10:00Z"),
+      ),
     ).toBe("2026-12-13T10:30:00.000Z");
   });
 
-  it("says nothing before the first items, or without a start", () => {
-    expect(expectedPassEnd({ done: 0, total: 300, startedAt: START }, at(START) + 60_000)).toBe(
+  it("reads the pace of the recent window, not of the whole pass", () => {
+    // 200 items in the last ten minutes, 200 left: ten more minutes.
+    expect(
+      expectedPassEnd(
+        { done: 300, total: 500, since: { at: START, done: 100 } },
+        at("2026-12-13T10:10:00Z"),
+      ),
+    ).toBe("2026-12-13T10:20:00.000Z");
+  });
+
+  it("says nothing while the window holds no progress, or without a start", () => {
+    expect(
+      expectedPassEnd({ done: 0, total: 300, since: { at: START, done: 0 } }, at(START) + 60_000),
+    ).toBe(null);
+    expect(
+      expectedPassEnd({ done: 50, total: 300, since: { at: START, done: 50 } }, at(START) + 60_000),
+    ).toBe(null);
+    expect(expectedPassEnd({ done: 10, total: 300, since: { at: null, done: 0 } }, at(START))).toBe(
       null,
     );
-    expect(expectedPassEnd({ done: 10, total: 300, startedAt: null }, at(START))).toBe(null);
-    expect(expectedPassEnd({ done: 10, total: 300, startedAt: START }, at(START))).toBe(null);
+    expect(
+      expectedPassEnd({ done: 10, total: 300, since: { at: START, done: 0 } }, at(START)),
+    ).toBe(null);
   });
 
   it("ends now once the done count reaches the (upper-bound) total", () => {
     const now = at("2026-12-13T10:05:00Z");
-    expect(expectedPassEnd({ done: 320, total: 300, startedAt: new Date(START) }, now)).toBe(
-      new Date(now).toISOString(),
-    );
+    expect(
+      expectedPassEnd({ done: 320, total: 300, since: { at: new Date(START), done: 0 } }, now),
+    ).toBe(new Date(now).toISOString());
   });
 });
 
@@ -40,7 +60,16 @@ describe("describeExpectedEnd (#1998)", () => {
       ", expected to end in about 3 h (by 2026-12-13 13:00 UTC)",
     );
     expect(describeExpectedEnd("2026-12-13T10:00:30Z", now)).toBe(
-      ", expected to end within a minute (by 2026-12-13 10:00 UTC)",
+      ", expected to end within a minute",
+    );
+  });
+
+  it("says a passed estimate is overdue instead of naming a past time as the end", () => {
+    expect(describeExpectedEnd("2026-12-13T09:50:00Z", now)).toBe(
+      ", overdue: it was expected to end by 2026-12-13 09:50 UTC",
+    );
+    expect(describeExpectedEnd("2026-12-13T09:59:30Z", now)).toBe(
+      ", expected to end within a minute",
     );
   });
 

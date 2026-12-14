@@ -15,7 +15,6 @@ import {
   type DrainLimits,
   type DrainReport,
   ordinaryPassBudget,
-  PASS_SLICE_MS,
   PASS_TICK_SLICE_MS,
   type PassBudget,
 } from "./change-consumers.js";
@@ -101,16 +100,17 @@ export interface ChangeConsumersHandle {
    * #1998 — run drain rounds while a draft-feed pass has work left, until
    * `until` (ms since the epoch): the scheduler tick's request gives the
    * passes the time the tick has left, so a pass over a large site ends in
-   * a bounded number of ticks instead of one slice per wake-up. Each such
-   * round gives a passing subscriber up to {@link PASS_TICK_SLICE_MS}, cut
-   * to the ordinary slice once a write, a Stage or a tool call wants the
-   * loop; a round one of those asked for runs the ordinary slice. Nothing
-   * waits for the pass: a caller of {@link drain} is released after its
-   * round as before. Does nothing (no round, no statement) when the last
-   * round this process ran left no pass with work: an idle tick stays free.
+   * a bounded number of ticks instead of a chunk per wake-up. Each such
+   * round gives a passing subscriber up to {@link PASS_TICK_SLICE_MS} and
+   * hands over before its next chunk once a write, a Stage or a tool call
+   * wants the loop; the round one of those gets runs a chunk per passing
+   * subscriber. Nothing waits for the pass: a caller of {@link drain} is
+   * released after its round as before. Does nothing (no round, no
+   * statement) when the last round this process finished left no pass with
+   * work: an idle tick stays free.
    */
   continuePasses(until: number): Promise<PassContinuation>;
-  /** #1998 — whether the last round this process ran left a pass with work. */
+  /** #1998 — whether the last round this process finished left a pass with work. */
   passesPending(): boolean;
 }
 
@@ -375,12 +375,15 @@ export async function startChangeConsumers(
   // (`continuePasses`); 0 when no tick does.
   let passUntil = 0;
   // #1998 — a wake-up or a caller of `drain` asked for a round: the round it
-  // gets runs the ordinary pass slice, and a round in progress cuts its
-  // long slice short. Only the tick's own continuation leaves it unset.
+  // gets runs one chunk per passing subscriber, and a round of the tick's
+  // continuation in progress hands over before its next chunk. Only the
+  // continuation itself leaves it unset.
   let wanted = false;
-  // #1998 — the last round's reports: whether a pass has work left.
+  // #1998 — the reports of the last round that finished: whether a pass has
+  // work left. Kept while the next round runs (a wake-up during the tick's
+  // own drain starts one at once, and the tick must still see the pass);
+  // cleared when a round throws, so a failing drain is not run on.
   let lastReports: readonly DrainReport[] = [];
-  const passSliceMs = limits.passSliceMs ?? PASS_SLICE_MS;
   let roundWaiters: { readonly after: number; readonly resolve: () => void }[] = [];
   function releaseWaiters(all = false): void {
     const ready = roundWaiters.filter((w) => all || roundsFinished >= w.after);
@@ -408,21 +411,16 @@ export async function startChangeConsumers(
           const now = Date.now();
           roundsStarted += 1;
           inRound = true;
-          // #1998 — a round that throws leaves no reports: no pass reads as
-          // having work, so the tick's continuation stops and the loop's
-          // own retry backoff decides when the next round runs (Codex on
-          // #2000: the previous round's `rebuilding` kept it retrying).
-          lastReports = [];
           // #1998 — a round for the tick's passes alone works longer on each
-          // pass; one somebody asked for keeps to the ordinary slice.
+          // pass; one somebody asked for runs a chunk per passing subscriber.
           const forPasses = !wanted && now < passUntil;
           wanted = false;
           const budget: PassBudget = forPasses
             ? {
-                sliceMs: Math.max(passSliceMs, PASS_TICK_SLICE_MS),
-                minMs: passSliceMs,
+                sliceMs: PASS_TICK_SLICE_MS,
                 until: passUntil,
                 yieldNow: () => wanted,
+                atLeastOneChunk: false,
               }
             : ordinaryPassBudget(limits);
           // A consumer with more than one round's budget left: a caller
@@ -456,6 +454,10 @@ export async function startChangeConsumers(
         scheduleBackoffRetry();
         loopFailureRetryMs = retryMinMs;
       } catch (thrown) {
+        // #1998 — a round that threw leaves no reports: no pass reads as
+        // having work, so the tick's continuation stops and the retry
+        // backoff decides the next round (Codex on #2000).
+        lastReports = [];
         console.error("[plugin-host] draining the change consumers failed", thrown);
         scheduleRetry(loopFailureRetryMs);
         loopFailureRetryMs = Math.min(loopFailureRetryMs * 2, retryMaxMs);

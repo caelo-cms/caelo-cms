@@ -34,6 +34,7 @@ import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-a
 import { expectedPassEnd } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
+import { draftPaceSinceSql } from "../content_feed_draft.js";
 
 /**
  * - `running`: every live server that reported it has it loaded.
@@ -417,20 +418,19 @@ export async function readPluginHealth(
     rebuilding.length === 0
       ? []
       : ((await tx.execute(sql`
-    SELECT plugin_id::text AS plugin_id, pass_done AS done, pass_total AS total,
-           pass_reason AS reason,
-           (extract(epoch FROM pass_started_at) * 1000)::float8 AS started_ms,
-           (extract(epoch FROM clock_timestamp()) * 1000)::float8 AS now_ms
-    FROM plugin_draft_feed_states
-    WHERE plugin_id = ANY(${uuidArray(rebuilding.map((r) => r.plugin_id))})
-      AND pass_digest IS NOT NULL
+    SELECT st.plugin_id::text AS plugin_id, st.pass_done AS done, st.pass_total AS total,
+           st.pass_reason AS reason, ${draftPaceSinceSql}
+    FROM plugin_draft_feed_states st
+    WHERE st.plugin_id = ANY(${uuidArray(rebuilding.map((r) => r.plugin_id))})
+      AND st.pass_digest IS NOT NULL
   `)) as unknown as {
           plugin_id: string;
           done: number;
           total: number;
           reason: "new" | "version" | "settings" | "request" | null;
-          started_ms: number | null;
-          now_ms: number;
+          paceSinceMs: number | null;
+          paceSinceDone: number;
+          nowMs: number;
         }[]);
   const passOf = new Map(passes.map((p) => [p.plugin_id, p] as const));
   const rebuildBySlug = new Map(
@@ -449,9 +449,12 @@ export async function readPluginHealth(
                 {
                   done: Number(pass.done),
                   total: Number(pass.total),
-                  startedAt: pass.started_ms === null ? null : new Date(Number(pass.started_ms)),
+                  since: {
+                    at: pass.paceSinceMs === null ? null : new Date(Number(pass.paceSinceMs)),
+                    done: Number(pass.paceSinceDone),
+                  },
                 },
-                Number(pass.now_ms),
+                Number(pass.nowMs),
               )
             : null,
         },
