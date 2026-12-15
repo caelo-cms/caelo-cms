@@ -37,6 +37,7 @@ import {
 import { externalDeclarations } from "./external-plugin.js";
 import { renderPointDefinition } from "./render-points.js";
 import { runSandbox } from "./sandbox-runtime.js";
+import { makeSourceDocument } from "./source-document.js";
 import { declaredUrlAnnotationKey, declaredUrlContributions } from "./url-tables.js";
 
 const PLUGINS_ROOT = resolve(import.meta.dir, "../../plugins");
@@ -170,6 +171,9 @@ async function fixtureManifest(): Promise<PluginManifest> {
     hasSitemapEntries: seo.hasSitemapEntries,
     urlTables: URL_TABLES,
     urlContributions: [{ slot: "host" }, { slot: "path-prefix" }],
+    // #1990 — an external source: no shipped plugin declares one, so the
+    // declaration is a literal of the reviewed shape.
+    externalSources: [EXTERNAL_SOURCE],
     tier: 2,
   };
 }
@@ -192,6 +196,20 @@ const DEFINITION_KEY: Partial<Record<keyof PluginManifest, string>> = {
   // the host builds the encoders from them (url-tables.ts).
   urlContributions: "urlTables",
 };
+
+/** #1990 — an external source in the shape a runtime-installed plugin submits it. */
+const EXTERNAL_SOURCE = {
+  name: "updates",
+  description: "Updates of an outside feed.",
+  url: "https://example.org/updates.json",
+  schedule: "17 * * * *",
+  maxBytes: 100_000,
+  operation: "run",
+  fills: "notes",
+  key: "title",
+  mode: "mirror",
+  maxRows: 100,
+} as const;
 
 /** Declared URL tables in the shape a runtime-installed plugin submits them. */
 const URL_TABLES = {
@@ -579,6 +597,28 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
         { origin: "batch", actorId: ID, batchRunId: ID },
       ),
     ).toBe(ID);
+  },
+  // #1990 — the document of a source call reaches the child in parts and
+  // is joined there; the declaration is carried as data.
+  external_data: async () => {
+    // Longer than one part, with a character of four bytes at a part's edge.
+    const text = `${"ä".repeat(128 * 1024 - 1)}🚀${"z".repeat(70_000)}`;
+    const source = makeSourceDocument({
+      name: "updates",
+      bytes: new TextEncoder().encode(text),
+      contentType: "text/plain",
+    });
+    expect(
+      await sandboxed(
+        `const t = await ctx.source.text(); return [ctx.source.name, ctx.source.contentType, ctx.source.bytes, t.length, t.slice(-3), ctx.invocation.source];`,
+        { source },
+        { origin: "source", actorId: ID, source: "updates" },
+      ),
+    ).toEqual(["updates", "text/plain", source.bytes, text.length, "zzz", "updates"]);
+    expect(
+      externalDeclarations({ ...probe, externalSources: [EXTERNAL_SOURCE] } as never)
+        .externalSources,
+    ).toEqual([EXTERNAL_SOURCE]);
   },
 };
 

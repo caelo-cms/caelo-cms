@@ -97,7 +97,7 @@ export function describeSourceRun(source: string, r: SourceRunResult): string {
         ? `"${source}": ${r.counts.inserted} new, ${r.counts.updated} changed and ${r.counts.removed} removed; the table now holds ${r.counts.result} rows.`
         : `"${source}": the document was read again and stands for the same ${r.counts.result} rows; nothing was written.`;
     case "held":
-      return `"${source}": the result is held and nothing was written. It would leave ${r.summary.result} of ${r.summary.stored} rows (${r.summary.removed} removed). A person confirms or discards it in Settings → Plugins.`;
+      return `"${source}": the result is held and nothing was written. It would leave ${r.summary.result} of ${r.summary.stored} rows (${r.summary.removed} removed). The operator decides whether to apply it (Settings → Plugins, or an approval card).`;
     case "discarded":
       return `"${source}": still the document whose result a person discarded; it is skipped until the document changes.`;
     case "dry-run":

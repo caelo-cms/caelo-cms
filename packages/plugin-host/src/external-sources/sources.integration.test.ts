@@ -365,6 +365,21 @@ describe("an external source's run (#1990)", () => {
     )) as { table_name: string; n: number }[];
     expect(snapshots.find((s) => s.table_name === "archive")?.n).toBeGreaterThan(0);
     expect(snapshots.find((s) => s.table_name === "updates")).toBeUndefined();
+    // A changed row of the draft table: its new state under an update header.
+    serve(ARCHIVE, [{ entry_id: "e1", title: "Entry 1, corrected" }]);
+    await runPluginSource(infra, plugin, ARCHIVE, manual);
+    const [row] = await own.adminQuery.readAll<"archive", { id: string }>("archive");
+    const kinds = (await systemSql(
+      (tx) =>
+        tx`SELECT h.op_kind, prs.state->'values'->>'title' AS title, (prs.state->>'version')::int AS version
+             FROM plugin_row_snapshots prs JOIN site_snapshots h ON h.id = prs.site_snapshot_id
+            WHERE prs.row_id = ${row?.id ?? null}::uuid
+            ORDER BY version`,
+    )) as { op_kind: string; title: string; version: number }[];
+    expect(kinds).toEqual([
+      { op_kind: "plugin_storage.insert", title: "Entry 1", version: 1 },
+      { op_kind: "plugin_storage.update", title: "Entry 1, corrected", version: 2 },
+    ]);
   });
 });
 

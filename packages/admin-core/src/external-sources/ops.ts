@@ -142,7 +142,7 @@ export function sourceView(
 }
 
 /** The active plugin `pluginSlug` and its declared source `name`, or why there is none. */
-function activeSource(
+export function activeSource(
   operation: string,
   pluginSlug: string,
   name: string,
@@ -214,6 +214,20 @@ export const pluginSourcesListOp = defineOperation({
   },
 });
 
+/** The view of one declared source, read in the caller's transaction. */
+export async function readSourceView(
+  tx: Parameters<typeof pluginSourcesListOp.handler>[2],
+  plugin: LoadedPlugin,
+  source: PluginExternalSource,
+): Promise<PluginSourceView> {
+  const rows = (await tx.execute(sql`
+    SELECT ${SOURCE_STATE_COLUMNS}
+      FROM plugin_source_state
+     WHERE plugin_id = ${plugin.pluginId}::uuid AND source_name = ${source.name}
+  `)) as unknown as unknown[];
+  return sourceView(plugin, source, z.array(sourceStateRow).parse(rows)[0]);
+}
+
 const target = { pluginSlug: slug, source: sourceName };
 
 export const pluginSourcesRequestRunOp = defineOperation({
@@ -266,7 +280,7 @@ export const pluginSourcesSetPausedOp = defineOperation({
 });
 
 /** Sets the decision on the held result `digest` names; false when no such result is held. */
-async function decide(
+export async function decideHeldResult(
   tx: Parameters<typeof pluginSourcesSetPausedOp.handler>[2],
   pluginId: string,
   source: string,
@@ -282,7 +296,7 @@ async function decide(
   return rows.length > 0;
 }
 
-const NOT_HELD =
+export const NOT_HELD =
   "no result with this digest is held for the source any more: it was applied or discarded, or the document changed and a new result is held. Read the source again (list_plugin_sources, or Settings → Plugins)";
 
 export const pluginSourcesDiscardHeldOp = defineOperation({
@@ -297,7 +311,7 @@ export const pluginSourcesDiscardHeldOp = defineOperation({
       const op = "plugin_sources.discard_held";
       const found = activeSource(op, input.pluginSlug, input.source);
       if (!found.ok) return found.refusal;
-      const done = await decide(
+      const done = await decideHeldResult(
         tx,
         found.plugin.pluginId,
         found.source.name,
@@ -327,7 +341,7 @@ export const pluginSourcesConfirmHeldOp = defineOperation({
       const op = "plugin_sources.confirm_held";
       const found = activeSource(op, input.pluginSlug, input.source);
       if (!found.ok) return found.refusal;
-      const done = await decide(
+      const done = await decideHeldResult(
         tx,
         found.plugin.pluginId,
         found.source.name,
@@ -340,7 +354,7 @@ export const pluginSourcesConfirmHeldOp = defineOperation({
   ),
 });
 
-/** The operations, for the admin's registry. */
+/** The operations, for the admin's registry (the proposal: held-proposals.ts). */
 export const PLUGIN_SOURCE_OPS = [
   pluginSourcesListOp,
   pluginSourcesRequestRunOp,

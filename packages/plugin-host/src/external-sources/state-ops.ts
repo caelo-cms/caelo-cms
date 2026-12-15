@@ -41,7 +41,6 @@ export const sourceDigest = z.string().regex(/^[0-9a-f]{64}$/);
 
 /** How a run ended. */
 export const SOURCE_RUN_OUTCOMES = ["unchanged", "applied", "held", "discarded", "failed"] as const;
-export type SourceRunOutcomeKind = (typeof SOURCE_RUN_OUTCOMES)[number];
 
 /** What a person decided about a held result. */
 export const SOURCE_HELD_STATES = ["pending", "confirmed", "discarded"] as const;
@@ -105,9 +104,9 @@ const statesOp = defineOperation({
   // Why system-only: the host's runs and health read it; people and the AI
   // read the sources of a plugin through plugin_sources.list (admin-core).
   actorScope: SYSTEM_ONLY,
-  // Why site-wide: the rows of every plugin named; one per declared source,
-  // at most four per plugin.
-  readScope: "site",
+  // The rows of the plugins named, by the primary key's first column: one
+  // per declared source, at most four per plugin.
+  readScope: "request",
   database: "cms_admin",
   input: z.object({ pluginIds: z.array(z.string().uuid()).max(200) }).strict(),
   output: z.object({ rows: z.array(sourceStateRow) }),

@@ -961,6 +961,17 @@ async function runPluginOperationNow(
   let ctx: PluginContext | PluginContextTier1;
   try {
     assertInvocationConsistent(opts.invocation, opts.visitorContext);
+    // #1990 — a source call runs the operation its source declares, and no
+    // other: the narrow context of origin `source` is that operation's.
+    if (opts.invocation.origin === "source") {
+      const declared = (plugin.definition.externalSources ?? []).find(
+        (s) => s.name === opts.invocation.source,
+      );
+      if (declared?.operation !== opts.operationName)
+        throw new Error(
+          `a source call of "${opts.invocation.source}" runs the operation that source declares, not "${opts.operationName}"`,
+        );
+    }
     ctx = await makeContext({
       plugin,
       infra: cachedInfra,

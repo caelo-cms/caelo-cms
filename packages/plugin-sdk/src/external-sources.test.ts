@@ -144,6 +144,27 @@ describe("pluginManifest — externalSources", () => {
     );
   });
 
+  it("refuses a mail that fires on the operation that reads the document", () => {
+    const mails = {
+      notify: {
+        description: "The feed was read.",
+        on: { operation: "read_updates" },
+        to: { recipient: true },
+        template: { subject: "Read", text: ["The feed was read."] },
+      },
+    };
+    expect(messages(manifest({ extra: { mails } }))).toContain(
+      `mail "notify" fires on the operation "read_updates", which reads the external source "updates"`,
+    );
+  });
+
+  it("refuses a table whose columns name rows of this site", () => {
+    const columns = { ...UPDATES.columns, page: "ref:pages" };
+    expect(messages(manifest({ tables: { updates: { ...UPDATES, columns } } }))).toContain(
+      `whose column "page" is a ref column: a document from outside cannot name rows of this site`,
+    );
+  });
+
   it("is carried into the manifest by manifestFromDefinition", () => {
     const m = manifestFromDefinition({
       slug: "updates-feed",

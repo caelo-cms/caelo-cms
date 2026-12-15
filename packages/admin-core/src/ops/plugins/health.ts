@@ -536,7 +536,9 @@ export async function readPluginHealth(
     ]);
   }
   // #1990 — one row per external source that has run or was paused
-  // (plugin_source_state's primary key leads with plugin_id).
+  // (plugin_source_state's primary key leads with plugin_id). A source an
+  // earlier version declared keeps its row; only the sources of the
+  // current manifest are the plugin's health.
   const utc = (column: string) =>
     sql.raw(`to_char(s.${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`);
   const sources = (await tx.execute(sql`
@@ -547,6 +549,12 @@ export async function readPluginHealth(
     FROM plugins p
     JOIN plugin_source_state s ON s.plugin_id = p.id
     WHERE p.slug = ANY(${slugArray})
+      AND EXISTS (
+        SELECT 1
+          FROM jsonb_array_elements(
+                 CASE WHEN jsonb_typeof(p.manifest_json->'externalSources') = 'array'
+                      THEN p.manifest_json->'externalSources' ELSE '[]'::jsonb END) AS e
+         WHERE e->>'name' = s.source_name)
     ORDER BY p.slug, s.source_name
   `)) as unknown as {
     plugin_slug: string;
@@ -687,7 +695,7 @@ export function externalSourceProblems(
       );
     if (s.heldSince)
       out.push(
-        `source ${s.name}: a result is held since ${s.heldSince} because it would empty the table or remove more than half of it; a person confirms or discards it in Settings → Plugins (list_plugin_sources shows its counts)`,
+        `source ${s.name}: a result is held since ${s.heldSince} because it would empty the table or remove more than half of it; list_plugin_sources shows its counts; the operator decides (propose_apply_plugin_source_result, or Settings → Plugins)`,
       );
     if (s.paused) out.push(`source ${s.name}: paused; it fetches nothing until someone resumes it`);
   }

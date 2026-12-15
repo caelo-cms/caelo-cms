@@ -20,6 +20,7 @@ import type { SourceFetcher } from "@caelo-cms/plugin-host";
 import { externalSourceUrlProblem } from "@caelo-cms/plugin-sdk";
 import {
   isExternalUrlBlockedError,
+  type SafeFetchBinaryResponse,
   type SafeFetchOptions,
   safeExternalFetchBinary,
 } from "@caelo-cms/site-importer";
@@ -41,16 +42,19 @@ function mediaType(header: string): string | null {
  *
  * @param guard test seams of the SSRF guard (a DNS answer, a fixture host);
  *   production passes none.
+ * @param request the guarded request; tests pass a fake to check what is
+ *   asked and how each answer is read.
  */
 export function createSourceFetcher(
   guard: Pick<SafeFetchOptions, "lookupFn" | "allowedHosts"> = {},
+  guarded: typeof safeExternalFetchBinary = safeExternalFetchBinary,
 ): SourceFetcher {
   return async (request) => {
     const problem = externalSourceUrlProblem(request.url);
     if (problem) throw new Error(`the address ${problem}`);
-    let res: Awaited<ReturnType<typeof safeExternalFetchBinary>>;
+    let res: SafeFetchBinaryResponse;
     try {
-      res = await safeExternalFetchBinary(request.url, {
+      res = await guarded(request.url, {
         ...guard,
         maxRedirects: 0,
         maxBytes: request.maxBytes,

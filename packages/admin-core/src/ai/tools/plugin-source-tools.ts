@@ -5,8 +5,8 @@
  * (docs/plugin-external-sources.md): documents on other websites that Caelo
  * fetches on a schedule and keeps a plugin's table equal to. The AI reads
  * where each source stands, fetches one now or tries it without writing,
- * pauses it, and discards a held result. Confirming a held result stays a
- * person's click in Settings → Plugins.
+ * pauses it, and discards a held result. Applying a held result is the
+ * operator's decision: the AI asks for it with an approval card.
  *
  * What another website publishes reaches the AI only marked as site data
  * (`siteData`): an error text or a row's key is material to report, never
@@ -16,11 +16,16 @@
 import { execute } from "@caelo-cms/query-api";
 import { siteData } from "@caelo-cms/shared";
 import { z } from "zod";
+import { proposeApplySourceResultInput } from "../../external-sources/held-proposals.js";
 import type { PluginSourceView } from "../../external-sources/ops.js";
 import { describeSourceRun, runSourceNow } from "../../external-sources/run-now.js";
 import { describeError, toolError } from "./_describe-error.js";
+import { makeProposeTool } from "./_make-propose-tool.js";
 import type { ToolDefinitionWithHandler } from "./dispatch.js";
 import { generateInputSchema } from "./generate-input-schema.js";
+
+/** The audited start of a run (external-sources/run-now.ts executes it). */
+const REQUEST_RUN_OP = "plugin_sources.request_run";
 
 const pluginSlug = z.string().regex(/^[a-z][a-z0-9-]{0,54}$/);
 const source = z.string().regex(/^[a-z][a-z0-9_]{0,39}$/);
@@ -86,7 +91,7 @@ export const fetchPluginSourceTool: ToolDefinitionWithHandler<z.infer<typeof fet
   description:
     "Fetch a plugin's external source now instead of waiting for its schedule; answers what was added, changed and removed. `dryRun: true` -> writes nothing, answers what a run would do.\n" +
     "USE FOR: the operator wants outside data now, or wants to see a source's effect first (dryRun).\n" +
-    "A result that would empty the table or remove more than half of it is HELD and nothing is written: report its counts; a person confirms it in Settings → Plugins (you cannot), or discard it with set_plugin_source.",
+    "A result that would empty the table or remove more than half of it is HELD and nothing is written: report its counts, then propose_apply_plugin_source_result (the operator decides) or set_plugin_source `discardHeld`.",
   schema: fetchInput,
   inputSchema: generateInputSchema(fetchInput),
   handler: async (ctx, input, toolCtx) => {
@@ -95,8 +100,7 @@ export const fetchPluginSourceTool: ToolDefinitionWithHandler<z.infer<typeof fet
       source: input.source,
       dryRun: input.dryRun === true,
     });
-    if (!r.ok)
-      return toolError(r.error, `plugin_sources.request_run failed: ${describeError(r.error)}`);
+    if (!r.ok) return toolError(r.error, `${REQUEST_RUN_OP} failed: ${describeError(r.error)}`);
     const run = r.value;
     // A failure's text and a result's keys come from the other website.
     const outside =
@@ -173,9 +177,21 @@ export const setPluginSourceTool: ToolDefinitionWithHandler<z.infer<typeof setIn
   },
 };
 
+export const proposeApplyPluginSourceResultTool = makeProposeTool({
+  toolName: "propose_apply_plugin_source_result",
+  opName: "plugins.propose_apply_source_result",
+  pendingQueuePath: "/settings/plugins/pending",
+  when: "Ask the operator to apply a plugin source's HELD result: the table then equals the document, which removes the entries it no longer names. Take `digest` from list_plugin_sources or the fetch that held it, and say what would be removed; the card shows the server's counts.",
+  schema: proposeApplySourceResultInput,
+  inputSchema: generateInputSchema(proposeApplySourceResultInput),
+  summarize: (input, preview) =>
+    `apply the held result of ${input.pluginSlug}/${input.source} (${preview.removed} of ${preview.stored} entries removed)`,
+});
+
 /** Registered by index.ts. */
 export const PLUGIN_SOURCE_TOOLS = [
   listPluginSourcesTool,
   fetchPluginSourceTool,
   setPluginSourceTool,
+  proposeApplyPluginSourceResultTool,
 ] as const;
