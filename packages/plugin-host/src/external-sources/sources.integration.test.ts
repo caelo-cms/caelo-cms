@@ -688,6 +688,7 @@ describe("a table an external source fills (#1990)", () => {
       digest: "a".repeat(64),
       reader: "b".repeat(64),
       etag: null,
+      startedAt: new Date().toISOString(),
       expectApplied: null,
       rows: [],
       dryRun: false,

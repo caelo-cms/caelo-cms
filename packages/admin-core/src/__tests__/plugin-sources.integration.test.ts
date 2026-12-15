@@ -64,7 +64,13 @@ let readerCalls = 0;
 let entitySettings = "";
 
 const served = new Map<string, string | Error>();
+/** Runs once inside the next fetch, before it answers: something changes in between. */
+let duringFetch: (() => Promise<void>) | null = null;
+
 async function fetcher(request: SourceFetchRequest): Promise<SourceFetchResult> {
+  const between = duringFetch;
+  duringFetch = null;
+  if (between) await between();
   const body = served.get(request.url);
   if (body === undefined) throw new Error(`${request.url} answered HTTP 404`);
   if (body instanceof Error) throw body;
@@ -419,6 +425,23 @@ describe("the plugin's settings are part of what reads a document (#1990)", () =
     expect(await stored(SHIPPED)).toEqual({ e1: "New: Update 1", e2: "New: Update 2" });
     await op("plugin_config.update", { pluginSlug: SHIPPED, patch: { prefix: "" } });
   });
+
+  it("reads the document with the settings the run started with, also when they change while it fetches", async () => {
+    serve(URL_UPDATES, entries(2));
+    const plugin = loadedPlugins.bySlug(SHIPPED);
+    const source = plugin?.definition.externalSources?.[0];
+    if (!plugin || !source) throw new Error("not loaded");
+    const scheduled = () => runPluginSource(hostInfra(), plugin, source, { trigger: "schedule" });
+    duringFetch = () =>
+      op("plugin_config.update", { pluginSlug: SHIPPED, patch: { prefix: "Late: " } });
+    // The rows are the old settings' rows, and so is the reader they are recorded under.
+    expect(await scheduled()).toMatchObject({ outcome: "applied" });
+    expect(await stored(SHIPPED)).toEqual({ e1: "Update 1", e2: "Update 2" });
+    // The next run sees the new settings and reads the unchanged document again.
+    expect(await scheduled()).toMatchObject({ outcome: "applied", counts: { updated: 2 } });
+    expect(await stored(SHIPPED)).toEqual({ e1: "Late: Update 1", e2: "Late: Update 2" });
+    await op("plugin_config.update", { pluginSlug: SHIPPED, patch: { prefix: "" } });
+  });
 });
 
 describe("a held result is a person's decision (#1990)", () => {
@@ -443,21 +466,20 @@ describe("a held result is a person's decision (#1990)", () => {
     return digest;
   }
 
+  /** The reader whose counts the held result shows. */
+  async function heldReader(): Promise<string> {
+    const reader = (await source(SHIPPED, "updates")).held?.reader;
+    if (!reader) throw new Error("nothing held");
+    return reader;
+  }
+
   it("the AI cannot confirm it, and a person's confirmation applies the document", async () => {
     const digest = await hold();
-    expect(
-      await refusal(
-        "plugin_sources.confirm_held",
-        { pluginSlug: SHIPPED, source: "updates", digest },
-        ai,
-      ),
-    ).toContain("ActorScope");
+    const reader = await heldReader();
+    const target = { pluginSlug: SHIPPED, source: "updates", digest, reader };
+    expect(await refusal("plugin_sources.confirm_held", target, ai)).toContain("ActorScope");
     expect(Object.keys(await stored(SHIPPED))).toHaveLength(30);
-    const r = await confirmHeldSource({ registry, adapter }, owner, {
-      pluginSlug: SHIPPED,
-      source: "updates",
-      digest,
-    });
+    const r = await confirmHeldSource({ registry, adapter }, owner, target);
     expect(r.ok && r.value).toMatchObject({ outcome: "applied", counts: { removed: 25 } });
     expect(Object.keys(await stored(SHIPPED))).toHaveLength(5);
     expect((await source(SHIPPED, "updates")).held).toBeNull();
@@ -513,6 +535,41 @@ describe("a held result is a person's decision (#1990)", () => {
     expect(Object.keys(await stored(SHIPPED))).toHaveLength(30);
   });
 
+  it("is confirmed for the reader whose counts were seen: the same document held anew under another is another result", async () => {
+    const digest = await hold();
+    const seen = await heldReader();
+    const proposed = await op<{ proposalId: string }>(
+      "plugins.propose_apply_source_result",
+      { pluginSlug: SHIPPED, source: "updates", digest },
+      ai,
+    );
+    // The settings change, and the next run holds the same document again,
+    // read by the new settings: other counts could stand behind it now.
+    await op("plugin_config.update", { pluginSlug: SHIPPED, patch: { prefix: "New: " } });
+    await runSourceNow({ registry, adapter }, owner, {
+      pluginSlug: SHIPPED,
+      source: "updates",
+      dryRun: false,
+    });
+    const now = await source(SHIPPED, "updates");
+    expect(now.held).toMatchObject({ digest, state: "pending" });
+    expect(now.held?.reader).not.toBe(seen);
+    // Neither the old card nor a click on a page loaded before confirms it.
+    expect(
+      await refusal("plugins.execute_proposal", { proposalId: proposed.proposalId }, owner),
+    ).toContain("stale proposal");
+    expect(
+      await refusal(
+        "plugin_sources.confirm_held",
+        { pluginSlug: SHIPPED, source: "updates", digest, reader: seen },
+        owner,
+      ),
+    ).toContain("no result with this digest waits for a decision");
+    expect((await source(SHIPPED, "updates")).held?.state).toBe("pending");
+    expect(Object.keys(await stored(SHIPPED))).toHaveLength(30);
+    await op("plugin_config.update", { pluginSlug: SHIPPED, patch: { prefix: "" } });
+  });
+
   it("takes no confirmation once discarded: fetching it again holds it anew", async () => {
     const digest = await hold();
     await op(
@@ -520,11 +577,12 @@ describe("a held result is a person's decision (#1990)", () => {
       { pluginSlug: SHIPPED, source: "updates", digest },
       owner,
     );
-    const target = { pluginSlug: SHIPPED, source: "updates", digest };
+    const proposal = { pluginSlug: SHIPPED, source: "updates", digest };
+    const target = { ...proposal, reader: await heldReader() };
     expect(await refusal("plugin_sources.confirm_held", target, owner)).toContain(
       "no result with this digest waits for a decision",
     );
-    expect(await refusal("plugins.propose_apply_source_result", target, ai)).toContain(
+    expect(await refusal("plugins.propose_apply_source_result", proposal, ai)).toContain(
       "no result with this digest waits for a decision",
     );
     expect(Object.keys(await stored(SHIPPED))).toHaveLength(30);

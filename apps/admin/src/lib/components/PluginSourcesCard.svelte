@@ -35,6 +35,7 @@
     lastChange: { inserted: number; updated: number; removed: number };
     held: {
       digest: string;
+      reader: string;
       at: string | null;
       state: "pending" | "confirmed" | "discarded";
       summary: {
@@ -198,6 +199,7 @@
                 <input type="hidden" name="pluginSlug" value={s.pluginSlug} />
                 <input type="hidden" name="source" value={s.name} />
                 <input type="hidden" name="digest" value={s.held.digest} />
+                <input type="hidden" name="reader" value={s.held.reader} />
                 <Button type="submit" size="sm" disabled={untilHydrated()}>Apply the result</Button>
               </form>
               <form method="post" action="?/sourceDiscard" use:enhance>

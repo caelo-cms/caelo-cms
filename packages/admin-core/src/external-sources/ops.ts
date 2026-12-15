@@ -63,10 +63,15 @@ export const pluginSourceView = z.object({
   /** Rows the last applied document stands for. */
   rowCount: z.number().nullable(),
   lastChange: z.object({ inserted: z.number(), updated: z.number(), removed: z.number() }),
-  /** A result that waits for a person, with the document's digest the decision names. */
+  /**
+   * A result that waits for a person. A decision names it by the document's
+   * digest and the reader that produced its counts: the same document held
+   * again under another reader is another result.
+   */
   held: z
     .object({
       digest: z.string(),
+      reader: z.string(),
       at: z.string().nullable(),
       state: z.enum(["pending", "confirmed", "discarded"]),
       summary: sourceHeldSummary,
@@ -123,9 +128,10 @@ export function sourceView(
       removed: state?.removed ?? 0,
     },
     held:
-      state?.held_digest && state.held_state && state.held_summary
+      state?.held_digest && state.held_by && state.held_state && state.held_summary
         ? {
             digest: state.held_digest,
+            reader: state.held_by,
             at: state.held_at,
             state: state.held_state,
             summary: state.held_summary,
@@ -279,8 +285,21 @@ export const pluginSourcesSetPausedOp = defineOperation({
   ),
 });
 
+/** The held result a decision names: the document and the reader that produced its counts. */
+export interface HeldResultRef {
+  readonly digest: string;
+  /**
+   * The reader the decider saw the counts of. A confirmation always names
+   * it: when the same document was held again under another reader in the
+   * meantime (a new plugin version, other settings), the counts the person
+   * saw are not that result's, and the confirmation finds nothing. A
+   * discard may leave it out: it writes no row of the table.
+   */
+  readonly reader?: string;
+}
+
 /**
- * Sets the decision on the held result `digest` names; false when no such
+ * Sets the decision on the held result `held` names; false when no such
  * result waits. Only an undecided or a confirmed result takes a decision
  * (a confirmed one whose run has not applied it yet can still be discarded,
  * or confirmed again to try once more). A discarded result takes none: it
@@ -291,13 +310,17 @@ export async function decideHeldResult(
   tx: Parameters<typeof pluginSourcesSetPausedOp.handler>[2],
   pluginId: string,
   source: string,
-  digest: string,
+  held: HeldResultRef,
   decision: "confirmed" | "discarded",
 ): Promise<boolean> {
+  if (decision === "confirmed" && held.reader === undefined)
+    throw new Error("a confirmation names the reader whose counts were seen");
+  const byReader = held.reader === undefined ? sql`TRUE` : sql`held_by = ${held.reader}`;
   const rows = (await tx.execute(sql`
     UPDATE plugin_source_state
        SET held_state = ${decision}, updated_at = now()
-     WHERE plugin_id = ${pluginId}::uuid AND source_name = ${source} AND held_digest = ${digest}
+     WHERE plugin_id = ${pluginId}::uuid AND source_name = ${source}
+       AND held_digest = ${held.digest} AND ${byReader}
        AND held_state IN ('pending', 'confirmed')
     RETURNING 1 AS done
   `)) as unknown as unknown[];
@@ -305,7 +328,7 @@ export async function decideHeldResult(
 }
 
 export const NOT_HELD =
-  "no result with this digest waits for a decision on the source: it was applied or discarded, or the document changed and a new result is held. Read the source again (list_plugin_sources, or Settings → Plugins); a discarded result is held anew by fetching the source (fetch_plugin_source)";
+  "no result with this digest waits for a decision on the source: it was applied or discarded, or the document, the plugin's version or its settings changed and a new result is held. Read the source again (list_plugin_sources, or Settings → Plugins); a discarded result is held anew by fetching the source (fetch_plugin_source)";
 
 export const pluginSourcesDiscardHeldOp = defineOperation({
   name: "plugin_sources.discard_held",
@@ -323,7 +346,7 @@ export const pluginSourcesDiscardHeldOp = defineOperation({
         tx,
         found.plugin.pluginId,
         found.source.name,
-        input.digest,
+        { digest: input.digest },
         "discarded",
       );
       return done ? ok({ discarded: true as const }) : refuse(op, NOT_HELD);
@@ -342,7 +365,14 @@ export const pluginSourcesConfirmHeldOp = defineOperation({
   // reports the held result and a person confirms it in Settings → Plugins.
   actorScope: ["human"],
   database: "cms_admin",
-  input: z.object({ ...target, digest: sourceDigest }).strict(),
+  input: z
+    .object({
+      ...target,
+      digest: sourceDigest,
+      /** The reader whose counts the person saw (`held.reader` of the source). */
+      reader: sourceDigest,
+    })
+    .strict(),
   output: z.object({ confirmed: z.literal(true) }),
   handler: withAudit(
     async (_ctx, input, tx) => {
@@ -353,7 +383,7 @@ export const pluginSourcesConfirmHeldOp = defineOperation({
         tx,
         found.plugin.pluginId,
         found.source.name,
-        input.digest,
+        { digest: input.digest, reader: input.reader },
         "confirmed",
       );
       return done ? ok({ confirmed: true as const }) : refuse(op, NOT_HELD);

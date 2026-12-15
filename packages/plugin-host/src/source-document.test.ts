@@ -15,6 +15,7 @@ const doc = (text: string | Uint8Array, contentType: string | null = "text/plain
     name: "updates",
     bytes: typeof text === "string" ? new TextEncoder().encode(text) : text,
     contentType,
+    settings: null,
   });
 
 function joined(d: ReturnType<typeof doc>): string {

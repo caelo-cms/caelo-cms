@@ -343,6 +343,9 @@ export const actions: Actions = {
     const run = await confirmHeldSource(getQueryContext(), locals.ctx, {
       ...target,
       digest: String(form.get("digest") ?? ""),
+      // The reader whose counts this page showed: a result held anew under
+      // another reader since the page loaded is not confirmed by this click.
+      reader: String(form.get("reader") ?? ""),
     });
     if (!run.ok) return fail(400, { error: describeError(run.error) });
     const message = describeSourceRun(target.source, run.value);

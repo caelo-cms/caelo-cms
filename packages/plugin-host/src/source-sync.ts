@@ -98,6 +98,8 @@ const input = z
     digest: sourceDigest,
     reader: sourceDigest,
     etag: z.string().max(500).nullable(),
+    /** When the run started: the time the source's next run is counted from. */
+    startedAt: z.string().datetime({ offset: true }),
     /**
      * The applied document the run saw before it fetched. When the source's
      * row names another one by now, a run finished in between and this one
@@ -418,7 +420,12 @@ const syncRows = defineOperation({
       access: listAccessOf(upsertKeyPlan({ [t.key]: "" })),
     });
     if (unindexed) return fail(SOURCE_SYNC_OP, unindexed);
-    const document = { digest: t.digest, reader: t.reader, etag: t.etag };
+    const document = {
+      digest: t.digest,
+      reader: t.reader,
+      etag: t.etag,
+      startedAt: t.startedAt,
+    };
     if (t.dryRun) {
       // A trial run reads the state as it is and waits for no other run.
       const planned = await plan(tx, t);

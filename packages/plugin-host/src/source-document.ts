@@ -24,6 +24,15 @@ export interface FetchedSourceDocument {
   readonly bytes: Uint8Array;
   /** The response's media type, lowercase and without parameters; null when the server named none. */
   readonly contentType: string | null;
+  /**
+   * The plugin's settings as the run read them once, before it fetched: the
+   * very value its reader identity was computed from (external-sources/
+   * run.ts). The call's `ctx.config.get()` answers this snapshot, so the
+   * rows are read with the settings the run compares and confirms by, also
+   * when the settings change while the document is on its way. Null when
+   * the plugin declares none.
+   */
+  readonly settings: Readonly<Record<string, unknown>> | null;
 }
 
 /** `ctx.source` as the host holds it: the SDK handle plus the sandbox's pages. */

@@ -5,10 +5,10 @@
  * (docs/dev/scheduler-tick.md, docs/plugin-external-sources.md).
  *
  * `core:plugin-sources` runs every source of an active plugin that is due:
- * at its schedule's next occurrence after its last run, and no sooner than
- * 14 minutes after that run started (plugin-sandbox `nextSourceRun`: a
- * declared schedule's occurrences are at least 15 minutes apart, and the
- * minute less absorbs the tick's own delay). A source that
+ * at its schedule's next occurrence after its last run started, and no
+ * sooner than 14 minutes after that start (plugin-sandbox `nextSourceRun`,
+ * which takes the two independently: a run that starts minutes after its
+ * occurrence still serves the next one). A source that
  * never ran is due at once, so a plugin's data arrives with its activation.
  * Sources run one after the other until the tick's slice is spent; one
  * left over stays due and goes first next time (longest wait first).

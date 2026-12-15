@@ -160,20 +160,30 @@ export function externalSourceScheduleProblem(schedule: string): string | null {
 
 /**
  * The least time between the starts of two runs of one source, in minutes:
- * a minute less than the shortest schedule. A run starts some seconds after
- * its occurrence (the tick's own delay), so a floor of the full interval
- * would make a quarter-hourly source miss every other occurrence.
+ * a minute less than the shortest schedule, so a tick that comes a few
+ * seconds early for the quarter-hour does not push a quarter-hourly source
+ * to the tick after it.
  */
 export const EXTERNAL_SOURCE_MIN_GAP_MINUTES = EXTERNAL_SOURCE_MIN_INTERVAL_MINUTES - 1;
 
 /**
- * #1990 — when a source whose last run started at `from` runs next: the
- * schedule's next occurrence at least
- * {@link EXTERNAL_SOURCE_MIN_GAP_MINUTES} minutes later. Null when the
- * pattern has no further occurrence.
+ * #1990 — when a source whose last run started at `from` is due next: at
+ * the schedule's next occurrence after that start, and no sooner than
+ * {@link EXTERNAL_SOURCE_MIN_GAP_MINUTES} minutes after it. The two are
+ * taken independently (the later of them): a run that started minutes
+ * after its occurrence, as every run on a scheduler tick does, still
+ * serves the next occurrence instead of skipping to the one after. Null
+ * when the pattern has no further occurrence.
+ *
+ * @example
+ * // "0,15,30,45 * * * *", last run started 00:02 (the tick after 00:00):
+ * // next occurrence 00:15, gap until 00:16, so it is due at 00:16, not 00:30.
  */
 export function nextSourceRun(pattern: Cron, from: Date): Date | null {
-  return pattern.nextRun(new Date(from.getTime() + EXTERNAL_SOURCE_MIN_GAP_MINUTES * 60_000));
+  const occurrence = pattern.nextRun(from);
+  if (occurrence === null) return null;
+  const gap = from.getTime() + EXTERNAL_SOURCE_MIN_GAP_MINUTES * 60_000;
+  return new Date(Math.max(occurrence.getTime(), gap));
 }
 
 function sourceScheduleFailures(m: PluginManifest): ValidationFailure[] {

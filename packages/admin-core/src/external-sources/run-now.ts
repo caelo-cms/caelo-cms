@@ -73,14 +73,15 @@ export function runSourceNow(
 }
 
 /**
- * A person confirms the held result `digest` names; the run that applies
- * it follows at once. Should the document have changed since, that run
- * judges the new one on its own (and may hold it again).
+ * A person confirms the held result `digest` and `reader` name (the
+ * document, and the reader whose counts they saw); the run that applies it
+ * follows at once. Should the document or the reader have changed since,
+ * that run judges the result anew (and may hold it again).
  */
 export function confirmHeldSource(
   deps: RunDeps,
   ctx: ExecutionContext,
-  target: RunTarget & { readonly digest: string },
+  target: RunTarget & { readonly digest: string; readonly reader: string },
 ): Promise<Result<SourceRunResult, QueryError>> {
   return runAfter(deps, ctx, "plugin_sources.confirm_held", target, target, false);
 }

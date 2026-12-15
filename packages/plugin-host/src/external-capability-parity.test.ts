@@ -607,6 +607,7 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
       name: "updates",
       bytes: new TextEncoder().encode(text),
       contentType: "text/plain",
+      settings: null,
     });
     expect(
       await sandboxed(

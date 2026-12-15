@@ -163,18 +163,24 @@ type Tx = Parameters<typeof statesOp.handler>[2];
 const rowOf = (pluginId: string, source: string) =>
   sql`plugin_id = ${pluginId}::uuid AND source_name = ${source}`;
 
-/** Notes a run on the source's row: the attempt and, unless it failed, that the address answered. */
+/**
+ * Notes a run on the source's row: when it started (the time its next run
+ * is counted from, so a long fetch does not push the schedule back) and,
+ * unless it failed, that the address answered.
+ */
 async function noteRun(
   tx: Tx,
   pluginId: string,
   source: string,
   outcome: SourceRunOutcomeKind,
+  startedAt: string,
 ): Promise<void> {
   await tx.execute(sql`
     INSERT INTO plugin_source_state (plugin_id, source_name, last_run_at, last_outcome)
-    VALUES (${pluginId}::uuid, ${source}, now(), ${outcome})
+    VALUES (${pluginId}::uuid, ${source}, ${startedAt}::timestamptz, ${outcome})
     ON CONFLICT (plugin_id, source_name) DO UPDATE SET
-      last_run_at = now(), last_outcome = EXCLUDED.last_outcome, updated_at = now()
+      last_run_at = EXCLUDED.last_run_at, last_outcome = EXCLUDED.last_outcome,
+      updated_at = now()
   `);
   if (outcome === "failed") return;
   // The address answered and the run finished: an earlier error is over.
@@ -228,12 +234,14 @@ export async function lockSourceState(
   };
 }
 
-/** The document a sync worked on and what read it. */
+/** The document a sync worked on, what read it, and when its run started. */
 export interface SyncedDocument {
   readonly digest: string;
   /** What read the document into rows (run.ts `sourceReaderFingerprint`). */
   readonly reader: string;
   readonly etag: string | null;
+  /** When the run started (ISO 8601). */
+  readonly startedAt: string;
 }
 
 /**
@@ -254,7 +262,7 @@ export async function writeAppliedState(
     readonly changed: boolean;
   },
 ): Promise<void> {
-  await noteRun(tx, pluginId, source, "applied");
+  await noteRun(tx, pluginId, source, "applied", document.startedAt);
   await tx.execute(sql`
     UPDATE plugin_source_state
        SET applied_digest = ${document.digest}, applied_by = ${document.reader},
@@ -283,7 +291,7 @@ export async function writeHeldState(
   document: SyncedDocument,
   summary: SourceHeldSummary,
 ): Promise<void> {
-  await noteRun(tx, pluginId, source, "held");
+  await noteRun(tx, pluginId, source, "held", document.startedAt);
   await tx.execute(sql`
     UPDATE plugin_source_state
        SET held_at = CASE WHEN held_digest = ${document.digest} AND held_by = ${document.reader}
@@ -303,11 +311,19 @@ const recordOp = defineOperation({
   actorScope: SYSTEM_ONLY,
   readScope: "request",
   database: "cms_admin",
-  input: z.object({ pluginId: z.string().uuid(), source: sourceName, run: record }).strict(),
+  input: z
+    .object({
+      pluginId: z.string().uuid(),
+      source: sourceName,
+      /** When the run started. */
+      startedAt: z.string().datetime({ offset: true }),
+      run: record,
+    })
+    .strict(),
   output: z.object({}),
   handler: async (_ctx, input, tx) => {
     const r = input.run;
-    await noteRun(tx, input.pluginId, input.source, r.outcome);
+    await noteRun(tx, input.pluginId, input.source, r.outcome, input.startedAt);
     const row = rowOf(input.pluginId, input.source);
     if (r.outcome === "failed") {
       await tx.execute(sql`

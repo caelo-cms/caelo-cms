@@ -11,7 +11,8 @@
  * - `plugins.propose_apply_source_result` — the proposal. The card's text
  *   comes from the server's own record of the held result (its counts and
  *   the first keys it would remove), never from the AI's arguments, and the
- *   proposal is bound to the document's digest.
+ *   proposal is bound to the document's digest and to the reader that
+ *   produced those counts.
  * - `applySourceResultProposal` — the apply half, called by
  *   `plugins.execute_proposal` for `kind = 'apply_source_result'` after the
  *   operator's Approve. It marks the held result confirmed and, once that
@@ -66,11 +67,15 @@ export const proposeApplySourceResultOp = defineOperation({
     const held = view.held;
     if (!held || held.digest !== input.digest || held.state === "discarded")
       return err({ kind: "HandlerError", operation: PROPOSE_OP, message: NOT_HELD });
+    // The card shows this reader's counts, so the approval is bound to it
+    // too: the same document held again under another reader (a new plugin
+    // version, other settings) is another result, and this approval is stale.
     const payload = {
       slug: found.plugin.slug,
       pluginId: found.plugin.pluginId,
       source: found.source.name,
       digest: held.digest,
+      reader: held.reader,
     };
     const s = held.summary;
     const preview = {
@@ -152,13 +157,14 @@ export async function applySourceResultProposal(
       pluginId: z.string().uuid(),
       source: z.string(),
       digest: z.string(),
+      reader: z.string(),
     })
     .parse(rawPayload);
   const confirmed = await decideHeldResult(
     tx,
     payload.pluginId,
     payload.source,
-    payload.digest,
+    { digest: payload.digest, reader: payload.reader },
     "confirmed",
   );
   if (!confirmed)

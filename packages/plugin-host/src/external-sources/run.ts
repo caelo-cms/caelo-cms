@@ -229,11 +229,15 @@ export async function runPluginSource(
   opts: SourceRunOptions,
 ): Promise<SourceRunResult> {
   const dryRun = opts.dryRun === true;
+  // The time a source's next run is counted from: its start, so a long
+  // fetch does not push the schedule back.
+  const startedAt = new Date().toISOString();
   const record = async (run: SourceRunRecord): Promise<void> => {
     if (dryRun) return;
     await system(infra.registry, infra.adapter, SOURCE_STATE_OPS.record, {
       pluginId: plugin.pluginId,
       source: source.name,
+      startedAt,
       run,
     });
   };
@@ -242,7 +246,7 @@ export async function runPluginSource(
       `${plugin.pluginId}/${source.name}`,
     );
     if (state?.paused && opts.trigger === "schedule" && !dryRun) return { outcome: "paused" };
-    const result = await fetchAndApply(infra, plugin, source, state, opts);
+    const result = await fetchAndApply(infra, plugin, source, state, opts, startedAt);
     if (result.record) await record(result.record);
     return result.result;
   } catch (e) {
@@ -265,6 +269,7 @@ async function fetchAndApply(
   source: PluginExternalSource,
   state: SourceStateRow | undefined,
   opts: SourceRunOptions,
+  startedAt: string,
 ): Promise<{ result: SourceRunResult; record?: SourceRunRecord }> {
   const dryRun = opts.dryRun === true;
   const scheduled = opts.trigger === "schedule" && !dryRun;
@@ -281,11 +286,10 @@ async function fetchAndApply(
     actorId: hostSystemActorId(),
     source: source.name,
   };
-  const reader = sourceReaderFingerprint(
-    plugin,
-    source,
-    await readerSettings(infra, plugin, invocation),
-  );
+  // Read once: the reader's identity and the call's `ctx.config.get()` are
+  // this one value, whatever happens to the settings while the run fetches.
+  const settings = await readerSettings(infra, plugin, invocation);
+  const reader = sourceReaderFingerprint(plugin, source, settings);
   const appliedCurrent = (digest: string) =>
     state?.applied_digest === digest && state.applied_by === reader;
   // A held result is this document's only as this reader read it: after a
@@ -340,6 +344,7 @@ async function fetchAndApply(
       name: source.name,
       bytes: fetched.bytes,
       contentType: fetched.contentType,
+      settings,
     },
     maxAnswerBytes: EXTERNAL_SOURCE_ANSWER_MAX_BYTES,
   });
@@ -362,6 +367,7 @@ async function fetchAndApply(
     digest,
     reader,
     etag: validator?.etag ?? null,
+    startedAt,
     expectApplied: state?.applied_digest ?? null,
   });
   const counts = countsOf(synced);
@@ -405,6 +411,7 @@ async function syncRows(
     readonly digest: string;
     readonly reader: string;
     readonly etag: string | null;
+    readonly startedAt: string;
     readonly expectApplied: string | null;
   },
 ): Promise<SourceSyncResult> {
@@ -428,6 +435,7 @@ async function syncRows(
       digest: opts.digest,
       reader: opts.reader,
       etag: opts.etag,
+      startedAt: opts.startedAt,
       expectApplied: opts.expectApplied,
       rows: checked.rows,
       dryRun: opts.dryRun,
