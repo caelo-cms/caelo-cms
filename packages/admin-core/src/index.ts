@@ -130,6 +130,18 @@ export {
   passwordResetEmailProblem,
   type ResetEmailContext,
 } from "./email/password-reset.js";
+// #1990 — external data sources of plugins.
+export { createSourceFetcher } from "./external-sources/fetch.js";
+export {
+  PLUGIN_SOURCE_OPS,
+  type PluginSourceView,
+  pluginSourceView,
+} from "./external-sources/ops.js";
+export {
+  confirmHeldSource,
+  describeSourceRun,
+  runSourceNow,
+} from "./external-sources/run-now.js";
 export {
   createGatewayRefresher,
   GATEWAY_REFRESH_TIMEOUT_MS,
@@ -356,6 +368,7 @@ export {
 // workers, and the tick that runs what is due.
 export { mintTickToken } from "./scheduler/clock.js";
 export { type CoreTaskDeps, coreScheduledTasks } from "./scheduler/core-tasks.js";
+export { PLUGIN_SOURCES_TASK_KEY, pluginSourcesTask } from "./scheduler/plugin-sources.js";
 export {
   draftFeedPassesTask,
   pluginChangeConsumersTask,

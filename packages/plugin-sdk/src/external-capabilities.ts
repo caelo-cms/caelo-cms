@@ -69,6 +69,7 @@ export const EXTERNAL_CAPABILITY_STATUS: Readonly<
   visitor_ai: BROKERED,
   structured_data: BROKERED,
   sitemap_entries: BROKERED,
+  external_data: BROKERED,
 });
 
 /**
@@ -107,6 +108,7 @@ export const CAPABILITY_MANIFEST_FIELDS: Readonly<
   visitor_ai: ["aiChatOperations"],
   structured_data: ["hasStructuredData"],
   sitemap_entries: ["hasSitemapEntries"],
+  external_data: ["externalSources"],
 });
 
 /**

@@ -69,6 +69,9 @@ function refusedCall(invocation: Pick<PluginInvocation, "origin" | "importId">):
       return "a visitor's request is";
     case "system":
       return "a call the plugin makes on its own (its setup, a prompt or consent hook) is";
+    // #1990 — a source call holds no storage handle; named for completeness.
+    case "source":
+      return "an external source's call is";
   }
 }
 

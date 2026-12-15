@@ -44,7 +44,9 @@ export {
 } from "./schema.js";
 export {
   cronPatternProblem,
+  externalSourceScheduleProblem,
   fetchInLoopHints,
+  nextSourceRun,
   parseWorkerCron,
   type ValidationFailure,
   type ValidationFailureKind,

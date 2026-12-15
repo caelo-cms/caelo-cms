@@ -145,6 +145,26 @@ const collectTable = z.object({
 });
 export type PluginCollectTableHealth = z.infer<typeof collectTable>;
 
+/**
+ * #1990 — one external source of a plugin that has run or was paused
+ * (`plugin_source_state`): whether a person paused it, how its last run
+ * ended, the error while no later run succeeded, and a result that waits
+ * for a person's decision.
+ */
+const externalSource = z.object({
+  name: z.string(),
+  paused: z.boolean(),
+  lastRunAt: z.string().nullable(),
+  lastSuccessAt: z.string().nullable(),
+  /** Text another website caused: shown as text, data to the AI. */
+  lastError: z.string().nullable(),
+  lastErrorAt: z.string().nullable(),
+  failures: z.number().int(),
+  /** Since when a result waits for a person; null when none does. */
+  heldSince: z.string().nullable(),
+});
+export type PluginExternalSourceHealth = z.infer<typeof externalSource>;
+
 export const pluginHealth = z.object({
   state: pluginHealthState,
   servers: z.object({ loaded: z.number().int(), failing: z.number().int() }),
@@ -188,6 +208,8 @@ export const pluginHealth = z.object({
   callCost: callCostSummary,
   /** Epic #1893 — its collect and both tables, per environment. */
   collectTables: z.array(collectTable),
+  /** #1990 — its external sources that have run or were paused. */
+  externalSources: z.array(externalSource),
 });
 export type PluginHealth = z.infer<typeof pluginHealth>;
 
@@ -513,6 +535,46 @@ export async function readPluginHealth(
       },
     ]);
   }
+  // #1990 — one row per external source that has run or was paused
+  // (plugin_source_state's primary key leads with plugin_id).
+  const utc = (column: string) =>
+    sql.raw(`to_char(s.${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`);
+  const sources = (await tx.execute(sql`
+    SELECT p.slug AS plugin_slug, s.source_name, s.paused, s.failures, s.last_error,
+           ${utc("last_run_at")} AS last_run_at, ${utc("last_success_at")} AS last_success_at,
+           ${utc("last_error_at")} AS last_error_at,
+           CASE WHEN s.held_state = 'pending' THEN ${utc("held_at")} END AS held_since
+    FROM plugins p
+    JOIN plugin_source_state s ON s.plugin_id = p.id
+    WHERE p.slug = ANY(${slugArray})
+    ORDER BY p.slug, s.source_name
+  `)) as unknown as {
+    plugin_slug: string;
+    source_name: string;
+    paused: boolean;
+    failures: number;
+    last_error: string | null;
+    last_run_at: string | null;
+    last_success_at: string | null;
+    last_error_at: string | null;
+    held_since: string | null;
+  }[];
+  const sourcesBySlug = new Map<string, PluginExternalSourceHealth[]>();
+  for (const s of sources) {
+    sourcesBySlug.set(s.plugin_slug, [
+      ...(sourcesBySlug.get(s.plugin_slug) ?? []),
+      {
+        name: s.source_name,
+        paused: s.paused,
+        lastRunAt: s.last_run_at,
+        lastSuccessAt: s.last_success_at,
+        lastError: s.last_error,
+        lastErrorAt: s.last_error_at,
+        failures: s.failures,
+        heldSince: s.held_since,
+      },
+    ]);
+  }
   const serversBySlug = new Map(servers.map((s) => [s.plugin_slug, s]));
   const backoffBySlug = new Map(
     backoffs.flatMap((b) => {
@@ -560,6 +622,7 @@ export async function readPluginHealth(
       unscheduledWorkers: unscheduledBySlug.get(p.slug) ?? [],
       callCost: costSummary(costs.filter((c) => c.plugin_slug === p.slug)),
       collectTables: collectBySlug.get(p.slug) ?? [],
+      externalSources: sourcesBySlug.get(p.slug) ?? [],
     });
   }
   return out;
@@ -604,6 +667,31 @@ export function describeDiscoveryFailure(f: PluginDiscoveryFailure): string {
     "Nothing of it is loaded. Fix: rebuild the plugin (dist/index.js) and sign its manifest again, then redeploy or restart; " +
     "it then appears in /settings/plugins awaiting activation."
   );
+}
+
+/**
+ * #1990 — the lines a person or the AI needs about a plugin's external
+ * sources: a failing one, a held result, a paused one. A source that runs
+ * has none. The error is text another website caused; callers that hand it
+ * to the AI mark it as site data.
+ */
+export function externalSourceProblems(
+  sources: readonly PluginExternalSourceHealth[],
+  quote: (outside: string) => string = (text) => text,
+): string[] {
+  const out: string[] = [];
+  for (const s of sources) {
+    if (s.lastError)
+      out.push(
+        `source ${s.name}: failing since ${s.lastErrorAt ?? "an unknown time"} (${s.failures} run(s), last success ${s.lastSuccessAt ?? "never"}): ${quote(s.lastError.slice(0, 500))}; its rows stay as they were and the next scheduled run tries again`,
+      );
+    if (s.heldSince)
+      out.push(
+        `source ${s.name}: a result is held since ${s.heldSince} because it would empty the table or remove more than half of it; a person confirms or discards it in Settings → Plugins (list_plugin_sources shows its counts)`,
+      );
+    if (s.paused) out.push(`source ${s.name}: paused; it fetches nothing until someone resumes it`);
+  }
+  return out;
 }
 
 /**

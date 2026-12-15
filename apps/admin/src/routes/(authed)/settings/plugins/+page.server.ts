@@ -9,7 +9,14 @@
  * plugin to fewer emails a day than approved with it (#1735).
  */
 
-import { describeError, type PluginMailCapEntry } from "@caelo-cms/admin-core";
+import {
+  confirmHeldSource,
+  describeError,
+  describeSourceRun,
+  type PluginMailCapEntry,
+  type PluginSourceView,
+  runSourceNow,
+} from "@caelo-cms/admin-core";
 import { externalArtifactDigest, loadActivatedPlugin } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
 import { error, fail } from "@sveltejs/kit";
@@ -121,7 +128,12 @@ export const load: PageServerLoad = async ({ locals }) => {
   const caps = await execute(registry, adapter, locals.ctx, "plugins.list_mail_caps", {});
   if (!caps.ok)
     error(500, `Could not read the plugins' daily mail caps: ${describeError(caps.error)}`);
+  // #1990 — the external data sources of the active plugins and where each stands.
+  const sources = await execute(registry, adapter, locals.ctx, "plugin_sources.list", {});
+  if (!sources.ok)
+    error(500, `Could not read the plugins' external sources: ${describeError(sources.error)}`);
   return {
+    sources: (sources.value as { sources: PluginSourceView[] }).sources,
     mailCaps: (caps.value as { plugins: PluginMailCapEntry[] }).plugins,
     tier1,
     tier2Active,
@@ -292,10 +304,77 @@ export const actions: Actions = {
     if (!r.ok) return fail(400, { error: r.error.kind });
     return { ok: true, message: `Revalidated ${slug}.` };
   },
+  // #1990 — a plugin's external source: fetch it now or try it without
+  // saving, pause or resume it, and decide on a result Caelo held.
+  sourceRun: async ({ request, locals }) => {
+    requirePermission(locals, "settings.write");
+    const form = await request.formData();
+    const target = sourceTarget(form);
+    const run = await runSourceNow(getQueryContext(), locals.ctx, {
+      ...target,
+      dryRun: form.get("dryRun") === "1",
+    });
+    if (!run.ok) return fail(400, { error: describeError(run.error) });
+    const message = describeSourceRun(target.source, run.value);
+    return run.value.outcome === "failed" ? fail(502, { error: message }) : { ok: true, message };
+  },
+  sourcePause: async ({ request, locals }) => {
+    requirePermission(locals, "settings.write");
+    const form = await request.formData();
+    const target = sourceTarget(form);
+    const paused = form.get("paused") === "1";
+    const { adapter, registry } = getQueryContext();
+    const r = await execute(registry, adapter, locals.ctx, "plugin_sources.set_paused", {
+      ...target,
+      paused,
+    });
+    if (!r.ok) return fail(400, { error: describeError(r.error) });
+    return {
+      ok: true,
+      message: paused
+        ? `"${target.source}" is paused. Its entries stay as they are until you resume it.`
+        : `"${target.source}" fetches on its schedule again.`,
+    };
+  },
+  sourceConfirm: async ({ request, locals }) => {
+    requirePermission(locals, "settings.write");
+    const form = await request.formData();
+    const target = sourceTarget(form);
+    const run = await confirmHeldSource(getQueryContext(), locals.ctx, {
+      ...target,
+      digest: String(form.get("digest") ?? ""),
+    });
+    if (!run.ok) return fail(400, { error: describeError(run.error) });
+    const message = describeSourceRun(target.source, run.value);
+    return run.value.outcome === "failed" ? fail(502, { error: message }) : { ok: true, message };
+  },
+  sourceDiscard: async ({ request, locals }) => {
+    requirePermission(locals, "settings.write");
+    const form = await request.formData();
+    const target = sourceTarget(form);
+    const { adapter, registry } = getQueryContext();
+    const r = await execute(registry, adapter, locals.ctx, "plugin_sources.discard_held", {
+      ...target,
+      digest: String(form.get("digest") ?? ""),
+    });
+    if (!r.ok) return fail(400, { error: describeError(r.error) });
+    return {
+      ok: true,
+      message: `Discarded. The entries of "${target.source}" stay as they are until its document changes.`,
+    };
+  },
   // #1735 — hold one plugin to fewer mails a day than approved with it, or stop doing so.
   setMailCap: async ({ request, locals }) => mailCapAction(request, locals, "set"),
   clearMailCap: async ({ request, locals }) => mailCapAction(request, locals, "clear"),
 };
+
+/** The plugin and source a source action names; the operation checks both. */
+function sourceTarget(form: FormData): { pluginSlug: string; source: string } {
+  return {
+    pluginSlug: String(form.get("pluginSlug") ?? ""),
+    source: String(form.get("source") ?? ""),
+  };
+}
 
 /** Sets or clears the Owner's daily mail cap of one plugin (`plugins.set_mail_cap`). */
 async function mailCapAction(request: Request, locals: App.Locals, mode: "set" | "clear") {

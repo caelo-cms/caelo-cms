@@ -53,6 +53,14 @@
         lastError: string | null;
         lastErrorAt: string | null;
       }[];
+      /** #1990 — its external sources that have run or were paused. */
+      externalSources?: {
+        name: string;
+        paused: boolean;
+        lastError: string | null;
+        lastErrorAt: string | null;
+        heldSince: string | null;
+      }[];
       callCost: {
         since: string | null;
         calls: number;
@@ -77,6 +85,11 @@
   /** Epic #1893 — the tables with something to report: a failed collect, rows left outside, a closed door. */
   const tableProblems = $derived(
     (health.collectTables ?? []).filter((t) => t.lastError || t.backlog > 0 || t.cappedAt),
+  );
+
+  /** #1990 — the external sources with something to report: a failing fetch, a held result. */
+  const sourceProblems = $derived(
+    (health.externalSources ?? []).filter((s) => s.lastError || s.heldSince),
   );
 
   /** A duration in the unit a person reads it in. */
@@ -181,6 +194,23 @@
           {#if t.cappedAt}
             The daily limit was reached at {new Date(t.cappedAt).toLocaleTimeString()}; visitors were told to try again tomorrow.
           {/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+  {#if sourceProblems.length > 0}
+    <ul class="max-w-md list-disc space-y-1 pl-5 text-xs text-amber-700 dark:text-amber-400" data-testid="plugin-health-sources-{slug}">
+      {#each sourceProblems as s (s.name)}
+        <li>
+          Data from another website (<span class="font-mono">{s.name}</span>):
+          {#if s.lastError}
+            fetching it fails since {s.lastErrorAt ? new Date(s.lastErrorAt).toLocaleString() : "an unknown time"}; the
+            entries stay as they were.
+          {/if}
+          {#if s.heldSince}
+            a result is waiting for your decision since {new Date(s.heldSince).toLocaleString()}.
+          {/if}
+          See "Data from other websites" below.
         </li>
       {/each}
     </ul>

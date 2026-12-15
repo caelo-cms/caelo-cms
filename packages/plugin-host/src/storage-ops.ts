@@ -60,6 +60,7 @@ import {
   privateUpdateMany,
 } from "./private-storage.js";
 import { privateUpsert, upsertKeyPlan } from "./private-upsert.js";
+import { makeSourceSyncOp } from "./source-sync.js";
 import {
   checkColumn,
   fail,
@@ -840,6 +841,8 @@ export function registerPluginStorageOps(
     makeUrlTablesLockOp(),
     // #1843 — the private zone's bulk reads and writes (bulk-storage.ts).
     ...makeBulkStorageOps(deps.lockPluginRow).map(privateRules),
+    // #1990 — the sync of a table an external source fills (source-sync.ts).
+    withDraftRule(makeSourceSyncOp()),
     ...makeOps("public", deps.lockPluginRow),
   ]) {
     // The registry stores every op as OperationDefinition<unknown, unknown>.

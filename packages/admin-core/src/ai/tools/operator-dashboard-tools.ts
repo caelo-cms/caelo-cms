@@ -17,7 +17,7 @@
 
 import { runningModuleTemplates } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
-import { describeFeedWait, type ExecutionContext } from "@caelo-cms/shared";
+import { describeFeedWait, type ExecutionContext, siteData } from "@caelo-cms/shared";
 import { z } from "zod";
 import type { listBugReportsOp } from "../../ops/ai/bug-reports.js";
 import { updateOffered } from "../../ops/content/module-templates.js";
@@ -29,7 +29,12 @@ import type {
   listRateLimitProfilesOp,
 } from "../../ops/gateway.js";
 import type { mediaGetSettingsOp } from "../../ops/media.js";
-import { awaitingApprovalReason, collectTableProblems } from "../../ops/plugins/health.js";
+import {
+  awaitingApprovalReason,
+  collectTableProblems,
+  externalSourceProblems,
+} from "../../ops/plugins/health.js";
+import { externalSourceLines } from "../../ops/plugins/manifest-changes.js";
 import type { getPluginOp } from "../../ops/plugins/registry.js";
 import type { aggregateAiCallsOp, aggregatePluginAiSpendOp } from "../../ops/security/ai_calls.js";
 import type { aggregateAuditByOpPrefixOp } from "../../ops/security/ai_calls_by_op.js";
@@ -256,6 +261,13 @@ export function pluginBackgroundLines(
   return lines;
 }
 
+/** #1990 — the external sources a plugin declares, as get_plugin lists them. */
+function externalSourceDeclarationLines(raw: unknown): string[] {
+  return externalSourceLines(raw).map(
+    (line) => `external source ${line} (list_plugin_sources: where it stands)`,
+  );
+}
+
 /** One plugin's detail + its last-24h AI spend against its cap. */
 /** #1646 — the batches a plugin declares, as get_plugin lists them. */
 function batchesLine(raw: unknown): string {
@@ -422,6 +434,10 @@ export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
       );
     }
     for (const line of collectTableProblems(h.collectTables)) lines.push(`table problem: ${line}`);
+    // #1990 — its external sources: what each fetches, and one that fails, is held or paused.
+    lines.push(...externalSourceDeclarationLines(m.externalSources));
+    for (const line of externalSourceProblems(h.externalSources, siteData))
+      lines.push(`source problem: ${line}`);
     for (const e of h.recentErrors) lines.push(`recent error: ${formatPluginError(e)}`);
     lines.push(...pluginBackgroundLines(h, plugin.slug));
     if (plugin.rejectionReason) lines.push(`rejected: ${plugin.rejectionReason}`);
