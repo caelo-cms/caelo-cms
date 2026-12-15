@@ -7,6 +7,7 @@
   // because it would remove most of the entries.
   import { enhance } from "$app/forms";
   import { confirmSubmit } from "#lib/confirm.svelte.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { Badge } from "#lib/components/ui/badge/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import {
@@ -197,7 +198,7 @@
                 <input type="hidden" name="pluginSlug" value={s.pluginSlug} />
                 <input type="hidden" name="source" value={s.name} />
                 <input type="hidden" name="digest" value={s.held.digest} />
-                <Button type="submit" size="sm">Apply the result</Button>
+                <Button type="submit" size="sm" disabled={untilHydrated()}>Apply the result</Button>
               </form>
               <form method="post" action="?/sourceDiscard" use:enhance>
                 <input type="hidden" name="pluginSlug" value={s.pluginSlug} />
