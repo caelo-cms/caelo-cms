@@ -508,9 +508,10 @@
           </details>
         {/if}
       {/if}
-      <!-- The answer to "Check now". A failed check is stored, and the state
-           that is about it shows its reason above already. -->
-      {#if form?.releaseCheck && form?.error && form.error !== pageState.detail}
+      <!-- The answer to "Check now". A failed check is stored, so its reason
+           shows above already, as the state's detail or in the note; a
+           refusal that is not stored (the one-minute cooldown) shows here. -->
+      {#if form?.releaseCheck && form?.error && form.error !== pageState.detail && !pageState.checkNote?.includes(form.error)}
         <p class="text-destructive" data-testid="release-check-error">{form.error}</p>
       {/if}
     </CardContent>

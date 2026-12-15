@@ -369,6 +369,32 @@ describe("updatePageState (#861): one state, one primary action", () => {
     );
   });
 
+  it("#2021 scheduled: no promised time while the last check failed; the release stays to install by hand", () => {
+    const failure = {
+      at: minutesAgo(4),
+      message: "GitHub is limiting how often this server may ask until 17:40 UTC.",
+    };
+    const s = updatePageState(
+      input({
+        scheduler: WAITING,
+        status: {
+          installedVersion: INSTALLED,
+          latestVersion: LATEST,
+          upgradeAvailable: true,
+          checkedAt: minutesAgo(4),
+          listedAt: minutesAgo(64),
+          checkFailure: failure,
+          infraChange: false,
+        },
+      }),
+    );
+    // The scheduler installs nothing from this list, so no "installs automatically on …".
+    expect(s.kind).toBe("update_available");
+    expect(s.sentence).not.toContain("installs automatically on");
+    expect(s.action).toMatchObject({ kind: "install", version: LATEST });
+    expect(s.checkNote).toContain("last check for new releases failed 4 min ago");
+  });
+
   it("#1910 scheduled: names an older release the scheduler installs first, and skips that one", () => {
     const NEWEST = "0.10.55";
     const newest = { status: { ...input({}).status, latestVersion: NEWEST } };

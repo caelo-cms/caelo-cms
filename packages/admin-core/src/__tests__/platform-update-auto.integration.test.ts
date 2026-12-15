@@ -776,6 +776,38 @@ describe("platform_updates.scheduler_tick", () => {
     const r = await tick(FACTS, { factsVersion: null });
     expect(r.restartRequestId).toBe(req?.id as string);
   });
+
+  it("#2021: does not start a pending automatic install again while the last check failed", async () => {
+    await setLatest(NEXT_PATCH, 48);
+    await admin(
+      (tx) => tx`INSERT INTO platform_update_requests
+                   (target_version, from_version, trigger, auto_basis, requested_at)
+                 VALUES (${NEXT_PATCH}, ${CAELO_VERSION}, 'auto', 'patch', now() - interval '20 minutes')
+                 RETURNING id`,
+    );
+    const [req] = await requests();
+    await admin(
+      (tx) => tx`
+        UPDATE release_check_cache
+           SET fetched_at = now(), failed_at = now(), failed_problem = 'unreachable',
+               failed_message = 'Could not reach GitHub from this server.'
+         WHERE id = 1`,
+    );
+    // A later release may have withdrawn it; the tick cannot tell.
+    const blind = await tick(FACTS, { candidates: [] });
+    expect(blind).toMatchObject({ ran: true, restartRequestId: null, startRoute: null });
+    expect((await requests())[0]).toMatchObject({ id: req?.id, status: "pending" });
+
+    // A check gets an answer: it is started again.
+    await admin(
+      (tx) => tx`
+        UPDATE release_check_cache
+           SET fetched_at = now(), failed_at = NULL, failed_problem = NULL, failed_message = NULL
+         WHERE id = 1`,
+    );
+    await expireLease();
+    expect((await tick()).restartRequestId).toBe(req?.id as string);
+  });
 });
 
 describe("platform_updates.skip_scheduled (#868)", () => {

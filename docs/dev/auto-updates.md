@@ -45,7 +45,7 @@ Updates and from `platform_updates.request`.
 | Reader | With a list a failed check left behind |
 |---|---|
 | Settings → Updates, `platform_updates.request` | The known release stays on offer and installable. The page adds when and why the last check failed and how old the list is. With nothing newer known it says "Last check failed", never "Up to date". |
-| The scheduler (`scheduler_tick`, `readCandidates`) | Weighs nothing and says why. The newest release names the withdrawn ones, and a release this install has not heard of may have withdrawn the one it knows; an automatic install waits for a check that gets an answer. |
+| The scheduler (`scheduler_tick`, `readCandidates`) | Weighs nothing and says why, and does not start a pending automatic install again. The newest release names the withdrawn ones, and a release this install has not heard of may have withdrawn the one it knows; an automatic install waits for a check that gets an answer. The page then promises no time ("installs automatically on …") either. |
 | `get_caelo_version`, the bell | Report the known release; the tool adds that the last check failed. |
 
 A failure counts while `failed_at >= fetched_at`: this release clears it

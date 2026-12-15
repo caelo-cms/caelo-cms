@@ -553,13 +553,18 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
       if (added) queued += 1;
     }
 
-    // 7. A request the upgrader never claimed (the start was lost).
-    const stuck = (await tx.execute(sql`
+    // 7. A request the upgrader never claimed (the start was lost). Not
+    // while the last release check failed (#2021): the tick cannot tell
+    // whether a later release withdraws it (the refusal above reads the
+    // newest manifest), so it stays pending until a check gets an answer.
+    const stuck = !listKnown
+      ? []
+      : ((await tx.execute(sql`
       SELECT id::text AS id, route FROM platform_update_requests
        WHERE trigger = 'auto' AND status = 'pending'
          AND requested_at < now() - make_interval(mins => ${AUTO_REQUEST_RESTART_MINUTES})
        ORDER BY requested_at LIMIT 1
-    `)) as unknown as { id: string; route: PlatformUpdateRoute }[];
+    `)) as unknown as { id: string; route: PlatformUpdateRoute }[]);
 
     const waitUntil = decision.action === "wait" ? decision.until : null;
     await tx.execute(sql`

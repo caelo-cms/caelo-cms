@@ -375,6 +375,10 @@ function scheduledInstall(
   const { scheduler: s, policy } = input;
   const v = s.lastVersion;
   if (s.lastAction !== "wait" || v === null || s.lastWaitUntil === null) return null;
+  // #2021 — the wait was decided before the last check failed. The scheduler
+  // installs nothing from a list a failed check left behind, so the page
+  // does not promise a time; it offers the release to install by hand.
+  if (input.status.checkFailure) return null;
   // The newest release, or (#1910) an older one between the installed and
   // the newest whose wait ends first: the scheduler installs the newest
   // release whose soak period is over.
