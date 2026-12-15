@@ -18,7 +18,7 @@ import {
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
 import { makePluginContext } from "../capabilities.js";
-import type { LoadedPlugin, PluginHostInfra } from "../dispatch.js";
+import { type LoadedPlugin, type PluginHostInfra, runPluginOperation } from "../dispatch.js";
 import { bootstrap, loadedPlugins, resetPluginHost } from "../index.js";
 import type { SourceFetchRequest, SourceFetchResult } from "./fetch.js";
 import { declaredSource, runPluginSource, sourceReaderFingerprint } from "./run.js";
@@ -99,8 +99,14 @@ function serve(source: PluginExternalSource, entries: Entry[], etag: string | nu
   served.set(source.url, { body: JSON.stringify({ entries }), etag });
 }
 
+/** Runs once inside the next fetch, before it answers: another run in between. */
+let duringFetch: (() => Promise<void>) | null = null;
+
 async function fetcher(request: SourceFetchRequest): Promise<SourceFetchResult> {
   requests.push(request);
+  const between = duringFetch;
+  duringFetch = null;
+  if (between) await between();
   const answer = served.get(request.url);
   if (!answer) throw new Error(`${request.url} answered HTTP 404`);
   if (answer instanceof Error) throw answer;
@@ -147,11 +153,13 @@ beforeAll(async () => {
     version: "1.0.0",
     manifestFormat: 2,
     tables: TABLES,
-    requestedCapabilities: ["external_data"],
+    requestedCapabilities: ["external_data", "cms_admin"],
     externalSources: [UPDATES, ARCHIVE],
     operations: {
       read_updates: read,
       read_archive: read,
+      // A plugin that tries to run the host's sync itself (adversarial).
+      sync_by_hand: async (ctx, args) => ctx.cms.call("plugin_storage.sync_rows", args),
       write_updates: async (ctx) =>
         ctx.adminQuery.insert("updates", {
           entry_id: "by-hand",
@@ -256,7 +264,7 @@ describe("an external source's run (#1990)", () => {
     expect(s?.last_outcome).toBe("applied");
     expect(s?.row_count).toBe(3);
     expect(s?.etag).toBe('"v1"');
-    expect(s?.applied_by).toBe(sourceReaderFingerprint(plugin, UPDATES));
+    expect(s?.applied_by).toBe(sourceReaderFingerprint(plugin, UPDATES, null));
     expect(s?.last_error).toBeNull();
   });
 
@@ -336,6 +344,28 @@ describe("an external source's run (#1990)", () => {
     ]);
     const r = await runPluginSource(infra, plugin, UPDATES, scheduled);
     expect(r).toMatchObject({ outcome: "applied", changed: false });
+  });
+
+  it("writes nothing when another run of the source applied a document in between", async () => {
+    serve(UPDATES, many(2));
+    await runPluginSource(infra, plugin, UPDATES, manual);
+    // This run fetches the older document; while it waits, another run
+    // applies a newer one.
+    serve(UPDATES, many(3));
+    duringFetch = async () => {
+      serve(UPDATES, many(5));
+      expect(await runPluginSource(infra, plugin, UPDATES, manual)).toMatchObject({
+        outcome: "applied",
+        counts: { result: 5 },
+      });
+      serve(UPDATES, many(3));
+    };
+    expect(await runPluginSource(infra, plugin, UPDATES, manual)).toEqual({
+      outcome: "superseded",
+    });
+    // The table and where the source stands are the newer run's, together.
+    expect(Object.keys(await titles("updates"))).toHaveLength(5);
+    expect((await state("updates"))?.row_count).toBe(5);
   });
 
   it("never removes a row in append mode", async () => {
@@ -453,6 +483,55 @@ describe("a result that would remove most of the table (#1990)", () => {
       counts: { removed: 26 },
     });
     expect(Object.keys(await titles("updates"))).toHaveLength(4);
+  });
+
+  it("is this reader's result: another plugin version or other settings judge the document again", async () => {
+    serve(UPDATES, many(30));
+    await runPluginSource(infra, plugin, UPDATES, manual);
+    serve(UPDATES, many(5));
+    await runPluginSource(infra, plugin, UPDATES, scheduled);
+    const mine = (await state("updates"))?.held_by;
+    expect(mine).toBe(sourceReaderFingerprint(plugin, UPDATES, null));
+    // The result was held by another reader (an earlier version of the plugin),
+    // and a person confirmed the counts that reader produced.
+    await systemSql(
+      (tx) =>
+        tx`UPDATE plugin_source_state SET held_by = ${"c".repeat(64)}, held_state = 'confirmed' WHERE plugin_id = ${plugin.pluginId}::uuid AND source_name = 'updates'`,
+    );
+    const calls = readerCalls;
+    const r = await runPluginSource(infra, plugin, UPDATES, scheduled);
+    // Read again by this reader, and held anew: the confirmation does not carry over.
+    expect(readerCalls).toBe(calls + 1);
+    expect(r).toMatchObject({ outcome: "held", summary: { removed: 25 } });
+    expect(Object.keys(await titles("updates"))).toHaveLength(30);
+    const s = await state("updates");
+    expect(s?.held_state).toBe("pending");
+    expect(s?.held_by).toBe(mine);
+  });
+
+  it("counts every row it would remove, also further rows of one key", async () => {
+    serve(UPDATES, many(10));
+    await runPluginSource(infra, plugin, UPDATES, manual);
+    // The same ten keys again, as a site revert can leave them: 20 rows, 10 keys.
+    await systemSql((tx) =>
+      tx.unsafe(
+        `INSERT INTO "plugin_ext_source_a"."updates" (entry_id, title, published_at)
+           SELECT entry_id, title, published_at FROM "plugin_ext_source_a"."updates"`,
+      ),
+    );
+    serve(UPDATES, many(9));
+    // 1 key gone and 10 further rows: 11 of 20, more than half.
+    const r = await runPluginSource(infra, plugin, UPDATES, scheduled);
+    expect(r).toMatchObject({ outcome: "held", summary: { stored: 20, result: 9, removed: 11 } });
+    await systemSql(
+      (tx) =>
+        tx`UPDATE plugin_source_state SET held_state = 'confirmed' WHERE plugin_id = ${plugin.pluginId}::uuid AND source_name = 'updates'`,
+    );
+    expect(await runPluginSource(infra, plugin, UPDATES, manual)).toMatchObject({
+      outcome: "applied",
+      counts: { removed: 11 },
+    });
+    expect(Object.keys(await titles("updates"))).toHaveLength(9);
   });
 
   it("holds an empty result at any size, and lets a small table shrink", async () => {
@@ -592,24 +671,73 @@ describe("a table an external source fills (#1990)", () => {
     expect(declaredSource(plugin, "nope")).toBeUndefined();
   });
 
-  it("is synced only as the plugin whose table it is", async () => {
-    const r = await execute(
-      registry,
-      adapter,
-      { actorId, actorKind: "system", requestId: "t" },
-      "plugin_storage.sync_rows",
-      {
-        schema: "plugin_ext_source_a",
-        table: "updates",
-        columns: { entry_id: "string", title: "text" },
-        draft: false,
-        key: "entry_id",
-        rows: [],
-        mode: "mirror",
-        allowShrink: true,
-        dryRun: false,
+  /** A direct call of the sync operation, as `actor`. */
+  const sync = (actor: Record<string, unknown>, over: Record<string, unknown> = {}) =>
+    execute(registry, adapter, { requestId: "t", ...actor } as never, "plugin_storage.sync_rows", {
+      schema: "plugin_ext_source_a",
+      table: "updates",
+      columns: {
+        entry_id: "string",
+        title: "text",
+        published_at: "timestamp",
+        tags: "list:string",
+        meta: "jsonb",
       },
-    );
+      draft: false,
+      source: "updates",
+      digest: "a".repeat(64),
+      reader: "b".repeat(64),
+      etag: null,
+      expectApplied: null,
+      rows: [],
+      dryRun: false,
+      ...over,
+    });
+  const asPlugin = () => ({
+    actorId: plugin.pluginActorId,
+    actorKind: "plugin",
+    pluginId: plugin.pluginId,
+  });
+
+  it("cannot be synced by the plugin's own code: no handle reaches the operation (adversarial)", async () => {
+    serve(UPDATES, many(3));
+    await runPluginSource(infra, plugin, UPDATES, manual);
+    const r = await runPluginOperation({
+      pluginSlug: SLUG,
+      operationName: "sync_by_hand",
+      args: { schema: "plugin_ext_source_a", table: "updates", source: "updates", rows: [] },
+      invocation: { origin: "system", actorId },
+    });
     expect(r.ok).toBe(false);
+    expect(JSON.stringify(r)).toContain("backs one of the plugin's own handles");
+    // The storage handle has no call for it either.
+    expect(Object.keys(own.adminQuery).some((k) => /sync/i.test(k))).toBe(false);
+    expect(Object.keys(await titles("updates"))).toHaveLength(3);
+  });
+
+  it("is synced only as the plugin whose table it is", async () => {
+    expect((await sync({ actorId, actorKind: "system" })).ok).toBe(false);
+  });
+
+  it("takes the table, the key and the mode from the declaration, never from the call", async () => {
+    // Another table of the same plugin, and a source it does not declare.
+    const other = await sync(asPlugin(), { table: "notes", columns: { note: "text" } });
+    expect(JSON.stringify(other)).toContain("is not the table an external source");
+    const unknown = await sync(asPlugin(), { source: "nope" });
+    expect(JSON.stringify(unknown)).toContain("is not the table an external source");
+    // The call cannot choose them: the operation's input has no such field.
+    for (const extra of [{ key: "title" }, { mode: "append" }, { allowShrink: true }])
+      expect((await sync(asPlugin(), extra)).ok).toBe(false);
+  });
+
+  it("cannot be told to apply a shrinking result: only the source's own row confirms one", async () => {
+    serve(UPDATES, many(30));
+    await runPluginSource(infra, plugin, UPDATES, manual);
+    const applied = (await state("updates"))?.applied_digest;
+    // An empty result, as if a caller wanted the table emptied.
+    const r = await sync(asPlugin(), { expectApplied: applied });
+    expect(r.ok && r.value).toMatchObject({ held: true, applied: false });
+    expect(Object.keys(await titles("updates"))).toHaveLength(30);
+    expect((await state("updates"))?.held_state).toBe("pending");
   });
 });

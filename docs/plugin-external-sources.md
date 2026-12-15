@@ -116,7 +116,7 @@ ctx.source.contentType; // "application/json", or null when the server named non
 await ctx.source.text(); // the whole document, decoded as UTF-8
 ```
 
-The call has origin `source`. Its context holds `ctx.source`, `ctx.config` (when the plugin declares settings) and the base handles, and nothing else: no `ctx.adminQuery`, `ctx.cms`, `ctx.ai`, `ctx.email`, no files, no collections. So a hostile document can reach the site only as rows that pass Caelo's checks.
+The call has origin `source`. Its context holds `ctx.source`, the plugin's own settings (`ctx.config.get()`, when the plugin declares `config`; the settings of a page, module or page type are refused) and the base handles, and nothing else: no `ctx.adminQuery`, `ctx.cms`, `ctx.ai`, `ctx.email`, no files, no collections. So a hostile document can reach the site only as rows that pass Caelo's checks.
 
 It answers `{ rows: [...] }`: one object per row with the table's declared columns. A row may leave out a column that can be empty (stored as NULL). A `timestamp` column cannot be empty, so every row names it; declare `timestamp_nullable` when an entry may have none. The answer may take at most 16 MiB as JSON.
 
@@ -144,19 +144,23 @@ One problem refuses the whole result: the run fails, names the first problems (r
 
 The comparison is typed (`IS DISTINCT FROM` on the columns' own types), so two spellings of one timestamp or one JSON object are one value. On a table with a draft every written row gets a row snapshot, as with every main-line write of a plugin.
 
-Before all that, a scheduled run compares the document itself: its SHA-256 against the one the table equals, read by the same plugin version and declaration. The same document ends the run without calling the plugin. When the server sent an `ETag`, the next scheduled run asks with `If-None-Match` and takes `304` as "unchanged".
+Before all that, a scheduled run compares the document itself: its SHA-256 against the one the table equals, read by the same reader. The reader is the plugin's version, the source's declaration and the plugin's settings: a new version or other settings can make the same document stand for other rows, so the document is then read again. The same document and reader end the run without calling the plugin. When the server sent an `ETag`, the next scheduled run asks with `If-None-Match` and takes `304` as "unchanged".
+
+Where the source stands (`plugin_source_state`) is written in the same transaction as the rows, so it never names a document the table does not equal. Two runs of one source at once decide one after the other (the source's row is locked): the second finds that a document was applied since it looked, writes nothing and answers `superseded`.
 
 ## A result that would remove most of the table
 
 A source's website can publish an empty or broken document. So a `mirror` result is **held**, and nothing is written, when it
 
 - is empty while the table has rows, or
-- would remove more than half of the stored rows, from 20 stored rows on.
+- would remove more than half of the stored rows, from 20 stored rows on. Every row the run would remove counts, also the further rows of a key that has more than one.
 
-Caelo keeps the held result as the document's digest and its counts (how many rows would stay, be removed, added and changed, and the first keys removed), not as rows. A person then decides:
+Caelo keeps the held result as the document's digest, the reader that produced it and its counts (how many rows would stay, be removed, added and changed, and the first keys removed), not as rows. A person then decides:
 
-- **Apply the result** (Settings → Plugins, or the approval card of `propose_apply_plugin_source_result`): the next run, started at once, applies that very document. Should the document have changed in between, the new one is judged on its own.
-- **Keep the entries as they are** (discard): scheduled runs skip the document until it changes.
+- **Apply the result** (Settings → Plugins, or the approval card of `propose_apply_plugin_source_result`): the next run, started at once, applies that very document as that reader reads it. Should the document, the plugin's version or its settings have changed in between, the result is judged again (and may be held again): a confirmation never covers counts the person did not see.
+- **Keep the entries as they are** (discard): scheduled runs skip the document until it or the reader changes. A discarded result takes no later confirmation; "Fetch now" holds it anew with current counts.
+
+The sync operation itself reads the confirmation from the source's row under its lock. No caller can tell it to apply a shrinking result, and it takes the table, the key and the mode from the plugin's declaration, never from the call.
 
 The AI cannot apply a held result on its own. It reports the counts and asks with the approval card, or discards the result when the operator says so.
 
@@ -164,7 +168,7 @@ The AI cannot apply a held result on its own. It reports the counts and asks wit
 
 | Run | Started by | Behaviour |
 |---|---|---|
-| Scheduled | The scheduler tick's task `core:plugin-sources`, every 5 minutes: each source that is due at its schedule's next occurrence, never sooner than 15 minutes after its last run. A source that never ran is due at once. | Ends at an unchanged document. Skips a paused source and a discarded document. |
+| Scheduled | The scheduler tick's task `core:plugin-sources`, every 5 minutes: each source that is due at its schedule's next occurrence. A declared schedule's occurrences are at least 15 minutes apart (checked when the plugin is reviewed), and no two runs of one source start less than 14 minutes apart (the run's own floor; the minute less absorbs the tick's delay). A source that never ran is due at once. | Ends at an unchanged document. Skips a paused source and a discarded document. |
 | Fetch now | A person in Settings → Plugins, or the AI (`fetch_plugin_source`). | Reads the document again whatever its digest. Runs a paused source too. |
 | Trial run | The same, with "Try without saving" or `dryRun: true`. | Fetches, reads and compares; writes nothing and records nothing; answers what a run would add, change and remove, and whether it would be held. Available once the plugin is active: nothing of a plugin runs before the Owner approved it. |
 

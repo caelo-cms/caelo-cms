@@ -279,7 +279,14 @@ export const pluginSourcesSetPausedOp = defineOperation({
   ),
 });
 
-/** Sets the decision on the held result `digest` names; false when no such result is held. */
+/**
+ * Sets the decision on the held result `digest` names; false when no such
+ * result waits. Only an undecided or a confirmed result takes a decision
+ * (a confirmed one whose run has not applied it yet can still be discarded,
+ * or confirmed again to try once more). A discarded result takes none: it
+ * is skipped until the document changes, and a person who wants it after
+ * all fetches the source again, which holds it anew with current counts.
+ */
 export async function decideHeldResult(
   tx: Parameters<typeof pluginSourcesSetPausedOp.handler>[2],
   pluginId: string,
@@ -291,13 +298,14 @@ export async function decideHeldResult(
     UPDATE plugin_source_state
        SET held_state = ${decision}, updated_at = now()
      WHERE plugin_id = ${pluginId}::uuid AND source_name = ${source} AND held_digest = ${digest}
+       AND held_state IN ('pending', 'confirmed')
     RETURNING 1 AS done
   `)) as unknown as unknown[];
   return rows.length > 0;
 }
 
 export const NOT_HELD =
-  "no result with this digest is held for the source any more: it was applied or discarded, or the document changed and a new result is held. Read the source again (list_plugin_sources, or Settings → Plugins)";
+  "no result with this digest waits for a decision on the source: it was applied or discarded, or the document changed and a new result is held. Read the source again (list_plugin_sources, or Settings → Plugins); a discarded result is held anew by fetching the source (fetch_plugin_source)";
 
 export const pluginSourcesDiscardHeldOp = defineOperation({
   name: "plugin_sources.discard_held",

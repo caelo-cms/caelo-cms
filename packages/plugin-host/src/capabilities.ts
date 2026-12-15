@@ -19,6 +19,7 @@ import type {
   PluginCapability,
   PluginCaptcha,
   PluginCms,
+  PluginConfigReader,
   PluginContext,
   PluginContextTier1,
   PluginFeed,
@@ -175,7 +176,12 @@ export async function makePluginContext(
       visitor: makePluginVisitor(undefined),
       captcha: makePluginCaptcha(undefined),
       invocation: Object.freeze({ ...invocation }),
-      ...configHandle,
+      // The plugin's own settings, and no per-page or per-module ones: the
+      // settings are part of what the run compares a document's reader by
+      // (external-sources/run.ts), so a call reads nothing that is not.
+      ...(plugin.definition.config
+        ? { config: sourceSettings(makePluginConfigReader(plugin, infra, invocation)) }
+        : {}),
       source: makeSourceDocument(document),
     };
   }
@@ -425,6 +431,21 @@ export async function makePluginContext(
 }
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
+/** #1990 — `ctx.config` of a source call: `get()` alone. */
+function sourceSettings(reader: PluginConfigReader): PluginConfigReader {
+  const refuse = async (): Promise<never> => {
+    throw new Error(
+      "ctx.config in an external-source call reads the plugin's own settings only (ctx.config.get()): settings of a page, module or page type are not part of what a document is read by",
+    );
+  };
+  return Object.freeze({
+    get: () => reader.get(),
+    entity: refuse,
+    entities: refuse,
+    configured: refuse,
+  });
+}
 
 /**
  * #1729 — the brokered call handles of a runtime-installed plugin on the

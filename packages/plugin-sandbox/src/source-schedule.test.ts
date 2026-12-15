@@ -9,6 +9,7 @@
 import { describe, expect, it } from "bun:test";
 import { Cron } from "croner";
 import {
+  EXTERNAL_SOURCE_MIN_GAP_MINUTES,
   externalSourceScheduleProblem,
   nextSourceRun,
   validateInstallationPolicy,
@@ -73,15 +74,27 @@ describe("externalSourceScheduleProblem (#1990)", () => {
 });
 
 describe("nextSourceRun (#1990)", () => {
-  it("is the schedule's next occurrence, never sooner than 15 minutes after the last run", () => {
+  it("is the schedule's next occurrence, at least 14 minutes after the last run started", () => {
     const at = (iso: string) => new Date(iso);
     const hourly = new Cron("17 * * * *", { paused: true, timezone: "UTC" });
     expect(nextSourceRun(hourly, at("2026-03-01T10:17:05Z"))).toEqual(at("2026-03-01T11:17:00Z"));
     // A run that started late still leaves the next occurrence its turn.
     expect(nextSourceRun(hourly, at("2026-03-01T10:40:00Z"))).toEqual(at("2026-03-01T11:17:00Z"));
-    // A stored schedule an older check accepted cannot fetch every five minutes.
+    // A quarter-hourly source runs every quarter of an hour, though each
+    // run starts some seconds after its occurrence.
+    const quarterly = new Cron("*/15 * * * *", { paused: true, timezone: "UTC" });
+    expect(nextSourceRun(quarterly, at("2026-03-01T10:00:20Z"))).toEqual(
+      at("2026-03-01T10:15:00Z"),
+    );
+    quarterly.stop();
+    // A stored schedule an older check accepted cannot fetch every five
+    // minutes: its runs start at least EXTERNAL_SOURCE_MIN_GAP_MINUTES apart.
     const eager = new Cron("*/5 * * * *", { paused: true, timezone: "UTC" });
-    expect(nextSourceRun(eager, at("2026-03-01T10:00:03Z"))).toEqual(at("2026-03-01T10:15:00Z"));
+    const next = nextSourceRun(eager, at("2026-03-01T10:00:03Z")) as Date;
+    expect(next).toEqual(at("2026-03-01T10:15:00Z"));
+    expect(next.getTime() - at("2026-03-01T10:00:03Z").getTime()).toBeGreaterThanOrEqual(
+      EXTERNAL_SOURCE_MIN_GAP_MINUTES * 60_000,
+    );
     hourly.stop();
     eager.stop();
   });

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * #1990 — `plugin_storage.sync_rows`: make one table of a plugin equal to
- * the rows an external source's document stands for
+ * #1990 — `plugin_storage.sync_rows`: make the table of one external source
+ * equal to the rows its document stands for
  * (docs/plugin-external-sources.md).
  *
  * The call carries the whole result. In ONE transaction the operation
@@ -18,26 +18,36 @@
  * object are one value. Rows travel as one jsonb parameter per chunk
  * (tables/sql.ts), never as one bind per value.
  *
- * A result that would remove a large part of the table is HELD: with
- * `allowShrink: false` the operation writes nothing when the result is
- * empty, or when it would remove more than half of at least
- * {@link EXTERNAL_SOURCE_HOLD_MIN_ROWS} stored rows, and answers
- * `held: true` with the counts a person decides on. The hold and the write
- * share the transaction and the table's sync lock, so the counts a person
- * sees are the counts of the state that was compared.
+ * What the caller cannot choose:
+ * - **The table, the key and the mode** are the declaration's: the call
+ *   names a source of the calling plugin, and the operation refuses a table
+ *   that source does not fill.
+ * - **Whether a shrinking result is applied.** A result that is empty, or
+ *   removes more than half of at least {@link EXTERNAL_SOURCE_HOLD_MIN_ROWS}
+ *   stored rows, is HELD: nothing is written but the held result. It is
+ *   applied only when the source's own row says a person confirmed this
+ *   very document as read by this very reader.
+ * - **The order of two runs.** The source's row is locked first, and a run
+ *   whose view of the applied document is no longer the row's answers
+ *   `superseded` and writes nothing: the run that got there first stands.
  *
- * Only the host calls it, for a table a source of the plugin `fills`
- * (external-sources/apply.ts); every other write to such a table is
- * refused by the storage handle. Like every main-line storage write it
- * records row snapshots on a table with a draft and none on a table
- * without one (storage-ops.ts `withDraftRule`).
+ * The source's row (`plugin_source_state`) is written in the same
+ * transaction as the table's rows: it never names a document the table
+ * does not equal.
+ *
+ * Only the host calls it (external-sources/run.ts). No handle of
+ * `ctx.adminQuery` reaches it, `ctx.cms` refuses every operation that backs
+ * a handle, and every other write to a source's table is refused by the
+ * storage handle. Like every main-line storage write it records row
+ * snapshots on a table with a draft and none on a table without one
+ * (storage-ops.ts `withDraftRule`).
  */
 
 import {
   EXTERNAL_SOURCE_HOLD_MIN_ROWS,
   EXTERNAL_SOURCE_HOLD_SHARE,
   EXTERNAL_SOURCE_MAX_ROWS,
-  EXTERNAL_SOURCE_MODES,
+  type ExternalSourceMode,
 } from "@caelo-cms/plugin-sdk";
 import {
   defineOperation,
@@ -48,6 +58,14 @@ import {
 import { type ExecutionContext, ok } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
+import { loadedPlugins } from "./dispatch.js";
+import {
+  lockSourceState,
+  sourceDigest,
+  sourceName,
+  writeAppliedState,
+  writeHeldState,
+} from "./external-sources/state-ops.js";
 import { listAccessOf, listIndexRefusal, rememberedIndexLeadColumns } from "./index-coverage.js";
 import { privateStorageRefusal, recordsRowSnapshots } from "./private-storage.js";
 import { upsertKeyPlan } from "./private-upsert.js";
@@ -74,13 +92,20 @@ const input = z
     columns: columnTypes,
     /** False for a table without a draft (storage-ops.ts `withDraftRule`). */
     draft: z.boolean().optional(),
-    /** The column that names a row across results. */
-    key: ident,
+    /** The calling plugin's declared source: its `fills`, `key` and `mode` are the declaration's. */
+    source: sourceName,
+    /** The document the rows stand for (its SHA-256), what read it, and the server's validator. */
+    digest: sourceDigest,
+    reader: sourceDigest,
+    etag: z.string().max(500).nullable(),
+    /**
+     * The applied document the run saw before it fetched. When the source's
+     * row names another one by now, a run finished in between and this one
+     * answers `superseded`.
+     */
+    expectApplied: sourceDigest.nullable(),
     /** The whole result, checked by the caller: one object per row, every declared column present. */
     rows: z.array(z.record(z.string(), z.unknown())).max(EXTERNAL_SOURCE_MAX_ROWS),
-    mode: z.enum(EXTERNAL_SOURCE_MODES),
-    /** True once a person confirmed a held result: it is applied whatever it removes. */
-    allowShrink: z.boolean(),
     /** True: compare only, write nothing, and answer what a run would do. */
     dryRun: z.boolean(),
   })
@@ -103,12 +128,18 @@ const output = z.object({
   held: z.boolean(),
   /** True: the table was changed by this call. */
   applied: z.boolean(),
+  /** True: another run applied a document first; this call wrote nothing. */
+  superseded: z.boolean(),
 });
 
 /** What a sync did, or would do. */
 export type SourceSyncResult = z.infer<typeof output>;
 
-type Target = z.infer<typeof input>;
+/** The call's input with the declaration's key and mode. */
+type Target = z.infer<typeof input> & {
+  readonly key: string;
+  readonly mode: ExternalSourceMode;
+};
 
 function refused(message: string): never {
   throw new OperationAbortError({
@@ -193,7 +224,7 @@ async function snapshot(
 async function plan(
   tx: TransactionRunner,
   t: Target,
-): Promise<Omit<SourceSyncResult, "held" | "applied">> {
+): Promise<Omit<SourceSyncResult, "held" | "applied" | "superseded">> {
   const table = fqTable(t.schema, t.table);
   const k = sql.raw(col(t.key));
   let inserted = 0;
@@ -303,17 +334,24 @@ async function apply(
   };
 }
 
-/** Whether a result that removes `removed` of `stored` rows waits for a person. */
+/**
+ * Whether a result waits for a person: it removes rows and is empty, or it
+ * removes more than half of at least {@link EXTERNAL_SOURCE_HOLD_MIN_ROWS}
+ * stored rows. Every row the sync would remove counts, also the further
+ * rows of a key that has more than one.
+ */
 export function sourceResultHeld(counts: {
   readonly stored: number;
   readonly result: number;
   readonly removed: number;
+  readonly duplicates: number;
 }): boolean {
-  if (counts.removed === 0) return false;
+  const gone = counts.removed + counts.duplicates;
+  if (gone === 0) return false;
   if (counts.result === 0) return true;
   return (
     counts.stored >= EXTERNAL_SOURCE_HOLD_MIN_ROWS &&
-    counts.removed > counts.stored * EXTERNAL_SOURCE_HOLD_SHARE
+    gone > counts.stored * EXTERNAL_SOURCE_HOLD_SHARE
   );
 }
 
@@ -329,10 +367,20 @@ const syncRows = defineOperation({
   database: "cms_admin",
   input,
   output,
-  handler: async (ctx, t, tx) => {
+  handler: async (ctx, call, tx) => {
     if (ctx.actorKind !== "plugin" || !ctx.pluginId)
       return fail(SOURCE_SYNC_OP, `${SOURCE_SYNC_OP}: only a plugin's own table is synced`);
     if (ctx.chatBranchId) refused("a source writes the main line, never a chat's branch");
+    // The table, the key and the mode are the declaration's, never the caller's.
+    const declared = (loadedPlugins.byId(ctx.pluginId)?.definition.externalSources ?? []).find(
+      (s) => s.name === call.source,
+    );
+    if (!declared || declared.fills !== call.table)
+      return fail(
+        SOURCE_SYNC_OP,
+        `${SOURCE_SYNC_OP}: "${call.table}" is not the table an external source "${call.source}" of this plugin fills`,
+      );
+    const t: Target = { ...call, key: declared.key, mode: declared.mode };
     const denied = await privateStorageRefusal(tx, ctx, t.dryRun ? "read" : "write");
     if (denied) return fail(SOURCE_SYNC_OP, `${SOURCE_SYNC_OP}: ${denied}`);
     const plain: Record<string, string> = t.columns;
@@ -340,10 +388,10 @@ const syncRows = defineOperation({
       const problem = checkColumn(SOURCE_SYNC_OP, plain, name);
       if (problem) return fail(SOURCE_SYNC_OP, problem);
     }
-    const declared = Object.keys(t.columns).sort().join(",");
+    const columns = Object.keys(t.columns).sort().join(",");
     const seen = new Set<string>();
     for (const [i, row] of t.rows.entries()) {
-      if (Object.keys(row).sort().join(",") !== declared)
+      if (Object.keys(row).sort().join(",") !== columns)
         return fail(
           SOURCE_SYNC_OP,
           `${SOURCE_SYNC_OP}: row ${i} does not name exactly the table's declared columns`,
@@ -370,19 +418,47 @@ const syncRows = defineOperation({
       access: listAccessOf(upsertKeyPlan({ [t.key]: "" })),
     });
     if (unindexed) return fail(SOURCE_SYNC_OP, unindexed);
-    // One sync of a table at a time: two at once would both find a key
-    // missing and insert it twice. A dry run writes nothing and waits for none.
-    if (!t.dryRun)
-      await tx.execute(
-        sql`SELECT pg_advisory_xact_lock(hashtextextended(${`caelo:plugin-source-table:${ctx.pluginId}:${t.table}`}, 0))`,
-      );
+    const document = { digest: t.digest, reader: t.reader, etag: t.etag };
+    if (t.dryRun) {
+      // A trial run reads the state as it is and waits for no other run.
+      const planned = await plan(tx, t);
+      return ok({ ...planned, held: sourceResultHeld(planned), applied: false, superseded: false });
+    }
+    // One run of a source decides at a time: the row's lock holds to the
+    // end of this transaction, so two runs cannot both find a key missing
+    // and insert it twice, nor record their outcomes in another order than
+    // they wrote.
+    const state = await lockSourceState(tx, ctx.pluginId, t.source);
+    if (state.appliedDigest !== t.expectApplied) {
+      const planned = await plan(tx, t);
+      return ok({ ...planned, held: false, applied: false, superseded: true });
+    }
+    // A person's confirmation holds for the document they saw, read by the
+    // reader that produced the counts they saw.
+    const confirmed =
+      state.heldState === "confirmed" && state.heldDigest === t.digest && state.heldBy === t.reader;
     const planned = await plan(tx, t);
-    const held = !t.allowShrink && sourceResultHeld(planned);
-    if (t.dryRun || held) return ok({ ...planned, held, applied: false });
+    if (!confirmed && sourceResultHeld(planned)) {
+      await writeHeldState(tx, ctx.pluginId, t.source, document, {
+        stored: planned.stored,
+        result: planned.result,
+        inserted: planned.inserted,
+        updated: planned.updated,
+        removed: planned.removed + planned.duplicates,
+        removedKeys: planned.removedKeys.map((k) => k.slice(0, 200)),
+      });
+      return ok({ ...planned, held: true, applied: false, superseded: false });
+    }
     const nothing = planned.inserted + planned.updated + planned.removed + planned.duplicates === 0;
-    if (nothing) return ok({ ...planned, held: false, applied: false });
-    const written = await apply(tx, ctx, t);
-    return ok({ ...planned, ...written, held: false, applied: true });
+    const written = nothing ? planned : await apply(tx, ctx, t);
+    await writeAppliedState(tx, ctx.pluginId, t.source, document, {
+      rowCount: planned.result,
+      inserted: written.inserted,
+      updated: written.updated,
+      removed: written.removed + written.duplicates,
+      changed: !nothing,
+    });
+    return ok({ ...planned, ...written, held: false, applied: !nothing, superseded: false });
   },
 });
 

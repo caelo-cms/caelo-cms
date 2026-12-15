@@ -135,10 +135,10 @@ const SOURCE_SCHEDULE_FROM = new Date(Date.UTC(2026, 0, 1));
 
 /**
  * #1990 — why `schedule` cannot be an external source's schedule, or null
- * when it can: a pattern the scheduler registers that never fetches more
- * often than every {@link EXTERNAL_SOURCE_MIN_INTERVAL_MINUTES} minutes.
- * The run's own cadence holds the same gap ({@link nextSourceRun}), so a
- * stored manifest an older check accepted still cannot fetch more often.
+ * when it can: a pattern the scheduler registers whose occurrences are at
+ * least {@link EXTERNAL_SOURCE_MIN_INTERVAL_MINUTES} minutes apart. Checked
+ * when a plugin is reviewed; the run's own cadence ({@link nextSourceRun})
+ * bounds a stored manifest an older check accepted.
  *
  * @example externalSourceScheduleProblem("* * * * *") // "fetches every 1 minute(s), …"
  */
@@ -159,15 +159,21 @@ export function externalSourceScheduleProblem(schedule: string): string | null {
 }
 
 /**
+ * The least time between the starts of two runs of one source, in minutes:
+ * a minute less than the shortest schedule. A run starts some seconds after
+ * its occurrence (the tick's own delay), so a floor of the full interval
+ * would make a quarter-hourly source miss every other occurrence.
+ */
+export const EXTERNAL_SOURCE_MIN_GAP_MINUTES = EXTERNAL_SOURCE_MIN_INTERVAL_MINUTES - 1;
+
+/**
  * #1990 — when a source whose last run started at `from` runs next: the
  * schedule's next occurrence at least
- * {@link EXTERNAL_SOURCE_MIN_INTERVAL_MINUTES} minutes later (less a minute
- * of slack for the tick's own jitter). Null when the pattern has no further
- * occurrence.
+ * {@link EXTERNAL_SOURCE_MIN_GAP_MINUTES} minutes later. Null when the
+ * pattern has no further occurrence.
  */
 export function nextSourceRun(pattern: Cron, from: Date): Date | null {
-  const earliest = from.getTime() + (EXTERNAL_SOURCE_MIN_INTERVAL_MINUTES - 1) * 60_000;
-  return pattern.nextRun(new Date(earliest));
+  return pattern.nextRun(new Date(from.getTime() + EXTERNAL_SOURCE_MIN_GAP_MINUTES * 60_000));
 }
 
 function sourceScheduleFailures(m: PluginManifest): ValidationFailure[] {

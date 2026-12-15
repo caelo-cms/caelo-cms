@@ -38,20 +38,30 @@ describe("sourceDueAt (#1990)", () => {
 });
 
 describe("sourceResultHeld (#1990)", () => {
+  const held = (stored: number, result: number, removed: number, duplicates = 0) =>
+    sourceResultHeld({ stored, result, removed, duplicates });
+
   it("holds an empty result at any size", () => {
-    expect(sourceResultHeld({ stored: 1, result: 0, removed: 1 })).toBe(true);
-    expect(sourceResultHeld({ stored: 5000, result: 0, removed: 5000 })).toBe(true);
+    expect(held(1, 0, 1)).toBe(true);
+    expect(held(5000, 0, 5000)).toBe(true);
   });
 
   it("holds a result that removes more than half of at least 20 rows", () => {
-    expect(sourceResultHeld({ stored: 20, result: 9, removed: 11 })).toBe(true);
-    expect(sourceResultHeld({ stored: 20, result: 10, removed: 10 })).toBe(false);
-    expect(sourceResultHeld({ stored: 1000, result: 499, removed: 501 })).toBe(true);
+    expect(held(20, 9, 11)).toBe(true);
+    expect(held(20, 10, 10)).toBe(false);
+    expect(held(1000, 499, 501)).toBe(true);
+  });
+
+  it("counts the further rows of one key like every other row it would remove", () => {
+    // 20 rows of 10 keys: 1 key gone and 10 further rows are 11 of 20.
+    expect(held(20, 9, 1, 10)).toBe(true);
+    expect(held(20, 10, 0, 10)).toBe(false);
+    expect(held(20, 10, 0, 11)).toBe(true);
   });
 
   it("lets a small table shrink and never holds a result that removes nothing", () => {
-    expect(sourceResultHeld({ stored: 19, result: 1, removed: 18 })).toBe(false);
-    expect(sourceResultHeld({ stored: 0, result: 0, removed: 0 })).toBe(false);
-    expect(sourceResultHeld({ stored: 100, result: 300, removed: 0 })).toBe(false);
+    expect(held(19, 1, 18)).toBe(false);
+    expect(held(0, 0, 0)).toBe(false);
+    expect(held(100, 300, 0)).toBe(false);
   });
 });

@@ -100,6 +100,8 @@ export function describeSourceRun(source: string, r: SourceRunResult): string {
       return `"${source}": the result is held and nothing was written. It would leave ${r.summary.result} of ${r.summary.stored} rows (${r.summary.removed} removed). The operator decides whether to apply it (Settings → Plugins, or an approval card).`;
     case "discarded":
       return `"${source}": still the document whose result a person discarded; it is skipped until the document changes.`;
+    case "superseded":
+      return `"${source}": another fetch of this source finished first, so this one wrote nothing; the table holds that fetch's result.`;
     case "dry-run":
       return `"${source}" trial run, nothing written: a run would add ${r.counts.inserted}, change ${r.counts.updated} and remove ${r.counts.removed} of ${r.counts.stored} rows (the document stands for ${r.counts.result})${r.wouldHold ? "; that result would be held for a person's decision" : ""}.`;
     case "failed":

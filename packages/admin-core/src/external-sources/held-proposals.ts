@@ -64,7 +64,7 @@ export const proposeApplySourceResultOp = defineOperation({
     if (!found.ok) return found.refusal;
     const view = await readSourceView(tx, found.plugin, found.source);
     const held = view.held;
-    if (!held || held.digest !== input.digest)
+    if (!held || held.digest !== input.digest || held.state === "discarded")
       return err({ kind: "HandlerError", operation: PROPOSE_OP, message: NOT_HELD });
     const payload = {
       slug: found.plugin.slug,

@@ -21,8 +21,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test"
 import {
   activateApprovedExternalPlugin,
   bootstrap,
+  hostInfra,
   loadedPlugins,
   resetPluginHost,
+  runPluginSource,
   type SourceFetchRequest,
   type SourceFetchResult,
 } from "@caelo-cms/plugin-host";
@@ -56,6 +58,10 @@ let adapter: DatabaseAdapter;
 const registry = new OperationRegistry();
 const installed: { slug: string; pluginId: string }[] = [];
 let sandboxed = "";
+
+/** How often the shipped plugin's reader ran, and what it got asking for a page's settings. */
+let readerCalls = 0;
+let entitySettings = "";
 
 const served = new Map<string, string | Error>();
 async function fetcher(request: SourceFetchRequest): Promise<SourceFetchResult> {
@@ -151,14 +157,30 @@ const shipped = definePlugin<PluginContextTier1>({
   tables: { updates: UPDATES_TABLE },
   requestedCapabilities: ["external_data"],
   externalSources: [SOURCE],
+  config: {
+    prefix: {
+      type: "string",
+      label: "Prefix",
+      description: "Put before every title.",
+      effect: "none",
+      default: "",
+      maxLength: 40,
+    },
+  },
   operations: {
-    read_updates: async (ctx) => ({
-      rows: (
-        JSON.parse(await (ctx.source as { text(): Promise<string> }).text()) as {
-          entries: Entry[];
-        }
-      ).entries,
-    }),
+    read_updates: async (ctx) => {
+      readerCalls += 1;
+      const prefix = String((await ctx.config?.get())?.prefix ?? "");
+      // A page's or module's settings are not a source call's to read.
+      entitySettings = await (ctx.config?.configured("page") ?? Promise.resolve([])).then(
+        () => "readable",
+        (e: Error) => e.message,
+      );
+      const doc = JSON.parse(await (ctx.source as { text(): Promise<string> }).text()) as {
+        entries: Entry[];
+      };
+      return { rows: doc.entries.map((e) => ({ ...e, title: `${prefix}${e.title}` })) };
+    },
   },
 });
 
@@ -376,6 +398,29 @@ describe("external sources for people and the AI (#1990)", () => {
   });
 });
 
+describe("the plugin's settings are part of what reads a document (#1990)", () => {
+  it("reads an unchanged document again after the settings changed, and only then", async () => {
+    serve(URL_UPDATES, entries(2));
+    const plugin = loadedPlugins.bySlug(SHIPPED);
+    if (!plugin) throw new Error("not loaded");
+    const source = (plugin.definition.externalSources ?? [])[0];
+    if (!source) throw new Error("no source");
+    const scheduled = () => runPluginSource(hostInfra(), plugin, source, { trigger: "schedule" });
+    expect(await scheduled()).toMatchObject({ outcome: "applied" });
+    expect(await stored(SHIPPED)).toEqual({ e1: "Update 1", e2: "Update 2" });
+    // A source call reads the plugin's own settings, and no page's or module's.
+    expect(entitySettings).toContain("reads the plugin's own settings only");
+    const calls = readerCalls;
+    expect(await scheduled()).toEqual({ outcome: "unchanged" });
+    expect(readerCalls).toBe(calls);
+    await op("plugin_config.update", { pluginSlug: SHIPPED, patch: { prefix: "New: " } });
+    expect(await scheduled()).toMatchObject({ outcome: "applied", counts: { updated: 2 } });
+    expect(readerCalls).toBe(calls + 1);
+    expect(await stored(SHIPPED)).toEqual({ e1: "New: Update 1", e2: "New: Update 2" });
+    await op("plugin_config.update", { pluginSlug: SHIPPED, patch: { prefix: "" } });
+  });
+});
+
 describe("a held result is a person's decision (#1990)", () => {
   async function hold(): Promise<string> {
     serve(URL_UPDATES, entries(30));
@@ -449,7 +494,7 @@ describe("a held result is a person's decision (#1990)", () => {
         { pluginSlug: SHIPPED, source: "updates", digest: "0".repeat(64) },
         ai,
       ),
-    ).toContain("no result with this digest is held");
+    ).toContain("no result with this digest waits for a decision");
     const proposed = await op<{ proposalId: string }>(
       "plugins.propose_apply_source_result",
       { pluginSlug: SHIPPED, source: "updates", digest },
@@ -466,6 +511,34 @@ describe("a held result is a person's decision (#1990)", () => {
       await refusal("plugins.execute_proposal", { proposalId: proposed.proposalId }, owner),
     ).toContain("stale proposal");
     expect(Object.keys(await stored(SHIPPED))).toHaveLength(30);
+  });
+
+  it("takes no confirmation once discarded: fetching it again holds it anew", async () => {
+    const digest = await hold();
+    await op(
+      "plugin_sources.discard_held",
+      { pluginSlug: SHIPPED, source: "updates", digest },
+      owner,
+    );
+    const target = { pluginSlug: SHIPPED, source: "updates", digest };
+    expect(await refusal("plugin_sources.confirm_held", target, owner)).toContain(
+      "no result with this digest waits for a decision",
+    );
+    expect(await refusal("plugins.propose_apply_source_result", target, ai)).toContain(
+      "no result with this digest waits for a decision",
+    );
+    expect(Object.keys(await stored(SHIPPED))).toHaveLength(30);
+    // A person who wants it after all fetches again: held anew, to be decided.
+    const again = await runSourceNow({ registry, adapter }, owner, {
+      pluginSlug: SHIPPED,
+      source: "updates",
+      dryRun: false,
+    });
+    expect(again.ok && again.value).toMatchObject({ outcome: "held" });
+    expect((await source(SHIPPED, "updates")).held?.state).toBe("pending");
+    const r = await confirmHeldSource({ registry, adapter }, owner, target);
+    expect(r.ok && r.value).toMatchObject({ outcome: "applied" });
+    expect(Object.keys(await stored(SHIPPED))).toHaveLength(5);
   });
 
   it("is skipped once the AI discarded it for the operator", async () => {

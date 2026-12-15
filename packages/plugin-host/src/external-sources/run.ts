@@ -8,21 +8,24 @@
  *    SSRF guard (`PluginHostInfra.fetchSourceDocument`), with the validator
  *    of the document it already knows on a scheduled run.
  * 2. **Compare the document.** Its SHA-256 against the one the table
- *    equals: the same document, read by the same plugin version and
- *    declaration, ends the run without calling the plugin.
+ *    equals: the same document, read by the same reader (plugin version,
+ *    declaration and settings), ends the run without calling the plugin.
  * 3. **The plugin reads.** The source's operation gets the document on
  *    `ctx.source` (origin `source`: no storage, core, AI or mail handle)
  *    and answers rows.
  * 4. **Check.** `checkSourceRows`: declared columns, fitting values, one
  *    row per key, at most `maxRows`.
  * 5. **Apply.** `plugin_storage.sync_rows` compares the rows with the table
- *    and writes the difference in one transaction, or holds a result that
- *    is empty or removes more than half of the stored rows.
+ *    and writes the difference, or holds a result that is empty or removes
+ *    more than half of the stored rows. In the same transaction it writes
+ *    where the source stands, and it answers `superseded` when another run
+ *    applied a document since this one looked.
  *
- * A held result waits in `plugin_source_state` as the document's digest and
- * its counts, not as rows: a person who confirms it makes the next run
- * apply that very document (the digest must still match), and one who
- * discards it makes scheduled runs skip it until the document changes.
+ * A held result waits in `plugin_source_state` as the document's digest,
+ * the reader that produced it and its counts, not as rows: a person who
+ * confirms it makes the next run apply that very document as that reader
+ * reads it, and one who discards it makes scheduled runs skip it until the
+ * document or the reader changes.
  *
  * A failure is recorded on the source and shown in plugin health; it never
  * changes the plugin's status (#1008) and never leaves a table half
@@ -35,10 +38,12 @@ import {
   EXTERNAL_SOURCE_ANSWER_MAX_BYTES,
   externalSourceUrlProblem,
   type PluginExternalSource,
+  type PluginInvocation,
   tableHasDraft,
 } from "@caelo-cms/plugin-sdk";
 import { type DatabaseAdapter, execute, type OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
+import { makePluginConfigReader } from "../config-handle.js";
 import {
   hostSystemActorId,
   type LoadedPlugin,
@@ -94,6 +99,8 @@ export type SourceRunResult =
     }
   /** Still the document a person discarded: skipped until it changes. */
   | { readonly outcome: "discarded" }
+  /** Another run of the source applied a document first; this one wrote nothing. */
+  | { readonly outcome: "superseded" }
   /** A trial run: what a run would do. */
   | {
       readonly outcome: "dry-run";
@@ -142,18 +149,33 @@ function sha256(value: Uint8Array | string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+/** Canonical JSON: object keys sorted, so equal values give equal text. */
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
 /**
- * What a document was read with: the plugin's version (and, for an
- * installed plugin, its artifact) and the source's declaration. A new
- * version may read the same document into other rows, so the document then
- * counts as new.
+ * What a document is read with: the plugin's version (and, for an installed
+ * plugin, its artifact), the source's declaration and the plugin's settings
+ * (`settings`: the value `ctx.config.get()` gives the reader, null when the
+ * plugin declares none). Any of them can make the same document stand for
+ * other rows, so the document then counts as new, and a result held under
+ * another reader is judged again.
  */
 export function sourceReaderFingerprint(
   plugin: Pick<LoadedPlugin, "version" | "externalApproval">,
   source: PluginExternalSource,
+  settings: Readonly<Record<string, unknown>> | null,
 ): string {
   return sha256(
-    JSON.stringify([
+    stableJson([
       plugin.version,
       plugin.externalApproval?.artifactDigest ?? null,
       source.url,
@@ -162,8 +184,19 @@ export function sourceReaderFingerprint(
       source.key,
       source.mode,
       source.maxRows,
+      settings,
     ]),
   );
+}
+
+/** The settings a source call's `ctx.config.get()` reads, or null when the plugin declares none. */
+async function readerSettings(
+  infra: SourceRunInfra,
+  plugin: LoadedPlugin,
+  invocation: PluginInvocation,
+): Promise<Readonly<Record<string, unknown>> | null> {
+  if (!plugin.definition.config) return null;
+  return makePluginConfigReader(plugin, infra, invocation).get();
 }
 
 /** The declared source `name` of `plugin`, or undefined. */
@@ -243,10 +276,22 @@ async function fetchAndApply(
   if (!infra.fetchSourceDocument)
     throw new Error("this process cannot fetch external documents (no fetcher is set up)");
 
-  const reader = sourceReaderFingerprint(plugin, source);
+  const invocation: PluginInvocation = {
+    origin: "source",
+    actorId: hostSystemActorId(),
+    source: source.name,
+  };
+  const reader = sourceReaderFingerprint(
+    plugin,
+    source,
+    await readerSettings(infra, plugin, invocation),
+  );
   const appliedCurrent = (digest: string) =>
     state?.applied_digest === digest && state.applied_by === reader;
-  const heldAs = (digest: string) => (state?.held_digest === digest ? state.held_state : null);
+  // A held result is this document's only as this reader read it: after a
+  // new plugin version or other settings it is judged again.
+  const heldAs = (digest: string) =>
+    state?.held_digest === digest && state.held_by === reader ? state.held_state : null;
   // A validator is sent only where its document needs no reading again: a
   // scheduled run whose known document is applied, held or discarded.
   const known = state?.etag_digest ?? null;
@@ -278,12 +323,7 @@ async function fetchAndApply(
     if (heldAs(digest) === "pending" && state?.held_summary)
       return {
         result: { outcome: "held", digest, summary: state.held_summary },
-        record: {
-          outcome: "held",
-          digest,
-          etag: validator?.etag ?? state.etag,
-          summary: state.held_summary,
-        },
+        record: { outcome: "held" },
       };
   }
   if (fetched.kind !== "document")
@@ -295,7 +335,7 @@ async function fetchAndApply(
     pluginSlug: plugin.slug,
     operationName: source.operation,
     args: { source: source.name },
-    invocation: { origin: "source", actorId: hostSystemActorId(), source: source.name },
+    invocation,
     sourceDocument: {
       name: source.name,
       bytes: fetched.bytes,
@@ -313,11 +353,16 @@ async function fetchAndApply(
       `the result of "${source.operation}" does not fit "${source.fills}": ${checked.problems.join("; ")}. Nothing was written; the plugin's reader has to return rows the table takes`,
     );
 
-  const confirmed = heldAs(digest) === "confirmed";
+  // The sync decides under the source's lock: whether another run got
+  // there first, whether a person confirmed this document, and it writes
+  // where the source stands together with the rows.
   const synced = await syncRows(infra, plugin, source, checked, {
     dryRun,
-    allowShrink: confirmed,
     draft: tableHasDraft(decl),
+    digest,
+    reader,
+    etag: validator?.etag ?? null,
+    expectApplied: state?.applied_digest ?? null,
   });
   const counts = countsOf(synced);
   if (dryRun)
@@ -329,34 +374,23 @@ async function fetchAndApply(
         removedKeys: synced.removedKeys,
       },
     };
-  if (synced.held) {
-    const summary: SourceHeldSummary = {
-      stored: synced.stored,
-      result: synced.result,
-      inserted: synced.inserted,
-      updated: synced.updated,
-      removed: synced.removed,
-      removedKeys: synced.removedKeys.map((k) => k.slice(0, 200)),
-    };
+  if (synced.superseded) return { result: { outcome: "superseded" } };
+  if (synced.held)
     return {
-      result: { outcome: "held", digest, summary },
-      record: { outcome: "held", digest, etag: validator?.etag ?? null, summary },
+      result: {
+        outcome: "held",
+        digest,
+        summary: {
+          stored: synced.stored,
+          result: synced.result,
+          inserted: synced.inserted,
+          updated: synced.updated,
+          removed: synced.removed + synced.duplicates,
+          removedKeys: synced.removedKeys.map((k) => k.slice(0, 200)),
+        },
+      },
     };
-  }
-  return {
-    result: { outcome: "applied", changed: synced.applied, counts },
-    record: {
-      outcome: "applied",
-      digest,
-      appliedBy: reader,
-      etag: validator?.etag ?? null,
-      rowCount: synced.result,
-      inserted: synced.inserted,
-      updated: synced.updated,
-      removed: synced.removed + synced.duplicates,
-      changed: synced.applied,
-    },
-  };
+  return { result: { outcome: "applied", changed: synced.applied, counts } };
 }
 
 /** The sync, as the plugin: its actor and id scope the table's row security. */
@@ -365,7 +399,14 @@ async function syncRows(
   plugin: LoadedPlugin,
   source: PluginExternalSource,
   checked: { readonly columns: Record<string, string>; readonly rows: Record<string, unknown>[] },
-  opts: { readonly dryRun: boolean; readonly allowShrink: boolean; readonly draft: boolean },
+  opts: {
+    readonly dryRun: boolean;
+    readonly draft: boolean;
+    readonly digest: string;
+    readonly reader: string;
+    readonly etag: string | null;
+    readonly expectApplied: string | null;
+  },
 ): Promise<SourceSyncResult> {
   registerPluginStorageOps(infra.registry, { lockPluginRow: infra.lockPluginRow });
   const ctx: ExecutionContext = {
@@ -383,10 +424,12 @@ async function syncRows(
       table: source.fills,
       columns: checked.columns,
       ...(opts.draft ? {} : { draft: false }),
-      key: source.key,
+      source: source.name,
+      digest: opts.digest,
+      reader: opts.reader,
+      etag: opts.etag,
+      expectApplied: opts.expectApplied,
       rows: checked.rows,
-      mode: source.mode,
-      allowShrink: opts.allowShrink,
       dryRun: opts.dryRun,
     }),
   );
