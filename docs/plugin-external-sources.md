@@ -101,6 +101,8 @@ How fast new rows reach visitors follows from the table's direction, as for ever
 | `adminOnly` with `draft: false` | Within minutes: the plugin-data build (#1155) refreshes the list regions of the live pages. |
 | `adminOnly` with `draft: true`, `publish` with `when: "release"` | With the next Stage and Publish live. |
 
+A table with a draft records a row snapshot for every row a run writes (undo and revert work on it); for data that changes every hour, a table without a draft is the lighter choice.
+
 A source builds and publishes nothing itself (CLAUDE.md §2: one path to live). Building and publishing approved pages on their own when only a plugin's data changed is a separate feature (#2017).
 
 ## The operation

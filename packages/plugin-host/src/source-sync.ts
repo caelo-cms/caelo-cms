@@ -258,8 +258,11 @@ async function apply(
     .filter((n) => n !== t.key)
     .map((n) => `${col(n)} = r.${col(n)}`)
     .join(", ");
-  let inserted = 0;
-  let updated = 0;
+  // One snapshot header per kind of write for the whole sync, not one per
+  // chunk: a source that changes every hour must not grow the history by
+  // a header per 500 rows.
+  const changedRows: Written[] = [];
+  const addedRows: Written[] = [];
   for (const chunk of chunksOf(t.rows)) {
     if (sets !== "") {
       const changed = (await tx.execute(sql`
@@ -269,8 +272,7 @@ async function apply(
          WHERE t.${k} = r.${k} AND ${live("t")} AND ${differs(t)}
         RETURNING ${returning}
       `)) as unknown as Written[];
-      updated += changed.length;
-      await snapshot(tx, ctx, t, "plugin_storage.update", changed);
+      changedRows.push(...changed);
     }
     const added = (await tx.execute(sql`
       INSERT INTO ${table} AS t (${sql.raw(names.map(col).join(", "))})
@@ -279,9 +281,10 @@ async function apply(
        WHERE NOT EXISTS (SELECT 1 FROM ${table} e WHERE e.${k} = r.${k} AND ${live("e")})
       RETURNING ${returning}
     `)) as unknown as Written[];
-    inserted += added.length;
-    await snapshot(tx, ctx, t, "plugin_storage.insert", added);
+    addedRows.push(...added);
   }
+  await snapshot(tx, ctx, t, "plugin_storage.update", changedRows);
+  await snapshot(tx, ctx, t, "plugin_storage.insert", addedRows);
   const { keys, gone, duplicate } = removable(t);
   const deleted = (await tx.execute(sql`
     ${keys}
@@ -292,7 +295,12 @@ async function apply(
   `)) as unknown as (Written & { gone: boolean })[];
   await snapshot(tx, ctx, t, "plugin_storage.delete", deleted);
   const removed = deleted.filter((r) => r.gone).length;
-  return { inserted, updated, removed, duplicates: deleted.length - removed };
+  return {
+    inserted: addedRows.length,
+    updated: changedRows.length,
+    removed,
+    duplicates: deleted.length - removed,
+  };
 }
 
 /** Whether a result that removes `removed` of `stored` rows waits for a person. */
