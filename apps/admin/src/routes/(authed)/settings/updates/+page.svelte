@@ -341,6 +341,9 @@
         {#if pageState.detail}
           <p class="text-muted-foreground" data-testid="update-state-detail">{pageState.detail}</p>
         {/if}
+        {#if pageState.checkNote}
+          <p class="text-muted-foreground" data-testid="update-check-note">{pageState.checkNote}</p>
+        {/if}
 
         {#if pluginsStopping && status.upgradeAvailable}
           <p class="text-amber-800 dark:text-amber-300" data-testid="update-plugins-stopping">
@@ -505,7 +508,9 @@
           </details>
         {/if}
       {/if}
-      {#if form?.releaseCheck && form?.error}
+      <!-- The answer to "Check now". A failed check is stored, and the state
+           that is about it shows its reason above already. -->
+      {#if form?.releaseCheck && form?.error && form.error !== pageState.detail}
         <p class="text-destructive" data-testid="release-check-error">{form.error}</p>
       {/if}
     </CardContent>

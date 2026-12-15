@@ -31,6 +31,27 @@ The release check reads GitHub's list of releases
 release (what Settings → Updates offers) and the recent stable releases
 with their publish dates (`release_check_cache.recent_releases`).
 
+**A check that fails keeps the list (#2021).** The request is
+unauthenticated, and GitHub allows 60 of those an hour per address; on
+Google Cloud the admin leaves through addresses it shares with other
+customers (`egress: PRIVATE_RANGES_ONLY`), so a check is refused now and
+then without this install having asked more than once. Such a check
+stores only that it failed (`failed_at`, `failed_problem`,
+`failed_message`, migration 1232); the release and the list stay as the
+last answered check found them (`listed_at`). Until #2021 it cleared
+them, and one refused request took the update away from Settings →
+Updates and from `platform_updates.request`.
+
+| Reader | With a list a failed check left behind |
+|---|---|
+| Settings → Updates, `platform_updates.request` | The known release stays on offer and installable. The page adds when and why the last check failed and how old the list is. With nothing newer known it says "Last check failed", never "Up to date". |
+| The scheduler (`scheduler_tick`, `readCandidates`) | Weighs nothing and says why. The newest release names the withdrawn ones, and a release this install has not heard of may have withdrawn the one it knows; an automatic install waits for a check that gets an answer. |
+| `get_caelo_version`, the bell | Report the known release; the tool adds that the last check failed. |
+
+A failure counts while `failed_at >= fetched_at`: this release clears it
+with the next answer, and an answered check of an older release (during a
+roll, after a rollback) stamps `fetched_at` alone.
+
 The scheduler weighs every stable release newer than the running one, at
 most `AUTO_UPDATE_MAX_CANDIDATES`, newest first (`autoUpdateCandidates`,
 shared `auto-update.ts`). Each gets the same rules (policy, kind, cloud

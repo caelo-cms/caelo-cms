@@ -258,6 +258,9 @@ async function resetState(): Promise<void> {
       paused_by = NULL WHERE id = 1`;
     await tx`UPDATE email_config SET transport = 'none', from_address = '', config_json = '{}'
       WHERE id = 1`;
+    // The last check got an answer (#2021), whatever a test left behind.
+    await tx`UPDATE release_check_cache SET failed_at = NULL, failed_problem = NULL,
+      failed_message = NULL WHERE id = 1`;
   });
 }
 
@@ -450,6 +453,36 @@ describe("platform_updates.scheduler_tick", () => {
     expect(again.reason).toContain("under way");
     expect(await requests()).toHaveLength(1);
     expect(await notifications()).toHaveLength(1);
+  });
+
+  it("#2021: installs nothing by itself from a list a failed check left behind", async () => {
+    await setPolicy();
+    await setLatest(NEXT_PATCH, 48);
+    // The last check failed: the release stays known, for the Owner.
+    await admin(
+      (tx) => tx`
+        UPDATE release_check_cache
+           SET fetched_at = now(), failed_at = now(), failed_problem = 'rate_limited',
+               failed_message = 'GitHub is limiting how often this server may ask until 17:40 UTC.'
+         WHERE id = 1`,
+    );
+    // The scheduler reads no candidates from such a list (readCandidates).
+    const blind = await tick(FACTS, { candidates: [] });
+    expect(blind).toMatchObject({ ran: true, action: "none" });
+    expect(blind.reason).toContain("last check for new releases failed");
+    expect(blind.reason).toContain("17:40 UTC");
+    expect(await requests()).toHaveLength(0);
+
+    // A check that gets an answer: the release installs as before.
+    await admin(
+      (tx) => tx`
+        UPDATE release_check_cache
+           SET fetched_at = now(), failed_at = NULL, failed_problem = NULL, failed_message = NULL
+         WHERE id = 1`,
+    );
+    await expireLease();
+    expect(await tick()).toMatchObject({ ran: true, action: "install" });
+    expect(await requests()).toHaveLength(1);
   });
 
   it("never retries a release whose automatic attempt ended", async () => {

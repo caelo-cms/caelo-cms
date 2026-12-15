@@ -352,9 +352,19 @@ export async function predictReleaseRoute(
 }
 
 /**
- * Store one check's result in the cache. A failed check clears the release
- * (NULLs) and still stamps `fetched_at`, so the page can say "the last check
- * failed" instead of showing a stale "Up to date".
+ * Store one check's result in the cache.
+ *
+ * A check that got an answer stores the release and the list, with the time
+ * they were read (`listed_at`). A check that failed stores only that it
+ * failed, when and why (#2021): the release and the list the last answer
+ * held stay, so an update the install knows stays installable and the
+ * scheduler's list is not lost to one refused request. Cleared, as it was
+ * before, an install with three newer releases out showed "Last check
+ * failed" and no update. The page never reads "Up to date" from a list a
+ * failed check left behind: `platform_updates.status` says both when the
+ * list was read and that the last check failed.
+ *
+ * Both stamp `fetched_at`, the time of the last attempt.
  *
  * `onlyIfOlderThanMs`: write only when the previous check is at least that
  * old (the "Check now" cooldown, decided inside the same transaction so two
@@ -365,36 +375,39 @@ export async function writeReleaseCheck(
   outcome: ReleaseCheckOutcome,
   onlyIfOlderThanMs?: number,
 ): Promise<boolean> {
-  const release = outcome.reached
-    ? outcome
-    : {
-        latestVersion: null,
-        releaseUrl: null,
-        releaseNotes: null,
-        publishedAt: null,
-        recentReleases: null,
-        infraChange: null,
-        ownerAction: null,
-        plugins: null,
-        updatePath: null,
-      };
-  const updatePath = release.updatePath ?? null;
   const cooldown =
     onlyIfOlderThanMs === undefined
       ? sql`true`
       : sql`fetched_at <= now() - (${Math.round(onlyIfOlderThanMs)}::int * interval '1 millisecond')`;
+  if (!outcome.reached) {
+    const failed = (await tx.execute(sql`
+      UPDATE release_check_cache
+         SET failed_at      = now(),
+             failed_problem = ${outcome.problem},
+             failed_message = ${outcome.message},
+             fetched_at     = now()
+       WHERE id = 1 AND ${cooldown}
+       RETURNING id
+    `)) as unknown as { id: number }[];
+    return failed.length > 0;
+  }
+  const updatePath = outcome.updatePath ?? null;
   const rows = (await tx.execute(sql`
     UPDATE release_check_cache
-       SET latest_version = ${release.latestVersion},
-           release_url    = ${release.releaseUrl},
-           release_notes  = ${release.releaseNotes},
-           published_at   = ${release.publishedAt}::timestamptz,
-           latest_infra_change = ${release.infraChange}::boolean,
-           latest_owner_action = ${release.ownerAction},
-           latest_plugins = (${release.plugins === null ? null : JSON.stringify(release.plugins)}::text)::jsonb,
+       SET latest_version = ${outcome.latestVersion},
+           release_url    = ${outcome.releaseUrl},
+           release_notes  = ${outcome.releaseNotes},
+           published_at   = ${outcome.publishedAt}::timestamptz,
+           latest_infra_change = ${outcome.infraChange}::boolean,
+           latest_owner_action = ${outcome.ownerAction},
+           latest_plugins = (${outcome.plugins === null ? null : JSON.stringify(outcome.plugins)}::text)::jsonb,
            latest_update_path = (${updatePath === null ? null : JSON.stringify(updatePath)}::text)::jsonb,
-           recent_releases = (${release.recentReleases === null ? null : JSON.stringify(release.recentReleases)}::text)::jsonb,
-           infra_change_from   = ${outcome.reached ? CAELO_VERSION : null},
+           recent_releases = (${JSON.stringify(outcome.recentReleases)}::text)::jsonb,
+           infra_change_from   = ${CAELO_VERSION},
+           listed_at      = now(),
+           failed_at      = NULL,
+           failed_problem = NULL,
+           failed_message = NULL,
            fetched_at     = now()
      WHERE id = 1 AND ${cooldown}
      RETURNING id
