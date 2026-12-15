@@ -127,6 +127,9 @@ export function sandboxKindOf(context: PluginContext): SandboxKind {
       return "worker";
     case "batch":
       return "batch";
+    // #1990 — an external-source call: the document's parts, 60 seconds.
+    case "source":
+      return "source";
     case "render":
       return context.invocation.renderId ? "preview" : "build";
     // #1843 — a Stage's build delivers inline; a full pass is background work.
@@ -241,6 +244,10 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     ...(manifest.contentFeed ? { contentFeed: manifest.contentFeed } : {}),
     ...(manifest.renderOwnRows ? { renderOwnRows: manifest.renderOwnRows } : {}),
     ...(manifest.batchOperations ? { batchOperations: manifest.batchOperations } : {}),
+    // #1990 — reviewed manifest data: the addresses the host fetches for
+    // the plugin and the table each one fills. The reader runs in the
+    // sandbox with the document and no other handle.
+    ...(manifest.externalSources ? { externalSources: manifest.externalSources } : {}),
     // #1729 — data the host consumes for a shipped plugin too: a list-type
     // extension core validates, and the Web Component the plugin's markup
     // mounts.

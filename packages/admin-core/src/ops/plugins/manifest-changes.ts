@@ -85,6 +85,7 @@ const AREAS: Readonly<Record<Exclude<keyof PluginManifest, NotCompared>, string>
   renderOwnRows: "What each page it helps render reads: its own data and the site's",
   batchOperations: "Long-running tasks it runs",
   imports: "Data it can import from another system",
+  externalSources: "Web addresses Caelo fetches for it, and the table each one fills",
   // Epic #1893 — manifest format 2.
   manifestFormat: "Manifest format",
   tables: "Its data tables, and which rows visitors send or see",
@@ -228,7 +229,32 @@ export function renderReadLines(value: unknown): string[] {
  */
 const READABLE: Readonly<Record<string, (value: unknown) => unknown>> = {
   renderOwnRows: renderReadLines,
+  externalSources: externalSourceLines,
 };
+
+/**
+ * #1990 — a plugin's external sources, one line each: the address Caelo
+ * requests, how often, how much it accepts and which table it keeps equal
+ * to the document. A new address reads as a line added and one removed, so
+ * the Owner never approves a changed address as a detail of an old one.
+ */
+export function externalSourceLines(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const lines: string[] = [];
+  for (const raw of value) {
+    if (raw === null || typeof raw !== "object") continue;
+    const s = raw as Record<string, unknown>;
+    const megabytes = typeof s.maxBytes === "number" ? (s.maxBytes / 1_000_000).toFixed(1) : "?";
+    const keeps =
+      s.mode === "append"
+        ? `adds and changes rows of its table "${s.fills}" (never removes one)`
+        : `keeps its table "${s.fills}" equal to it (rows the document drops are removed)`;
+    lines.push(
+      `${s.name}: fetches ${s.url} on the schedule "${s.schedule}" (up to ${megabytes} MB, up to ${s.maxRows} rows) and ${keeps}`,
+    );
+  }
+  return lines;
+}
 
 /** Stable JSON: two values compare equal whatever their key order in jsonb. */
 function canonical(value: unknown): string {

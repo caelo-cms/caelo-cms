@@ -16,7 +16,7 @@ import type { ToolDefinitionWithHandler } from "./dispatch.js";
 export const submitPluginTool: ToolDefinitionWithHandler<SubmitPluginToolInput> = {
   name: "submit_plugin",
   description:
-    "Submit a plugin you wrote for validation + the Owner's approval. USE when the operator needs behaviour no existing tool or module gives (form storing entries, booking list, private notes tool).\n" +
+    "Submit a plugin you wrote for validation + the Owner's approval. USE when the operator needs behaviour no existing tool or module gives (form storing entries, booking list, private notes tool, a list kept up to date from another website).\n" +
     "CORE RULES:\n" +
     "- TWO-STEP: validates and queues only. The Owner approves the exact source at /settings/plugins (/settings/plugins/installations if it requests access) — say it is submitted for approval; never claim it is active.\n" +
     "- `slug` and `version` must equal the manifest's.\n" +
@@ -31,6 +31,8 @@ export const submitPluginTool: ToolDefinitionWithHandler<SubmitPluginToolInput> 
     // #1880 — undeclared, a render point works but makes every Stage of the
     // site build every page: a mistake nothing reports at submission.
     "- A render point (head entries, list sources, content variants, share images, …) declares what it reads in `renderOwnRows.<point>`: its rows by page, group, language or key, whole small tables, and its core reads. The call gets those rows (`args.ownRows`, read them with `renderRowsQuery(ctx.adminQuery, args)`) and may read nothing else. Undeclared, every change of the plugin's data builds every page of the site at the next Stage.\n" +
+    // #1990 — plugin code has no network; without this line the model writes a fetch the validator refuses.
+    "- Data from another website: never fetch in code. Declare `externalSources: [{name, description, url (public https, no key), schedule (cron, runs >= 15 min apart), maxBytes, operation, fills, key, mode: mirror|append, maxRows}]` + `external_data`. Caelo fetches; `operation` reads `await ctx.source.text()` and returns `{rows}` for the table `fills` (adminOnly or publish release, `indexes: [[key]]`, written by nothing else). `mirror` removes rows the document drops.\n" +
     "- Result has validationErrors[]; on failure read each `hint`, fix the source, resubmit in the same turn.",
   schema: submitPluginToolInput,
   inputSchema: {

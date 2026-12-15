@@ -127,4 +127,9 @@ export const PLUGIN_CAPABILITY_INFO: Readonly<Record<PluginCapability, PluginCap
     allows:
       "Describe your pages to search engines in their structured data (an article and its authors, a person, a list of articles). Caelo checks every value and writes it; the plugin cannot add other markup.",
   },
+  external_data: {
+    label: "Data from other websites",
+    allows:
+      "Have Caelo fetch the public web addresses it names, on the schedule it names, and keep one of its own tables equal to each document. Caelo makes the request and checks the rows; the plugin's code reads the document and never reaches the network.",
+  },
 };

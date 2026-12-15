@@ -38,6 +38,7 @@ import type { RenderImportView } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { type ExternalApproval, operatorHasPermission } from "./external-authorization.js";
+import type { SourceFetcher } from "./external-sources/fetch.js";
 import { refuseUnsignedMailLink } from "./mail/link.js";
 import { refuseMailUnsubscribeCall } from "./mail-link-token.js";
 import { runOperationHooks } from "./operation-hooks.js";
@@ -60,6 +61,7 @@ import {
   type SandboxKind,
   type SandboxKindCarrier,
 } from "./sandbox-kind.js";
+import type { FetchedSourceDocument } from "./source-document.js";
 import { isTooManyTodayError } from "./tables/door.js";
 import { consumeExternalToolApproval } from "./tool-approval-binding.js";
 import type { AIProvider } from "./types.js";
@@ -227,6 +229,14 @@ export interface PluginHostInfra {
    *  for any chat-origin private-storage write; admin-core supplies it
    *  (it owns chat locks). A branch write without it fails loudly. */
   readonly lockPluginRow?: PluginRowLocker;
+  /**
+   * #1990 — fetches the document of an external source through the admin's
+   * SSRF guard (admin-core external-sources/fetch.ts). Plugin code never
+   * reaches the network; the host makes the one request a declared source
+   * names. Absent where no source runs (the gateway, tests that fetch
+   * nothing): a run then fails and says so.
+   */
+  readonly fetchSourceDocument?: SourceFetcher;
 }
 
 /** Outbound email transport: Resend or SMTP (`mail/transports/`), used by
@@ -279,6 +289,8 @@ interface MakeContextOpts {
   readonly publicOperation?: PublicOperationDef;
   /** #1729 — see `MakePluginContextOpts.sandboxKind`. */
   readonly sandboxKind?: SandboxKind;
+  /** #1990 — see `MakePluginContextOpts.sourceDocument`. */
+  readonly sourceDocument?: FetchedSourceDocument;
 }
 
 /**
@@ -370,6 +382,12 @@ export interface RunPluginOperationOpts {
    * transaction (query-api cancellation.ts). The call then fails.
    */
   readonly signal?: AbortSignal;
+  /**
+   * #1990 — host-only, for origin `source`: the document the host fetched
+   * for the source the invocation names. The call's context carries it as
+   * `ctx.source` and no storage, core, AI or mail handle.
+   */
+  readonly sourceDocument?: FetchedSourceDocument;
 }
 
 /** Epic #1893 — the origins a data import's apply call can have. */
@@ -426,6 +444,15 @@ export function assertInvocationConsistent(
   ) {
     throw new Error(
       `PluginInvocationInvalid: origin "${invocation.origin}" names a data import; only the apply call of an import (a chat, the Owner's panel, an approved or a system call) names one, by the import's id`,
+    );
+  }
+  // #1990 — a source call names its source, and nothing else names one:
+  // the origin decides that the call's context holds the document alone.
+  if ((invocation.origin === "source") !== (invocation.source !== undefined)) {
+    throw new Error(
+      invocation.origin === "source"
+        ? "PluginInvocationInvalid: an external-source call names its source"
+        : `PluginInvocationInvalid: origin "${invocation.origin}" names an external source; only a source call does`,
     );
   }
   if (invocation.origin === "batch" && (!invocation.batchRunId || invocation.stageRunId)) {
@@ -934,6 +961,17 @@ async function runPluginOperationNow(
   let ctx: PluginContext | PluginContextTier1;
   try {
     assertInvocationConsistent(opts.invocation, opts.visitorContext);
+    // #1990 — a source call runs the operation its source declares, and no
+    // other: the narrow context of origin `source` is that operation's.
+    if (opts.invocation.origin === "source") {
+      const declared = (plugin.definition.externalSources ?? []).find(
+        (s) => s.name === opts.invocation.source,
+      );
+      if (declared?.operation !== opts.operationName)
+        throw new Error(
+          `a source call of "${opts.invocation.source}" runs the operation that source declares, not "${opts.operationName}"`,
+        );
+    }
     ctx = await makeContext({
       plugin,
       infra: cachedInfra,
@@ -941,6 +979,7 @@ async function runPluginOperationNow(
       invocation: opts.invocation,
       ...(publicOperation ? { publicOperation } : {}),
       ...(opts.sandboxKind ? { sandboxKind: opts.sandboxKind } : {}),
+      ...(opts.sourceDocument ? { sourceDocument: opts.sourceDocument } : {}),
     });
   } catch (e) {
     if (isProjectionNotPublished(e)) {

@@ -47,6 +47,25 @@ export function adminPanelLines(manifestJson: unknown): ManifestLine[] {
   }));
 }
 
+/**
+ * #1990 — the documents on other websites the manifest asks Caelo to fetch,
+ * one line per source: the address, how often, how much, and what happens to
+ * the plugin's table. The Owner approves exactly these with `external_data`.
+ */
+export function externalSourceLines(manifestJson: unknown): ManifestLine[] {
+  return entriesOf(manifestJson, "externalSources").map((s) => {
+    const megabytes = typeof s.maxBytes === "number" ? (s.maxBytes / 1_000_000).toFixed(1) : "?";
+    const keeps =
+      s.mode === "append"
+        ? `adds and changes entries of its table "${String(s.fills)}" and never removes one`
+        : `keeps its table "${String(s.fills)}" equal to it, so entries the document drops are removed`;
+    return {
+      key: String(s.name),
+      text: `${String(s.description)} Caelo fetches ${String(s.url)} on the schedule "${String(s.schedule)}" (up to ${megabytes} MB and ${String(s.maxRows)} entries) and ${keeps}.`,
+    };
+  });
+}
+
 /** The live-editor toolbar items the manifest declares and who sees them. */
 export function toolbarItemLines(manifestJson: unknown): ManifestLine[] {
   return entriesOf(manifestJson, "editorToolbar").map((p) => ({
