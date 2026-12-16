@@ -13,13 +13,27 @@
 
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CAELO_VERSION } from "@caelo-cms/shared";
 import type { PageCheck } from "../check.js";
-import { codeDigestOf, factsCodeIdentity, isCode } from "../page-facts-code.js";
+import {
+  cachedSourceDigestOf,
+  codeDigestOf,
+  factsCodeIdentity,
+  isCode,
+  sourceDigestOf,
+} from "../page-facts-code.js";
 import {
   AUDIT_FACTS_EPOCH,
   assertPlainJson,
@@ -119,6 +133,44 @@ describe("the digest of the facts code", () => {
       expect(codeDigestOf([entry]).digest).not.toBe(walked.digest);
       expect(isCode(entry)).toBe(true);
       expect(isCode(pathToFileURL(join(dir, "data.json")).href)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("is taken once per checkout: a later process takes the kept walk while every file it read stats the same", () => {
+    const dir = mkdtempSync(join(realpathSync(tmpdir()), "t1872-code-cache-"));
+    const cache = join(dir, "cache");
+    try {
+      mkdirSync(join(dir, "src"));
+      writeFileSync(
+        join(dir, "src", "entry.ts"),
+        'import { b } from "./b.js";\nexport const a = b;',
+      );
+      writeFileSync(join(dir, "src", "b.ts"), "export const b = 1;");
+      const entry = pathToFileURL(join(dir, "src", "entry.ts")).href;
+      const walked = cachedSourceDigestOf([entry], cache);
+      expect(walked).toBe(sourceDigestOf([entry]));
+      expect(readdirSync(cache)).toHaveLength(1);
+      // The kept walk answers; a file whose source changed walks again.
+      expect(cachedSourceDigestOf([entry], cache)).toBe(walked);
+      writeFileSync(join(dir, "src", "b.ts"), "export const b = 2;");
+      const later = new Date(Date.now() + 5_000);
+      utimesSync(join(dir, "src", "b.ts"), later, later);
+      const changed = cachedSourceDigestOf([entry], cache);
+      expect(changed).not.toBe(walked);
+      expect(changed).toBe(sourceDigestOf([entry]));
+      // A file added beside the walked ones can change what an import
+      // resolves to: its directory's time moves, and the walk is taken again.
+      writeFileSync(join(dir, "src", "b.js"), "export const b = 3;");
+      const added = new Date(Date.now() + 10_000);
+      utimesSync(join(dir, "src"), added, added);
+      expect(cachedSourceDigestOf([entry], cache)).toBe(sourceDigestOf([entry]));
+      // A cache it cannot write costs the walk, never a wrong digest.
+      expect(cachedSourceDigestOf([entry], join(dir, "src", "b.ts", "no-dir"))).toBe(
+        sourceDigestOf([entry]),
+      );
+      expect(cachedSourceDigestOf([entry], null)).toBe(sourceDigestOf([entry]));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
