@@ -6,6 +6,18 @@ on:
   pull_request:
     branches: [main]
 
+# A new commit on a pull request cancels the CI run of its older commit:
+# nothing else did, so every push queued a whole run (16 jobs), and on
+# 2026-12-14 five runs of one branch and four of another sat in the queue
+# with a release run behind them. Grouped by the pull request's number.
+# A push to main is never cancelled nor made to wait: its group is the run
+# itself, so every merge commit gets its own run (a group by ref, as the
+# admin image job below has, would cancel a pending main run when the next
+# merge queues behind it).
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # Opt every JavaScript-based action into Node 24 ahead of GitHub's
   # June-2026 cutover. Action authors haven't yet bumped action.yml
@@ -279,9 +291,13 @@ jobs:
     # coverage meets its floors.
     name: Lint, Typecheck, Migrate, Test, License
     needs: [lint, test]
-    # Always runs: a job skipped because a job it needs failed would report
-    # "skipped", which a required status check accepts as passing.
-    if: always()
+    # Runs when a job it needs failed: a job skipped for that would report
+    # "skipped", which a required status check accepts as passing. Not
+    # `always()`: a run that a newer commit cancelled (the concurrency group
+    # above) would still queue this job for a runner, and the newer run waits
+    # until it ends. Cancelled, it ends "cancelled" without a runner, which a
+    # required check does not accept either.
+    if: ${{ !cancelled() }}
     # Least-privilege GITHUB_TOKEN: read the repo + download / upload artifacts.
     permissions:
       contents: read
@@ -753,11 +769,12 @@ jobs:
   query-index-gate:
     name: Query index gate (unindexed filters)
     needs: query-index-gate-shard
-    # Always runs, so the plans of a failed shard are still judged and
-    # printed; it fails unless every shard passed. The verdict is one run's:
-    # a finding must be allowlisted whichever shard logged it, and an entry
-    # is stale only when no shard's plans matched it.
-    if: always()
+    # Runs when a shard failed, so its plans are still judged and printed;
+    # it fails unless every shard passed. The verdict is one run's: a finding
+    # must be allowlisted whichever shard logged it, and an entry is stale
+    # only when no shard's plans matched it. `!cancelled()`, not `always()`:
+    # see the `check` job.
+    if: ${{ !cancelled() }}
     # Least-privilege GITHUB_TOKEN: read the repo + download / upload artifacts.
     permissions:
       contents: read

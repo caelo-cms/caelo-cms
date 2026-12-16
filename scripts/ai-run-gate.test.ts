@@ -288,6 +288,17 @@ describe("e2e-livedit.yml — plan, budget, CI wait, no cancelled paid runs", ()
     expect(verdict?.run ?? "").toContain('emit blocked "CI is red on this commit');
   });
 
+  it("L5b: a superseded commit whose CI was cancelled skips instead of blocking", () => {
+    // ci.yml cancels the run of a commit a newer push superseded; the
+    // stale commit's plan must not read those cancelled checks as red.
+    const run = planSteps.find((s) => s.id === "verdict")?.run ?? "";
+    const redBranch = run.slice(run.indexOf('if [ -n "$red" ]; then'));
+    const skip = redBranch.indexOf('emit skip "superseded by');
+    const blocked = redBranch.indexOf('emit blocked "CI is red on this commit');
+    expect(skip).toBeGreaterThan(0);
+    expect(skip).toBeLessThan(blocked);
+  });
+
   it("L6: runs the planned specs; records greens only past the bug gate", () => {
     const suite = aiSteps.find((s) => s.id === "suite");
     expect(suite?.env?.CAELO_LIVEDIT_SCENARIOS).toBe(
