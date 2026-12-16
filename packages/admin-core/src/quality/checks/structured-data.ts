@@ -32,7 +32,7 @@ import {
   type StagedPage,
 } from "./check.js";
 import type { Finding } from "./findings.js";
-import { extractPageFacts } from "./page-facts.js";
+import { extractJsonLd } from "./page-facts.js";
 import { pageParseOf } from "./page-parse.js";
 
 export const STRUCTURED_DATA_CHECK_ID = "structured-data";
@@ -43,11 +43,9 @@ export function jsonLdBlocksOf(page: StagedPage): {
   /** The modules that carry a block of their own. */
   readonly moduleIds: readonly string[];
 } {
-  const facts = pageParseOf(page)?.pageFacts() ?? extractPageFacts(page, new Set(), "no-sitemap");
-  const moduleIds = [
-    ...new Set(facts.jsonLd.flatMap((b) => (b.moduleId === null ? [] : [b.moduleId]))),
-  ];
-  return { blocks: facts.jsonLd, moduleIds };
+  const blocks = pageParseOf(page)?.jsonLd() ?? extractJsonLd(page);
+  const moduleIds = [...new Set(blocks.flatMap((b) => (b.moduleId === null ? [] : [b.moduleId])))];
+  return { blocks, moduleIds };
 }
 
 /** Where a page's extra or broken JSON-LD sits, for the fix. */
