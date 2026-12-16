@@ -14,7 +14,8 @@
  *                      content, read again by later runs)
  *   packs/<run>/…      what the admin keeps beyond a run, for itself: what
  *   entries/<run>.jsonl  a consumer keeps of a chunk, every built page's
- *   faces/<run>.json   entries for the site files, the faces
+ *   faces/<run>…       entries for the site files, the faces (one
+ *                      object, or one per segment of page ids)
  *
  * No URL is signed. A keyless account signs through one IAM call per URL,
  * about 1,000 of them before the job of a 50,000-page Stage could start

@@ -67,6 +67,8 @@ const JOB = renderJobResource("acme", "europe-west1", "production");
 const KEY_ARGUMENTS: readonly (readonly unknown[])[] = [
   [],
   [3],
+  // A faces segment (store.ts `segmentOf`).
+  ["3f"],
   ["site", "a".repeat(64)],
   [3, "core:references"],
 ];

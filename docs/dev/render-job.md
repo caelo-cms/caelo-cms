@@ -34,7 +34,7 @@ The tasks read and write the bucket **as the job's own service account**. The ma
 | `runs/<run>/in/…` (manifest, bundle, chunk inputs) | the admin | the tasks | until the run ends |
 | `runs/<run>/out/…` (packs, pack indexes, results, summaries) | the tasks | the admin | until the run ends |
 | `content/<run>/<chunk>.json` (the pages' content, read again by later runs) | the admin | the tasks, of that run and of later ones | while a page row names it |
-| `packs/<run>/…` (what a consumer keeps of a chunk), `entries/<run>.jsonl` (every built page's entries for the site files), `faces/<run>.json` | the admin | the admin | while the record names it |
+| `packs/<run>/…` (what a consumer keeps of a chunk), `entries/<run>.jsonl` (every built page's entries for the site files), `faces/<run>.json` and `faces/<run>/<segment>.json` (what page sets read, per segment of page ids) | the admin | the admin | while the record names it |
 
 The admin deletes `runs/<run>/` when the run ends, and a kept object when nothing names it any more. The bucket deletes whatever is left under `runs/` after a day (a run whose admin died); it never deletes by age outside `runs/`.
 
