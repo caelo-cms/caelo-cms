@@ -33,8 +33,8 @@
  * database.
  */
 
-import { realpathSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CAELO_VERSION, humaniseLinkRefs, type LinkHumaniseLookup } from "@caelo-cms/shared";
 import type {
@@ -45,7 +45,7 @@ import type {
 } from "@caelo-cms/static-generator/shard";
 import { FACTS_ORIGIN, type StagedPage } from "../checks/check.js";
 import { CORE_FACT_CHECK_IDS, CORE_FACTS_SHARED, coreFactSteps } from "../checks/core-facts.js";
-import { sourceDigestOf } from "../checks/page-facts-code.js";
+import { cachedSourceDigestOf } from "../checks/page-facts-code.js";
 import { splitFacts } from "../checks/page-facts-parts.js";
 import { AUDIT_FACTS_EPOCH, type StepFailure, takeFacts } from "../checks/page-facts-pipeline.js";
 import { STRUCTURE_CHECK_ID, type StructurePageFacts } from "../checks/structure.js";
@@ -96,15 +96,30 @@ export function stageFactsSourceUrl(from: string = import.meta.url): string {
 }
 
 /**
+ * Where the walk of the facts code is kept for the next process of the
+ * same checkout (`cachedSourceDigestOf`): the `node_modules` of the
+ * checkout the source lies in, which every process running that source
+ * shares (the coordinator and its shards, a container that mounts the
+ * checkout). Null when there is none.
+ */
+export function factsCodeCacheDir(sourceUrl: string): string | null {
+  for (let dir = dirname(fileURLToPath(sourceUrl)); dir !== dirname(dir); dir = dirname(dir)) {
+    const modules = join(dir, "node_modules");
+    if (existsSync(modules)) return join(modules, ".cache", "caelo");
+  }
+  return null;
+}
+
+/**
  * The consumer's version as a process computes it that loaded this code
  * from `from` (see {@link stageFactsVersion}). Exported for the image
  * smoke, which holds the bundle's to the source's.
  */
 export function stageFactsVersionFrom(from: string): string {
   const stamp = `${AUDIT_FACTS_EPOCH}/${CAELO_VERSION}`;
-  return CAELO_VERSION === UNRELEASED
-    ? `${stamp}/${sourceDigestOf([stageFactsSourceUrl(from)]).slice(0, 24)}`
-    : stamp;
+  if (CAELO_VERSION !== UNRELEASED) return stamp;
+  const source = stageFactsSourceUrl(from);
+  return `${stamp}/${cachedSourceDigestOf([source], factsCodeCacheDir(source)).slice(0, 24)}`;
 }
 
 let version: string | null = null;
@@ -120,7 +135,8 @@ let version: string | null = null;
  * the facts code as its source lies on disk (page-facts-code.ts): a
  * changed facts step then renders every page again, as it takes every
  * page's facts again for an audit that reads pages (#1885). Both sides
- * take that digest from the same source files.
+ * take that digest from the same source files; the walk is kept per
+ * checkout, so only the first process of a checkout pays it.
  */
 export function stageFactsVersion(): string {
   version ??= stageFactsVersionFrom(import.meta.url);

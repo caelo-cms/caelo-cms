@@ -23,14 +23,14 @@ const REPO_ROOT = resolve(import.meta.dir, "..");
 const read = (path: string): string => readFileSync(resolve(REPO_ROOT, path), "utf8");
 
 /**
- * Every `postgres:<major>…` image a text names, as [image, major]. Not a
- * host of that name in a database URL (`…@postgres:5432/cms_public`).
+ * Every `postgres:<major>…` image a text names, as [image, major], with the
+ * registry path it is pulled through (`mirror.gcr.io/library/postgres:17`).
+ * Not a host of that name in a database URL (`…@postgres:5432/cms_public`).
  */
 function postgresImages(text: string): [string, number][] {
-  return [...text.matchAll(/(?<![@/\w])postgres:(\d{1,2})(?!\d)[\w.-]*/g)].map((m) => [
-    m[0],
-    Number(m[1]),
-  ]);
+  return [...text.matchAll(/(?<![@/\w.-])(?:[\w.-]+\/)*postgres:(\d{1,2})(?!\d)[\w.-]*/g)].map(
+    (m) => [m[0], Number(m[1])],
+  );
 }
 
 /** The Postgres major each adapter deploys, read from where it sets it. */
@@ -78,6 +78,9 @@ describe("#1772 — every Postgres the budget's constants meet is one they were 
     expect(postgresImages("image: postgres:16\n  postgres:17-alpine \\\n")).toEqual([
       ["postgres:16", 16],
       ["postgres:17-alpine", 17],
+    ]);
+    expect(postgresImages("image: mirror.gcr.io/library/postgres:16\n")).toEqual([
+      ["mirror.gcr.io/library/postgres:16", 16],
     ]);
     expect(postgresImages("postgres://user@host:5432/db")).toEqual([]);
     // The service container's host name in a URL is no image.

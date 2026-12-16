@@ -83,7 +83,7 @@ jobs:
           docker run -d --name scale-gate-pg --network host --memory=614m \
             -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_DB \
             -v "$PWD/pg-log:/pg-log" \
-            postgres:17-alpine \
+            mirror.gcr.io/library/postgres:17-alpine \
             -c logging_collector=on -c log_directory=/pg-log -c log_filename=postgres.log \
             -c log_file_mode=0644 -c log_rotation_age=0 -c log_rotation_size=0 \
             -c shared_preload_libraries=pg_stat_statements,auto_explain \
@@ -150,7 +150,7 @@ jobs:
             -e CAELO_RELEASE_CHECK=off -e CAELO_UPDATE_SCHEDULER=off -e CAELO_SCHEDULER_CLOCK=off \
             -e CAELO_SEARCH_NOTIFY=off \
             -e CAELO_SITE_URL=https://scale-gate.example \
-            oven/bun:1.4.5 bun run build/index.js
+            mirror.gcr.io/oven/bun:1.4.5 bun run build/index.js
           docker logs -f scale-gate-admin > admin.log 2>&1 &
           for i in $(seq 1 120); do
             curl -sf -o /dev/null "$ORIGIN/login" && break
