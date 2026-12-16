@@ -538,7 +538,8 @@ name the bucket's own scheme (`gs://`), read and written by the render job's
 own identity with no signature per object, and a launcher that starts one
 execution of its render job with `N` tasks and the manifest URL as its only
 override; it books the execution in the job capacity ledger (class
-`immediate`). A shard's writes there are create-only.
+`immediate`). A shard's writes there are create-only. The job, its bucket
+and why its tasks sign no URL: [render-job.md](./render-job.md).
 
 ### Link targets (`packages/shared`)
 

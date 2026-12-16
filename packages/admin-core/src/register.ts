@@ -390,11 +390,13 @@ import {
 import {
   admitJobCapacityOp,
   bookJobCapacityOp,
+  bookRenderOp,
   cancelJobCapacityOp,
   leaveJobCapacityOp,
   listJobCapacityOp,
   recordJobCapacityExecutionOp,
   releaseJobCapacityOp,
+  renewJobCapacityOp,
   reserveLighthouseOp,
   setJobCapacityBudgetOp,
   sweepJobCapacityOp,
@@ -1670,6 +1672,8 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(bookJobCapacityOp);
   registry.register(admitJobCapacityOp);
   registry.register(reserveLighthouseOp);
+  registry.register(bookRenderOp);
+  registry.register(renewJobCapacityOp);
   registry.register(recordJobCapacityExecutionOp);
   registry.register(releaseJobCapacityOp);
   registry.register(leaveJobCapacityOp);

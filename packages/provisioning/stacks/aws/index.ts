@@ -486,6 +486,17 @@ new aws.cloudwatch.LogDelivery(
 // refuses every server-side render with that gap
 // (capture/capture-backend.ts) instead of running a browser in its own task.
 //
+// FIXME(issue #749): no render task definition and no pipeline bucket yet
+// (epic #1872). On GCP a Stage that renders enough pages runs them in 3 to 5
+// tasks of a Cloud Run job, which exchange the run's objects with the admin
+// through a private bucket (src/render-job-setup.ts); the AWS equivalent is
+// a Fargate task per shard and an S3 prefix behind admin-core
+// stage/pipeline `ShardLauncher` and `PipelineStore` (presigned URLs cost no
+// call there, so the shard's own `https` transport serves). Until it exists
+// the admin renders every Stage itself, in its own child process
+// (stage/pipeline/install-backend.ts says so): correct, and slow on a large
+// site.
+//
 // FIXME(issue #749): no scheduler tick yet (#1140). On GCP one Cloud
 // Scheduler job calls the admin's /api/internal/scheduler/tick every
 // `schedulerIntervalMinutes` (src/scheduler-setup.ts), and the admin runs

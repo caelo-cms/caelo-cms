@@ -30,7 +30,7 @@ import type { PackIndex } from "@caelo-cms/static-generator";
 import { inProcessLauncher, type ShardLauncher } from "../stage/pipeline/launcher.js";
 import { readCommittedRun } from "../stage/pipeline/record.js";
 import { SHARD_OBJECT_LIMITS } from "../stage/pipeline/shard-output.js";
-import { setPipelineBackend } from "../stage/pipeline/stage-build.js";
+import { setInstallPipelineBackendForTests } from "../stage/pipeline/stage-build.js";
 import { DirectoryStore, pipelineKeys } from "../stage/pipeline/store.js";
 import { ORACLE_SYS, OracleSite } from "./fixtures/incremental-oracle.js";
 
@@ -166,18 +166,21 @@ beforeAll(async () => {
     envBefore[name] = process.env[name];
     process.env[name] = value;
   }
-  setPipelineBackend(() => ({
-    store: new DirectoryStore(storeRoot()),
-    launcher: tamperingLauncher,
-  }));
   site = await OracleSite.open(PFX);
+  // The install's backend: the store the shards write to (in the site's
+  // root, so after it opened) and a launcher that changes their output
+  // before the coordinator reads it.
+  setInstallPipelineBackendForTests({
+    kind: "job",
+    backend: { store: new DirectoryStore(storeRoot()), launcher: tamperingLauncher },
+  });
   await site.seed();
   // A clean first Stage: the record the attacked Stages would build on.
   await site.stage();
 }, 240_000);
 
 afterAll(async () => {
-  setPipelineBackend(null);
+  setInstallPipelineBackendForTests(null);
   for (const [name, value] of Object.entries(envBefore)) {
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;

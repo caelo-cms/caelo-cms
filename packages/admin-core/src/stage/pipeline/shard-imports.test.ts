@@ -57,9 +57,15 @@ function loadedFrom(entry: string): Map<string, string[]> {
   return out;
 }
 
+/**
+ * A shard's entry points: the one the admin starts beside itself, and the
+ * one a cloud render task runs (the same shard behind the `gs` transport).
+ */
+const ENTRIES = ["shard-cli.ts", "gcp/render-task.ts"] as const;
+
 describe("what a shard loads", () => {
-  it("has no database driver but the Query API adapter's", () => {
-    const loaded = loadedFrom(resolve(import.meta.dirname, "shard-cli.ts"));
+  it.each(ENTRIES)("%s has no database driver but the Query API adapter's", (entry) => {
+    const loaded = loadedFrom(resolve(import.meta.dirname, entry));
     // The walk followed the generator's shard and its render code.
     expect(
       [...loaded.keys()].some((f) => f.endsWith("apps/static-generator/src/pipeline/shard.ts")),

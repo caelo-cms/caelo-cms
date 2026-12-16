@@ -14,6 +14,9 @@
  *     a helper over its work's grant hears `stop` and gives its task back;
  *   - a work's bookings and pieces end with it, a new attempt drops the old
  *     one's helpers, and the sweep gives back what stopped without a word;
+ *   - a Stage's render tasks book all at once, count against the budget,
+ *     keep their vCPU while their launcher renews it and give it back with
+ *     their lease when it died;
  *   - people and the AI read the ledger, only the system writes it.
  */
 
@@ -21,6 +24,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test"
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import { bookRender } from "../job-capacity/ledger.js";
 import { auditReserveVcpu, SERVICE_RESERVE_VCPU } from "../job-capacity/plan.js";
 import type { CapacityBooking } from "../ops/job_capacity.js";
 import { registerAdminOps } from "../register.js";
@@ -548,6 +552,140 @@ describe("job_pieces", () => {
     for (let i = 0; i < 2; i++)
       await op("job_capacity.leave", { bookingId: helperId, worker: `${helperId}:2` });
     expect((await bookings()).find((b) => b.subjectId === s)?.tasks).toBe(4);
+  });
+});
+
+describe("a Stage's render tasks (epic #1872)", () => {
+  it("books every task of a run at once, even on a full budget, and shows the run on the Owner's card", async () => {
+    await budget(20);
+    // A search index already holds what it could get.
+    const work = crypto.randomUUID();
+    await runningAttempt("collection_index", work);
+    expect((await index(work)).state).toBe("running");
+    const run = crypto.randomUUID();
+    const { bookingId } = await op<{ bookingId: string }>("job_capacity.book_render", {
+      runId: run,
+      tasks: 5,
+      leaseSeconds: 180,
+    });
+    await op("job_capacity.record_execution", {
+      bookingId,
+      execution: "projects/acme/locations/europe-west1/jobs/caelo-production-render/executions/x1",
+    });
+    const line = (await bookings()).find((b) => b.kind === "stage_render");
+    expect(line).toMatchObject({
+      kind: "stage_render",
+      subjectId: run,
+      role: "render",
+      cls: "immediate",
+      state: "running",
+      vcpu: 5,
+      tasks: 5,
+      wantedTasks: null,
+      reason: null,
+    });
+  });
+
+  it("counts against the budget: a job that may wait sees the render's vCPU in use", async () => {
+    await budget(12);
+    // 6 vCPU for the jobs; five render tasks leave one.
+    await op("job_capacity.book_render", {
+      runId: crypto.randomUUID(),
+      tasks: 5,
+      leaseSeconds: 180,
+    });
+    const waiting = await index(crypto.randomUUID());
+    expect(waiting.state).toBe("waiting");
+    expect(waiting.reason).toContain("a Stage's render 5");
+  });
+
+  it("keeps its vCPU while the launcher renews it, and gives it back on release", async () => {
+    await budget(20);
+    const run = crypto.randomUUID();
+    const booking = await bookRender({ adapter, registry }, run, 4, 60);
+    await booking.recordExecution("executions/x2");
+    await asSystem(async (tx) => {
+      await tx`UPDATE job_capacity_bookings SET lease_until = now() + interval '5 seconds' WHERE role = 'render'`;
+    });
+    await booking.renew();
+    const [row] = await asSystem(
+      (tx) =>
+        tx`SELECT tasks, execution, lease_until > now() + interval '30 seconds' AS renewed
+             FROM job_capacity_bookings WHERE role = 'render'` as unknown as Promise<
+          { tasks: number; execution: string; renewed: boolean }[]
+        >,
+    );
+    expect(row).toEqual({ tasks: 4, execution: "executions/x2", renewed: true });
+    expect(await op("job_capacity.sweep", { limit: 100 })).toEqual({ released: 0 });
+    await booking.release();
+    expect(await bookings()).toEqual([]);
+  });
+
+  it("gives the vCPU back by itself when its admin died, and a late renew books it again", async () => {
+    await budget(20);
+    const run = crypto.randomUUID();
+    const booking = await bookRender({ adapter, registry }, run, 3, 60);
+    await booking.recordExecution("executions/x3");
+    await asSystem(async (tx) => {
+      await tx`UPDATE job_capacity_bookings SET lease_until = now() - interval '1 second' WHERE role = 'render'`;
+    });
+    expect(await op("job_capacity.sweep", { limit: 100 })).toEqual({ released: 1 });
+    expect(await bookings()).toEqual([]);
+    // The launcher was only slow, not dead: its tasks still run.
+    await booking.renew();
+    const again = await bookings();
+    expect(again).toHaveLength(1);
+    expect(again[0]).toMatchObject({ kind: "stage_render", subjectId: run, tasks: 3, vcpu: 3 });
+    const [row] = await asSystem(
+      (tx) =>
+        tx`SELECT execution FROM job_capacity_bookings WHERE role = 'render'` as unknown as Promise<
+          { execution: string }[]
+        >,
+    );
+    expect(row?.execution).toBe("executions/x3");
+    await booking.release();
+    expect(await bookings()).toEqual([]);
+  });
+
+  it("only its own run renews or releases a booking, and a lead has no lease to renew", async () => {
+    await budget(20);
+    const run = crypto.randomUUID();
+    const { bookingId } = await op<{ bookingId: string }>("job_capacity.book_render", {
+      runId: run,
+      tasks: 3,
+      leaseSeconds: 60,
+    });
+    const other = crypto.randomUUID();
+    expect(
+      await op("job_capacity.renew", {
+        bookingId,
+        kind: "stage_render",
+        subjectId: other,
+        leaseSeconds: 60,
+      }),
+    ).toEqual({ renewed: false });
+    expect(
+      await op("job_capacity.release", { bookingId, kind: "stage_render", subjectId: other }),
+    ).toEqual({ released: false });
+    const lead = await book(crypto.randomUUID(), {
+      kind: "build",
+      cls: "immediate",
+      vcpuPerTask: 1,
+    });
+    expect(
+      await op("job_capacity.renew", {
+        bookingId: lead.bookingId,
+        kind: "build",
+        subjectId: run,
+        leaseSeconds: 60,
+      }),
+    ).toEqual({ renewed: false });
+    const r = await execute(registry, adapter, HUMAN, "job_capacity.book_render", {
+      runId: run,
+      tasks: 3,
+      leaseSeconds: 60,
+    });
+    expect(r.ok).toBe(false);
   });
 });
 

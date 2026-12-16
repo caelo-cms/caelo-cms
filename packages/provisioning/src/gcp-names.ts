@@ -152,7 +152,8 @@ export function staticPublisherServiceAccountId(env: string): string {
 /**
  * A bucket of the install: the stacks' (media, static, staging) and the
  * CLI's (audit results, capture; epic #1644: the two collection stores,
- * `coll-staging` and `coll-live`, collections-setup.ts). Kept short: a
+ * `coll-staging` and `coll-live`, collections-setup.ts; epic #1872: the
+ * Stage pipeline's `pipeline`, render-job-setup.ts). Kept short: a
  * bucket name has at most 63 characters, and a project id can take 30 of
  * them (`<project>-caelo-production-coll-staging` is 60 then).
  */
@@ -163,7 +164,8 @@ export type GcpBucketKind =
   | "audit-results"
   | "capture"
   | "coll-staging"
-  | "coll-live";
+  | "coll-live"
+  | "pipeline";
 
 /** Globally unique GCS bucket name the stacks give each bucket. */
 export function gcpBucketName(projectId: string, env: string, bucket: GcpBucketKind): string {
@@ -303,6 +305,52 @@ export function captureServiceAccountId(env: string): string {
 /** Email of the capture job's service account. */
 export function captureServiceAccountEmail(projectId: string, env: string): string {
   return `${captureServiceAccountId(env)}@${projectId}.iam.gserviceaccount.com`;
+}
+
+/**
+ * Epic #1872 — Cloud Run job whose tasks render a Stage's pages (the
+ * pipeline's shards), one execution per Stage that renders enough pages
+ * (render-job-setup.ts).
+ */
+export function renderJobName(env: string): string {
+  return `${gcpNamePrefix(env)}-render`;
+}
+
+/** Full resource name of the render job, as the admin's env carries it. */
+export function renderJobResource(projectId: string, region: string, env: string): string {
+  return `projects/${projectId}/locations/${region}/jobs/${renderJobName(env)}`;
+}
+
+/**
+ * Account id of the render job's own service account: reads the pipeline
+ * bucket, creates a run's outputs in it and writes logs, nothing else
+ * (render-job-setup.ts).
+ */
+export function renderServiceAccountId(env: string): string {
+  return `${gcpNamePrefix(env)}-render`;
+}
+
+/** Email of the render job's service account. */
+export function renderServiceAccountEmail(projectId: string, env: string): string {
+  return `${renderServiceAccountId(env)}@${projectId}.iam.gserviceaccount.com`;
+}
+
+/**
+ * The network tag the render job's tasks carry in the install's VPC; the
+ * firewall rule {@link renderEgressFirewallName} targets it
+ * (render-job-egress.ts).
+ */
+export function renderNetworkTag(env: string): string {
+  return `${gcpNamePrefix(env)}-render`;
+}
+
+/**
+ * The VPC firewall rule that denies the render job's tasks every private
+ * address (Cloud SQL's, the services'), so they reach Google's APIs only
+ * (render-job-egress.ts).
+ */
+export function renderEgressFirewallName(env: string): string {
+  return `${gcpNamePrefix(env)}-render-deny-private`;
 }
 
 /**

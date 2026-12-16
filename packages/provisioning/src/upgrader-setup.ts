@@ -37,8 +37,8 @@
  *     services the app-roll rolls (admin, gateway, staging gateway #1596,
  *     MCP-Auth-Proxy #1328: a revision runs as them), on itself (its own job)
  *     and on the accounts of the jobs the app-roll moves onto the new image
- *     (quality audit, capture, audit runner, crawler, build carrier) — not
- *     on the project (`upgraderAccountGrants`).
+ *     (quality audit, capture, render, audit runner, crawler, build
+ *     carrier) — not on the project (`upgraderAccountGrants`).
  *   - the custom role `caeloUpgraderSqlBackup`: create/read Cloud SQL
  *     backups and read the instance — no restore, no instance changes.
  *   - `roles/cloudsql.instanceUser` + a Cloud SQL IAM database user that
@@ -85,6 +85,7 @@ import {
   gatewayServiceAccountEmail,
   mcpAuthProxyServiceAccountEmail,
   mcpIapServiceAccountEmail,
+  renderServiceAccountEmail,
   runServiceAccountEmail,
   stagingGatewayServiceAccountEmail,
   upgraderJobName,
@@ -294,6 +295,11 @@ export function upgraderAccountGrants(projectId: string, env: string): UpgraderA
       account: captureServiceAccountEmail(projectId, env),
       role: "roles/iam.serviceAccountUser",
       why: "the app-roll moves the capture job, which runs as it, onto the new image",
+    },
+    {
+      account: renderServiceAccountEmail(projectId, env),
+      role: "roles/iam.serviceAccountUser",
+      why: "the app-roll moves the render job, which runs as it, onto the new image (epic #1872)",
     },
     // #1359, #1360, #1574, epic #1644 — every reporting job (reporting-job-catalog.ts).
     ...REPORTING_JOB_CATALOG.map((e) => ({
