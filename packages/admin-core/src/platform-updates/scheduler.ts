@@ -88,11 +88,15 @@ async function readCandidates(
   status: PlatformUpdateStatus,
   opts: Pick<AutoUpdateSchedulerOpts, "readManifest" | "provider">,
 ): Promise<TickCandidate[]> {
+  // #2021 — nothing is weighed from a list a failed check left behind
+  // (`platform_updates.scheduler_tick` reads the same and says why).
+  const listKnown = status.checkFailure === null;
   const latest =
-    status.latestVersion === null
+    status.latestVersion === null || !listKnown
       ? null
       : { version: status.latestVersion, publishedAt: status.publishedAt };
-  const versions = autoUpdateCandidates(latest, status.recentReleases, status.installedVersion);
+  const recentReleases = listKnown ? status.recentReleases : null;
+  const versions = autoUpdateCandidates(latest, recentReleases, status.installedVersion);
   return Promise.all(
     versions.map(async ({ version }): Promise<TickCandidate> => {
       const facts = await readReleaseFacts(
@@ -103,7 +107,7 @@ async function readCandidates(
           // #1993 — a release with no way from here (no stepping stone the
           // update job could install) is never queued, nor one whose way
           // cannot be told because no release list is stored (null).
-          releases: status.recentReleases?.map((r) => r.version) ?? null,
+          releases: recentReleases?.map((r) => r.version) ?? null,
         },
         opts.readManifest,
       );

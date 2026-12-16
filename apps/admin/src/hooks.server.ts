@@ -35,6 +35,7 @@ import {
   createAdminMailSender,
   createGatewayRefresher,
   createPublicProjectionPublisher,
+  createSourceFetcher,
   drainAfterMainLineWrites,
   generateKekHex,
   getActiveProvider,
@@ -210,6 +211,8 @@ async function bootPluginHost(): Promise<void> {
       imageProvider: makePluginImageProvider({ adapter, registry }),
       // #530 — originals of site media for plugins granted site_media_read.
       siteMediaBytes: (storageKey: string) => getMediaStorage().get(storageKey),
+      // #1990 — the request a plugin's external source makes, on the SSRF guard.
+      fetchSourceDocument: createSourceFetcher(),
       // #1432 — the key unsubscribe links are signed with, from cms_admin.
       mailLinks: async () => {
         const r = await execute(

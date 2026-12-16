@@ -95,7 +95,8 @@ const FIXTURE_SCRIPT = `
       await tx\`DELETE FROM platform_update_requests\`;
       await tx\`UPDATE release_check_cache SET latest_version = \${process.env.E2E_LATEST || "99.0.0"},
                  latest_infra_change = NULL, infra_change_from = NULL, latest_owner_action = NULL,
-                 latest_update_path = NULL, fetched_at = now() WHERE id = 1\`;
+                 latest_update_path = NULL, listed_at = now(), failed_at = NULL,
+                 failed_problem = NULL, failed_message = NULL, fetched_at = now() WHERE id = 1\`;
       await tx\`UPDATE platform_update_scheduler SET last_action = NULL, last_version = NULL,
                  last_wait_until = NULL, last_reason = NULL, skipped_version = NULL,
                  skipped_by = NULL, skipped_at = NULL\`;
@@ -300,11 +301,19 @@ const FIXTURE_SCRIPT = `
       await tx\`DELETE FROM plugin_release_preapprovals WHERE release_version = \${process.env.E2E_LATEST}\`;
     } else if (op === "checked-ago") {
       // What the hourly release check leaves behind, E2E_MINUTES ago; no
-      // E2E_LATEST = that check failed (it reached no release).
+      // E2E_LATEST = no check has found a release. E2E_FAILED = that check
+      // failed with this sentence (#2021): the release stays as the check
+      // E2E_LISTED_MINUTES ago found it.
+      const failed = process.env.E2E_FAILED || null;
       await tx\`
         UPDATE release_check_cache
            SET latest_version = \${process.env.E2E_LATEST || null},
-               fetched_at = now() - make_interval(mins => \${Number(process.env.E2E_MINUTES)})
+               fetched_at = now() - make_interval(mins => \${Number(process.env.E2E_MINUTES)}),
+               failed_at = CASE WHEN \${failed}::text IS NULL THEN NULL
+                                ELSE now() - make_interval(mins => \${Number(process.env.E2E_MINUTES)}) END,
+               failed_problem = CASE WHEN \${failed}::text IS NULL THEN NULL ELSE 'rate_limited' END,
+               failed_message = \${failed},
+               listed_at = now() - make_interval(mins => \${Number(process.env.E2E_LISTED_MINUTES || process.env.E2E_MINUTES)})
          WHERE id = 1\`;
     } else if (op === "wipe") {
       await tx\`DELETE FROM platform_update_notifications\`;
@@ -319,6 +328,7 @@ const FIXTURE_SCRIPT = `
            SET latest_version = NULL, release_url = NULL, release_notes = NULL,
                published_at = NULL, latest_infra_change = NULL, infra_change_from = NULL,
                latest_owner_action = NULL, latest_plugins = NULL, latest_update_path = NULL,
+               listed_at = NULL, failed_at = NULL, failed_problem = NULL, failed_message = NULL,
                fetched_at = '1970-01-01T00:00:00Z'
          WHERE id = 1\`;
       await tx\`UPDATE platform_update_scheduler SET skipped_version = NULL, skipped_by = NULL,
@@ -1313,6 +1323,31 @@ test("unknown: a two-day-old check no longer claims 'Up to date'", async ({ page
   runBunInline(FIXTURE_SCRIPT, { E2E_OP: "reset-install", E2E_EMAIL: REVIEWER_EMAIL });
 });
 
+test("#2021: a failed check keeps the update on offer and says so", async ({ page }) => {
+  // An hour ago a check found the release; 5 minutes ago GitHub refused one.
+  const limited =
+    "GitHub is limiting how often this server may ask until 17:40 UTC. Caelo checks again by itself every hour.";
+  runBunInline(FIXTURE_SCRIPT, {
+    E2E_OP: "checked-ago",
+    E2E_EMAIL: REVIEWER_EMAIL,
+    E2E_MINUTES: "5",
+    E2E_LISTED_MINUTES: "65",
+    E2E_LATEST: LATEST,
+    E2E_FAILED: limited,
+  });
+  await login(page, "dev-owner@example.com", OWNER_PASSWORD);
+  await page.goto("/settings/updates");
+  // The release is still on offer, not "Last check failed" with nothing to install.
+  await expect(card(page)).not.toHaveAttribute("data-state", "unknown");
+  await expect(page.getByTestId("update-state-badge")).not.toHaveText("Last check failed");
+  await expect(card(page).getByTestId("target-version")).toHaveText(`v${LATEST}`);
+  const note = page.getByTestId("update-check-note");
+  await expect(note).toContainText("Caelo's last check for new releases failed 5 min ago");
+  await expect(note).toContainText(limited);
+  await expect(note).toContainText("This is what the check 1 h ago found");
+  runBunInline(FIXTURE_SCRIPT, { E2E_OP: "reset-install", E2E_EMAIL: REVIEWER_EMAIL });
+});
+
 test("unknown: a failed check is never 'Up to date'; Check now refreshes it", async ({ page }) => {
   // A failed hourly check 5 minutes ago: never "Up to date".
   runBunInline(FIXTURE_SCRIPT, {
@@ -1328,7 +1363,9 @@ test("unknown: a failed check is never 'Up to date'; Check now refreshes it", as
   await expect(page.getByTestId("update-state-badge")).toHaveText("Last check failed");
   await expect(page.getByText("Up to date", { exact: true })).toHaveCount(0);
   await expect(page.getByTestId("release-checked-at")).toHaveText("checked 5 min ago");
-  await expect(page.getByTestId("update-state-sentence")).toContainText("couldn't reach GitHub");
+  await expect(page.getByTestId("update-state-sentence")).toContainText(
+    "couldn't check for new releases",
+  );
   // Check now is this state's one primary action (a button, not the small link).
   await expect(page.getByTestId("check-releases-now")).toHaveCount(1);
 

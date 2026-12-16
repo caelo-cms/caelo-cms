@@ -245,6 +245,19 @@ describe("get_plugin", () => {
           lastErrorAt: null,
         },
       ],
+      // #1990 — an external source whose fetch fails.
+      externalSources: [
+        {
+          name: "updates",
+          paused: false,
+          lastRunAt: "2026-12-02T10:17:00.000Z",
+          lastSuccessAt: "2026-12-02T09:17:00.000Z",
+          lastError: "https://example.org/updates.json answered HTTP 503",
+          lastErrorAt: "2026-12-02T10:17:00.000Z",
+          failures: 2,
+          heldSince: null,
+        },
+      ],
       callCost: {
         since: "2026-11-03T09:00:00.000Z",
         calls: 12,
@@ -278,6 +291,10 @@ describe("get_plugin", () => {
       "table subscribers (live): last collected to empty 2026-12-02T09:00:00.000Z, 0 rows outside",
     );
     expect(r.content).toContain("its daily cap was reached at 2026-12-02T10:15:00.000Z");
+    // #1990 — a failing external source, the other website's text marked as site data.
+    expect(r.content).toContain(
+      "source problem: source updates: failing since 2026-12-02T10:17:00.000Z (2 run(s), last success 2026-12-02T09:17:00.000Z): <site-data>",
+    );
     expect(r.content).toContain("problem: [activate, plugin] 2x");
     expect(r.content).toContain("SMTP host refused");
     // #1728 — a worker off the schedule, as current state (not the error history).
@@ -316,6 +333,7 @@ describe("get_plugin", () => {
             unscheduledWorkers: [],
             callCost: { since: null, calls: 0, totalMs: 0, ops: [] },
             collectTables: [],
+            externalSources: [],
           },
         },
       }),

@@ -19,13 +19,44 @@
  */
 
 import { json, type RequestHandler } from "@sveltejs/kit";
+import { z } from "zod";
 import { authorizeSchedulerTick, runAdminSchedulerTick } from "#lib/server/scheduler.js";
+
+/**
+ * The tick's body. #1998 — a caller that waits for each tick before the
+ * next (the self-hosted clock) says when the next comes, and the tick ends
+ * before it; Cloud Scheduler's workflow sends `{}`.
+ */
+const tickBody = z
+  .object({
+    nextTickInSeconds: z
+      .number()
+      .int()
+      .min(60)
+      .max(15 * 60)
+      .optional(),
+  })
+  .strict();
 
 export const POST: RequestHandler = async ({ request }) => {
   const auth = await authorizeSchedulerTick(request);
   if (!auth.ok) return auth.refusal;
   const { via } = auth;
-  const report = await runAdminSchedulerTick();
+  const body = tickBody.safeParse(await request.json().catch(() => undefined));
+  if (!body.success)
+    return json(
+      {
+        ok: false,
+        error:
+          'the tick was not run: its body must be a JSON object — send `{}` with Content-Type: application/json (a caller that waits for each tick before the next may send {"nextTickInSeconds": <60–900>} instead)',
+      },
+      { status: 400 },
+    );
+  const next = body.data.nextTickInSeconds;
+  const report = await runAdminSchedulerTick(
+    process.env,
+    next === undefined ? undefined : next * 1000,
+  );
   const failed = report.ran.filter((r) => r.outcome !== "ok");
   if (failed.length > 0) {
     console.error(

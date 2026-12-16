@@ -26,6 +26,7 @@ import {
   sandboxLines,
   sandboxMessage,
 } from "./sandbox-protocol.js";
+import type { HostSourceDocument } from "./source-document.js";
 
 /** Per-invocation inputs are host-owned; the child cannot select its identity or context. */
 export interface SandboxInvocation {
@@ -78,6 +79,8 @@ export const SANDBOX_BUDGETS: Readonly<Record<SandboxKind, SandboxBudget>> = Obj
   rebuild: { pool: "background", timeoutMs: 120_000, callLimit: SANDBOX_BACKGROUND_CALL_LIMIT },
   /** A batch operation; the caller sets the budget from its `maxRunSeconds`. */
   batch: { pool: "background", timeoutMs: 240_000, callLimit: SANDBOX_BATCH_CALL_LIMIT },
+  /** #1990 — reading one external document into rows: its parts and the configuration. */
+  source: { pool: "background", timeoutMs: 60_000, callLimit: SANDBOX_CALL_LIMIT },
 });
 
 /** An interactive call that may spend the install's AI (`ai_provider`, `image_generation`). */
@@ -424,6 +427,13 @@ async function broker(ctx: PluginContext, method: string, args: unknown[]): Prom
     // and no argument the child sends may filter, extend or rename it.
     if (args.length !== 0) throw new Error("SandboxArgumentsInvalid");
     return purposes.list();
+  }
+  if (method === "source.readChunk") {
+    // #1990 — present only in the call of a source's operation.
+    const source = ctx.source as HostSourceDocument | undefined;
+    if (!source) throw new Error("SandboxCapabilityDenied: source (no external-source call)");
+    const [index] = z.tuple([z.number().int().min(0).max(1_000_000)]).parse(args);
+    return source.readChunk(index);
   }
   if (method === "feed.requestFullPass") {
     const feed = ctx.feed;
@@ -857,6 +867,16 @@ export async function runSandboxWithBundler(
       collections: Object.keys(context.collections ?? {}),
       hasChatTools: Boolean(context.chatTools),
       hasFeed: Boolean(context.feed),
+      // #1990 — the document's facts; its text comes in parts (`source.readChunk`).
+      ...(context.source
+        ? {
+            source: {
+              name: context.source.name,
+              bytes: context.source.bytes,
+              contentType: context.source.contentType,
+            },
+          }
+        : {}),
       hasCms: Boolean((context as PluginContextTier1).cms),
       hasAi: Boolean((context as PluginContextTier1).ai),
       hasEmail: Boolean((context as PluginContextTier1).email),

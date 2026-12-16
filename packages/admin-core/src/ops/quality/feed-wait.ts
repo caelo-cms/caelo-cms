@@ -31,6 +31,12 @@ export const feedWaitEntrySchema = z
     feed: z.enum(["stage", "draft"]).optional(),
     /** #1843 review (X12) — passes in a row it asked for while the previous one ran. */
     askedInRow: z.number().int().min(0).optional(),
+    /**
+     * #1998 — when its pass is expected to end (ISO time), refreshed with
+     * the wait every tick; null while it cannot say yet. A release before
+     * #1998 reads past it (it does not validate what it reads back).
+     */
+    expectedEndAt: z.string().datetime().nullable().optional(),
   })
   .strict();
 

@@ -388,7 +388,14 @@ jobs:
                   *) red="$red ${n} (${conclusion})" ;;
                 esac
               done
-              [ -n "$red" ] && emit blocked "CI is red on this commit:${red} — the Real-AI suite did not run. Fix CI, then re-run this workflow (Re-run all jobs)."
+              if [ -n "$red" ]; then
+                # CI cancels a superseded commit's run (ci.yml concurrency),
+                # so its checks end cancelled: that is not a red CI, and the
+                # newer commit's run covers the PR.
+                head=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha 2>/dev/null || echo "$HEAD_SHA")
+                [ "$head" != "$HEAD_SHA" ] && emit skip "superseded by ${head:0:7} — that commit's run covers the PR"
+                emit blocked "CI is red on this commit:${red} — the Real-AI suite did not run. Fix CI, then re-run this workflow (Re-run all jobs)."
+              fi
               [ "$pending" = "0" ] && break
             fi
             [ "$(date +%s)" -ge "$deadline" ] && emit blocked "the CI checks did not finish within 65 minutes — re-run this workflow once CI is done."

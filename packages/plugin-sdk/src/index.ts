@@ -86,6 +86,13 @@ import {
   pluginEditorToolbarItem,
 } from "./editor-toolbar.js";
 import {
+  checkExternalSources,
+  MAX_EXTERNAL_SOURCES,
+  type PluginExternalSource,
+  type PluginSourceDocument,
+  pluginExternalSource,
+} from "./external-sources.js";
+import {
   MAX_IMPORT_KINDS,
   type PluginImportKind,
   type PluginImports,
@@ -175,6 +182,7 @@ export * from "./admin-panels.js";
 export * from "./audit-finding.js";
 export * from "./client-assets.js";
 export * from "./editor-toolbar.js";
+export * from "./external-sources.js";
 export * from "./head-contributions.js";
 export * from "./index-coverage.js";
 export * from "./mail-links.js";
@@ -242,6 +250,7 @@ export const pluginCapability = z.enum(
     "visitor_ai",
     "structured_data",
     "sitemap_entries",
+    "external_data",
   ],
   {
     // Epic #1893 — the one capability a release removed, refused with its
@@ -1680,12 +1689,15 @@ const manifestBody = z
     batchOperations: z.array(pluginBatchOperation).max(MAX_BATCH_OPERATIONS).optional(),
     /** See `PluginDefinition.imports` (docs/data-imports.md). Needs the `chat_runner_tools` capability. */
     imports: z.array(pluginImportKind).max(MAX_IMPORT_KINDS).optional(),
+    /** See `PluginDefinition.externalSources` (#1990). Needs the `external_data` capability. */
+    externalSources: z.array(pluginExternalSource).max(MAX_EXTERNAL_SOURCES).optional(),
   })
   .strict()
   .superRefine((m, ctx) => {
     const issueAt = (path: readonly (string | number)[], message: string) =>
       ctx.addIssue({ code: "custom", path: [...path], message });
     checkTables(m, issueAt);
+    checkExternalSources(m, issueAt);
     checkDeclaredSources(m, issueAt);
     checkModuleTemplates(m, issueAt);
     checkMails(m, issueAt);
@@ -2599,7 +2611,12 @@ export type PluginInvocationOrigin =
    *  collection. */
   | "feed"
   /** #1646 — a batch operation in a job container; the same write rules as `feed`. */
-  | "batch";
+  | "batch"
+  /** #1990 — core hands the plugin a document it fetched from one of the
+   *  plugin's `externalSources` ({@link PluginInvocation.source} names it).
+   *  The call reads the document and the plugin's configuration and answers
+   *  rows; it has no storage handle, no core content, no AI and no mail. */
+  | "source";
 
 /**
  * Who a plugin call acts for and on which chat branch. Every dispatch
@@ -2693,6 +2710,8 @@ export interface PluginInvocation {
    * shows to visitors; a plugin never chooses it.
    */
   readonly importId?: string;
+  /** #1990 — set for origin `source`, and only there: the name of the declared external source whose document the call reads. */
+  readonly source?: string;
 }
 
 /** Prefix of the error the host throws when a plugin calls `ctx.ai` or
@@ -2772,6 +2791,12 @@ export interface PluginContext {
    * Present on the admin side for a plugin that declares such a kind.
    */
   readonly imports?: PluginImports;
+  /**
+   * #1990 — the document Caelo fetched from one of the plugin's
+   * `externalSources`. Present only in the call of that source's
+   * `operation` (origin `source`).
+   */
+  readonly source?: PluginSourceDocument;
 }
 
 /** Reads a plugin's configuration (#1645). Missing stored configuration is an error, never a silent default. */
@@ -3633,6 +3658,30 @@ export interface PluginDefinition<C extends PluginContext = PluginContext> {
    * `import_<kind>`. Needs the `chat_runner_tools` grant.
    */
   readonly imports?: ReadonlyArray<PluginImportKind>;
+  /**
+   * #1990 — documents on the public web that Caelo fetches on a schedule
+   * and keeps one of the plugin's tables equal to
+   * (docs/plugin-external-sources.md, `external-sources.ts`). Caelo fetches
+   * and checks; the source's operation only turns the document into rows.
+   * Needs the `external_data` grant.
+   *
+   * @example
+   * ```ts
+   * externalSources: [{
+   *   name: "updates",
+   *   description: "Search updates from our public repository.",
+   *   url: "https://raw.githubusercontent.com/example/updates/main/updates.json",
+   *   schedule: "17 * * * *",
+   *   maxBytes: 4_000_000,
+   *   operation: "read_updates",
+   *   fills: "updates",
+   *   key: "entry_id",
+   *   mode: "mirror",
+   *   maxRows: 5_000,
+   * }],
+   * ```
+   */
+  readonly externalSources?: ReadonlyArray<PluginExternalSource>;
 }
 
 /**
@@ -3718,6 +3767,7 @@ export function manifestFromDefinition(def: {
   readonly renderOwnRows?: RenderOwnRowsManifest;
   readonly batchOperations?: ReadonlyArray<z.input<typeof pluginBatchOperation>>;
   readonly imports?: ReadonlyArray<PluginImportKind>;
+  readonly externalSources?: ReadonlyArray<PluginExternalSource>;
 }): PluginManifest {
   return pluginManifest.parse({
     slug: def.slug,
@@ -3834,6 +3884,9 @@ export function manifestFromDefinition(def: {
       ? { batchOperations: [...def.batchOperations] }
       : {}),
     ...(def.imports && def.imports.length > 0 ? { imports: [...def.imports] } : {}),
+    ...(def.externalSources && def.externalSources.length > 0
+      ? { externalSources: def.externalSources.map((s) => ({ ...s })) }
+      : {}),
   });
 }
 

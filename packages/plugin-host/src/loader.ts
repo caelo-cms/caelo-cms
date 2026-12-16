@@ -1516,6 +1516,12 @@ function preflightRegistration(
       `plugin "${def.slug}" declares batch operations without the batch_jobs capability — registration refused`,
     );
   }
+  // #1990 — a declared source makes the host request an address on a schedule.
+  if ((def.externalSources?.length ?? 0) > 0 && !grantedCaps.has("external_data")) {
+    throw new Error(
+      `plugin "${def.slug}" declares external sources without the external_data capability — registration refused`,
+    );
+  }
   // Data imports (docs/data-imports.md): every kind is an AI tool
   // (`import_<kind>`), and one kind name names one tool.
   if ((def.imports?.length ?? 0) > 0 && !grantedCaps.has("chat_runner_tools")) {

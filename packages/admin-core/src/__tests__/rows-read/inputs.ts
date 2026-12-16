@@ -288,6 +288,42 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     ctx: "system",
     input: (r) => ({ kind: "sharedContent", after: r.instanceId, limit: 100 }),
   },
+  // #1998 — a chunk of a draft-feed subscriber's full pass (the plugin
+  // host's, for consent-manager and international-site): the next instance
+  // ids off the primary key and their contents with every detail, in one
+  // transaction; and a journal batch's items by id. Each chunk of a pass
+  // over a 50,000-page site's 1.85 million instances runs it. Ten items:
+  // a hundred random instances share heap pages on the small fixture and
+  // sit on a page each on the large one (176 → 484 buffers, bounded by the
+  // limit), which would hide the shape this measures; ten read the same
+  // pages at both sizes, and a read that scans the table still shows.
+  {
+    label: "content_feed.draft_contents {walk}",
+    op: "content_feed.draft_contents",
+    ctx: "system",
+    input: () => ({
+      walk: { kind: "sharedContent", after: null, limit: 10 },
+      details: ["shownOn", "module"],
+    }),
+  },
+  {
+    label: "content_feed.draft_contents {walk mid-pass}",
+    op: "content_feed.draft_contents",
+    ctx: "system",
+    input: (r) => ({
+      walk: { kind: "sharedContent", after: r.instanceId, limit: 10 },
+      details: ["shownOn", "module"],
+    }),
+  },
+  {
+    label: "content_feed.draft_contents {ids}",
+    op: "content_feed.draft_contents",
+    ctx: "system",
+    input: (r) => ({
+      ids: { modules: [r.moduleId], sharedContent: [r.instanceId], pages: [r.pageId] },
+      details: ["content", "shownOn", "module", "layoutPlacements"],
+    }),
+  },
 ];
 
 /**

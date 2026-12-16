@@ -17,6 +17,8 @@
  */
 
 import {
+  continueDraftPassesOnTick,
+  draftPassesPending,
   drainChangeConsumersOnTick,
   pluginWorkerScheduler,
   type ScheduledWorker,
@@ -47,6 +49,38 @@ export function pluginChangeConsumersTask(infra: {
     cadence: { everySeconds: 0 },
     leaseSeconds: PLUGIN_WORKER_LEASE_SECONDS,
     run: () => drainChangeConsumersOnTick(infra),
+  };
+}
+
+/** The due-table key of the draft feed's full passes on the tick. */
+export const DRAFT_FEED_PASSES_TASK_KEY = "core:draft-feed-passes";
+
+/**
+ * #1998 — the draft feed's full passes (consent-manager, international-site:
+ * every module, instance, list and page of the site again after an
+ * activation, a new version or new settings) get what the tick has left
+ * after every other task: rounds run on while a pass has work, until the
+ * tick's budget is spent (plugin-host `continueDraftPassesOnTick`). Last in
+ * the tick's list, so no other task waits for a pass. Free when no pass
+ * runs: it is not even claimed then.
+ *
+ * Before, a pass advanced only on wake-ups, a slice each, so on a quiet
+ * install a 50,000-page site's pass took one tick per 2,000 items: 16 hours
+ * at a 1-minute tick, 79 at the default 5, with every Stage's audit (and so
+ * Publish live) waiting for it.
+ */
+export function draftFeedPassesTask(infra: {
+  readonly adapter: DatabaseAdapter;
+  readonly registry: OperationRegistry;
+}): ScheduledTask {
+  return {
+    key: DRAFT_FEED_PASSES_TASK_KEY,
+    cadence: { everySeconds: 0 },
+    leaseSeconds: PLUGIN_WORKER_LEASE_SECONDS,
+    run: ({ deadline }) => continueDraftPassesOnTick(infra, deadline),
+    // The drain just before in the same tick says whether a pass has work:
+    // without one the task is not even claimed.
+    idle: () => !draftPassesPending(),
   };
 }
 

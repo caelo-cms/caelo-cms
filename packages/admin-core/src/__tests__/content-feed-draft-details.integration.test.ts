@@ -36,6 +36,9 @@ import { SQL } from "bun";
 import { lockPluginRow } from "../locks.js";
 import { registerAdminOps } from "../register.js";
 
+/** #1998 — an ordinary drain round runs one chunk of a pass; here a drain runs a whole pass, as the tick would. */
+const WHOLE_PASS = { passSliceMs: 60_000 } as const;
+
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
 if (!ADMIN_URL || !PUBLIC_URL) throw new Error("DB URLs required");
@@ -158,7 +161,7 @@ async function counting<T>(fn: () => Promise<T>): Promise<{ value: T; ops: Map<s
 }
 
 async function drain() {
-  const reports = await drainChangeConsumers({ adapter, registry });
+  const reports = await drainChangeConsumers({ adapter, registry }, undefined, WHOLE_PASS);
   const mine = reports.find((r) => r.slug === SLUG);
   if (mine?.error) throw new Error(mine.error);
   return mine;
@@ -357,9 +360,11 @@ describe("what a draft subscription asks for (#1843 wave 4c)", () => {
     // Run inputs: the site's list types and page types.
     expect(Array.isArray(pass[0]?.run.listTypes)).toBe(true);
     expect(Array.isArray(pass[0]?.run.pageTypes)).toBe(true);
-    // One read of the details per chunk, whatever the number of items.
-    expect(ops.get("page_module_content.list_for_pages")).toBe(1);
-    expect(ops.get("content_instances.rendered_on_many")).toBe(1);
+    // One read per chunk, its details inside it, whatever the number of
+    // items (#1998: the shared content's chunk, then the pages').
+    expect(ops.get("content_feed.draft_contents")).toBe(2);
+    expect(ops.get("page_module_content.list_for_pages")).toBeUndefined();
+    expect(ops.get("content_instances.rendered_on_many")).toBeUndefined();
     expect(ops.get("content_feed.draft_layout_placements")).toBeUndefined();
   });
 

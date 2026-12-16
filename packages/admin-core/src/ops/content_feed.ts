@@ -36,6 +36,7 @@ import { z } from "zod";
 import { jsonbParam } from "../sql-helpers.js";
 import { discardContentFeedRun } from "./content_feed_commit.js";
 import { CONTENT_FEED_DRAFT_OPS } from "./content_feed_draft.js";
+import { contentFeedDraftContentsOp } from "./content_feed_draft_contents.js";
 import {
   contentFeedEnsurePassesOp,
   contentFeedPassesIdleOp,
@@ -880,6 +881,7 @@ export const contentFeedAuditFindingsOp = defineOperation({
 /** Every content-feed op, for register.ts. */
 export const CONTENT_FEED_OPS = [
   ...CONTENT_FEED_DRAFT_OPS,
+  contentFeedDraftContentsOp,
   contentFeedStageOfferOp,
   contentFeedStoreFactsOp,
   contentFeedRecordOp,

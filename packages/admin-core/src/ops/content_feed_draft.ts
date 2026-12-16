@@ -25,20 +25,47 @@
  * Every op is the system's: the plugin host calls them for a drain.
  */
 
+import { CLAIM_MS, draftConsumerName } from "@caelo-cms/plugin-host";
 import {
+  claimConsumer,
   defineOperation,
   journalHeadSql,
   journalHorizonSql,
   journalSeenBy,
+  saveConsumerRebuildCursor,
   snapshotCoversJournal,
   uuidArray,
 } from "@caelo-cms/query-api";
-import { ok } from "@caelo-cms/shared";
+import { expectedPassEnd, ok } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { findContentInstancesOfModules } from "./content/content-instance-refs.js";
 import { loadLayoutPlacements } from "./content/shared-content.js";
 import { hash, uuid } from "./content_feed_shared.js";
+
+/** Longest cursor a pass stores on its consumer (a kind and an id). */
+const REBUILD_CURSOR_MAX = 4096;
+
+/**
+ * #1998 — a pass's pace window (migration 1199). Its marks are stale when
+ * they are missing or older than the pass (a release before #1998 began
+ * it, or ran its chunks); the next mark becomes the window's start once it
+ * is half an hour old, so the window spans 30 to 60 minutes.
+ */
+const paceStale = sql`(pace_next_at IS NULL OR pace_at IS NULL OR pace_at < pass_started_at)`;
+const paceNextDue = sql`(pace_next_at <= now() - interval '30 minutes')`;
+
+/**
+ * #1998 — where a pass's pace window starts, as epoch milliseconds and
+ * items done, for {@link expectedPassEnd}: its window's start when it is
+ * this pass's, else the pass's own start. `st` names `plugin_draft_feed_states`.
+ */
+export const draftPaceSinceSql = sql`
+  (extract(epoch FROM CASE WHEN st.pace_at >= st.pass_started_at THEN st.pace_at
+                           ELSE st.pass_started_at END) * 1000)::float8 AS "paceSinceMs",
+  CASE WHEN st.pace_at >= st.pass_started_at THEN COALESCE(st.pace_done, 0) ELSE 0 END
+    AS "paceSinceDone",
+  (extract(epoch FROM clock_timestamp()) * 1000)::float8 AS "nowMs"`;
 
 /** A kind of draft item, and the table it lives in. */
 const draftKind = z.enum(["modules", "sharedContent", "lists", "pages"]);
@@ -324,12 +351,25 @@ export const contentFeedDraftStepOp = defineOperation({
         total: z.number().int().min(0),
       })
       .strict(),
+    /**
+     * #1998 — a chunk of the pass is delivered: where the pass goes on
+     * (the consumer's rebuild cursor, fenced on `holder`'s claim, which it
+     * takes back as `plugin_changes.commit` does) and how many items it
+     * delivered, in one transaction. Before, two operations: the count
+     * could land while the cursor did not (another instance took the
+     * consumer over), so the chunk counted twice.
+     */
     z
       .object({
         kind: z.literal("progress"),
         pluginId: uuid,
         digest: hash,
         delivered: z.number().int().min(0),
+        /** The claim's holder: nothing is stored while another instance holds the consumer. */
+        holder: z.string().min(1).max(200),
+        /** `<kind>:<last id>`, `<kind>:` at a kind's start, `end:` once every kind is walked. */
+        cursor: z.string().min(1).max(REBUILD_CURSOR_MAX),
+        leaseMs: z.number().int().min(1000).max(CLAIM_MS),
       })
       .strict(),
     z
@@ -365,6 +405,32 @@ export const contentFeedDraftStepOp = defineOperation({
   ]),
   output: z.object({ applied: z.boolean() }),
   handler: async (_ctx, input, tx) => {
+    if (input.kind === "progress") {
+      // The claim first: a drain that stalled between requests (#1361) may
+      // have outlived it, and only an unclaimed consumer is taken back.
+      const consumer = draftConsumerName(input.pluginId);
+      if (!(await claimConsumer(tx, consumer, input.holder, input.leaseMs)))
+        return ok({ applied: false });
+      if (!(await saveConsumerRebuildCursor(tx, consumer, input.holder, input.cursor)))
+        return ok({ applied: false });
+      // The pace window (migration 1199): marks a release before #1998 left,
+      // or of an earlier pass, start afresh here; a next mark half an hour
+      // old becomes the window's start. SET reads the row as it was.
+      if (input.delivered > 0)
+        await tx.execute(sql`
+          UPDATE plugin_draft_feed_states SET pass_done = pass_done + ${input.delivered},
+            pass_total = GREATEST(pass_total, pass_done + ${input.delivered}),
+            pass_updated_at = now(), pass_error = NULL,
+            pace_at = CASE WHEN ${paceStale} THEN now()
+                           WHEN ${paceNextDue} THEN pace_next_at ELSE pace_at END,
+            pace_done = CASE WHEN ${paceStale} THEN pass_done
+                             WHEN ${paceNextDue} THEN pace_next_done ELSE pace_done END,
+            pace_next_at = CASE WHEN ${paceStale} OR ${paceNextDue} THEN now() ELSE pace_next_at END,
+            pace_next_done = CASE WHEN ${paceStale} OR ${paceNextDue} THEN pass_done
+                                  ELSE pace_next_done END
+          WHERE plugin_id = ${input.pluginId}::uuid AND pass_digest = ${input.digest}`);
+      return ok({ applied: true });
+    }
     if (input.kind === "delivery") {
       const r = (await tx.execute(
         input.error === null
@@ -383,13 +449,15 @@ export const contentFeedDraftStepOp = defineOperation({
       // A request is consumed by the pass it starts.
       await tx.execute(sql`
         INSERT INTO plugin_draft_feed_states (plugin_id, pass_digest, pass_version, pass_reason,
-          pass_done, pass_total, pass_started_at, pass_updated_at, pass_error, pass_requested_at)
+          pass_done, pass_total, pass_started_at, pass_updated_at, pass_error, pass_requested_at,
+          pace_at, pace_done, pace_next_at, pace_next_done)
         VALUES (${input.pluginId}::uuid, ${input.digest}, ${input.version}, ${input.reason}, 0,
-          ${input.total}, now(), now(), NULL, NULL)
+          ${input.total}, now(), now(), NULL, NULL, now(), 0, now(), 0)
         ON CONFLICT (plugin_id) DO UPDATE SET pass_digest = EXCLUDED.pass_digest,
           pass_version = EXCLUDED.pass_version, pass_reason = EXCLUDED.pass_reason, pass_done = 0,
           pass_total = EXCLUDED.pass_total, pass_started_at = now(), pass_updated_at = now(),
-          pass_error = NULL, pass_requested_at = NULL
+          pass_error = NULL, pass_requested_at = NULL,
+          pace_at = now(), pace_done = 0, pace_next_at = now(), pace_next_done = 0
       `);
       return ok({ applied: true });
     }
@@ -401,19 +469,12 @@ export const contentFeedDraftStepOp = defineOperation({
       return ok({ applied: r.length === 1 });
     }
     const r = (await tx.execute(
-      input.kind === "progress"
+      input.kind === "failed"
         ? sql`
-        UPDATE plugin_draft_feed_states SET pass_done = pass_done + ${input.delivered},
-          pass_total = GREATEST(pass_total, pass_done + ${input.delivered}),
-          pass_updated_at = now(), pass_error = NULL
-        WHERE plugin_id = ${input.pluginId}::uuid AND pass_digest = ${input.digest}
-        RETURNING plugin_id`
-        : input.kind === "failed"
-          ? sql`
         UPDATE plugin_draft_feed_states SET pass_error = ${input.error}, pass_updated_at = now()
         WHERE plugin_id = ${input.pluginId}::uuid AND pass_digest = ${input.digest}
         RETURNING plugin_id`
-          : sql`
+        : sql`
         UPDATE plugin_draft_feed_states SET digest = pass_digest, version = pass_version,
           pass_digest = NULL, pass_version = NULL, pass_reason = NULL, pass_error = NULL,
           pass_updated_at = now(), passed_at = now()
@@ -438,6 +499,8 @@ const draftAuditState = z.object({
   done: z.number().int(),
   total: z.number().int(),
   error: z.string().nullable(),
+  /** #1998 — `passing`: when its pass is expected to end (ISO time), or null while it cannot say. */
+  expectedEndAt: z.string().nullable(),
 });
 
 export const contentFeedDraftAuditWaitOp = defineOperation({
@@ -462,6 +525,7 @@ export const contentFeedDraftAuditWaitOp = defineOperation({
     const rows = (await tx.execute(sql`
       WITH m AS (SELECT journal_mark::text AS s FROM quality_audit_runs WHERE id = ${input.auditRunId}::uuid)
       SELECT x.plugin_id::text AS "pluginId", m.s AS mark, ${journalHorizonSql} AS horizon,
+             ${draftPaceSinceSql},
              (c.name IS NOT NULL) AS consumer,
              c.cursor_snapshot::text AS cursor, COALESCE(c.rebuild_pending, true) AS "rebuildPending",
              st.digest, st.pass_digest AS "passDigest", st.pass_reason AS "passReason",
@@ -476,6 +540,9 @@ export const contentFeedDraftAuditWaitOp = defineOperation({
       pluginId: string;
       mark: string | null;
       horizon: string | null;
+      nowMs: number;
+      paceSinceMs: number | null;
+      paceSinceDone: number;
       consumer: boolean;
       cursor: string | null;
       rebuildPending: boolean;
@@ -496,7 +563,14 @@ export const contentFeedDraftAuditWaitOp = defineOperation({
     let mark: string | null = null;
     for (const p of input.plugins) {
       const r = byId.get(p.pluginId);
-      const base = { pluginId: p.pluginId, slug: p.slug, done: 0, total: 0, error: null };
+      const base = {
+        pluginId: p.pluginId,
+        slug: p.slug,
+        done: 0,
+        total: 0,
+        error: null,
+        expectedEndAt: null,
+      };
       if (!r || r.mark === null) {
         states.push({ ...base, state: "ready", reason: null });
         continue;
@@ -522,6 +596,21 @@ export const contentFeedDraftAuditWaitOp = defineOperation({
             (r.passRequestedAt !== null ? "request" : r.digest === null ? "new" : "settings"),
           done: r.passDone,
           total: r.passTotal,
+          // #1998 — a pass asked for but not begun has no pace yet.
+          expectedEndAt:
+            r.passDigest === null
+              ? null
+              : expectedPassEnd(
+                  {
+                    done: r.passDone,
+                    total: r.passTotal,
+                    since: {
+                      at: r.paceSinceMs === null ? null : new Date(Number(r.paceSinceMs)),
+                      done: Number(r.paceSinceDone),
+                    },
+                  },
+                  Number(r.nowMs),
+                ),
         });
         continue;
       }
