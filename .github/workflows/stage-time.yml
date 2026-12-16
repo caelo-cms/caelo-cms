@@ -189,15 +189,19 @@ jobs:
       - name: Start Postgres (db-f1-micro sized)
         if: env.STAGE_SCENARIOS == '1'
         run: |
-          memory=""
-          if [ "$SMALLEST_INSTALL" = "1" ]; then memory="--memory=614m"; fi
-          docker run -d --name stage-time-pg --network host $memory \
+          docker run -d --name stage-time-pg --network host \
             -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_DB \
-            postgres:17-alpine \
+            mirror.gcr.io/library/postgres:17-alpine \
             -c shared_preload_libraries=pg_stat_statements -c track_functions=pl -c track_io_timing=on \
             -c max_connections=100 \
             -c shared_buffers=128MB -c effective_cache_size=400MB -c work_mem=4MB \
             -c maintenance_work_mem=64MB
+          # db-f1-micro's memory: what `docker run --memory=614m` sets (swap
+          # twice the memory), set after the start so the image is the
+          # command's first word.
+          if [ "$SMALLEST_INSTALL" = "1" ]; then
+            docker update --memory=614m --memory-swap=1228m stage-time-pg
+          fi
           for i in $(seq 1 90); do
             docker exec stage-time-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" && break
             sleep 1
@@ -228,7 +232,7 @@ jobs:
             --history searchviu --history-factor 0.1 --plugins "$STAGE_PLUGINS" $weight
 
       # The admin (scripts/scale-gate/stage-time-admin.sh): the production
-      # build in `oven/bun:1.4.5`, the generator its child in the same
+      # build in `mirror.gcr.io/oven/bun:1.4.5`, the generator its child in the same
       # container. Self-hosted, so the Stage's audit reads the staged build
       # over a loopback port, as a cloud audit reads its staging slot
       # (quality/audit-run.ts), and the search index is built into a store

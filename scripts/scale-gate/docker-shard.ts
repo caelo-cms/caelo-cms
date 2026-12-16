@@ -21,7 +21,7 @@
  *                               mounted at CAELO_BENCH_WORKSPACE (default
  *                               /workspace) in the shard's container, where
  *                               the manifest's file URLs point.
- *   CAELO_BENCH_SHARD_IMAGE     default oven/bun:1.4.5
+ *   CAELO_BENCH_SHARD_IMAGE     default mirror.gcr.io/oven/bun:1.4.5 (Docker Hub through its mirror)
  *   CAELO_BENCH_SHARD_CPUS      default 1
  *   CAELO_BENCH_SHARD_MEMORY_MB default 2048
  */
@@ -74,7 +74,7 @@ async function main(): Promise<number> {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      Image: process.env.CAELO_BENCH_SHARD_IMAGE ?? "oven/bun:1.4.5",
+      Image: process.env.CAELO_BENCH_SHARD_IMAGE ?? "mirror.gcr.io/oven/bun:1.4.5",
       Cmd: [
         "bun",
         "run",
