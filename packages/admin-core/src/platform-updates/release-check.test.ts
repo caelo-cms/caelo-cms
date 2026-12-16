@@ -15,6 +15,7 @@ import {
   predictReleaseRoute,
   RELEASE_CHECK_COOLDOWN_MS,
   type ReleaseFetch,
+  type ReleaseListReader,
   releaseCheckCooldownMessage,
   releaseCheckCooldownMs,
 } from "./release-check.js";
@@ -71,6 +72,7 @@ describe("fetchLatestRelease", () => {
     });
     expect(o).toEqual({
       reached: true,
+      source: "github",
       latestVersion: "0.10.49",
       releaseUrl: "https://github.com/caelo-cms/caelo-cms/releases/tag/v0.10.49",
       releaseNotes: "## Fixes",
@@ -170,9 +172,109 @@ describe("fetchLatestRelease", () => {
   });
 });
 
+describe("fetchLatestRelease — the registry's release list (#2021)", () => {
+  const LIMITED = new Response("{}", {
+    status: 403,
+    headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1791993600" },
+  });
+  const listed: ReleaseListReader = async () => ({
+    ok: true,
+    releases: [
+      {
+        version: "0.12.36",
+        publishedAt: "2026-12-16T12:00:00Z",
+        url: "https://github.com/caelo-cms/caelo-cms/releases/tag/v0.12.36",
+        notes: "### Fixes",
+      },
+      { version: "0.12.35", publishedAt: "2026-12-15T16:24:58Z", url: null, notes: null },
+    ],
+  });
+  const never: ReleaseListReader = async () => {
+    throw new Error("the registry's list must not be read when GitHub answered");
+  };
+
+  it("names the releases when GitHub refuses this server", async () => {
+    const o = await fetchLatestRelease({
+      fetchImpl: answering(LIMITED.clone()),
+      readReleaseList: listed,
+    });
+    expect(o).toEqual({
+      reached: true,
+      source: "registry",
+      latestVersion: "0.12.36",
+      releaseUrl: "https://github.com/caelo-cms/caelo-cms/releases/tag/v0.12.36",
+      releaseNotes: "### Fixes",
+      publishedAt: "2026-12-16T12:00:00Z",
+      recentReleases: [
+        { version: "0.12.36", publishedAt: "2026-12-16T12:00:00Z" },
+        { version: "0.12.35", publishedAt: "2026-12-15T16:24:58Z" },
+      ],
+    });
+  });
+
+  it("is read for every way GitHub fails: unreachable, an HTTP error, an unreadable answer", async () => {
+    for (const github of [
+      new TypeError("fetch failed"),
+      new Response("", { status: 502 }),
+      new Response("<html>", { status: 200 }),
+      Response.json([{ tag_name: "v1.0.0-rc.1", prerelease: true }]),
+    ]) {
+      const o = await fetchLatestRelease({
+        fetchImpl: answering(github),
+        readReleaseList: listed,
+      });
+      expect(o.reached && o.source).toBe("registry");
+    }
+  });
+
+  it("is not read when GitHub answered", async () => {
+    const o = await fetchLatestRelease({
+      fetchImpl: answering(Response.json([{ tag_name: "v0.12.35" }])),
+      readReleaseList: never,
+    });
+    expect(o.reached && o.source).toBe("github");
+    expect(o.reached && o.latestVersion).toBe("0.12.35");
+  });
+
+  it("when neither answers, the check fails with GitHub's reason and the list's", async () => {
+    const o = await fetchLatestRelease({
+      fetchImpl: answering(LIMITED.clone()),
+      readReleaseList: async () => ({
+        ok: false,
+        message: "the registry could not serve the release list (HTTP 503); try again later.",
+      }),
+    });
+    expect(o.reached).toBe(false);
+    if (o.reached) return;
+    // GitHub's problem stays the check's problem: it is what the hourly retry waits out.
+    expect(o.problem).toBe("rate_limited");
+    expect(o.message).toContain("GitHub is limiting how often this server may ask until ");
+    expect(o.message).toContain("Caelo's own release list could not be read either: ");
+    expect(o.message).toContain("HTTP 503");
+    expect(o.message.length).toBeLessThanOrEqual(500);
+  });
+
+  it("a list that names no release is no answer", async () => {
+    const o = await fetchLatestRelease({
+      fetchImpl: answering(LIMITED.clone()),
+      readReleaseList: async () => ({ ok: true, releases: [] }),
+    });
+    expect(o.reached).toBe(false);
+    if (o.reached) return;
+    expect(o.message).toContain("it names no release");
+  });
+
+  it("without a list reader, GitHub's failure is the outcome (a fork's own releases)", async () => {
+    const o = await fetchLatestRelease({ fetchImpl: answering(LIMITED.clone()) });
+    expect(!o.reached && o.problem).toBe("rate_limited");
+    expect(!o.reached && o.message).not.toContain("release list");
+  });
+});
+
 describe("predictReleaseRoute (#817)", () => {
   const found = {
     reached: true as const,
+    source: "github" as const,
     latestVersion: "99.0.0",
     releaseUrl: null,
     releaseNotes: null,

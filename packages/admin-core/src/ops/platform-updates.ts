@@ -12,9 +12,10 @@
  * human-only.
  *
  * The newest release comes from `release_check_cache`, which the
- * release-check worker fills from GitHub once an hour — no network inside
- * this op's transaction (see release-check-worker.ts for why). "Check now"
- * on the page asks GitHub first, outside any transaction, and records the
+ * release-check worker fills once an hour, from GitHub or, when GitHub does
+ * not answer, from the release list in the registry (#2021) — no network
+ * inside this op's transaction (see release-check-worker.ts for why). "Check
+ * now" on the page asks first, outside any transaction, and records the
  * answer with `platform_updates.check_now` (platform-updates/release-check.ts).
  */
 
@@ -234,8 +235,10 @@ export const platformUpdatesCheckNowOp = defineOperation({
   handler: async (ctx, input, tx) => {
     const op = "platform_updates.check_now";
     const { outcome } = input;
+    // `source` (#2021): GitHub, or the registry's list because GitHub did
+    // not answer.
     const auditInput = outcome.reached
-      ? { reached: true, latestVersion: outcome.latestVersion }
+      ? { reached: true, latestVersion: outcome.latestVersion, source: outcome.source }
       : { reached: false, problem: outcome.problem };
     // Whoever may open Settings → Updates may refresh what it shows: the
     // check changes nothing but the cache (the page guards the same).
@@ -283,7 +286,9 @@ export const platformUpdatesCheckNowOp = defineOperation({
       input: auditInput,
       succeeded: true,
       resultSummary: outcome.reached
-        ? `newest release v${outcome.latestVersion}`
+        ? outcome.source === "github"
+          ? `newest release v${outcome.latestVersion}`
+          : `newest release v${outcome.latestVersion} (from the registry's release list; GitHub did not answer)`
         : `check failed (${outcome.problem}): ${outcome.message}`.slice(0, 200),
     });
     return ok({

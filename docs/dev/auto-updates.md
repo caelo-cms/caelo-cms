@@ -31,13 +31,38 @@ The release check reads GitHub's list of releases
 release (what Settings → Updates offers) and the recent stable releases
 with their publish dates (`release_check_cache.recent_releases`).
 
-**A check that fails keeps the list (#2021).** The request is
+**Two sources name the releases (#2021).** The request to GitHub is
 unauthenticated, and GitHub allows 60 of those an hour per address; on
 Google Cloud the admin leaves through addresses it shares with other
 customers (`egress: PRIVATE_RANGES_ONLY`), so a check is refused now and
-then without this install having asked more than once. Such a check
-stores only that it failed (`failed_at`, `failed_problem`,
-`failed_message`, migration 1232); the release and the list stay as the
+then without this install having asked more than once. GitHub's raw and
+download hosts limit unauthenticated requests per address too, so a file
+there would be refused the same way. The registry the release manifests
+come from has no limit per address. So when GitHub does not answer
+(refused, unreachable, an error, an unreadable answer), the check reads
+the **release list** there: the artifact `release-list:stable` next to the
+manifests (shared `release-list.ts`, `fetchReleaseList`).
+
+| | GitHub's API | The release list |
+|---|---|---|
+| Asked | first, by every check | only when GitHub did not answer |
+| Names | the stable releases, their dates, the newest one's notes | the same: `release-list.yml` writes it from GitHub's list, through `releaseListFromGitHub`, the function the check reads GitHub's answer with |
+| Written | by the GitHub Release | by `release.yml`'s `release-list` job after the GitHub Release, and by hand after a release was changed on GitHub (RELEASING.md, "Release list") |
+| Trust | none beyond TLS | none beyond TLS and the layer's content digest |
+
+Neither is signed, and neither needs to be: a release they name installs
+only through its signed manifest, which the update job verifies. A source
+that lies can hide a release or misdate one (the soak period counts from
+that date); it cannot add one that verifies. A check the list answered is
+an answered check like any other: the page offers the release, the
+scheduler weighs it, and the check's audit entry names the source
+(`source: "registry"`). A fork that points the check at its own releases
+(`url`) gets no list reader, so it is never offered Caelo's.
+
+**A check that fails keeps the list (#2021).** A check neither source
+answered stores only that it failed (`failed_at`, `failed_problem`,
+`failed_message`, migration 1232; the message is GitHub's reason plus why
+the release list could not be read); the release and the list stay as the
 last answered check found them (`listed_at`). Until #2021 it cleared
 them, and one refused request took the update away from Settings →
 Updates and from `platform_updates.request`.

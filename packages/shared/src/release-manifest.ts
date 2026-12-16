@@ -263,12 +263,14 @@ export interface ReleaseArtifactDeps {
   readonly repository?: string;
 }
 
-const OciManifestSchema = z.object({
+/** An OCI artifact manifest, as far as the release artifacts' readers need it. */
+export const OciManifestSchema = z.object({
   artifactType: z.string().optional(),
   layers: z.array(z.object({ mediaType: z.string(), digest: z.string().regex(IMAGE_DIGEST) })),
 });
 
-async function sha256Digest(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+/** The `sha256:<hex>` content digest a registry names a blob by. */
+export async function sha256Digest(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   return `sha256:${[...hash].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
@@ -285,7 +287,7 @@ const failTransient = (message: string): ReleaseArtifactResult => ({
 });
 
 /** Whether an HTTP status says "try again" rather than "it does not exist". */
-function isTransientStatus(status: number): boolean {
+export function isTransientStatus(status: number): boolean {
   return status >= 500 || status === 429 || status === 408;
 }
 

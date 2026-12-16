@@ -64,7 +64,11 @@ import {
 } from "#lib/server/guards.js";
 import { opErrorMessage } from "#lib/server/op-error.js";
 import { getQueryContext } from "#lib/server/query.js";
-import { releaseCheckFetch, releaseManifestReader } from "#lib/server/release-check.js";
+import {
+  releaseCheckFetch,
+  releaseListReader,
+  releaseManifestReader,
+} from "#lib/server/release-check.js";
 import { confirmStepUp } from "#lib/server/step-up.js";
 import {
   convergeTrigger,
@@ -274,7 +278,9 @@ export const actions: Actions = {
   /**
    * Run the release check now instead of waiting for the hourly one. Open to
    * whoever may read this page: it changes nothing but the cached answer.
-   * Refused within a minute of the last check (GitHub's API quota).
+   * Refused within a minute of the last check (GitHub's API quota). When
+   * GitHub does not answer, the check reads Caelo's release list in the
+   * registry (#2021).
    */
   checkNow: async ({ request, locals, cookies }) => {
     requirePermission(locals, "settings.read");
@@ -287,6 +293,7 @@ export const actions: Actions = {
       adapter,
       ctx: locals.ctx,
       ...(fetchImpl ? { fetchImpl } : {}),
+      readReleaseList: releaseListReader(),
       readManifest: releaseManifestReader(),
       provider: updatesProvider(updatesEnv(cookies)),
     });
@@ -299,7 +306,11 @@ export const actions: Actions = {
       });
     }
     return {
-      ok: `Checked GitHub just now: the newest release is v${r.latestVersion}.`,
+      ok:
+        r.source === "github"
+          ? `Checked GitHub just now: the newest release is v${r.latestVersion}.`
+          : // #2021 — GitHub refused or did not answer this server.
+            `GitHub did not answer this server, so Caelo read its own release list: the newest release is v${r.latestVersion}.`,
       releaseCheck: true,
     };
   },

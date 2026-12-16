@@ -124,6 +124,8 @@ A release stays in the mirror for good. Cloud Run imports a service's image when
 
 A release candidate loses exactly that after 14 days. That is why it is for test installs only, and why `init --version` and `upgrade --version` (or `--channel rc`) on Google Cloud warn and ask before they install one (`--accept-release-candidate` confirms in a script).
 
+The release list (`release-list:stable`, RELEASING.md "Release list") lives in the mirror only. Every release moves the one tag to a new version; the version it leaves is untagged and goes with `delete-untagged-after-7d`. The tagged one matches no delete rule, so the list is never without a version.
+
 Enforcement is per registry:
 
 - **GHCR** — the scheduled [`registry-retention.yml`](../.github/workflows/registry-retention.yml) workflow prunes `main-<sha7>` images older than 7 days plus orphaned untagged manifests, daily. Manual `workflow_dispatch` runs default to dry-run.
