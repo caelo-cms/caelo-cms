@@ -296,7 +296,17 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
       "sequence",
       "shards",
       "smallest_install",
+      "untrusted_shards",
     ]);
+    // Epic #1872 — untrusted shards: no verdict of theirs is stored, and the
+    // pipeline's Stages start with none stored (the worst case it costs).
+    expect(job?.env?.CAELO_PIPELINE_SHARD_VERDICTS).toBe(
+      ["$", "{{ inputs.untrusted_shards && '0' || '' }}"].join(""),
+    );
+    const pairedRun = step("The same Stages built by the pipeline (paired)")?.run ?? "";
+    expect(pairedRun).toContain("-e CAELO_PIPELINE_SHARD_VERDICTS");
+    expect(pairedRun).toContain('if [ "$CAELO_PIPELINE_SHARD_VERDICTS" = "0" ]; then');
+    expect(pairedRun).toContain("TRUNCATE check_verdicts");
     expect(job?.env?.STAGE_PLUGINS).toBe(["$", "{{ inputs.plugins || 'all' }}"].join(""));
     // Epic #1872 — the pipeline is switched on by hand; the nightly and a
     // run without the input build on the generator.
