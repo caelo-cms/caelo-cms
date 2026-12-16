@@ -16,7 +16,9 @@
  *   admin's own write of an unchanged site file is skipped;
  * - a page script whose bytes are not the ones its name was made of;
  * - a pack far larger than the admin may read;
- * - an output object created before the run's shards started.
+ * - an output object created before the run's shards started;
+ * - check verdicts an untrusted shard reports clean (never stored: every
+ *   later build would skip the check for them).
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -43,12 +45,19 @@ const storeRoot = (): string => join(site.root, "output/staging/pipeline");
 /** What the test does to a chunk's output once the shard wrote it; null: nothing. */
 let tamper: ((runId: string, chunk: number) => Promise<void>) | null = null;
 
+/** Whether the test's shards count as trusted ones (their verdicts are stored). */
+let trusted = false;
+
 /**
  * The real shard in this process, with the test's hand between the
  * shard's write and the coordinator's read: a chunk is reported to the
- * coordinator only after the tamper ran.
+ * coordinator only after the tamper ran. Untrusted, as a cloud render
+ * task is, unless a test says otherwise.
  */
 const tamperingLauncher: ShardLauncher = {
+  get addsVerdicts() {
+    return trusted ? (true as const) : undefined;
+  },
   shardsFor: async () => 1,
   async start(args) {
     const inner = await inProcessLauncher.start(args);
@@ -247,6 +256,49 @@ describe("#1872 — the coordinator does not take a shard's output on trust", ()
       await utimes(resultPath, long, long);
     });
     expect(failed).toContain("before this run's shards started");
+  }, 240_000);
+
+  it("stores no check verdict an untrusted shard reports clean; a trusted shard's are stored", async () => {
+    const stored = async (): Promise<number> =>
+      Number(
+        (
+          (await site.sql((tx) => tx`SELECT count(*)::int AS n FROM check_verdicts`)) as {
+            n: number;
+          }[]
+        )[0]?.n,
+      );
+    // Rich text holding markup: the value check parses it, and its clean
+    // verdict is what a shard reports.
+    const rich = (text: string) =>
+      site.run("pages.build_page", {
+        page: { pageId: site.ids.about as string },
+        modules: [
+          {
+            blockName: "content",
+            displayName: `${PFX} rich ${text}`,
+            description: "The page's text.",
+            kind: "content",
+            html: "<div>{{{body}}}</div>",
+            fields: [{ name: "body", kind: "richtext", label: "Body" }],
+            content: {
+              source: "inline",
+              values: { body: `<h2>${text}</h2><p>It is <strong>checked</strong>.</p>` },
+            },
+          },
+        ],
+      });
+    const before = await stored();
+    await rich("Checked by an untrusted shard");
+    await site.stage();
+    expect(await stored()).toBe(before);
+    trusted = true;
+    try {
+      await rich("Checked by a trusted shard");
+      await site.stage();
+      expect(await stored()).toBeGreaterThan(before);
+    } finally {
+      trusted = false;
+    }
   }, 240_000);
 
   it("the next Stage without an attack builds, from the record the attacked ones left", async () => {

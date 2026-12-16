@@ -172,9 +172,10 @@ export function structurePageFacts(
 ): StructurePageFacts {
   // The page's markup: from the parse the facts steps share, when one is
   // set up for the page (page-parse.ts), else from a parse of its own.
-  const markup = pageParseOf(page)?.markup() ?? parseMarkup(page.html);
+  const shared = pageParseOf(page);
+  const markup = shared?.markup() ?? parseMarkup(page.html);
   const analysis = analysisPageFacts(page, markup, prepared, note);
-  const { weight, classes } = measurePage(page.pageId, page.path, page.html);
+  const { weight, classes } = shared?.weight() ?? measurePage(page.pageId, page.path, page.html);
   return {
     ...analysis,
     weight: [...weight.parts].map(([part, w]) => [part, w.elements, w.svg] as const),

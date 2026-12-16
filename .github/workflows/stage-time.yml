@@ -62,6 +62,10 @@ on:
         description: "With pipeline or paired: how many shards render (1 to 5)."
         type: string
         default: "3"
+      untrusted_shards:
+        description: "With pipeline or paired: the pipeline's shards count as untrusted ones (a cloud render task): the check verdicts they report clean are not stored, and the pipeline's Stages start with no stored verdict (a site never published). Measures what that costs."
+        type: boolean
+        default: false
       paired:
         description: "With the scenarios and plugins none: the cold Stage and the sequence built by the generator, then the same again built by the pipeline, in this job on this runner and this database. A comparison between two jobs is no comparison: runners of one label differ by a third in CPU."
         type: boolean
@@ -118,6 +122,8 @@ jobs:
       # Epic #1872 — "1": the Stages build on the pipeline; its shards.
       STAGE_PIPELINE: ${{ inputs.pipeline && !inputs.paired && '1' || '' }}
       STAGE_SHARDS: ${{ inputs.shards || '3' }}
+      # Epic #1872 — "0": the shards are counted as untrusted (no verdict of theirs is stored).
+      CAELO_PIPELINE_SHARD_VERDICTS: ${{ inputs.untrusted_shards && '0' || '' }}
       # "1": a paired measurement. The first pass builds with the generator;
       # the admin is then started again on the pipeline for the second.
       STAGE_PAIRED: ${{ inputs.paired && '1' || '' }}
@@ -291,7 +297,10 @@ jobs:
             export CAELO_STAGE_PIPELINE=1 CAELO_PIPELINE_SHARDS="$STAGE_SHARDS"
             export CAELO_SHARD_CLI=/workspace/scripts/scale-gate/docker-shard.ts
             export CAELO_BENCH_HOST_WORKSPACE="$PWD"
-            limits="$limits -e CAELO_STAGE_PIPELINE -e CAELO_PIPELINE_SHARDS -e CAELO_SHARD_CLI -e CAELO_BENCH_HOST_WORKSPACE -v /var/run/docker.sock:/var/run/docker.sock"
+            limits="$limits -e CAELO_STAGE_PIPELINE -e CAELO_PIPELINE_SHARDS -e CAELO_SHARD_CLI -e CAELO_BENCH_HOST_WORKSPACE -e CAELO_PIPELINE_SHARD_VERDICTS -v /var/run/docker.sock:/var/run/docker.sock"
+            if [ "$CAELO_PIPELINE_SHARD_VERDICTS" = "0" ]; then
+              docker exec stage-time-pg psql -U "$POSTGRES_USER" -d cms_admin -c "TRUNCATE check_verdicts"
+            fi
           fi
           # shellcheck disable=SC2086 # the limits are separate options
           scripts/scale-gate/stage-time-admin.sh stage-time-admin $limits
@@ -378,7 +387,12 @@ jobs:
           export CAELO_STAGE_PIPELINE=1 CAELO_PIPELINE_SHARDS="$STAGE_SHARDS"
           export CAELO_SHARD_CLI=/workspace/scripts/scale-gate/docker-shard.ts
           export CAELO_BENCH_HOST_WORKSPACE="$PWD"
-          limits="$limits -e CAELO_STAGE_PIPELINE -e CAELO_PIPELINE_SHARDS -e CAELO_SHARD_CLI -e CAELO_BENCH_HOST_WORKSPACE -v /var/run/docker.sock:/var/run/docker.sock"
+          limits="$limits -e CAELO_STAGE_PIPELINE -e CAELO_PIPELINE_SHARDS -e CAELO_SHARD_CLI -e CAELO_BENCH_HOST_WORKSPACE -e CAELO_PIPELINE_SHARD_VERDICTS -v /var/run/docker.sock:/var/run/docker.sock"
+          # Untrusted shards: the pipeline starts with none of the verdicts
+          # the generator's pass stored (a site never published).
+          if [ "$CAELO_PIPELINE_SHARD_VERDICTS" = "0" ]; then
+            docker exec stage-time-pg psql -U "$POSTGRES_USER" -d cms_admin -c "TRUNCATE check_verdicts"
+          fi
           # shellcheck disable=SC2086 # the limits are separate options
           scripts/scale-gate/stage-time-admin.sh stage-time-admin $limits
           status=0

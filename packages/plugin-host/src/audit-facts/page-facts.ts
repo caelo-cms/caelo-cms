@@ -39,7 +39,11 @@ import {
 import { type SourceRegion, sourceRegionLookup } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
 import { PAGE_PARSE_OPTIONS, type ParseCursor, type ParseSink } from "../page-output-facts.js";
-import { type CollectorScope, createPageFactCollectors } from "./collectors.js";
+import {
+  type CollectorScope,
+  createJsonLdCollector,
+  createPageFactCollectors,
+} from "./collectors.js";
 import { resolveLink, type SiteHosts } from "./site-urls.js";
 
 /** A rendered page as the facts are read from it. */
@@ -421,6 +425,85 @@ export function auditPageFactsSink(
       return { texts: textAt, links: linkAt, ...collectors.offsets() };
     },
   };
+}
+
+/**
+ * Epic #1872 — the JSON-LD blocks of one page and nothing else, as a sink
+ * of one parser pass: what the quality audit's structured-data check
+ * reads of a page (`jsonLdBlocksOf`). The blocks are the ones
+ * {@link auditPageFactsSink} collects (the same collector, the same scope
+ * of each element: module, list entry, plugin page data, `<template>`),
+ * without the texts, links, headings and images the sink also reads,
+ * which were most of the work of a parse for the check.
+ */
+export function jsonLdSink(
+  page: Pick<AuditFactsPage, "html">,
+  cursor: () => ParseCursor,
+): ParseSink & { jsonLd(): PluginAuditPageFacts["jsonLd"] } {
+  type JsonLdScope = Pick<
+    CollectorScope,
+    "moduleId" | "listItem" | "pluginSlug" | "pluginSource" | "inert"
+  >;
+  const stack: JsonLdScope[] = [];
+  const outside: JsonLdScope = {
+    moduleId: null,
+    listItem: null,
+    pluginSlug: null,
+    pluginSource: null,
+    inert: false,
+  };
+  // The collector reads the scope's place and `inert`; nothing it reads
+  // of a block depends on the scope's visibility.
+  const asCollectorScope = (scope: JsonLdScope): CollectorScope => ({
+    ...scope,
+    invisible: false,
+    ariaHidden: false,
+  });
+  const collector = createJsonLdCollector(() => {});
+  const regionAt = sourceRegionLookup(page.html);
+  return {
+    onopentag(name, attrs) {
+      const parent = stack[stack.length - 1] ?? outside;
+      const moduleId = attrs["data-caelo-module-id"];
+      const region = regionAt(cursor().startIndex);
+      const scope: JsonLdScope = {
+        moduleId: moduleId ?? parent.moduleId,
+        // A nested module root starts outside every list entry.
+        listItem:
+          attrs["data-caelo-list-item"] ?? (moduleId === undefined ? parent.listItem : null),
+        pluginSlug: region?.slug ?? null,
+        pluginSource: region?.source ?? null,
+        inert: parent.inert || name === "template",
+      };
+      stack.push(scope);
+      collector.open(name, attrs, asCollectorScope(scope), stack.length);
+    },
+    ontext(raw) {
+      collector.text(raw);
+    },
+    onclosetag(name) {
+      collector.close(name, stack.length);
+      stack.pop();
+    },
+    jsonLd: () => collector.result(),
+  };
+}
+
+/**
+ * The JSON-LD blocks of `page` (as {@link extractPageFacts} reads them),
+ * in a parse of their own.
+ *
+ * @example
+ *   extractJsonLd({ html: '<script type="application/ld+json">{"@id":"#a"}</script>' })
+ *   // → [{ kind: "parsed", data: { "@id": "#a" }, moduleId: null, … }]
+ */
+export function extractJsonLd(page: Pick<AuditFactsPage, "html">): PluginAuditPageFacts["jsonLd"] {
+  let parser: Parser | null = null;
+  const sink = jsonLdSink(page, () => parser as Parser);
+  parser = new Parser(sink, PAGE_PARSE_OPTIONS);
+  parser.write(page.html);
+  parser.end();
+  return sink.jsonLd();
 }
 
 /**

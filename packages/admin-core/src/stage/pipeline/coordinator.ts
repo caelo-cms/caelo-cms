@@ -1625,8 +1625,19 @@ export async function runPipelineBuild(
           );
         }
         const summary: ShardSummary = parsed.data;
+        // A clean verdict is a hash of what was checked, so it cannot be
+        // checked again here, and every later build (production ones too)
+        // skips the check for it. Only shards in the admin's own trust
+        // domain may add one (`ShardLauncher.addsVerdicts`); what an
+        // untrusted shard reports clean is never stored. Which kept keys it
+        // used only decides what the store keeps (a key it lied about is
+        // checked again, or a true one stays), so that is taken from every
+        // shard.
         verdicts.absorb({
-          added: Buffer.from(summary.verdicts.added, "base64"),
+          added:
+            backend.launcher.addsVerdicts === true
+              ? Buffer.from(summary.verdicts.added, "base64")
+              : Buffer.alloc(0),
           used: Buffer.from(summary.verdicts.used, "base64"),
         });
         shardPeakRssMb = Math.max(shardPeakRssMb, summary.peakRssMb);
