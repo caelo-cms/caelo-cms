@@ -90,6 +90,13 @@ export function gcsPipelineStore(bucket: string, deps: GcsDeps = defaultGcsDeps(
     async get(key) {
       return objects.read(bucket, objectOf(key));
     },
+    async stat(key) {
+      // The bucket's own size and `timeCreated`: a shard's output is
+      // untrusted, and the coordinator holds both to its rules before it
+      // reads a byte (shard-output.ts).
+      const meta = await objects.stat(bucket, objectOf(key));
+      return meta === null ? null : { bytes: meta.bytes, createdAt: meta.createdAt };
+    },
     async getRange(key, start, length) {
       const bytes = await objects.read(bucket, objectOf(key), { start, length });
       if (bytes === null) {

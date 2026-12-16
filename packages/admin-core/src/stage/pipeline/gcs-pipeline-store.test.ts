@@ -11,6 +11,7 @@ import { describe, expect, it } from "bun:test";
 import { gcsObjects } from "@caelo-cms/static-generator/gcs";
 import { type FakeGcsCaller, fakeGcs } from "@caelo-cms/static-generator/testing/fake-gcs";
 import { gcsPipelineStore } from "./gcs-pipeline-store.js";
+import { readShardObject } from "./shard-output.js";
 import { keyClass, pipelineKeys } from "./store.js";
 
 const BUCKET = "acme-caelo-production-pipeline";
@@ -60,6 +61,48 @@ describe("gcsPipelineStore", () => {
     expect(text(await store.getRange(pipelineKeys.input(RUN, 0), 4, 3))).toBe("456");
     expect(await store.get(pipelineKeys.result(RUN, 0))).toBeNull();
     await expect(store.getRange(pipelineKeys.pack(RUN, 0), 0, 4)).rejects.toThrow("is not there");
+  });
+
+  it("answers an object's size and the bucket's creation time without reading it", async () => {
+    const at = new Date("2026-12-16T21:00:00.000Z");
+    const gcs = fakeGcs({ now: () => at });
+    const store = gcsPipelineStore(BUCKET, gcs.deps);
+    expect(await store.stat(pipelineKeys.pack(RUN, 3))).toBeNull();
+    gcs.objects.set(`${BUCKET}/${pipelineKeys.pack(RUN, 3)}`, new Uint8Array(1234));
+    expect(await store.stat(pipelineKeys.pack(RUN, 3))).toEqual({ bytes: 1234, createdAt: at });
+    // Metadata only: no media download.
+    expect(gcs.requests.every((r) => r.query.alt !== "media")).toBe(true);
+    await expect(store.stat("elsewhere/x")).rejects.toThrow();
+  });
+
+  it("lets the coordinator refuse an output created before the run's tasks started", async () => {
+    let clock = new Date("2026-12-16T21:00:00.000Z");
+    const gcs = fakeGcs({ now: () => clock });
+    const store = gcsPipelineStore(BUCKET, gcs.deps);
+    // Planted by someone holding the job's token, ahead of the run.
+    gcs.objects.set(`${BUCKET}/${pipelineKeys.result(RUN, 3)}`, new TextEncoder().encode("{}"));
+    clock = new Date("2026-12-16T21:00:05.000Z");
+    const startedAt = new Date("2026-12-16T21:00:04.000Z");
+    await expect(
+      readShardObject(
+        { store, startedAt },
+        pipelineKeys.result(RUN, 3),
+        "result",
+        "chunk 3's result",
+      ),
+    ).rejects.toThrow("before this run's shards started");
+    // Created by a task after the start: read, exactly its bytes.
+    gcs.objects.set(`${BUCKET}/${pipelineKeys.result(RUN, 4)}`, new TextEncoder().encode("{}"));
+    expect(
+      text(
+        await readShardObject(
+          { store, startedAt },
+          pipelineKeys.result(RUN, 4),
+          "result",
+          "chunk 4's result",
+        ),
+      ),
+    ).toBe("{}");
   });
 
   it("replaces what the admin writes again", async () => {

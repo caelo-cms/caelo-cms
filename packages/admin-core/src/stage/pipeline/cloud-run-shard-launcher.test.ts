@@ -59,6 +59,8 @@ function setup(
     bookFails?: string;
     budgetVcpu?: number | null | "error";
     onPoll?: (poll: number) => void;
+    /** How long Cloud Run takes to answer the start: the clock moves on meanwhile. */
+    runTakesMs?: number;
   } = {},
 ) {
   const calls: { method: string; url: string; body: unknown }[] = [];
@@ -78,6 +80,7 @@ function setup(
         new Response(JSON.stringify(value), { status });
       if (url.endsWith(":run")) {
         events.push("run");
+        clock += opts.runTakesMs ?? 0;
         return opts.runFails
           ? json({ error: { message: opts.runFails } }, 404)
           : json({ metadata: { name: EXECUTION } });
@@ -230,6 +233,21 @@ describe("starting the shards", () => {
     // No chunk events: the coordinator polls the store.
     expect(run.onChunk).toBeUndefined();
     await run.ended;
+  });
+
+  it("names when it started the shards, taken before Cloud Run is asked: no task's output is older", async () => {
+    // A task can create its first object before Cloud Run's answer arrives;
+    // the coordinator refuses an output created before startedAt.
+    const s = setup({ runTakesMs: 4_000 });
+    const before = 1_000_000;
+    const run = await start(s.launcher, 5);
+    expect(run.startedAt).toEqual(new Date(before));
+    await run.ended;
+    // A run stopped before it started names a time too.
+    const stopped = new AbortController();
+    stopped.abort();
+    const never = await start(setup().launcher, 5, stopped.signal);
+    expect(never.startedAt).toBeInstanceOf(Date);
   });
 
   it("answers every shard ok when all tasks succeeded, without listing them, and gives the CPU back", async () => {

@@ -15,7 +15,7 @@
  *
  * What the statuses mean here:
  *
- *   404 on a read          the object is not there (yet): `null`.
+ *   404 on a read or stat  the object is not there (yet): `null`.
  *   412 on a create-only   the object exists already: `"exists"`. A write
  *   write                  tried again after its answer was lost meets
  *                          this; the first bytes stay.
@@ -31,6 +31,8 @@
  * (provisioning render-job-setup.ts): Cloud Storage answers 404 for a
  * missing object to a caller that may read and list.
  */
+
+import { createHash } from "node:crypto";
 
 /** A call to Cloud Storage that failed, with the HTTP status when there was one. */
 export class GcsError extends Error {
@@ -64,10 +66,25 @@ export interface ByteRange {
   readonly length: number;
 }
 
+/** What Cloud Storage keeps about an object, without its bytes. */
+export interface GcsObjectMeta {
+  /** Its size. */
+  readonly bytes: number;
+  /** When it was created (`timeCreated`): set by Cloud Storage, not by the writer. */
+  readonly createdAt: Date;
+  /**
+   * The base64 MD5 of its bytes (`md5Hash`), as Cloud Storage computed it;
+   * null for an object that has none (a composed one).
+   */
+  readonly md5Hash: string | null;
+}
+
 /** The objects of buckets, by name. */
 export interface GcsObjects {
   /** The object's bytes (or `range` of them), or null when it is not there. */
   read(bucket: string, object: string, range?: ByteRange): Promise<Uint8Array | null>;
+  /** The object's size, creation time and MD5, or null when it is not there. */
+  stat(bucket: string, object: string): Promise<GcsObjectMeta | null>;
   /**
    * Write the object whole. With `createOnly` an object that exists is left
    * as it is and the answer is `"exists"`; without it the object is replaced.
@@ -137,6 +154,11 @@ export function metadataAccessToken(
     });
     return pending;
   };
+}
+
+/** The base64 MD5 of `bytes`, as Cloud Storage writes an object's `md5Hash`. */
+export function gcsMd5(bytes: Uint8Array): string {
+  return createHash("md5").update(bytes).digest("base64");
 }
 
 /** The client's dependencies in a process on Google Cloud. */
@@ -267,6 +289,44 @@ export function gcsObjects(deps: GcsDeps = defaultGcsDeps()): GcsObjects {
         );
       }
       return bytes;
+    },
+
+    async stat(bucket, object) {
+      const doing = `reading the metadata of ${gsUrl(bucket, object)}`;
+      const res = await call(
+        doing,
+        `${objectUrl(bucket, object)}?fields=size,timeCreated,md5Hash`,
+        () => ({ method: "GET" }),
+      );
+      if (res.status === 404) {
+        await res.arrayBuffer();
+        return null;
+      }
+      if (res.status === 401 || res.status === 403) {
+        await res.arrayBuffer();
+        throw new GcsError(notAllowed("reading", bucket, object, res.status), res.status);
+      }
+      if (res.status !== 200) throw await failure(doing, res);
+      const body = (await res.json()) as {
+        size?: unknown;
+        timeCreated?: unknown;
+        md5Hash?: unknown;
+      };
+      // The JSON API sends the size as a decimal string (it is a uint64).
+      const size =
+        typeof body.size === "string" && /^\d+$/.test(body.size) ? Number(body.size) : NaN;
+      const created = typeof body.timeCreated === "string" ? new Date(body.timeCreated) : null;
+      if (!Number.isSafeInteger(size) || created === null || Number.isNaN(created.getTime())) {
+        throw new GcsError(
+          `${doing}: Cloud Storage answered without a size and creation time (${JSON.stringify(body).slice(0, 200)})`,
+          res.status,
+        );
+      }
+      return {
+        bytes: size,
+        createdAt: created,
+        md5Hash: typeof body.md5Hash === "string" && body.md5Hash !== "" ? body.md5Hash : null,
+      };
     },
 
     async write(bucket, object, bytes, opts) {

@@ -7,7 +7,8 @@
  *
  * What a shard relies on (docs/dev/stage-pipeline.md, section 3): `null`
  * only for an object that is not there yet, a throw for everything it may
- * not do, and a second write of an output that changes nothing.
+ * not do, a second write of the same output that changes nothing, and a
+ * write that fails when someone else put other bytes there first.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -57,15 +58,53 @@ describe("gcsTransport", () => {
     expect(gcs.requests).toHaveLength(1);
   });
 
-  it("creates an output once: a second write is done and changes nothing", async () => {
+  it("creates an output once: the same write tried again is done and changes nothing", async () => {
+    for (const existingRefusal of [412, 403] as const) {
+      const gcs = fakeGcs({ existingRefusal });
+      gcs.as(RENDER_JOB);
+      const transport = gcsTransport({ bucket: BUCKET, deps: gcs.deps });
+      const pack = url(`runs/${RUN}/out/chunks/3.pack`);
+      await transport.write(pack, bytes("the chunk's pack"));
+      // The answer to the first write was lost; the shard writes again.
+      await transport.write(pack, bytes("the chunk's pack"));
+      expect(text(gcs.objects.get(`${BUCKET}/runs/${RUN}/out/chunks/3.pack`))).toBe(
+        "the chunk's pack",
+      );
+      expect(
+        gcs.requests.every((r) => r.method !== "POST" || r.query.ifGenerationMatch === "0"),
+      ).toBe(true);
+    }
+  });
+
+  it("fails a write over an object someone else put there first, and leaves that object alone", async () => {
+    for (const existingRefusal of [412, 403] as const) {
+      const gcs = fakeGcs({ existingRefusal });
+      gcs.as(RENDER_JOB);
+      const transport = gcsTransport({ bucket: BUCKET, deps: gcs.deps });
+      const key = `${BUCKET}/runs/${RUN}/out/chunks/3.pack`;
+      // Created ahead of the shard, by anyone holding the job's token.
+      gcs.objects.set(key, bytes("planted"));
+      let caught: unknown;
+      try {
+        await transport.write(url(`runs/${RUN}/out/chunks/3.pack`), bytes("the chunk's pack"));
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(GcsError);
+      expect((caught as GcsError).message).toContain(
+        "is there already with other bytes (7 bytes, created",
+      );
+      expect((caught as GcsError).message).toContain("does not take it for its own");
+      expect(text(gcs.objects.get(key))).toBe("planted");
+    }
+  });
+
+  it("fails a write over an object of the same size and other bytes: the MD5 decides", async () => {
     const { gcs, transport } = setup();
-    const pack = url(`runs/${RUN}/out/chunks/3.pack`);
-    await transport.write(pack, bytes("first attempt"));
-    await transport.write(pack, bytes("second attempt"));
-    expect(text(gcs.objects.get(`${BUCKET}/runs/${RUN}/out/chunks/3.pack`))).toBe("first attempt");
-    expect(
-      gcs.requests.every((r) => r.method !== "POST" || r.query.ifGenerationMatch === "0"),
-    ).toBe(true);
+    gcs.objects.set(`${BUCKET}/runs/${RUN}/out/chunks/3.pack`, bytes("AAAA"));
+    await expect(
+      transport.write(url(`runs/${RUN}/out/chunks/3.pack`), bytes("BBBB")),
+    ).rejects.toThrow("does not take it for its own");
   });
 
   it("cannot write an input or a kept object", async () => {

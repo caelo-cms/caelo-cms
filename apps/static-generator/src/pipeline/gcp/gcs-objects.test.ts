@@ -10,7 +10,14 @@
 
 import { describe, expect, it } from "bun:test";
 import { type FakeGcsCaller, fakeGcs } from "./fake-gcs.js";
-import { GcsError, gcsObjects, gsUrl, metadataAccessToken, parseGsUrl } from "./gcs-objects.js";
+import {
+  GcsError,
+  gcsMd5,
+  gcsObjects,
+  gsUrl,
+  metadataAccessToken,
+  parseGsUrl,
+} from "./gcs-objects.js";
 
 const BUCKET = "acme-caelo-production-pipeline";
 const bytes = (text: string) => new TextEncoder().encode(text);
@@ -32,6 +39,57 @@ async function thrown(p: Promise<unknown>): Promise<GcsError> {
   }
   throw new Error("expected a GcsError");
 }
+
+describe("gcsObjects: stat", () => {
+  it("answers an object's size, Cloud Storage's creation time and MD5, without its bytes", async () => {
+    const at = new Date("2026-12-16T21:00:00.123Z");
+    const gcs = fakeGcs({ now: () => at });
+    gcs.objects.set(`${BUCKET}/runs/r/out/chunks/0.pack`, bytes("0123456789"));
+    gcs.as(RENDER_JOB);
+    const objects = gcsObjects(gcs.deps);
+    expect(await objects.stat(BUCKET, "runs/r/out/chunks/0.pack")).toEqual({
+      bytes: 10,
+      createdAt: at,
+      md5Hash: gcsMd5(bytes("0123456789")),
+    });
+    expect(gcs.requests[0]?.query).toEqual({ fields: "size,timeCreated,md5Hash" });
+    expect(await objects.stat(BUCKET, "runs/r/out/chunks/1.pack")).toBeNull();
+  });
+
+  it("throws at once when the account may not read the metadata", async () => {
+    const gcs = fakeGcs();
+    gcs.objects.set(`${BUCKET}/o`, bytes("x"));
+    gcs.as({ read: false, create: null, replace: false });
+    const e = await thrown(gcsObjects(gcs.deps).stat(BUCKET, "o"));
+    expect(e.status).toBe(403);
+    expect(gcs.requests).toHaveLength(1);
+  });
+
+  it("refuses an answer without a size or a creation time instead of guessing one", async () => {
+    for (const body of [
+      { timeCreated: "2026-12-16T21:00:00Z" },
+      { size: "10" },
+      { size: "ten", timeCreated: "2026-12-16T21:00:00Z" },
+      { size: "10", timeCreated: "not a time" },
+    ]) {
+      const objects = gcsObjects({
+        fetch: (async () =>
+          new Response(JSON.stringify(body), { status: 200 })) as unknown as typeof fetch,
+        accessToken: async () => "t",
+        sleep: async () => {},
+      });
+      const e = await thrown(objects.stat(BUCKET, "o"));
+      expect(e.message).toContain("without a size and creation time");
+    }
+  });
+
+  it("computes an MD5 the way Cloud Storage writes md5Hash: base64 of the digest", () => {
+    // RFC 1321's test vector for "abc".
+    expect(gcsMd5(bytes("abc"))).toBe(
+      Buffer.from("900150983cd24fb0d6963f7d28e17f72", "hex").toString("base64"),
+    );
+  });
+});
 
 describe("gcsObjects: read", () => {
   it("returns the bytes, a range of them, and null for an object that is not there", async () => {

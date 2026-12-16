@@ -10,9 +10,13 @@
  * bucket (the admin's account), and one that may read and list everything
  * but create only under names a test allows, and replace or delete nothing
  * (the render job's account, provisioning render-job-setup.ts).
+ *
+ * Every object has the metadata Cloud Storage keeps (`size`,
+ * `timeCreated`, `md5Hash`): its creation time is the fake's clock when it
+ * was set, whether by an upload or by a test putting it in `objects`.
  */
 
-import type { GcsDeps } from "./gcs-objects.js";
+import { type GcsDeps, gcsMd5 } from "./gcs-objects.js";
 
 /** One request the fake saw. */
 export interface FakeGcsRequest {
@@ -39,8 +43,13 @@ export const FULL_ACCESS: FakeGcsCaller = { read: true, create: () => true, repl
 export interface FakeGcs {
   /** The client dependencies that reach this fake: no waits between tries. */
   readonly deps: GcsDeps;
-  /** The objects, by `<bucket>/<object>`. */
+  /** The objects, by `<bucket>/<object>`. Setting one records its creation time. */
   readonly objects: Map<string, Uint8Array>;
+  /**
+   * Each object's `timeCreated`, by `<bucket>/<object>`. A test sets one to
+   * make an object older than it is.
+   */
+  readonly created: Map<string, Date>;
   readonly requests: FakeGcsRequest[];
   /** Tokens the client asked for (`fresh` asks included). */
   readonly tokenAsks: { fresh: boolean }[];
@@ -67,11 +76,29 @@ export interface FakeGcs {
  *   exists is answered with for a caller that may not replace: 412 (the
  *   precondition) or 403 (the missing delete right). Both are plausible on
  *   the real service; the client must take either.
+ * @param opts.now - the clock creation times are taken from.
  */
 export function fakeGcs(
-  opts: { readonly pageSize?: number; readonly existingRefusal?: 412 | 403 } = {},
+  opts: {
+    readonly pageSize?: number;
+    readonly existingRefusal?: 412 | 403;
+    readonly now?: () => Date;
+  } = {},
 ): FakeGcs {
-  const objects = new Map<string, Uint8Array>();
+  const now = opts.now ?? (() => new Date());
+  const created = new Map<string, Date>();
+  /** The objects; whoever sets one, the fake records when. */
+  class Objects extends Map<string, Uint8Array> {
+    override set(key: string, value: Uint8Array): this {
+      created.set(key, now());
+      return super.set(key, value);
+    }
+    override delete(key: string): boolean {
+      created.delete(key);
+      return super.delete(key);
+    }
+  }
+  const objects: Map<string, Uint8Array> = new Objects();
   const requests: FakeGcsRequest[] = [];
   const tokenAsks: { fresh: boolean }[] = [];
   const failures: {
@@ -183,7 +210,19 @@ export function fakeGcs(
           );
         }
         if (!bytes) return error(404, `No such object: ${key}`);
-        if (req.query.alt !== "media") return json(200, { bucket, name, generation: "1" });
+        if (req.query.alt !== "media") {
+          const at = created.get(key);
+          if (!at) throw new Error(`fake-gcs: ${key} has no creation time`);
+          return json(200, {
+            bucket,
+            name,
+            generation: "1",
+            // The JSON API's shapes: a uint64 as a decimal string, RFC 3339, base64.
+            size: String(bytes.byteLength),
+            timeCreated: at.toISOString(),
+            md5Hash: gcsMd5(bytes),
+          });
+        }
         if (req.range) {
           const m = /^bytes=(\d+)-(\d+)$/.exec(req.range);
           if (!m) return error(400, "bad range");
@@ -210,6 +249,7 @@ export function fakeGcs(
       origin,
     },
     objects,
+    created,
     requests,
     tokenAsks,
     as(next) {

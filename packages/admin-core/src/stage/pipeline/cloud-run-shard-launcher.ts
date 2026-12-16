@@ -376,6 +376,7 @@ export function cloudRunShardLauncher(job: string, deps: CloudRunShardLauncherDe
       }
       if (signal.aborted) {
         return {
+          startedAt: new Date(now()),
           ended: Promise.resolve(
             Array.from({ length: shards }, (_, shard) => ({
               shard,
@@ -399,6 +400,10 @@ export function cloudRunShardLauncher(job: string, deps: CloudRunShardLauncherDe
               `[stage-pipeline] the render tasks' CPU was not given back (its lease does it): ${describe(e)}`,
             ),
           );
+      // Taken before Cloud Run is asked: no object a task of this execution
+      // creates is older, and the coordinator refuses an output created
+      // before it (shard-output.ts).
+      const startedAt = new Date(now());
       let execution: string;
       try {
         const op = (await googleCall(google, `https://run.googleapis.com/v2/${job}:run`, "POST", {
@@ -423,7 +428,7 @@ export function cloudRunShardLauncher(job: string, deps: CloudRunShardLauncherDe
             `[stage-pipeline] the render tasks' execution was not recorded with its booking: ${describe(e)}`,
           ),
         );
-      return { ended: wait({ execution, shards, signal, booking }).finally(release) };
+      return { startedAt, ended: wait({ execution, shards, signal, booking }).finally(release) };
     },
   };
 }
