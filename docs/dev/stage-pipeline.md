@@ -108,8 +108,9 @@ entries/<run>.jsonl                    every built page's entries for the site f
                                        is the record
 packs/<run>/<index>.<owner>.<check>    what a consumer's host part keeps of a chunk;
                                        kept while a page row names the chunk
-faces/<run>.json                       what page sets read of every page at that Stage;
-                                       kept while that Stage is the record
+faces/<run>/<segment>.json             what page sets read of the pages of one segment
+                                       (a page id's first two hex digits) at that Stage;
+                                       kept while the record names it
 content/<run>/<index>.json             a content object (section 6): the coordinator writes
                                        it, shards of this and later runs read it; kept
                                        while a page row names it
@@ -824,7 +825,7 @@ Beside them, in the store, and never read by a shard:
 | Object | Holds | Lives |
 |---|---|---|
 | `entries/<run>.jsonl` | every built page's entries for the site files (`PageEntries`) and its files' paths, a line per page (`<page id>`, a tab, JSON). A Stage reads the record's Stage's object once, takes the kept pages' lines over as they are and adds a line per page it rendered | while that Stage is the record |
-| `faces/<run>.json` | what page sets read of every page when the run's Stage was built: the next plan's "before" for a page whose face changed | while that Stage is the record |
+| `faces/<run>/<segment>.json` | what page sets read of the pages of one segment (the first two hex digits of a page id, the sitemap's buckets: 256 segments) when the run's Stage was built: the next plan's "before" for a page whose face changed. The record's facts name, per segment, the run whose object holds it (`facts.segments.faces`). A Stage reads only the segments of pages whose face changed, and writes only the segments where a face moved or a page came or went; `storedKb.faces` is what it wrote | while the record names it; a rewritten segment's old object goes on the purge list, and so does every named one when the record is dropped |
 | `content/<run>/<chunk>.json` | a content object (section 6) | while a page row names it |
 | `packs/<run>/<chunk>.<owner>.<check>` | what a consumer's host part keeps of a chunk (section 10) | while a page row names the chunk |
 
@@ -981,11 +982,15 @@ site. Seconds are at 50,000 pages on the smallest install's caps (section
   read to compare them (1.6 s), and the bundle is encoded and written again
   (0.7 s). The way out is the one content reuse took: keep each page's site
   row with the record and read only the pages the journal names.
-- The entries object (76.5 MB) and the faces (10.4 MB) are read and
-  written whole (about 0.7 s on a disk; on a bucket store those bytes cross
-  the network at every Stage; `storedKb` in the plan summary says how large
-  they are), and the site files are assembled from every page's entries
-  (about 0.3 s).
+- The entries object (76.5 MB) is read and written whole (about 0.7 s on a
+  disk with the faces, which are kept by segment since; on a bucket store
+  those bytes cross the network at every Stage; `storedKb` in the plan
+  summary says how much a Stage wrote), and the site files are assembled
+  from every page's entries (about 0.3 s). Next: the entries by segment,
+  the site files from per-segment summaries, and the files that list every
+  page in one file (`routing-manifest.json`, `llms.txt`,
+  `_content-types.json`) patched from the served build's copy (decision
+  2026-12-16).
 - The shard of a small Stage is a process start: 1.6 s for six pages, 0.8
   of it loading its modules. A shard loads about 500 modules, the plugin host, the AI SDK, the search
   model loader and the Query API's adapter with its driver module among

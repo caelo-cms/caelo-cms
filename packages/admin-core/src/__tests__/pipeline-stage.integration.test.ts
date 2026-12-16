@@ -31,7 +31,7 @@ import { resolveGeneratorCli, runGenerator } from "../deploy/generator-subproces
 import { readStagedChanges } from "../search-feed/live-versions.js";
 import { runPipelineBuild } from "../stage/pipeline/coordinator.js";
 import { childProcessLauncher } from "../stage/pipeline/launcher.js";
-import { DirectoryStore, pipelineKeys } from "../stage/pipeline/store.js";
+import { DirectoryStore, pipelineKeys, segmentOf } from "../stage/pipeline/store.js";
 import {
   comparable,
   filesOf,
@@ -131,6 +131,26 @@ async function mutateAndCompare(
   expectPlan(staged.plan);
   await expectOracleEquals(staged);
   return staged;
+}
+
+/** The faces objects in the store, as `<run>/<segment>.json`. */
+async function faceObjects(): Promise<string[]> {
+  const out: string[] = [];
+  for (const run of await readdir(join(keptRoot(), "faces"))) {
+    for (const file of await readdir(join(keptRoot(), "faces", run))) out.push(`${run}/${file}`);
+  }
+  return out.sort();
+}
+
+/** The faces objects the committed record names, as `<run>/<segment>.json`. */
+async function facePointers(): Promise<string[]> {
+  const [state] = (await site.sql(
+    (tx) =>
+      tx`SELECT facts FROM stage_pipeline_state WHERE target_id = ${site.stagingTargetId}::uuid`,
+  )) as { facts: { segments?: { faces: Record<string, string> } } }[];
+  return Object.entries(state?.facts.segments?.faces ?? {})
+    .map(([segment, run]) => `${run}/${segment}.json`)
+    .sort();
 }
 
 /** The pages a Stage rendered from kept content. */
@@ -293,6 +313,12 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     const n = rendered(staged.plan);
     expect(n).toBeGreaterThanOrEqual(2);
     expect(n).toBeLessThan(PAGES);
+    // Only the face of the retitled page moved: the Stage wrote its
+    // segment's faces and kept every other segment's object.
+    expect(await readdir(join(keptRoot(), "faces", staged.runId))).toEqual([
+      `${segmentOf(site.ids.n3 as string)}.json`,
+    ]);
+    expect(await faceObjects()).toEqual(await facePointers());
   }, 240_000);
 
   it("the shared menu reaches every page", async () => {
@@ -345,9 +371,10 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     expect(reused(next.plan)).toBe(PAGES);
     // Every kept content object is named by a page row, and none is left over.
     expect(await contentObjects()).toEqual(await contentPointers());
-    // One entries object and one faces object: the committed Stage's.
+    // One entries object, the committed Stage's, and the faces objects the
+    // record names by segment, none other.
     expect(await readdir(join(keptRoot(), "entries"))).toEqual([`${next.runId}.jsonl`]);
-    expect(await readdir(join(keptRoot(), "faces"))).toEqual([`${next.runId}.json`]);
+    expect(await faceObjects()).toEqual(await facePointers());
     // What the Stage left to delete in the store is deleted.
     const [state] = (await site.sql(
       (tx) =>
