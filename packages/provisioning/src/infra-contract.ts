@@ -317,8 +317,11 @@ export const INFRA_CONTRACT_VERSION = 34;
 //       after a day) and their grants (job: object viewer on the bucket and
 //       object creator under `runs/<run>/out/` only; admin: object user on
 //       the bucket, run-with-overrides and viewer on the job), the
-//       upgrader's actAs on the job's account, plus CAELO_RENDER_JOB /
-//       CAELO_PIPELINE_BUCKET on the admin. The new admin keeps a Stage's
+//       upgrader's actAs on the job's account, the job's egress (all of it
+//       through the admin's subnet, where it reaches Google's APIs only: a
+//       check of Private Google Access and of no Cloud NAT, and the VPC
+//       firewall rule `caelo-<env>-render-deny-private`, render-job-egress.ts),
+//       plus CAELO_RENDER_JOB / CAELO_PIPELINE_BUCKET on the admin. The new admin keeps a Stage's
 //       run objects in that bucket and renders large Stages in the job, and
 //       the app-roll moves the job's image, so both must exist before an
 //       in-cloud upgrader rolls onto it. AWS and Azure have no render task
@@ -370,7 +373,7 @@ export const INFRA_CONTRACT_STEPS: Readonly<Record<number, string>> = {
   31: "the admin's read of the project's Cloud Run CPU quota, which sizes the quality check and search index jobs, and those jobs without a fixed width (#1764)",
   32: "two larger machines for plugin batch jobs (2 vCPU and 4 vCPU), which a plugin's batch may name, under the same account and grants as the plugin batch job (#1776)",
   33: "the gateway mail keys: one secret per environment, readable only by that environment's gateway; the admin can only add versions (#1896)",
-  34: "the render job whose tasks render a large Stage's pages outside the admin, its service account, the private pipeline bucket they exchange a Stage's objects through, and their grants (#1872)",
+  34: "the render job whose tasks render a large Stage's pages outside the admin, its service account, the private pipeline bucket they exchange a Stage's objects through, their grants, and a firewall rule that keeps the job's traffic to Google's APIs (#1872)",
 };
 
 /**
