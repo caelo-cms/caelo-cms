@@ -100,6 +100,25 @@ describe("releaseListFromGitHub", () => {
     ]);
   });
 
+  it("keeps only a date that is one and a page address that is https", () => {
+    expect(
+      releaseListFromGitHub([
+        { tag_name: "v1.0.2", published_at: "yesterday", html_url: "javascript:alert(1)" },
+        { tag_name: "v1.0.1", published_at: "2026-12-16", html_url: "http://github.com/x" },
+        { tag_name: "v1.0.0", published_at: "2026-12-16T12:00:00Z", html_url: "https://x/1.0.0" },
+      ]),
+    ).toEqual([
+      { version: "1.0.2", publishedAt: null, url: null, notes: null },
+      { version: "1.0.1", publishedAt: null, url: null, notes: null },
+      {
+        version: "1.0.0",
+        publishedAt: "2026-12-16T12:00:00Z",
+        url: "https://x/1.0.0",
+        notes: null,
+      },
+    ]);
+  });
+
   it("reads the one release object /releases/latest answers", () => {
     expect(releaseListFromGitHub({ tag_name: "v1.2.3", body: "" })).toEqual([
       { version: "1.2.3", publishedAt: null, url: null, notes: null },
@@ -144,6 +163,23 @@ describe("parseReleaseList", () => {
     const otherVersion = parseReleaseList(encode({ ...LIST, listVersion: 2 }));
     expect(otherVersion.ok ? "" : otherVersion.message).toContain("listVersion");
   });
+
+  it("refuses a link the admin must not render, and a date that is none", () => {
+    // The list is not signed and the admin links to `url`.
+    for (const url of ["javascript:alert(1)", "http://github.com/x", "data:text/html,x", "/x"]) {
+      const parsed = parseReleaseList(
+        encode({ ...LIST, releases: [{ ...LIST.releases[0], url }] }),
+      );
+      expect(parsed.ok ? "" : parsed.message).toContain("releases.0.url");
+    }
+    // A string that is no date would count as a soak period already over.
+    for (const publishedAt of ["soon", "2026-12-16", "2026-12-16 12:00:00", ""]) {
+      const parsed = parseReleaseList(
+        encode({ ...LIST, releases: [{ ...LIST.releases[0], publishedAt }] }),
+      );
+      expect(parsed.ok ? "" : parsed.message).toContain("releases.0.publishedAt");
+    }
+  });
 });
 
 describe("fetchReleaseList", () => {
@@ -180,7 +216,23 @@ describe("fetchReleaseList", () => {
         })
       ).fetch,
     });
-    expect(twoLayers.ok ? "" : twoLayers.error.message).toContain("exactly one release-list layer");
+    expect(twoLayers.ok ? "" : twoLayers.error.message).toContain("exactly one layer of type");
+  });
+
+  it("ignores a layer of another type, which a later writer may add", async () => {
+    const bytes = encode(LIST);
+    const r = await registry(bytes, {
+      layers: [
+        { mediaType: RELEASE_LIST_MEDIA_TYPE, digest: await digestOf(bytes) },
+        {
+          mediaType: "application/vnd.dev.sigstore.bundle.v0.3+json",
+          digest: `sha256:${"0".repeat(64)}`,
+        },
+      ],
+    });
+    expect(await fetchReleaseList({ fetch: r.fetch })).toEqual({ ok: true, list: LIST });
+    // Only the list's layer is fetched.
+    expect(r.seen).toHaveLength(2);
   });
 
   it("refuses a list that does not parse, and one too large to be a list", async () => {
@@ -189,7 +241,28 @@ describe("fetchReleaseList", () => {
     expect(shape.ok ? null : shape.error.code).toBe("artifact-shape");
     const huge = new TextEncoder().encode(" ".repeat(1_048_577));
     const large = await fetchReleaseList({ fetch: (await registry(huge)).fetch });
-    expect(large.ok ? "" : large.error.message).toContain("more than the 1048576");
+    expect(large.ok ? "" : large.error.message).toContain("larger than the 1048576 bytes");
+  });
+
+  it("stops reading at the size bound, whatever length the registry declares", async () => {
+    // 64 KiB pieces without end and no Content-Length: the reader must stop
+    // by itself instead of buffering what it is sent.
+    let sent = 0;
+    let cancelled = false;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        sent += 65_536;
+        controller.enqueue(new Uint8Array(65_536));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const r = await registry(encode(LIST), { blob: new Response(endless) });
+    const result = await fetchReleaseList({ fetch: r.fetch });
+    expect(result.ok ? "" : result.error.message).toContain("larger than the 1048576 bytes");
+    expect(cancelled).toBe(true);
+    expect(sent).toBeLessThan(2 * 1_048_576);
   });
 
   it("an outage is a retry, a missing list is not", async () => {

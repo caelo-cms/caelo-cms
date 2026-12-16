@@ -768,7 +768,9 @@ that the job works before a release depends on it.
 
 No job waits for it and installs ask GitHub first, so a failed run holds
 back nothing: the release is out, and only installs GitHub refuses do not
-see it yet. Run it again on its own:
+see it yet. An install that already knows a newer release than the list
+names does not take the list as an answer, so a stale list never hides a
+release an install has seen. Run it again on its own:
 
 ```bash
 gh workflow run release-list.yml   # or Actions → release-list → Run workflow

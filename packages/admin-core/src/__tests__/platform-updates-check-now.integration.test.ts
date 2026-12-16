@@ -402,6 +402,65 @@ describe("checkReleasesNow + platform_updates.check_now", () => {
     expect(rows.at(-1)?.summary).toContain("from the registry's release list");
   });
 
+  it("#2021: a registry list older than the release the install knows is no answer", async () => {
+    // GitHub named v99.3.0 forty minutes ago. Now GitHub refuses, and the
+    // registry still serves the list from before that release.
+    await lastCheck(40, "99.3.0");
+    const r = await checkReleasesNow({
+      registry,
+      adapter,
+      ctx: reader,
+      fetchImpl: github(LIMITED).fetchImpl,
+      readReleaseList: async () => ({
+        ok: true,
+        releases: [
+          { version: "99.2.0", publishedAt: "2026-12-16T12:00:00Z", url: null, notes: "### Old" },
+          { version: "99.0.0", publishedAt: "2026-12-10T12:00:00Z", url: null, notes: null },
+        ],
+      }),
+      ...ROUTE,
+    });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.kind).toBe("check_failed");
+    expect(r.message).toContain("GitHub is limiting how often");
+    expect(r.message).toContain(
+      "names v99.2.0 as the newest release, older than v99.3.0, which this install already knows",
+    );
+
+    const s = await status();
+    // The update the install knew stays on offer; the check counts as failed.
+    expect(s.latestVersion).toBe("99.3.0");
+    expect(s.upgradeAvailable).toBe(true);
+    expect(s.releaseNotes).not.toBe("### Old");
+    expect(s.checkFailure?.problem).toBe("rate_limited");
+    expect(s.checkFailure?.message).toContain("older than v99.3.0");
+    expect(Date.now() - Date.parse(s.listedAt ?? "")).toBeGreaterThan(39 * 60_000);
+    const rows = await audits(reader.actorId);
+    expect(rows.at(-1)?.summary).toContain("check failed (rate_limited)");
+  });
+
+  it("#2021: a registry list naming the release the install knows is an answer", async () => {
+    await lastCheck(40, "99.2.0");
+    const r = await checkReleasesNow({
+      registry,
+      adapter,
+      ctx: reader,
+      fetchImpl: github(LIMITED).fetchImpl,
+      readReleaseList: async () => ({
+        ok: true,
+        releases: [
+          { version: "99.2.0", publishedAt: "2026-12-16T12:00:00Z", url: null, notes: null },
+        ],
+      }),
+      ...ROUTE,
+    });
+    expect(r).toEqual({ ok: true, latestVersion: "99.2.0", source: "registry" });
+    const s = await status();
+    expect(s.checkFailure).toBeNull();
+    expect(Date.now() - Date.parse(s.listedAt ?? "")).toBeLessThan(60_000);
+  });
+
   it("#2021: when neither GitHub nor the registry's list answers, the check fails and keeps the release", async () => {
     await lastCheck(40, "99.0.0");
     const r = await checkReleasesNow({
@@ -485,7 +544,7 @@ describe("checkReleasesNow + platform_updates.check_now", () => {
     const r = await execute(registry, adapter, reader, "platform_updates.check_now", {
       outcome: {
         reached: true,
-        source: "github",
+        githubFailure: null,
         latestVersion: "99.9.9",
         releaseUrl: null,
         releaseNotes: null,

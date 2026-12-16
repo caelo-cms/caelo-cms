@@ -638,6 +638,7 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${SHARED}/platform-updates.ts`,
   `${SHARED}/provisioning-command.ts`,
   `${SHARED}/release-manifest.ts`,
+  `${SHARED}/release-list.ts`,
   `${SHARED}/google-oauth.ts`,
   `${SHARED}/auth-forms.ts`,
   `${SHARED}/bug-intake.ts`,

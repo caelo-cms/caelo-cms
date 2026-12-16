@@ -49,6 +49,7 @@ manifests (shared `release-list.ts`, `fetchReleaseList`).
 | Names | the stable releases, their dates, the newest one's notes | the same: `release-list.yml` writes it from GitHub's list, through `releaseListFromGitHub`, the function the check reads GitHub's answer with |
 | Written | by the GitHub Release | by `release.yml`'s `release-list` job after the GitHub Release, and by hand after a release was changed on GitHub (RELEASING.md, "Release list") |
 | Trust | none beyond TLS | none beyond TLS and the layer's content digest |
+| Checked on reading | a publish date that is no ISO date and a page address that is not `https:` become null | the same two are refused with the whole list, as is a list over 1 MiB (read in pieces, stopped at the bound) |
 
 Neither is signed, and neither needs to be: a release they name installs
 only through its signed manifest, which the update job verifies. A source
@@ -56,8 +57,19 @@ that lies can hide a release or misdate one (the soak period counts from
 that date); it cannot add one that verifies. A check the list answered is
 an answered check like any other: the page offers the release, the
 scheduler weighs it, and the check's audit entry names the source
-(`source: "registry"`). A fork that points the check at its own releases
-(`url`) gets no list reader, so it is never offered Caelo's.
+(`source: "registry"`). A check pointed at other releases (`url`, a fork)
+never reads the list, whatever reader it was given, so it is never offered
+Caelo's.
+
+**The list never takes a known release away.** It is GitHub's list as it
+was when the workflow last wrote it, so it can lag: for the minutes between
+a GitHub Release and the job that writes the list, or for as long as that
+job has failed. A check GitHub answered may already have stored a newer
+release. So `writeReleaseCheck` compares on the locked cache row
+(`olderThanKnown`): a list whose newest release is older than the one the
+cache holds is no answer. The check is stored as failed, for GitHub's
+reason plus a sentence naming both versions, and the cache keeps what it
+knows. A list that names the same or a newer release is an answer.
 
 **A check that fails keeps the list (#2021).** A check neither source
 answered stores only that it failed (`failed_at`, `failed_problem`,

@@ -72,7 +72,7 @@ describe("fetchLatestRelease", () => {
     });
     expect(o).toEqual({
       reached: true,
-      source: "github",
+      githubFailure: null,
       latestVersion: "0.10.49",
       releaseUrl: "https://github.com/caelo-cms/caelo-cms/releases/tag/v0.10.49",
       releaseNotes: "## Fixes",
@@ -200,7 +200,11 @@ describe("fetchLatestRelease — the registry's release list (#2021)", () => {
     });
     expect(o).toEqual({
       reached: true,
-      source: "registry",
+      // Why GitHub did not answer travels with the list's answer.
+      githubFailure: {
+        problem: "rate_limited",
+        message: expect.stringContaining("GitHub is limiting how often this server may ask"),
+      },
       latestVersion: "0.12.36",
       releaseUrl: "https://github.com/caelo-cms/caelo-cms/releases/tag/v0.12.36",
       releaseNotes: "### Fixes",
@@ -223,7 +227,7 @@ describe("fetchLatestRelease — the registry's release list (#2021)", () => {
         fetchImpl: answering(github),
         readReleaseList: listed,
       });
-      expect(o.reached && o.source).toBe("registry");
+      expect(o.reached && o.githubFailure !== null).toBe(true);
     }
   });
 
@@ -232,8 +236,19 @@ describe("fetchLatestRelease — the registry's release list (#2021)", () => {
       fetchImpl: answering(Response.json([{ tag_name: "v0.12.35" }])),
       readReleaseList: never,
     });
-    expect(o.reached && o.source).toBe("github");
+    expect(o.reached && o.githubFailure).toBeNull();
     expect(o.reached && o.latestVersion).toBe("0.12.35");
+  });
+
+  it("is not read for a check pointed at other releases (a fork's `url`)", async () => {
+    const o = await fetchLatestRelease({
+      url: "https://api.github.com/repos/someone/fork/releases?per_page=30",
+      fetchImpl: answering(LIMITED.clone()),
+      readReleaseList: never,
+    });
+    // Caelo's list names Caelo's releases: the fork's check fails instead.
+    expect(!o.reached && o.problem).toBe("rate_limited");
+    expect(!o.reached && o.message).not.toContain("release list");
   });
 
   it("when neither answers, the check fails with GitHub's reason and the list's", async () => {
@@ -274,7 +289,7 @@ describe("fetchLatestRelease — the registry's release list (#2021)", () => {
 describe("predictReleaseRoute (#817)", () => {
   const found = {
     reached: true as const,
-    source: "github" as const,
+    githubFailure: null,
     latestVersion: "99.0.0",
     releaseUrl: null,
     releaseNotes: null,

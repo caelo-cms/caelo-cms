@@ -52,13 +52,33 @@ const RELEASE_LIST_MAX_BYTES = 1_048_576;
 /** A stable SemVer version (no pre-release part, no leading v). */
 const STABLE_VERSION = /^\d+\.\d+\.\d+$/;
 
+/**
+ * A publish date as GitHub writes it (`2026-12-15T16:24:58Z`). Anything else
+ * is no date: the check casts the newest one to a timestamp, and the
+ * scheduler counts the soak period from it, where a string that is no date
+ * would count as a soak period already over.
+ */
+const PublishedAtSchema = z.iso.datetime().max(100);
+
+/** An `https:` address. The admin links to it, so `javascript:` and the like are refused. */
+function isHttpsUrl(value: string): boolean {
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 /** One stable release, as the release check reads it. */
 export const ReleaseListEntrySchema = z.object({
   version: z.string().regex(STABLE_VERSION, "expected a stable version without a leading v"),
-  /** When GitHub published the release (ISO 8601); null when GitHub named no date. */
-  publishedAt: z.string().min(1).max(100).nullable(),
-  /** The release's page on GitHub. */
-  url: z.string().min(1).max(2000).nullable(),
+  /** When GitHub published the release (ISO 8601, UTC); null when GitHub named no date. */
+  publishedAt: PublishedAtSchema.nullable(),
+  /**
+   * The release's page on GitHub, an `https:` address. The admin renders it
+   * as a link, and the list is not signed, so nothing else passes.
+   */
+  url: z.string().min(1).max(2000).refine(isHttpsUrl, "expected an https address").nullable(),
   /** The release notes. Only the newest release carries them. */
   notes: z.string().min(1).max(RELEASE_LIST_NOTES_MAX_CHARS).nullable(),
 });
@@ -96,7 +116,10 @@ interface GitHubListedRelease {
  * left out: they never install automatically and are not what Settings →
  * Updates offers. A tag that is no plain version is not a Caelo release.
  * Newest is by version, not by list position: a fix released for an older
- * line later than a newer release must not become "the newest".
+ * line later than a newer release must not become "the newest". A publish
+ * date that is no ISO date and a page address that is not `https:` become
+ * null (the scheduler then reports the date as unknown and does not count a
+ * soak period; the page shows no link).
  *
  * @returns at most {@link RELEASE_LIST_MAX} entries; empty when the answer
  *   names no stable release
@@ -117,11 +140,13 @@ export function releaseListFromGitHub(json: unknown): ReleaseListEntry[] {
   stable.sort((a, b) => (isNewerVersion(b.version, a.version) ? 1 : -1));
   return stable.slice(0, RELEASE_LIST_MAX).map(({ r, version }, i) => ({
     version,
-    publishedAt:
-      typeof r.published_at === "string" && r.published_at !== ""
-        ? r.published_at.slice(0, 100)
+    publishedAt: PublishedAtSchema.safeParse(r.published_at).success
+      ? (r.published_at as string)
+      : null,
+    url:
+      typeof r.html_url === "string" && r.html_url.length <= 2000 && isHttpsUrl(r.html_url)
+        ? r.html_url
         : null,
-    url: typeof r.html_url === "string" && r.html_url !== "" ? r.html_url.slice(0, 2000) : null,
     notes:
       i === 0 && typeof r.body === "string" && r.body !== ""
         ? r.body.slice(0, RELEASE_LIST_NOTES_MAX_CHARS)
@@ -161,9 +186,43 @@ export type ReleaseListResult =
 const failed = (error: ReleaseArtifactError): ReleaseListResult => ({ ok: false, error });
 
 /**
+ * Read a response body of at most `max` bytes; null when it is longer. Read
+ * in pieces and stopped at the bound, so a registry that sends no
+ * `Content-Length`, or a wrong one, cannot make the reader buffer more.
+ */
+async function readBounded(res: Response, max: number): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (res.body === null) return new Uint8Array(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+/**
  * Fetch the release list from the registry: the artifact tagged
- * {@link RELEASE_LIST_TAG}, its one layer checked against its content digest
- * and its schema.
+ * {@link RELEASE_LIST_TAG}, its release-list layer checked against its
+ * content digest and its schema.
+ *
+ * The artifact must hold exactly one layer of {@link RELEASE_LIST_MEDIA_TYPE}.
+ * Layers of other types are ignored, for the reason unknown keys are: a later
+ * writer may add one (a signature bundle, as the release manifest carries),
+ * and the installs that read the list with this code must still get it.
  *
  * @param deps - `repository` defaults to {@link RELEASE_LIST_REPOSITORY}
  */
@@ -203,23 +262,16 @@ export async function fetchReleaseList(deps: ReleaseArtifactDeps): Promise<Relea
     if (layers.length !== 1 || !layer) {
       return failed({
         code: "artifact-shape",
-        message: "the artifact must hold exactly one release-list layer",
+        message: `the artifact must hold exactly one layer of type ${RELEASE_LIST_MEDIA_TYPE}, it holds ${layers.length}`,
       });
     }
     const blob = await deps.fetch(`${base}/blobs/${layer.digest}`);
     if (!blob.ok) return status(blob.status, `blob ${layer.digest}: HTTP ${blob.status}`);
-    const declared = Number(blob.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > RELEASE_LIST_MAX_BYTES) {
+    const bytes = await readBounded(blob, RELEASE_LIST_MAX_BYTES);
+    if (bytes === null) {
       return failed({
         code: "artifact-shape",
-        message: `the release list is ${declared} bytes, more than the ${RELEASE_LIST_MAX_BYTES} a list may have`,
-      });
-    }
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    if (bytes.length > RELEASE_LIST_MAX_BYTES) {
-      return failed({
-        code: "artifact-shape",
-        message: `the release list is ${bytes.length} bytes, more than the ${RELEASE_LIST_MAX_BYTES} a list may have`,
+        message: `the release list is larger than the ${RELEASE_LIST_MAX_BYTES} bytes a list may have`,
       });
     }
     const actual = await sha256Digest(bytes);
