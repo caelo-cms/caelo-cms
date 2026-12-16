@@ -20,7 +20,7 @@ export function formatCaeloVersion(s: PlatformUpdateStatus): string {
     lines.push(
       s.checkedAt === null
         ? "Newest release: unknown — the hourly release check has not run yet."
-        : `Newest release: unknown — the last release check (${s.checkedAt}) could not reach GitHub.`,
+        : `Newest release: unknown — the last release check (${s.checkedAt}) failed${s.checkFailure ? `: ${s.checkFailure.message}` : "."}`,
     );
   } else if (s.upgradeAvailable) {
     lines.push(
@@ -51,8 +51,18 @@ export function formatCaeloVersion(s: PlatformUpdateStatus): string {
     lines.push(
       "Which shipped plugins it changes, and whether the Owner approved those changes ahead (an unapproved one stops after the update): `get_caelo_update`.",
     );
+  } else if (s.checkFailure !== null) {
+    // #2021 — never "up to date" from a list a failed check left behind.
+    lines.push(
+      `Newest release Caelo knows: ${s.latestVersion}${s.listedAt ? ` (as of ${s.listedAt})` : ""}. Whether a newer one is out is not known.`,
+    );
   } else {
     lines.push(`Newest release: ${s.latestVersion} — this install is up to date.`);
+  }
+  if (s.checkFailure !== null && s.latestVersion !== null) {
+    lines.push(
+      `The last release check (${s.checkFailure.at}) failed: ${s.checkFailure.message} What is shown is what the check before it found; the Owner can try "Check now" on the page.`,
+    );
   }
   lines.push(
     `Updates are installed by the Owner at ${s.updatesPath} (Settings → Updates), which shows the exact command for this install. ` +

@@ -263,11 +263,16 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
     }
     const cache = (
       (await tx.execute(sql`
-        SELECT latest_version, published_at, recent_releases FROM release_check_cache WHERE id = 1
+        SELECT latest_version, published_at, recent_releases,
+               (failed_at IS NOT NULL AND failed_at >= fetched_at) AS check_failed,
+               failed_message
+          FROM release_check_cache WHERE id = 1
       `)) as unknown as {
         latest_version: string | null;
         published_at: Date | string | null;
         recent_releases: unknown;
+        check_failed: boolean;
+        failed_message: string | null;
       }[]
     )[0];
     if (!cache) {
@@ -284,11 +289,19 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
         `release_check_cache.recent_releases does not parse (${recent.error.issues[0]?.message ?? "invalid"}); "Check now" on Settings → Updates rewrites it.`,
       );
     }
+    // #2021 — a check that failed keeps the list for the Owner, who may
+    // install what it names. Nothing installs by itself from it: the newest
+    // release names the withdrawn ones (#1910), and a release this install
+    // has not heard of may have withdrawn the one it knows. So the tick
+    // weighs nothing until a check gets an answer again, as it did while a
+    // failed check still cleared the list.
+    const listKnown = !cache.check_failed;
+    const latestVersion = listKnown ? cache.latest_version : null;
     const listed = autoUpdateCandidates(
-      cache.latest_version === null
+      latestVersion === null
         ? null
-        : { version: cache.latest_version, publishedAt: iso(cache.published_at) },
-      recent === null ? null : recent.data,
+        : { version: latestVersion, publishedAt: iso(cache.published_at) },
+      recent === null || !listKnown ? null : recent.data,
       CAELO_VERSION,
     );
     // The release check moved on between reading the manifests and this
@@ -414,7 +427,7 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
     let decision = decideAutoUpdate({
       policy,
       installedVersion: CAELO_VERSION,
-      latestVersion: cache.latest_version,
+      latestVersion,
       candidates,
       upgraderAvailable: input.upgraderAvailable,
       upgraderProblem: input.upgraderProblem,
@@ -422,6 +435,12 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
       skippedVersion,
       now: new Date(),
     });
+    if (!listKnown && decision.action === "none") {
+      decision = {
+        action: "none",
+        reason: `The last check for new releases failed${cache.failed_message ? ` (${cache.failed_message})` : ""}, so nothing installs by itself until a check gets an answer. The Owner can still install the release Settings → Updates shows.`,
+      };
+    }
 
     // An earlier attempt at the chosen release sent its own emails (6.):
     // no second "available" mail.
@@ -534,13 +553,18 @@ export const platformUpdatesSchedulerTickOp = defineOperation({
       if (added) queued += 1;
     }
 
-    // 7. A request the upgrader never claimed (the start was lost).
-    const stuck = (await tx.execute(sql`
+    // 7. A request the upgrader never claimed (the start was lost). Not
+    // while the last release check failed (#2021): the tick cannot tell
+    // whether a later release withdraws it (the refusal above reads the
+    // newest manifest), so it stays pending until a check gets an answer.
+    const stuck = !listKnown
+      ? []
+      : ((await tx.execute(sql`
       SELECT id::text AS id, route FROM platform_update_requests
        WHERE trigger = 'auto' AND status = 'pending'
          AND requested_at < now() - make_interval(mins => ${AUTO_REQUEST_RESTART_MINUTES})
        ORDER BY requested_at LIMIT 1
-    `)) as unknown as { id: string; route: PlatformUpdateRoute }[];
+    `)) as unknown as { id: string; route: PlatformUpdateRoute }[]);
 
     const waitUntil = decision.action === "wait" ? decision.until : null;
     await tx.execute(sql`

@@ -64,22 +64,34 @@ async function admin<T>(fn: (tx: SQL) => Promise<T>): Promise<T> {
   }
 }
 
-/** Put the last check `minutesAgo` back (null = never checked, the migration's seed). */
+/**
+ * Put the last check `minutesAgo` back (null = never checked, the
+ * migration's seed): a check that got an answer and found `latest`.
+ */
 async function lastCheck(minutesAgo: number | null, latest: string | null = null): Promise<void> {
+  const at =
+    minutesAgo === null
+      ? new Date(0).toISOString()
+      : new Date(Date.now() - minutesAgo * 60_000).toISOString();
   await admin(
     (tx) => tx`
       UPDATE release_check_cache
          SET latest_version = ${latest}, release_url = NULL, release_notes = NULL,
              published_at = NULL, latest_infra_change = NULL, infra_change_from = NULL,
              latest_owner_action = NULL,
-             fetched_at = ${
-               minutesAgo === null
-                 ? new Date(0).toISOString()
-                 : new Date(Date.now() - minutesAgo * 60_000).toISOString()
-             }::timestamptz
+             failed_at = NULL, failed_problem = NULL, failed_message = NULL,
+             listed_at = ${latest === null ? null : at}::timestamptz,
+             fetched_at = ${at}::timestamptz
        WHERE id = 1`,
   );
 }
+
+/** GitHub's answer once the address's unauthenticated quota is used up. */
+const LIMITED = () =>
+  new Response("{}", {
+    status: 403,
+    headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1791993600" },
+  });
 
 async function status(): Promise<PlatformUpdateStatus> {
   const r = await execute(registry, adapter, SYSTEM, "platform_updates.status", {});
@@ -275,15 +287,10 @@ describe("checkReleasesNow + platform_updates.check_now", () => {
     expect((await status()).ownerAction).toBeNull();
   });
 
-  it("a failed check clears the release, stamps the time and says why", async () => {
-    await lastCheck(40, "0.0.1");
-    const gh = github(
-      () =>
-        new Response("{}", {
-          status: 403,
-          headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1791993600" },
-        }),
-    );
+  it("#2021: a failed check keeps the release an earlier check found, and says when and why it failed", async () => {
+    // 40 minutes ago a check found a newer release; now GitHub refuses.
+    await lastCheck(40, "99.0.0");
+    const gh = github(LIMITED);
     const r = await checkReleasesNow({
       registry,
       adapter,
@@ -297,11 +304,90 @@ describe("checkReleasesNow + platform_updates.check_now", () => {
     expect(r.message).toContain("GitHub is limiting how often");
 
     const s = await status();
-    // Not "Up to date": the page reads latestVersion=null + checkedAt as a failed check.
-    expect(s.latestVersion).toBeNull();
-    expect(s.checkedAt).not.toBeNull();
+    // The update stays on offer: one refused request does not take it away.
+    expect(s.latestVersion).toBe("99.0.0");
+    expect(s.upgradeAvailable).toBe(true);
+    expect(s.checkFailure?.problem).toBe("rate_limited");
+    expect(s.checkFailure?.message).toContain("GitHub is limiting how often");
+    // The attempt is new, the list as old as the check that read it.
+    expect(Date.now() - Date.parse(s.checkedAt ?? "")).toBeLessThan(60_000);
+    expect(Date.now() - Date.parse(s.checkFailure?.at ?? "")).toBeLessThan(60_000);
+    expect(Date.now() - Date.parse(s.listedAt ?? "")).toBeGreaterThan(39 * 60_000);
     const rows = await audits(reader.actorId);
     expect(rows.at(-1)?.summary).toContain("check failed (rate_limited)");
+  });
+
+  it("#2021: the next check that gets an answer clears the failure", async () => {
+    await lastCheck(40, "99.0.0");
+    const failed = await checkReleasesNow({
+      registry,
+      adapter,
+      ctx: reader,
+      fetchImpl: github(LIMITED).fetchImpl,
+      ...ROUTE,
+    });
+    expect(failed.ok).toBe(false);
+    // Past the cooldown.
+    await admin(
+      (tx) => tx`
+        UPDATE release_check_cache
+           SET fetched_at = fetched_at - interval '5 minutes',
+               failed_at = failed_at - interval '5 minutes'
+         WHERE id = 1`,
+    );
+    expect((await status()).checkFailure).not.toBeNull();
+
+    const r = await checkReleasesNow({
+      registry,
+      adapter,
+      ctx: reader,
+      fetchImpl: github(RELEASE).fetchImpl,
+      ...ROUTE,
+    });
+    expect(r).toEqual({ ok: true, latestVersion: "99.1.0" });
+    const s = await status();
+    expect(s.latestVersion).toBe("99.1.0");
+    expect(s.checkFailure).toBeNull();
+    expect(Date.now() - Date.parse(s.listedAt ?? "")).toBeLessThan(60_000);
+  });
+
+  it("#2021: a check that fails before any got an answer knows no release, and says why", async () => {
+    await lastCheck(40, null);
+    const r = await checkReleasesNow({
+      registry,
+      adapter,
+      ctx: reader,
+      fetchImpl: github(LIMITED).fetchImpl,
+      ...ROUTE,
+    });
+    expect(r.ok).toBe(false);
+    const s = await status();
+    expect(s.latestVersion).toBeNull();
+    expect(s.upgradeAvailable).toBe(false);
+    expect(s.listedAt).toBeNull();
+    expect(s.checkedAt).not.toBeNull();
+    expect(s.checkFailure?.problem).toBe("rate_limited");
+  });
+
+  it("#2021: a failure an older release's answered check left behind is not the last check's", async () => {
+    // What a release before this one writes when its check gets an answer
+    // after a failure of this one: the release and fetched_at, nothing else.
+    await lastCheck(40, "99.0.0");
+    await admin(
+      (tx) => tx`
+        UPDATE release_check_cache
+           SET failed_at = now() - interval '30 minutes', failed_problem = 'unreachable',
+               failed_message = 'Could not reach GitHub from this server.',
+               latest_version = '99.2.0', fetched_at = now() - interval '10 minutes'
+         WHERE id = 1`,
+    );
+    const s = await status();
+    expect(s.latestVersion).toBe("99.2.0");
+    expect(s.checkFailure).toBeNull();
+    // Read by that check: ten minutes ago, not forty.
+    const listedAgo = Date.now() - Date.parse(s.listedAt ?? "");
+    expect(listedAgo).toBeGreaterThan(9 * 60_000);
+    expect(listedAgo).toBeLessThan(20 * 60_000);
   });
 
   it("refuses within a minute of the last check without asking GitHub", async () => {

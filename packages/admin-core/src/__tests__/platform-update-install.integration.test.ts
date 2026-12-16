@@ -135,8 +135,12 @@ async function sessionRow(sessionHash: string) {
   );
 }
 
+/** The release the last answered check found (a check that got an answer: no failure stored). */
 async function setLatest(version: string | null): Promise<void> {
-  await admin((tx) => tx`UPDATE release_check_cache SET latest_version = ${version} WHERE id = 1`);
+  await admin(
+    (tx) => tx`UPDATE release_check_cache SET latest_version = ${version}, failed_at = NULL,
+      failed_problem = NULL, failed_message = NULL WHERE id = 1`,
+  );
 }
 
 async function wipe(): Promise<void> {
@@ -340,6 +344,23 @@ describe("platform_updates.request rules", () => {
       sessionHash: ownerSession,
     });
     expect(message(unknown)).toContain("not known yet");
+  });
+
+  it("#2021: the Owner installs the known release while the last check failed", async () => {
+    // GitHub refused the last check; the release an earlier one found stays.
+    await admin(
+      (tx) => tx`
+        UPDATE release_check_cache
+           SET fetched_at = now(), failed_at = now(), failed_problem = 'rate_limited',
+               failed_message = 'GitHub is limiting how often this server may ask.'
+         WHERE id = 1`,
+    );
+    await stepUp(owner, ownerSession);
+    const r = await okValue<{ requestId: string }>(owner, "platform_updates.request", {
+      targetVersion: NEWEST,
+      sessionHash: ownerSession,
+    });
+    expect(r.requestId).toMatch(/^[0-9a-f-]{36}$/);
   });
 
   it("allows one request at a time; cancel works only while pending", async () => {

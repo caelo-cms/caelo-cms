@@ -341,6 +341,9 @@
         {#if pageState.detail}
           <p class="text-muted-foreground" data-testid="update-state-detail">{pageState.detail}</p>
         {/if}
+        {#if pageState.checkNote}
+          <p class="text-muted-foreground" data-testid="update-check-note">{pageState.checkNote}</p>
+        {/if}
 
         {#if pluginsStopping && status.upgradeAvailable}
           <p class="text-amber-800 dark:text-amber-300" data-testid="update-plugins-stopping">
@@ -505,7 +508,10 @@
           </details>
         {/if}
       {/if}
-      {#if form?.releaseCheck && form?.error}
+      <!-- The answer to "Check now". A failed check is stored, so its reason
+           shows above already, as the state's detail or in the note; a
+           refusal that is not stored (the one-minute cooldown) shows here. -->
+      {#if form?.releaseCheck && form?.error && form.error !== pageState.detail && !pageState.checkNote?.includes(form.error)}
         <p class="text-destructive" data-testid="release-check-error">{form.error}</p>
       {/if}
     </CardContent>
