@@ -76,7 +76,7 @@ jobs:
         run: |
           docker run -d --name stage-time-pg --network host \
             -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_DB \
-            postgres:17-alpine -c autovacuum=off
+            mirror.gcr.io/library/postgres:17-alpine -c autovacuum=off
           # Over TCP: the image's init phase answers on its socket only.
           for i in $(seq 1 90); do
             docker exec stage-time-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" && break
@@ -178,7 +178,7 @@ jobs:
         run: |
           docker run -d --name chain-pg --network host \
             -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_DB \
-            postgres:17-alpine
+            mirror.gcr.io/library/postgres:17-alpine
           for i in $(seq 1 90); do
             docker exec chain-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" && break
             sleep 1

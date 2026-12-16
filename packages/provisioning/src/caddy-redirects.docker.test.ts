@@ -38,6 +38,12 @@ import {
 } from "./compose.js";
 
 const REQUIRED = process.env.CAELO_CADDY_VALIDATE === "required";
+/**
+ * {@link CADDY_IMAGE} through Google's Docker Hub mirror: the same image by
+ * digest, and CI's runners cannot pull Docker Hub anonymously
+ * (scripts/docker-hub-mirror.test.ts).
+ */
+const MIRRORED_CADDY_IMAGE = `mirror.gcr.io/library/${CADDY_IMAGE}`;
 const dockerUp = Bun.spawnSync(["docker", "info"], { stdout: "ignore", stderr: "ignore" }).success;
 if (!dockerUp && REQUIRED) {
   throw new Error(
@@ -188,7 +194,7 @@ describe.skipIf(!dockerUp)(`self-hosted redirects through ${CADDY_IMAGE}`, () =>
         `${caddyfile}:/etc/caddy/Caddyfile:ro`,
         "-v",
         siteMount,
-        CADDY_IMAGE,
+        MIRRORED_CADDY_IMAGE,
         "caddy",
         "validate",
         "--config",
@@ -219,7 +225,7 @@ describe.skipIf(!dockerUp)(`self-hosted redirects through ${CADDY_IMAGE}`, () =>
       `${join(dir, "Caddyfile")}:/etc/caddy/Caddyfile:ro`,
       "-v",
       `${outputDir()}:${SITE_OUTPUT_ROOT}:ro`,
-      CADDY_IMAGE,
+      MIRRORED_CADDY_IMAGE,
       // The Compose service's command, with the Compose snippet glob.
       "/bin/sh",
       "-c",
