@@ -320,6 +320,15 @@ export class GcsSlotSync {
     return entry;
   }
 
+  /**
+   * Epic #1872 — the provider's hash of `path` in the build staging serves,
+   * or null when that build has no such path (or there is none).
+   */
+  servedHash(path: string): string | null {
+    const files = this.#served?.manifest.files;
+    return files && Object.hasOwn(files, path) ? (files[path]?.hash ?? null) : null;
+  }
+
   /** #1881 — the bytes of `path` in the served build (a provider that lacks them asks). */
   async servedBytes(path: string): Promise<Buffer> {
     const served = this.#served;

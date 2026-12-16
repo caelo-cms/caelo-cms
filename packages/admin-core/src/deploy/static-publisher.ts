@@ -184,10 +184,18 @@ export interface StaticPublisher {
     sourceBuildDir: string;
     /**
      * The staged run's `publish_summary.location` — where its artefact
-     * lives on publishers that keep it remotely (Firebase: the Hosting
-     * version, finalized and never released before). Null when it recorded none.
+     * lives on publishers that keep it remotely (GCS: its staging slot;
+     * Firebase: the Stage's Hosting version, which names only what that
+     * Stage changed). Null when it recorded none.
      */
     sourceLocation: string | null;
+    /**
+     * Epic #1872 — the staged run's staging slot (`publish_summary.stagingLocation`,
+     * `_slots/a`): the full staged build, which Firebase's Publish live
+     * reads its files and config from. Null when it recorded none (a run
+     * staged before slots existed).
+     */
+    sourceStagingLocation?: string | null;
     fromTarget: DeployTarget;
     toTarget: DeployTarget;
     /** site_defaults.site_base_url — the absolute base of the
@@ -207,6 +215,21 @@ export interface StaticPublisher {
      */
     beforeRelease?: () => Promise<void>;
   }): Promise<PromoteSummary>;
+
+  /**
+   * Epic #1872 — called once a Stage is recorded: delete what the provider
+   * keeps of the staged builds in `locations` (earlier Stages' recorded
+   * `publish_summary.location`s) that nothing reads any more. Never
+   * `keepLocation` (the recorded Stage: Publish live ships it), never what
+   * is live. A location already gone counts as done; one that fails is
+   * reported, and the next Stage tries it again. Present where a Stage
+   * leaves something behind that is not overwritten (Firebase: a Hosting
+   * version per Stage).
+   */
+  retireStagedBuilds?(args: { keepLocation: string; locations: readonly string[] }): Promise<{
+    readonly retired: readonly string[];
+    readonly failed: readonly { readonly location: string; readonly error: string }[];
+  }>;
 
   /**
    * Sync a prior succeeded build's artifact into the destination's

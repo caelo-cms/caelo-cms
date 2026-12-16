@@ -302,6 +302,7 @@ async function stageAndPublish(
       sourceRunId: runId,
       sourceBuildDir: built.buildDir,
       sourceLocation: staged.location,
+      sourceStagingLocation: location,
       fromTarget: STAGING,
       toTarget: PRODUCTION,
       siteBaseUrl: SITE_BASE_URL,

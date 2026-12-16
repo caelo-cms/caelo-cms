@@ -683,6 +683,40 @@ export const startTriggerOp = defineOperation({
   },
 });
 
+/**
+ * Epic #1872 — how many earlier Stages' recorded locations a Stage hands
+ * the publisher to retire ({@link StaticPublisher.retireStagedBuilds}): the
+ * one it replaced, and a few before it whose retirement may have failed,
+ * so a failure is tried again by the next Stages.
+ */
+export const RETIRED_STAGES_LOOKBACK = 5;
+
+export const supersededStagedLocationsOp = defineOperation({
+  name: "deploy.superseded_staged_locations",
+  readScope: "request",
+  // A step of deploy.trigger after a Stage is recorded, run under the
+  // trigger's own context; it reads run rows and decides nothing.
+  actorScope: ["human", "ai", "system"],
+  database: "cms_admin",
+  input: z.object({ runId: z.string().uuid(), targetId: z.string().uuid() }).strict(),
+  output: z.object({ locations: z.array(z.string()) }),
+  handler: async (_ctx, input, tx) => {
+    // deploy_runs_target_idx (target_id, started_at DESC): the few newest
+    // runs of the target, never the whole history.
+    const rows = (await tx.execute(sql`
+      SELECT publish_summary->>'location' AS location
+      FROM deploy_runs
+      WHERE target_id = ${input.targetId}::uuid
+        AND status = 'succeeded'
+        AND id <> ${input.runId}::uuid
+        AND publish_summary->>'location' IS NOT NULL
+      ORDER BY started_at DESC
+      LIMIT ${RETIRED_STAGES_LOOKBACK}
+    `)) as unknown as { location: string }[];
+    return ok({ locations: rows.map((r) => r.location) });
+  },
+});
+
 export const finishTriggerOp = defineOperation({
   name: "deploy.finish_trigger",
   // Why site-wide: recording a build records the whole site's build output.
@@ -1089,6 +1123,53 @@ async function drainForStage(
 }
 
 /**
+ * Epic #1872 — hand the publisher the recorded locations of the Stages
+ * before `runId` on its target to retire
+ * ({@link StaticPublisher.retireStagedBuilds}). Never fails the Stage, which
+ * is recorded already: what is not retired now, the next Stages try again
+ * ({@link RETIRED_STAGES_LOOKBACK} of them look back).
+ */
+async function retireSupersededStages(
+  deps: Pick<OperationSteps, "adapter" | "registry">,
+  sys: ExecutionContext,
+  publisher: StaticPublisher,
+  args: { readonly runId: string; readonly targetId: string; readonly keepLocation: string },
+): Promise<void> {
+  if (!publisher.retireStagedBuilds) return;
+  const listed = await execute(
+    deps.registry,
+    deps.adapter,
+    sys,
+    "deploy.superseded_staged_locations",
+    { runId: args.runId, targetId: args.targetId },
+  );
+  if (!listed.ok) {
+    console.error("[deploy] the earlier Stages to retire could not be read; the next Stage tries", {
+      runId: args.runId,
+      error: describeError(listed.error),
+    });
+    return;
+  }
+  try {
+    const done = await publisher.retireStagedBuilds({
+      keepLocation: args.keepLocation,
+      locations: (listed.value as { locations: string[] }).locations,
+    });
+    if (done.failed.length > 0) {
+      console.error("[deploy] some earlier Stages were not retired; the next Stage tries again", {
+        runId: args.runId,
+        failed: done.failed,
+      });
+    }
+  } catch (e) {
+    console.error("[deploy] earlier Stages were not retired; the next Stage tries again", {
+      runId: args.runId,
+      error: e instanceof Error ? e.message : String(e),
+    });
+  }
+}
+
+/**
  * Review of #1883 — what a stopped build answers. Only a Stage the request
  * limit stopped asks to be staged again: an operator's Stop was a person's
  * decision, and a production build continues nothing (it builds every page
@@ -1303,7 +1384,8 @@ async function runTrigger(
       timer.lap("prepare");
       return await fail(`publish failed: ${e instanceof Error ? e.message : String(e)}`);
     }
-    // #1877 — where a Publish live copies out of the staging slots (gcp),
+    // #1877 — where a Publish live copies out of the staging slots (gcp) or
+    // reads from them (gcp-firebase, epic #1872),
     // the Stage pins the slot it fills: it waits only for a Publish live
     // copying that very slot, never for one copying the slot staging serves.
     if (publisher.promoteReadsStagingSlot && plan.target.env === "staging") {
@@ -1682,6 +1764,22 @@ async function runTrigger(
           error: e instanceof Error ? e.message : String(e),
         });
       });
+    }
+    // Epic #1872 — what earlier Stages left with the provider that nothing
+    // reads any more (Firebase: their Hosting versions) goes now that this
+    // one is recorded. Off the Stage's outcome: a failure is logged, and the
+    // next Stages try again.
+    if (
+      plan.target.env === "staging" &&
+      publisher.retireStagedBuilds &&
+      typeof publishSummary.location === "string"
+    ) {
+      await retireSupersededStages({ adapter, registry }, sys, publisher, {
+        runId,
+        targetId: plan.target.id,
+        keepLocation: publishSummary.location,
+      });
+      timer.lap("retire-staged");
     }
     const heldBack = (finished.value as { redirectsHeldBack: string | null }).redirectsHeldBack;
     if (heldBack !== null) {

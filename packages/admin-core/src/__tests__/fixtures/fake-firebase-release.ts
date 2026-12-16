@@ -12,6 +12,17 @@
  * `populateFiles` call with its number of entries, every upload, and the
  * most uploads and `populateFiles` calls in flight at once. Calls take
  * `latencyMs`, so the ones the publisher keeps in flight overlap.
+ *
+ * Epic #1872 — and what Publish live builds its version with, as measured on
+ * a real site on 2026-12-16 (docs/dev/firebase-hosting-versions.md):
+ * `versions:clone` as a long-running operation (a copy of every file and the
+ * config, `finalize` honoured), a file listing in pages of `pageSize` (1,000
+ * by default, at most 10,000), `populateFiles` with an empty hash removing a
+ * path, and DELETE marking a version DELETED while its hashes stay
+ * reusable. A clone with a filter is refused outright: on a real site
+ * `exclude` drops files silently above about 10,000 of them, and the
+ * publisher must never send one. `cloneDropsFiles` makes the next clones
+ * incomplete, for the publisher's check of a clone.
  */
 
 import { gunzipSync } from "node:zlib";
@@ -34,11 +45,24 @@ export interface FakeVersion {
   config: VersionConfig;
   files: Record<string, string>;
   status: string;
+  /** Order of creation: a version created later has a larger one. */
+  created: number;
 }
 
 /** In-memory Firebase Hosting: just enough of the REST API. */
 export class FakeFirebase {
   versions = new Map<string, FakeVersion>();
+  /** Versions deleted (DELETE): a GET still answers them, with status DELETED. */
+  deletedVersions = new Map<string, FakeVersion>();
+  /** `versions:clone` calls, each with the body it was sent. */
+  readonly clones: { sourceVersion: string; finalize: boolean }[] = [];
+  /** Files the next clone leaves out (a clone Hosting cut short), then back to 0. */
+  cloneDropsFiles = 0;
+  /** Polls of a clone operation before it is done. */
+  clonePolls = 1;
+  /** File listings: the `pageSize` each page was asked with (null: none). */
+  readonly listPageSizes: (number | null)[] = [];
+  #operations = new Map<string, { left: number; versionName: string; status: string }>();
   channels = new Map<string, string[]>(); // channelId → versionNames (newest first)
   live: string[] = []; // versionNames released on the live channel (newest first)
   blobs = new Map<string, Buffer>(); // sha256 → gzipped body
@@ -100,6 +124,8 @@ export class FakeFirebase {
   failLiveReads = new Set<string>();
   /** Channels whose DELETE answers 503, as a transient API failure would. */
   failDelete = new Set<string>();
+  /** Version ids whose DELETE answers 503. */
+  failVersionDelete = new Set<string>();
   private seq = 0;
   /** The origin the live channel serves at (`https://<site>.web.app/`). */
   readonly liveOrigin: string;
@@ -131,7 +157,7 @@ export class FakeFirebase {
   /** Seed a staging version the way a pre-fix publisher created it. */
   seedVersion(channelId: string, config: VersionConfig, files: Record<string, string>): void {
     const id = `seed${++this.seq}`;
-    this.versions.set(id, { config, files, status: "FINALIZED" });
+    this.versions.set(id, { config, files, status: "FINALIZED", created: this.seq });
     this.channels.set(channelId, [this.versionName(id)]);
     this.lastFinalized = this.versionName(id);
     this.lifetimes.create(channelId, "604800s");
@@ -180,14 +206,60 @@ export class FakeFirebase {
     this.requests.set(kind, (this.requests.get(kind) ?? 0) + 1);
     const params = new URLSearchParams(query);
     const populate = route.match(/^sites\/[^/]+\/versions\/([^/:]+):populateFiles$/);
+    const operation = route.match(/^sites\/[^/]+\/versions\/[^/:]+\/operations\/([^/]+)$/);
     const files = route.match(/^sites\/[^/]+\/versions\/([^/:]+)\/files$/);
     const version = route.match(/^sites\/[^/]+\/versions\/([^/:]+)$/);
     const channelReleases = route.match(/^sites\/[^/]+\/channels\/([^/]+)\/releases$/);
 
     if (method === "POST" && route === `sites/${this.site}/versions`) {
       const id = `v${++this.seq}`;
-      this.versions.set(id, { config: parsed.config ?? {}, files: {}, status: "CREATED" });
+      this.versions.set(id, {
+        config: parsed.config ?? {},
+        files: {},
+        status: "CREATED",
+        created: this.seq,
+      });
       return json({ name: this.versionName(id) });
+    }
+    if (method === "POST" && route === `sites/${this.site}/versions:clone`) {
+      if (parsed.include !== undefined || parsed.exclude !== undefined) {
+        throw new Error(
+          "versions:clone with a filter: on a real site `exclude` drops files silently above about 10,000 (docs/dev/firebase-hosting-versions.md); never send one",
+        );
+      }
+      const sourceVersion = String(parsed.sourceVersion ?? "");
+      const source = this.versions.get(sourceVersion.split("/").pop() ?? "");
+      if (!source) return new Response(JSON.stringify({ error: "no source" }), { status: 404 });
+      const finalize = parsed.finalize === true;
+      this.clones.push({ sourceVersion, finalize });
+      const files = { ...source.files };
+      for (const path of Object.keys(files).slice(0, this.cloneDropsFiles)) delete files[path];
+      this.cloneDropsFiles = 0;
+      const id = `v${++this.seq}`;
+      const status = finalize ? "FINALIZED" : "CREATED";
+      this.versions.set(id, {
+        config: structuredClone(source.config),
+        files,
+        status,
+        created: this.seq,
+      });
+      const op = `op${this.seq}`;
+      this.#operations.set(op, {
+        left: this.clonePolls,
+        versionName: this.versionName(id),
+        status,
+      });
+      return json({ name: `${this.versionName(id)}/operations/${op}`, done: false });
+    }
+    if (method === "GET" && operation) {
+      const op = this.#operations.get(operation[1]!);
+      if (!op) return new Response(JSON.stringify({ error: "no operation" }), { status: 404 });
+      op.left -= 1;
+      return json(
+        op.left > 0
+          ? { name: route, done: false }
+          : { name: route, done: true, response: { name: op.versionName, status: op.status } },
+      );
     }
     if (populate) {
       this.populateCalls += 1;
@@ -203,9 +275,14 @@ export class FakeFirebase {
       const m = populate;
       const v = this.versions.get(m[1]!);
       if (!v) throw new Error("populate on unknown version");
-      // Calls add up (the publisher populates in batches, as firebase-tools does).
-      v.files = { ...v.files, ...parsed.files };
-      const batch = Object.values(parsed.files as Record<string, string>);
+      if (v.status !== "CREATED") throw new Error(`populate on a ${v.status} version`);
+      // Calls add up (the publisher populates in batches, as firebase-tools
+      // does); an empty hash takes the path out of the version.
+      for (const [path, hash] of Object.entries(parsed.files as Record<string, string>)) {
+        if (hash === "") delete v.files[path];
+        else v.files[path] = hash;
+      }
+      const batch = Object.values(parsed.files as Record<string, string>).filter((h) => h !== "");
       const required = [...new Set(batch)].filter((h) => !this.blobs.has(h));
       return json({ uploadRequiredHashes: required, uploadUrl: `${UPLOAD}${m[1]}` });
     }
@@ -213,16 +290,35 @@ export class FakeFirebase {
       const m = files;
       const v = this.versions.get(m[1]!);
       if (!v) throw new Error("files of unknown version");
+      const asked = params.get("pageSize");
+      this.listPageSizes.push(asked === null ? null : Number(asked));
+      const size = Math.min(asked === null ? 1000 : Number(asked), 10_000);
+      const from = Number(params.get("pageToken") ?? "0");
+      const all = Object.entries(v.files);
+      const page = all.slice(from, from + size);
       return json({
-        files: Object.entries(v.files).map(([p, hash]) => ({ path: p, hash, status: "ACTIVE" })),
+        files: page.map(([p, hash]) => ({ path: p, hash, status: "ACTIVE" })),
+        ...(from + size < all.length ? { nextPageToken: String(from + size) } : {}),
       });
     }
     if (version) {
       const m = version;
+      const deleted = this.deletedVersions.get(m[1]!);
+      if (deleted) {
+        // A deleted version still answers, as DELETED; deleting it again is a no-op.
+        return json({ name: this.versionName(m[1]!), config: deleted.config, status: "DELETED" });
+      }
       const v = this.versions.get(m[1]!);
-      if (!v) throw new Error("unknown version");
+      if (!v) return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
       if (method === "DELETE") {
+        if (this.failVersionDelete.has(m[1]!)) {
+          return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
+        }
+        if (this.live.includes(this.versionName(m[1]!))) {
+          return new Response(JSON.stringify({ error: "a released version" }), { status: 400 });
+        }
         this.versions.delete(m[1]!);
+        this.deletedVersions.set(m[1]!, { ...v, status: "DELETED" });
         return json({});
       }
       if (method === "PATCH") {
@@ -234,7 +330,7 @@ export class FakeFirebase {
         if (mask.includes("config")) v.config = parsed.config ?? {};
         return json({});
       }
-      return json({ name: this.versionName(m[1]!), config: v.config });
+      return json({ name: this.versionName(m[1]!), config: v.config, status: v.status });
     }
     if (method === "GET" && route === `sites/${this.site}/channels`) {
       // Two pages, so pruning has to follow nextPageToken.

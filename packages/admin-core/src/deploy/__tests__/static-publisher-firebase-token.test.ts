@@ -7,8 +7,8 @@
  * the metadata server hands out a cached token that can be minutes from
  * expiring, and a six-minute build failed with 401 ACCESS_TOKEN_EXPIRED.
  *
- * Publish live has the same shape: it lists every file of the staged
- * version, populates the copy and then waits on the lease fence
+ * Publish live has the same shape: it reads the staged build from its
+ * staging slot, makes the live version and then waits on the lease fence
  * (`beforeRelease`), which can take minutes, before the release.
  *
  * The real publisher runs against an in-memory Hosting that refuses an
@@ -17,6 +17,7 @@
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,8 +27,9 @@ import {
   EMPTY_CSP_FACTS,
   SECURITY_HEADERS_BUILD_FILE,
   STATIC_FILES_MANIFEST_FILE,
+  stagedManifestKey,
 } from "@caelo-cms/shared";
-import type { DeployTarget } from "@caelo-cms/static-generator";
+import { type DeployTarget, gzipHostingBytes } from "@caelo-cms/static-generator";
 // Snapshot the real module so afterAll can undo the process-global
 // mock.module below (issue #305 — same pattern as the promote test).
 import * as realGoogleAuth from "google-auth-library";
@@ -35,6 +37,8 @@ import {
   assetReferences,
   writeAssetReferences,
 } from "../../__tests__/fixtures/asset-references.js";
+import { fakeStagingBucket } from "../../__tests__/fixtures/fake-staging-bucket.js";
+import { setStagingBucketForTests } from "../staging-slots.js";
 
 const realGoogleAuthExports = { ...realGoogleAuth };
 
@@ -68,6 +72,8 @@ class TokenCheckingHosting {
   readonly expired = new Set<string>();
   /** The token of every accepted request, in order, by kind. */
   readonly seen: { kind: string; token: string }[] = [];
+  /** Each version's files, as populated. */
+  readonly files = new Map<string, Record<string, string>>();
   #seq = 0;
 
   readonly fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -99,9 +105,15 @@ class TokenCheckingHosting {
       this.seen.push({ kind: "create", token });
       return json({ name: `sites/${SITE}/versions/v${++this.#seq}` });
     }
+    if (method === "GET" && route === `sites/${SITE}/channels/live/releases`) {
+      this.seen.push({ kind: "live", token });
+      return json({ releases: [] });
+    }
     if (route.endsWith(":populateFiles")) {
       this.seen.push({ kind: "populate", token });
       const files = JSON.parse(String(init?.body)).files as Record<string, string>;
+      const id = route.split("/").pop()?.replace(":populateFiles", "") ?? "";
+      this.files.set(id, { ...this.files.get(id), ...files });
       return json({
         uploadRequiredHashes: [...new Set(Object.values(files))],
         uploadUrl: `${UPLOAD}v`,
@@ -117,7 +129,14 @@ class TokenCheckingHosting {
     }
     if (method === "GET" && /^sites\/[^/]+\/versions\/[^/]+\/files$/.test(route)) {
       this.seen.push({ kind: "list", token });
-      return json({ files: [{ path: "/index.html", hash: "a".repeat(64), status: "ACTIVE" }] });
+      const id = route.split("/")[3] ?? "";
+      return json({
+        files: Object.entries(this.files.get(id) ?? {}).map(([path, hash]) => ({
+          path,
+          hash,
+          status: "ACTIVE",
+        })),
+      });
     }
     if (method === "GET" && /^sites\/[^/]+\/versions\/[^/]+$/.test(route)) {
       this.seen.push({ kind: "config", token });
@@ -223,11 +242,39 @@ describe("Firebase build upload — #1632 token lifetime", () => {
   });
 
   it("Publish live releases with a fresh token after a long wait at the lease fence", async () => {
+    // The staged build in its staging slot: the site files and one page.
+    const slots = fakeStagingBucket();
+    setStagingBucketForTests(slots.bucket);
+    const runId = "0b7c0d6e-1111-4111-8111-111111111111";
+    const built: Record<string, string> = {
+      _redirects: "# generated\n",
+      [STATIC_FILES_MANIFEST_FILE]: JSON.stringify({ version: 1, files: [] }),
+      [SECURITY_HEADERS_BUILD_FILE]: JSON.stringify(
+        composeSiteHeaders(DEFAULT_SITE_SECURITY_POLICY, EMPTY_CSP_FACTS),
+      ),
+      "routing-manifest.json": JSON.stringify({ env: "staging", envNoindexInHtml: false }),
+      "index.html": "<html><body>home</body></html>",
+    };
+    const files: Record<string, { type: string; hash: string }> = {};
+    for (const [rel, body] of Object.entries(built)) {
+      slots.objects.set(`_slots/a/${rel}`, Buffer.from(body));
+      const hash = createHash("sha256")
+        .update(gzipHostingBytes(Buffer.from(body)))
+        .digest("hex");
+      files[rel] = { type: "text/plain", hash };
+    }
+    slots.objects.set(
+      stagedManifestKey("_slots/a"),
+      Buffer.from(
+        JSON.stringify({ version: 1, runId, pageUrlStyle: "directory", files, assets: [] }),
+      ),
+    );
     const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
     const summary = await firebaseHostingPublisher.promoteToProduction({
-      sourceRunId: "run-staged",
+      sourceRunId: runId,
       sourceBuildDir: buildDir,
       sourceLocation: `sites/${SITE}/versions/staged`,
+      sourceStagingLocation: "_slots/a",
       fromTarget: PRODUCTION,
       toTarget: PRODUCTION,
       siteBaseUrl: "https://example.test",
@@ -238,16 +285,11 @@ describe("Firebase build upload — #1632 token lifetime", () => {
         adc.token = "token-2";
       },
     });
+    setStagingBucketForTests(null);
     expect(summary.location).toBe(`sites/${SITE}/versions/v1`);
-    expect(hosting.seen.map((s) => s.kind)).toEqual([
-      "config",
-      "list",
-      "create",
-      "populate",
-      "upload",
-      "finalize",
-      "release",
-    ]);
+    // Nothing live yet: a version that names every file, uploaded from the slot.
+    const kinds = hosting.seen.map((s) => s.kind).filter((k, i, all) => k !== all[i - 1]);
+    expect(kinds).toEqual(["live", "create", "populate", "upload", "list", "finalize", "release"]);
     expect(hosting.seen.at(-1)).toEqual({ kind: "release", token: "token-2" });
   });
 

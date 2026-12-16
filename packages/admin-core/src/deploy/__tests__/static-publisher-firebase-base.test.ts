@@ -4,15 +4,17 @@
  * Epic #1872 — a gcp-firebase Stage whose build starts from the one staging
  * serves. The build hands over what it changed and names what it removed;
  * the staging slot carries the rest over without a request per file, and
- * only the changed files' bytes reach Hosting. The new Hosting version
- * still names every file of the site (a version lists what it serves), one
- * `populateFiles` call per 1,000 files, by the hashes the served slot's
- * manifest holds.
+ * only the changed files' bytes reach Hosting. The Stage's Hosting version
+ * names only what the Stage changed (and the three site files its config is
+ * made from): it parks new bytes, nothing more. Publish live then makes the
+ * full version from the live one (firebase-live-version.ts): a clone, the
+ * delta to the staged build, a check of the result.
  *
  * The real publisher against Hosting and the staging bucket in memory.
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,7 +27,11 @@ import {
   type StagedManifest,
   stagedManifestKey,
 } from "@caelo-cms/shared";
-import type { AssetReference, DeployTarget } from "@caelo-cms/static-generator";
+import {
+  type AssetReference,
+  type DeployTarget,
+  gzipHostingBytes,
+} from "@caelo-cms/static-generator";
 // Snapshot the real module so afterAll can undo the process-global
 // mock.module below (issue #305 — same pattern as the promote test).
 import * as realGoogleAuth from "google-auth-library";
@@ -90,7 +96,12 @@ const SITE_FILES: Record<string, string> = {
     composeSiteHeaders(DEFAULT_SITE_SECURITY_POLICY, EMPTY_CSP_FACTS),
   ),
   "robots.txt": "User-agent: *\nDisallow: /\n",
+  // The generator's own record: its pages carry no environment-level noindex.
+  "routing-manifest.json": JSON.stringify({ env: "staging", envNoindexInHtml: false }),
 };
+
+/** The site files every Stage's version names: its config is made from them. */
+const SITE_CONFIG_FILES = ["_redirects", STATIC_FILES_MANIFEST_FILE, SECURITY_HEADERS_BUILD_FILE];
 
 /** `n` pages, `p0/index.html` … */
 function pages(n: number): Record<string, string> {
@@ -222,7 +233,7 @@ function counters() {
 }
 
 describe("firebaseHostingPublisher — a build that starts from the one staging serves (epic #1872)", () => {
-  it("sends Hosting only the changed page and still names every file in the version", async () => {
+  it("sends Hosting only the changed page, and its version names only that page and the site files", async () => {
     const all = { ...SITE_FILES, ...pages(30) };
     const served = await twoStages(all);
     const counted = counters();
@@ -236,24 +247,21 @@ describe("firebaseHostingPublisher — a build that starts from the one staging 
     const version = versionOf(summary);
     expect(version.status).toBe("FINALIZED");
     expect(Object.keys(version.files).sort()).toEqual(
-      Object.keys(all)
-        .map((p) => `/${p}`)
-        .sort(),
+      ["/p7/index.html", ...SITE_CONFIG_FILES.map((p) => `/${p}`)].sort(),
     );
     expect(fake.fileBody(version, "/p7/index.html")).toBe("<p>page 7, edited</p>");
-    expect(fake.fileBody(version, "/p8/index.html")).toBe("<p>page 8</p>");
     const asked = counted.since();
-    // One upload. Two populateFiles calls: the page the build put, and the 33
-    // files it took over (the one step that still names every file).
+    // One upload. Two populateFiles calls: the page the build put, and the
+    // three site files its config is made from. None per file of the site.
     expect(asked.uploads).toBe(1);
-    expect(asked.populateSizes).toEqual([1, 33]);
+    expect(asked.populateSizes).toEqual([1, 3]);
     // The slot: the page and its manifest, no copy (it holds the rest already).
     expect(asked.slotWrites).toEqual(["_slots/a/p7/index.html", stagedManifestKey("_slots/a")]);
     expect(asked.slotCopies).toBe(0);
     expect(summary.uploadedCount).toBe(1);
-    expect(summary.skippedUnchangedCount).toBe(33);
+    expect(summary.skippedUnchangedCount).toBe(34);
     expect(summary.stagingLocation).toBe("_slots/a");
-    expect(Object.keys(slotManifest("a").files)).toHaveLength(34);
+    expect(Object.keys(slotManifest("a").files)).toHaveLength(35);
     expect(summary.phases?.map((p) => p.phase)).toContain("base-files");
   });
 
@@ -287,7 +295,7 @@ describe("firebaseHostingPublisher — a build that starts from the one staging 
     ]);
   });
 
-  it("names the files it took over in batches of 1,000", async () => {
+  it("a one-page Stage asks the same of Hosting at any site size", async () => {
     const all = { ...SITE_FILES, ...pages(2_100) };
     const served = await twoStages(all);
     const counted = counters();
@@ -299,15 +307,17 @@ describe("firebaseHostingPublisher — a build that starts from the one staging 
 
     const asked = counted.since();
     expect(asked.uploads).toBe(1);
-    expect(asked.populateSizes).toEqual([1, 103, 1_000, 1_000]);
+    expect(asked.populateSizes).toEqual([1, 3]);
     expect(asked.slotWrites).toHaveLength(2);
-    expect(Object.keys(versionOf(summary).files)).toHaveLength(2_104);
+    expect(Object.keys(versionOf(summary).files)).toHaveLength(4);
+    // The slot holds the whole build: it is what staging serves and Publish live ships.
+    expect(Object.keys(slotManifest("a").files)).toHaveLength(2_105);
   });
 
-  it("uploads a file it took over from the served slot when Hosting no longer holds it", async () => {
+  it("uploads a site file it took over from the served slot when Hosting no longer holds it", async () => {
     const served = await twoStages({ ...SITE_FILES, ...pages(6) });
     const lost = versionOf({ location: fake.lastFinalized ?? "" } as PublishSummary).files[
-      "/p3/index.html"
+      "/_redirects"
     ] as string;
     fake.blobs.delete(lost);
     const counted = counters();
@@ -319,8 +329,10 @@ describe("firebaseHostingPublisher — a build that starts from the one staging 
     const summary = await publish(upload, RUN_3, served);
 
     expect(counted.since().uploads).toBe(1);
-    expect(slots.reads).toContain("_slots/b/p3/index.html");
-    expect(fake.fileBody(versionOf(summary), "/p3/index.html")).toBe("<p>page 3</p>");
+    expect(slots.reads).toContain("_slots/b/_redirects");
+    expect(fake.fileBody(versionOf(summary), "/_redirects")).toBe(SITE_FILES._redirects);
+    // A page it took over is no change: the version does not name it.
+    expect(versionOf(summary).files["/p3/index.html"]).toBeUndefined();
   });
 
   it("drops a removed page from the version and the slot, and Publish live releases the whole site", async () => {
@@ -333,13 +345,14 @@ describe("firebaseHostingPublisher — a build that starts from the one staging 
 
     const version = versionOf(summary);
     expect(version.files["/p1/index.html"]).toBeUndefined();
-    expect(Object.keys(version.files)).toHaveLength(Object.keys(SITE_FILES).length + 5);
+    expect(Object.keys(version.files)).toHaveLength(SITE_CONFIG_FILES.length);
     expect(slotManifest("a").files["p1/index.html"]).toBeUndefined();
     expect(slots.objects.has("_slots/a/p1/index.html")).toBe(false);
 
     const firebase = await publisher();
     await firebase.promoteToProduction({
       sourceLocation: summary.location,
+      sourceStagingLocation: summary.stagingLocation ?? null,
       sourceRunId: RUN_3,
       sourceBuildDir: buildDir,
       fromTarget: STAGING,
@@ -353,7 +366,7 @@ describe("firebaseHostingPublisher — a build that starts from the one staging 
     expect(fake.fileBody(live, "/p0/index.html")).toBe("<p>page 0</p>");
   });
 
-  it("names the media the build references and none the served build alone had", async () => {
+  it("names no media the served build had with the same bytes, and none it no longer references", async () => {
     const kept = await storedMediaReference({
       mediaRoot,
       storageKey: "abc/kept.png",
@@ -376,8 +389,9 @@ describe("firebaseHostingPublisher — a build that starts from the one staging 
     const summary = await publish(upload, RUN_3, served);
 
     const version = versionOf(summary);
-    expect(version.files[`/${kept.path}`]).toBe(kept.gzipSha256);
+    expect(version.files[`/${kept.path}`]).toBeUndefined();
     expect(version.files[`/${dropped.path}`]).toBeUndefined();
+    expect(slotManifest("a").files[kept.path]?.hash).toBe(kept.gzipSha256);
     expect(slotManifest("a").assets).toEqual([kept.path]);
     expect(slotManifest("a").files[dropped.path]).toBeUndefined();
     expect(slots.objects.has(`_slots/a/${dropped.path}`)).toBe(false);
@@ -413,5 +427,245 @@ describe("firebaseHostingPublisher — a build that starts from the one staging 
       /only a Stage starts from a build/,
     );
     await upload.abort?.();
+  });
+});
+
+describe("firebaseHostingPublisher — Publish live makes the full version from the live one (epic #1872)", () => {
+  const SITE_BASE_URL = "https://www.example.com";
+
+  /** A Stage that starts from `base`, puts `puts` and removes `removes`. */
+  async function stageDelta(
+    runId: string,
+    base: string,
+    served: string | null,
+    puts: Record<string, string>,
+    removes: readonly string[] = [],
+    assets: readonly AssetReference[] = [],
+  ): Promise<PublishSummary> {
+    const upload = await open(runId, served);
+    expect(await upload.startFrom?.(base)).toBe(true);
+    upload.describe(assetReferences(buildDir, { mediaRoot, assets }));
+    for (const path of removes) await upload.remove?.(path);
+    for (const [relPath, body] of Object.entries(puts)) {
+      await upload.put({ relPath, body: Buffer.from(body) });
+    }
+    return publish(upload, runId, served);
+  }
+
+  async function publishLive(staged: PublishSummary, runId: string) {
+    const firebase = await publisher();
+    return firebase.promoteToProduction({
+      sourceLocation: staged.location,
+      sourceStagingLocation: staged.stagingLocation ?? null,
+      sourceRunId: runId,
+      sourceBuildDir: buildDir,
+      fromTarget: STAGING,
+      toTarget: PRODUCTION,
+      siteBaseUrl: SITE_BASE_URL,
+      robotsRules: [],
+    });
+  }
+
+  /** Hosting's hash of each file of a build, robots.txt aside (live has its own). */
+  function hashesOf(files: Record<string, string>): Record<string, string> {
+    return Object.fromEntries(
+      Object.entries(files)
+        .filter(([path]) => path !== "robots.txt")
+        .map(([path, body]) => [
+          `/${path}`,
+          createHash("sha256")
+            .update(gzipHostingBytes(Buffer.from(body)))
+            .digest("hex"),
+        ]),
+    );
+  }
+
+  /** The live version's files, robots.txt aside, which must be there. */
+  function liveWithoutRobots(): Record<string, string> {
+    const { "/robots.txt": robots, ...rest } = fake.liveVersion().files;
+    expect(robots).toBeDefined();
+    return rest;
+  }
+
+  it("after several Stages that each changed a little, Publish live serves exactly the full build", async () => {
+    const site: Record<string, string> = { ...SITE_FILES, ...pages(40) };
+    const first = await stageAll(RUN_1, null, site);
+    // Nothing is live yet: the first version names every file.
+    const firstLive = await publishLive(first, RUN_1);
+    expect(fake.clones).toEqual([]);
+    expect(liveWithoutRobots()).toEqual(hashesOf(site));
+
+    // Stage 2: an edit, a removal, a new page. Stage 3: an edit and new redirects.
+    const second = await stageDelta(
+      RUN_2,
+      RUN_1,
+      first.stagingLocation ?? null,
+      { "p2/index.html": "<p>page 2, edited</p>", "new/index.html": "<p>new</p>" },
+      ["p1/index.html"],
+    );
+    const third = await stageDelta(RUN_3, RUN_2, second.stagingLocation ?? null, {
+      "p3/index.html": "<p>page 3, edited</p>",
+      _redirects: "/gone /p0/ 301\n",
+    });
+    delete site["p1/index.html"];
+    Object.assign(site, {
+      "p2/index.html": "<p>page 2, edited</p>",
+      "new/index.html": "<p>new</p>",
+      "p3/index.html": "<p>page 3, edited</p>",
+      _redirects: "/gone /p0/ 301\n",
+    });
+    const populatesBefore = fake.populateSizes.length;
+    const summary = await publishLive(third, RUN_3);
+
+    // A copy of the live version, unfinalized (the fake refuses any filter).
+    expect(fake.clones).toEqual([{ sourceVersion: firstLive.location, finalize: false }]);
+    expect(liveWithoutRobots()).toEqual(hashesOf(site));
+    expect(fake.liveVersion().status).toBe("FINALIZED");
+    expect(fake.fileBody(fake.liveVersion(), "/p3/index.html")).toBe("<p>page 3, edited</p>");
+    expect(fake.fileBody(fake.liveVersion(), "/robots.txt")).toContain("Allow: /");
+    expect(fake.liveVersion().config.redirects).toEqual([
+      expect.objectContaining({ regex: "^/gone/?$", statusCode: 301 }),
+    ]);
+    // One populateFiles: the three changed pages, the new redirects, and
+    // the removed page as an empty hash. None per file of the site.
+    expect(fake.populateSizes.slice(populatesBefore)).toEqual([5]);
+    // Every listing in pages of 10,000.
+    expect(new Set(fake.listPageSizes)).toEqual(new Set([10_000]));
+    expect(summary.location).toBe(fake.live[0] as string);
+    expect(summary.phases?.map((p) => p.phase)).toEqual([
+      "read-staged",
+      "prepare",
+      "list-live",
+      "clone",
+      "populate-delta",
+      "check",
+      "finalize",
+      "release",
+    ]);
+  });
+
+  it("gives up a copy that is not the build and names every file instead", async () => {
+    const site: Record<string, string> = { ...SITE_FILES, ...pages(20) };
+    const first = await stageAll(RUN_1, null, site);
+    await publishLive(first, RUN_1);
+    const second = await stageDelta(RUN_2, RUN_1, first.stagingLocation ?? null, {
+      "p5/index.html": "<p>page 5, edited</p>",
+    });
+    // Hosting cuts the copy short; the publisher's check finds it.
+    fake.cloneDropsFiles = 3;
+    const populatesBefore = fake.populateSizes.length;
+    const summary = await publishLive(second, RUN_2);
+
+    expect(liveWithoutRobots()).toEqual(
+      hashesOf({ ...site, "p5/index.html": "<p>page 5, edited</p>" }),
+    );
+    // The copy is deleted; a new version named every file (robots.txt included).
+    expect(fake.deletedVersions.size).toBe(1);
+    expect(fake.populateSizes.slice(populatesBefore)).toEqual([1, Object.keys(site).length]);
+    expect(summary.phases?.map((p) => p.phase)).toContain("populate-all");
+  });
+
+  it("uploads from the staging slot what Hosting no longer holds, pages and media alike", async () => {
+    const logo = await storedMediaReference({
+      mediaRoot,
+      storageKey: "abc/logo.png",
+      path: "_assets/logo.0123456789abcdef.png",
+      bytes: new Uint8Array(Array.from({ length: 70_000 }, (_, i) => (i * 7) % 251)),
+    });
+    const site = { ...SITE_FILES, ...pages(6) };
+    const first = await stageAll(RUN_1, null, site, [logo]);
+    await publishLive(first, RUN_1);
+    const second = await stageDelta(
+      RUN_2,
+      RUN_1,
+      first.stagingLocation ?? null,
+      { "p5/index.html": "<p>page 5, edited</p>" },
+      [],
+      [logo],
+    );
+    // Hosting lost the bytes of the changed page and of the medium.
+    fake.blobs.delete(versionOf(second).files["/p5/index.html"] as string);
+    fake.blobs.delete(logo.gzipSha256);
+    fake.live.length = 0;
+    const uploadsBefore = fake.uploadCount;
+    slots.reads.length = 0;
+    await publishLive(second, RUN_2);
+
+    expect(fake.uploadCount - uploadsBefore).toBe(2);
+    expect(slots.reads).toContain(`${second.stagingLocation}/p5/index.html`);
+    expect(slots.reads).toContain(`${second.stagingLocation}/${logo.path}`);
+    expect(fake.fileBody(fake.liveVersion(), "/p5/index.html")).toBe("<p>page 5, edited</p>");
+    expect(fake.liveVersion().files[`/${logo.path}`]).toBe(logo.gzipSha256);
+  });
+
+  it("refuses a staged build its slot no longer holds: a later Stage replaced it", async () => {
+    const site = { ...SITE_FILES, ...pages(3) };
+    const first = await stageAll(RUN_1, null, site);
+    const second = await stageDelta(RUN_2, RUN_1, first.stagingLocation ?? null, {
+      "p0/index.html": "<p>x</p>",
+    });
+    await stageDelta(RUN_3, RUN_2, second.stagingLocation ?? null, { "p1/index.html": "<p>y</p>" });
+    await expect(publishLive(first, RUN_1)).rejects.toThrow(/a later Stage replaced it/);
+    expect(fake.live).toEqual([]);
+  });
+
+  it("refuses a staged run that recorded no staging slot", async () => {
+    const first = await stageAll(RUN_1, null, { ...SITE_FILES, ...pages(2) });
+    await expect(
+      publishLive({ ...first, stagingLocation: undefined } as PublishSummary, RUN_1),
+    ).rejects.toThrow(/recorded no staging slot/);
+    expect(fake.live).toEqual([]);
+  });
+
+  it("retires earlier Stages' versions, never the recorded one or the live one, and tries a failed one again", async () => {
+    const site = { ...SITE_FILES, ...pages(3) };
+    const first = await stageAll(RUN_1, null, site);
+    const live = await publishLive(first, RUN_1);
+    const second = await stageDelta(RUN_2, RUN_1, first.stagingLocation ?? null, {
+      "p0/index.html": "<p>x</p>",
+    });
+    const third = await stageDelta(RUN_3, RUN_2, second.stagingLocation ?? null, {
+      "p1/index.html": "<p>y</p>",
+    });
+    const firebase = await publisher();
+    const id = (location: string) => location.split("/").pop() as string;
+    fake.failVersionDelete.add(id(second.location));
+    const once = await firebase.retireStagedBuilds?.({
+      keepLocation: third.location,
+      locations: [second.location, first.location, live.location, third.location, "elsewhere"],
+    });
+    expect(once?.retired).toEqual([first.location]);
+    expect(once?.failed.map((f) => f.location)).toEqual([second.location]);
+    expect(fake.versions.has(id(third.location))).toBe(true);
+    expect(fake.versions.has(id(live.location))).toBe(true);
+
+    fake.failVersionDelete.clear();
+    const again = await firebase.retireStagedBuilds?.({
+      keepLocation: third.location,
+      locations: [second.location, first.location],
+    });
+    expect(again).toEqual({ retired: [second.location], failed: [] });
+
+    // Hosting keeps a deleted version's hashes: Publish live uploads nothing.
+    const uploadsBefore = fake.uploadCount;
+    await publishLive(third, RUN_3);
+    expect(fake.uploadCount).toBe(uploadsBefore);
+    expect(fake.fileBody(fake.liveVersion(), "/p0/index.html")).toBe("<p>x</p>");
+  });
+
+  it("rolls back only production: a Stage's version is not a whole build", async () => {
+    const firebase = await publisher();
+    const first = await stageAll(RUN_1, null, { ...SITE_FILES, ...pages(2) });
+    await expect(
+      firebase.rollback({
+        targetBuildId: RUN_1,
+        sourceBuildDir: buildDir,
+        target: STAGING,
+        siteBaseUrl: SITE_BASE_URL,
+        robotsRules: [],
+        sourceLocation: first.location,
+      }),
+    ).rejects.toThrow(/staging target, and a rollback releases on the live site/);
+    expect(fake.live).toEqual([]);
   });
 });

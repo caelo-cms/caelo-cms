@@ -85,7 +85,12 @@ const SLUGS = [PAGE_SLUG, "home", DRAFT_SLUG];
 const OWNER_ID = "00000000-0000-0000-0000-0000000678a1";
 const EDITOR_ID = "00000000-0000-0000-0000-0000000678a2";
 
-/** Just enough Firebase Hosting for Stage, Publish live and pruning. */
+/**
+ * Just enough Firebase Hosting for Stage, Publish live and pruning. Epic
+ * #1872 — Publish live copies the live version (`versions:clone`, an
+ * operation done at once here), populates the delta (an empty hash takes a
+ * path out) and lists the result; a Stage's earlier versions are deleted.
+ */
 class FakeFirebase {
   versions = new Map<string, { config: unknown; files: Record<string, string> }>();
   channels = new Map<string, string>(); // channelId → url
@@ -125,15 +130,35 @@ class FakeFirebase {
       this.versions.set(id, { config: parsed.config, files: {} });
       return json({ name: `sites/${SITE}/versions/${id}` });
     }
+    if (method === "POST" && route === `sites/${SITE}/versions:clone`) {
+      if (parsed.include !== undefined || parsed.exclude !== undefined) {
+        throw new Error("versions:clone with a filter: never sent (it drops files silently)");
+      }
+      const source = this.versions.get(String(parsed.sourceVersion).split("/").pop() ?? "");
+      if (!source) return new Response("{}", { status: 404 });
+      const id = `v${++this.seq}`;
+      this.versions.set(id, { config: source.config, files: { ...source.files } });
+      return json({
+        name: `sites/${SITE}/versions/${id}/operations/op`,
+        done: true,
+        response: { name: `sites/${SITE}/versions/${id}` },
+      });
+    }
+    if (method === "GET" && route === `sites/${SITE}/channels/live/releases`) {
+      return json({ releases: this.live.map((name) => ({ version: { name } })) });
+    }
     const populate = route.match(/versions\/([^/:]+):populateFiles$/);
     if (populate) {
       await this.onPopulate?.();
       const v = this.versions.get(populate[1] ?? "");
       if (!v) throw new Error("populate on unknown version");
-      v.files = { ...v.files, ...parsed.files };
+      for (const [path, hash] of Object.entries(parsed.files as Record<string, string>)) {
+        if (hash === "") delete v.files[path];
+        else v.files[path] = hash;
+      }
       return json({
         uploadRequiredHashes: Object.values(parsed.files as Record<string, string>).filter(
-          (h) => !this.blobs.has(h),
+          (h) => h !== "" && !this.blobs.has(h),
         ),
         uploadUrl: `${UPLOAD}${populate[1]}`,
       });
@@ -149,6 +174,10 @@ class FakeFirebase {
       const v = this.versions.get(versionRoute[1] ?? "");
       if (!v) return new Response("{}", { status: 404 });
       return json({ name: `sites/${SITE}/versions/${versionRoute[1]}`, config: v.config });
+    }
+    if (method === "DELETE" && versionRoute) {
+      this.versions.delete(versionRoute[1] ?? "");
+      return json({});
     }
     const filesRoute = route.match(/^sites\/[^/]+\/versions\/([^/:]+)\/files$/);
     if (method === "GET" && filesRoute) {
@@ -464,6 +493,51 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
     expect(await stagingRow()).toEqual(servedBefore);
   });
 
+  it("an earlier Stage's Hosting version goes once a later Stage is recorded; Publish live and rollback still find theirs (#2013)", async () => {
+    const id = (location: string) => location.split("/").pop() ?? "";
+    const locationOf = async (runId: string): Promise<string> => {
+      const [row] = (await withSql(
+        (tx) => tx`SELECT publish_summary->>'location' AS location FROM deploy_runs
+                   WHERE id = ${runId}::uuid`,
+      )) as { location: string }[];
+      return row?.location ?? "";
+    };
+    const stageOnce = async () => {
+      const staged = await ok<{ runId: string }>("deploy.trigger", {
+        targetName: "staging",
+        repoRoot: testRoot,
+      });
+      await markAudited(staged.runId);
+      return { runId: staged.runId, location: await locationOf(staged.runId) };
+    };
+    const first = await stageOnce();
+    const second = await stageOnce();
+    // The first Stage's version is gone; the recorded one stays (Publish live may ship it).
+    expect(fake.versions.has(id(first.location))).toBe(false);
+    expect(fake.versions.has(id(second.location))).toBe(true);
+    const published = await publish<{ toRunId: string }>({
+      fromTarget: "staging",
+      toTarget: "production",
+      repoRoot: testRoot,
+    });
+    const liveOfSecond = fake.live[0] ?? "";
+    const liveFiles = { ...fake.versions.get(id(liveOfSecond))?.files };
+    await stageOnce();
+    // The second Stage's version goes too; what went live is another version and stays.
+    expect(fake.versions.has(id(second.location))).toBe(false);
+    expect(fake.versions.has(id(liveOfSecond))).toBe(true);
+    await publish({ fromTarget: "staging", toTarget: "production", repoRoot: testRoot });
+    expect(fake.live[0]).not.toBe(liveOfSecond);
+    // A rollback to the second's Publish live releases its files again.
+    const rolled = await execute(registry, adapter, PUBLISHER, "deploy.rollback", {
+      targetName: "production",
+      runId: published.toRunId,
+      repoRoot: testRoot,
+    });
+    expect(rolled.ok).toBe(true);
+    expect(fake.versions.get(id(fake.live[0] ?? ""))?.files).toEqual(liveFiles);
+  });
+
   it("Publish live refuses a build an older release staged for the staging host (Stage again)", async () => {
     const staged = await ok<{ runId: string }>("deploy.trigger", {
       targetName: "staging",
@@ -523,9 +597,15 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
       // #1926 — and checks the references its changes reach.
       "references",
       "prepare",
+      // Epic #1872 — Publish live reads the staged build from its slot, so
+      // a Stage holds the slot it fills (#1877, as on gcp).
+      "slot-wait",
+      "prepare",
       "generator",
       "publish",
       "finish",
+      // Epic #1872 — the earlier Stages' Hosting versions go once this one is recorded.
+      "retire-staged",
     ]);
     expect(staged.phases.map((p) => p.phase)).toEqual(
       expect.arrayContaining([
@@ -551,6 +631,8 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
     expect(liveRun!.phase_timings.map((p) => p.phase).filter((p) => !p.includes("."))).toEqual([
       "prepare",
       "lock-wait",
+      // Epic #1872 — the staged build's slot, pinned while Publish live reads it.
+      "slot-wait",
       // #1648 — the plugins' search indexes go live with the build.
       "collections",
       "publish",

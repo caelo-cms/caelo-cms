@@ -7,11 +7,14 @@
  * Postgres, Firebase Hosting and the staging bucket in memory.
  *
  * The pipeline hands such a Stage's upload only the files it wrote and the
- * paths that are gone; the staging slot and the Hosting version get every
- * other file from the served build. This test pins that the two sides fit:
- * after each Stage, what the slot holds and what the Hosting version names
- * is, file for file and byte for byte, what the generator writes when it
- * builds every page of the same state into a directory.
+ * paths that are gone; the staging slot gets every other file from the
+ * served build, and the Stage's Hosting version names only what the Stage
+ * changed. This test pins that the sides fit: after each Stage, what the
+ * slot holds is, file for file and byte for byte, what the generator writes
+ * when it builds every page of the same state into a directory, and every
+ * file the version names has those bytes. Publish live, after the first
+ * Stage and after several that each changed a little, serves exactly that
+ * build too (robots.txt aside: live has its own).
  */
 
 import { afterAll, beforeAll, describe, expect, it, mock } from "bun:test";
@@ -26,6 +29,7 @@ import * as realGoogleAuth from "google-auth-library";
 import { resolveGeneratorCli, runGenerator } from "../deploy/generator-subprocess.js";
 import { setBucketWriteRateForTests, setWriteBackoffForTests } from "../deploy/provider-writes.js";
 import { setStagingBucketForTests } from "../deploy/staging-slots.js";
+import { firebaseHostingPublisher } from "../deploy/static-publisher-firebase.js";
 import { FakeFirebase } from "./fixtures/fake-firebase-release.js";
 import { type FakeStagingBucket, fakeStagingBucket } from "./fixtures/fake-staging-bucket.js";
 import {
@@ -234,23 +238,77 @@ function versionFiles(versionName: string): Map<string, string> {
   return files;
 }
 
-/** Both destinations of the Stage hold exactly the build of every page. */
+/**
+ * The slot holds exactly the build of every page; the Stage's Hosting
+ * version names files of that build only, with its bytes: all of them for a
+ * Stage that handed over every file, only what changed for one that started
+ * from the served build.
+ */
 async function expectEveryPageBuild(
   staged: OracleStage & { published: Published; siteUrl: string },
-): Promise<void> {
+): Promise<Map<string, string>> {
   const oracle = await everyPageBuilt(staged);
   const slot = slotFiles(staged.published.stagingLocation);
   const version = versionFiles(staged.published.location);
   expect([...slot.keys()]).toEqual([...oracle.keys()]);
-  expect([...version.keys()]).toEqual([...oracle.keys()]);
   for (const [file, bytes] of oracle) {
     expect({ file, in: "slot", bytes: slot.get(file) }).toEqual({ file, in: "slot", bytes });
-    expect({ file, in: "version", bytes: version.get(file) }).toEqual({
+  }
+  for (const [file, bytes] of version) {
+    expect({ file, in: "version", bytes }).toEqual({
       file,
       in: "version",
-      bytes,
+      bytes: oracle.get(file),
     });
   }
+  if (staged.plan.kind === "full") expect([...version.keys()]).toEqual([...oracle.keys()]);
+  else expect(version.size).toBeLessThan(oracle.size);
+  return oracle;
+}
+
+const STAGING_TARGET: DeployTarget = {
+  id: ORACLE_TARGET_ID,
+  name: "staging",
+  env: "staging",
+  outDir: "output/staging",
+  baseUrl: "",
+  robotsDefault: "noindex",
+};
+const PRODUCTION_TARGET: DeployTarget = {
+  ...STAGING_TARGET,
+  id: "00000000-0000-0000-0000-0000000018a2",
+  name: "production",
+  env: "production",
+  robotsDefault: "index",
+};
+
+/**
+ * Publish live of `staged` as deploy.promote asks the publisher for it, and
+ * the live version against `oracle`, the build of every page: every file
+ * with its bytes, robots.txt the live one.
+ */
+async function expectLiveIsEveryPageBuild(
+  staged: OracleStage & { published: Published; siteUrl: string },
+  oracle: ReadonlyMap<string, string>,
+): Promise<void> {
+  const summary = await firebaseHostingPublisher.promoteToProduction({
+    sourceRunId: staged.runId,
+    sourceBuildDir: "",
+    sourceLocation: staged.published.location,
+    sourceStagingLocation: staged.published.stagingLocation,
+    fromTarget: STAGING_TARGET,
+    toTarget: PRODUCTION_TARGET,
+    siteBaseUrl: staged.siteUrl,
+    robotsRules: [],
+  });
+  expect(fake.live[0]).toBe(summary.location);
+  const live = versionFiles(summary.location);
+  expect([...live.keys()]).toEqual([...oracle.keys()]);
+  for (const [file, bytes] of oracle) {
+    if (file === "robots.txt") continue;
+    expect({ file, in: "live", bytes: live.get(file) }).toEqual({ file, in: "live", bytes });
+  }
+  expect(live.get("robots.txt")).toContain("Allow: /");
 }
 
 const phasesOf = (staged: { published: Published }): string[] =>
@@ -270,7 +328,10 @@ describe("#1872 — a pipeline Stage on gcp-firebase starts from the build stagi
     expect(first.plan.kind).toBe("full");
     expect(first.published.stagingLocation).toBe("_slots/a");
     expect(phasesOf(first)).not.toContain("publish.base-files");
-    await expectEveryPageBuild(first);
+    const oracle = await expectEveryPageBuild(first);
+    // Nothing is live yet: Publish live names every file of the build.
+    await expectLiveIsEveryPageBuild(first, oracle);
+    expect(fake.clones).toEqual([]);
   }, 300_000);
 
   it("a Stage of one page hands over that page: the empty slot takes the rest as copies, Hosting gets one page's bytes", async () => {
@@ -282,7 +343,7 @@ describe("#1872 — a pipeline Stage on gcp-firebase starts from the build stagi
 
     expect(second.plan.kind).toBe("incremental");
     expect(second.published.stagingLocation).toBe("_slots/b");
-    // The build started from the served one, and the version named the rest.
+    // The build started from the served one; the version names what changed.
     expect(phasesOf(second)).toContain("publish.base-files");
     await expectEveryPageBuild(second);
 
@@ -294,9 +355,7 @@ describe("#1872 — a pipeline Stage on gcp-firebase starts from the build stagi
     expect(slots.writes).not.toContain(stagedFileKey("_slots/b", homeFile));
     expect(slots.copies).toContain(stagedFileKey("_slots/b", homeFile));
     // Hosting held every kept file already: far fewer uploads than files.
-    const files = Object.keys(
-      fake.versions.get(second.published.location.split("/").pop() ?? "")?.files ?? {},
-    ).length;
+    const files = slotFiles(second.published.stagingLocation).size;
     expect(fake.uploadCount - uploadsBefore).toBeLessThan(files / 2);
   }, 300_000);
 
@@ -322,6 +381,20 @@ describe("#1872 — a pipeline Stage on gcp-firebase starts from the build stagi
     expect(slots.writes).not.toContain(stagedFileKey("_slots/a", homeFile));
   }, 300_000);
 
+  it("Publish live after two Stages that each changed one page serves exactly the build of every page", async () => {
+    await site.body(site.ids.team as string, "The team, staged again", null);
+    const fourth = await stage();
+    expect(fourth.plan.kind).toBe("incremental");
+    expect(phasesOf(fourth)).toContain("publish.base-files");
+    const oracle = await expectEveryPageBuild(fourth);
+    const clonesBefore = fake.clones.length;
+    await expectLiveIsEveryPageBuild(fourth, oracle);
+    // Made from the live version: a copy, unfinalized, with no filter.
+    expect(fake.clones.slice(clonesBefore)).toEqual([
+      { sourceVersion: expect.any(String), finalize: false },
+    ]);
+  }, 300_000);
+
   it("a new page and then its deletion: its files come and go in the slot and in the version", async () => {
     const created = await site.page("n7", { parentPageId: site.ids.news });
     await site.body(created, "News 7", null);
@@ -329,16 +402,18 @@ describe("#1872 — a pipeline Stage on gcp-firebase starts from the build stagi
     const added = await stage();
     expect(added.plan.kind).toBe("incremental");
     expect(phasesOf(added)).toContain("publish.base-files");
-    await expectEveryPageBuild(added);
+    await expectLiveIsEveryPageBuild(added, await expectEveryPageBuild(added));
     expect(slotFiles(added.published.stagingLocation).has(createdFile)).toBe(true);
 
     await site.run("pages.delete", { pageId: created });
     const removed = await stage();
     expect(removed.plan.kind === "incremental" && removed.plan.removed).toBe(1);
     expect(phasesOf(removed)).toContain("publish.base-files");
-    await expectEveryPageBuild(removed);
+    const oracle = await expectEveryPageBuild(removed);
     expect(slotFiles(removed.published.stagingLocation).has(createdFile)).toBe(false);
     expect(versionFiles(removed.published.location).has(createdFile)).toBe(false);
+    // Live had the page (the Stage before was published): Publish live takes it out.
+    await expectLiveIsEveryPageBuild(removed, oracle);
     // The slot object itself is gone, not only its line in the manifest.
     expect(slots.objects.has(stagedFileKey(removed.published.stagingLocation, createdFile))).toBe(
       false,
