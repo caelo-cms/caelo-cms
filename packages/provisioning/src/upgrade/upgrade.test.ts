@@ -222,6 +222,21 @@ function fakeInstall(events: string[], overrides: [RegExp, Answer][] = []) {
       /^run jobs describe caelo-production-(audit|audit-run|import|capture|render) .*containers\[0\]\.image/,
       ok(`${OLD_ADMIN_IMAGE}\n`),
     ],
+    // Epic #1872 — the admin's subnet (Private Google Access on, as both
+    // stacks create it), no Cloud Router, no render deny rule yet.
+    [
+      /^compute networks subnets describe caelo-production-subnet /,
+      ok(
+        JSON.stringify({
+          name: "caelo-production-subnet",
+          network:
+            "https://www.googleapis.com/compute/v1/projects/acme/global/networks/caelo-production-vpc",
+          privateIpGoogleAccess: true,
+        }),
+      ),
+    ],
+    [/^compute routers list /, ok("[]")],
+    [/^compute firewall-rules list .*caelo-production-render-deny-private/, ok("[]")],
     [/^sql instances list/, ok(`${SQL}\n`)],
     [/^sql instances describe /, ok(SQL_INSTANCE_JSON)],
     [/^sql backups list/, ok(`${BACKUP_ID}\n`)],
@@ -824,6 +839,19 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
     const deep = indexOf(events, /^health deep/);
     expect(events[deploy]).toContain(`--image=${OLD_ADMIN_IMAGE}`);
     expect(deploy < adminRoll && adminRoll < move && move < deep).toBe(true);
+    // All its traffic goes through the admin's subnet, where the deny rule
+    // is in place before the job is.
+    expect(events[deploy]).toContain("--network=caelo-production-vpc");
+    expect(events[deploy]).toContain("--subnet=caelo-production-subnet");
+    expect(events[deploy]).toContain("--vpc-egress=all-traffic");
+    const rule = indexOf(
+      events,
+      /^gcloud compute firewall-rules create caelo-production-render-deny-private .*--network=caelo-production-vpc/,
+    );
+    expect(rule).toBeGreaterThan(-1);
+    expect(rule).toBeLessThan(deploy);
+    // The app-roll moves the image only: the network stays as set up.
+    expect(events[move]).not.toContain("--network");
     expect(events[move]).toContain(`--image=${IMAGES.admin.imageRef}`);
     expect(events[adminRoll]).toContain(
       "CAELO_RENDER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-render",

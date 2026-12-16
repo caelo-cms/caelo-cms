@@ -75,30 +75,50 @@ Measured for 1,010 URLs with the library against local stand-ins for the metadat
 | Standing right of the job's account | none | read on the pipeline bucket, create under `runs/<run>/out/` |
 | What a compromised task can read | every input of its run | every object in the bucket: its run, and each page's content as it was last staged, which the bucket keeps for later Stages |
 | What it can replace | every output of its run until the URLs expire, also after the admin read them | nothing: create-only, enforced by IAM |
-| Bearer secrets | about 1,000 URLs in the manifest; the manifest's own URL sits in the execution's override, so in the execution record and the audit log; valid for the longest run | none |
-| Database, secrets, VPC, IAP, calls to the admin | none | none |
+| Bearer secrets | about 1,000 URLs in the manifest; the manifest's own URL sits in the execution's override, so in the execution record and the audit log; valid for the longest run | the task's access token, valid up to an hour; from outside the project it reads every object in the bucket and creates outputs for any run, a later one included |
+| Where a compromised task can send what it holds | wherever the job's network reaches | Google's APIs only: all its traffic goes into the install's VPC, which has no Cloud NAT, and a firewall rule denies it every private address (see [Network](#network-googles-apis-only)) |
+| What stays open | the same as on the right | a Google API that writes somewhere the attacker reads: a bucket in the attacker's own project that admits the job's account, say. VPC Service Controls around the project would close it; that needs an organization and an access policy, and a Caelo install has neither, so it is not part of this |
+| Database, secrets, IAP, calls to the admin | none | none |
 
-The cost is the read right. It covers only content as it is staged for publication, which a full run hands the tasks anyway, and it is narrower than the audit job's read on the whole staged build.
+The cost is the read right, and the token that carries it. The read covers only content as it is staged for publication, which a full run hands the tasks anyway, and it is narrower than the audit job's read on the whole staged build. The token can leave the task only through a Google API the attacker set up for it beforehand.
 
 ## Trust boundary
 
 | Principal | Grants (`render-job-setup.ts`) |
 |---|---|
-| Job SA `caelo-<env>-render` | `roles/storage.objectViewer` on the pipeline bucket; `roles/storage.objectCreator` on the pipeline bucket, IAM-conditioned to `runs/<run>/out/`; `roles/logging.logWriter`. Nothing else: no other bucket, no secrets, no Cloud SQL, no VPC, no IAP. `RENDER_FORBIDDEN_ROLES` and the setup test hold that line. |
+| Job SA `caelo-<env>-render` | `roles/storage.objectViewer` on the pipeline bucket; `roles/storage.objectCreator` on the pipeline bucket, IAM-conditioned to `runs/<run>/out/`; `roles/logging.logWriter`. Nothing else: no other bucket, no secrets, no Cloud SQL, no IAP. `RENDER_FORBIDDEN_ROLES` and the setup test hold that line. Its traffic goes into the VPC and reaches Google's APIs only ([Network](#network-googles-apis-only)). |
 | Admin run SA | `roles/run.jobsExecutorWithOverrides` + `roles/run.viewer` on the job; `roles/storage.objectUser` on the pipeline bucket. |
 | Upgrader SA | `actAs` on the job SA, so the app-roll can move the job's image (`upgrade/admin-image-jobs.ts`). |
 
 - **Why the read grant is unconditional and includes listing.** A shard waits for an input the admin has not written yet, so it must tell "not there yet" from "not allowed". Google documents 404 for a missing object and says 403 applies "even if the resource being acted on doesn't exist"; it does not say which of the two a caller gets that may read objects but not list them. A caller that may do both is answered 404. Object names in this bucket are run ids and chunk numbers.
 - **What a compromised task can do.** It can read the bucket, and it can create objects under some run's `out/`. It cannot create an input, cannot touch what the admin keeps beyond a run (content, entries, faces) and cannot replace anything. Because it can list, it could create an output for another run that is rendering at that moment. An install has one staging target and a Stage holds its publication lease from plan to end, so two runs do not overlap. The coordinator validates every result and index and checks the digests of what it publishes.
 - **The condition on the create grant** is `resource.name.startsWith("projects/_/buckets/<bucket>/objects/runs/") && resource.name.extract("/objects/runs/{run}/out/") != ""`. `scripts/render-job-parity.test.ts` evaluates it against every key `pipelineKeys` makes: every shard-written key passes, no other does. The condition does not hold the run to one path segment, so a task could also create a name like `runs/<run>/in/x/out/y`. Nothing reads such a name, and it is deleted with its run.
-- **The admin may run the job with overrides** (it passes the manifest). A compromised admin can point the tasks at another manifest, but the job's account reaches only this bucket, which the admin's own account reaches anyway.
+- **The admin may run the job with overrides** (it passes the manifest). A compromised admin can point the tasks at another manifest, but the job's account reaches only this bucket, which the admin's own account reaches anyway. An override cannot swap the script: the script is part of the job's command (`bun --bun …/render-task.ts`), which an execution cannot override, and the task refuses any argument, so an override's arguments end it with exit 2 before it reads anything. An override's environment can still change how the process starts; it gains nothing for the same reason, the job's account reaches nothing the admin's does not.
+- **Logs.** `roles/logging.logWriter` is granted on the project, like the capture job's. So a compromised task can write entries under any log name and resource into the install's one log sink, and forge lines that look like the admin's or another job's. Nothing in Caelo acts on a log line; a reader who has to trust one checks the entry's resource against the job. No change for now.
+
+### Network: Google's APIs only
+
+A task holds an access token of the job's account. With open internet egress, a task something in a page's content took over could send that token anywhere, and from outside it reads every run's objects in the bucket (unpublished drafts included) and creates a later run's outputs before its tasks do. So the job sends all its traffic into the install's VPC (Cloud Run direct VPC egress, `--vpc-egress=all-traffic`), where it reaches Google's APIs and nothing else (`render-job-egress.ts`):
+
+| What | Why the task reaches only Google's APIs | Checked |
+|---|---|---|
+| The subnet is the admin's (`caelo-<env>-subnet-*`, both Google Cloud stacks, the one Cloud SQL's private address is reached through) | Private Google Access is on, so a task without an external address reaches Cloud Storage; the metadata server and the VPC's DNS answer on 169.254.169.254 | on every setup: the setup refuses a subnet with Private Google Access off, or in another network than the admin's |
+| No Cloud NAT | without one, no address on the internet outside Google answers the subnet. Neither stack nor the CLI creates one | on every setup: the setup refuses when a NAT in the region covers the subnet (all subnets, or this one by name), with the step |
+| Firewall rule `caelo-<env>-render-deny-private` | the VPC also holds Cloud SQL's private address (the private services peering) and the services' own. The rule denies the job's network tag (`caelo-<env>-render`) every private range (10/8, 172.16/12, 192.168/16, 100.64/10) at priority 0, the highest: a deny wins over an allow of the same priority, so no rule anyone adds opens a range | on every setup: a missing rule is created, a rule of any other shape (ranges, priority, target, disabled, network) is deleted and created anew |
+
+What stays open, honestly:
+
+- **Google's APIs.** A task still reaches every Google API with its token. Data can leave through one that writes where the attacker reads, a bucket in the attacker's own project that admits the job's account, say. Containing that needs VPC Service Controls around the project (a perimeter with an ingress and egress policy); that needs an organization and an access policy, which a Caelo install does not have, so it is out of scope here.
+- **Between converges.** The checks run on install and on every converge. A Cloud NAT an operator adds afterwards gives the job the internet until the next converge, which then refuses and says so. A route an operator adds that sends traffic through an appliance with internet access is not checked; Caelo creates none.
+- **Pulumi and the rule.** The rule is CLI-owned, like the jobs, and references the stack's network. Destroying an install deletes the project, so it never blocks; a stack change that replaced the network would have to delete the rule first.
 
 ## Provisioning
 
 `ensureRenderJob` (provisioning `render-job-setup.ts`) is CLI-owned like the audit and capture jobs, because `upgrade` never runs Pulumi. The install wizard runs it after `pulumi up`, and every converge runs it again.
 
-- **Bucket:** private (uniform bucket-level access, public access prevention), in the install's region, no soft delete, lifecycle: delete under `runs/` after 1 day.
-- **Job:** the admin image by digest, 1 vCPU / 2 GiB per task, no fixed width (`--parallelism=0`; Cloud Run refuses a job whose width exceeds the quota, #1764), no retry of a task, task timeout one hour (the admin's request limit), env `CAELO_PROVIDER` and `CAELO_PIPELINE_BUCKET`.
+- **Bucket:** private (uniform bucket-level access, public access prevention), in the install's region, no soft delete, lifecycle: delete under `runs/` after 1 day. Every run sets all of these again on the bucket, an existing one included (no versioning either), so a converge repairs a bucket someone changed.
+- **Network:** the subnet's Private Google Access, no Cloud NAT on it, and the deny rule, as above, before the job is deployed. The network and subnet are the admin's, read from the admin service.
+- **Job:** the admin image by digest, 1 vCPU / 2 GiB per task, no fixed width (`--parallelism=0`; Cloud Run refuses a job whose width exceeds the quota, #1764), no retry of a task, task timeout one hour (the admin's request limit). Every deploy sets the whole shape again, so a converge repairs a job someone changed: the command `bun --bun …/render-task.ts` with no arguments, env exactly `CAELO_PROVIDER` and `CAELO_PIPELINE_BUCKET` (`--set-env-vars` drops every other variable), no secret (`--clear-secrets`), and all traffic through the admin's subnet with the job's network tag (`--network`, `--subnet`, `--network-tags`, `--vpc-egress=all-traffic`).
 - **Admin env:** `CAELO_RENDER_JOB`, `CAELO_PIPELINE_BUCKET`.
 - **Infrastructure contract 34, roll configuration 5.** A release with this needs a converge; the converge job installs it from Settings → Updates.
 
@@ -114,6 +134,8 @@ Cloud Run bills a task at 1 vCPU / 2 GiB about $0.0013 per minute.
 
 The task-minutes are the design's estimates (13 ms of CPU per page on a first Stage), not measurements. The bucket keeps each page's content between Stages, about 30 KB a page on the measurement's fixture: about 1.5 GB and $0.03 a month for 50,000 pages.
 
+The network costs nothing: direct VPC egress has no connector, there is no Cloud NAT, a VPC firewall rule without logging is free, and traffic to Cloud Storage in the install's region is free.
+
 ## Not verified on a real cloud
 
 Everything here is tested against fakes of Cloud Run, Cloud Storage and gcloud. Before a release ships it, a scratch install has to show:
@@ -123,4 +145,6 @@ Everything here is tested against fakes of Cloud Run, Cloud Storage and gcloud. 
 3. what a create-only write of an object that exists answers to an account that may not delete (412 or 403; the transport takes both);
 4. how long the job takes from start to its first task running, which decides the 1,500-page threshold;
 5. how long Cloud Run takes to report an execution as ended after its last task exited, which the launcher's wait adds to every such Stage;
-6. that Cloud Run's task list carries what `shardEnds` reads (`index`, `lastAttemptResult`, `conditions`, `logUri`).
+6. that Cloud Run's task list carries what `shardEnds` reads (`index`, `lastAttemptResult`, `conditions`, `logUri`);
+7. that a task on the admin's subnet with `--vpc-egress=all-traffic` and the network tag gets its token from the metadata server and reaches Cloud Storage, while a request to an address outside Google times out and a connection to the database's private address is refused by the firewall rule;
+8. that gcloud takes `--command=bun,--bun,<script>` with an empty `--args=`, and that an execution's argument override lands after the script, where the task refuses it.

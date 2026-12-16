@@ -336,6 +336,24 @@ export function renderServiceAccountEmail(projectId: string, env: string): strin
 }
 
 /**
+ * The network tag the render job's tasks carry in the install's VPC; the
+ * firewall rule {@link renderEgressFirewallName} targets it
+ * (render-job-egress.ts).
+ */
+export function renderNetworkTag(env: string): string {
+  return `${gcpNamePrefix(env)}-render`;
+}
+
+/**
+ * The VPC firewall rule that denies the render job's tasks every private
+ * address (Cloud SQL's, the services'), so they reach Google's APIs only
+ * (render-job-egress.ts).
+ */
+export function renderEgressFirewallName(env: string): string {
+  return `${gcpNamePrefix(env)}-render-deny-private`;
+}
+
+/**
  * #1140 — account id of the scheduler tick's service account: signs its own
  * IAP credential and calls the admin's tick endpoint, nothing else
  * (scheduler-setup.ts). `caelo-production-scheduler` is 26 of the 30

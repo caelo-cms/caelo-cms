@@ -59,7 +59,7 @@ import {
   orgDomainNotReadNote,
   resolveRemoteMcpIdentity,
 } from "../remote-mcp.js";
-import { ensureRenderJob } from "../render-job-setup.js";
+import { ensureRenderJob, resolveRenderJobTarget } from "../render-job-setup.js";
 import {
   REPORTING_JOB_CATALOG,
   type ReportingJobKindEntry,
@@ -538,24 +538,21 @@ export function startConverge(
     // then moves both together). A failure warns and the admin keeps its
     // current env: without the two names it refuses to stage on the
     // pipeline and says to run upgrade, instead of starting a job that is
-    // not there.
+    // not there. Its traffic goes through the admin's subnet, read from the
+    // admin service with its image.
     const s = r.step("Ensuring the render job (a Stage's pages render outside the admin)...");
-    const image = await resolveAdminImage(
-      { projectId: install.projectId, region: install.region, env: install.env },
+    const resolved = await resolveRenderJobTarget(
+      {
+        provider: install.provider,
+        projectId: install.projectId,
+        region: install.region,
+        env: install.env,
+      },
       { run },
     );
-    const rj = image.ok
-      ? await ensureRenderJob(
-          {
-            provider: install.provider,
-            projectId: install.projectId,
-            region: install.region,
-            env: install.env,
-            adminImageRef: image.imageRef,
-          },
-          runDeps,
-        )
-      : { ok: false as const, done: [], error: image.error };
+    const rj = resolved.ok
+      ? await ensureRenderJob(resolved.target, runDeps)
+      : { ok: false as const, done: [], error: resolved.error };
     for (const step of rj.done) r.info(`  ${step}`);
     if (rj.ok) {
       s.done("Render job ready (large Stages render in its tasks)");

@@ -41,9 +41,22 @@
  *     a task cannot create an input or one of the admin's kept objects;
  *   - `roles/logging.logWriter`.
  *
- * Nothing else: no Secret Manager, no Cloud SQL, no VPC egress, no IAP
- * access to the admin, no other bucket. It holds less than the audit job,
- * which reads the whole staged build.
+ * Nothing else: no Secret Manager, no Cloud SQL, no IAP access to the
+ * admin, no other bucket. It holds less than the audit job, which reads the
+ * whole staged build.
+ *
+ * Its network: ALL its traffic goes into the install's VPC, through the
+ * admin's subnet, where it reaches Google's APIs and nothing else (Private
+ * Google Access, no Cloud NAT, a firewall rule that denies it every private
+ * address). A task that something took over cannot send its token to the
+ * internet (render-job-egress.ts, which says what stays open).
+ *
+ * Every run sets the job's and the bucket's whole shape again, so a
+ * converge repairs one someone changed: the command (the task script is
+ * part of it, and an execution can override arguments but never the
+ * command), env exactly the two variables the task reads, no secret, the
+ * network; on the bucket uniform access, public access prevention, no soft
+ * delete, no versioning and the lifecycle.
  *
  * Why the job's identity and not signed URLs (the capture job's way): a
  * keyless account signs through one IAM `signBlob` call per URL, and a run
@@ -69,10 +82,13 @@ import { type GcloudRunner, realSleep, runWithRetry, type Sleep } from "./gcloud
 import {
   gcpBucketName,
   renderJobName,
+  renderNetworkTag,
   renderServiceAccountEmail,
   renderServiceAccountId,
   runServiceAccountEmail,
 } from "./gcp-names.js";
+import { readAdminConfig } from "./migration-runner.js";
+import { ensureRenderEgress } from "./render-job-egress.js";
 import type { GcpProvider } from "./stack-contract.js";
 
 /** Where the admin image ships the task's entry point. */
@@ -146,6 +162,32 @@ export const PIPELINE_BUCKET_LIFECYCLE = {
 };
 
 /**
+ * The `gcloud storage buckets update` argv that gives the pipeline bucket
+ * its whole shape, on a new bucket and an existing one alike: private
+ * (uniform bucket-level access, public access prevention), keeping nothing
+ * the admin deletes (no soft delete, no versioning: a deleted run's drafts
+ * are gone), and the lifecycle in `lifecycleFile`. Exported for the tests.
+ */
+export function pipelineBucketUpdateArgs(
+  bucketUrl: string,
+  projectId: string,
+  lifecycleFile: string,
+): string[] {
+  return [
+    "storage",
+    "buckets",
+    "update",
+    bucketUrl,
+    `--project=${projectId}`,
+    "--uniform-bucket-level-access",
+    "--public-access-prevention",
+    "--clear-soft-delete",
+    "--no-versioning",
+    `--lifecycle-file=${lifecycleFile}`,
+  ];
+}
+
+/**
  * The IAM condition (CEL) that confines the job's create right to
  * `runs/<run>/out/`: the object is under `runs/`, and its name has an
  * `/out/` segment after the run. A run's inputs (`runs/<run>/in/…`) and the
@@ -185,6 +227,86 @@ export interface RenderJobTarget {
   readonly env: string;
   /** The admin image the job runs, digest-pinned (`…/admin@sha256:…`). */
   readonly adminImageRef: string;
+  /** The install's VPC, the admin's, by short name: all the job's traffic goes into it. */
+  readonly network: string;
+  /** The admin's subnet in it: Private Google Access, no Cloud NAT. */
+  readonly subnet: string;
+}
+
+/**
+ * The deployed admin's image, network and subnet, read once from the admin
+ * service: the job runs the admin's code and sends its traffic through the
+ * admin's subnet.
+ */
+export async function resolveRenderJobTarget(
+  opts: {
+    readonly provider: GcpProvider;
+    readonly projectId: string;
+    readonly region: string;
+    readonly env: string;
+  },
+  deps: { run?: GcloudRunner } = {},
+): Promise<{ ok: true; target: RenderJobTarget } | { ok: false; error: string }> {
+  const cfg = await readAdminConfig(opts, deps.run ?? defaultGcloud);
+  if (!cfg) {
+    return {
+      ok: false,
+      error: "could not read the admin service's image and VPC (is the admin deployed?)",
+    };
+  }
+  const short = (ref: string) => ref.split("/").pop() ?? ref;
+  return {
+    ok: true,
+    target: {
+      ...opts,
+      adminImageRef: cfg.imageRef,
+      network: short(cfg.networkRef),
+      subnet: short(cfg.subnetRef),
+    },
+  };
+}
+
+/**
+ * The `gcloud run jobs deploy` argv of the render job. Every flag that
+ * shapes what a task can do is set in full on every deploy, so a converge
+ * repairs a job someone changed: `--set-env-vars` drops every other
+ * variable, `--clear-secrets` every secret, `--args=` every argument, and
+ * the network flags replace the job's network. Exported for the tests that
+ * pin the boundary.
+ */
+export function renderJobDeployArgs(target: RenderJobTarget): string[] {
+  const { projectId, region, env, provider } = target;
+  return [
+    "run",
+    "jobs",
+    "deploy",
+    renderJobName(env),
+    `--image=${target.adminImageRef}`,
+    `--region=${region}`,
+    `--project=${projectId}`,
+    `--service-account=${renderServiceAccountEmail(projectId, env)}`,
+    // The script is part of the command: an execution's overrides can
+    // replace the arguments, never the command, and the task refuses any
+    // argument (admin-core stage/pipeline/gcp/render-task.ts).
+    `--command=bun,--bun,${RENDER_TASK_SCRIPT}`,
+    "--args=",
+    `--set-env-vars=CAELO_PROVIDER=${provider},CAELO_PIPELINE_BUCKET=${gcpBucketName(projectId, env, "pipeline")}`,
+    "--clear-secrets",
+    // All traffic into the admin's subnet, where it reaches Google's APIs
+    // only; the tag is what the deny rule targets (render-job-egress.ts).
+    `--network=${target.network}`,
+    `--subnet=${target.subnet}`,
+    `--network-tags=${renderNetworkTag(env)}`,
+    "--vpc-egress=all-traffic",
+    `--max-retries=${MAX_RETRIES}`,
+    `--task-timeout=${TASK_TIMEOUT}`,
+    `--cpu=${RENDER_TASK_CPU}`,
+    `--memory=${RENDER_TASK_MEMORY}`,
+    // No fixed width: each execution names its own number of tasks, which
+    // the admin sizes from the pages to render and the CPU quota.
+    "--parallelism=0",
+    "--quiet",
+  ];
 }
 
 export type RenderJobResult =
@@ -199,7 +321,7 @@ export async function ensureRenderJob(
   const run = deps.run ?? defaultGcloud;
   const sleep = deps.sleep ?? realSleep;
   const retry = (args: string[]) => runWithRetry(run, sleep, args);
-  const { projectId, region, env, provider } = target;
+  const { projectId, region, env } = target;
   const project = `--project=${projectId}`;
   const sa = renderServiceAccountEmail(projectId, env);
   const member = `serviceAccount:${sa}`;
@@ -285,17 +407,13 @@ export async function ensureRenderJob(
   try {
     const lifecycleFile = join(dir, "lifecycle.json");
     writeFileSync(lifecycleFile, JSON.stringify(PIPELINE_BUCKET_LIFECYCLE), { mode: 0o600 });
-    const lifecycle = await run([
-      "storage",
-      "buckets",
-      "update",
-      bucketUrl,
-      project,
-      `--lifecycle-file=${lifecycleFile}`,
-    ]);
-    if (!lifecycle.ok) return fail(`set the lifecycle of ${bucketUrl}`, lifecycle);
+    // On a bucket that already existed too: a converge repairs one someone
+    // opened (fine-grained ACLs, public access) or made keep what the
+    // admin deletes (soft delete, versioning).
+    const settings = await run(pipelineBucketUpdateArgs(bucketUrl, projectId, lifecycleFile));
+    if (!settings.ok) return fail(`set the settings and lifecycle of ${bucketUrl}`, settings);
     done.push(
-      `bucket ${bucketUrl} (objects under ${PIPELINE_RUNS_PREFIX} deleted after 1 day, the rest kept)`,
+      `bucket ${bucketUrl} (private; objects under ${PIPELINE_RUNS_PREFIX} deleted after 1 day, the rest kept)`,
     );
 
     // 3. Bucket grants: the job reads the bucket and creates a run's
@@ -371,32 +489,23 @@ export async function ensureRenderJob(
   if (!logs.ok) return fail("grant the render job roles/logging.logWriter", logs);
   done.push("render job: roles/logging.logWriter on the project");
 
-  // 5. The job: the admin image, its own SA, no secrets, no VPC, and no
-  //    fixed width: each execution names its own number of tasks, which
-  //    the admin sizes from the pages to render and the CPU quota.
-  const deploy = await run([
-    "run",
-    "jobs",
-    "deploy",
-    job,
-    `--image=${target.adminImageRef}`,
-    `--region=${region}`,
-    project,
-    `--service-account=${sa}`,
-    "--command=bun",
-    `--args=--bun,${RENDER_TASK_SCRIPT}`,
-    `--set-env-vars=CAELO_PROVIDER=${provider},CAELO_PIPELINE_BUCKET=${bucket}`,
-    `--max-retries=${MAX_RETRIES}`,
-    `--task-timeout=${TASK_TIMEOUT}`,
-    `--cpu=${RENDER_TASK_CPU}`,
-    `--memory=${RENDER_TASK_MEMORY}`,
-    "--parallelism=0",
-    "--quiet",
-  ]);
+  // 5. Its network: Google's APIs only, checked and the deny rule in place
+  //    BEFORE the job is deployed into it, so no task ever runs there
+  //    without the rule.
+  const egress = await ensureRenderEgress(
+    { projectId, region, env, network: target.network, subnet: target.subnet },
+    run,
+  );
+  done.push(...egress.done);
+  if (!egress.ok) return { ok: false, done, error: egress.error };
+
+  // 6. The job: the admin image, its own SA, its whole shape set again
+  //    (renderJobDeployArgs).
+  const deploy = await run(renderJobDeployArgs(target));
   if (!deploy.ok) return fail(`deploy job ${job}`, deploy);
   done.push(`job ${job} (${target.adminImageRef.split("@")[1]?.slice(0, 19)}...)`);
 
-  // 6. The admin may run it with a run's manifest, cancel it and read its
+  // 7. The admin may run it with a run's manifest, cancel it and read its
   //    executions.
   for (const role of ["roles/run.jobsExecutorWithOverrides", "roles/run.viewer"]) {
     const r = await retry([

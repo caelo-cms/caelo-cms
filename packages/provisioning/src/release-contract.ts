@@ -92,8 +92,9 @@ export const INFRA_CONTRACT_PATHS: readonly string[] = [
   // #1217 — the capture job, its service account, bucket and grants.
   "packages/provisioning/src/capture-job-setup.ts",
   // Epic #1872 — the render job, its service account, the pipeline bucket
-  // and their grants.
+  // and their grants, and the network its traffic is confined to.
   "packages/provisioning/src/render-job-setup.ts",
+  "packages/provisioning/src/render-job-egress.ts",
   // #1140 — the scheduler tick: its service account, workflow, Cloud
   // Scheduler job and grants.
   "packages/provisioning/src/scheduler-setup.ts",

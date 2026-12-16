@@ -16,6 +16,25 @@ const BUCKET = "acme-caelo-production-pipeline";
 const MANIFEST = `gs://${BUCKET}/runs/0b8f6c1e-6c55-4c6e-9d0a-0d6a3a0f7a11/in/manifest.json`;
 
 describe("renderTaskMain", () => {
+  it("refuses any argument before it reads anything: an execution's overrides cannot pass one", async () => {
+    // The job's command is `bun --bun render-task.ts`; an override's args
+    // land after it. Each would otherwise reach the shard's command line,
+    // where --manifest / --shard win over the environment.
+    const env = {
+      [PIPELINE_BUCKET_ENV_VAR]: BUCKET,
+      CAELO_SHARD_MANIFEST: MANIFEST,
+      CLOUD_RUN_TASK_INDEX: "0",
+    };
+    for (const argv of [
+      ["--manifest", `gs://${BUCKET}/runs/other/in/manifest.json`],
+      ["--shard", "3"],
+      ["-e", "console.log(1)"],
+      [""],
+    ]) {
+      expect([argv, await renderTaskMain(argv, env)]).toEqual([argv, 2]);
+    }
+  });
+
   it("ends with 2 when the job does not name its bucket", async () => {
     expect(await renderTaskMain([], {})).toBe(2);
     expect(await renderTaskMain([], { [PIPELINE_BUCKET_ENV_VAR]: "  " })).toBe(2);
@@ -49,7 +68,8 @@ describe("renderTaskMain", () => {
     const at = (needle: string) => source.indexOf(needle);
     expect(at('registerTransport("gs"')).toBeGreaterThan(-1);
     expect(at("installStageConsumers();")).toBeGreaterThan(at('registerTransport("gs"'));
-    expect(at("return shardMain(argv, env);")).toBeGreaterThan(at("installStageConsumers();"));
+    // ... and with no argument of its own: the shard reads the environment.
+    expect(at("return shardMain([], env);")).toBeGreaterThan(at("installStageConsumers();"));
     const shard = readFileSync(join(import.meta.dir, "..", "shard-cli.ts"), "utf8");
     expect(shard).toContain("installStageConsumers();");
     expect(shard).toContain("shardMain()");

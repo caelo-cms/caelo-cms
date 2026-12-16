@@ -134,7 +134,7 @@ import {
   type RemoteMcpTarget,
   resolveStackRemoteMcpIdentity,
 } from "../remote-mcp.js";
-import { ensureRenderJob } from "../render-job-setup.js";
+import { ensureRenderJob, resolveRenderJobTarget } from "../render-job-setup.js";
 import {
   REPORTING_JOB_CATALOG,
   type ReportingJobKindEntry,
@@ -1650,7 +1650,8 @@ async function stepCaptureJob(
 
 /**
  * Set up the render job and the pipeline bucket (render-job-setup.ts) on
- * the deployed admin's image. A failure stops the wizard: without them the
+ * the deployed admin's image, its traffic through the admin's subnet to
+ * Google's APIs only (render-job-egress.ts). A failure stops the wizard: without them the
  * admin refuses to stage on the pipeline. Idempotent, so it runs on every
  * wizard pass.
  */
@@ -1661,16 +1662,16 @@ async function stepRenderJob(
 ): Promise<void> {
   const s = spinner();
   s.start("Setting up the render job (a Stage's pages render outside the admin)...");
-  const image = await resolveAdminImage({ projectId, region, env: GCP_STACK_ENV });
-  const r = image.ok
-    ? await ensureRenderJob({
-        provider,
-        projectId,
-        region,
-        env: GCP_STACK_ENV,
-        adminImageRef: image.imageRef,
-      })
-    : { ok: false as const, done: [], error: image.error };
+  // The admin's image, and its VPC and subnet, which the job's traffic goes through.
+  const resolved = await resolveRenderJobTarget({
+    provider,
+    projectId,
+    region,
+    env: GCP_STACK_ENV,
+  });
+  const r = resolved.ok
+    ? await ensureRenderJob(resolved.target)
+    : { ok: false as const, done: [], error: resolved.error };
   if (!r.ok) {
     s.stop(red(`Failed: ${r.error}`));
     log.error("Re-run the wizard once the cause is fixed (this step is idempotent).");

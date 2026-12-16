@@ -92,4 +92,20 @@ describe("installPipelineBackendFromEnv", () => {
     const azure = installPipelineBackendFromEnv({ CAELO_PROVIDER: "azure" });
     expect(azure.kind === "local" && azure.note).toContain("issue #750");
   });
+
+  it("refuses a provider it does not know, naming the value and the known ones, instead of rendering in the admin", () => {
+    for (const provider of ["gcp-cloudrun", "GCP", "hetzner"]) {
+      const r = installPipelineBackendFromEnv({
+        CAELO_PROVIDER: provider,
+        CAELO_RENDER_JOB: JOB,
+        CAELO_PIPELINE_BUCKET: BUCKET,
+      });
+      expect(r.kind).toBe("unavailable");
+      if (r.kind === "unavailable") {
+        expect(r.message).toContain(`CAELO_PROVIDER on the admin is "${provider}"`);
+        expect(r.message).toContain("self-hosted | gcp | gcp-firebase | aws | azure");
+        expect(r.message).toContain("cms-provision upgrade");
+      }
+    }
+  });
 });

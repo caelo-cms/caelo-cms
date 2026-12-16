@@ -17,6 +17,10 @@
  * never rendered locally instead: the admin's disk is gone with its
  * instance, and what a Stage keeps for the next one (the pages' content
  * and entries, the faces) would be gone with it (no fallbacks pre-1.0).
+ * A provider this file does not know is refused too, naming the value and
+ * the providers it knows: it is a misconfigured admin or a new adapter
+ * that has not said where its Stages render, and a local render would hide
+ * either.
  */
 
 import { hostInfra } from "@caelo-cms/plugin-host";
@@ -37,11 +41,19 @@ export type InstallPipelineBackend =
   | { readonly kind: "job"; readonly backend: PipelineBackend }
   | { readonly kind: "unavailable"; readonly message: string };
 
-/** Where each provider's missing render task is tracked (its stack's FIXME). */
-const PENDING_RENDER_JOB_ISSUE: Readonly<Record<string, string>> = {
+/**
+ * The providers without a render task yet, and the issue that tracks each
+ * (its stack's FIXME). Their admin renders a Stage itself, which CLAUDE.md
+ * §11.B allows: a build runs inside a request on the admin wherever no job
+ * carries it.
+ */
+const PENDING_RENDER_JOB_ISSUE = {
   aws: "issue #749: a Fargate task per shard",
   azure: "issue #750: a Container Apps job with a task per shard",
-};
+} as const;
+
+/** Every `CAELO_PROVIDER` this file knows; empty is a development admin. */
+const KNOWN_PROVIDERS = ["self-hosted", "gcp", "gcp-firebase", "aws", "azure"] as const;
 
 /** Test seams of {@link installPipelineBackendFromEnv}. */
 export interface InstallPipelineBackendDeps {
@@ -97,8 +109,14 @@ export function installPipelineBackendFromEnv(
       return { kind: "unavailable", message: e instanceof Error ? e.message : String(e) };
     }
   }
+  if (provider === "aws" || provider === "azure") {
+    return {
+      kind: "local",
+      note: `Stages render in the admin on provider "${provider}": it has no render job yet (${PENDING_RENDER_JOB_ISSUE[provider]})`,
+    };
+  }
   return {
-    kind: "local",
-    note: `Stages render in the admin on provider "${provider}": it has no render job yet (${PENDING_RENDER_JOB_ISSUE[provider] ?? "no tracking issue"})`,
+    kind: "unavailable",
+    message: `CAELO_PROVIDER on the admin is "${provider}", which names no provider Caelo knows (${KNOWN_PROVIDERS.join(" | ")}), so the Stage pipeline does not know where this install's Stages render. Set CAELO_PROVIDER to the install's provider; \`cms-provision upgrade\` sets the admin's environment`,
   };
 }

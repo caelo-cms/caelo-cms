@@ -17,9 +17,16 @@
  * URL, no secret and no way to call the admin, and the shard refuses to run
  * with a database URL in its environment.
  *
+ * It takes no argument, and refuses any. The job runs it as its command
+ * (`bun --bun <this file>`, provisioning render-job-setup.ts), and an
+ * execution's overrides can replace a container's arguments but never its
+ * command. So an override's arguments land here, after this file, and the
+ * task ends with 2 before it reads anything: an override cannot swap the
+ * script, and cannot point the shard at another manifest or shard number.
+ *
  * Like `../stage-consumers.ts`, this module and what it imports open no
  * database. Exit codes are the shard's (0 rendered, 1 a chunk failed, 2 it
- * could not start); a task without its bucket is 2.
+ * could not start); a task without its bucket, or with an argument, is 2.
  */
 
 import { gcsTransport, PIPELINE_BUCKET_ENV_VAR } from "@caelo-cms/static-generator/gcs";
@@ -35,6 +42,12 @@ export async function renderTaskMain(
   argv: readonly string[] = process.argv.slice(2),
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): Promise<number> {
+  if (argv.length > 0) {
+    process.stderr.write(
+      `the render task takes no arguments and got ${argv.length} (${JSON.stringify(argv).slice(0, 200)}); its manifest comes from CAELO_SHARD_MANIFEST and its shard from CLOUD_RUN_TASK_INDEX. An execution that passes arguments is not one the admin starts\n`,
+    );
+    return 2;
+  }
   const bucket = env[PIPELINE_BUCKET_ENV_VAR]?.trim();
   if (!bucket) {
     process.stderr.write(
@@ -44,7 +57,7 @@ export async function renderTaskMain(
   }
   registerTransport("gs", gcsTransport({ bucket }));
   installStageConsumers();
-  return shardMain(argv, env);
+  return shardMain([], env);
 }
 
 if (import.meta.main) {
