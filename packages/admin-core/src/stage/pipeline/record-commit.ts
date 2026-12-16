@@ -72,6 +72,10 @@ export const pipelineRecordSummarySchema: z.ZodType<PipelineRecordSummary> = z
       .object({
         keyFacts: z.record(z.string(), z.string()),
         siteFiles: z.record(z.string(), z.string()),
+        segments: z
+          .object({ faces: z.record(z.string().regex(/^[0-9a-f]{2}$/), z.string().uuid()) })
+          .strict()
+          .optional(),
       })
       .strict(),
     throughSeq: z.string().regex(/^\d+$/).nullable(),

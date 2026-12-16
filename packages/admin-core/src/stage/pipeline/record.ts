@@ -47,6 +47,15 @@ export interface RecordFacts {
   readonly keyFacts: Readonly<Record<string, string>>;
   /** The hash of each sitemap part it shipped, by file. */
   readonly siteFiles: Readonly<Record<string, string>>;
+  /**
+   * Per segment of the pages (store.ts `segmentOf`), the run whose object
+   * holds what is kept of them: `faces`, the pages' set faces. A segment
+   * no Stage wrote holds no page. Absent in a record of version 2, which
+   * kept every page's faces in one object.
+   */
+  readonly segments?: {
+    readonly faces: Readonly<Record<string, string>>;
+  };
 }
 
 /** The record's state for one target. */
@@ -205,7 +214,11 @@ export async function loadState(tx: TransactionRunner, targetId: string): Promis
     runId: row?.run_id ?? null,
     siteKey: row?.site_key ?? null,
     siteKeyParts: row?.site_key_parts ?? {},
-    facts: { keyFacts: row?.facts.keyFacts ?? {}, siteFiles: row?.facts.siteFiles ?? {} },
+    facts: {
+      keyFacts: row?.facts.keyFacts ?? {},
+      siteFiles: row?.facts.siteFiles ?? {},
+      ...(row?.facts.segments ? { segments: row.facts.segments } : {}),
+    },
     contentCode: row?.content_code ?? null,
     purge: row?.purge ?? [],
   };
@@ -915,11 +928,20 @@ export async function forgetKeptContent(
   `);
 }
 
-/** Empty the record of `targetId`: the next Stage builds every page (the rebuild op). */
+/**
+ * Empty the record of `targetId`: the next Stage builds every page (the
+ * rebuild op). The kept objects the record named by segment go on its
+ * purge list, as a commit's superseded ones do: no row names them now.
+ */
 export async function dropRecord(tx: TransactionRunner, targetId: string): Promise<void> {
   await tx.execute(sql`
     UPDATE stage_pipeline_state
-    SET site_key = NULL, site_key_parts = '{}'::jsonb, facts = '{}'::jsonb,
+    SET purge = purge || ARRAY(
+          SELECT 'faces/' || s.run || '/' || s.segment || '.json'
+          FROM jsonb_each_text(coalesce(facts->'segments'->'faces', '{}'::jsonb)) AS s(segment, run)
+          ORDER BY 1
+        ),
+        site_key = NULL, site_key_parts = '{}'::jsonb, facts = '{}'::jsonb,
         updated_at = clock_timestamp()
     WHERE target_id = ${targetId}::uuid
   `);

@@ -122,7 +122,7 @@ import {
 } from "./references.js";
 import { readShardObject, type ShardOutputSource, shardObjectThere } from "./shard-output.js";
 import { installStageConsumers } from "./stage-consumers.js";
-import { type PipelineStore, pipelineKeys } from "./store.js";
+import { type PipelineStore, pipelineKeys, SEGMENTS, segmentOf } from "./store.js";
 
 /** A store with the launcher whose shards reach it. */
 export interface PipelineBackend {
@@ -433,6 +433,11 @@ interface PlannedRecord {
   readonly noReuse: string | null;
   /** The kept content objects were written by another code of the content read: all of them go. */
   readonly contentReset: boolean;
+  /**
+   * Per segment, the run whose faces object the committed record names;
+   * null: no record to keep faces from, every segment is written.
+   */
+  readonly faceSegments: Readonly<Record<string, string>> | null;
   /** Where the plan spent its time (`plan.<part>`). */
   readonly phases: readonly PhaseTiming[];
 }
@@ -481,7 +486,12 @@ async function planRun(
     }
     await deps.backend.store.deletePrefix(pipelineKeys.keptPrefix(leftover));
     await deps.backend.store.deletePrefix(pipelineKeys.contentPrefix(leftover));
-    await deps.backend.store.delete([pipelineKeys.faces(leftover), pipelineKeys.entries(leftover)]);
+    await deps.backend.store.delete([
+      pipelineKeys.faces(leftover),
+      pipelineKeys.entries(leftover),
+      // The faces segments it wrote: no record names them.
+      ...SEGMENTS.map((segment) => pipelineKeys.facesSegment(leftover, segment)),
+    ]);
     await deps.inTx("stage_pipeline.discard", async (tx) => {
       for (const host of consumerHosts()) await host.discarded?.(tx, { targetId, runId: leftover });
     });
@@ -519,20 +529,42 @@ async function planRun(
           keyFacts: state.facts.keyFacts,
           siteFiles: state.facts.siteFiles,
         };
-  // The set faces the committed Stage kept: read once, when a face changed.
-  let keptFaces: Map<string, StoredSetFace> | null = null;
+  // The set faces the committed Stage kept, by segment: only the segments
+  // of pages whose face changed are read, each once.
+  const faceSegments = state.facts.segments?.faces ?? null;
+  const keptFaces = new Map<string, Map<string, StoredSetFace>>();
   const setFaces = async (pageIds: readonly string[]): Promise<Map<string, StoredSetFace>> => {
-    if (keptFaces === null) {
-      const bytes =
-        base === null ? null : await deps.backend.store.get(pipelineKeys.faces(base.runId));
-      if (bytes === null) throw new RecordUnreadable("the faces its last Stage saw are gone");
-      keptFaces = new Map(
-        Object.entries(parseJson(bytes, "the record's faces") as Record<string, StoredSetFace>),
-      );
+    if (base === null || faceSegments === null) {
+      throw new RecordUnreadable("the faces its last Stage saw are not kept by segment");
     }
     const out = new Map<string, StoredSetFace>();
     for (const id of pageIds) {
-      const face = keptFaces.get(id);
+      const segment = segmentOf(id);
+      let faces = keptFaces.get(segment);
+      if (faces === undefined) {
+        const run = faceSegments[segment];
+        if (run === undefined) {
+          // No Stage kept a page of this segment.
+          faces = new Map();
+        } else {
+          const bytes = await deps.backend.store.get(pipelineKeys.facesSegment(run, segment));
+          if (bytes === null) {
+            throw new RecordUnreadable(
+              `the faces its last Stage saw of segment ${segment} are gone`,
+            );
+          }
+          faces = new Map(
+            Object.entries(
+              parseJson(bytes, `the record's faces of segment ${segment}`) as Record<
+                string,
+                StoredSetFace
+              >,
+            ),
+          );
+        }
+        keptFaces.set(segment, faces);
+      }
+      const face = faces.get(id);
       if (face !== undefined) out.set(id, face);
     }
     return out;
@@ -676,6 +708,7 @@ async function planRun(
       reusable,
       noReuse,
       contentReset,
+      faceSegments: base === null ? null : faceSegments,
       phases: parts.phases,
     };
   });
@@ -1667,6 +1700,8 @@ export async function runPipelineBuild(
     const retireRuns = new Set<string>();
     /** What this Stage writes for the next one that grows with the site, in KiB. */
     const storedKb = { entries: 0, faces: 0 };
+    /** The faces segments the committed record will name. */
+    let faceSegmentsNow: Record<string, string> | null = null;
     if (session !== null && planned !== null) {
       const recordParts = new Parts("record");
       const builtIds = new Set(built.map((p) => p.page_id));
@@ -1722,12 +1757,46 @@ export async function runPipelineBuild(
         });
       }
       recordParts.lap("unbuilt-and-gone");
-      // What page sets read of every page now: the next plan's "before".
-      const facesText = JSON.stringify(
-        Object.fromEntries([...planned.faces].map(([id, f]) => [id, setFaceOf(f.face)])),
-      );
-      storedKb.faces = Math.ceil(Buffer.byteLength(facesText) / 1024);
-      await deps.backend.store.put(pipelineKeys.faces(runId), facesText);
+      // What page sets read of every page now, the next plan's "before",
+      // kept by segment: only a segment with a page whose face moved (or
+      // that came or went) is written again; the others stay the objects
+      // the record names.
+      const before = planned.faceSegments;
+      const moved = new Set<string>();
+      for (const [id, f] of planned.faces) {
+        if (before === null || session.recorded.get(id)?.faceDigest !== f.digest) {
+          moved.add(segmentOf(id));
+        }
+      }
+      for (const id of session.recorded.keys()) {
+        if (!planned.faces.has(id)) moved.add(segmentOf(id));
+      }
+      const bySegment = new Map<string, Record<string, StoredSetFace>>();
+      for (const [id, f] of planned.faces) {
+        const segment = segmentOf(id);
+        if (!moved.has(segment)) continue;
+        const faces = bySegment.get(segment) ?? {};
+        faces[id] = setFaceOf(f.face);
+        bySegment.set(segment, faces);
+      }
+      const segments: Record<string, string> = { ...(before ?? {}) };
+      let facesBytes = 0;
+      for (const segment of [...moved].sort()) {
+        const old = segments[segment];
+        const faces = bySegment.get(segment);
+        if (faces === undefined) delete segments[segment];
+        else {
+          const text = JSON.stringify(faces);
+          facesBytes += Buffer.byteLength(text);
+          await deps.backend.store.put(pipelineKeys.facesSegment(runId, segment), text);
+          segments[segment] = runId;
+        }
+        if (old !== undefined && old !== runId) {
+          retire.push(pipelineKeys.facesSegment(old, segment));
+        }
+      }
+      faceSegmentsNow = segments;
+      storedKb.faces = Math.ceil(facesBytes / 1024);
       recordParts.lap("faces");
       // What the consumers kept of a chunk goes once no row names the
       // chunk: a whole run's by its prefix when no kept page is of that
@@ -1862,7 +1931,11 @@ export async function runPipelineBuild(
                     },
               baseRunId: planned.baseRunId,
               siteKey: planned.siteKey,
-              facts: { keyFacts: {}, siteFiles: assembled.siteFiles },
+              facts: {
+                keyFacts: {},
+                siteFiles: assembled.siteFiles,
+                ...(faceSegmentsNow !== null ? { segments: { faces: faceSegmentsNow } } : {}),
+              },
               throughSeq: planned.throughSeq,
               same,
               retire,

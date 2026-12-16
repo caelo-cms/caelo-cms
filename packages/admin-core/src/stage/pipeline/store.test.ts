@@ -4,7 +4,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DirectoryStore, keyClass, pipelineKeys } from "./store.js";
+import { DirectoryStore, keyClass, pipelineKeys, SEGMENTS, segmentOf } from "./store.js";
 
 const RUN = "00000000-0000-4000-8000-000000000001";
 const SHA = "ab".repeat(32);
@@ -27,6 +27,7 @@ describe("the pipeline's keys", () => {
       entries: pipelineKeys.entries(RUN),
       consumerKept: pipelineKeys.consumerKept(RUN, 12, "quality:facts"),
       faces: pipelineKeys.faces(RUN),
+      facesSegment: pipelineKeys.facesSegment(RUN, "a7"),
       content: pipelineKeys.content(RUN, 12),
     };
     const classes = Object.fromEntries(
@@ -45,6 +46,7 @@ describe("the pipeline's keys", () => {
       entries: "kept",
       consumerKept: "kept",
       faces: "kept",
+      facesSegment: "kept",
       // Kept, and read by shards: a content object.
       content: "kept-in",
     });
@@ -66,12 +68,21 @@ describe("the pipeline's keys", () => {
     ).toBeTrue();
   });
 
+  it("puts a page into the segment of its id's first two hex digits", () => {
+    expect(segmentOf("A7c0e2c4-0000-4000-8000-000000000000")).toBe("a7");
+    expect(SEGMENTS).toHaveLength(256);
+    expect(SEGMENTS[0]).toBe("00");
+    expect(SEGMENTS[255]).toBe("ff");
+  });
+
   it("a key no builder makes has no class", () => {
     for (const key of [
       "runs/x/in/manifest.json",
       `runs/${RUN}/other`,
       "elsewhere",
       `packs/${RUN}`,
+      `faces/${RUN}/a.json`,
+      `faces/${RUN}/0g.json`,
     ]) {
       expect(() => keyClass(key)).toThrow();
     }

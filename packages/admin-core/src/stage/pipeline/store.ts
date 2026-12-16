@@ -50,6 +50,22 @@ export interface PipelineStore {
   writeUrl(key: string): Promise<string>;
 }
 
+/**
+ * The segment a page's per-page objects are kept in: the first two hex
+ * digits of its id, the bucket the sitemap's parts use at their largest
+ * split (`sitemap-index.ts`). 256 segments, about 200 pages each at 50,000
+ * pages: a Stage of one page reads and writes one segment's objects, never
+ * every page's.
+ */
+export function segmentOf(pageId: string): string {
+  return pageId.slice(0, 2).toLowerCase();
+}
+
+/** Every segment's name, in order. */
+export const SEGMENTS: readonly string[] = Array.from({ length: 256 }, (_, i) =>
+  i.toString(16).padStart(2, "0"),
+);
+
 /** {@link PipelineStore} in a directory, with `file://` URLs. */
 export class DirectoryStore implements PipelineStore {
   readonly #root: string;
@@ -144,8 +160,10 @@ export class DirectoryStore implements PipelineStore {
  *   a page reads them there), kept while that Stage is the record.
  * - `packs/<run>/<chunk>.<owner>.<check>`: what a consumer's host part
  *   keeps of a chunk, for as long as a page row names the chunk.
- * - `faces/<run>.json`: what page sets read of every page when the run's
- *   Stage was built, kept while that Stage is the record.
+ * - `faces/<run>/<segment>.json`: what page sets read of the pages of one
+ *   segment ({@link segmentOf}) when the run's Stage was built, kept while
+ *   the record names it: a Stage rewrites only the segments whose faces
+ *   moved.
  */
 export const pipelineKeys = {
   /** Everything of one run that ends with it. */
@@ -183,8 +201,17 @@ export const pipelineKeys = {
    */
   consumerKept: (runId: string, chunk: number, consumer: string): string =>
     `packs/${runId}/${chunk}.${consumer.replace(":", ".")}`,
-  /** What page sets read of every page as the run's Stage saw it (the next plan's "before"). */
+  /**
+   * The one object of every page's faces a Stage wrote before the faces
+   * were kept by segment (record version 2): only ever deleted.
+   */
   faces: (runId: string): string => `faces/${runId}.json`,
+  /**
+   * What page sets read of the pages of one segment as the run's Stage saw
+   * them (the next plan's "before"). The record names, per segment, the
+   * run whose object holds it.
+   */
+  facesSegment: (runId: string, segment: string): string => `faces/${runId}/${segment}.json`,
   /**
    * The content object a run read for one of its chunks (section 6): the
    * coordinator writes it, shards of that run and of later runs read it,
@@ -225,6 +252,7 @@ export function keyClass(key: string): "run-in" | "run-out" | "kept" | "kept-in"
   if (/^packs\/[0-9a-f-]{36}\/\d+\.[a-z0-9-]+\.[a-z0-9-]+$/.test(key)) return "kept";
   if (/^entries\/[0-9a-f-]{36}\.jsonl$/.test(key)) return "kept";
   if (/^faces\/[0-9a-f-]{36}\.json$/.test(key)) return "kept";
+  if (/^faces\/[0-9a-f-]{36}\/[0-9a-f]{2}\.json$/.test(key)) return "kept";
   if (/^content\/[0-9a-f-]{36}\/\d+\.json$/.test(key)) return "kept-in";
   throw new Error(`pipeline store: "${key}" is no key of the Stage pipeline`);
 }
