@@ -401,6 +401,31 @@ spoil at most its own chunks' pages, and nothing it writes reaches further:
 
 Any of these fails the Stage loudly, naming the chunk; nothing of it is kept.
 
+**What an untrusted shard may and may not influence beyond its own chunk.**
+"Untrusted" is every shard that does not run in the admin's own trust domain:
+a cloud render task. A self-hosted shard is the admin's child process on the
+same machine, started without a database or secret variable, and counts as
+the admin's own (`ShardLauncher.addsVerdicts`).
+
+| An untrusted shard … | |
+|---|---|
+| writes its own chunk's pages, their entries (sitemap lines, feed state, media, scripts), findings, read keys and a consumer's per-page value and attachment | **may**: it renders them, so nothing can check them beyond their shape |
+| writes another chunk's page, a site-level file, a file the build keeps for itself, a script under a name its bytes do not make | **may not** (`pack-check.ts`, the site assembly) |
+| makes the admin read more than the limits, or take an object someone put there before the run | **may not** (`shard-output.ts`) |
+| adds a clean check verdict (`verdicts.added` in its summary) | **may not**: a verdict is a hash of the input it was found for, so the coordinator cannot check it, and every later build, production builds too, would skip the check for that input. What an untrusted shard reports clean is dropped; a shard still uses the verdicts it works out itself within its run. Which stored keys it used is taken (a lie there only re-checks a value or keeps a true verdict) |
+| makes a consumer's host part keep something | only what that host part's `keep` accepts; the facts' reader caps what a chunk's facts may inflate to |
+
+**The accepted residual.** A shard that is not to be trusted can write
+whatever it likes into its own chunk's pages, and can under-report their read
+keys, so later incremental Stages keep those pages until something they did
+report changes. The sample check (section 12) renders a few kept pages again
+on every Stage and catches such a page at random; "Build everything again"
+(`stage_pipeline.rebuild`) renders every page and clears all of them.
+
+What not storing a cloud shard's verdicts costs: a value a Stage renders is
+checked again on every Stage until a build in the admin (a production build)
+stores its verdict; section 14 has the measurement.
+
 ## 9. The shard
 
 The shard is the generator's (`apps/static-generator/src/pipeline/shard.ts`,

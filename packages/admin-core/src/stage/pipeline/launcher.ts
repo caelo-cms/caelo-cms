@@ -42,6 +42,15 @@ export interface ShardRun {
 
 /** Starts the shards of one run. */
 export interface ShardLauncher {
+  /**
+   * Its shards run in the admin's own trust domain (a child process or the
+   * admin's own process on the same machine), so the check verdicts they
+   * report clean are stored for later builds. Absent: they are not. A
+   * shard elsewhere (a cloud render task) is untrusted, and a clean
+   * verdict cannot be checked by the coordinator: it is a hash of the
+   * input (`docs/dev/stage-pipeline.md`, section 8).
+   */
+  readonly addsVerdicts?: true;
   /** How many shards this install runs for a Stage that renders `pages` pages. */
   shardsFor(pages: number): Promise<number>;
   start(args: {
@@ -73,6 +82,7 @@ class ChunkEvents {
  * still reads and writes every object through its URLs.
  */
 export const inProcessLauncher: ShardLauncher = {
+  addsVerdicts: true,
   shardsFor: async () => 1,
   async start({ manifestUrl, shards, signal }) {
     const startedAt = new Date();
@@ -142,6 +152,10 @@ export function shardEnv(parent: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  */
 export function childProcessLauncher(cliPath: string = resolveShardCli()): ShardLauncher {
   return {
+    // `CAELO_PIPELINE_SHARD_VERDICTS=0` has these shards counted as
+    // untrusted ones (a cloud render task): the measurement of what not
+    // storing their verdicts costs, and its tests.
+    ...(process.env.CAELO_PIPELINE_SHARD_VERDICTS === "0" ? {} : { addsVerdicts: true as const }),
     async shardsFor(pages) {
       const asked = Number(process.env.CAELO_PIPELINE_SHARDS);
       if (Number.isInteger(asked) && asked >= 1) return Math.min(asked, 64);
