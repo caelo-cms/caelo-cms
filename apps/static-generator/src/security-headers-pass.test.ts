@@ -193,6 +193,42 @@ describe("CspScanner", () => {
   });
 });
 
+describe("CspScanner — pages merged in any order", () => {
+  it("gives the same facts whatever order the pages' facts are merged in, past every cap too", () => {
+    // More blockers and origin-bound scripts than the scanner keeps, spread
+    // over pages, so what it keeps past the caps must not depend on order.
+    const pages = Array.from({ length: 120 }, (_, i) => ({
+      path: `/p/${String(i).padStart(3, "0")}`,
+      facts: {
+        o: { img: [`https://cdn${i % 7}.example`] },
+        obj: [],
+        h: [`sha256-${i % 13}`],
+        ob: [`fetch("https://www.example.com/api/${i}")`],
+        b: [
+          { k: "inline-handler" as const, d: `on${i % 60}` },
+          { k: "javascript-url" as const, d: `javascript:${i % 3}` },
+        ],
+      },
+    }));
+    const merged = (order: typeof pages) => {
+      const scanner = new CspScanner("https://www.example.com");
+      for (const p of order) scanner.mergePage(p.facts, p.path);
+      return scanner.facts();
+    };
+    const forward = merged(pages);
+    const reversed = merged([...pages].reverse());
+    const shuffled = merged(
+      [...pages].sort((a, b) => (a.facts.ob[0] ?? "").localeCompare(b.facts.ob[0] ?? "") * -1),
+    );
+    expect(reversed).toEqual(forward);
+    expect(shuffled).toEqual(forward);
+    expect(forward.blockers).toHaveLength(50);
+    expect(forward.originBoundScripts).toHaveLength(50);
+    // Each blocker names its first pages by path.
+    for (const b of forward.blockers) expect(b.pages).toEqual([...b.pages].sort());
+  });
+});
+
 describe("PageScripts", () => {
   it("moves the page script into a content-hashed file, each body once", async () => {
     const written = new Map<string, string>();

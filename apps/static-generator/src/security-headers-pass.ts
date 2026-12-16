@@ -43,6 +43,13 @@ const MAX_BLOCKER_PAGES = 5;
 /** Inline scripts holding the site's origin kept for the staging gateway. */
 const MAX_ORIGIN_BOUND_SCRIPTS = 50;
 
+/** The largest string of `values` (code unit order), or undefined when there is none. */
+function largestOf(values: Iterable<string>): string | undefined {
+  let largest: string | undefined;
+  for (const v of values) if (largest === undefined || v > largest) largest = v;
+  return largest;
+}
+
 /** A blocker with every page it is on. */
 interface BlockerPages {
   readonly kind: CspBlocker["kind"];
@@ -167,25 +174,42 @@ export class CspScanner {
     }
   }
 
+  /**
+   * Epic #1872 — what the scanner keeps past a cap does not depend on the
+   * order pages are taken in: the smallest blockers by kind and detail are
+   * kept (and the smallest bodies below), so a Stage that merges its
+   * pages' facts in another order (segment by segment) gets the same
+   * header.
+   */
   #blocker(kind: CspBlocker["kind"], detail: string, page: string): void {
     const key = `${kind}:${detail}`;
     let entry = this.#blockers.get(key);
     if (!entry) {
-      if (this.#blockers.size >= MAX_BLOCKERS) return;
+      if (this.#blockers.size >= MAX_BLOCKERS) {
+        const largest = largestOf(this.#blockers.keys());
+        if (largest === undefined || key >= largest) return;
+        this.#blockers.delete(largest);
+      }
       entry = { kind, detail: detail.slice(0, 200), pages: new Set() };
       this.#blockers.set(key, entry);
     }
     entry.pages.add(page);
   }
 
+  /** Keep `body` among the origin-bound scripts: the smallest ones, when there are more than the cap. */
+  #keepOriginBound(body: string): void {
+    if (this.#originBound.has(body)) return;
+    if (this.#originBound.size >= MAX_ORIGIN_BOUND_SCRIPTS) {
+      const largest = largestOf(this.#originBound);
+      if (largest === undefined || body >= largest) return;
+      this.#originBound.delete(largest);
+    }
+    this.#originBound.add(body);
+  }
+
   #noteInlineScript(body: string): void {
     this.#hashes.add(inlineScriptHash(body));
-    if (
-      this.#originBound.size < MAX_ORIGIN_BOUND_SCRIPTS &&
-      this.#originForms.some((form) => body.includes(form))
-    ) {
-      this.#originBound.add(body);
-    }
+    if (this.#originForms.some((form) => body.includes(form))) this.#keepOriginBound(body);
   }
 
   #openTag(name: string, a: Readonly<Record<string, string>>, path: string, inMedia: boolean) {
@@ -346,9 +370,7 @@ export class CspScanner {
     }
     for (const origin of facts.obj) this.#objects.add(origin);
     for (const hash of facts.h) this.#hashes.add(hash);
-    for (const body of facts.ob) {
-      if (this.#originBound.size < MAX_ORIGIN_BOUND_SCRIPTS) this.#originBound.add(body);
-    }
+    for (const body of facts.ob) this.#keepOriginBound(body);
     for (const b of facts.b) this.#blocker(b.k, b.d, path);
   }
 
@@ -378,12 +400,16 @@ export class CspScanner {
       inlineScriptHashes: [...this.#hashes].sort(),
       objectOrigins: [...this.#objects].sort(),
       originBoundScripts: [...this.#originBound].sort(),
-      blockers: [...this.#blockers.values()]
+      // By kind and detail, each with its first pages by path: the same
+      // whatever order the pages were taken in.
+      blockers: [...this.#blockers]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([, b]) => b)
         .filter((b) => b.pages.size > 0)
         .map((b) => ({
           kind: b.kind,
           detail: b.detail,
-          pages: [...b.pages].slice(0, MAX_BLOCKER_PAGES),
+          pages: [...b.pages].sort().slice(0, MAX_BLOCKER_PAGES),
           pageCount: b.pages.size,
         })),
       plugins: this.#plugins,
