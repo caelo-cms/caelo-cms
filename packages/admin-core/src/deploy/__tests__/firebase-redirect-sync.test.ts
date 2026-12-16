@@ -12,11 +12,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { RedirectTableRow } from "@caelo-cms/shared";
 import type { DeployTarget } from "@caelo-cms/static-generator";
-import {
-  _clearFirebaseFileListCache,
-  type FirebaseCall,
-  syncFirebaseRedirects,
-} from "../firebase-redirect-sync.js";
+import { populateRefusal } from "../../__tests__/fixtures/hosting-populate-limit.js";
+import type { FirebaseCall } from "../firebase-populate.js";
+import { _clearFirebaseFileListCache, syncFirebaseRedirects } from "../firebase-redirect-sync.js";
 import { SECURITY_HEADER_ENTRIES, VERSION_CONFIG_HEADERS } from "../firebase-version-headers.js";
 
 const SITE = "s";
@@ -35,8 +33,10 @@ class FakeHosting {
   /** Release bodies, for the release message. */
   releaseBodies: unknown[] = [];
   fileListCalls = 0;
-  /** Hashes populateFiles pretends are missing. */
+  /** Hashes populateFiles pretends are missing (each answered by the request naming it). */
   missing: string[] = [];
+  /** #2034 — files each `populateFiles` request named, in order. */
+  populateSizes: number[] = [];
   private seq = 0;
 
   seed(channelId: string, version: Version): string {
@@ -84,8 +84,17 @@ class FakeHosting {
     if (m) {
       const v = this.versions.get(`sites/${SITE}/versions/${m[1]}`);
       if (!v) throw new Error("populate on unknown version");
-      v.files = body.files;
-      return reply({ uploadRequiredHashes: this.missing });
+      // #2034 — more than 1,000 files in one request: refused, as Hosting does.
+      const refused = populateRefusal(body.files);
+      if (refused) throw Object.assign(new Error(refused), { status: 400 });
+      this.populateSizes.push(Object.keys(body.files).length);
+      // Requests add up to the version's files.
+      v.files = { ...v.files, ...body.files };
+      const named = new Set(Object.values(body.files as Record<string, string>));
+      return reply({
+        uploadRequiredHashes: this.missing.filter((h) => named.has(h)),
+        uploadUrl: `https://upload.test/${m[1]}`,
+      });
     }
     m = route.match(/^sites\/s\/versions\/([^/:]+)\/files$/);
     if (m) {
@@ -161,6 +170,13 @@ afterEach(() => {
 
 const sync = (rows = ROWS, channelId = "live") =>
   syncFirebaseRedirects({ call: fake.call, site: SITE, channelId, target: PRODUCTION, rows });
+
+/** `n` pages, `/p<i>/index.html` with hash `h<i>`. */
+function pages(n: number): Record<string, string> {
+  const files: Record<string, string> = {};
+  for (let i = 0; i < n; i += 1) files[`/p${i}/index.html`] = `h${i}`;
+  return files;
+}
 
 describe("syncFirebaseRedirects (#1157)", () => {
   it("releases the served files with only the redirects replaced", async () => {
@@ -265,6 +281,36 @@ describe("syncFirebaseRedirects (#1157)", () => {
     const before = fake.releases.get("live")?.[0];
     await expect(sync()).rejects.toThrow(/re-upload 1 file.*Nothing changed/);
     expect(fake.releases.get("live")?.[0]).toBe(before);
+  });
+
+  it("#2034 names a served version of 2,500 files in three requests, then finalizes and releases", async () => {
+    const files = pages(2_500);
+    fake.seed("live", { config: LIVE_CONFIG, files, status: "FINALIZED" });
+    const result = await sync();
+    expect(result.outcome).toBe("applied");
+    // Hosting takes at most 1,000 files per request; the fake refuses more.
+    expect([...fake.populateSizes].sort((a, b) => b - a)).toEqual([1_000, 1_000, 500]);
+    const live = fake.served("live");
+    expect(live.status).toBe("FINALIZED");
+    expect(live.files).toEqual(files);
+    expect(result.location).toBe(fake.releases.get("live")?.[0] ?? "");
+    expect(fake.releaseBodies).toEqual([{ message: "Caelo: redirects updated (no build)" }]);
+  });
+
+  it("#2034 a hash Hosting lacks in any request refuses the sync, counted over all requests", async () => {
+    const served = fake.seed("live", {
+      config: LIVE_CONFIG,
+      files: pages(2_500),
+      status: "FINALIZED",
+    });
+    // One in the first request, one in the last.
+    fake.missing = ["h0", "h2499"];
+    await expect(sync()).rejects.toThrow(/re-upload 2 file.*Nothing changed/);
+    expect(fake.populateSizes).toHaveLength(3);
+    // The new version was populated but neither finalized nor released.
+    const created = [...fake.versions].filter(([name]) => /\/versions\/v\d+$/.test(name));
+    expect(created.map(([, v]) => v.status)).toEqual(["CREATED"]);
+    expect(fake.releases.get("live")).toEqual([served]);
   });
 
   it("fails loudly when the channel serves nothing", async () => {
