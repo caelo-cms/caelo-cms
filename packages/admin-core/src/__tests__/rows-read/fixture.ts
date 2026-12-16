@@ -152,6 +152,22 @@ function stableId(seed: string): string {
 /** The instance every fixture page places second (SQL expression). */
 const SHARED_INSTANCE = stableId("'shared-ci'");
 
+/**
+ * The instance the read target nests (SQL expression): the last id of the
+ * table, which no chunk the inputs walk reaches.
+ *
+ * The draft feed's chunk reads take the next instances in id order
+ * (`content_feed.draft_contents` with `walk`), and a chunk that holds a
+ * nested instance reads one more level of parents: two statements. With a
+ * random id the child sat among the ten instances of a chunk on the small
+ * fixture and not on the large one (ten times the ids between the same
+ * two) once in about a hundred runs, and the bar read 12 statements
+ * against 10 on unchanged code (main at cca1a0138, the same tree that had
+ * passed five times as a pull request). An instance with a parent keeps an
+ * id that is the same on every run, like every bulk row.
+ */
+const NESTED_CHILD = "'ffffffff-ffff-4fff-8fff-ffffffffffff'::uuid";
+
 async function count(url: string, query: string): Promise<number> {
   const rows = await asSystem(url, (tx) => tx.unsafe(query) as Promise<{ n: number }[]>);
   return rows[0]?.n ?? 0;
@@ -487,8 +503,8 @@ export async function growFixture(
         SELECT id FROM content_instances
          WHERE id = '${r.instance_id}' AND NOT ("values" ? 'card')),
       child AS (
-        INSERT INTO content_instances (module_id, "values")
-        SELECT '${moduleId}', '{"heading": "Nested card"}'::jsonb FROM target
+        INSERT INTO content_instances (id, module_id, "values")
+        SELECT ${NESTED_CHILD}, '${moduleId}', '{"heading": "Nested card"}'::jsonb FROM target
         RETURNING id)
       UPDATE content_instances ci
          SET "values" = ci."values" || jsonb_build_object('card',
