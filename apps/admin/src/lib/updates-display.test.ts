@@ -369,6 +369,32 @@ describe("updatePageState (#861): one state, one primary action", () => {
     );
   });
 
+  it("#2021 scheduled: no promised time while the last check failed; the release stays to install by hand", () => {
+    const failure = {
+      at: minutesAgo(4),
+      message: "GitHub is limiting how often this server may ask until 17:40 UTC.",
+    };
+    const s = updatePageState(
+      input({
+        scheduler: WAITING,
+        status: {
+          installedVersion: INSTALLED,
+          latestVersion: LATEST,
+          upgradeAvailable: true,
+          checkedAt: minutesAgo(4),
+          listedAt: minutesAgo(64),
+          checkFailure: failure,
+          infraChange: false,
+        },
+      }),
+    );
+    // The scheduler installs nothing from this list, so no "installs automatically on …".
+    expect(s.kind).toBe("update_available");
+    expect(s.sentence).not.toContain("installs automatically on");
+    expect(s.action).toMatchObject({ kind: "install", version: LATEST });
+    expect(s.checkNote).toContain("last check for new releases failed 4 min ago");
+  });
+
   it("#1910 scheduled: names an older release the scheduler installs first, and skips that one", () => {
     const NEWEST = "0.10.55";
     const newest = { status: { ...input({}).status, latestVersion: NEWEST } };
@@ -465,7 +491,62 @@ describe("updatePageState (#861): one state, one primary action", () => {
     expect(never.action).toEqual({ kind: "check_now" });
     const failed = updatePageState(input({ status: { ...upToDate, latestVersion: null } }));
     expect(failed.badge.label).toBe("Last check failed");
-    expect(failed.sentence).toContain("couldn't reach GitHub");
+    expect(failed.sentence).toBe(
+      "Caelo couldn't check for new releases, so it doesn't know whether there is a new release. It tries again within the hour.",
+    );
+    expect(failed.checkNote).toBeNull();
+  });
+
+  const LIMITED = {
+    at: minutesAgo(4),
+    message:
+      "GitHub is limiting how often this server may ask until 17:40 UTC. Caelo checks again by itself every hour.",
+  };
+
+  it("#2021: a failed check keeps the update on offer and says what it stands on", () => {
+    // An earlier check found the release; the last one was refused.
+    const s = updatePageState(
+      input({
+        status: {
+          installedVersion: INSTALLED,
+          latestVersion: LATEST,
+          upgradeAvailable: true,
+          checkedAt: minutesAgo(4),
+          listedAt: minutesAgo(64),
+          checkFailure: LIMITED,
+          infraChange: false,
+        },
+      }),
+    );
+    expect(s.kind).toBe("update_available");
+    expect(s.action).toMatchObject({ kind: "install", version: LATEST });
+    expect(s.checkNote).toBe(
+      `Caelo's last check for new releases failed 4 min ago: ${LIMITED.message} This is what the check 1 h ago found; a newer release may be out.`,
+    );
+    // The same state without the failure carries no note.
+    expect(updatePageState(input()).checkNote).toBeNull();
+  });
+
+  it("#2021: nothing newer as of an earlier check is not 'up to date' after a failed one", () => {
+    const s = updatePageState(
+      input({
+        status: {
+          ...upToDate,
+          checkedAt: minutesAgo(4),
+          listedAt: minutesAgo(64),
+          checkFailure: LIMITED,
+        },
+      }),
+    );
+    expect(s.kind).toBe("unknown");
+    expect(s.badge.label).toBe("Last check failed");
+    expect(s.sentence).toBe(
+      "Caelo couldn't check for new releases, so it doesn't know whether a release came out since its check 1 h ago. It tries again within the hour.",
+    );
+    // The reason GitHub gave, once: as the state's detail, not as a note too.
+    expect(s.detail).toBe(LIMITED.message);
+    expect(s.checkNote).toBeNull();
+    expect(s.action).toEqual({ kind: "check_now" });
   });
 
   it("unknown: a day-old 'up to date' is no longer claimed (the check isn't running)", () => {

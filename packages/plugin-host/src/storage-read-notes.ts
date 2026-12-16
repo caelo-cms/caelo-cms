@@ -14,6 +14,7 @@
  */
 
 import { BULK_STORAGE_OPS } from "./bulk-storage.js";
+import { SOURCE_SYNC_OP } from "./source-sync.js";
 import { STORAGE_OPS } from "./storage-ops.js";
 
 /** Every plugin storage operation that reads rows of a table. */
@@ -37,6 +38,8 @@ export const STORAGE_WRITE_OPS: ReadonlySet<string> = new Set([
   BULK_STORAGE_OPS.insertMany,
   BULK_STORAGE_OPS.upsertMany,
   BULK_STORAGE_OPS.deleteMany,
+  // #1990 — the host's sync of a table an external source fills.
+  SOURCE_SYNC_OP,
   STORAGE_OPS.public.insert,
   STORAGE_OPS.public.update,
   STORAGE_OPS.public.updateMany,

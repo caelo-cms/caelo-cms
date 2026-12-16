@@ -121,7 +121,7 @@ describe("sandbox pools (#1729 Q10)", () => {
   it("every kind runs under the same Deno permissions (adversarial)", async () => {
     // Past the validator (which refuses these spellings): the child's own
     // --deny-* flags must hold for every kind on their own.
-    for (const kind of ["worker", "journal", "rebuild", "preview", "batch"] as const) {
+    for (const kind of ["worker", "journal", "rebuild", "preview", "batch", "source"] as const) {
       for (const attempt of [
         'try { await globalThis["fetch"]("https://example.com"); return "escaped"; } catch { return "denied"; }',
         'try { return globalThis["De"+"no"].readTextFileSync("/etc/passwd"); } catch { return "denied"; }',

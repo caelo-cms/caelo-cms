@@ -4,6 +4,7 @@
   import { enhance } from '$app/forms';
   import { Button } from '#lib/components/ui/button/index.js';
   import { untilHydrated } from "#lib/hydration.svelte.js";
+  import { externalSourceLines } from "#lib/plugin-manifest-lines.js";
   let { data, form } = $props();
 </script>
 
@@ -175,6 +176,13 @@
                       <span class="block text-xs">They reach only this site.</span>
                     {/if}
                     {#if (item.manifest.consentPurposes ?? []).length > 0}<span class="block text-xs">Their scripts start only after the visitor consents.</span>{/if}
+                  {:else if capability === 'external_data'}
+                    <span class="block text-xs">Caelo fetches these addresses for the plugin and checks every entry; the plugin's code never reaches the internet. If a fetch would remove most of the entries, Caelo holds it and asks you first.</span>
+                    <ul class="ml-4 list-disc text-xs" data-testid="installation-sources-{item.slug}">
+                      {#each externalSourceLines(item.manifest) as line (line.key)}
+                        <li class="break-all">{line.text}</li>
+                      {/each}
+                    </ul>
                   {:else if item.manifest.capabilityConstraints?.[capability]}<span class="block text-xs">Scope: {JSON.stringify(item.manifest.capabilityConstraints[capability])}</span>{/if}
                 </span>
               </label>

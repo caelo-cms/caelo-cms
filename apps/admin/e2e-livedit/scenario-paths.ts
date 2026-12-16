@@ -592,6 +592,13 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${A}/ops/data_uploads.ts`,
   `${A}/ops/data-import-ops.ts`,
   `${SHARED}/data-import/**`,
+  // External data sources of plugins (#1990): the host's request to another
+  // website, the operations on a source and the proposal to apply a held
+  // result. No scenario installs a plugin with a source, and a real-AI run
+  // must not depend on what another website answers. The runs, the tools
+  // and the proposal are integration tested against Postgres with a
+  // controlled fetcher (plugin-sources.integration.test.ts).
+  `${A}/external-sources/**`,
   // #1461 — an Owner-approved file store, no module or page reasoning.
   `${A}/ops/static_files*.ts`,
   `${A}/ai/tools/static-file-tools.ts`,

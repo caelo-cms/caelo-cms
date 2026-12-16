@@ -19,6 +19,7 @@ import type {
   PluginCapability,
   PluginCaptcha,
   PluginCms,
+  PluginConfigReader,
   PluginContext,
   PluginContextTier1,
   PluginFeed,
@@ -69,6 +70,7 @@ import { passCoreRead } from "./render-pass.js";
 import { invocationReads } from "./render-reads.js";
 import type { SandboxKind } from "./sandbox-kind.js";
 import { makePluginSiteMedia } from "./site-media.js";
+import { type FetchedSourceDocument, makeSourceDocument } from "./source-document.js";
 import { upsertKeyOf } from "./storage-columns.js";
 import { registerPluginStorageOps, STORAGE_OPS, UPDATE_MANY_MAX } from "./storage-ops.js";
 import { STORAGE_READ_OPS, storageReadOf } from "./storage-read-notes.js";
@@ -103,6 +105,11 @@ export interface MakePluginContextOpts {
    * handles allow.
    */
   readonly sandboxKind?: SandboxKind;
+  /**
+   * #1990 — the document of an external-source call (origin `source`):
+   * what the host fetched for the source the invocation names.
+   */
+  readonly sourceDocument?: FetchedSourceDocument;
 }
 
 /**
@@ -148,6 +155,35 @@ export async function makePluginContext(
     hasConfig(plugin) && !isPublicSideHost(infra) && invocation.origin !== "visitor"
       ? { config: makePluginConfigReader(plugin, infra, invocation) }
       : {};
+  // #1990 — a source call turns a document from outside into rows. It gets
+  // the document and the plugin's configuration and no other handle: no
+  // storage, no core content, no AI, no mail, whatever the plugin is
+  // granted elsewhere. What the document says can then reach the site only
+  // as the rows the host checks (external-sources/run.ts).
+  if (invocation.origin === "source") {
+    const granted =
+      plugin.provenance === "runtime-authored"
+        ? (plugin.externalApproval?.capabilities.includes("external_data") ?? false)
+        : requested.has("external_data");
+    const document = opts.sourceDocument;
+    if (!granted || isPublicSideHost(infra) || !document || document.name !== invocation.source)
+      throw new Error(
+        `a source call of plugin "${plugin.slug}" needs the external_data grant and the document of the source it names, on the admin side`,
+      );
+    return {
+      api: makePluginApi(plugin, infra),
+      theme: makePluginTheme(),
+      visitor: makePluginVisitor(undefined),
+      captcha: makePluginCaptcha(undefined),
+      invocation: Object.freeze({ ...invocation }),
+      // The plugin's own settings as the run read them once (the snapshot
+      // its reader identity was computed from, external-sources/run.ts),
+      // and no per-page or per-module ones: a call reads nothing the run
+      // does not compare and confirm by.
+      ...(document.settings !== null ? { config: sourceSettings(document.settings) } : {}),
+      source: makeSourceDocument(document),
+    };
+  }
   // #1648 — collections need their grant; the gateway reads them only
   // through declared collection operations, never through plugin code.
   const collectionsGranted =
@@ -394,6 +430,21 @@ export async function makePluginContext(
 }
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
+/** #1990 — `ctx.config` of a source call: `get()` alone, answering the run's snapshot. */
+function sourceSettings(settings: Readonly<Record<string, unknown>>): PluginConfigReader {
+  const refuse = async (): Promise<never> => {
+    throw new Error(
+      "ctx.config in an external-source call reads the plugin's own settings only (ctx.config.get()): settings of a page, module or page type are not part of what a document is read by",
+    );
+  };
+  return Object.freeze({
+    get: async () => settings,
+    entity: refuse,
+    entities: refuse,
+    configured: refuse,
+  });
+}
 
 /**
  * #1729 — the brokered call handles of a runtime-installed plugin on the
@@ -766,6 +817,17 @@ function makeScopedQuery(
     // Registered on first use, not at construction: building a context
     // must not touch the registry (the handles are lazy by design).
     registerPluginStorageOps(infra.registry, { lockPluginRow: infra.lockPluginRow });
+    // #1990 — a table an external source fills is kept equal to that
+    // source's result by the host (source-sync.ts): no other call writes
+    // it, or the next fetch would undo the write without anyone noticing.
+    if (scope.pool === "admin" && TABLE_WRITE_OPS.has(opName)) {
+      const table = (rawInput as { readonly table: string }).table;
+      const source = (plugin.definition.externalSources ?? []).find((s) => s.fills === table);
+      if (source)
+        throw new Error(
+          `${scope.label}: "${table}" of plugin "${plugin.slug}" is filled by its external source "${source.name}", and Caelo keeps it equal to that source's document — no other call writes it. Change the document at its source, or keep this data in another table`,
+        );
+    }
     const input = withImports(opName, rawInput);
     // #1880 — a render call of a point that declares its reads reads only
     // what the declaration allows (render-gate.ts).

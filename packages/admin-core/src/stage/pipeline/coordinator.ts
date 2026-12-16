@@ -57,15 +57,19 @@ import {
   MissingMetaDescriptionRefusal,
   type PackIndex,
   type PackPage,
+  type PackPathRules,
   type PageEntries,
   type PageRow,
   PIPELINE_FORMAT,
   packFileBytes,
   packIndexSchema,
+  packPathIssues,
+  pageScriptNameFits,
   pagesMissingMetaDescription,
   pickSample,
   pipelineSiteKey,
   planNowOf,
+  plannedFileOf,
   planStage,
   type RunManifest,
   readChunkContent,
@@ -90,6 +94,7 @@ import type { RecordedReferenceCheck } from "../../ops/content/link-integrity.js
 import { drainStageChanges } from "../build-record.js";
 import { type ConsumerChunk, consumerHosts } from "./consumer-hosts.js";
 import { installConsumerHosts } from "./consumer-hosts-install.js";
+import { PipelineRunError } from "./errors.js";
 import type { ShardEnd, ShardLauncher } from "./launcher.js";
 import {
   closeGonePages,
@@ -115,6 +120,7 @@ import {
   recordReferenceCheck,
   standingReferences,
 } from "./references.js";
+import { readShardObject, type ShardOutputSource, shardObjectThere } from "./shard-output.js";
 import { installStageConsumers } from "./stage-consumers.js";
 import { type PipelineStore, pipelineKeys } from "./store.js";
 
@@ -180,6 +186,12 @@ export interface PipelineRecordSummary {
         readonly cause: string;
         /** The pages rendered from their kept content (not read from Postgres), when there are any. */
         readonly reused?: number;
+        /**
+         * The size of what this Stage wrote for the next one that holds a
+         * line per page of the site (the entries object, the faces), in
+         * KiB: every Stage reads and writes them whole.
+         */
+        readonly storedKb?: { readonly entries: number; readonly faces: number };
       }
     | {
         readonly kind: "incremental";
@@ -189,6 +201,7 @@ export interface PipelineRecordSummary {
         readonly removed: number;
         readonly reasons: Readonly<Record<string, number>>;
         readonly reused?: number;
+        readonly storedKb?: { readonly entries: number; readonly faces: number };
       };
   /** The run whose files the kept pages come from; null: none kept. */
   readonly baseRunId: string | null;
@@ -237,17 +250,7 @@ export interface PipelineDone extends AssembledSite {
   readonly linkWarnings: readonly string[];
 }
 
-/** A shard failed a chunk, ended without one, or the run was stopped. */
-export class PipelineRunError extends Error {
-  override readonly name = "PipelineRunError";
-  constructor(
-    message: string,
-    /** The site's content was refused: `message` names what to change. */
-    readonly refusal: boolean = false,
-  ) {
-    super(message);
-  }
-}
+export { PipelineRunError } from "./errors.js";
 
 /** One sampled page that did not build as its record says (`build-record/sample.ts`). */
 export interface PipelineSampleMismatch {
@@ -392,7 +395,7 @@ class ResultWatch {
       let index = shard;
       while (index < this.#chunks && this.#taken.has(index)) index += this.#shards;
       if (index >= this.#chunks) continue;
-      if ((await this.#store.get(pipelineKeys.result(this.#runId, index))) !== null) {
+      if (await shardObjectThere(this.#store, pipelineKeys.result(this.#runId, index))) {
         this.#taken.add(index);
         return index;
       }
@@ -995,12 +998,14 @@ export async function runPipelineBuild(
         : false;
     // Named by how it was done: an older directory taken over and
     // repaired (no work per kept file), or one pass over the served tree.
+    // An upload carries the served build's files over when it publishes,
+    // and does not say here.
     keptParts.lap(
-      !linked
-        ? "start-from-served"
-        : args.output.startedBy === "repair"
-          ? "take-over-directory"
-          : "copy-served-tree",
+      linked && args.output.startedBy === "repair"
+        ? "take-over-directory"
+        : linked && args.output.startedBy === "copy"
+          ? "copy-served-tree"
+          : "start-from-served",
     );
     const assembly = new SiteAssembly({
       runId,
@@ -1036,8 +1041,12 @@ export async function runPipelineBuild(
     const entryLines: string[] = [];
     /** Paths the served build has that their pages no longer have (a build that started from it). */
     const dropped = new Set<string>();
-    /** The paths handed to the output, each once. */
-    const handedOver = new Set<string>();
+    /**
+     * The paths handed to the output, each once, with the hash of the bytes
+     * handed over: a path a later pack writes again (a page script several
+     * chunks carry) must hold the same bytes.
+     */
+    const handedOver = new Map<string, string>();
     if (baseLines !== null && session !== null && planned?.baseRunId != null) {
       const from = planned.baseRunId;
       const lines = baseLines;
@@ -1192,6 +1201,22 @@ export async function runPipelineBuild(
       void run.ended.then((e) => {
         ended = e;
       });
+      /** What the shards wrote is read as untrusted (shard-output.ts). */
+      const shardOutput: ShardOutputSource = { store, startedAt: run.startedAt };
+      /** The files a pack may write (pack-check.ts in the generator). */
+      let sitePageFiles: Set<string> | null = null;
+      const pathRules: PackPathRules = {
+        pageUrlStyle: inputs.site.target.pageUrlStyle,
+        notFoundPageId: inputs.site.notFoundPageId,
+        isPageFile: (path) => {
+          sitePageFiles ??= new Set(
+            built.map((p) =>
+              plannedFileOf({ pageId: p.page_id, currentPath: p.current_path }, 0, pathRules),
+            ),
+          );
+          return sitePageFiles.has(path);
+        },
+      };
       const watch = new ResultWatch(store, runId, shards, chunks.length);
       watch.listen(run.onChunk?.bind(run));
       let written = 0;
@@ -1253,7 +1278,12 @@ export async function runPipelineBuild(
 
       const takeIn = async (index: number): Promise<void> => {
         const at = Date.now();
-        const resultBytes = await store.get(pipelineKeys.result(runId, index));
+        const resultBytes = await readShardObject(
+          shardOutput,
+          pipelineKeys.result(runId, index),
+          "result",
+          `the result of chunk ${index}`,
+        );
         if (resultBytes === null) throw new PipelineRunError(`chunk ${index} has no result`);
         const parsed = chunkResultSchema.safeParse(
           parseJson(resultBytes, `the result of chunk ${index}`),
@@ -1270,15 +1300,25 @@ export async function runPipelineBuild(
         if (!result.ok) {
           throw new PipelineRunError(result.error.message, result.error.kind === "refusal");
         }
-        const indexBytes = await store.get(pipelineKeys.packIndex(runId, index));
-        const pack = await store.get(pipelineKeys.pack(runId, index));
+        const indexBytes = await readShardObject(
+          shardOutput,
+          pipelineKeys.packIndex(runId, index),
+          "packIndex",
+          `the pack index of chunk ${index}`,
+          result.packIndex.bytes,
+        );
+        const pack = await readShardObject(
+          shardOutput,
+          pipelineKeys.pack(runId, index),
+          "pack",
+          `the pack of chunk ${index}`,
+          result.pack.bytes,
+        );
         if (indexBytes === null || pack === null) {
           throw new PipelineRunError(`chunk ${index} has a result and no pack`);
         }
         if (
-          indexBytes.length !== result.packIndex.bytes ||
           sha256Hex(indexBytes) !== result.packIndex.sha256 ||
-          pack.length !== result.pack.bytes ||
           sha256Hex(pack) !== result.pack.sha256
         ) {
           throw new PipelineRunError(`the pack of chunk ${index} is not the one its result names`);
@@ -1292,7 +1332,12 @@ export async function runPipelineBuild(
           );
         }
         const packIndex: PackIndex = checked.data;
-        const expected = new Set((chunks[index] as PageRow[]).map((p) => p.page_id));
+        const expected = new Map(
+          (chunks[index] as PageRow[]).map((p) => [
+            p.page_id,
+            { pageId: p.page_id, currentPath: p.current_path },
+          ]),
+        );
         if (
           packIndex.runId !== runId ||
           packIndex.chunk !== index ||
@@ -1303,6 +1348,14 @@ export async function runPipelineBuild(
             `the pack of chunk ${index} does not hold the pages planned for it`,
           );
         }
+        // Every file the pack writes is one the plan gives the chunk's own
+        // pages: a pack cannot write another page's file or a site file.
+        const pathIssues = packPathIssues(packIndex, expected, pathRules);
+        if (pathIssues.length > 0) {
+          throw new PipelineRunError(
+            `the pack of chunk ${index} writes files the plan does not give its pages, and is refused: ${pathIssues.join("; ")}. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
+          );
+        }
         // What the chunk's consumers attached: each as its result names it.
         const attachments = new Map<string, Uint8Array>();
         for (const att of result.attachments ?? []) {
@@ -1311,8 +1364,14 @@ export async function runPipelineBuild(
               `chunk ${index} carries an attachment of ${att.consumer}, which attaches nothing here`,
             );
           }
-          const bytes = await store.get(pipelineKeys.attachment(runId, index, att.consumer));
-          if (bytes === null || bytes.length !== att.bytes || sha256Hex(bytes) !== att.sha256) {
+          const bytes = await readShardObject(
+            shardOutput,
+            pipelineKeys.attachment(runId, index, att.consumer),
+            "attachment",
+            `the attachment of ${att.consumer} for chunk ${index}`,
+            att.bytes,
+          );
+          if (bytes === null || sha256Hex(bytes) !== att.sha256) {
             throw new PipelineRunError(
               `the attachment of ${att.consumer} for chunk ${index} is not the one its result names`,
             );
@@ -1321,13 +1380,26 @@ export async function runPipelineBuild(
         }
         // Each file's hash is taken from the bytes that are published.
         const hashes = new Map<string, string>();
+        const shared = new Set(packIndex.shared.map((f) => f.path));
         for (const file of [...packIndex.pages.flatMap((p) => p.files), ...packIndex.shared]) {
           const bytes = packFileBytes(pack, file);
-          if (session !== null) hashes.set(file.path, fileHash(bytes));
+          if (shared.has(file.path) && !pageScriptNameFits(file.path, bytes)) {
+            throw new PipelineRunError(
+              `the pack of chunk ${index} carries ${file.path}, whose bytes are not the script its name was made of, and is refused. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
+            );
+          }
+          const hash = fileHash(bytes);
           // A path goes to the output once: a page script several chunks'
-          // packs carry is the same file.
-          if (handedOver.has(file.path)) continue;
-          handedOver.add(file.path);
+          // packs carry is the same file, byte for byte.
+          const before = handedOver.get(file.path);
+          if (before !== undefined && before !== hash) {
+            throw new PipelineRunError(
+              `the pack of chunk ${index} writes ${file.path} with other bytes than an earlier chunk did, and is refused. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
+            );
+          }
+          if (session !== null) hashes.set(file.path, hash);
+          if (before !== undefined) continue;
+          handedOver.set(file.path, hash);
           await args.output.write({
             relPath: file.path,
             content: bytes,
@@ -1533,9 +1605,16 @@ export async function runPipelineBuild(
         })),
       ]);
 
-      // The shards' summaries: what their checks did with the verdict store.
+      // The shards' summaries: what their checks did with the verdict
+      // store, and how long each took to its first chunk.
+      const shardStart = new Map<string, number>();
       for (let shard = 0; shard < shards; shard += 1) {
-        const bytes = await store.get(pipelineKeys.summary(runId, shard));
+        const bytes = await readShardObject(
+          shardOutput,
+          pipelineKeys.summary(runId, shard),
+          "summary",
+          `the summary of shard ${shard}`,
+        );
         if (bytes === null) throw new PipelineRunError(`shard ${shard} ended without its summary`);
         const parsed = shardSummarySchema.safeParse(
           parseJson(bytes, `the summary of shard ${shard}`),
@@ -1546,18 +1625,37 @@ export async function runPipelineBuild(
           );
         }
         const summary: ShardSummary = parsed.data;
+        // A clean verdict is a hash of what was checked, so it cannot be
+        // checked again here, and every later build (production ones too)
+        // skips the check for it. Only shards in the admin's own trust
+        // domain may add one (`ShardLauncher.addsVerdicts`); what an
+        // untrusted shard reports clean is never stored. Which kept keys it
+        // used only decides what the store keeps (a key it lied about is
+        // checked again, or a true one stays), so that is taken from every
+        // shard.
         verdicts.absorb({
-          added: Buffer.from(summary.verdicts.added, "base64"),
+          added:
+            backend.launcher.addsVerdicts === true
+              ? Buffer.from(summary.verdicts.added, "base64")
+              : Buffer.alloc(0),
           used: Buffer.from(summary.verdicts.used, "base64"),
         });
         shardPeakRssMb = Math.max(shardPeakRssMb, summary.peakRssMb);
         shardCpuMs += summary.cpuMs;
+        for (const p of summary.phases) {
+          shardStart.set(p.phase, Math.max(shardStart.get(p.phase) ?? 0, p.ms));
+        }
       }
+      // The shards start side by side: the slowest one's time counts.
+      timer.record([...shardStart].map(([phase, ms]) => ({ phase: `shard.start.${phase}`, ms })));
     }
 
     // The files the served build has and their pages no longer have, now
     // that every page is written: a path another page took over stays.
     if (linked) {
+      // Written means at its destination: a removal next to a file still
+      // on its way could take the directory from under it.
+      if (dropped.size > 0) await args.output.flush();
       for (const path of dropped) {
         if (!handedOver.has(path)) await args.output.remove?.(path);
       }
@@ -1567,6 +1665,8 @@ export async function runPipelineBuild(
     // are linked to) and pages that left the site.
     const retire: string[] = [];
     const retireRuns = new Set<string>();
+    /** What this Stage writes for the next one that grows with the site, in KiB. */
+    const storedKb = { entries: 0, faces: 0 };
     if (session !== null && planned !== null) {
       const recordParts = new Parts("record");
       const builtIds = new Set(built.map((p) => p.page_id));
@@ -1623,12 +1723,11 @@ export async function runPipelineBuild(
       }
       recordParts.lap("unbuilt-and-gone");
       // What page sets read of every page now: the next plan's "before".
-      await deps.backend.store.put(
-        pipelineKeys.faces(runId),
-        JSON.stringify(
-          Object.fromEntries([...planned.faces].map(([id, f]) => [id, setFaceOf(f.face)])),
-        ),
+      const facesText = JSON.stringify(
+        Object.fromEntries([...planned.faces].map(([id, f]) => [id, setFaceOf(f.face)])),
       );
+      storedKb.faces = Math.ceil(Buffer.byteLength(facesText) / 1024);
+      await deps.backend.store.put(pipelineKeys.faces(runId), facesText);
       recordParts.lap("faces");
       // What the consumers kept of a chunk goes once no row names the
       // chunk: a whole run's by its prefix when no kept page is of that
@@ -1710,7 +1809,9 @@ export async function runPipelineBuild(
     // Stage that keeps pages of this one.
     if (session !== null) {
       entryLines.push(`${ASSETS_LINE}\t${JSON.stringify(assembled.assets)}`);
-      await deps.backend.store.put(pipelineKeys.entries(runId), entryLines.join("\n"));
+      const entriesText = entryLines.join("\n");
+      storedKb.entries = Math.ceil(Buffer.byteLength(entriesText) / 1024);
+      await deps.backend.store.put(pipelineKeys.entries(runId), entriesText);
       timer.lap("entries");
     }
 
@@ -1747,6 +1848,7 @@ export async function runPipelineBuild(
                       kind: "full",
                       cause: plan.cause,
                       ...(reusedPages > 0 ? { reused: reusedPages } : {}),
+                      storedKb,
                     }
                   : {
                       kind: "incremental",
@@ -1756,6 +1858,7 @@ export async function runPipelineBuild(
                       removed: plan.remove.size,
                       reasons: plan.reasons,
                       ...(reusedPages > 0 ? { reused: reusedPages } : {}),
+                      storedKb,
                     },
               baseRunId: planned.baseRunId,
               siteKey: planned.siteKey,

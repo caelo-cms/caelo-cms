@@ -14,7 +14,11 @@ A file without a measured time, usually a new one, weighs its size times the mea
 bun scripts/test-timings.ts refresh <run-id> [<run-id>...]   # green CI runs, ideally of main
 ```
 
+On 2026-12-14 the timings were five days old (the 2026-12-09 runs), and the Stage files added since, weighed by their size, had piled up in shard 5: main's last four runs took 12.6 to 17.5 minutes for it against 9.3 to 15.5 for the others, and 7.2 to 14.6 minutes of tests in a run's lightest and heaviest shard. Refreshed from those four runs, the split predicts 11.0 to 11.1 minutes of tests in every shard. The heaviest file (`incremental-stage-plugins.integration.test.ts`, 148 to 215 s) is a third of a shard's share, so it does not need splitting to balance them.
+
 The script reads the `Test shard <i>/<n>` job logs of each run through `gh` (every shard of the run must have passed). Under GitHub Actions, `bun test` opens a log group per file as the file starts and GitHub stamps every log line, so a file's time is the gap to the next file's header or to its tier's closing `Ran N tests` line, including its database reset and hooks. Commit the rewritten file on its own or with the change that made it stale.
+
+A new commit on a pull request cancels the CI run of its older commit (the workflow's `concurrency` group, by the pull request's number), so a branch that pushes often holds one run's jobs, not one per push; a push to main is never cancelled (its group is the run itself). The jobs that must run after a failed job (`check`, `query-index-gate`) use `!cancelled()`, not `always()`: an `always()` job of a cancelled run still waits for a runner, and the newer run of its group stays pending until it ends. On 2026-12-14, before the group, 44 CI runs started between 00:31 and 12:54 UTC: 27 pull-request runs were superseded by a newer commit of their branch before they finished (13 were cancelled by hand, 7 ran to the end, 7 were still queued), five runs of one branch and four of another waited at once, a test shard waited up to 42 minutes for a runner (90th percentile 25), and the release run of v0.12.34 queued behind them (`scripts/ci-concurrency.test.ts` holds the groups). The Real-AI plan of a superseded commit skips when it finds that commit's CI cancelled ([`docs/internal/e2e-livedit.md`](../internal/e2e-livedit.md)).
 
 ## Running it
 

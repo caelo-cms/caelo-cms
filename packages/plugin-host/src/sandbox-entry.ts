@@ -251,6 +251,21 @@ const collectionHandle = (name) => ObjectFreeze({
   },
   setProfile: (profile) => rpc("collections.setProfile", name, profile),
 });
+// #1990 — the document of an external-source call: its text arrives in
+// parts that fit one message line each and is joined here.
+const sourceHandle = (source) => ObjectFreeze({
+  name: source.name,
+  bytes: source.bytes,
+  contentType: source.contentType,
+  text: async () => {
+    let text = "";
+    for (let index = 0; ; index++) {
+      const part = await rpc("source.readChunk", index);
+      text += part.text;
+      if (part.done) return text;
+    }
+  },
+});
 const collectionsOf = (names) => {
   const out = {};
   for (let i = 0; i < names.length; i++) out[names[i]] = collectionHandle(names[i]);
@@ -275,6 +290,7 @@ const execute = async (message) => {
     ...(message.hasAi ? { ai: handles("ai", ["complete", "generateObject"]) } : {}),
     // #1735 — send takes one of the plugin's declared mails only (the host checks it).
     ...(message.hasEmail ? { email: handles("email", ["send"]) } : {}),
+    ...(message.source ? { source: sourceHandle(message.source) } : {}),
     api: handles("api", ["list", "get"]),
     captcha: handles("captcha", ["requireProof"]),
     theme: ObjectFreeze(message.theme), visitor: ObjectFreeze(message.visitor),

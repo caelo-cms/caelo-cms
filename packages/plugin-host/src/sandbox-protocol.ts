@@ -90,6 +90,8 @@ export const sandboxMethod = z.enum([
   // Epic #1893 part C (#1735) — one of the plugin's declared `mails`, sent
   // by the host within the ledger's caps; never a free-form mail.
   "email.send",
+  // #1990 — a part of the document of an external-source call.
+  "source.readChunk",
 ]);
 
 export const sandboxMessage = z.discriminatedUnion("kind", [

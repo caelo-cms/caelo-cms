@@ -17,7 +17,7 @@
 
 import { runningModuleTemplates } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
-import type { ExecutionContext } from "@caelo-cms/shared";
+import { describeFeedWait, type ExecutionContext, siteData } from "@caelo-cms/shared";
 import { z } from "zod";
 import type { listBugReportsOp } from "../../ops/ai/bug-reports.js";
 import { updateOffered } from "../../ops/content/module-templates.js";
@@ -29,7 +29,12 @@ import type {
   listRateLimitProfilesOp,
 } from "../../ops/gateway.js";
 import type { mediaGetSettingsOp } from "../../ops/media.js";
-import { awaitingApprovalReason, collectTableProblems } from "../../ops/plugins/health.js";
+import {
+  awaitingApprovalReason,
+  collectTableProblems,
+  externalSourceProblems,
+} from "../../ops/plugins/health.js";
+import { externalSourceLines } from "../../ops/plugins/manifest-changes.js";
 import type { getPluginOp } from "../../ops/plugins/registry.js";
 import type { aggregateAiCallsOp, aggregatePluginAiSpendOp } from "../../ops/security/ai_calls.js";
 import type { aggregateAuditByOpPrefixOp } from "../../ops/security/ai_calls_by_op.js";
@@ -187,17 +192,28 @@ function consentPurposesLine(raw: unknown): string {
  * operations and its own storage, pool wait included). Facts for the
  * operator; nothing here switches the plugin off or slows it down.
  */
-export function pluginBackgroundLines(h: {
-  consumerBackoff: { consecutiveFailures: number; nextRetryAt: string; lastError: string } | null;
-  /** #1729 — a pending rebuild of its change consumer. */
-  consumerRebuild?: { resumable: boolean; since: string } | null;
-  callCost: {
-    since: string | null;
-    calls: number;
-    totalMs: number;
-    ops: ReadonlyArray<{ op: string; calls: number; totalMs: number; maxMs: number }>;
-  };
-}): string[] {
+export function pluginBackgroundLines(
+  h: {
+    consumerBackoff: { consecutiveFailures: number; nextRetryAt: string; lastError: string } | null;
+    /** #1729 — a pending rebuild of its change consumer; #1998: its pass's progress. */
+    consumerRebuild?: {
+      resumable: boolean;
+      since: string;
+      done?: number;
+      total?: number;
+      reason?: "new" | "version" | "settings" | "request" | null;
+      expectedEndAt?: string | null;
+    } | null;
+    callCost: {
+      since: string | null;
+      calls: number;
+      totalMs: number;
+      ops: ReadonlyArray<{ op: string; calls: number; totalMs: number; maxMs: number }>;
+    };
+  },
+  /** #1998 — the plugin, as its pass's line names it. */
+  slug = "the plugin",
+): string[] {
   const lines: string[] = [];
   const b = h.consumerBackoff;
   if (b) {
@@ -207,9 +223,29 @@ export function pluginBackgroundLines(h: {
   }
   const r = h.consumerRebuild;
   if (r) {
-    lines.push(
-      `change consumer rebuilding (last progress ${r.since}${r.resumable ? ", resumes from its stored cursor at the next drain" : ""}): no site change reaches it until the rebuild is done (other plugins unaffected)`,
-    );
+    const since = `last progress ${r.since}${r.resumable ? ", resumes from its stored cursor" : ""}`;
+    if (r.total !== undefined && r.total > 0 && r.reason) {
+      // #1998 — its draft feed's pass, in the words the Stage audit's wait
+      // uses: how far it is and when it is expected to end.
+      const progress =
+        describeFeedWait([
+          {
+            slug,
+            reason: r.reason,
+            done: r.done ?? 0,
+            total: r.total,
+            feed: "draft",
+            expectedEndAt: r.expectedEndAt ?? null,
+          },
+        ]) + (r.expectedEndAt ? "" : " (its end is estimated after its first chunk)");
+      lines.push(
+        `change consumer: ${progress} (${since}). It runs on every scheduler tick in the time the tick has left; no site change reaches the plugin and a Stage's quality check waits for it (it starts on its own when the pass ends, no second Stage needed). Other plugins are unaffected.`,
+      );
+    } else {
+      lines.push(
+        `change consumer rebuilding (${since}): no site change reaches it until the rebuild is done (other plugins unaffected)`,
+      );
+    }
   }
   const c = h.callCost;
   if (c.calls === 0) {
@@ -223,6 +259,13 @@ export function pluginBackgroundLines(h: {
     );
   }
   return lines;
+}
+
+/** #1990 — the external sources a plugin declares, as get_plugin lists them. */
+function externalSourceDeclarationLines(raw: unknown): string[] {
+  return externalSourceLines(raw).map(
+    (line) => `external source ${line} (list_plugin_sources: where it stands)`,
+  );
 }
 
 /** One plugin's detail + its last-24h AI spend against its cap. */
@@ -391,8 +434,12 @@ export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
       );
     }
     for (const line of collectTableProblems(h.collectTables)) lines.push(`table problem: ${line}`);
+    // #1990 — its external sources: what each fetches, and one that fails, is held or paused.
+    lines.push(...externalSourceDeclarationLines(m.externalSources));
+    for (const line of externalSourceProblems(h.externalSources, siteData))
+      lines.push(`source problem: ${line}`);
     for (const e of h.recentErrors) lines.push(`recent error: ${formatPluginError(e)}`);
-    lines.push(...pluginBackgroundLines(h));
+    lines.push(...pluginBackgroundLines(h, plugin.slug));
     if (plugin.rejectionReason) lines.push(`rejected: ${plugin.rejectionReason}`);
     for (const f of plugin.validationErrors) lines.push(`validator: ${JSON.stringify(f)}`);
     // #1843 — a plugin on the content feed catches up in the background.

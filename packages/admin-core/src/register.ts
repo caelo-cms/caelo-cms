@@ -16,6 +16,8 @@ import type { OperationRegistry } from "@caelo-cms/query-api";
 import { COLLECTION_GC_OPS } from "./collections/gc.js";
 import { COLLECTION_INDEX_OPS } from "./collections/ops.js";
 import { readAdminShellOp, readEditorOpenOp, readEditorPartsOp } from "./editor/editor-reads.js";
+import { proposeApplySourceResultOp } from "./external-sources/held-proposals.js";
+import { PLUGIN_SOURCE_OPS } from "./external-sources/ops.js";
 import {
   bugClustersToRefreshOp,
   bugForwardingIdentityOp,
@@ -590,6 +592,7 @@ import {
 import { getAuditOp, listAcceptancesOp, listAuditsOp } from "./ops/quality/read.js";
 import { recordAuditResultOp } from "./ops/quality/record-result.js";
 import { auditReferenceCheckOp } from "./ops/quality/reference-check.js";
+import { storedFactsTargetOp } from "./ops/quality/stored-facts.js";
 import { redirectSyncStatusOp, syncRedirectsProviderOp } from "./ops/redirect_sync.js";
 import {
   createRedirectOp,
@@ -1070,6 +1073,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(readPageFactsOp);
   registry.register(writePageFactsOp);
   registry.register(rebuildPageFactsOp);
+  registry.register(storedFactsTargetOp);
   registry.register(readFactPartsOp);
   registry.register(findUnusedFactPartsOp);
   registry.register(deleteUnusedFactPartsOp);
@@ -1520,6 +1524,9 @@ export function registerAdminOps(registry: OperationRegistry): void {
   for (const op of CONTENT_FEED_OPS) registry.register(op as never);
   for (const op of AI_LEDGER_OPS) registry.register(op as never);
   for (const op of PLUGIN_BATCH_OPS) registry.register(op as never);
+  // #1990 — external data sources: status, runs on request, pause, held results.
+  for (const op of PLUGIN_SOURCE_OPS) registry.register(op as never);
+  registry.register(proposeApplySourceResultOp);
   for (const op of COLLECTION_GC_OPS) registry.register(op as never);
   // Epic #1644 (#1648) — a Stage's collection index.
   for (const op of COLLECTION_INDEX_OPS) registry.register(op as never);

@@ -30,14 +30,17 @@ import {
   BugIntakeClient,
   bugIntakeUrl,
   coreScheduledTasks,
+  draftFeedPassesTask,
   IAP_ASSERTION_HEADER,
   iapVerifier,
   type PublicProjectionPublisher,
   pluginBatchTasks,
   pluginChangeConsumersTask,
+  pluginSourcesTask,
   pluginWorkerTasks,
   runSchedulerTick,
   type SchedulerTickReport,
+  tickBudgetFor,
 } from "@caelo-cms/admin-core";
 import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext, PlatformUpdateAgentStatus } from "@caelo-cms/shared";
@@ -104,6 +107,8 @@ let ticks = 0;
  */
 export async function runAdminSchedulerTick(
   env: Record<string, string | undefined> = process.env,
+  /** #1998 — when the caller's next tick comes, if it waits for this one (the self-hosted clock). */
+  nextTickInMs?: number,
 ): Promise<SchedulerTickReport> {
   const { adapter, registry } = getQueryContext();
   const provider = updatesProvider(env);
@@ -151,7 +156,12 @@ export async function runAdminSchedulerTick(
       ...pluginWorkerTasks(),
       // #1646 — scheduled plugin batches queue a run when their cron is due.
       ...pluginBatchTasks({ adapter, registry }),
+      // #1990 — the external sources of plugins that are due, one after the other.
+      pluginSourcesTask(),
+      // #1998 — last: the draft feed's passes get what the tick has left.
+      draftFeedPassesTask({ adapter, registry }),
     ],
     holder: `${instance}/${ticks++}`.slice(0, 200),
+    budgetMs: tickBudgetFor(nextTickInMs),
   });
 }

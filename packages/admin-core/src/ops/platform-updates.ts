@@ -25,6 +25,7 @@ import { z } from "zod";
 import { recordAuditFromCtx } from "../audit.js";
 import {
   RELEASE_CHECK_COOLDOWN_MS,
+  RELEASE_CHECK_PROBLEMS,
   recentReleasesSchema,
   releaseCheckCooldownMessage,
   releaseCheckOutcomeSchema,
@@ -39,19 +40,42 @@ export const UPDATES_PATH = "/settings/updates";
 const platformUpdateStatus = z.object({
   /** The release this admin runs. */
   installedVersion: z.string(),
-  /** The newest stable release, or null when the release check has not reached GitHub yet or its last attempt failed. */
+  /**
+   * The newest stable release the last answered check found, or null when
+   * no check has got an answer yet. A check that fails keeps it (#2021):
+   * `checkFailure` says so, `listedAt` how old it is.
+   */
   latestVersion: z.string().nullable(),
   upgradeAvailable: z.boolean(),
   releaseUrl: z.string().nullable(),
   /** The newest release's notes (GitHub Markdown, as published), or null. */
   releaseNotes: z.string().nullable(),
   publishedAt: z.string().nullable(),
-  /** When the release check last ran; null when it has never run since the admin was installed. */
+  /** When the release check last ran (answered or not); null when it has never run since the admin was installed. */
   checkedAt: z.string().nullable(),
   /**
-   * #1910 — the stable releases the last check listed, newest first, with
-   * their publish dates; null when the last check failed or predates the
-   * list. The auto-update scheduler weighs those newer than this install.
+   * #2021 — when the release above and the list below were read: the last
+   * check that got an answer. null when none has, or when its time is not
+   * recorded (a list an older release stored).
+   */
+  listedAt: z.string().nullable(),
+  /**
+   * #2021 — the last check failed: when, why as a code, and the sentence for
+   * the page. null when it got an answer, or none ran. While it is set,
+   * "no newer release" is not known, only "none as of `listedAt`".
+   */
+  checkFailure: z
+    .object({
+      at: z.string(),
+      problem: z.enum(RELEASE_CHECK_PROBLEMS),
+      message: z.string(),
+    })
+    .nullable(),
+  /**
+   * #1910 — the stable releases the last answered check listed, newest
+   * first, with their publish dates; null when none has, or it predates the
+   * list. The auto-update scheduler weighs those newer than this install,
+   * and only while the last check got an answer (`autoInstallList`).
    */
   recentReleases: recentReleasesSchema.nullable(),
   /**
@@ -99,6 +123,18 @@ export const platformUpdateStatusOp = defineOperation({
              CASE WHEN fetched_at > 'epoch'::timestamptz
                   THEN to_char(fetched_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
              END AS checked_at,
+             -- A failure counts while no later check got an answer: an
+             -- older release's answered check stamps fetched_at alone.
+             (failed_at IS NOT NULL AND failed_at >= fetched_at) AS check_failed,
+             to_char(failed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS failed_at,
+             failed_problem,
+             failed_message,
+             -- When the stored release was read: by the last answered
+             -- check, which is the last attempt unless that one failed.
+             to_char((CASE WHEN latest_version IS NULL THEN NULL
+                           WHEN failed_at IS NOT NULL AND failed_at >= fetched_at THEN listed_at
+                           ELSE fetched_at END) AT TIME ZONE 'UTC',
+                     'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS listed_at,
              latest_infra_change,
              infra_change_from,
              latest_owner_action,
@@ -112,6 +148,11 @@ export const platformUpdateStatusOp = defineOperation({
       release_notes: string | null;
       published_at: string | null;
       checked_at: string | null;
+      check_failed: boolean;
+      failed_at: string | null;
+      failed_problem: (typeof RELEASE_CHECK_PROBLEMS)[number] | null;
+      failed_message: string | null;
+      listed_at: string | null;
       latest_infra_change: boolean | null;
       infra_change_from: string | null;
       latest_owner_action: string | null;
@@ -157,6 +198,11 @@ export const platformUpdateStatusOp = defineOperation({
       releaseNotes: r.release_notes,
       publishedAt: r.published_at,
       checkedAt: r.checked_at,
+      listedAt: r.listed_at,
+      checkFailure:
+        r.check_failed && r.failed_at && r.failed_problem && r.failed_message
+          ? { at: r.failed_at, problem: r.failed_problem, message: r.failed_message }
+          : null,
       recentReleases: recent === null ? null : recent.data,
       // Decided against another release (the install was upgraded since the
       // check): not known for this one until the next check.

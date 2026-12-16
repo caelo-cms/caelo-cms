@@ -17,7 +17,8 @@ export type SandboxKind =
   | "worker"
   | "journal"
   | "rebuild"
-  | "batch";
+  | "batch"
+  | "source";
 
 /**
  * Host-only marker on a plugin context: the kind a caller chose for this

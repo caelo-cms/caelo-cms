@@ -19,7 +19,7 @@ import type { Actions, PageServerLoad } from "./$types";
 
 interface Proposal {
   id: string;
-  kind: "activate" | "uninstall" | "revoke_capability" | "approve_release";
+  kind: "activate" | "uninstall" | "revoke_capability" | "approve_release" | "apply_source_result";
   proposedBy: string;
   preview: Record<string, unknown>;
   createdAt: string;

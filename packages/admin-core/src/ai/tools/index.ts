@@ -176,6 +176,7 @@ import {
   reloadPluginTool,
   revalidatePluginTool,
 } from "./plugin-lifecycle-tools.js";
+import { PLUGIN_SOURCE_TOOLS } from "./plugin-source-tools.js";
 import { proposeDeployPromoteTool, proposeDeployRollbackTool } from "./propose-deploy-promote.js";
 import { proposeExternalRedirectTool } from "./propose-external-redirect.js";
 import {
@@ -699,6 +700,8 @@ export function createDefaultToolRegistry(): ToolRegistry {
   // Epic #1644 (#1645) — every plugin's declared configuration.
   for (const tool of PLUGIN_CONFIG_TOOLS) registry.register(tool as never);
   for (const tool of PLUGIN_BATCH_TOOLS) registry.register(tool as never);
+  // #1990 — external data sources of plugins.
+  for (const tool of PLUGIN_SOURCE_TOOLS) registry.register(tool as never);
   // v0.2.37 — AI can withdraw its own pending proposals.
   registry.register(cancelProposalTool);
   // v0.11.0 — themes primitive (#45). Routine + the §11.A propose

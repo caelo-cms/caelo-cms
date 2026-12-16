@@ -28,6 +28,12 @@ export interface ShardEnd {
 
 /** The shards of one run, started. */
 export interface ShardRun {
+  /**
+   * When the launcher started the shards (taken before it asked for them).
+   * Nothing the run's shards wrote is older: the coordinator refuses an
+   * output object created before it, which someone else put there.
+   */
+  readonly startedAt: Date;
   /** Resolves when every shard has ended, with each one's outcome. Never rejects. */
   readonly ended: Promise<readonly ShardEnd[]>;
   /** Called for each chunk whose result a shard reports written; without it the coordinator polls the store. */
@@ -36,6 +42,15 @@ export interface ShardRun {
 
 /** Starts the shards of one run. */
 export interface ShardLauncher {
+  /**
+   * Its shards run in the admin's own trust domain (a child process or the
+   * admin's own process on the same machine), so the check verdicts they
+   * report clean are stored for later builds. Absent: they are not. A
+   * shard elsewhere (a cloud render task) is untrusted, and a clean
+   * verdict cannot be checked by the coordinator: it is a hash of the
+   * input (`docs/dev/stage-pipeline.md`, section 8).
+   */
+  readonly addsVerdicts?: true;
   /** How many shards this install runs for a Stage that renders `pages` pages. */
   shardsFor(pages: number): Promise<number>;
   start(args: {
@@ -67,8 +82,10 @@ class ChunkEvents {
  * still reads and writes every object through its URLs.
  */
 export const inProcessLauncher: ShardLauncher = {
+  addsVerdicts: true,
   shardsFor: async () => 1,
   async start({ manifestUrl, shards, signal }) {
+    const startedAt = new Date();
     const events = new ChunkEvents();
     const one = (shard: number): Promise<ShardEnd> =>
       runShard({ manifestUrl, shard, signal, onChunk: (e) => events.emit(e.index) }).then(
@@ -85,7 +102,7 @@ export const inProcessLauncher: ShardLauncher = {
       for (let shard = 0; shard < shards; shard += 1) out.push(await one(shard));
       return out;
     })();
-    return { ended, onChunk: (listener) => events.listen(listener) };
+    return { startedAt, ended, onChunk: (listener) => events.listen(listener) };
   },
 };
 
@@ -135,6 +152,10 @@ export function shardEnv(parent: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  */
 export function childProcessLauncher(cliPath: string = resolveShardCli()): ShardLauncher {
   return {
+    // `CAELO_PIPELINE_SHARD_VERDICTS=0` has these shards counted as
+    // untrusted ones (a cloud render task): the measurement of what not
+    // storing their verdicts costs, and its tests.
+    ...(process.env.CAELO_PIPELINE_SHARD_VERDICTS === "0" ? {} : { addsVerdicts: true as const }),
     async shardsFor(pages) {
       const asked = Number(process.env.CAELO_PIPELINE_SHARDS);
       if (Number.isInteger(asked) && asked >= 1) return Math.min(asked, 64);
@@ -142,6 +163,7 @@ export function childProcessLauncher(cliPath: string = resolveShardCli()): Shard
       return Math.max(1, Math.min(MAX_LOCAL_SHARDS, availableParallelism()));
     },
     async start({ manifestUrl, shards, signal }) {
+      const startedAt = new Date();
       const events = new ChunkEvents();
       const one = (shard: number): Promise<ShardEnd> =>
         new Promise((done) => {
@@ -193,7 +215,7 @@ export function childProcessLauncher(cliPath: string = resolveShardCli()): Shard
           });
         });
       const ended = Promise.all(Array.from({ length: shards }, (_, shard) => one(shard)));
-      return { ended, onChunk: (listener) => events.listen(listener) };
+      return { startedAt, ended, onChunk: (listener) => events.listen(listener) };
     },
   };
 }

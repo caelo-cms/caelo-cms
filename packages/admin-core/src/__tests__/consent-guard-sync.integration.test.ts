@@ -32,6 +32,9 @@ import { SQL } from "bun";
 import { lockPluginRow } from "../locks.js";
 import { registerAdminOps } from "../register.js";
 
+/** #1998 — an ordinary drain round runs one chunk of a pass; here a drain runs a whole pass, as the tick would. */
+const WHOLE_PASS = { passSliceMs: 60_000 } as const;
+
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
 if (!ADMIN_URL || !PUBLIC_URL) throw new Error("DB URLs required");
@@ -108,7 +111,7 @@ async function offered(chatBranchId: string | null): Promise<string[]> {
 
 /** What an instance woken by the journal does: run the consumers to the end. */
 async function drain(): Promise<void> {
-  const reports = await drainChangeConsumers({ adapter, registry });
+  const reports = await drainChangeConsumers({ adapter, registry }, undefined, WHOLE_PASS);
   for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
 }
 
@@ -204,7 +207,7 @@ describe("#1214 — verdicts follow the write that changed the module", () => {
                   WHERE plugin_id = ${pluginId}::uuid RETURNING 1`) as unknown[],
     );
     expect(asked).toHaveLength(1);
-    const reports = await drainChangeConsumers({ adapter, registry });
+    const reports = await drainChangeConsumers({ adapter, registry }, undefined, WHOLE_PASS);
     expect(reports.find((r) => r.slug === "consent-manager")).toMatchObject({ rebuilt: true });
     expect(await mainGuards()).toEqual(maintained);
   });
@@ -251,11 +254,11 @@ describe("#1214 — verdicts follow the write that changed the module", () => {
         tx`UPDATE plugin_draft_feed_states SET pass_requested_at = now()
            WHERE plugin_id = ${pluginId}::uuid`,
     );
-    let report = (await drainChangeConsumers({ adapter, registry })).find(
+    let report = (await drainChangeConsumers({ adapter, registry }, undefined, WHOLE_PASS)).find(
       (r) => r.slug === "consent-manager",
     );
     for (let i = 0; i < 10 && report?.rebuilding; i++)
-      report = (await drainChangeConsumers({ adapter, registry })).find(
+      report = (await drainChangeConsumers({ adapter, registry }, undefined, WHOLE_PASS)).find(
         (r) => r.slug === "consent-manager",
       );
     expect(report).toMatchObject({ rebuilt: true });

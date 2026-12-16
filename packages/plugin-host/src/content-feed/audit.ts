@@ -61,6 +61,8 @@ export interface FeedAuditWait {
   readonly feed?: "stage" | "draft";
   /** Passes in a row it asked for while the previous one ran (X12). */
   readonly askedInRow?: number;
+  /** #1998 — when its pass is expected to end (ISO time); null or absent while it cannot say. */
+  readonly expectedEndAt?: string | null;
 }
 
 /** One plugin's feed state, as `content_feed.status` reports it. */
@@ -127,6 +129,8 @@ export interface DraftAuditState {
   readonly done: number;
   readonly total: number;
   readonly error: string | null;
+  /** #1998 — `passing`: when its pass is expected to end (ISO time), or null. */
+  readonly expectedEndAt: string | null;
 }
 
 /**
@@ -172,6 +176,7 @@ export async function draftAuditWait(auditRunId: string): Promise<FeedAuditWait[
       done: s.done,
       total: s.total,
       feed: "draft" as const,
+      ...(s.state === "passing" ? { expectedEndAt: s.expectedEndAt } : {}),
     }));
 }
 

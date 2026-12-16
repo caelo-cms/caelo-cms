@@ -68,15 +68,21 @@ is. The URL's scheme picks the transport
 
 | Scheme | Read | Write |
 |---|---|---|
-| `file://<absolute path>` | read the file; a missing file is "not there yet" | write `<path>.tmp-<random>` and rename it over `<path>` |
+| `file://<absolute path>` | read the file; a missing file is "not there yet" | write `<path>.tmp-<random>` and link it to `<path>`, which fails when `<path>` is there |
 | `https://…` (a signed URL) | `GET`; `404` is "not there yet"; any other status but `200` fails the chunk | `PUT` with `Content-Type: application/octet-stream` and no other header; any status but `200`/`201` fails the chunk |
+
+**Every write is create-only.** An object that is there already fails the
+write, unless it holds exactly the bytes being written (the same write tried
+again after its answer was lost). Something else at a shard's output was put
+there by someone else, and a shard that counted it as its own would hand it
+to the coordinator as its work (section 8).
 
 The set is open: a transport for another scheme is registered with
 `registerTransport(scheme, transport)` before the shard starts (a bucket
 scheme the job's own identity may read inputs from and create outputs under,
-which needs no signature per object). A transport is three calls: `read(url)`
-(the bytes, or null when the object is not there yet), `write(url, bytes)`,
-and nothing else. The manifest schema accepts any scheme but plain `http`; a
+which needs no signature per object). A transport is two calls: `read(url)`
+(the bytes, or null when the object is not there yet), `write(url, bytes)`
+(create-only, above), and nothing else. The manifest schema accepts any scheme but plain `http`; a
 shard that meets a scheme it has no transport for ends with exit 2 before its
 first chunk. `PipelineStore` (section 10) hands out the URLs, so the scheme is
 the store's choice.
@@ -352,13 +358,73 @@ means the pack is complete. `ChunkResult`:
 `{ v, runId, shard, chunks: number[], peakRssMb, cpuMs, phases,
 verdicts: { added, used } }`. `added` is the keys the checks found clean in
 this shard that the bundle did not hold (base64 of sorted 32-byte keys);
-`used` is one bit per shipped key, in the bundle's order (base64).
+`used` is one bit per shipped key, in the bundle's order (base64). `phases`
+is what the shard did before its first chunk: `boot` (its runtime and the
+modules it loads; absent for a shard in the caller's process), `bundle`
+(read, verify and decode) and `context` (the site's context from the
+bundle). The coordinator records the slowest shard's as
+`shard.start.<part>`.
 
-Packs and results are **untrusted input** to the coordinator: it validates
-every index and result against the schema, takes each file's hash from the
-bytes it publishes, checks an attachment's bytes against the digest its
-result names, and a shard can spoil only its own run. What is inside an
-attachment is its consumer's host part's to check (section 10, `keep`).
+Packs and results are **untrusted input** to the coordinator. A shard runs
+where the admin cannot see, and on a cloud install anyone holding the render
+job's token can create objects under the run's `out/` prefix. So a shard can
+spoil at most its own chunks' pages, and nothing it writes reaches further:
+
+- **Size before bytes** (`shard-output.ts`). The coordinator asks the store
+  for an object's size (`PipelineStore.stat`) before it reads it, holds it to
+  a hard limit per kind (a result 1 MiB, a pack index 64 MiB, a pack
+  256 MiB, an attachment 64 MiB, a shard summary 64 MiB) and to the size the
+  chunk's result names, and then reads exactly that many bytes.
+- **Age.** An object created before the launcher started the run's shards
+  (`ShardRun.startedAt`, with a second of slack for file timestamps) was not
+  written by them and is refused. One created after the start but before
+  the shard's own write makes that write fail (create-only, section 3), and
+  a shard that fails fails the run.
+- **Files only where the plan puts them** (`pack-check.ts` in the
+  generator). Every page file of a pack must be the file the plan derives for
+  one of the chunk's own pages: page 1 at its planned path, follow-up page
+  `n` at `<path>/page/<n>` in order and never another published page's
+  file, with the content type the render gives it. A file no page owns must
+  be a page script, `_assets/page-script.<16 hex>.js`, named by a page of the
+  chunk, whose name is the hash of its bytes. A page's entries must name the
+  same files. A path two chunks write must hold the same bytes. So a pack
+  cannot write another chunk's page, a site-level file (`_redirects`,
+  `robots.txt`, the manifests) or a file the build keeps for itself
+  (`BUILD_INTERNAL_FILES`); and the site assembly refuses a site-level file
+  a page sits at (a page published at `/robots.txt` in the no-extension
+  style) with a refusal that names it.
+- **The rest:** every index and result is validated against the schema, each
+  file's hash is taken from the bytes the coordinator publishes, and an
+  attachment's bytes are checked against the digest its result names. What
+  is inside an attachment is its consumer's host part's to check (section
+  10, `keep`); the facts' reader caps what a chunk's facts may inflate to.
+
+Any of these fails the Stage loudly, naming the chunk; nothing of it is kept.
+
+**What an untrusted shard may and may not influence beyond its own chunk.**
+"Untrusted" is every shard that does not run in the admin's own trust domain:
+a cloud render task. A self-hosted shard is the admin's child process on the
+same machine, started without a database or secret variable, and counts as
+the admin's own (`ShardLauncher.addsVerdicts`).
+
+| An untrusted shard … | |
+|---|---|
+| writes its own chunk's pages, their entries (sitemap lines, feed state, media, scripts), findings, read keys and a consumer's per-page value and attachment | **may**: it renders them, so nothing can check them beyond their shape |
+| writes another chunk's page, a site-level file, a file the build keeps for itself, a script under a name its bytes do not make | **may not** (`pack-check.ts`, the site assembly) |
+| makes the admin read more than the limits, or take an object someone put there before the run | **may not** (`shard-output.ts`) |
+| adds a clean check verdict (`verdicts.added` in its summary) | **may not**: a verdict is a hash of the input it was found for, so the coordinator cannot check it, and every later build, production builds too, would skip the check for that input. What an untrusted shard reports clean is dropped; a shard still uses the verdicts it works out itself within its run. Which stored keys it used is taken (a lie there only re-checks a value or keeps a true verdict) |
+| makes a consumer's host part keep something | only what that host part's `keep` accepts; the facts' reader caps what a chunk's facts may inflate to |
+
+**The accepted residual.** A shard that is not to be trusted can write
+whatever it likes into its own chunk's pages, and can under-report their read
+keys, so later incremental Stages keep those pages until something they did
+report changes. The sample check (section 12) renders a few kept pages again
+on every Stage and catches such a page at random; "Build everything again"
+(`stage_pipeline.rebuild`) renders every page and clears all of them.
+
+What not storing a cloud shard's verdicts costs: a value a Stage renders is
+checked again on every Stage until a build in the admin (a production build)
+stores its verdict; section 14 has the measurement.
 
 ## 9. The shard
 
@@ -420,8 +486,10 @@ interface PipelineStore {
   put(key: string, body: Uint8Array | string): Promise<void>;
   /** The object, or null when it is not there. */
   get(key: string): Promise<Uint8Array | null>;
-  /** `length` bytes of an object from `start` (the coordinator reads a pack file by file). */
+  /** `length` bytes of an object from `start`. */
   getRange(key: string, start: number, length: number): Promise<Uint8Array>;
+  /** Its size and creation time, without its bytes; null when it is not there (section 8). */
+  stat(key: string): Promise<{ bytes: number; createdAt: Date } | null>;
   delete(keys: readonly string[]): Promise<void>;
   /** Everything under a key prefix (a run's objects when it ends). */
   deletePrefix(prefix: string): Promise<void>;
@@ -445,6 +513,8 @@ interface ShardLauncher {
 }
 
 interface ShardRun {
+  /** When the launcher started the shards: an output object older than this is refused (section 8). */
+  readonly startedAt: Date;
   /** Resolves when every shard has ended, with each one's outcome. */
   readonly ended: Promise<readonly { shard: number; ok: boolean; message?: string }[]>;
   /** Optional: called for each result a shard reports written; without it the coordinator polls the store. */
@@ -881,8 +951,11 @@ base, and an older build's audit is superseded once staging serves a newer
 one. Where no such directory exists (the base wrote every file, or a Stage
 that took a directory over failed and lost it) the tree is copied as links,
 once. A directory removed with its last file goes too, so a tree that is
-taken over again and again collects no empty directories. Neither way
-writes into a file the base holds.
+taken over again and again collects no empty directories. Where a page
+became a folder of pages or a folder became a page (URLs without an
+extension), what the base has in the way of a written file goes with the
+write, and the repair removes every recorded path before it links any.
+Neither way writes into a file the base holds.
 
 **The build's file list.** The assembly knows every file of a local build
 directory (the pages' files, the scripts, the site-level files, the media
@@ -899,29 +972,38 @@ does it for one Stage); maintained == rebuilt is
 series of incremental Stages with the one a build of every page writes; no
 backfill: without a record the first Stage builds every page.
 
-**Not yet:**
+**Not yet:** what a Stage of one page still does for every page of the
+site. Seconds are at 50,000 pages on the smallest install's caps (section
+14).
 
-- The site files are still assembled from every built page's entries at
-  every Stage (the sitemap, the feed, the routing manifest, the content
-  types, the security headers' facts, the reports). Measured, that is small
-  (0.1 s of a one-page Stage at 7,240 pages); what grew with the site in
-  the assembly was the file-by-file keep, which a build that starts from
-  the served one no longer does (below).
-- The plan reads every page's face and every page's row of the record at
-  every Stage, to compare them: about 1.3 s and 1.2 s of a one-page Stage
-  at 50,000 pages.
+- The site read, the plan and the bundle: every page's row is read from
+  Postgres (1.4 s), every face is digested and every row of the record is
+  read to compare them (1.6 s), and the bundle is encoded and written again
+  (0.7 s). The way out is the one content reuse took: keep each page's site
+  row with the record and read only the pages the journal names.
+- The entries object (76.5 MB) and the faces (10.4 MB) are read and
+  written whole (about 0.7 s on a disk; on a bucket store those bytes cross
+  the network at every Stage; `storedKb` in the plan summary says how large
+  they are), and the site files are assembled from every page's entries
+  (about 0.3 s).
+- The shard of a small Stage is a process start: 1.6 s for six pages, 0.8
+  of it loading its modules. A shard loads about 500 modules, the plugin host, the AI SDK, the search
+  model loader and the Query API's adapter with its driver module among
+  them. It holds no address to open a connection with (section 13). The
+  plugin host's render helpers themselves pull in 370 of these modules, so
+  slimming a shard is an untangling inside the plugin host and the Query
+  API's entry, not a second entry point.
+- `deploy.trigger`'s start writes the render fingerprint with a row per
+  published page into the run row (1.1 s, #553), and the quality audit
+  lists every page when it starts (1.3 s after the run; the audit keeps its
+  per-page facts by the generator's record until the audit-facts work
+  lands).
 - The chrome splice: a change every page shows (the header menu) and the
   first Stage after an update render every page again, from kept content.
-- The quality audit keeps its per-page facts by the generator's record
-  (`stage_page_records`); after a pipeline Stage it reads every page.
-- A shard's process loads more than it uses: the generator's render code
-  imports the entry points of `@caelo-cms/query-api` (for the SQL helpers)
-  and `@caelo-cms/plugin-host`, so a shard loads about 500 modules, the
-  Query API's adapter and its driver module among them. It holds no
-  address to open a connection with (section 13). Taking the adapter out
-  of what a shard loads needs a driver-free entry of the Query API and a
-  render path that does not import the plugin host's entry; it would also
-  shorten a shard's start.
+  At 50,000 pages with three shards that is 102 s.
+- The coordinator holds about 20 KB a page in memory: 1.3 GB at its peak
+  in a cold Stage of 50,000 pages, in an admin started for it (0.3 GB
+  before the Stage).
 
 ## 13. Parity and tests
 
@@ -958,9 +1040,18 @@ backfill: without a record the first Stage builds every page.
   (the disk output: the base stays intact, a copy while no older directory
   can be repaired, then a takeover; a chain through a build whose directory
   is gone; links the build made itself; a build of every page and an
-  unreadable record end the chain). In `pipeline-stage.integration.test.ts`
+  unreadable record end the chain; a page that became a folder and back).
+  In `pipeline-stage.integration.test.ts`
   consecutive small Stages (an edit, a new page, its deletion) each take a
   directory over and equal a build of every page.
+- **Untrusted output:** `pack-check.test.ts` (every file a pack may and may
+  not write), `transports.test.ts` (create-only writes), `shard-output.test.ts`
+  (size before bytes, age), and `pipeline-untrusted-output.integration.test.ts`:
+  real Stages whose shard output is changed between the shard's write and
+  the coordinator's read (another chunk's page, `_redirects`, `robots.txt`
+  and `_content-types.json` on a Stage from the served build, a page script
+  under another's name, a pack too large to read, an object older than the
+  run), each refused with the record and the served build as they were.
 - **Formats:** `formats.test.ts`, `bundle.test.ts`, `store.test.ts`.
 
 ## 14. Measurements
@@ -987,22 +1078,86 @@ with content reuse):
 In the update and header-menu Stages every page was rendered from kept
 content. Shard peak RSS 552 to 582 MB.
 
-**Not paired, 50,000 pages, 3 shards** (run 49283906290, before content
-reuse and before the entries object and the staged changes by generation;
-the generator's cold Stage took 864 s and 1,373 s on two other runners):
+**Paired, 50,000 pages, 3 shards** (run 49310150766, Intel Xeon 6975P-C,
+head 1741d9f6a: with content reuse, before the directory takeover and the
+publisher's file list):
 
-| Stage | pipeline | Postgres CPU s | admin CPU s | shard CPU s | shard peak RSS |
+| Stage | generator | pipeline | Postgres CPU s | admin CPU s | shard CPU s |
 |---|---|---|---|---|---|
-| cold | 221.2 s | 36.7 | 66.6 | 300.5 | 707 MB |
-| update | 234.3 s | 39.1 | 71.9 | 243.7 | 752 MB |
-| header menu | 226.7 s | 37.7 | 65.5 | 228.1 | 727 MB |
-| one page | 33.8 s | 2.5 | 17.3 | 14.6 | 267 MB |
+| cold | 879.1 s | 176.4 s | 111.0 → 32.6 | 479.7 → 56.0 | 161.4 |
+| update | 632.0 s | 103.2 s | 73.4 → 5.6 | 378.0 → 37.3 | 195.8 |
+| header menu | 648.8 s | 101.8 s | 74.7 → 5.3 | 385.7 → 37.7 | 192.9 |
+| one page | 29.0 s | 20.9 s | 3.4 → 1.1 | 14.8 → 10.8 | 0.4 |
 
-What bounded them: the content read in Postgres for the three full Stages
-(37 to 39 s of CPU at a fifth of a core), which content reuse removes for
-update and header menu; for the one-page Stage the parts that grow with the
-site (the site files 13.0 s, the staged changes 5.5 s of the commit's 6.2 s,
-the kept pages' entries 3.4 s).
+What bounded them. Cold: the content read in Postgres (32.6 s of CPU at a
+fifth of a core is 163 s; the chunk loop waited 154.7 s of its 155.9 s for
+content). Update and header menu: the shards (compose 128 s, the CSP scan
+25 s, of 193 s of CPU over three shards) and the admin's intake of their
+files (30 s); they read no content. The one-page Stage, in seconds: the
+copy of the served tree 4.6 and the kept entries 1.0, the deletion of the
+oldest build directory 3.1 (the generator's four builds were in the same
+directory, so this Stage was the first to delete one), the publisher's walk
+1.6, the plan 1.6, its shard 1.6, the mirror into `current/` 1.5, the site
+read 1.4, `deploy.trigger`'s start 1.1, the bundle 0.7, after the run 1.3.
+The copy, the deletion and the walk are what the directory takeover and the
+file list remove (the next table). Shard peak RSS 726 to 820 MB (268 MB in
+the one-page Stage); the generator's child peaked at 1,020 to 1,863 MB.
+
+**After the directory takeover and the file list, 50,000 pages, 5 shards**
+(run 49328099529, pipeline only, Intel Xeon 6975P-C, head 278d0530b; the
+runner has four cores, so five shards, the admin and Postgres share them):
+
+| Stage | wall | Postgres CPU s | admin CPU s | shard CPU s |
+|---|---|---|---|---|
+| cold | 180.8 s | 34.0 | 56.4 | 257.1 |
+| update | 92.1 s | 5.4 | 34.4 | 220.6 |
+| header menu | 88.7 s | 4.9 | 34.3 | 217.0 |
+| one page, the first (it copied the served tree) | 16.4 s | 1.0 | 8.5 | 0.5 |
+| one page, the second (it took a directory over) | 13.1 s | 0.9 | 7.0 | 0.4 |
+| one page, the third (the same) | 13.0 s | 0.9 | 7.0 | 0.4 |
+
+Five shards on four cores cost more CPU for the same pages (217 s against
+193 s with three) and gain about 7 s; the publisher's walk that is gone
+was another 6 s of the earlier run. The cold Stage waits for Postgres
+either way.
+
+The one-page Stage, in seconds, first against second: take the served
+build over 5.07 (a copy) against 0.02 (a takeover), the kept entries 0.5
+against 1.0, the mirror into `current/` 2.4 against 4.6, its shard 1.7
+against 1.6 (0.8 of it the process loading its modules, 0.2 its bundle,
+0.1 its context), the plan 1.6 against 1.2, the site read 1.3 against 1.2,
+`deploy.trigger`'s start 0.9, after the run 1.0, publish 0.1. Without the
+mirror, which only a development checkout runs, the second and the third
+took 8.5 and 8.3 s. The mirror relinks only changed files after a takeover
+as after a copy (checked on a small tree); it and the entries step were
+slower in the later Stages because the admin of this measurement also runs
+the audit, whose heap (1.1 GB) was still there when they began.
+
+What these Stages keep for the next one: the entries object 76.5 MB (1.6 KB
+a page) and the faces 10.4 MB. The coordinator's process, started for the
+cold Stage, held 305 MB before it and 1,330 MB at its peak.
+
+**A Stage of one page, part by part** (pipeline only, 7,240 pages, run
+49325193375, AMD EPYC 7763; three such Stages in a row, 5.8 s, 5.2 s and
+6.3 s):
+
+| part | first | second | third | grows with the site |
+|---|---|---|---|---|
+| the shard for its 6 pages (`chunks`; a container start here, a child process on an install) | 1,970 ms | 1,959 | 1,911 | its bundle read and context |
+| take the served build over (`kept-pages`) | 877 (a copy: 754) | 73 | 83 | the copy: 0.1 ms a page; a takeover: no |
+| site read | 309 | 406 | 526 | yes |
+| mirror into `current/` (a development checkout only) | 389 | 346 | 367 | yes |
+| plan (faces 80, record rows 90, reach 30) | 235 | 328 | 319 | yes |
+| `deploy.trigger`'s start (the run row with the render fingerprint) | 165 | 242 | 354 | yes |
+| site files without the mirror | 170 | 146 | 72 | yes |
+| record, entries | 77 | 81 | 114 | yes |
+| publish | 11 | 9 | 12 | no |
+| after the run (the audit's page list) | 952 | 1,094 | 1,165 | yes |
+
+The first of the three copied the served tree (the Stage before it had
+written every file); the two after it took a directory over. Before the
+publisher took the build's file list from the Stage, `publish` was 307 ms
+here.
 
 **The content read alone** (locally, 7,240 pages): 215 MB of content, about
 30 KB a page. Its cost in Postgres follows the bytes of values turned into
