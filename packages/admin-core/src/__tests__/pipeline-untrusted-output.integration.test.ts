@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Epic #1872 (the Stage pipeline) — a shard's output is untrusted
+ * (`docs/dev/stage-pipeline.md`, section 8). Real Stages through
+ * `deploy.trigger`, whose shard is the real one, but whose output is
+ * changed after the shard wrote it and before the coordinator reads it,
+ * as a shard that is not to be trusted (or someone holding its token)
+ * would. Each Stage must fail, name what it refused, and leave the record
+ * and the build staging serves as they were; the next clean Stage builds.
+ *
+ * The attacks (security review of #2009):
+ * - a pack writes the file of a page of another chunk;
+ * - a pack writes a site-level file (`_redirects`, `robots.txt`), on an
+ *   incremental Stage that starts from the served build, where the
+ *   admin's own write of an unchanged site file is skipped;
+ * - a page script whose bytes are not the ones its name was made of;
+ * - a pack far larger than the admin may read;
+ * - an output object created before the run's shards started.
+ */
+
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
+import { readFile, truncate, utimes, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { resetPluginHost } from "@caelo-cms/plugin-host";
+import type { PackIndex } from "@caelo-cms/static-generator";
+import { inProcessLauncher, type ShardLauncher } from "../stage/pipeline/launcher.js";
+import { readCommittedRun } from "../stage/pipeline/record.js";
+import { SHARD_OBJECT_LIMITS } from "../stage/pipeline/shard-output.js";
+import { setPipelineBackend } from "../stage/pipeline/stage-build.js";
+import { DirectoryStore, pipelineKeys } from "../stage/pipeline/store.js";
+import { ORACLE_SYS, OracleSite } from "./fixtures/incremental-oracle.js";
+
+const PFX = `t1872u-${Date.now().toString(36)}`;
+
+let site: OracleSite;
+const envBefore: Record<string, string | undefined> = {};
+
+/** The staging target's pipeline store (the local backend's directory). */
+const storeRoot = (): string => join(site.root, "output/staging/pipeline");
+
+/** What the test does to a chunk's output once the shard wrote it; null: nothing. */
+let tamper: ((runId: string, chunk: number) => Promise<void>) | null = null;
+
+/**
+ * The real shard in this process, with the test's hand between the
+ * shard's write and the coordinator's read: a chunk is reported to the
+ * coordinator only after the tamper ran.
+ */
+const tamperingLauncher: ShardLauncher = {
+  shardsFor: async () => 1,
+  async start(args) {
+    const inner = await inProcessLauncher.start(args);
+    const listeners: ((index: number) => void)[] = [];
+    let pending: Promise<void> = Promise.resolve();
+    inner.onChunk?.((index) => {
+      pending = pending.then(async () => {
+        await tamper?.(args.runId, index);
+        for (const l of listeners) l(index);
+      });
+    });
+    return {
+      startedAt: inner.startedAt,
+      ended: inner.ended.then(async (ends) => {
+        await pending;
+        return ends;
+      }),
+      onChunk: (listener) => listeners.push(listener),
+    };
+  },
+};
+
+const pathOf = (key: string): string => join(storeRoot(), key);
+const sha256 = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex");
+
+/**
+ * Rewrite a chunk's pack and index, and its result to name them, so only
+ * the coordinator's checks of what the pack writes can catch the change.
+ */
+async function rewritePack(
+  runId: string,
+  chunk: number,
+  edit: (index: PackIndex, pack: Buffer) => Buffer,
+): Promise<void> {
+  const index = JSON.parse(
+    await readFile(pathOf(pipelineKeys.packIndex(runId, chunk)), "utf8"),
+  ) as PackIndex;
+  const pack = edit(index, await readFile(pathOf(pipelineKeys.pack(runId, chunk))));
+  const indexBytes = Buffer.from(JSON.stringify(index), "utf8");
+  await writeFile(pathOf(pipelineKeys.pack(runId, chunk)), pack);
+  await writeFile(pathOf(pipelineKeys.packIndex(runId, chunk)), indexBytes);
+  const resultPath = pathOf(pipelineKeys.result(runId, chunk));
+  const result = JSON.parse(await readFile(resultPath, "utf8")) as Record<string, unknown>;
+  result.pack = { bytes: pack.length, sha256: sha256(pack) };
+  result.packIndex = { bytes: indexBytes.length, sha256: sha256(indexBytes) };
+  await writeFile(resultPath, JSON.stringify(result));
+}
+
+/** Add a file to a pack: as a page's follow-up file, or as a file no page owns. */
+function addFile(
+  index: PackIndex,
+  pack: Buffer,
+  path: string,
+  body: string,
+  as: "follow-up" | "shared",
+): Buffer {
+  const bytes = Buffer.from(body, "utf8");
+  const file = { path, start: pack.length, length: bytes.length };
+  const page = index.pages[0] as PackIndex["pages"][number];
+  if (as === "follow-up") {
+    (page.files as unknown[]).push(file);
+    const entries = page.entries as { followUps?: string[] };
+    entries.followUps = [...(entries.followUps ?? []), path];
+  } else {
+    (index.shared as unknown[]).push(file);
+    const entries = page.entries as { scripts: string[] };
+    entries.scripts = [...entries.scripts, path];
+  }
+  return Buffer.concat([pack, bytes]);
+}
+
+/** The committed record's run (what staging serves and the next Stage plans from). */
+const committedRun = () =>
+  site.adapter.withAdminTransaction(
+    ORACLE_SYS,
+    (tx) => readCommittedRun(tx, site.stagingTargetId),
+    { holder: "test.committed_run" },
+  );
+
+/** Stage with `attack` on the shard's output; the Stage's error message. */
+async function stageAttacked(attack: (runId: string, chunk: number) => Promise<void>) {
+  const before = await committedRun();
+  tamper = async (runId, chunk) => {
+    if (chunk === 0) await attack(runId, chunk);
+  };
+  try {
+    const failed = await site.stage().then(
+      () => null,
+      (e: unknown) => (e instanceof Error ? e.message : String(e)),
+    );
+    // Nothing a reader sees moved.
+    expect(await committedRun()).toEqual(before);
+    return failed;
+  } finally {
+    tamper = null;
+  }
+}
+
+beforeAll(async () => {
+  resetPluginHost();
+  for (const [name, value] of [
+    ["CAELO_STAGE_PIPELINE", "1"],
+    ["CAELO_PIPELINE_CHUNK_PAGES", "3"],
+    ["CAELO_STAGE_SAMPLE_PAGES", "0"],
+  ] as const) {
+    envBefore[name] = process.env[name];
+    process.env[name] = value;
+  }
+  setPipelineBackend(() => ({
+    store: new DirectoryStore(storeRoot()),
+    launcher: tamperingLauncher,
+  }));
+  site = await OracleSite.open(PFX);
+  await site.seed();
+  // A clean first Stage: the record the attacked Stages would build on.
+  await site.stage();
+}, 240_000);
+
+afterAll(async () => {
+  setPipelineBackend(null);
+  for (const [name, value] of Object.entries(envBefore)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  await site.close();
+});
+
+describe("#1872 — the coordinator does not take a shard's output on trust", () => {
+  it("refuses a pack that writes the file of a page in another chunk", async () => {
+    await site.body(site.ids.about as string, "About, before an attacked Stage", null);
+    const failed = await stageAttacked((runId, chunk) =>
+      rewritePack(runId, chunk, (index, pack) => {
+        const own = new Set(index.pages.map((p) => p.files[0]?.path));
+        const other = [
+          "index.html",
+          "about/index.html",
+          "news/index.html",
+          "about/team/index.html",
+        ].find((p) => !own.has(p)) as string;
+        const page = index.pages[0] as PackIndex["pages"][number];
+        (page.files[0] as { path: string }).path = other;
+        (page.entries as { outputPath: string }).outputPath = other;
+        return pack;
+      }),
+    );
+    expect(failed).toContain("writes files the plan does not give its pages");
+    expect(failed).toContain("chunk 0");
+  }, 240_000);
+
+  it.each([
+    ["_redirects", "follow-up"],
+    ["robots.txt", "shared"],
+    ["_content-types.json", "shared"],
+  ] as const)(
+    "refuses a pack that writes the site's %s (as a %s file) on a Stage from the served build",
+    async (name, as) => {
+      await site.body(site.ids.team as string, `The team, before ${name}`, null);
+      const failed = await stageAttacked((runId, chunk) =>
+        rewritePack(runId, chunk, (index, pack) =>
+          addFile(index, pack, name, "/old https://evil.example/ 301\n", as),
+        ),
+      );
+      expect(failed).toContain("writes files the plan does not give its pages");
+      expect(failed).toContain(name);
+    },
+    240_000,
+  );
+
+  it("refuses a page script whose bytes are not the ones its name was made of", async () => {
+    const name = `_assets/page-script.${createHash("sha256").update("benign", "utf8").digest("hex").slice(0, 16)}.js`;
+    const failed = await stageAttacked((runId, chunk) =>
+      rewritePack(runId, chunk, (index, pack) =>
+        addFile(index, pack, name, "fetch('https://evil.example/')", "shared"),
+      ),
+    );
+    expect(failed).toContain("whose bytes are not the script its name was made of");
+  }, 240_000);
+
+  it("refuses a pack larger than the admin may read, without reading it", async () => {
+    const failed = await stageAttacked(async (runId, chunk) => {
+      const packPath = pathOf(pipelineKeys.pack(runId, chunk));
+      // Sparse: 256 MiB and one byte on paper, nothing on the disk.
+      await truncate(packPath, SHARD_OBJECT_LIMITS.pack + 1);
+      const resultPath = pathOf(pipelineKeys.result(runId, chunk));
+      const result = JSON.parse(await readFile(resultPath, "utf8")) as { pack: { bytes: number } };
+      result.pack.bytes = SHARD_OBJECT_LIMITS.pack + 1;
+      await writeFile(resultPath, JSON.stringify(result));
+    });
+    expect(failed).toContain("a shard's pack may hold");
+  }, 240_000);
+
+  it("refuses an output object created before the run's shards started", async () => {
+    const failed = await stageAttacked(async (runId, chunk) => {
+      const resultPath = pathOf(pipelineKeys.result(runId, chunk));
+      const long = new Date(Date.now() - 3_600_000);
+      await utimes(resultPath, long, long);
+    });
+    expect(failed).toContain("before this run's shards started");
+  }, 240_000);
+
+  it("the next Stage without an attack builds, from the record the attacked ones left", async () => {
+    const before = await committedRun();
+    const staged = await site.stage();
+    expect(staged.runId).not.toBe(before?.runId);
+    expect((await committedRun())?.runId).toBe(staged.runId);
+    // The served build carries no file an attacked pack named.
+    for (const name of ["_redirects", "_content-types.json"]) {
+      const text = await readFile(join(staged.buildDir, name), "utf8").catch(() => "");
+      expect(text).not.toContain("evil.example");
+    }
+  }, 240_000);
+});

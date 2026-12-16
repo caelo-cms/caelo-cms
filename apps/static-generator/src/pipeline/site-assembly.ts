@@ -282,6 +282,14 @@ export class SiteAssembly {
       contentType?: string,
       options: { readonly alwaysUpload?: true } = {},
     ): Promise<void> => {
+      // A site-level file is the site's: a page's file never stands in for
+      // it. Pages' paths come from the plan (pack-check.ts), so only a page
+      // published at such a path gets here, and the Stage says so.
+      if (outputPaths.has(relPath)) {
+        throw new BuildRefusal(
+          `static-generator: a page is published at /${relPath}, where the site's own ${relPath} belongs. Give the page another URL, then Stage again.`,
+        );
+      }
       const hash = fileHash(content);
       siteHashes[relPath] = hash;
       servedPaths.add(relPath);

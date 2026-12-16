@@ -68,15 +68,21 @@ is. The URL's scheme picks the transport
 
 | Scheme | Read | Write |
 |---|---|---|
-| `file://<absolute path>` | read the file; a missing file is "not there yet" | write `<path>.tmp-<random>` and rename it over `<path>` |
+| `file://<absolute path>` | read the file; a missing file is "not there yet" | write `<path>.tmp-<random>` and link it to `<path>`, which fails when `<path>` is there |
 | `https://…` (a signed URL) | `GET`; `404` is "not there yet"; any other status but `200` fails the chunk | `PUT` with `Content-Type: application/octet-stream` and no other header; any status but `200`/`201` fails the chunk |
+
+**Every write is create-only.** An object that is there already fails the
+write, unless it holds exactly the bytes being written (the same write tried
+again after its answer was lost). Something else at a shard's output was put
+there by someone else, and a shard that counted it as its own would hand it
+to the coordinator as its work (section 8).
 
 The set is open: a transport for another scheme is registered with
 `registerTransport(scheme, transport)` before the shard starts (a bucket
 scheme the job's own identity may read inputs from and create outputs under,
-which needs no signature per object). A transport is three calls: `read(url)`
-(the bytes, or null when the object is not there yet), `write(url, bytes)`,
-and nothing else. The manifest schema accepts any scheme but plain `http`; a
+which needs no signature per object). A transport is two calls: `read(url)`
+(the bytes, or null when the object is not there yet), `write(url, bytes)`
+(create-only, above), and nothing else. The manifest schema accepts any scheme but plain `http`; a
 shard that meets a scheme it has no transport for ends with exit 2 before its
 first chunk. `PipelineStore` (section 10) hands out the URLs, so the scheme is
 the store's choice.
@@ -359,11 +365,41 @@ modules it loads; absent for a shard in the caller's process), `bundle`
 bundle). The coordinator records the slowest shard's as
 `shard.start.<part>`.
 
-Packs and results are **untrusted input** to the coordinator: it validates
-every index and result against the schema, takes each file's hash from the
-bytes it publishes, checks an attachment's bytes against the digest its
-result names, and a shard can spoil only its own run. What is inside an
-attachment is its consumer's host part's to check (section 10, `keep`).
+Packs and results are **untrusted input** to the coordinator. A shard runs
+where the admin cannot see, and on a cloud install anyone holding the render
+job's token can create objects under the run's `out/` prefix. So a shard can
+spoil at most its own chunks' pages, and nothing it writes reaches further:
+
+- **Size before bytes** (`shard-output.ts`). The coordinator asks the store
+  for an object's size (`PipelineStore.stat`) before it reads it, holds it to
+  a hard limit per kind (a result 1 MiB, a pack index 64 MiB, a pack
+  256 MiB, an attachment 64 MiB, a shard summary 64 MiB) and to the size the
+  chunk's result names, and then reads exactly that many bytes.
+- **Age.** An object created before the launcher started the run's shards
+  (`ShardRun.startedAt`, with a second of slack for file timestamps) was not
+  written by them and is refused. One created after the start but before
+  the shard's own write makes that write fail (create-only, section 3), and
+  a shard that fails fails the run.
+- **Files only where the plan puts them** (`pack-check.ts` in the
+  generator). Every page file of a pack must be the file the plan derives for
+  one of the chunk's own pages: page 1 at its planned path, follow-up page
+  `n` at `<path>/page/<n>` in order and never another published page's
+  file, with the content type the render gives it. A file no page owns must
+  be a page script, `_assets/page-script.<16 hex>.js`, named by a page of the
+  chunk, whose name is the hash of its bytes. A page's entries must name the
+  same files. A path two chunks write must hold the same bytes. So a pack
+  cannot write another chunk's page, a site-level file (`_redirects`,
+  `robots.txt`, the manifests) or a file the build keeps for itself
+  (`BUILD_INTERNAL_FILES`); and the site assembly refuses a site-level file
+  a page sits at (a page published at `/robots.txt` in the no-extension
+  style) with a refusal that names it.
+- **The rest:** every index and result is validated against the schema, each
+  file's hash is taken from the bytes the coordinator publishes, and an
+  attachment's bytes are checked against the digest its result names. What
+  is inside an attachment is its consumer's host part's to check (section
+  10, `keep`); the facts' reader caps what a chunk's facts may inflate to.
+
+Any of these fails the Stage loudly, naming the chunk; nothing of it is kept.
 
 ## 9. The shard
 
@@ -425,8 +461,10 @@ interface PipelineStore {
   put(key: string, body: Uint8Array | string): Promise<void>;
   /** The object, or null when it is not there. */
   get(key: string): Promise<Uint8Array | null>;
-  /** `length` bytes of an object from `start` (the coordinator reads a pack file by file). */
+  /** `length` bytes of an object from `start`. */
   getRange(key: string, start: number, length: number): Promise<Uint8Array>;
+  /** Its size and creation time, without its bytes; null when it is not there (section 8). */
+  stat(key: string): Promise<{ bytes: number; createdAt: Date } | null>;
   delete(keys: readonly string[]): Promise<void>;
   /** Everything under a key prefix (a run's objects when it ends). */
   deletePrefix(prefix: string): Promise<void>;
@@ -450,6 +488,8 @@ interface ShardLauncher {
 }
 
 interface ShardRun {
+  /** When the launcher started the shards: an output object older than this is refused (section 8). */
+  readonly startedAt: Date;
   /** Resolves when every shard has ended, with each one's outcome. */
   readonly ended: Promise<readonly { shard: number; ok: boolean; message?: string }[]>;
   /** Optional: called for each result a shard reports written; without it the coordinator polls the store. */
@@ -979,6 +1019,14 @@ site. Seconds are at 50,000 pages on the smallest install's caps (section
   In `pipeline-stage.integration.test.ts`
   consecutive small Stages (an edit, a new page, its deletion) each take a
   directory over and equal a build of every page.
+- **Untrusted output:** `pack-check.test.ts` (every file a pack may and may
+  not write), `transports.test.ts` (create-only writes), `shard-output.test.ts`
+  (size before bytes, age), and `pipeline-untrusted-output.integration.test.ts`:
+  real Stages whose shard output is changed between the shard's write and
+  the coordinator's read (another chunk's page, `_redirects`, `robots.txt`
+  and `_content-types.json` on a Stage from the served build, a page script
+  under another's name, a pack too large to read, an object older than the
+  run), each refused with the record and the served build as they were.
 - **Formats:** `formats.test.ts`, `bundle.test.ts`, `store.test.ts`.
 
 ## 14. Measurements

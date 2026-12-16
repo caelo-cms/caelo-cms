@@ -149,6 +149,14 @@ export function readChunkFactsHeader(bytes: Uint8Array): ChunkFactsHeader {
 }
 
 /**
+ * The most a chunk's facts body may hold inflated. A shard wrote it and is
+ * not trusted (`docs/dev/stage-pipeline.md`, section 8): a few kilobytes
+ * of gzip may claim gigabytes, and the audit's job has 2 GiB. A chunk of
+ * 200 pages holds a few megabytes of facts.
+ */
+export const CHUNK_FACTS_MAX_BODY = 128 * 1024 * 1024;
+
+/**
  * A chunk's facts object, read whole.
  *
  * @throws when the bytes are not such an object, or the body does not hold
@@ -162,7 +170,11 @@ export function decodeChunkFacts(bytes: Uint8Array): {
   const end = headerEnd(bytes);
   let json: unknown;
   try {
-    json = JSON.parse(gunzipSync(bytes.subarray(end + 1)).toString("utf8"));
+    json = JSON.parse(
+      gunzipSync(bytes.subarray(end + 1), { maxOutputLength: CHUNK_FACTS_MAX_BODY }).toString(
+        "utf8",
+      ),
+    );
   } catch (e) {
     throw new Error(
       `the body of a chunk's facts cannot be read: ${e instanceof Error ? e.message : String(e)}`,
