@@ -694,9 +694,10 @@ export const RETIRED_STAGES_LOOKBACK = 5;
 export const supersededStagedLocationsOp = defineOperation({
   name: "deploy.superseded_staged_locations",
   readScope: "request",
-  // A step of deploy.trigger after a Stage is recorded, run under the
-  // trigger's own context; it reads run rows and decides nothing.
-  actorScope: ["human", "ai", "system"],
+  // Why human-only: a step of deploy.trigger after a Stage is recorded,
+  // which runs it under the system actor; it reads a few run rows and
+  // decides nothing. The agent Stages through stage_changes.
+  actorScope: ["human", "system"],
   database: "cms_admin",
   input: z.object({ runId: z.string().uuid(), targetId: z.string().uuid() }).strict(),
   output: z.object({ locations: z.array(z.string()) }),
