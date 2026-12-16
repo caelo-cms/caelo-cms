@@ -740,6 +740,20 @@ jobs:
         if: steps.paid.outputs.stop != 'true'
         run: mkdir -p apps/admin/output/staging apps/admin/output/production
 
+      # docker-compose.yml names official Docker Hub images, and Docker Hub
+      # refuses the runners' anonymous pulls: pull each through Google's
+      # mirror and tag it with the name compose asks for, so `up` finds it
+      # locally (scripts/docker-hub-mirror.test.ts).
+      - name: Pull the compose images through mirror.gcr.io
+        if: steps.paid.outputs.stop != 'true'
+        run: |
+          set -euo pipefail
+          images="$(docker compose config --images | sort -u)"
+          for image in ${images}; do
+            docker pull "mirror.gcr.io/library/${image}"
+            docker tag "mirror.gcr.io/library/${image}" "${image}"
+          done
+
       - name: Start compose (postgres + caddy-staging + caddy-production)
         if: steps.paid.outputs.stop != 'true'
         # `wait` blocks until each service's healthcheck reports healthy.
