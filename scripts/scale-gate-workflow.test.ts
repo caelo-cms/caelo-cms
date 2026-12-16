@@ -32,7 +32,7 @@ import {
   summariseCpu,
 } from "./scale-gate/observe.ts";
 import { groupSlowPlans, parseLoggedPlans, renderPlan } from "./scale-gate/plans.ts";
-import { SHIPPED_PLUGIN_SLUGS } from "./scale-gate/plugins.ts";
+import { SHIPPED_PLUGIN_SLUGS, SHIPPED_PLUGINS, selectPlugins } from "./scale-gate/plugins.ts";
 import {
   countNewMatches,
   countSiteViewWholeReads,
@@ -144,7 +144,15 @@ describe("scale-gate.yml", () => {
       .sort();
     expect([...SHIPPED_PLUGIN_SLUGS].sort()).toEqual(dirs);
     const fixture = readFileSync(resolve(REPO_ROOT, "scripts/scale-gate/fixture.ts"), "utf8");
-    expect(fixture).toContain("testPlugins: SHIPPED_PLUGINS.map(");
+    // Every one unless `--plugins` names fewer (#1872's measurements);
+    // the gate's workflows never do.
+    expect(fixture).toContain('selectPlugins(argValue("--plugins", "all"))');
+    expect(fixture).toContain("testPlugins: plugins.map(");
+    expect(selectPlugins("all")).toBe(SHIPPED_PLUGINS);
+    for (const file of ["scale-gate.yml", "ci.yml"]) {
+      const text = readFileSync(resolve(REPO_ROOT, ".github/workflows", file), "utf8");
+      expect([file, text.includes("--plugins")]).toEqual([file, false]);
+    }
     // ratings requires consent-manager: dependencies first.
     expect(SHIPPED_PLUGIN_SLUGS.indexOf("consent-manager")).toBeLessThan(
       SHIPPED_PLUGIN_SLUGS.indexOf("ratings"),
