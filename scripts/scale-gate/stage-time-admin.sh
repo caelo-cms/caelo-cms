@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 # Epic #1872 — start the admin under test for stage-time.yml's scenarios:
-# the production build in oven/bun:1.4.5 (the generator runs as its child
+# the production build in mirror.gcr.io/oven/bun:1.4.5 (the generator runs as its child
 # in the same container), self-hosted, with local output and collection
 # stores on disk. Its log is appended to stage-time/admin.log, and the
 # script returns once the admin answers.
@@ -29,7 +29,7 @@ docker run -d --name "$name" --network host "$@" -e BUN_OPTIONS \
   -e CAELO_COLLECTIONS_LIVE_STORE=file:///workspace/stage-time/collections/live \
   -e CAELO_RELEASE_CHECK=off -e CAELO_UPDATE_SCHEDULER=off -e CAELO_SCHEDULER_CLOCK=off \
   -e CAELO_SEARCH_NOTIFY=off \
-  oven/bun:1.4.5 bun run build/index.js
+  mirror.gcr.io/oven/bun:1.4.5 bun run build/index.js
 docker logs -f "$name" >> stage-time/admin.log 2>&1 &
 # Booting on the capped database takes longer: up to five minutes.
 i=0

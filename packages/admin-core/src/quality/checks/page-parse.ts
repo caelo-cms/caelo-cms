@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Epic #1872 — one parse of a page for the facts steps that read it alike.
+ * Epic #1872 — one parse of a page for the facts steps that read it.
  *
- * Three of the facts steps parse the whole page with the same parser
- * options: the structure check's markup tree (`parseMarkup`), the links
- * check's URL attributes (`extractLinks`) and the structured-data check's
- * JSON-LD (the page facts plugins read, `extractPageFacts`). Each is a
- * reader over the parser's callbacks, so one parse can feed all three: a
- * bare parse of a 65 KB page is a seventh of what all the facts of the
- * page cost, and it was made three times.
+ * Four readers take what the facts steps need of the whole page: the
+ * structure check's markup tree (`parseMarkup`), the links check's URL
+ * attributes (`extractLinks`), the structured-data check's JSON-LD blocks
+ * (`extractJsonLd`) and the structure check's page weight and rendered
+ * classes (`measurePage`). Each is a reader over the parser's callbacks,
+ * so one parse feeds all four: a bare parse of a 65 KB page is a seventh
+ * of what all the facts of the page cost, and it was made four times.
  *
  * The readers are the ones each function runs alone, fed the same
  * callbacks in the same order, so what each reads is what it read with a
@@ -18,40 +18,47 @@
  * for it: the other readers of the page go on, as their steps did when
  * each parsed alone.
  *
- * The page weight (`measurePage`) parses with another option
- * (`recognizeSelfClosing`) and keeps its own pass.
+ * The page weight's own parse recognises a self-closing tag (`<div/>`) as
+ * closed; this one, like the other three readers', does so only inside
+ * SVG and MathML, which is the one way the two parses can differ. So the
+ * parse notes whether the page has such a tag anywhere else, and the
+ * weight of a page that has one is measured with a parse of its own.
  */
 
-import {
-  auditPageFactsSink,
-  type extractPageFacts,
-  PAGE_PARSE_OPTIONS,
-} from "@caelo-cms/plugin-host";
+import { jsonLdSink, PAGE_PARSE_OPTIONS } from "@caelo-cms/plugin-host";
+import type { PluginAuditPageFacts } from "@caelo-cms/plugin-sdk";
 import { type MarkupNode, markupReader } from "@caelo-cms/shared";
-import { Parser } from "htmlparser2";
+import { type Handler, Parser, type ParserOptions } from "htmlparser2";
 import type { StagedPage } from "./check.js";
 import { type ExtractedPage, linkReader } from "./links-analysis.js";
+import { measurePage, weightReader } from "./structure-weight-analysis.js";
 
-/** The page facts plugins read of a page: the structured-data check takes its JSON-LD from them. */
-type PageFacts = ReturnType<typeof extractPageFacts>;
+/** A page's JSON-LD blocks, as the page facts plugins read carry them. */
+type JsonLdBlocks = PluginAuditPageFacts["jsonLd"];
+
+/** A page's weight and rendered classes (`measurePage`). */
+type PageMeasure = ReturnType<typeof measurePage>;
 
 /** What one reader of a shared parse answered: its result, or the error it threw. */
 type Read<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: unknown };
 
-/** What the three readers answered of one page. */
+/** What the readers answered of one page. */
 interface Readings {
   readonly markup: Read<MarkupNode[]>;
   readonly links: Read<ExtractedPage>;
-  readonly pageFacts: Read<PageFacts>;
+  readonly jsonLd: Read<JsonLdBlocks>;
+  /** Null: the page has a self-closing tag the weight's own parse reads otherwise. */
+  readonly weight: Read<PageMeasure> | null;
 }
 
-/** The three readers of one page, each over the parser's callbacks. */
+/** The readers of one page, each over the parser's callbacks. */
 interface Readers {
   readonly markup: ReturnType<typeof markupReader>;
   readonly links: ReturnType<typeof linkReader>;
-  readonly pageFacts: ReturnType<typeof auditPageFactsSink>;
+  readonly jsonLd: ReturnType<typeof jsonLdSink>;
+  readonly weight: ReturnType<typeof weightReader>;
 }
 
 /** The readers each function runs alone, over one cursor. */
@@ -59,8 +66,42 @@ function readersOf(page: StagedPage, cursor: () => Parser): Readers {
   return {
     markup: markupReader(),
     links: linkReader(page.html, cursor),
-    pageFacts: auditPageFactsSink(page, new Set(), "no-sitemap", cursor),
+    jsonLd: jsonLdSink(page, cursor),
+    weight: weightReader(page.pageId, page.path, page.html),
   };
+}
+
+/**
+ * The page parser, noting a self-closing tag of an element that has
+ * content, outside SVG and MathML: the one tag a parse that recognises
+ * self-closing tags reads otherwise (htmlparser2 `onselfclosingtag`; a
+ * void element closes at once either way, `endOpenTag`).
+ */
+class NotingParser extends Parser {
+  selfClosedContent = false;
+  #openName = "";
+
+  constructor(cbs: Partial<Handler>, options: ParserOptions) {
+    let self: NotingParser | null = null;
+    super(
+      {
+        ...cbs,
+        // The tag a self-closing slash ends is the last one opened.
+        onopentagname: (name) => {
+          if (self !== null) self.#openName = name;
+        },
+      },
+      options,
+    );
+    self = this;
+  }
+
+  override onselfclosingtag(endIndex: number): void {
+    if (!this.isInForeignContext() && !this.isVoidElement(this.#openName)) {
+      this.selfClosedContent = true;
+    }
+    super.onselfclosingtag(endIndex);
+  }
 }
 
 /** One page's shared parse: made when a step first asks, kept for the others. */
@@ -90,15 +131,25 @@ export class PageParse {
     return readingOf(this.#read().links);
   }
 
-  /** The page facts without site hosts or a sitemap (`extractPageFacts(page, new Set(), "no-sitemap")`). */
-  pageFacts(): PageFacts {
-    return readingOf(this.#read().pageFacts);
+  /** The page's JSON-LD blocks (`extractJsonLd(page)`). */
+  jsonLd(): JsonLdBlocks {
+    return readingOf(this.#read().jsonLd);
+  }
+
+  /** The page's weight and rendered classes (`measurePage(page.pageId, page.path, page.html)`). */
+  weight(): PageMeasure {
+    const read = this.#read();
+    if (read.weight === null) {
+      const page = this.#page;
+      return measurePage(page.pageId, page.path, page.html);
+    }
+    return readingOf(read.weight);
   }
 
   #read(): Readings {
     if (this.#done !== null) return this.#done;
     const page = this.#page;
-    let parser: Parser | null = null;
+    let parser: NotingParser | null = null;
     const cursor = () => parser as Parser;
     const failed = new Map<string, unknown>();
     /** Run one reader's callback; a reader that threw before gets no more. */
@@ -110,21 +161,23 @@ export class PageParse {
         failed.set(reader, e);
       }
     };
-    const { markup, links, pageFacts: facts } = this.#readers(page, cursor);
-    parser = new Parser(
+    const { markup, links, jsonLd, weight } = this.#readers(page, cursor);
+    parser = new NotingParser(
       {
         onopentag(name, attrs) {
           feed("markup", () => markup.onopentag(name, attrs));
           feed("links", () => links.onopentag(name, attrs));
-          feed("pageFacts", () => facts.onopentag(name, attrs));
+          feed("jsonLd", () => jsonLd.onopentag(name, attrs));
+          feed("weight", () => weight.onopentag(name, attrs));
         },
         ontext(raw) {
-          feed("pageFacts", () => facts.ontext(raw));
+          feed("jsonLd", () => jsonLd.ontext(raw));
         },
         onclosetag(name) {
           feed("markup", () => markup.onclosetag());
           feed("links", () => links.onclosetag());
-          feed("pageFacts", () => facts.onclosetag(name));
+          feed("jsonLd", () => jsonLd.onclosetag(name));
+          feed("weight", () => weight.onclosetag(name));
         },
       },
       PAGE_PARSE_OPTIONS,
@@ -142,7 +195,8 @@ export class PageParse {
     this.#done = {
       markup: result("markup", () => markup.roots),
       links: result("links", () => links.result()),
-      pageFacts: result("pageFacts", () => facts.facts()),
+      jsonLd: result("jsonLd", () => jsonLd.jsonLd()),
+      weight: parser.selfClosedContent ? null : result("weight", () => weight.result()),
     };
     return this.#done;
   }

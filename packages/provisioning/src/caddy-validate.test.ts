@@ -25,6 +25,13 @@ import {
 
 const REQUIRED = process.env.CAELO_CADDY_VALIDATE === "required";
 
+/**
+ * {@link CADDY_IMAGE} through Google's Docker Hub mirror: the same image by
+ * digest, and CI's runners cannot pull Docker Hub anonymously
+ * (scripts/docker-hub-mirror.test.ts).
+ */
+const MIRRORED_CADDY_IMAGE = `mirror.gcr.io/library/${CADDY_IMAGE}`;
+
 function dockerAvailable(): boolean {
   try {
     return Bun.spawnSync(["docker", "info"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
@@ -43,7 +50,7 @@ async function caddyValidate(caddyfile: string): Promise<{ exitCode: number; out
       "run",
       "--rm",
       "-i",
-      CADDY_IMAGE,
+      MIRRORED_CADDY_IMAGE,
       "caddy",
       "validate",
       "--config",

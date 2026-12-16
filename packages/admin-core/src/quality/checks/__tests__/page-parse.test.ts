@@ -1,25 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Epic #1872 — one parse of a page for three readers (page-parse.ts) reads
+ * Epic #1872 — one parse of a page for four readers (page-parse.ts) reads
  * what each reader read with a parser of its own: the structure check's
- * markup, the links check's URL attributes, the page facts the
- * structured-data check takes a page's JSON-LD from. And the facts every
+ * markup, the links check's URL attributes, the structured-data check's
+ * JSON-LD blocks (the ones the page facts plugins read carry), and the
+ * structure check's page weight and rendered classes. And the facts every
  * check takes through the shared parse are the facts it takes alone.
  */
 
 import { describe, expect, it } from "bun:test";
-import { auditPageFactsSink } from "@caelo-cms/plugin-host";
+import { jsonLdSink, PAGE_PARSE_OPTIONS } from "@caelo-cms/plugin-host";
 import { markupReader, parseMarkup } from "@caelo-cms/shared";
+import { Parser } from "htmlparser2";
 import type { PreparedFacts, StagedPage } from "../check.js";
 import { coreFactSteps } from "../core-facts.js";
 import { linkFacts } from "../links.js";
 import { extractLinks, linkReader } from "../links-analysis.js";
-import { extractPageFacts } from "../page-facts.js";
+import { extractJsonLd, extractPageFacts } from "../page-facts.js";
 import { type StepFailure, takeFacts } from "../page-facts-pipeline.js";
 import { PageParse, pageParseOf, sharePageParse } from "../page-parse.js";
 import { structurePageFacts } from "../structure.js";
 import { prepareStructure, type StructureModule } from "../structure-analysis.js";
+import { measurePage, weightReader } from "../structure-weight-analysis.js";
 import { structuredDataFacts } from "../structured-data.js";
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -68,6 +71,8 @@ const PAGES: Record<string, string> = {
   "svg, template, script and style": `<html><head><style>.a > .b { color: red } /* <a href="/in-css"> */</style><script>var s = '<a href="/in-script">x</a>';</script></head><body><svg viewBox="0 0 1 1"><use href="#icon"/><image href="/_assets/i.svg"/><path d="M0 0"/></svg><template><a href="/in-template">t</a><script type="application/ld+json">{"@id":"#inert"}</script></template><noscript><img src="/_assets/noscript.png" alt=""></noscript><iframe src="/embed"></iframe><video poster="/_assets/p.jpg" src="/_assets/v.mp4"></video></body></html>`,
   "json-ld a parser refuses, in a module": `<html><body><div data-caelo-module-id="${CARDS}"><script type="application/ld+json">{"@context":"https://schema.org","@id":"#x"</script><script type="application/ld+json">{"@id":"#x"}</script><button onclick="go()">Go</button></div></body></html>`,
   "page-data regions": `<html><body><section data-caelo-module-id="${CARDS}"><!--caelo-src:events:list--><ul><li><a href="/e/1">One</a></li></ul><!--/caelo-src--><a href="/after">after</a></section></body></html>`,
+  "self-closing tags the weight's parse closes": `<html><body><div class="outer" data-caelo-module-id="${CARDS}"/><p class="b">inside the module or beside it?</p><svg><g/><circle/></svg><math><mi/></math><section class="after"><img src="/_assets/x.png"/><br/></section></body></html>`,
+  "self-closing tags only where both parses close them": `<html><body><main class="m"><svg viewBox="0 0 2 2"><g class="g"/><path d="M0 0"/></svg><img src="/_assets/x.png" alt=""/><br/><input type="text"/><div class="d" data-caelo-module-id="${MENU}"><span class="s">x</span></div></main></body></html>`,
   empty: "",
   "text only": "no markup at all, just text with /a/path and <",
 };
@@ -83,14 +88,17 @@ const pageOf = (name: string, html: string): StagedPage => ({
 const forest = (roots: ReturnType<typeof parseMarkup>): unknown =>
   JSON.parse(JSON.stringify(roots, (key, value) => (key === "parent" ? undefined : value)));
 
-describe("#1872 — one parse for three readers", () => {
+describe("#1872 — one parse for four readers", () => {
   for (const [name, html] of Object.entries(PAGES)) {
     it(`reads what each reader reads alone: ${name}`, () => {
       const page = pageOf(name, html);
       const shared = new PageParse(page);
       expect(forest(shared.markup())).toEqual(forest(parseMarkup(html)));
       expect(shared.links()).toEqual(extractLinks(html));
-      expect(shared.pageFacts()).toEqual(extractPageFacts(page, new Set(), "no-sitemap"));
+      // The JSON-LD reader reads the blocks the whole page facts' reader does.
+      expect(shared.jsonLd()).toEqual(extractJsonLd(page));
+      expect(shared.jsonLd()).toEqual(extractPageFacts(page, new Set(), "no-sitemap").jsonLd);
+      expect(shared.weight()).toEqual(measurePage(page.pageId, page.path, html));
     });
 
     it(`gives every check the facts it takes alone: ${name}`, () => {
@@ -153,7 +161,8 @@ describe("#1872 — one parse for three readers", () => {
     // The same objects: nothing was read a second time.
     expect(parse.markup()).toBe(parse.markup());
     expect(parse.links()).toBe(parse.links());
-    expect(parse.pageFacts()).toBe(parse.pageFacts());
+    expect(parse.jsonLd()).toBe(parse.jsonLd());
+    expect(parse.weight()).toBe(parse.weight());
     // Setting it up again keeps the parse made.
     sharePageParse(page);
     expect(pageParseOf(page)).toBe(parse);
@@ -176,7 +185,8 @@ describe("#1872 — one parse for three readers", () => {
             links.onopentag(name, attrs);
           },
         },
-        pageFacts: auditPageFactsSink(p, new Set(), "no-sitemap", cursor),
+        jsonLd: jsonLdSink(p, cursor),
+        weight: weightReader(p.pageId, p.path, p.html),
       };
     });
     // Its step gets its error, each time it asks.
@@ -184,6 +194,32 @@ describe("#1872 — one parse for three readers", () => {
     expect(() => parse.links()).toThrow("the links' reader broke");
     // The other readers read the whole page, as they do alone.
     expect(forest(parse.markup())).toEqual(forest(parseMarkup(html)));
-    expect(parse.pageFacts()).toEqual(extractPageFacts(page, new Set(), "no-sitemap"));
+    expect(parse.jsonLd()).toEqual(extractJsonLd(page));
+    expect(parse.weight()).toEqual(measurePage(page.pageId, page.path, html));
+  });
+
+  it("measures the weight of a page with a self-closed element that has content with a parse of its own", () => {
+    const html = PAGES["self-closing tags the weight's parse closes"] as string;
+    const page = pageOf("self-closed", html);
+    const shared = new PageParse(page);
+    // The page weight's own parse closes the empty module root at once, so
+    // what follows is the layout's; a parse that does not would count it
+    // to the module.
+    const weight = shared.weight();
+    expect(weight).toEqual(measurePage(page.pageId, page.path, html));
+    const unrecognised = weightReader(page.pageId, page.path, html);
+    const parser = new Parser(unrecognised, PAGE_PARSE_OPTIONS);
+    parser.write(html);
+    parser.end();
+    expect(unrecognised.result()).not.toEqual(weight);
+    expect(weight).not.toBe(shared.weight());
+  });
+
+  it("takes the weight from the shared parse when every self-closed tag closes in both parses", () => {
+    const html = PAGES["self-closing tags only where both parses close them"] as string;
+    const page = pageOf("both", html);
+    const shared = new PageParse(page);
+    expect(shared.weight()).toBe(shared.weight());
+    expect(shared.weight()).toEqual(measurePage(page.pageId, page.path, html));
   });
 });

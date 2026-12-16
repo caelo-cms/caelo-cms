@@ -151,6 +151,78 @@ function isSocialKey(key: string): boolean {
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
+/** The JSON-LD part of {@link PageFactCollectors}: the blocks of one page. */
+export interface JsonLdCollector {
+  /**
+   * An open tag. True when it opened a JSON-LD block or was one past the
+   * cap: nothing else about it is collected.
+   */
+  open(
+    name: string,
+    attrs: Readonly<Record<string, string>>,
+    scope: CollectorScope,
+    depth: number,
+  ): boolean;
+  /** A text run. True when it belongs to an open JSON-LD block. */
+  text(raw: string): boolean;
+  /** A close tag; `depth` as at its open tag. */
+  close(name: string, depth: number): void;
+  result(): PluginAuditJsonLd[];
+}
+
+/**
+ * The JSON-LD blocks of one page, within the caps (`jsonLdBlocks`,
+ * `jsonLdChars`). {@link createPageFactCollectors} collects them with it,
+ * and so does a pass that needs nothing but the blocks (the quality
+ * audit's structured-data check, `jsonLdSink`), so both read the same
+ * blocks the same way.
+ */
+export function createJsonLdCollector(
+  cutFact: (fact: PluginAuditFactName) => void,
+): JsonLdCollector {
+  const jsonLd: PluginAuditJsonLd[] = [];
+  let script: { place: PluginAuditPlace; raw: string; chars: number; depth: number } | null = null;
+  let jsonLdChars = 0;
+
+  const closeScript = () => {
+    if (!script) return;
+    const { place, raw, chars } = script;
+    script = null;
+    if (jsonLdChars + chars > AUDIT_FACT_LIMITS.jsonLdChars) {
+      cutFact("jsonLd");
+      jsonLd.push({ kind: "omitted", chars, ...place });
+      return;
+    }
+    jsonLdChars += chars;
+    try {
+      jsonLd.push({ kind: "parsed", data: JSON.parse(raw) as unknown, ...place });
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e);
+      jsonLd.push({ kind: "invalid", error: cut(error), ...place });
+    }
+  };
+
+  return {
+    open(name, attrs, scope, depth) {
+      if (scope.inert || name !== "script" || !isJsonLd(attrs.type)) return false;
+      if (jsonLd.length >= AUDIT_FACT_LIMITS.jsonLdBlocks) cutFact("jsonLd");
+      else script = { place: placeOf(scope), raw: "", chars: 0, depth };
+      return true;
+    },
+    text(raw) {
+      if (!script) return false;
+      script.chars += raw.length;
+      // Past the page's budget the block is omitted: count it, keep nothing.
+      if (jsonLdChars + script.chars <= AUDIT_FACT_LIMITS.jsonLdChars) script.raw += raw;
+      return true;
+    },
+    close(name, depth) {
+      if (name === "script" && script?.depth === depth) closeScript();
+    },
+    result: () => jsonLd,
+  };
+}
+
 /**
  * Collectors for one page.
  *
@@ -167,11 +239,9 @@ export function createPageFactCollectors(
   const headingAt: number[] = [];
   const images: PluginAuditImage[] = [];
   const imageAt: number[] = [];
-  const jsonLd: PluginAuditJsonLd[] = [];
+  const jsonLd = createJsonLdCollector(cutFact);
   const socialMeta: PluginAuditSocialMeta[] = [];
   const openHeadings: { entry: Mutable<PluginAuditHeading>; raw: string; depth: number }[] = [];
-  let script: { place: PluginAuditPlace; raw: string; chars: number; depth: number } | null = null;
-  let jsonLdChars = 0;
 
   const toHeadings = (raw: string) => {
     for (const h of openHeadings) {
@@ -239,49 +309,22 @@ export function createPageFactCollectors(
     }
   };
 
-  const closeScript = () => {
-    if (!script) return;
-    const { place, raw, chars } = script;
-    script = null;
-    if (jsonLdChars + chars > AUDIT_FACT_LIMITS.jsonLdChars) {
-      cutFact("jsonLd");
-      jsonLd.push({ kind: "omitted", chars, ...place });
-      return;
-    }
-    jsonLdChars += chars;
-    try {
-      jsonLd.push({ kind: "parsed", data: JSON.parse(raw) as unknown, ...place });
-    } catch (e) {
-      const error = e instanceof Error ? e.message : String(e);
-      jsonLd.push({ kind: "invalid", error: cut(error), ...place });
-    }
-  };
-
   return {
     open(name, attrs, scope, depth) {
       if (scope.inert) return;
       if (name === "meta") addSocialMeta(attrs);
-      if (name === "script" && isJsonLd(attrs.type)) {
-        if (jsonLd.length >= AUDIT_FACT_LIMITS.jsonLdBlocks) cutFact("jsonLd");
-        else script = { place: placeOf(scope), raw: "", chars: 0, depth };
-        return;
-      }
+      if (jsonLd.open(name, attrs, scope, depth)) return;
       if (scope.invisible) return;
       const level = headingLevel(name);
       if (level !== null) openHeading(level, scope, depth);
       if (name === "img") addImage(attrs, scope);
     },
     text(raw, scope) {
-      if (script) {
-        script.chars += raw.length;
-        // Past the page's budget the block is omitted: count it, keep nothing.
-        if (jsonLdChars + script.chars <= AUDIT_FACT_LIMITS.jsonLdChars) script.raw += raw;
-        return;
-      }
+      if (jsonLd.text(raw)) return;
       if (!scope.invisible) toHeadings(raw);
     },
     close(name, depth) {
-      if (name === "script" && script?.depth === depth) closeScript();
+      jsonLd.close(name, depth);
       const last = openHeadings[openHeadings.length - 1];
       if (last && last.depth === depth && headingLevel(name) !== null) {
         openHeadings.pop();
@@ -289,7 +332,7 @@ export function createPageFactCollectors(
       }
     },
     result() {
-      return { headings, images, jsonLd, socialMeta };
+      return { headings, images, jsonLd: jsonLd.result(), socialMeta };
     },
     offsets() {
       return { headings: headingAt, images: imageAt };
