@@ -164,9 +164,19 @@ jobs:
         # packages/provisioning/Dockerfile.ops.
         if: matrix.service == 'ops'
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: mirror.gcr.io/tonistiigi/binfmt:latest
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        # BuildKit and the Dockerfiles' Docker Hub bases come through Google's
+        # mirror: Docker Hub refuses the runners' anonymous pulls
+        # (scripts/docker-hub-mirror.test.ts).
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Build ops image for the boot smoke (amd64, no push)
         # The multi-arch build below pushes but cannot `load` into the
@@ -283,7 +293,7 @@ jobs:
           IMAGE: caelo-${{ matrix.service }}:smoke
           PKG_TYPES: ${{ matrix.trivy_pkg_types }}
           # The same pinned scanner as the minimal images' gate below.
-          TRIVY: aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
+          TRIVY: mirror.gcr.io/aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/trivy-cache"
@@ -304,7 +314,7 @@ jobs:
         continue-on-error: true
         env:
           IMAGE: caelo-${{ matrix.service }}:smoke
-          TRIVY: aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
+          TRIVY: mirror.gcr.io/aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
         run: |
           set -euo pipefail
           trivy() {
@@ -369,7 +379,7 @@ jobs:
           # the aquasecurity/trivy release workflow when it was pinned). The
           # image, not trivy-action: no third-party action script runs with
           # the job's token.
-          TRIVY: aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
+          TRIVY: mirror.gcr.io/aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/trivy-cache" "${RUNNER_TEMP}/sbom"
@@ -428,7 +438,7 @@ jobs:
           docker network create gw-smoke
           docker run -d --name gw-smoke-pg --network gw-smoke --network-alias postgres -p 5432:5432 \
             -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_DB \
-            postgres:17-alpine
+            mirror.gcr.io/library/postgres:17-alpine
           for i in $(seq 1 90); do
             docker exec gw-smoke-pg pg_isready -h 127.0.0.1 -U "${POSTGRES_USER}" && break
             sleep 1
