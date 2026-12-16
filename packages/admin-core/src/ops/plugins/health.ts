@@ -30,9 +30,11 @@
  */
 
 import { hostInstanceId, LIVE_WINDOW_MS } from "@caelo-cms/plugin-host";
-import { type TransactionRunner, textArray } from "@caelo-cms/query-api";
+import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
+import { expectedPassEnd } from "@caelo-cms/shared";
 import { type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
+import { draftPaceSinceSql } from "../content_feed_draft.js";
 
 /**
  * - `running`: every live server that reported it has it loaded.
@@ -143,6 +145,26 @@ const collectTable = z.object({
 });
 export type PluginCollectTableHealth = z.infer<typeof collectTable>;
 
+/**
+ * #1990 — one external source of a plugin that has run or was paused
+ * (`plugin_source_state`): whether a person paused it, how its last run
+ * ended, the error while no later run succeeded, and a result that waits
+ * for a person's decision.
+ */
+const externalSource = z.object({
+  name: z.string(),
+  paused: z.boolean(),
+  lastRunAt: z.string().nullable(),
+  lastSuccessAt: z.string().nullable(),
+  /** Text another website caused: shown as text, data to the AI. */
+  lastError: z.string().nullable(),
+  lastErrorAt: z.string().nullable(),
+  failures: z.number().int(),
+  /** Since when a result waits for a person; null when none does. */
+  heldSince: z.string().nullable(),
+});
+export type PluginExternalSourceHealth = z.infer<typeof externalSource>;
+
 export const pluginHealth = z.object({
   state: pluginHealthState,
   servers: z.object({ loaded: z.number().int(), failing: z.number().int() }),
@@ -165,13 +187,29 @@ export const pluginHealth = z.object({
    * is delivered until it is done. `resumable`: chunks have run and the
    * next resumes from a stored cursor; `since`: the last chunk or the start.
    */
-  consumerRebuild: z.object({ resumable: z.boolean(), since: z.string() }).nullable(),
+  consumerRebuild: z
+    .object({
+      resumable: z.boolean(),
+      since: z.string(),
+      /**
+       * #1998 — its draft feed's full pass: items done of about `total`
+       * (an upper bound), why it runs, and when it is expected to end at
+       * the pace it kept so far (null before its first chunk).
+       */
+      done: z.number().int(),
+      total: z.number().int(),
+      reason: z.enum(["new", "version", "settings", "request"]).nullable(),
+      expectedEndAt: z.string().nullable(),
+    })
+    .nullable(),
   /** #1728 — workers a live server keeps off the schedule, for as long as they are off. */
   unscheduledWorkers: z.array(unscheduledWorker),
   /** The core operations it called and their time (#1390). */
   callCost: callCostSummary,
   /** Epic #1893 — its collect and both tables, per environment. */
   collectTables: z.array(collectTable),
+  /** #1990 — its external sources that have run or were paused. */
+  externalSources: z.array(externalSource),
 });
 export type PluginHealth = z.infer<typeof pluginHealth>;
 
@@ -382,20 +420,80 @@ export async function readPluginHealth(
     since: string | Date | null;
   }[];
 
-  // #1729 — consumers with a rebuild pending: one row per plugin at most
-  // (plugins.slug unique, change_consumers_plugin_idx).
-  const rebuilding = (await tx.execute(sql`
-    SELECT p.slug AS plugin_slug, (c.rebuild_cursor IS NOT NULL) AS resumable,
-           c.updated_at AS since
+  // #1729 — consumers with a rebuild pending (change_consumers_plugin_idx).
+  // A plugin has its draft feed's consumer (`feed:<id>`) and may have a
+  // publish-now table's (`publish-now:<id>`); the draft feed's is the one
+  // shown when both rebuild, since only its pass has a progress to show.
+  const rebuildingRows = (await tx.execute(sql`
+    SELECT p.slug AS plugin_slug, p.id::text AS plugin_id, c.name AS consumer,
+           (c.rebuild_cursor IS NOT NULL) AS resumable, c.updated_at AS since
     FROM plugins p
     JOIN change_consumers c ON c.plugin_id = p.id
     WHERE p.slug = ANY(${slugArray}) AND c.rebuild_pending
-  `)) as unknown as { plugin_slug: string; resumable: boolean; since: string | Date }[];
+  `)) as unknown as {
+    plugin_slug: string;
+    plugin_id: string;
+    consumer: string;
+    resumable: boolean;
+    since: string | Date;
+  }[];
+  const isDraftFeed = (r: { consumer: string; plugin_id: string }) =>
+    r.consumer === `feed:${r.plugin_id}`;
+  const bySlug = new Map<string, (typeof rebuildingRows)[number]>();
+  for (const r of rebuildingRows) {
+    const had = bySlug.get(r.plugin_slug);
+    if (!had || (!isDraftFeed(had) && isDraftFeed(r))) bySlug.set(r.plugin_slug, r);
+  }
+  const rebuilding = [...bySlug.values()];
+  const draftPassing = rebuilding.filter(isDraftFeed);
+  // #1998 — the draft feed's pass of those plugins, by its key: only read
+  // while one rebuilds, so a plugin list at rest pays no statement for it.
+  const passes =
+    draftPassing.length === 0
+      ? []
+      : ((await tx.execute(sql`
+    SELECT st.plugin_id::text AS plugin_id, st.pass_done AS done, st.pass_total AS total,
+           st.pass_reason AS reason, ${draftPaceSinceSql}
+    FROM plugin_draft_feed_states st
+    WHERE st.plugin_id = ANY(${uuidArray(draftPassing.map((r) => r.plugin_id))})
+      AND st.pass_digest IS NOT NULL
+  `)) as unknown as {
+          plugin_id: string;
+          done: number;
+          total: number;
+          reason: "new" | "version" | "settings" | "request" | null;
+          paceSinceMs: number | null;
+          paceSinceDone: number;
+          nowMs: number;
+        }[]);
+  const passOf = new Map(passes.map((p) => [p.plugin_id, p] as const));
   const rebuildBySlug = new Map(
-    rebuilding.map((r) => [
-      r.plugin_slug,
-      { resumable: r.resumable, since: new Date(r.since).toISOString() },
-    ]),
+    rebuilding.map((r) => {
+      const pass = isDraftFeed(r) ? passOf.get(r.plugin_id) : undefined;
+      return [
+        r.plugin_slug,
+        {
+          resumable: r.resumable,
+          since: new Date(r.since).toISOString(),
+          done: Number(pass?.done ?? 0),
+          total: Number(pass?.total ?? 0),
+          reason: pass?.reason ?? null,
+          expectedEndAt: pass
+            ? expectedPassEnd(
+                {
+                  done: Number(pass.done),
+                  total: Number(pass.total),
+                  since: {
+                    at: pass.paceSinceMs === null ? null : new Date(Number(pass.paceSinceMs)),
+                    done: Number(pass.paceSinceDone),
+                  },
+                },
+                Number(pass.nowMs),
+              )
+            : null,
+        },
+      ];
+    }),
   );
   // Epic #1893 — one row per collect or both table and environment
   // (plugin_collect_state's primary key leads with plugin_id).
@@ -434,6 +532,54 @@ export async function readPluginHealth(
         cappedAt: c.capped_at,
         lastError: c.last_error,
         lastErrorAt: c.last_error_at,
+      },
+    ]);
+  }
+  // #1990 — one row per external source that has run or was paused
+  // (plugin_source_state's primary key leads with plugin_id). A source an
+  // earlier version declared keeps its row; only the sources of the
+  // current manifest are the plugin's health.
+  const utc = (column: string) =>
+    sql.raw(`to_char(s.${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`);
+  const sources = (await tx.execute(sql`
+    SELECT p.slug AS plugin_slug, s.source_name, s.paused, s.failures, s.last_error,
+           ${utc("last_run_at")} AS last_run_at, ${utc("last_success_at")} AS last_success_at,
+           ${utc("last_error_at")} AS last_error_at,
+           CASE WHEN s.held_state = 'pending' THEN ${utc("held_at")} END AS held_since
+    FROM plugins p
+    JOIN plugin_source_state s ON s.plugin_id = p.id
+    WHERE p.slug = ANY(${slugArray})
+      AND EXISTS (
+        SELECT 1
+          FROM jsonb_array_elements(
+                 CASE WHEN jsonb_typeof(p.manifest_json->'externalSources') = 'array'
+                      THEN p.manifest_json->'externalSources' ELSE '[]'::jsonb END) AS e
+         WHERE e->>'name' = s.source_name)
+    ORDER BY p.slug, s.source_name
+  `)) as unknown as {
+    plugin_slug: string;
+    source_name: string;
+    paused: boolean;
+    failures: number;
+    last_error: string | null;
+    last_run_at: string | null;
+    last_success_at: string | null;
+    last_error_at: string | null;
+    held_since: string | null;
+  }[];
+  const sourcesBySlug = new Map<string, PluginExternalSourceHealth[]>();
+  for (const s of sources) {
+    sourcesBySlug.set(s.plugin_slug, [
+      ...(sourcesBySlug.get(s.plugin_slug) ?? []),
+      {
+        name: s.source_name,
+        paused: s.paused,
+        lastRunAt: s.last_run_at,
+        lastSuccessAt: s.last_success_at,
+        lastError: s.last_error,
+        lastErrorAt: s.last_error_at,
+        failures: s.failures,
+        heldSince: s.held_since,
       },
     ]);
   }
@@ -484,6 +630,7 @@ export async function readPluginHealth(
       unscheduledWorkers: unscheduledBySlug.get(p.slug) ?? [],
       callCost: costSummary(costs.filter((c) => c.plugin_slug === p.slug)),
       collectTables: collectBySlug.get(p.slug) ?? [],
+      externalSources: sourcesBySlug.get(p.slug) ?? [],
     });
   }
   return out;
@@ -528,6 +675,31 @@ export function describeDiscoveryFailure(f: PluginDiscoveryFailure): string {
     "Nothing of it is loaded. Fix: rebuild the plugin (dist/index.js) and sign its manifest again, then redeploy or restart; " +
     "it then appears in /settings/plugins awaiting activation."
   );
+}
+
+/**
+ * #1990 — the lines a person or the AI needs about a plugin's external
+ * sources: a failing one, a held result, a paused one. A source that runs
+ * has none. The error is text another website caused; callers that hand it
+ * to the AI mark it as site data.
+ */
+export function externalSourceProblems(
+  sources: readonly PluginExternalSourceHealth[],
+  quote: (outside: string) => string = (text) => text,
+): string[] {
+  const out: string[] = [];
+  for (const s of sources) {
+    if (s.lastError)
+      out.push(
+        `source ${s.name}: failing since ${s.lastErrorAt ?? "an unknown time"} (${s.failures} run(s), last success ${s.lastSuccessAt ?? "never"}): ${quote(s.lastError.slice(0, 500))}; its rows stay as they were and the next scheduled run tries again`,
+      );
+    if (s.heldSince)
+      out.push(
+        `source ${s.name}: a result is held since ${s.heldSince} because it would empty the table or remove more than half of it; list_plugin_sources shows its counts; the operator decides (propose_apply_plugin_source_result, or Settings → Plugins)`,
+      );
+    if (s.paused) out.push(`source ${s.name}: paused; it fetches nothing until someone resumes it`);
+  }
+  return out;
 }
 
 /**

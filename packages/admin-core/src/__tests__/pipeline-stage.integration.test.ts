@@ -230,10 +230,14 @@ async function supersededRows(): Promise<number> {
 describe("#1872 — Stages on the pipeline equal a build of every page", () => {
   it("the first Stage builds every page and writes the record", async () => {
     const staged = await mutateAndCompare(async () => {});
-    expect(staged.plan).toEqual({
+    expect(staged.plan).toMatchObject({
       kind: "full",
       cause: "there is no record of an earlier build to keep pages from",
     });
+    // The plan says how large the objects are that hold a line per page.
+    const stored = (staged.plan as { storedKb?: { entries: number; faces: number } }).storedKb;
+    expect(stored?.entries).toBeGreaterThan(0);
+    expect(stored?.faces).toBeGreaterThan(0);
     const record = (await recordOf()) as { built: boolean; keys: string[] }[];
     expect(record.filter((r) => r.built).length).toBe(PAGES);
     // A page's own key is not stored; what it read of the site is.
@@ -690,7 +694,7 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
   it("the rebuild operation empties the record: the next Stage builds every page", async () => {
     await site.run("stage_pipeline.rebuild", { targetId: site.stagingTargetId });
     const staged = await site.stage();
-    expect(staged.plan).toEqual({
+    expect(staged.plan).toMatchObject({
       kind: "full",
       cause: "there is no record of an earlier build to keep pages from",
     });

@@ -88,7 +88,8 @@ interface FieldNames {
  */
 const SYSTEM_ENTRY_KEYS = new Set(["id", "node", "index", "depth", "first", "last"]);
 
-interface ListingTemplate {
+/** One module's template as the listing walk matches rendered markup against it. */
+export interface ListingTemplate {
   readonly root: MarkupNode;
   readonly rootScope: Scope;
   readonly fields: FieldNames;
@@ -97,24 +98,46 @@ interface ListingTemplate {
 // `<listId>/<itemId>` — a shared list's entry stamp.
 const SHARED_ENTRY_RE = /^[0-9a-f-]{36}\/[0-9a-f-]{36}$/i;
 
+/** What the listing walk reads of a module: its template and its declared field names. */
+export type ListingModule = Pick<
+  StructureModule,
+  "id" | "html" | "fieldNames" | "listFields" | "moduleListFields" | "entryKeys"
+>;
+
+/**
+ * The listing templates a page's walk asks for, each by its module's id:
+ * every module's, parsed once for an audit ({@link listingTemplates}), or
+ * one parsed when a page first renders it (the Stage pipeline's shard).
+ */
+export type ListingTemplates = Pick<ReadonlyMap<string, ListingTemplate>, "get">;
+
+/**
+ * One module's template, sections kept as markers; undefined when the
+ * template has no root element.
+ */
+export function listingTemplateOf(m: ListingModule): ListingTemplate | undefined {
+  const fields = {
+    all: new Set(m.fieldNames),
+    list: new Set(m.listFields),
+    moduleList: new Set(m.moduleListFields),
+    entry: new Map(Object.entries(m.entryKeys).map(([f, keys]) => [f, new Set(keys)])),
+  };
+  const forest = parseMarkup(stripMustache(m.html, { markSections: true }));
+  // The root is the first element, never a placeholder marker.
+  const first = flatten(forest, MODULE_SCOPE, fields, false).find(
+    (c) => c.node.tag !== PARTIAL_MARKER_TAG,
+  );
+  return first ? { root: first.node, rootScope: first.scope, fields } : undefined;
+}
+
 /** Parse every module template once, sections kept as markers. */
 export function listingTemplates(
-  modules: readonly StructureModule[],
+  modules: readonly ListingModule[],
 ): ReadonlyMap<string, ListingTemplate> {
   const out = new Map<string, ListingTemplate>();
   for (const m of modules) {
-    const fields = {
-      all: new Set(m.fieldNames),
-      list: new Set(m.listFields),
-      moduleList: new Set(m.moduleListFields),
-      entry: new Map(Object.entries(m.entryKeys).map(([f, keys]) => [f, new Set(keys)])),
-    };
-    const forest = parseMarkup(stripMustache(m.html, { markSections: true }));
-    // The root is the first element, never a placeholder marker.
-    const first = flatten(forest, MODULE_SCOPE, fields, false).find(
-      (c) => c.node.tag !== PARTIAL_MARKER_TAG,
-    );
-    if (first) out.set(m.id, { root: first.node, rootScope: first.scope, fields });
+    const template = listingTemplateOf(m);
+    if (template) out.set(m.id, template);
   }
   return out;
 }
@@ -126,7 +149,7 @@ export function listingTemplates(
 export function listingLinkGroups(
   page: StagedPage,
   roots: readonly MarkupNode[],
-  templates: ReadonlyMap<string, ListingTemplate>,
+  templates: ListingTemplates,
 ): ListingLinkGroup[] {
   let base: URL;
   try {
@@ -197,11 +220,7 @@ function absoluteTarget(href: string, base: URL): string | null {
 }
 
 /** Adds the hand-kept hrefs of one module root (nested modules included). */
-function collectModule(
-  root: MarkupNode,
-  templates: ReadonlyMap<string, ListingTemplate>,
-  out: Set<string>,
-): void {
+function collectModule(root: MarkupNode, templates: ListingTemplates, out: Set<string>): void {
   const tpl = root.moduleId === null ? undefined : templates.get(root.moduleId);
   // A root of another element than its template's cannot be attributed:
   // nothing in it counts. Only the tag is compared — a root class the

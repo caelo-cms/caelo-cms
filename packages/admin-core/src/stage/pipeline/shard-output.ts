@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * Epic #1872 (the Stage pipeline) — reading what a shard wrote, which is
+ * untrusted (`docs/dev/stage-pipeline.md`, section 8).
+ *
+ * A shard runs where the admin cannot see, and on a cloud install anyone
+ * who holds the render job's token can create objects in the run's
+ * `out/` prefix. So the coordinator reads no such object on trust:
+ *
+ * - **Its size first.** The object's size is asked of the store before a
+ *   byte is read, held to a hard limit per kind and, where the chunk's
+ *   result names it, to the size the result names. Then exactly that many
+ *   bytes are read (`getRange`), so an object that grows or lies about its
+ *   size cannot make the admin download more. A 3 GB "pack" would take the
+ *   2 GiB admin down otherwise.
+ * - **Its age.** An object created before the run's shards were started
+ *   was not written by them: someone put it there to be taken for theirs.
+ *   It is refused. (A shard's create-only write over such an object fails,
+ *   so one created after the start fails the run from the other side.)
+ *
+ * What the bytes say is checked by the caller: the schemas, the digests
+ * the result names, the paths the plan allows (`pack-check.ts` in the
+ * generator).
+ */
+
+import { PipelineRunError } from "./errors.js";
+import type { PipelineStore } from "./store.js";
+
+const MiB = 1024 * 1024;
+
+/**
+ * The most a shard's object of each kind may hold. A chunk is at most 200
+ * pages; a page of the measurement's fixture is about 66 KB, its entries
+ * about 1.6 KB. The limits leave an order of magnitude above that and stay
+ * far below what the admin (2 GiB) can hold beside a Stage.
+ */
+export const SHARD_OBJECT_LIMITS = {
+  /** A chunk's result: its phases and the sizes and digests of its objects. */
+  result: 1 * MiB,
+  /** A chunk's pack index: every page's entries, reads, findings and files. */
+  packIndex: 64 * MiB,
+  /** A chunk's files back to back. */
+  pack: 256 * MiB,
+  /** What one consumer attached to a chunk. */
+  attachment: 64 * MiB,
+  /** A shard's summary: its timings and the verdict keys it found clean. */
+  summary: 64 * MiB,
+} as const;
+
+/** The kinds of {@link SHARD_OBJECT_LIMITS}. */
+export type ShardObjectKind = keyof typeof SHARD_OBJECT_LIMITS;
+
+/**
+ * File timestamps come from a coarse clock (a kernel tick behind the time
+ * a process reads): an object written right after the start may carry a
+ * time a few milliseconds before it. A second covers that and gives an
+ * object put there before the run started nothing.
+ */
+export const CREATED_SLACK_MS = 1000;
+
+/** Where a shard's objects are read from, and since when its run's shards run. */
+export interface ShardOutputSource {
+  readonly store: PipelineStore;
+  /** When the launcher started the run's shards ({@link ShardRun.startedAt}). */
+  readonly startedAt: Date;
+}
+
+/**
+ * Whether a shard's object is there, without reading it: what the
+ * coordinator polls for a chunk's result.
+ */
+export async function shardObjectThere(store: PipelineStore, key: string): Promise<boolean> {
+  return (await store.stat(key)) !== null;
+}
+
+/**
+ * Read one object a shard wrote: its size held to the limit of its kind
+ * (and to `bytes`, when the chunk's result names it), its creation not
+ * before the shards started, then exactly that many bytes.
+ *
+ * @param what - the object in words, for the message (`the pack of chunk 3`).
+ * @returns the bytes, or null when the object is not there.
+ * @throws PipelineRunError when the object breaks a rule: the run fails,
+ *   naming the object.
+ */
+export async function readShardObject(
+  from: ShardOutputSource,
+  key: string,
+  kind: ShardObjectKind,
+  what: string,
+  bytes?: number,
+): Promise<Uint8Array | null> {
+  const stat = await from.store.stat(key);
+  if (stat === null) return null;
+  const limit = SHARD_OBJECT_LIMITS[kind];
+  if (stat.bytes > limit) {
+    throw new PipelineRunError(
+      `${what} is ${stat.bytes} bytes, more than the ${limit} a shard's ${kind} may hold: the run's output is refused unread. ${NEXT_STEP}`,
+    );
+  }
+  if (bytes !== undefined && stat.bytes !== bytes) {
+    throw new PipelineRunError(
+      `${what} is ${stat.bytes} bytes, and the chunk's result names ${bytes}: the run's output is refused unread. ${NEXT_STEP}`,
+    );
+  }
+  if (stat.createdAt.getTime() < from.startedAt.getTime() - CREATED_SLACK_MS) {
+    throw new PipelineRunError(
+      `${what} was created at ${stat.createdAt.toISOString()}, before this run's shards started (${from.startedAt.toISOString()}): no shard of this run wrote it, and it is refused. ${NEXT_STEP}`,
+    );
+  }
+  return stat.bytes === 0 ? new Uint8Array(0) : from.store.getRange(key, 0, stat.bytes);
+}
+
+/** What the operator does when a shard's output is refused. */
+const NEXT_STEP =
+  "Nothing of this Stage was kept; Stage again. If it happens again, report it with bug_report: a shard's output that breaks the rules is a fault, or someone else writing into the Stage's store.";

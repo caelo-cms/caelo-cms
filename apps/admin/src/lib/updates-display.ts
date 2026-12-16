@@ -264,6 +264,13 @@ export interface UpdatePageState {
   readonly action: PrimaryAction;
   /** Shown next to the primary action; absent in every state that has none. */
   readonly secondary?: SecondaryAction;
+  /**
+   * #2021 — the last check for new releases failed while a release is
+   * known: the state above stands on what the check before it found, and
+   * this line says so. null when the last check got an answer, and in the
+   * state that is itself about the failed check.
+   */
+  readonly checkNote: string | null;
 }
 
 /** Everything {@link updatePageState} looks at. */
@@ -277,6 +284,10 @@ export interface UpdatePageInput {
     readonly latestVersion: string | null;
     readonly upgradeAvailable: boolean;
     readonly checkedAt: string | null;
+    /** When the newest release above was read (the last check that got an answer); null (or absent) = not recorded. */
+    readonly listedAt?: string | null;
+    /** The last check failed (#2021); null (or absent) when it got an answer. */
+    readonly checkFailure?: { readonly at: string; readonly message: string } | null;
     /** The newest release raises the infrastructure contract (#817); null = not known. */
     readonly infraChange: boolean | null;
     /**
@@ -364,6 +375,10 @@ function scheduledInstall(
   const { scheduler: s, policy } = input;
   const v = s.lastVersion;
   if (s.lastAction !== "wait" || v === null || s.lastWaitUntil === null) return null;
+  // #2021 — the wait was decided before the last check failed. The scheduler
+  // installs nothing from a list a failed check left behind, so the page
+  // does not promise a time; it offers the release to install by hand.
+  if (input.status.checkFailure) return null;
   // The newest release, or (#1910) an older one between the installed and
   // the newest whose wait ends first: the scheduler installs the newest
   // release whose soak period is over.
@@ -408,6 +423,25 @@ function installAction(input: UpdatePageInput, version: string, label: string): 
  * ones live in the history.
  */
 export function updatePageState(input: UpdatePageInput): UpdatePageState {
+  const state = stateOf(input);
+  const failure = input.status.checkFailure ?? null;
+  // The state about the failed check carries the reason itself.
+  if (failure === null || input.status.latestVersion === null || state.kind === "unknown") {
+    return { ...state, checkNote: null };
+  }
+  const listed = input.status.listedAt ?? null;
+  return {
+    ...state,
+    checkNote:
+      `Caelo's last check for new releases failed ${checkedAgo(failure.at, input.now)}: ${failure.message} ` +
+      (listed === null
+        ? "This is what an earlier check found; a newer release may be out."
+        : `This is what the check ${checkedAgo(listed, input.now)} found; a newer release may be out.`),
+  };
+}
+
+/** The state without its note about a failed check ({@link updatePageState}). */
+function stateOf(input: UpdatePageInput): Omit<UpdatePageState, "checkNote"> {
   const { status, request } = input;
   const installed = status.installedVersion;
   const latest = status.upgradeAvailable ? status.latestVersion : null;
@@ -635,11 +669,12 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
     };
   }
 
-  // 8. Nothing newer, and the check really reached GitHub — recently.
+  // 8. Nothing newer, and the last check really got an answer — recently.
+  const failure = status.checkFailure ?? null;
   const stale =
     status.checkedAt !== null &&
     input.now.getTime() - Date.parse(status.checkedAt) > RELEASE_CHECK_STALE_MS;
-  if (status.checkedAt !== null && status.latestVersion !== null && !stale) {
+  if (status.checkedAt !== null && status.latestVersion !== null && !stale && failure === null) {
     return {
       kind: "up_to_date",
       badge: { label: "Up to date", tone: "success" },
@@ -670,12 +705,19 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
       action: { kind: "check_now" },
     };
   }
+  // The last check failed. With a release known from an earlier check
+  // (#2021), "nothing newer" holds only as of that check.
+  const since =
+    status.latestVersion === null
+      ? "whether there is a new release"
+      : status.listedAt
+        ? `whether a release came out since its check ${checkedAgo(status.listedAt, input.now)}`
+        : "whether a release came out since its last answered check";
   return {
     kind: "unknown",
     badge: { label: "Last check failed", tone: "destructive" },
-    sentence:
-      "Caelo couldn't reach GitHub, so it doesn't know whether there is a new release. It tries again within the hour.",
-    detail: null,
+    sentence: `Caelo couldn't check for new releases, so it doesn't know ${since}. It tries again within the hour.`,
+    detail: failure?.message ?? null,
     action: { kind: "check_now" },
   };
 }

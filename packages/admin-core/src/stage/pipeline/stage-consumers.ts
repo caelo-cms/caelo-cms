@@ -15,6 +15,9 @@
  * `consumer-hosts-install.ts`, which only the admin loads.
  */
 
+import { registerConsumer } from "@caelo-cms/static-generator/shard";
+import { factsConsumer } from "../../quality/stage-facts/consumer.js";
+
 let installed = false;
 
 /** Register the install's consumers, once per process. */
@@ -22,4 +25,5 @@ export function installStageConsumers(): void {
   if (installed) return;
   installed = true;
   // A consumer is added here with one line: registerConsumer(theConsumer).
+  registerConsumer(factsConsumer);
 }

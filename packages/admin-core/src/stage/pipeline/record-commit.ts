@@ -35,6 +35,10 @@ import {
 import { recordPipelineChanges } from "./staged-changes.js";
 import { type PipelineStore, pipelineKeys } from "./store.js";
 
+const storedKbSchema = z
+  .object({ entries: z.number().int().nonnegative(), faces: z.number().int().nonnegative() })
+  .strict();
+
 /** A {@link PipelineRecordSummary} as `deploy.finish_trigger` takes it. */
 export const pipelineRecordSummarySchema: z.ZodType<PipelineRecordSummary> = z
   .object({
@@ -46,6 +50,7 @@ export const pipelineRecordSummarySchema: z.ZodType<PipelineRecordSummary> = z
           kind: z.literal("full"),
           cause: z.string(),
           reused: z.number().int().positive().optional(),
+          storedKb: storedKbSchema.optional(),
         })
         .strict(),
       z
@@ -57,6 +62,7 @@ export const pipelineRecordSummarySchema: z.ZodType<PipelineRecordSummary> = z
           removed: z.number().int().nonnegative(),
           reasons: z.record(z.string(), z.number()),
           reused: z.number().int().positive().optional(),
+          storedKb: storedKbSchema.optional(),
         })
         .strict(),
     ]),

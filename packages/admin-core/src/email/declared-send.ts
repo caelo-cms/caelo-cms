@@ -58,8 +58,12 @@ const SYSTEM_CTX: ExecutionContext = {
 /** How long one call's sends may take. */
 export const ADMIN_MAIL_SEND_BOUND_MS = 15_000;
 
-/** Invocation origins whose work waits on a branch or is staged: no mail. */
-const NO_MAIL_ORIGINS = new Set(["render", "feed", "batch", "chat"]);
+/**
+ * Invocation origins whose work waits on a branch or is staged: no mail.
+ * Nor from a call that reads a document from outside (`source`, #1990): what
+ * another website publishes must not make this one send mail.
+ */
+const NO_MAIL_ORIGINS = new Set(["render", "feed", "batch", "chat", "source"]);
 
 type LiveDesign = ReturnType<typeof liveMailDesignOp.output.parse>;
 type ReserveResult = ReturnType<typeof reserveDeclaredMailOp.output.parse>;

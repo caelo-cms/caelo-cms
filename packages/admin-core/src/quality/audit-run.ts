@@ -24,7 +24,6 @@
  */
 
 import { existsSync } from "node:fs";
-import { NOT_FOUND_PAGE_FILE } from "@caelo-cms/static-generator";
 import type { RenderFailure } from "../deploy/render-failures.js";
 import { trimTrailingSlashes, verifyStagedBuildServed } from "../deploy/verify-staged-serve.js";
 import { localBuildArchiveDir } from "../ops/deploy-common.js";
@@ -39,13 +38,18 @@ import type { BrowserOrigin } from "./lighthouse-protocol.js";
 import type { AuditedPage, AuditJobResult } from "./lighthouse-runner.js";
 import { createLoopbackTls } from "./loopback-tls.js";
 import { renderedTextFindings } from "./rendered-text.js";
+import type { FactsPack, StoredFactsSource } from "./stage-facts/stored.js";
 import type { StagedBuildSource } from "./staged-build-source.js";
 import {
   localBuildSource,
+  probeStagedSource,
   type StagedFileSource,
   serveStagedBuild,
   stagingSlotSource,
 } from "./staged-origin.js";
+import { stagedUrlOfPage } from "./staged-url.js";
+
+export { stagedPageUrl, stagedUrlOfPage } from "./staged-url.js";
 
 /** A run as `quality_audits.claim` hands it out. */
 export interface ClaimedAuditRun {
@@ -75,6 +79,13 @@ export interface ClaimedAuditRun {
   readonly renderFailures?: readonly RenderFailure[];
   /** How many render failures the run recorded in all. */
   readonly renderFailureCount?: number;
+  /**
+   * Epic #1872 — set when the Stage was built by the pipeline and its
+   * record still describes it: the chunks whose kept facts objects hold
+   * the pages' facts (stage-facts/). The audit then judges from them and
+   * reads no page.
+   */
+  readonly factsPacks?: readonly FactsPack[];
 }
 
 /** A page of a claimed audit run. */
@@ -93,6 +104,11 @@ export interface ClaimedCheckPage extends ClaimedAuditPage {
    * record does not describe that Stage: the page is then read.
    */
   readonly outputHash?: string | null;
+  /**
+   * Epic #1872 — with `factsPacks`: which of them holds the facts the
+   * Stage took of the page; null when the Stage's record holds no such page.
+   */
+  readonly pack?: number | null;
 }
 
 export type StagingOrigin =
@@ -116,6 +132,13 @@ export type StagingOrigin =
        * hash hold for what it serves. Absent for a staging host.
        */
       readonly servesBuildFiles?: true;
+      /**
+       * Whether the build serves a path, answered from the build's own
+       * file list without a request (staged-origin.ts
+       * `probeStagedSource`). Set for a loopback origin: the link check's
+       * probes then read no file. Absent: a probe is a HEAD request.
+       */
+      readonly probe?: (path: string) => Promise<{ found: boolean; status: number }>;
       /**
        * #875 — how a parallel audit task, which cannot open this admin's
        * loopback origin, reaches the same build. Absent when `baseUrl` is
@@ -240,6 +263,7 @@ export async function resolveStagingOrigin(
       ...(run.stagingOrigin ? { displayBaseUrl: run.stagingOrigin } : {}),
       close: origin.close,
       servesBuildFiles: true as const,
+      probe: (path) => probeStagedSource(source, path),
       ...(slotted
         ? {
             stagedBuild: {
@@ -270,34 +294,6 @@ export function toDisplayUrl(url: string, baseUrl: string, displayBaseUrl: strin
   return `${trimTrailingSlashes(displayBaseUrl)}${url.slice(base.length)}`;
 }
 
-/** URL of a page on the staged origin, matching the generator's output
- *  layout (directory style ends in `/`, so no redirect is audited). */
-export function stagedPageUrl(
-  baseUrl: string,
-  currentPath: string,
-  style: "directory" | "no-extension",
-): string {
-  const base = trimTrailingSlashes(baseUrl);
-  const path = currentPath.startsWith("/") ? currentPath : `/${currentPath}`;
-  if (path === "/") return `${base}/`;
-  const trimmed = trimTrailingSlashes(path);
-  return style === "directory" ? `${base}${trimmed}/` : `${base}${trimmed}`;
-}
-
-/**
- * #802 — where the staged build serves `page`: the designated 404 page is
- * written to `/404.html` and nowhere else (its own path answers 404 by
- * design), every other page at {@link stagedPageUrl}.
- */
-export function stagedUrlOfPage(
-  baseUrl: string,
-  page: Pick<ClaimedAuditPage, "currentPath" | "isNotFoundPage">,
-  style: "directory" | "no-extension",
-): string {
-  if (page.isNotFoundPage) return `${trimTrailingSlashes(baseUrl)}/${NOT_FOUND_PAGE_FILE}`;
-  return stagedPageUrl(baseUrl, page.currentPath, style);
-}
-
 /** What one audit needs besides the run: its checks and how it reaches staging. */
 export interface AuditRunDeps {
   /** The checks to run: core's and the active plugins' (audit-job.ts builds them). */
@@ -311,6 +307,12 @@ export interface AuditRunDeps {
    * job's reports). Absent: every page is read and nothing is kept.
    */
   readonly factsStore?: FactsStore;
+  /**
+   * Epic #1872 — where the facts a pipeline Stage took while it rendered
+   * are read (the admin, through the job's reports). Absent: the pages of
+   * such a Stage are read from staging like any other's.
+   */
+  readonly storedFacts?: StoredFactsSource;
   /** Override provider env (tests). */
   readonly env?: OriginEnv;
   /**
@@ -383,6 +385,9 @@ export async function auditClaimedRun(
     stagedUrlOfPage(origin.baseUrl, page, run.pageUrlStyle);
   let result: AuditJobResult | null = null;
   let checked: Awaited<ReturnType<typeof runChecksOnStagedBuild>>;
+  // Epic #1872 — a pipeline Stage's facts were taken while it rendered:
+  // the checks judge from the kept objects and no page is read.
+  const packs = deps.storedFacts ? run.factsPacks : undefined;
   try {
     checked = await runChecksOnStagedBuild(checks.findingChecks(), {
       pages: run.checkPages.map((p) => ({
@@ -391,11 +396,14 @@ export async function auditClaimedRun(
         url: pageUrl(p),
         ...(p.isNotFoundPage ? { notFoundPage: true as const } : {}),
         outputHash: p.outputHash ?? null,
+        ...(packs ? { pack: p.pack == null ? null : (packs[p.pack] ?? null) } : {}),
       })),
       origin: {
         baseUrl: origin.baseUrl,
         ...(origin.displayBaseUrl ? { displayBaseUrl: origin.displayBaseUrl } : {}),
+        ...(origin.probe ? { probe: origin.probe } : {}),
       },
+      ...(packs && deps.storedFacts ? { stored: deps.storedFacts } : {}),
       // Facts are kept only where the origin serves the files as built.
       store: origin.servesBuildFiles ? (deps.factsStore ?? null) : null,
       ...(deps.fetchPage ? { fetcher: deps.fetchPage } : {}),
@@ -408,7 +416,7 @@ export async function auditClaimedRun(
       },
     });
     console.log(
-      `[quality-audit] ${run.auditRunId}: the findings checks read ${checked.stats.read} page(s) (${checked.stats.htmlBytes} bytes of HTML) and kept the facts of ${checked.stats.kept} (${checked.stats.keptBytes} bytes read, ${checked.stats.parts} distinct parts)`,
+      `[quality-audit] ${run.auditRunId}: the findings checks read ${checked.stats.read} page(s) (${checked.stats.htmlBytes} bytes of HTML) and kept the facts of ${checked.stats.kept} (${checked.stats.keptBytes} bytes read, ${checked.stats.parts} distinct parts)${packs ? ` from ${packs.length} kept object(s) of the Stage's own facts` : ""}; ms ${JSON.stringify(checked.stats.timings)}`,
     );
     if (run.pages.length > 0 && runLighthouse) {
       deps.beforeLighthouse?.();

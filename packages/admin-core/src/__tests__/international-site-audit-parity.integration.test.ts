@@ -66,6 +66,9 @@ import {
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
 
+/** #1998 — an ordinary drain round runs one chunk of a pass; here a drain runs a whole pass, as the tick would. */
+const WHOLE_PASS = { passSliceMs: 60_000 } as const;
+
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
 const STAGING_URL = process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL;
@@ -119,7 +122,7 @@ async function ok<T>(op: string, input: unknown): Promise<T> {
 }
 
 async function drain(): Promise<void> {
-  const reports = await drainChangeConsumers({ adapter, registry });
+  const reports = await drainChangeConsumers({ adapter, registry }, undefined, WHOLE_PASS);
   for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
 }
 

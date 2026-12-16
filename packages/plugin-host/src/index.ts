@@ -39,6 +39,7 @@ export { failureProvedUnbilled } from "./ai-unbilled.js";
 export { mediaOfPath, pixelDimension } from "./audit-facts/collectors.js";
 export {
   type AuditFactsPage,
+  auditPageFactsSink,
   extractPageFacts,
   pageSitemapAlternates,
   parseSitemapAlternates,
@@ -78,15 +79,19 @@ export { makePluginContext } from "./capabilities.js";
 export {
   CHANGE_CONSUMER_HOLD_MAX_MS,
   type ChangeConsumersHandle,
+  continueDraftPassesOnTick,
+  draftPassesPending,
   drainChangeConsumers,
   drainChangeConsumersNow,
   drainChangeConsumersOnTick,
   ensureChangeConsumers,
+  type PassContinuation,
   resumeDueChangeConsumers,
   startChangeConsumers,
   withChangeConsumersHeld,
 } from "./change-consumer-loop.js";
 export {
+  CLAIM_MS,
   changeConsumerName,
   type DrainLimits,
   type DrainReport,
@@ -245,6 +250,42 @@ export {
   type VisitorDispatchContext,
 } from "./dispatch.js";
 export { operatorHasPermission, storedManifestOf } from "./external-authorization.js";
+// #1990 — external data sources: the host fetches, the plugin reads, the host applies.
+export type {
+  SourceFetcher,
+  SourceFetchRequest,
+  SourceFetchResult,
+} from "./external-sources/fetch.js";
+export { checkSourceRows } from "./external-sources/rows.js";
+export {
+  declaredSource,
+  readSourceStates,
+  runPluginSource,
+  type SourceRunCounts,
+  type SourceRunResult,
+  type SourceRunTrigger,
+  sourceReaderFingerprint,
+} from "./external-sources/run.js";
+export {
+  registerSourceStateOps,
+  SOURCE_HELD_STATES,
+  SOURCE_STATE_COLUMNS,
+  SOURCE_STATE_OPS,
+  type SourceHeldState,
+  type SourceHeldSummary,
+  type SourceStateRow,
+  sourceDigest,
+  sourceHeldSummary,
+  sourceName,
+  sourceStateRow,
+} from "./external-sources/state-ops.js";
+export {
+  pluginSourcesIdle,
+  type RunningSource,
+  runningSources,
+  runPluginSources,
+  sourceDueAt,
+} from "./external-sources/tick.js";
 export { resolvePreviewFonts } from "./font-preview.js";
 export {
   bootstrapDispatchOnly,
@@ -375,6 +416,7 @@ export * from "./page-data/index.js";
 export {
   type ComposedModuleRef,
   extractPageHtmlFacts,
+  PAGE_PARSE_OPTIONS,
   type PageHtmlFacts,
   type PageHtmlInput,
   type PageHtmlLink,

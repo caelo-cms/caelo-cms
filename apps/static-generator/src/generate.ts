@@ -604,6 +604,11 @@ export class OutputPathRegistry {
     this.#files.add(relPath);
   }
 
+  /** Whether a page's file is at `relPath`. */
+  has(relPath: string): boolean {
+    return this.#files.has(relPath);
+  }
+
   /** The refusal for the collisions found so far, or null. */
   collisionError(): string | null {
     if (this.#hits.size === 0) return null;

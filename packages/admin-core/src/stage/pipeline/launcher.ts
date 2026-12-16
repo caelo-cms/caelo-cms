@@ -28,6 +28,12 @@ export interface ShardEnd {
 
 /** The shards of one run, started. */
 export interface ShardRun {
+  /**
+   * When the launcher started the shards (taken before it asked for them).
+   * Nothing the run's shards wrote is older: the coordinator refuses an
+   * output object created before it, which someone else put there.
+   */
+  readonly startedAt: Date;
   /** Resolves when every shard has ended, with each one's outcome. Never rejects. */
   readonly ended: Promise<readonly ShardEnd[]>;
   /** Called for each chunk whose result a shard reports written; without it the coordinator polls the store. */
@@ -69,6 +75,7 @@ class ChunkEvents {
 export const inProcessLauncher: ShardLauncher = {
   shardsFor: async () => 1,
   async start({ manifestUrl, shards, signal }) {
+    const startedAt = new Date();
     const events = new ChunkEvents();
     const one = (shard: number): Promise<ShardEnd> =>
       runShard({ manifestUrl, shard, signal, onChunk: (e) => events.emit(e.index) }).then(
@@ -85,7 +92,7 @@ export const inProcessLauncher: ShardLauncher = {
       for (let shard = 0; shard < shards; shard += 1) out.push(await one(shard));
       return out;
     })();
-    return { ended, onChunk: (listener) => events.listen(listener) };
+    return { startedAt, ended, onChunk: (listener) => events.listen(listener) };
   },
 };
 
@@ -142,6 +149,7 @@ export function childProcessLauncher(cliPath: string = resolveShardCli()): Shard
       return Math.max(1, Math.min(MAX_LOCAL_SHARDS, availableParallelism()));
     },
     async start({ manifestUrl, shards, signal }) {
+      const startedAt = new Date();
       const events = new ChunkEvents();
       const one = (shard: number): Promise<ShardEnd> =>
         new Promise((done) => {
@@ -193,7 +201,7 @@ export function childProcessLauncher(cliPath: string = resolveShardCli()): Shard
           });
         });
       const ended = Promise.all(Array.from({ length: shards }, (_, shard) => one(shard)));
-      return { ended, onChunk: (listener) => events.listen(listener) };
+      return { startedAt, ended, onChunk: (listener) => events.listen(listener) };
     },
   };
 }

@@ -52,6 +52,7 @@ import {
 } from "./fetch-pages.js";
 import { factsCodeIdentity } from "./page-facts-code.js";
 import { type FactsPart, joinFacts, partDigest, partRefs, splitFacts } from "./page-facts-parts.js";
+import { sharePageParse } from "./page-parse.js";
 import type { CheckDeadline } from "./runner.js";
 
 /**
@@ -165,6 +166,12 @@ export interface CollectedPages {
   readonly parts: number;
   /** Most pages' HTML held at once (tests: never more than the readers). */
   readonly peakHeld: number;
+  /**
+   * Epic #1872 — files of the build whose text came with the pages' facts
+   * (the module scripts a pipeline Stage's pages name), by path: a check
+   * that asks the staged build for one is answered from here.
+   */
+  readonly files?: ReadonlyMap<string, string>;
 }
 
 /** The file hash the generator records of `html` written as UTF-8 ({@link fileHash}). */
@@ -472,14 +479,14 @@ function depsHold(
 }
 
 /** A check's facts step failing on pages: how often, and on which page first. */
-interface StepFailure {
+export interface StepFailure {
   first: string;
   message: string;
   pages: number;
 }
 
 /** One error per check whose facts step failed on a page (see {@link FactsCheckError}). */
-function stepErrors(failures: ReadonlyMap<string, StepFailure>): FactsCheckError[] {
+export function stepErrors(failures: ReadonlyMap<string, StepFailure>): FactsCheckError[] {
   return [...failures].map(([checkId, f]) => ({
     checkId,
     message:
@@ -489,8 +496,14 @@ function stepErrors(failures: ReadonlyMap<string, StepFailure>): FactsCheckError
   }));
 }
 
-/** Every check's facts of one read page, with the dependencies they noted. */
-function takeFacts(
+/**
+ * Every check's facts of one page, with the dependencies they noted. A step
+ * that throws is counted in `failures` and leaves its check out of the
+ * page's facts. The one way facts are taken: by the audit that reads a
+ * page from staging and by the Stage pipeline's shard, right behind the
+ * render (stage-facts/consumer.ts).
+ */
+export function takeFacts(
   page: StagedPage,
   prepared: ReadonlyMap<string, PreparedFacts>,
   failures: Map<string, StepFailure>,
@@ -499,6 +512,8 @@ function takeFacts(
   const deps: Record<string, string> = {};
   // The facts see the page on a fixed origin: they never hold the audit's.
   const atFactsOrigin: StagedPage = { ...page, url: `${FACTS_ORIGIN}${urlPath(page.url)}` };
+  // The steps that read the page alike share one parse of it (page-parse.ts).
+  sharePageParse(atFactsOrigin);
   let failed = false;
   for (const [checkId, check] of prepared) {
     try {

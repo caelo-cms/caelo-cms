@@ -196,6 +196,15 @@ export {
 } from "./pipeline/formats.js";
 export { packFileBytes } from "./pipeline/pack.js";
 export {
+  MAX_FILES_PER_PAGE,
+  MAX_SHARED_FILES,
+  type PackPathRules,
+  type PlannedPackPage,
+  packPathIssues,
+  pageScriptNameFits,
+  plannedFileOf,
+} from "./pipeline/pack-check.js";
+export {
   type FaceDigests,
   facesOf,
   PIPELINE_RECORD,

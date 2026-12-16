@@ -12,7 +12,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,7 +20,13 @@ import { fileURLToPath } from "node:url";
 export interface ObjectTransport {
   /** The object's bytes, or null when it is not there (yet). */
   read(url: string): Promise<Uint8Array | null>;
-  /** Write the object whole; a reader never sees a part of it. */
+  /**
+   * Create the object whole; a reader never sees a part of it. Create-only:
+   * an object that is there already is a failure, unless it holds exactly
+   * these bytes (the same write tried again after its answer was lost).
+   * Something else at a shard's output was put there by someone else, and
+   * the shard must not count it as its own.
+   */
   write(url: string, bytes: Uint8Array): Promise<void>;
 }
 
@@ -38,7 +44,20 @@ const fileTransport: ObjectTransport = {
     await mkdir(dirname(path), { recursive: true });
     const tmp = `${path}.tmp-${randomUUID()}`;
     await writeFile(tmp, bytes);
-    await rename(tmp, path);
+    try {
+      // A link is made whole or not at all, and never over a file.
+      await link(tmp, path);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      const there = await readFile(path);
+      if (!there.equals(bytes)) {
+        throw new Error(
+          `${path} is there already with other bytes: this shard did not write it, and does not take it for its own`,
+        );
+      }
+    } finally {
+      await rm(tmp, { force: true });
+    }
   },
 };
 

@@ -27,6 +27,7 @@
 import {
   copyFile,
   link,
+  lstat,
   mkdir,
   readdir,
   readFile,
@@ -34,6 +35,7 @@ import {
   rm,
   rmdir,
   stat,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -192,6 +194,14 @@ export class FilesInFlight {
   }
 }
 
+async function isDirectory(path: string): Promise<boolean> {
+  return (await lstat(path).catch(() => null))?.isDirectory() ?? false;
+}
+
+async function isFile(path: string): Promise<boolean> {
+  return (await lstat(path).catch(() => null))?.isFile() ?? false;
+}
+
 function byteLengthOf(content: string | Uint8Array): number {
   return typeof content === "string" ? Buffer.byteLength(content, "utf8") : content.byteLength;
 }
@@ -234,6 +244,7 @@ export class DiskOutput implements BuildOutput {
   #base: string | null = null;
   /** With a base: every path written, removed or noted since. */
   readonly #changed = new Set<string>();
+  /** How {@link startFrom} made this build the base's ({@link BuildOutput.startedBy}). */
   startedBy: "repair" | "copy" | null = null;
 
   constructor(readonly buildDir: string) {}
@@ -246,18 +257,63 @@ export class DiskOutput implements BuildOutput {
     if (this.#linked) this.#changed.add(file.relPath);
     const size = byteLengthOf(file.content);
     await this.#window.enter(size);
-    // A file taken over from the base is the base's own file under a second
-    // name: writing into it would change the base's build. The name goes
-    // first, then the new file is written.
-    const unlinked = this.#linked ? rm(path, { force: true }) : Promise.resolve();
     // Bun.write creates the parent directories: one call per file instead of
     // a mkdir and a write (#1877: 0.34 against 0.59 ms per 68 KB page).
-    unlinked
-      .then(() => Bun.write(path, file.content))
-      .then(
-        () => this.#window.leave(size, null),
-        (e: unknown) => this.#window.leave(size, e instanceof Error ? e : new Error(String(e))),
-      );
+    (this.#linked ? this.#replace(path, file.content) : Bun.write(path, file.content)).then(
+      () => this.#window.leave(size, null),
+      (e: unknown) => this.#window.leave(size, e instanceof Error ? e : new Error(String(e))),
+    );
+  }
+
+  /**
+   * Write a file of a build that started from a base. A file taken over
+   * from the base is the base's own file under a second name: writing into
+   * it would change the base's build, so the name goes first and the new
+   * file is written then. Where the base has a directory at the path, or a
+   * file where the path needs a directory (a page that became a folder of
+   * pages, or the other way round), what is in the way is the base's and
+   * no part of this build: it goes too.
+   */
+  async #replace(path: string, content: string | Uint8Array): Promise<void> {
+    if (!(await this.#unlinkFile(path))) await rm(path, { recursive: true, force: true });
+    try {
+      await Bun.write(path, content);
+    } catch {
+      // A file where the path needs a directory. Another write of the
+      // window may have cleared it already, so the write is tried again
+      // either way: what it fails with then is the error.
+      await this.#dropFileAbove(path);
+      await Bun.write(path, content);
+    }
+  }
+
+  /** Remove the file at `path`; true when none is there afterwards, false when a directory is. */
+  async #unlinkFile(path: string): Promise<boolean> {
+    try {
+      await unlink(path);
+      return true;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      // Nothing there, or a parent of it is a file.
+      if (code === "ENOENT" || code === "ENOTDIR") return true;
+      // A directory: EISDIR on Linux, EPERM elsewhere.
+      if ((code === "EISDIR" || code === "EPERM") && (await isDirectory(path))) return false;
+      throw e;
+    }
+  }
+
+  /** Remove the file that sits where `path` needs a directory; false when there is none. */
+  async #dropFileAbove(path: string): Promise<boolean> {
+    for (let dir = dirname(path); dir.startsWith(`${this.buildDir}/`); dir = dirname(dir)) {
+      const found = await lstat(dir).catch(() => null);
+      if (found === null) continue;
+      if (found.isDirectory()) return false;
+      await unlink(dir);
+      // It was a file of the base's: this build has none there.
+      if (this.#linked) this.#changed.add(dir.slice(this.buildDir.length + 1));
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -293,8 +349,7 @@ export class DiskOutput implements BuildOutput {
     this.#base = baseRunId;
     const older = await this.#olderDirectory(baseRunId);
     if (older !== null) {
-      await rename(this.#baseDir(older.runId), this.buildDir);
-      for (const relPath of older.differs) {
+      const paths = [...older.differs].map((relPath) => {
         const to = resolve(this.buildDir, relPath);
         const from = resolve(base, relPath);
         if (!to.startsWith(`${this.buildDir}/`) || !from.startsWith(`${base}/`)) {
@@ -302,15 +357,28 @@ export class DiskOutput implements BuildOutput {
             `static-generator: recorded path "${relPath}" escapes its build directory`,
           );
         }
-        await rm(to, { force: true });
-        let there = true;
-        await mkdir(dirname(to), { recursive: true });
-        await link(from, to).catch((e: NodeJS.ErrnoException) => {
-          // The base has no such file: the path is gone there.
-          if (e.code !== "ENOENT") throw e;
-          there = false;
-        });
-        if (!there) await this.#dropEmptyParents(to);
+        return { from, to };
+      });
+      await rename(this.#baseDir(older.runId), this.buildDir);
+      // First every recorded path goes, with the directories that leaves
+      // empty: a path that is a file in one build and a directory in the
+      // other is then free whichever comes first. Then the base's files
+      // are linked.
+      for (const { to } of paths) {
+        if (await this.#unlinkFile(to)) await this.#dropEmptyParents(to);
+      }
+      for (const { from, to } of paths) {
+        if (!(await isFile(from))) continue;
+        // The base has a file here: a directory at the path, or a file
+        // where the path needs a directory, is the older build's.
+        if (await isDirectory(to)) await rm(to, { recursive: true, force: true });
+        try {
+          await mkdir(dirname(to), { recursive: true });
+        } catch (e) {
+          if (!(await this.#dropFileAbove(to))) throw e;
+          await mkdir(dirname(to), { recursive: true });
+        }
+        await link(from, to);
       }
       this.#linked = true;
       this.startedBy = "repair";
@@ -392,8 +460,8 @@ export class DiskOutput implements BuildOutput {
       throw new Error(`static-generator: removed path "${relPath}" escapes build directory`);
     }
     if (this.#linked) this.#changed.add(relPath);
-    await rm(path, { force: true });
-    await this.#dropEmptyParents(path);
+    // A directory at the path is no file of the base's: nothing to remove.
+    if (await this.#unlinkFile(path)) await this.#dropEmptyParents(path);
   }
 
   /** The directories a removed file leaves empty go with it: a taken-over tree would collect them. */
@@ -408,6 +476,7 @@ export class DiskOutput implements BuildOutput {
     }
   }
 
+  /** Links the build made in the directory itself, or dropped from it ({@link BuildOutput.noteChanged}). */
   noteChanged(relPaths: readonly string[]): void {
     if (!this.#linked) return;
     for (const relPath of relPaths) this.#changed.add(relPath);

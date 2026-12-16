@@ -356,6 +356,10 @@ The forms plugin declares it on `form_notifications`: the AI asks with
 `set_form_notifications` (approval-gated), the Owner's panel writes with
 `set_form_notifications_panel` and `clear_form_notifications`.
 
+### 2.13 Tables an external source fills
+
+A plugin with the `external_data` grant can have Caelo keep a table equal to a document on another website (`externalSources`, #1990, [plugin-external-sources.md](./plugin-external-sources.md)). Such a table is `adminOnly` or `publish` with `when: "release"`, has an index that leads with the source's key column, and is written by the source alone: the storage handle refuses every other write of it, an import's included, because the next fetch would undo the write without anyone noticing. The plugin's operation never writes it either: it answers rows, and the host's `plugin_storage.sync_rows` writes the difference.
+
 ## 3. Page data: declared list sources
 
 A list source with `from` is data, not code. No plugin code runs when it

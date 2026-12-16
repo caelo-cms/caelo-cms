@@ -12,15 +12,33 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm, stat as statFile, writeFile } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+
+/** What a store knows of an object without reading it. */
+export interface ObjectStat {
+  /** Its size. */
+  readonly bytes: number;
+  /**
+   * When it was created (a bucket's `timeCreated`; a file's last write,
+   * which a write by rename is). A shard's output older than the shards
+   * of its run was not written by them.
+   */
+  readonly createdAt: Date;
+}
 
 /** Where a run's objects live. Keys are `/`-separated and relative. */
 export interface PipelineStore {
   put(key: string, body: Uint8Array | string): Promise<void>;
   /** The object, or null when it is not there. */
   get(key: string): Promise<Uint8Array | null>;
+  /**
+   * The object's size and creation time without its bytes, or null when it
+   * is not there. A shard's output is untrusted: the coordinator asks how
+   * large it is before it reads it (`coordinator.ts`, `readShardObject`).
+   */
+  stat(key: string): Promise<ObjectStat | null>;
   /** `length` bytes of an object from `start`. */
   getRange(key: string, start: number, length: number): Promise<Uint8Array>;
   delete(keys: readonly string[]): Promise<void>;
@@ -62,6 +80,17 @@ export class DirectoryStore implements PipelineStore {
   async get(key: string): Promise<Uint8Array | null> {
     try {
       return await readFile(this.#path(key));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw e;
+    }
+  }
+
+  async stat(key: string): Promise<ObjectStat | null> {
+    try {
+      const st = await statFile(this.#path(key));
+      if (!st.isFile()) return null;
+      return { bytes: st.size, createdAt: st.mtime };
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw e;

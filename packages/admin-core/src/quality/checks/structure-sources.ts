@@ -18,48 +18,26 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import { describeError } from "../../ai/tools/_describe-error.js";
 import { siteHostsOf } from "./links-analysis.js";
 import type { StructureLayout, StructureSources } from "./structure.js";
-import type { StructureModule } from "./structure-analysis.js";
+import {
+  entryKeysOfListType,
+  type ListTypeNodes,
+  moduleFieldNames,
+  type StructureModule,
+} from "./structure-analysis.js";
 import type { StructurePageIndex } from "./structure-listing.js";
 
 /** `list_types.list` as the entry keys need it. */
 interface ListTypeRows {
   readonly listTypes: readonly {
     readonly slug: string;
-    readonly definition: {
-      readonly nodes: Readonly<
-        Record<
-          string,
-          {
-            fields: readonly { name: string; type?: string; options?: readonly string[] }[];
-            children?: { name: string };
-          }
-        >
-      >;
-    };
+    readonly definition: ListTypeNodes;
   }[];
 }
 
-/**
- * List type slug -> the keys its entries carry: node field names, the
- * `<select>_<option>` flags of select fields, and children loop names.
- */
+/** List type slug -> the keys its entries carry ({@link entryKeysOfListType}). */
 function entryKeysByType(rows: ListTypeRows): Map<string, string[]> {
-  return new Map(
-    rows.listTypes.map((t) => [
-      t.slug,
-      Object.values(t.definition.nodes).flatMap((n) => [
-        ...n.fields.flatMap((f) => [
-          f.name,
-          ...(f.type === "select" ? (f.options ?? []).map((o) => `${f.name}_${o}`) : []),
-        ]),
-        ...(n.children ? [n.children.name] : []),
-      ]),
-    ]),
-  );
+  return new Map(rows.listTypes.map((t) => [t.slug, entryKeysOfListType(t.definition)]));
 }
-
-/** The `kind`s of fields whose sections render entries (#1256). */
-const LIST_KINDS = new Set(["list", "module-list"]);
 
 /** Sources backed by the Query API. */
 export function structureSourcesFromOps(
@@ -107,15 +85,8 @@ export function structureSourcesFromOps(
         js: m.js,
         css: m.css,
         kind: m.kind,
-        listFields: m.fields.filter((f) => LIST_KINDS.has(f.kind)).map((f) => f.name),
-        moduleListFields: m.fields.filter((f) => f.kind === "module-list").map((f) => f.name),
-        fieldNames: m.fields.map((f) => f.name),
+        ...moduleFieldNames(m.fields, entryKeysOf),
         defaultModuleIds: embeddedModuleIds(m.fields.map((f) => f.default)),
-        entryKeys: Object.fromEntries(
-          m.fields.flatMap((f) =>
-            f.kind === "list" && f.listType ? [[f.name, entryKeysOf.get(f.listType) ?? []]] : [],
-          ),
-        ),
       }));
     },
     layouts: () =>

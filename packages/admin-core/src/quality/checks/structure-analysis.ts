@@ -51,7 +51,11 @@ import {
 import type { StagedPage } from "./check.js";
 import {
   type ListingLinkGroup,
+  type ListingModule,
+  type ListingTemplate,
+  type ListingTemplates,
   listingLinkGroups,
+  listingTemplateOf,
   listingTemplates,
 } from "./structure-listing-links.js";
 import { type ListRender, repeatedListRenders } from "./structure-weight-analysis.js";
@@ -90,6 +94,65 @@ export interface StructureModule {
    * that field they resolve before anything else.
    */
   readonly entryKeys: Readonly<Record<string, readonly string[]>>;
+}
+
+/** A list type's definition as the entry keys need it. */
+export interface ListTypeNodes {
+  readonly nodes: Readonly<
+    Record<
+      string,
+      {
+        readonly fields: readonly {
+          readonly name: string;
+          readonly type?: string;
+          readonly options?: readonly string[];
+        }[];
+        readonly children?: { readonly name: string };
+      }
+    >
+  >;
+}
+
+/**
+ * The keys the entries of a list type carry: node field names, the
+ * `<select>_<option>` flags of select fields, and children loop names.
+ */
+export function entryKeysOfListType(definition: ListTypeNodes): string[] {
+  return Object.values(definition.nodes).flatMap((n) => [
+    ...n.fields.flatMap((f) => [
+      f.name,
+      ...(f.type === "select" ? (f.options ?? []).map((o) => `${f.name}_${o}`) : []),
+    ]),
+    ...(n.children ? [n.children.name] : []),
+  ]);
+}
+
+/** The `kind`s of fields whose sections render entries (#1256). */
+const LIST_KINDS = new Set(["list", "module-list"]);
+
+/**
+ * What a module's declared fields say of its template: which sections
+ * render entries, and the keys those entries carry. One function for the
+ * audit's read of the modules (structure-sources.ts) and for the Stage
+ * pipeline's shard (stage-facts/consumer.ts), which has the stored
+ * definition: both name a module's fields alike.
+ *
+ * @param entryKeysOf - list type slug → {@link entryKeysOfListType}.
+ */
+export function moduleFieldNames(
+  fields: readonly { readonly name: string; readonly kind: string; readonly listType?: string }[],
+  entryKeysOf: ReadonlyMap<string, readonly string[]>,
+): Pick<StructureModule, "listFields" | "moduleListFields" | "fieldNames" | "entryKeys"> {
+  return {
+    listFields: fields.filter((f) => LIST_KINDS.has(f.kind)).map((f) => f.name),
+    moduleListFields: fields.filter((f) => f.kind === "module-list").map((f) => f.name),
+    fieldNames: fields.map((f) => f.name),
+    entryKeys: Object.fromEntries(
+      fields.flatMap((f) =>
+        f.kind === "list" && f.listType ? [[f.name, entryKeysOf.get(f.listType) ?? []]] : [],
+      ),
+    ),
+  };
 }
 
 /** A pattern found in free markup on one page. */
@@ -152,9 +215,44 @@ export interface StructureAnalysis {
   readonly listRenders: readonly ListRender[];
 }
 
+/**
+ * What a page's facts read of a module (the rest of {@link StructureModule}
+ * is the rules', which judge facts): its template and its declared field
+ * names. {@link moduleDigest} is the digest of exactly these.
+ */
+export type FactsModule = ListingModule;
+
 interface ParsedModule {
-  readonly module: StructureModule;
+  readonly module: FactsModule;
   readonly template: MarkupNode[];
+}
+
+/**
+ * The module templates a page's facts ask for, each by its module's id.
+ * An audit that reads pages parses every module's once
+ * ({@link prepareStructure}); the Stage pipeline's shard parses a module
+ * when a page first renders it ({@link prepareFactsModule}).
+ */
+export interface FactsStructure {
+  readonly parsed: Pick<ReadonlyMap<string, ParsedModule>, "get">;
+  readonly listing: ListingTemplates;
+}
+
+/** One module as a page's facts read it: parsed once, with the digest of what was read. */
+export interface PreparedFactsModule {
+  readonly parsed: ParsedModule;
+  readonly listing: ListingTemplate | undefined;
+  /** {@link moduleDigest}: kept facts that noted another are taken again. */
+  readonly digest: string;
+}
+
+/** Parse one module's template for the facts of the pages that render it. */
+export function prepareFactsModule(m: FactsModule): PreparedFactsModule {
+  return {
+    parsed: { module: m, template: parseMarkup(stripMustache(m.html)) },
+    listing: listingTemplateOf(m),
+    digest: moduleDigest(m),
+  };
 }
 
 /**
@@ -223,7 +321,7 @@ export interface PreparedStructure {
  * field names the listing rule's walk reads (#1885). A page's kept facts
  * noted it; another digest takes the page's facts again.
  */
-function moduleDigest(m: StructureModule): string {
+function moduleDigest(m: FactsModule): string {
   return createHash("sha256")
     .update(JSON.stringify([m.html, m.listFields, m.moduleListFields, m.fieldNames, m.entryKeys]))
     .digest("base64url");
@@ -253,7 +351,7 @@ export function prepareStructure(modules: readonly StructureModule[]): PreparedS
 export function analysisPageFacts(
   page: StagedPage,
   roots: readonly MarkupNode[],
-  prepared: PreparedStructure,
+  prepared: FactsStructure,
   note: (moduleId: string) => void,
 ): AnalysisPageFacts {
   const chromeClasses = new Set<string>();

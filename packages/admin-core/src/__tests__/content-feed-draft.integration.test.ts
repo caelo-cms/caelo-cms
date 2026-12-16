@@ -43,6 +43,9 @@ import { SQL } from "bun";
 import { lockPluginRow } from "../locks.js";
 import { registerAdminOps } from "../register.js";
 
+/** #1998 — an ordinary drain round runs one chunk of a pass; here a drain runs a whole pass, as the tick would. */
+const WHOLE_PASS = { passSliceMs: 60_000 } as const;
+
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
 if (!ADMIN_URL || !PUBLIC_URL) throw new Error("DB URLs required");
@@ -263,7 +266,7 @@ async function counting<T>(fn: () => Promise<T>): Promise<{ value: T; ops: Map<s
 
 /** The draft feed's drain, as a journal wake-up runs it; the reports of the two subscribers. */
 async function drain() {
-  const reports = await drainChangeConsumers({ adapter, registry });
+  const reports = await drainChangeConsumers({ adapter, registry }, undefined, WHOLE_PASS);
   return new Map(reports.filter((r) => r.slug === A || r.slug === B).map((r) => [r.slug, r]));
 }
 
@@ -350,8 +353,10 @@ describe("the draft feed (#1843 wave 3)", () => {
       // Its row as the pass stored it (the length of `<p>xx{{text}}</p>`).
       expect(got[0]?.modules[0]?.ownRows.notes?.[0]).toMatchObject({ length: 17 });
     }
-    // The changed module was read once for both subscribers.
-    expect(ops.get("modules.list")).toBe(1);
+    // The changed module was read once for both subscribers, in one
+    // transaction with whatever else the batch carries (#1998).
+    expect(ops.get("content_feed.draft_contents")).toBe(1);
+    expect(ops.get("modules.list")).toBeUndefined();
     expect((await notes(A)).find((n) => n.module_id === moduleIds[1])?.length).toBe(
       "<section>changed</section>".length,
     );
@@ -463,9 +468,9 @@ describe("the draft feed (#1843 wave 3)", () => {
     // One chunk per drain: the modules, then the instances, then the end.
     const reports: unknown[] = [];
     for (let i = 0; i < 4; i++) {
-      const r = (
-        await drainChangeConsumers({ adapter, registry }, A, { maxRebuildChunks: 1 })
-      ).find((x) => x.slug === A);
+      const r = (await drainChangeConsumers({ adapter, registry }, A, { passSliceMs: 0 })).find(
+        (x) => x.slug === A,
+      );
       reports.push(r);
       if (r?.rebuilt) break;
     }

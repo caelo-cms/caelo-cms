@@ -161,18 +161,12 @@ function readSource(url: string): string {
   return readFileSync(fileURLToPath(url), isCode(url) ? "utf8" : "latin1");
 }
 
-/**
- * The digest of the source at `entries` and of every module they import,
- * transitively, in the order the walk meets them, with every installed
- * package they import by name and version. A file that is not code
- * ({@link isCode}) is hashed and not scanned. Exported for tests, which
- * hand it files of their own through `read` and `resolve`.
- */
-export function codeDigestOf(
+/** The source at `entries` and everything they import, hashed in the order the walk meets it. */
+function walkCode(
   entries: readonly string[],
-  read: (url: string) => string = readSource,
-  resolve: (imp: CodeImport, from: string) => ResolvedImport = resolveImport,
-): { digest: string; files: string[]; packages: string[] } {
+  read: (url: string) => string,
+  resolve: (imp: CodeImport, from: string) => ResolvedImport,
+): { hash: ReturnType<typeof createHash>; files: string[]; packages: string[] } {
   const hash = createHash("sha256");
   const seen = new Set<string>();
   const files: string[] = [];
@@ -194,20 +188,53 @@ export function codeDigestOf(
   }
   const sorted = [...packages].sort();
   hash.update(sorted.join("\u0000"));
-  for (const f of FACTS_ENTRIES) hash.update(f.toString());
-  return { digest: hash.digest("hex"), files, packages: sorted };
+  return { hash, files, packages: sorted };
 }
 
-let identity: string | null = null;
+/**
+ * The digest of the source at `entries` and of every module they import,
+ * transitively, in the order the walk meets them, with every installed
+ * package they import by name and version. A file that is not code
+ * ({@link isCode}) is hashed and not scanned. Exported for tests, which
+ * hand it files of their own through `read` and `resolve`.
+ */
+export function codeDigestOf(
+  entries: readonly string[],
+  read: (url: string) => string = readSource,
+  resolve: (imp: CodeImport, from: string) => ResolvedImport = resolveImport,
+): { digest: string; files: string[]; packages: string[] } {
+  const { hash, files, packages } = walkCode(entries, read, resolve);
+  for (const f of FACTS_ENTRIES) hash.update(f.toString());
+  return { digest: hash.digest("hex"), files, packages };
+}
+
+/**
+ * Epic #1872 — the digest of the files at `entries` and of everything they
+ * import, as they lie on disk, and nothing of the running process (not the
+ * entry points' own text, which a bundle changes). Two processes that walk
+ * the same source files get the same digest, whichever of them runs that
+ * source and whichever runs a bundle of it: the Stage pipeline's
+ * coordinator and its shards compare it (stage-facts/consumer.ts).
+ */
+export function sourceDigestOf(entries: readonly string[]): string {
+  return walkCode(entries, readSource, resolveImport).hash.digest("hex");
+}
+
+const identities = new Map<string, string>();
 
 /**
  * The digest of the facts code this process runs (see the file comment),
- * taken once per process.
+ * taken once per process and caller.
  *
- * @param pipelineUrl - the pipeline's own module URL: its key and its
- *   facts step are facts code too.
+ * @param pipelineUrl - the module URL of what takes the facts (the audit's
+ *   pipeline, the Stage pipeline's consumer): its key and its facts step
+ *   are facts code too.
  */
 export function factsCodeIdentity(pipelineUrl: string): string {
-  identity ??= codeDigestOf([import.meta.url, pipelineUrl]).digest;
+  let identity = identities.get(pipelineUrl);
+  if (identity === undefined) {
+    identity = codeDigestOf([import.meta.url, pipelineUrl]).digest;
+    identities.set(pipelineUrl, identity);
+  }
   return identity;
 }

@@ -74,6 +74,8 @@ export async function main(
     const { ok } = await runShard({
       manifestUrl,
       shard,
+      // From the process's start to here: the runtime and the modules it loaded.
+      bootMs: Math.round(performance.now()),
       onChunk: (event) => {
         process.stdout.write(`${JSON.stringify(event)}\n`);
       },

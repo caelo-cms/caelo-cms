@@ -36,6 +36,7 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { recordAudit } from "../../audit.js";
 import { deletePluginCollectionFiles } from "../../collections/gc.js";
+import { applySourceResultProposal } from "../../external-sources/held-proposals.js";
 import { requiresApproverPermission } from "../_approver-permission.js";
 import {
   DUPLICATE_PROPOSAL_MESSAGE,
@@ -202,7 +203,8 @@ const executeUninstallPluginOpDefinition = defineOperation({
   database: "cms_admin",
   input: z.object({ proposalId: z.string().uuid() }).strict(),
   // One executor for the uniform `propose_*` plugin tools (uninstall,
-  // revoke_capability, approve_release); the result fields depend on the row's kind.
+  // revoke_capability, approve_release, apply_source_result); the result
+  // fields depend on the row's kind.
   // Activation keeps its own executor (`plugins.execute_activation`).
   output: z.object({
     slug: z.string(),
@@ -240,6 +242,10 @@ const executeUninstallPluginOpDefinition = defineOperation({
     }
     if (row.kind === "approve_release") {
       return applyApproveReleaseProposal(ctx, tx, row.payload);
+    }
+    // #1990 — a held result of an external source, confirmed by the approver.
+    if (row.kind === "apply_source_result") {
+      return applySourceResultProposal(ctx, tx, input.proposalId, row.payload);
     }
     // Anything else that is not an uninstall (an activation row) must
     // never fall through to the schema-dropping path below.

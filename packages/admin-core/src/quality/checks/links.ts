@@ -45,6 +45,7 @@ import { truncateKeepingIds } from "@caelo-cms/shared";
 import {
   type AuditPage,
   factsOf,
+  type PreparedFacts,
   type SiteCheck,
   type StagedBuild,
   type StagedPage,
@@ -73,6 +74,7 @@ import {
   type OriginContext,
   pluginRowsOf,
 } from "./links-fix.js";
+import { pageParseOf } from "./page-parse.js";
 import { MAX_FINDINGS_PER_CALL } from "./runner.js";
 
 export const LINKS_CHECK_ID = "links";
@@ -164,7 +166,7 @@ export interface LinkFacts {
 
 /** The facts of one page (pure in its HTML). */
 export function linkFacts(page: StagedPage): LinkFacts {
-  const extracted = extractLinks(page.html);
+  const extracted = pageParseOf(page)?.links() ?? extractLinks(page.html);
   const at = new Map<string, number>();
   const links: (ExtractedLink & { n?: number })[] = [];
   for (const l of extracted.links) {
@@ -189,6 +191,17 @@ export function linkFacts(page: StagedPage): LinkFacts {
   return { links, baseHref: extracted.baseHref, truncated: extracted.truncated };
 }
 
+/** The array fields of the link facts kept as parts (`PageFactsExtractor.shared`). */
+export const LINKS_FACTS_SHARED: readonly string[] = ["links"];
+
+/**
+ * The check's facts step: the same for the audit that reads pages and for
+ * the Stage pipeline's shard. It notes no dependency.
+ */
+export function linksFactsStep(): PreparedFacts {
+  return { extract: (page) => linkFacts(page), digest: () => "" };
+}
+
 interface Occurrence {
   readonly page: AuditPage;
   /** How often the page carries this very link. */
@@ -211,8 +224,8 @@ export function createLinksCheck(sources: LinkSources): SiteCheck {
     scope: "site",
     timeoutMs: LINKS_CHECK_TIMEOUT_MS,
     facts: {
-      prepare: async () => ({ extract: (page) => linkFacts(page), digest: () => "" }),
-      shared: ["links"],
+      prepare: async () => linksFactsStep(),
+      shared: LINKS_FACTS_SHARED,
     },
     async run({ pages, build }) {
       const [modules, layouts, redirects, siteUrls, reportedDraftLinks] = await Promise.all([
@@ -338,7 +351,14 @@ const ROOTED = /^(?:\/|[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)/;
  * anchors on 50,000 pages would hold a million entries for nothing.
  */
 export class LinkWalk {
-  readonly #resolved = new Map<string, SameSiteUrl | null>();
+  /**
+   * Origin → a rooted link as written → where it leads, and the target the
+   * walk visits for it (none for a link that resolves to nothing, or to a
+   * media URL the render check reports). By origin first, so a visit looks
+   * a link up by the string it already holds and builds no key: the menu's
+   * links are a million lookups on a large site.
+   */
+  readonly #resolved = new Map<string, Map<string, SameSiteUrl | null>>();
 
   constructor(
     readonly pages: readonly AuditPage[],
@@ -350,36 +370,36 @@ export class LinkWalk {
       const facts = factsOf<LinkFacts>(page, LINKS_CHECK_ID);
       const base = documentBase(page.url, facts.baseHref);
       const origin = new URL(base).origin;
+      let rooted = this.#resolved.get(origin);
+      if (rooted === undefined) {
+        rooted = new Map();
+        this.#resolved.set(origin, rooted);
+      }
       for (const link of facts.links) {
-        const value = link.raw.trim();
-        // The page itself, or nothing: resolveLink skips both.
-        if (value === "" || value.startsWith("#")) continue;
-        let target: SameSiteUrl | null;
-        if (ROOTED.test(value)) {
-          const key = `${origin}\u0000${link.raw}`;
-          const known = this.#resolved.get(key);
-          if (known === undefined) {
-            target = this.#resolve(link.raw, base);
-            this.#resolved.set(key, target);
-          } else {
-            target = known;
-          }
-        } else {
+        let target = rooted.get(link.raw);
+        if (target === undefined) {
+          const value = link.raw.trim();
+          // The page itself, or nothing: resolveLink skips both.
+          if (value === "" || value.startsWith("#")) continue;
           target = this.#resolve(link.raw, base);
+          // #1600 — the render check reports it, with the URL to write instead.
+          // The media pass reads the composed page, page-data regions included;
+          // the plugin client assets the build adds after it are no media.
+          if (target !== null && isUnpublishedMediaUrl(link.raw, target.requestPath)) target = null;
+          // A rooted link leads to the same place from every page of an
+          // origin; any other is resolved against its own page each time.
+          if (ROOTED.test(value)) rooted.set(link.raw, target);
         }
-        if (target === null) continue;
-        // #1600 — the render check reports it, with the URL to write instead.
-        // The media pass reads the composed page, page-data regions included;
-        // the plugin client assets the build adds after it are no media.
-        if (isUnpublishedMediaUrl(link.raw, target.requestPath)) continue;
-        visit(link, page, target);
+        if (target !== null) visit(link, page, target);
       }
     }
   }
 
   /** How many links are kept resolved (tests: only rooted ones are). */
   get cached(): number {
-    return this.#resolved.size;
+    let n = 0;
+    for (const rooted of this.#resolved.values()) n += rooted.size;
+    return n;
   }
 
   #resolve(raw: string, base: string): SameSiteUrl | null {
