@@ -70,6 +70,12 @@ import {
   hasCurrentGatewayRewrite,
   withCurrentGatewayRewrite,
 } from "./firebase-gateway-rewrite.js";
+import {
+  PARALLEL_POPULATES,
+  POPULATE_BATCH,
+  type PopulateFilesResponse,
+  populateVersionFiles,
+} from "./firebase-populate.js";
 import { servedChannelFiles, syncFirebaseRedirects } from "./firebase-redirect-sync.js";
 import { firebaseRedirectsFromFile } from "./firebase-redirects.js";
 import {
@@ -236,10 +242,6 @@ function gzipAndHashBytes(input: Buffer): { body: Buffer; sha256: string } {
 
 interface CreateVersionResponse {
   name: string; // "sites/<site>/versions/<versionId>"
-}
-interface PopulateFilesResponse {
-  uploadRequiredHashes?: string[];
-  uploadUrl: string; // e.g. "https://upload-firebasehosting.googleapis.com/upload/sites/<site>/versions/<versionId>/files"
 }
 /**
  * A non-2xx answer from the Firebase Hosting REST API. Carries the HTTP
@@ -560,12 +562,7 @@ async function releaseAsTarget(args: {
   };
 }
 
-/**
- * Most entries one `populateFiles` request may carry: "a maximum of 1000
- * file hashes in each API request" (Hosting REST deploy guide). #1877 —
- * the batch size firebase-tools uses; 250 before.
- */
-export const POPULATE_BATCH = 1000;
+export { PARALLEL_POPULATES, POPULATE_BATCH };
 
 /**
  * Gzipped bytes a batch reaches before it is told to Hosting even with
@@ -574,53 +571,24 @@ export const POPULATE_BATCH = 1000;
  */
 const POPULATE_BATCH_BYTES = 16 * 1024 * 1024;
 
-/** `populateFiles` calls in flight at once (firebase-tools: 10). */
-export const PARALLEL_POPULATES = 10;
-
 /**
  * #1884 — tell Hosting every file of a new version that copies files it
- * already stores (Publish live, rollback, a plugin-data release): a version
- * is a complete file set, so every path is named. In `populateFiles`
- * requests of at most {@link POPULATE_BATCH} entries, Hosting's maximum,
- * {@link PARALLEL_POPULATES} at once; one request carried all of them before
- * (50,000 at the target site size). Returns the upload URL and every hash
- * Hosting still needs.
- *
- * Still one entry per file: a one-page change at 50,000 pages is 50 calls.
- * `versions.clone` (a copy of a version with include/exclude filters) could
- * make it one if `populateFiles` may then overwrite a path of the clone; the
- * documentation does not say, and it is not tested yet (#1884: it needs a
- * throwaway Hosting site, which this change had no access to).
+ * already stores (Publish live, rollback, a plugin-data release), in
+ * batches (see {@link populateVersionFiles}, which the redirect sync uses
+ * too). Returns the upload URL and every hash Hosting still needs.
  */
 async function populateAll(
   site: string,
   versionId: string,
   filesMap: Readonly<Record<string, string>>,
   token: AccessToken,
-): Promise<{ uploadUrl: string; required: Set<string> }> {
-  const entries = Object.entries(filesMap);
-  const lanes = new UploadLanes(PARALLEL_POPULATES);
-  const required = new Set<string>();
-  let uploadUrl: string | null = null;
-  const batches: Record<string, string>[] = [];
-  for (let at = 0; at < entries.length; at += POPULATE_BATCH) {
-    batches.push(Object.fromEntries(entries.slice(at, at + POPULATE_BATCH)));
-  }
-  await Promise.all(
-    batches.map((files) =>
-      lanes.run(async () => {
-        // #1877 — retried like an upload: Hosting answers 429 under load.
-        const populate = await retryingWrite(async () =>
-          firebaseFetch<PopulateFilesResponse>(
-            `sites/${site}/versions/${versionId}:populateFiles`,
-            { method: "POST", body: JSON.stringify({ files }), token: await token() },
-          ),
-        );
-        uploadUrl = populate.uploadUrl;
-        for (const h of populate.uploadRequiredHashes ?? []) required.add(h);
-      }),
-    ),
-  );
+): Promise<{ uploadUrl: string; required: ReadonlySet<string> }> {
+  const { uploadUrl, required } = await populateVersionFiles({
+    call: async (path, init) => firebaseFetch(path, { ...init, token: await token() }),
+    site,
+    versionId,
+    files: Object.entries(filesMap),
+  });
   if (uploadUrl === null) {
     throw new Error(
       `static-publisher-firebase: version ${versionId} was populated with no file. A build always has files: Stage again.`,

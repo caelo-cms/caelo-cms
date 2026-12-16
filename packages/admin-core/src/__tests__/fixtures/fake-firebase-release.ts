@@ -16,6 +16,7 @@
 
 import { gunzipSync } from "node:zlib";
 import { FakeChannelLifetimes } from "./firebase-channel-lifetime.js";
+import { populateRefusalResponse } from "./hosting-populate-limit.js";
 
 const API = "https://firebasehosting.googleapis.com/v1beta1/";
 const UPLOAD = "https://upload.test/";
@@ -190,6 +191,9 @@ export class FakeFirebase {
       return json({ name: this.versionName(id) });
     }
     if (populate) {
+      // #2034 — more than 1,000 files in one request: refused, as Hosting does.
+      const refused = populateRefusalResponse(parsed.files);
+      if (refused) return refused;
       this.populateCalls += 1;
       this.populateSizes.push(Object.keys(parsed.files ?? {}).length);
       this.#populatesInFlight += 1;
