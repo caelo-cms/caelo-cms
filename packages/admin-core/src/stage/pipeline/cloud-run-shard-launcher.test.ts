@@ -211,6 +211,12 @@ describe("how many shards a Stage gets", () => {
   });
 });
 
+describe("what a render task's output counts for", () => {
+  it("adds no check verdict: a cloud shard runs where the admin cannot see, so its clean verdicts are not stored", () => {
+    expect(setup().launcher.addsVerdicts).toBeUndefined();
+  });
+});
+
 describe("starting the shards", () => {
   it("books the tasks, then starts ONE execution with a task per shard and the manifest as its only override", async () => {
     const s = setup();
