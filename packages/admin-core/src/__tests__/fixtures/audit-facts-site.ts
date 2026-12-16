@@ -188,7 +188,11 @@ export interface AuditedStage {
 }
 
 /** Run every queued audit to its end the real way, counting the pages read. */
-async function drain(site: OracleSite, staged: OracleStage): Promise<string[]> {
+async function drain(
+  site: OracleSite,
+  staged: OracleStage,
+  opts: { readonly readEveryPage?: boolean } = {},
+): Promise<string[]> {
   const pagePaths = new Set(
     (
       (await site.sql(
@@ -211,6 +215,7 @@ async function drain(site: OracleSite, staged: OracleStage): Promise<string[]> {
     checks: coreChecksOverOps(site, ORACLE_SYS, cleanLighthouse),
     fetchPage,
     env: { provider: "self-hosted", loopbackSource: () => localBuildSource(staged.buildDir) },
+    ...(opts.readEveryPage ? { readEveryPage: true } : {}),
   });
   return read.sort();
 }
@@ -251,6 +256,59 @@ export async function fullAuditOf(site: OracleSite, staged: OracleStage): Promis
   const read = await drain(site, staged);
   await restoreKeptFacts(site, kept);
   return { auditRunId, findings: await recordedFindings(site, auditRunId), read };
+}
+
+/**
+ * Epic #1872 — the oracle of an audit that judges from the facts a
+ * pipeline Stage took while it rendered: a new audit of the same build
+ * that reads every page from staging and keeps nothing, the way every
+ * audit worked before facts were kept at all.
+ */
+export async function everyPageAuditOf(
+  site: OracleSite,
+  staged: OracleStage,
+): Promise<AuditedStage> {
+  const enqueued = await execute(site.registry, site.adapter, ORACLE_HUMAN, "quality_audits.enqueue", {
+    deployRunId: staged.runId,
+    chatSessionId: null,
+    branch: null,
+  });
+  if (!enqueued.ok) throw new Error(`quality_audits.enqueue: ${JSON.stringify(enqueued.error)}`);
+  const auditRunId = (enqueued.value as { auditRunId: string }).auditRunId;
+  const read = await drain(site, staged, { readEveryPage: true });
+  return { auditRunId, findings: await recordedFindings(site, auditRunId), read };
+}
+
+/**
+ * Epic #1872 — a new audit of the same build, run the real way, with what
+ * it recorded as it is: its status and its errors are answered, not thrown.
+ */
+export async function reAuditOf(
+  site: OracleSite,
+  staged: OracleStage,
+): Promise<{
+  readonly auditRunId: string;
+  readonly status: string;
+  readonly errors: { readonly code: string; readonly message: string }[];
+  /** The paths of the staged pages whose HTML the audit's job read. */
+  readonly read: string[];
+}> {
+  const enqueued = await execute(site.registry, site.adapter, ORACLE_HUMAN, "quality_audits.enqueue", {
+    deployRunId: staged.runId,
+    chatSessionId: null,
+    branch: null,
+  });
+  if (!enqueued.ok) throw new Error(`quality_audits.enqueue: ${JSON.stringify(enqueued.error)}`);
+  const auditRunId = (enqueued.value as { auditRunId: string }).auditRunId;
+  const read = await drain(site, staged);
+  const [run] = (await site.sql(
+    (tx) => tx`SELECT status, checks FROM quality_audit_runs WHERE id = ${auditRunId}::uuid`,
+  )) as {
+    status: string;
+    checks: { errors: { code: string; message: string }[] } | null;
+  }[];
+  if (!run) throw new Error(`audit ${auditRunId} is gone`);
+  return { auditRunId, status: run.status, errors: run.checks?.errors ?? [], read };
 }
 
 /** The kept facts and parts as stored (bytea as base64). */

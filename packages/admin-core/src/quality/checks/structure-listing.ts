@@ -125,18 +125,31 @@ export function manualListingFindings(
       // A page without a parsable URL is no link target.
     }
   }
+  // A target is asked for once per module root that links it: the menu's
+  // targets once per page. Each is parsed once.
+  const pageOfTarget = new Map<string, string | null>();
   const pageOf = (target: string): string | undefined => {
-    const url = new URL(target);
-    return hosts.has(url.host) ? pageByKey.get(pathKey(url.pathname)) : undefined;
+    let pageId = pageOfTarget.get(target);
+    if (pageId === undefined) {
+      const url = new URL(target);
+      pageId = hosts.has(url.host) ? (pageByKey.get(pathKey(url.pathname)) ?? null) : null;
+      pageOfTarget.set(target, pageId);
+    }
+    return pageId ?? undefined;
   };
   const pagesOfType = new Map<string, string[]>();
+  /** A live page's type, when it counts as a member of one. */
+  const typeOfLive = new Map<string, string>();
   for (const p of live) {
     const indexed = index.pages.get(p.pageId);
     // A staged page the index does not know was deleted after the build
     // was staged; it is no member of any type now.
     if (indexed === undefined || !indexed.pageTypeConfirmed) continue;
     const typeId = indexed.pageTypeId;
-    pagesOfType.set(typeId, [...(pagesOfType.get(typeId) ?? []), p.pageId]);
+    const ofType = pagesOfType.get(typeId);
+    if (ofType) ofType.push(p.pageId);
+    else pagesOfType.set(typeId, [p.pageId]);
+    typeOfLive.set(p.pageId, typeId);
   }
 
   const listings = new Map<string, Listing>();
@@ -155,8 +168,13 @@ export function manualListingFindings(
     for (const [typeId, linked] of linkedByType) {
       if (index.pageTypes.get(typeId)?.collection !== true) continue;
       if (linked.size < MIN_LISTING_LINKS) continue;
-      const all = (pagesOfType.get(typeId) ?? []).filter((id) => id !== g.pageId);
-      if (linked.size < MIN_LISTING_COVERAGE * all.length) continue;
+      // The type's pages without the linking page itself. Counted first:
+      // a module on every page (a menu) is a group per page, and listing
+      // the type's pages for each of them was the site's pages squared.
+      const ofType = pagesOfType.get(typeId) ?? [];
+      const others = ofType.length - (typeOfLive.get(g.pageId) === typeId ? 1 : 0);
+      if (linked.size < MIN_LISTING_COVERAGE * others) continue;
+      const all = ofType.filter((id) => id !== g.pageId);
       const missing = all.filter((id) => !linked.has(id)).sort();
       const key = `${g.moduleId}\u0000${typeId}\u0000${missing.join(",")}`;
       const l = listings.get(key) ?? {

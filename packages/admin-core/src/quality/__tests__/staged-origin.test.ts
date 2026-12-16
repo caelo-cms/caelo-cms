@@ -20,6 +20,7 @@ import { createLoopbackTls } from "../loopback-tls.js";
 import {
   fileInsideBuild,
   localBuildSource,
+  probeStagedSource,
   type StagedOrigin,
   serveStagedBuild,
   stagedKeysFor,
@@ -437,5 +438,71 @@ describe("#1885 — a build file with another hard link is the build's", () => {
     } finally {
       await failing.close();
     }
+  });
+});
+
+describe("epic #1872 — a probe answered from the build's file list", () => {
+  const root = mkdtempSync(join(tmpdir(), "caelo-staged-probe-"));
+  const build = join(root, "builds", "run1");
+  let origin: StagedOrigin;
+  const reads: string[] = [];
+  const local = localBuildSource(build);
+  /** The local source with its reads counted: a probe must make none. */
+  const counting = {
+    read: (key: string) => {
+      reads.push(key);
+      return local.read(key);
+    },
+    has: (key: string) => (local.has as (key: string) => Promise<boolean>)(key),
+  };
+
+  beforeAll(async () => {
+    mkdirSync(join(build, "about"), { recursive: true });
+    mkdirSync(join(build, "_assets"), { recursive: true });
+    writeFileSync(join(build, "index.html"), "<h1>home</h1>");
+    writeFileSync(join(build, "about", "index.html"), "<h1>about</h1>");
+    writeFileSync(join(build, "pricing"), "<h1>pricing</h1>");
+    writeFileSync(join(build, "_assets", "big.css"), "a{}".repeat(200_000));
+    writeFileSync(join(build, "_assets", "café.png"), new Uint8Array([1, 2, 3]));
+    origin = await serveStagedBuild(local);
+  });
+  afterAll(async () => {
+    await origin.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("answers what the origin answers a HEAD for the same path, and reads no file", async () => {
+    for (const path of [
+      "/",
+      "/about",
+      "/about/",
+      "/about/index.html",
+      "/pricing",
+      "/pricing/",
+      "/_assets/big.css",
+      "/_assets/big.css?v=3",
+      "/_assets/caf%C3%A9.png",
+      "/_assets/missing.css",
+      "/nothing/here",
+      "/a/../about/",
+      "/api/plugin/comments/list",
+    ]) {
+      const head = await fetch(`${origin.baseUrl}${path}`, { method: "HEAD" });
+      const probed = await probeStagedSource(counting, path);
+      expect({ path, ...probed }).toEqual({ path, found: head.ok, status: head.status });
+    }
+    expect(reads).toEqual([]);
+  });
+
+  it("throws for a path the origin answers with neither a file nor a 404", async () => {
+    await expect(probeStagedSource(counting, "/a%00b")).rejects.toThrow(/staging answered 400/);
+    expect(await rawStatus(origin.baseUrl, "/a%00b")).toBe(400);
+  });
+
+  it("reads the file from a source that cannot tell otherwise", async () => {
+    const readOnly = { read: counting.read };
+    expect(await probeStagedSource(readOnly, "/about/")).toEqual({ found: true, status: 200 });
+    expect(await probeStagedSource(readOnly, "/gone")).toEqual({ found: false, status: 404 });
+    expect(reads).toEqual(["about/index.html", "gone", "gone/index.html"]);
   });
 });
