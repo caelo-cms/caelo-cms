@@ -288,6 +288,9 @@ export {
   checkReleasesNow,
   RELEASE_CHECK_COOLDOWN_MS,
   type ReleaseFetch,
+  type ReleaseListReader,
+  type ReleaseListSource,
+  registryReleaseListReader,
 } from "./platform-updates/release-check.js";
 export {
   type ManifestReader,

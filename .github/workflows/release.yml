@@ -808,6 +808,28 @@ jobs:
           echo "::notice::release-latest → v${V}"
 
   # ──────────────────────────────────────────────────────────────────
+  # The release list in the public registry (#2021): the stable releases
+  # with their publish dates, which an install's release check reads when
+  # GitHub's API refuses it (60 unauthenticated requests an hour per
+  # address, and Cloud Run installs share their addresses). After the
+  # GitHub Release, because the list is GitHub's own list and must name
+  # this release. No job needs this one: installs ask GitHub first, so a
+  # failure here fails loudly, holds back nothing and is re-run on its own
+  # (Actions → release-list → Run workflow). It runs for a release
+  # candidate too, which changes nothing in the list: that is how the job
+  # is tried before a release depends on it.
+  # ──────────────────────────────────────────────────────────────────
+  release-list:
+    name: write the release list
+    needs: github-release
+    uses: ./.github/workflows/release-list.yml
+    with:
+      release-tag: ${{ github.event.inputs.tag || github.ref_name }}
+    permissions:
+      contents: read
+      id-token: write
+
+  # ──────────────────────────────────────────────────────────────────
   # Official MCP Registry entry (#841): packages/mcp-server/server.json,
   # kept in lockstep by scripts/release.ts. Runs after verify-published
   # because the registry checks that the npm version exists and carries

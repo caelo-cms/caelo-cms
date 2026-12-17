@@ -46,7 +46,7 @@ import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext, PlatformUpdateAgentStatus } from "@caelo-cms/shared";
 import { internalAuthRefusal } from "#lib/server/internal-jwt.js";
 import { getQueryContext } from "#lib/server/query.js";
-import { releaseManifestReader } from "#lib/server/release-check.js";
+import { releaseListReader, releaseManifestReader } from "#lib/server/release-check.js";
 import { convergeTrigger, upgraderTrigger } from "#lib/server/upgrader.js";
 import { updatesProvider } from "#lib/upgrade-path.js";
 
@@ -130,7 +130,10 @@ export async function runAdminSchedulerTick(
     // #696 — `off` for test runs: the Playwright suite seeds
     // release_check_cache itself, and a live check racing it would overwrite
     // the seeded release (and spend the runner's GitHub API quota).
-    releaseCheck: env.CAELO_RELEASE_CHECK === "off" ? null : { readManifest, provider },
+    releaseCheck:
+      env.CAELO_RELEASE_CHECK === "off"
+        ? null
+        : { readManifest, provider, readReleaseList: releaseListReader() },
     // #696 Phase 5 — `off` for test runs: a live run would read the real
     // registry and write update emails into the suite's database.
     autoUpdate:
