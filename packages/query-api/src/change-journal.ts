@@ -319,7 +319,8 @@ export function snapshotCoversJournal(
  * transaction at or after its xmax, or of one in flight when it was taken
  * (its xip list, all below xmax), plus `ownXid`'s when given. That is
  * exactly `NOT pg_visible_in_snapshot` for the rows a reader can see, read
- * through the primary key as at most three index ranges.
+ * through the primary key as index ranges: one from xmax, one per
+ * in-flight xid, and the own xid's.
  *
  * The bounds are statement parameters, never values the statement derives
  * from the snapshot (a CTE column, a scalar subquery over it): a custom
@@ -341,10 +342,15 @@ export function snapshotCoversJournal(
  */
 function unseenRows(bounds: SnapshotBounds, ownXid: string | null = null) {
   const ranges = [sql`SELECT * FROM entity_changes WHERE xid >= ${bounds.xmax}::xid8`];
-  if (bounds.xip.length > 0) {
-    ranges.push(
-      sql`SELECT * FROM entity_changes WHERE xid = ANY(${arrayLiteral(bounds.xip)}::xid8[])`,
-    );
+  // One equality per in-flight xid, never `xid = ANY(…)`: under the
+  // caller's kind filter (`kind = ANY(…)`), Postgres 16 may scan
+  // `(kind, xid)` by the kind alone and test an xid list as a filter,
+  // reading every row of the kind back to the GC horizon whenever its
+  // statistics hold few rows of that kind (#2043; 17 makes both index
+  // conditions). An equality on the second column is an index condition
+  // on every major, beside the kinds on the first.
+  for (const xid of bounds.xip) {
+    ranges.push(sql`SELECT * FROM entity_changes WHERE xid = ${xid}::xid8`);
   }
   // The marked transaction's own rows: Postgres counts its own xid as
   // visible in its snapshots, but a later write by it must still
