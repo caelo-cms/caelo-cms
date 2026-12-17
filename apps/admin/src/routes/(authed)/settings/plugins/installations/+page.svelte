@@ -268,6 +268,28 @@
         </section>
       {/if}
 
+      {#if entry.starting && entry.starting.kind === 'reviewable'}
+        {@const starting = entry.starting}
+        <section class="space-y-3 rounded border border-amber-500 p-3" data-testid="installation-starting-{entry.slug}">
+          <h3 class="font-semibold">Update to version {starting.version} is approved, but starting it did not complete</h3>
+          <p class="text-sm">{submitted(starting)} Approved by {starting.approvedBy ?? "someone"} on {shortUtc(starting.approvedAt)}. Version {entry.current?.version} keeps running until it starts.</p>
+          {@render sourceDetails(starting, `Source and manifest of version ${starting.version}`)}
+          <form method="post" action="?/retry" use:enhance>
+            <input type="hidden" name="_csrf" value={data.csrfToken} />
+            <input type="hidden" name="installationId" value={starting.id} /><Button type="submit" variant="outline">Retry approved installation</Button>
+          </form>
+          <div class="flex flex-wrap gap-2">
+            {#each starting.manifest.requestedCapabilities ?? [] as capability}
+              <form method="post" action="?/revoke" use:enhance use:confirmSubmit={{ title: `Revoke ${capability} from the update of ${starting.slug}?`, description: "The update is cancelled; the running version is unchanged.", confirmLabel: "Revoke" }}>
+                <input type="hidden" name="_csrf" value={data.csrfToken} />
+                <input type="hidden" name="installationId" value={starting.id} /><input type="hidden" name="capability" value={capability} />
+                <Button type="submit" disabled={untilHydrated()} variant="outline">Revoke {capability} from the update</Button>
+              </form>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
       {#if entry.current && entry.current.kind === 'reviewable'}
         {@const current = entry.current}
         <section class="space-y-3" data-testid="installation-current-{entry.slug}">

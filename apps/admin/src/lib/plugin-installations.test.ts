@@ -56,6 +56,36 @@ describe("groupInstallations (#2047)", () => {
     expect(entry?.history.map((h) => h.row.submittedAt)).toEqual(["2026-12-16T10:00:00Z"]);
   });
 
+  it("a pending version submitted before the one approved since is no update (Codex, #2048)", () => {
+    // 1.0.1 and 1.0.2 were submitted, the Owner approved 1.0.2; 1.0.1 stays
+    // `pending` in the database.
+    const [entry] = groupInstallations([
+      row("p1", "a", "active", "2026-12-17T11:00:00Z"),
+      row("p1", "a", "pending", "2026-12-17T10:00:00Z"),
+    ]);
+    expect(entry?.waiting).toBeNull();
+    expect(entry?.history.map((h) => [h.row.status, h.note])).toEqual([["pending", "superseded"]]);
+    // A pending version submitted after the running one is an update.
+    const [later] = groupInstallations([
+      row("p1", "a", "active", "2026-12-17T11:00:00Z"),
+      row("p1", "a", "pending", "2026-12-17T12:00:00Z"),
+    ]);
+    expect(later?.waiting?.submittedAt).toBe("2026-12-17T12:00:00Z");
+  });
+
+  it("an approved update that did not start stays actionable beside the running version (Codex, #2048)", () => {
+    const [entry] = groupInstallations([
+      row("p1", "a", "active", "2026-12-17T10:00:00Z"),
+      row("p1", "a", "approved", "2026-12-17T11:00:00Z"),
+      row("p1", "a", "pending", "2026-12-17T10:30:00Z"),
+    ]);
+    expect(entry?.current?.status).toBe("active");
+    expect(entry?.starting?.status).toBe("approved");
+    // Submitted before the approved update: superseded, not waiting.
+    expect(entry?.waiting).toBeNull();
+    expect(entry?.history.map((h) => h.note)).toEqual(["superseded"]);
+  });
+
   it("a first submission waits, with nothing current", () => {
     const [entry] = groupInstallations([row("p1", "new", "pending", "2026-12-17T10:00:00Z")]);
     expect(entry?.current).toBeNull();
