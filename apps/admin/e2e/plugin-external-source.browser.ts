@@ -75,7 +75,7 @@ test("the Owner approves a plugin with an external source, sees it in Settings â
   });
   await page.getByRole("button", { name: "Submit package for review" }).click();
   const review = page.getByTestId(`installation-${slug}`);
-  await expect(review).toContainText("Review: pending");
+  await expect(review).toContainText("Version 1.0.0 waiting for your review");
   // What the Owner approves: the address, how often, and what happens to the table.
   const sources = review.getByTestId(`installation-sources-${slug}`);
   await expect(sources).toContainText(address);
