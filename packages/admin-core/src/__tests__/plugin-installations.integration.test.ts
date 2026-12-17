@@ -307,7 +307,9 @@ it("revoking a pending update preserves the active version and cancels its prepa
   });
   const next = (await call("plugins.stage_installation", {
     manifest: { ...manifest, slug: "installation-update", version: "1.0.1" },
-    source: `${source.replaceAll(manifest.slug, "installation-update")}\n// update`,
+    // The code names the version its manifest names, or the package could
+    // never start (the definition check refuses it at submission).
+    source: `${source.replaceAll(manifest.slug, "installation-update").replace('version:"1.0.0"', 'version:"1.0.1"')}\n// update`,
   })) as Awaited<ReturnType<typeof stage>>;
   const nextApproval = (await call(
     "plugins.approve_installation",
