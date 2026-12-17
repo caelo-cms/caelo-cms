@@ -418,6 +418,9 @@ grants AS (
     CROSS JOIN LATERAL aclexplode(att.attacl) a
     JOIN grantees g ON g.oid = a.grantee
    WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+     -- PostgreSQL 16 keeps a dropped column's privileges (17 clears them);
+     -- nobody can use them.
+     AND NOT att.attisdropped
   UNION ALL
   SELECT g.rolname, 'schema ' || n.nspname::text
     FROM pg_namespace n
@@ -711,6 +714,7 @@ SELECT g.rolname, 'column ' || c.oid::regclass::text || '.' || att.attname::text
   JOIN pg_class c ON c.oid = att.attrelid
   CROSS JOIN LATERAL aclexplode(att.attacl) a
   JOIN grantees g ON g.oid = a.grantee
+ WHERE NOT att.attisdropped
 UNION
 SELECT g.rolname, 'schema ' || n.nspname::text
   FROM pg_namespace n

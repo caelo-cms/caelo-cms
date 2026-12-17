@@ -168,7 +168,9 @@ BEGIN
            a.is_grantable, g.rolname
       FROM pg_attribute att CROSS JOIN LATERAL aclexplode(att.attacl) a
       JOIN pg_roles g ON g.oid = a.grantee
-     WHERE att.attacl IS NOT NULL AND m ? g.rolname
+     -- A dropped column keeps its privileges on PostgreSQL 16 (17 clears
+     -- them) under a name no GRANT can name: not a column of the table.
+     WHERE att.attacl IS NOT NULL AND NOT att.attisdropped AND m ? g.rolname
     UNION ALL
     SELECT 'SCHEMA', quote_ident(n.nspname), NULL, a.privilege_type, a.is_grantable, g.rolname
       FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a

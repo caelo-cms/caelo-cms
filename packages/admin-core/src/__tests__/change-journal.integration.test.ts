@@ -85,7 +85,12 @@ async function asSystem<T>(query: (tx: SQL) => Promise<T>): Promise<T> {
   }
 }
 
-/** The journal rows of one entity, oldest transaction first. */
+/**
+ * The journal rows of one entity, oldest transaction first. Table names in
+ * byte order: the database's collation would order `modules` before
+ * `module_snapshots` on glibc (Debian's postgres, Cloud SQL) and after it on
+ * musl (the Alpine image CI runs).
+ */
 async function journalOf(rowId: string): Promise<JournalRow[]> {
   return asSystem(
     (tx) =>
@@ -95,7 +100,7 @@ async function journalOf(rowId: string): Promise<JournalRow[]> {
              site_snapshot_id::text AS site_snapshot_id, prev_snapshot_id::text AS prev_snapshot_id,
              op_name
         FROM entity_changes WHERE row_id = ${rowId}
-       ORDER BY xid, table_name` as Promise<JournalRow[]>,
+       ORDER BY xid, table_name COLLATE "C"` as Promise<JournalRow[]>,
   );
 }
 

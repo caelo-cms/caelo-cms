@@ -32,7 +32,12 @@ import {
 import { releaseManifestDigest } from "@caelo-cms/plugin-sandbox";
 import { definePlugin, manifestFromDefinition, type PluginDefinition } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { CAELO_VERSION, type ExecutionContext, type ReleasePlugin } from "@caelo-cms/shared";
+import {
+  CAELO_VERSION,
+  type ExecutionContext,
+  parseVersion,
+  type ReleasePlugin,
+} from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { formatCaeloUpdate } from "../ai/tools/caelo-updates.js";
 import {
@@ -50,7 +55,8 @@ const P = "t1894";
 const SLUG = `${P}-preapproved`;
 const OWNER_EMAIL = `${P}-owner@example.com`;
 const EDITOR_EMAIL = `${P}-editor@example.com`;
-const [MAJ, MIN, PAT] = CAELO_VERSION.split(".").map(Number) as [number, number, number];
+// A release candidate (`0.12.38-rc.1`) parses too: never split a version on ".".
+const { major: MAJ, minor: MIN, patch: PAT } = parseVersion(CAELO_VERSION);
 const NEXT = `${MAJ}.${MIN}.${PAT + 1}`;
 
 const SYSTEM: ExecutionContext = {
