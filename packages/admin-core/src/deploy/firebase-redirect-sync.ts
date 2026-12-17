@@ -32,6 +32,7 @@
 import type { RedirectTableRow } from "@caelo-cms/shared";
 import type { DeployTarget } from "@caelo-cms/static-generator";
 import { hasCurrentGatewayRewrite, withCurrentGatewayRewrite } from "./firebase-gateway-rewrite.js";
+import { type FirebaseCall, LIST_PAGE_SIZE } from "./firebase-live-version.js";
 import { firebaseRedirectsFromPlan, sameFirebaseRedirects } from "./firebase-redirects.js";
 import {
   type FirebaseVersionConfig,
@@ -41,11 +42,7 @@ import {
 import { planRedirectSync } from "./redirect-sync-plan.js";
 import type { RedirectSyncResult } from "./static-publisher.js";
 
-/** A Firebase Hosting REST call, authorised by the caller. */
-export type FirebaseCall = <T>(
-  path: string,
-  init?: { method?: string; body?: string },
-) => Promise<T>;
+export type { FirebaseCall };
 
 interface VersionConfig extends FirebaseVersionConfig {
   readonly redirects?: readonly unknown[];
@@ -75,7 +72,7 @@ async function versionFiles(
       files?: { path: string; hash: string }[];
       nextPageToken?: string;
     }>(
-      `sites/${site}/versions/${versionId}/files${pageToken ? `?pageToken=${encodeURIComponent(pageToken)}` : ""}`,
+      `sites/${site}/versions/${versionId}/files?pageSize=${LIST_PAGE_SIZE}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}`,
     );
     for (const f of page.files ?? []) files.set(f.path, f.hash);
     pageToken = page.nextPageToken;

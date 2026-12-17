@@ -287,7 +287,12 @@ import {
 } from "./ops/deploy-run-lifecycle.js";
 import { getDeployRunOriginOp } from "./ops/deploy-run-origin.js";
 import { stageStatusOp } from "./ops/deploy-stage-status.js";
-import { finishTriggerOp, startTriggerOp, triggerDeployOp } from "./ops/deploy-trigger.js";
+import {
+  finishTriggerOp,
+  startTriggerOp,
+  supersededStagedLocationsOp,
+  triggerDeployOp,
+} from "./ops/deploy-trigger.js";
 import { databaseActivityOp } from "./ops/diagnostics.js";
 import { hostingStatusOp, reconnectHostingDomainOp } from "./ops/domain_hosting.js";
 import {
@@ -1296,6 +1301,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // #1211 — deploy.trigger's steps: it holds no transaction while it builds.
   registry.register(startTriggerOp);
   registry.register(finishTriggerOp);
+  registry.register(supersededStagedLocationsOp);
   registry.register(renewDeployRunLeaseOp);
   registry.register(acquireStagingPublicationOp);
   registry.register(failDeployRunOp);

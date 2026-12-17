@@ -32,6 +32,17 @@
  * gcp by server-side copies from the live bucket (no byte passes the
  * admin), on gcp-firebase (Hosting files cannot be read back) by uploading
  * each file once.
+ *
+ * Epic #1872 — a build can also be told as "the served build, except these
+ * paths" ({@link GcsSlotSync.startFrom}): the caller hands over what it
+ * wrote and names what it removed, and the sync carries the rest over from
+ * the served build's manifest in one pass in memory, with a server-side copy
+ * only for a file the slot being filled lacks. So a Stage that changes one
+ * page makes no call per file of the site. The two manifests are still read
+ * whole when the sync opens and one is written whole at its end. Media and
+ * fonts are not carried: every build names the ones it references, and the
+ * manifest lists them apart (`assets`) so the next build knows which of its
+ * base's paths they are.
  */
 
 import {
@@ -70,6 +81,9 @@ export interface SlotSyncSummary {
 
 /** The env var naming the private staging bucket on the admin (gcp, gcp-firebase). */
 export const STAGING_BUCKET_ENV = "CAELO_STAGING_BUCKET";
+
+/** A file a build took over unchanged from the served build it started from: its path and entry. */
+export type CarriedFile = readonly [path: string, entry: StagedFileEntry];
 
 /** A slot of a GCS staging bucket being synced to one build. */
 export class GcsSlotSync {
@@ -125,6 +139,22 @@ export class GcsSlotSync {
   #written = 0;
   #unchanged = 0;
   #state: "open" | "finished" | "aborted" = "open";
+  /**
+   * Epic #1872 — the served build this sync starts from ({@link startFrom}):
+   * the slot's build is that build except for what is taken or removed.
+   * Null: every file of the build is handed over ({@link take}, {@link keep}).
+   */
+  #startedFrom: {
+    readonly files: StagedManifest["files"];
+    /** Its media and fonts: never carried over, never removed. */
+    readonly assets: ReadonlySet<string>;
+  } | null = null;
+  /** With a served build to start from: its paths this build drops ({@link remove}). */
+  readonly #removed = new Set<string>();
+  /** With a served build to start from: its untouched files, once they are in the slot's list ({@link carryBaseOver}). */
+  #carried: Promise<readonly CarriedFile[]> | null = null;
+  /** The media and fonts the build references ({@link takeAsset}); the manifest names them. */
+  readonly #assets = new Set<string>();
 
   private constructor(
     bucket: Bucket,
@@ -290,6 +320,15 @@ export class GcsSlotSync {
     return entry;
   }
 
+  /**
+   * Epic #1872 — the provider's hash of `path` in the build staging serves,
+   * or null when that build has no such path (or there is none).
+   */
+  servedHash(path: string): string | null {
+    const files = this.#served?.manifest.files;
+    return files && Object.hasOwn(files, path) ? (files[path]?.hash ?? null) : null;
+  }
+
   /** #1881 — the bytes of `path` in the served build (a provider that lacks them asks). */
   async servedBytes(path: string): Promise<Buffer> {
     const served = this.#served;
@@ -309,6 +348,141 @@ export class GcsSlotSync {
       await this.#bucket.file(stagedFileKey(served.location, path)).copy(destination);
     });
     return entry;
+  }
+
+  /**
+   * Epic #1872 — make the slot's build the build staging serves, except for
+   * what is taken or removed after this call: the caller hands over only
+   * what changed, not one call per file of the site. Before the first file.
+   *
+   * @returns false when staging serves no build of run `runId`, or one
+   *   staged before manifests named their assets (the sync could not tell
+   *   that build's files from its media); the caller then hands over every
+   *   file.
+   */
+  startFrom(runId: string): boolean {
+    if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
+    if (this.#startedFrom !== null || this.#files.size > 0) {
+      throw new Error("staging slot: a build names its base once, before its first file");
+    }
+    const served = this.#served?.manifest;
+    if (!served || served.runId !== runId || served.assets === undefined) return false;
+    this.#startedFrom = { files: served.files, assets: new Set(served.assets) };
+    return true;
+  }
+
+  /**
+   * With a served build to start from ({@link startFrom}): `path` is not
+   * part of this build. Only a file that build wrote: its media and fonts
+   * come and go with the build's references ({@link takeAsset}). A path
+   * taken after its removal is part of the build again; a path removed
+   * after it was taken is refused (its bytes may be in the slot already).
+   */
+  remove(path: string): void {
+    if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
+    const from = this.#startedFrom;
+    if (from === null) {
+      throw new Error(
+        `staging slot: ${path} was to be removed, but the build names no base it could be removed from`,
+      );
+    }
+    if (this.#carried !== null) {
+      throw new Error(`staging slot: ${path} was removed after the base's files were carried over`);
+    }
+    if (!Object.hasOwn(from.files, path)) {
+      throw new Error(
+        `staging slot: ${path} was to be removed, but the build staging serves does not list it. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+      );
+    }
+    if (from.assets.has(path)) {
+      throw new Error(
+        `staging slot: ${path} was to be removed, but it is a media file or font the served build references, not a file a build writes. A build's references say which of those it has.`,
+      );
+    }
+    if (this.#files.has(path)) {
+      throw new Error(`staging slot: ${path} was written to the build and then removed`);
+    }
+    if (this.#removed.has(path)) throw new Error(`staging slot: ${path} was removed twice`);
+    this.#removed.add(path);
+  }
+
+  /**
+   * Take a media file or font the build references (not a file it wrote).
+   * The manifest names these apart: a later build that starts from this one
+   * takes its own references, so one this build no longer names is gone
+   * from that build without anyone removing it.
+   *
+   * Where the served build this one starts from has a file of its own at
+   * `path`, the build must have removed that file (the path is the asset's
+   * now); a file it took over cannot also be an asset.
+   */
+  async takeAsset(
+    path: string,
+    entry: StagedFileEntry,
+    write: (destination: File) => Promise<void>,
+  ): Promise<void> {
+    const from = this.#startedFrom;
+    if (
+      from !== null &&
+      !this.#files.has(path) &&
+      Object.hasOwn(from.files, path) &&
+      !from.assets.has(path) &&
+      !this.#removed.has(path)
+    ) {
+      throw new Error(
+        `staging slot: ${path} is both a file the build took over from the served build and a media file or font it references. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+      );
+    }
+    this.#assets.add(path);
+    await this.take(path, entry, write);
+  }
+
+  /**
+   * With a served build to start from ({@link startFrom}): put its files
+   * that this build neither wrote nor removed into the slot's list, once,
+   * after the build's last file and last asset. A file the slot being filled
+   * already holds costs nothing; one it lacks or holds with other bytes is
+   * copied from the served slot, server-side. The slot is one Stage behind
+   * the served one, so those are the files the Stage before this one
+   * changed. The served build's media and fonts are not carried: the build
+   * took the ones it references ({@link takeAsset}).
+   *
+   * One pass over the served manifest in memory, no request per file: both
+   * manifests were read when the sync opened.
+   *
+   * @returns the files carried over, for a provider that names every file
+   *   of a build (Hosting); empty for a build that hands over every file.
+   */
+  carryBaseOver(): Promise<readonly CarriedFile[]> {
+    // Asked twice (the publisher, then finish): carried once.
+    this.#carried ??= this.#carryBaseOver();
+    return this.#carried;
+  }
+
+  async #carryBaseOver(): Promise<readonly CarriedFile[]> {
+    if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
+    const from = this.#startedFrom;
+    const served = this.#served;
+    if (from === null || served === null) return [];
+    const carried: CarriedFile[] = [];
+    for (const [path, entry] of Object.entries(from.files)) {
+      if (this.#files.has(path) || this.#removed.has(path) || from.assets.has(path)) continue;
+      carried.push([path, entry]);
+      await this.#take(path, entry, async (destination) => {
+        await this.#bucket.file(stagedFileKey(served.location, path)).copy(destination);
+      });
+    }
+    return carried;
+  }
+
+  /** Whether the build names `path` (a file taken so far, or carried over). */
+  has(path: string): boolean {
+    return this.#files.has(path);
+  }
+
+  /** The paths the build names so far (after {@link carryBaseOver}: every path of the build). */
+  paths(): IterableIterator<string> {
+    return this.#files.keys();
   }
 
   /** The slot being filled. */
@@ -336,6 +510,25 @@ export class GcsSlotSync {
    *   are named too: the checkpoints then name both runs for them.
    */
   async take(
+    path: string,
+    entry: StagedFileEntry,
+    write: (destination: File) => Promise<void>,
+    writtenBy?: string,
+  ): Promise<void> {
+    if (this.#carried !== null) {
+      throw new Error(
+        `staging slot: ${path} arrived after the base's files were carried over; a file of the build comes before that`,
+      );
+    }
+    // A path the build removed and then wrote is part of the build again,
+    // with the bytes written (a deleted page's path that a site file takes:
+    // the build names its pages' removals before it writes the site files).
+    this.#removed.delete(path);
+    await this.#take(path, entry, write, writtenBy);
+  }
+
+  /** {@link take}, also for the base's files as they are carried over. */
+  async #take(
     path: string,
     entry: StagedFileEntry,
     write: (destination: File) => Promise<void>,
@@ -433,6 +626,9 @@ export class GcsSlotSync {
     siteHeaders: SiteHeaderSet | null;
   }): Promise<SlotSyncSummary> {
     if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
+    // A build that starts from the served one: what nobody wrote or removed
+    // is the base's (a caller that needs the list first has carried it over).
+    await this.carryBaseOver();
     this.#state = "finished";
     this.#wakeAllWaiters();
     await Promise.all(this.#inflight.keys());
@@ -456,6 +652,9 @@ export class GcsSlotSync {
       pageUrlStyle: args.pageUrlStyle,
       files: Object.fromEntries([...this.#files].sort(([a], [b]) => (a < b ? -1 : 1))),
       ...(args.siteHeaders ? stagedHeaderFields(args.siteHeaders) : {}),
+      // Epic #1872 — always written, also when empty: it is what lets the
+      // next Stage start from this build.
+      assets: [...this.#assets].sort(),
     };
     await bucketWrite(this.#bucket.name, () =>
       this.#bucket.file(stagedManifestKey(this.#location)).save(JSON.stringify(manifest), {

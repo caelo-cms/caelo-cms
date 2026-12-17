@@ -56,9 +56,10 @@ describe("effectiveOutDir", () => {
 });
 
 describe("promoteReadsStagingSlot", () => {
-  it("only the GCS publisher copies Publish live out of the staging slot", () => {
+  it("the cloud publishers take Publish live from the staging slot; self-hosted does not", () => {
     expect(gcsStaticPublisher.promoteReadsStagingSlot).toBe(true);
-    expect(firebaseHostingPublisher.promoteReadsStagingSlot).toBeUndefined();
+    // Epic #1872 — a Stage's Hosting version names only what it changed.
+    expect(firebaseHostingPublisher.promoteReadsStagingSlot).toBe(true);
     expect(selfHostedStaticPublisher.promoteReadsStagingSlot).toBeUndefined();
   });
 });

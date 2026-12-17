@@ -6,7 +6,9 @@
  * deploy-lease.ts).
  *
  * On gcp a Publish live copies the staged build out of the slot it was
- * staged in (`promoteReadsStagingSlot`), while a Stage fills the slot
+ * staged in (`promoteReadsStagingSlot`), and on gcp-firebase it reads its
+ * files, config and any bytes Hosting lacks from there (epic #1872: a
+ * Stage's Hosting version names only what it changed), while a Stage fills the slot
  * staging does not serve. The two meet only when a Stage would refill the
  * slot a Publish live is copying: staging serves the other slot because a
  * later Stage finished meanwhile. So each holds the lease of its slot, and

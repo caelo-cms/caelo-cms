@@ -234,6 +234,7 @@ export {
 } from "./pipeline/transports.js";
 export {
   chunkedFileStream,
+  chunkedStream,
   digestBytes,
   digestFile,
   digestProfile,
