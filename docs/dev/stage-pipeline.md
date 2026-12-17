@@ -1088,10 +1088,51 @@ site. Seconds are at 50,000 pages on the smallest install's caps (section
 14).
 
 - The site read, the plan and the bundle: every page's row is read from
-  Postgres (1.4 s), every face is digested and every row of the record is
-  read to compare them (1.6 s), and the bundle is encoded and written again
-  (0.7 s). The way out is the one content reuse took: keep each page's site
-  row with the record and read only the pages the journal names.
+  Postgres (1.2 to 1.4 s), every face is digested and every row of the
+  record is read to compare them (1.2 to 1.6 s), and the bundle is encoded
+  and written again (0.2 to 0.7 s). The way out is the one content reuse
+  took: keep each page's site row with the record and read only the pages
+  the journal names. Parked (decision 2026-12-17: a Stage of one page at
+  50,000 pages is about 7 s without it, under the 10 s target). Why it is
+  more than a change of the read: the coordinator holds the whole site in
+  memory, and about fifteen of its parts use that: the site read, the site
+  context (`siteContextOf`: list data, link index, targets), the faces and
+  the planner's view (`facesOf`, `planNowOf`), the record's rows
+  (`loadRecordedPages`), the bundle (`encodeBundle`), the chunk plan and
+  the kept pages, the sample's strata, the page files a pack may not take
+  (`pack-check.ts`), the record's loops over every face, the assembly's
+  page set and the pages live shows outside the build. Four steps, each
+  green and measured on its own; the estimates are for a Stage of one page
+  at 50,000 pages on the smallest install:
+  - **A1, the site rows kept by segment.** Each page's row (what
+    `PageFaceRow` and `PageRow` hold, with its face digests) kept as
+    `rows/<run>/<segment>.json`, named by the record as the entries are.
+    A Stage drains the journal first, reads from Postgres only the pages
+    `stage_changed_keys` names (`page:<id>`: the page's row, its SEO row,
+    its terms) and the live states recorded after the record's live head,
+    and rereads every page where a change reaches them wholesale (the site
+    language, by the site key). Safety net as for content reuse: a sample
+    of kept rows read from Postgres and compared on every Stage, a
+    difference files the bug and reads every page; the rebuild op empties
+    the record; a maintained == rebuilt test. On its own it still reads
+    every segment's rows from the store (about 25 MB at 50,000 pages). Saves
+    the Postgres scans of the site read: about 0.8 to 1.0 s, and most of a
+    one-page Stage's Postgres CPU.
+  - **A2, the bundle by segment.** The `targets` and `pages` segments of
+    section 5 split by page-id segment, content-addressed; a Stage names
+    the kept objects of segments without a changed row and encodes and
+    writes only the others. A format change of section 5 (announce it; the
+    render job reads 256 references per segment kind). About 0.2 s.
+  - **A3, the plan by generation.** Faces digested and compared only for
+    the pages whose row changed; record rows read for those and for the
+    readers of changed keys (`recordReader` is indexed already). About 1.0
+    to 1.4 s.
+  - **A4, the coordinator without the whole site.** The parts that use
+    every page take it from summaries instead (the sample's strata per
+    segment, the page files from the routing manifest, counts), and the
+    rows of unchanged segments are no longer read. About 0.3 to 0.6 s, and
+    the coordinator's memory no longer grows with the site in a small
+    Stage.
 - The files that list every page in one file: the routing manifest is
   read from the served build and written whole (one read and one write of
   it per Stage, decision 2026-12-16), the summary of every segment is
@@ -1107,11 +1148,21 @@ site. Seconds are at 50,000 pages on the smallest install's caps (section
   plugin host's render helpers themselves pull in 370 of these modules, so
   slimming a shard is an untangling inside the plugin host and the Query
   API's entry, not a second entry point.
-- `deploy.trigger`'s start writes the render fingerprint with a row per
-  published page into the run row (1.1 s, #553), and the quality audit
-  lists every page when it starts (1.3 s after the run; the audit keeps its
-  per-page facts by the generator's record until the audit-facts work
-  lands).
+- `deploy.trigger`'s start writes the render fingerprint with an entry per
+  published page into the run row (0.9 to 1.1 s at 50,000 pages, #553:
+  `page:<id>`, the digest of its template, in
+  `ops/quality/render-fingerprint.ts`). Publish live's gate compares it
+  with main page by page (a page published, deleted or given another
+  template is named). Keeping the page part per segment would make it one
+  read of the changed segments, but the gate then needs the page detail of
+  a changed segment from somewhere else (the Stage's record); a design of
+  its own, about 0.9 s. Parked.
+- The quality audit lists every page of the committed record when it
+  starts (0.9 s after the run at 50,000 pages, `storedFactsOf` in
+  `ops/quality/lifecycle.ts`, pages of 2,000): its findings checks judge
+  every page on every Stage (#727). An audit of what a Stage changed, with
+  the other pages' findings kept, is the audit's own design; about 0.9 s.
+  Parked.
 - The chrome splice: a change every page shows (the header menu) and the
   first Stage after an update render every page again, from kept content.
   At 50,000 pages with three shards that is 102 s.
@@ -1316,6 +1367,29 @@ the audit, whose heap (1.1 GB) was still there when they began.
 What these Stages keep for the next one: the entries object 76.5 MB (1.6 KB
 a page) and the faces 10.4 MB. The coordinator's process, started for the
 cold Stage, held 305 MB before it and 1,330 MB at its peak.
+
+**Entries by segment, paired, 7,240 pages, 3 shards** (run 49946542092,
+AMD EPYC 9V74, head 38f2470ae: the entries kept by segment, the site
+files from segment summaries, every entry held to the plan; trusted
+shards):
+
+| Stage | generator | pipeline | Postgres CPU s | admin CPU s | shard CPU s |
+|---|---|---|---|---|---|
+| cold | 128.1 s | 30.5 s | 17.4 → 5.0 | 62.2 → 11.9 | 50.1 |
+| update | 97.4 s | 25.8 s | 12.2 → 1.6 | 50.2 → 7.6 | 51.4 |
+| header menu | 90.1 s | 26.2 s | 11.9 → 1.1 | 49.7 → 7.0 | 51.8 |
+| one page, three in a row | 6.7, 6.5, 8.4 s | 6.0, 4.5, 3.7 s | about 1.0 → 0.4 | 3.5 → 2.2, 1.1, 1.0 | 0.5 |
+
+What a Stage writes for the next one: a Stage of one page 256 to 263 KB
+(its segment and the summary of every segment, about 210 KB at this size),
+against 11 MB before; a Stage that renders every page 11.5 MB. Reading the
+entries took 3 to 10 ms and writing them 2 to 8 ms, the site files without
+the mirror 40 to 90 ms (the routing manifest patched, 20 to 63 ms). What is
+left of a Stage of one page here: its shard (1.7 to 2.2 s, a boot of about
+1 s), the audit's page list after the run (0.46 to 0.96 s), the site read
+(0.21 to 0.30 s), the plan (0.19 to 0.24 s: faces 62 to 71 ms, record rows
+16 to 102 ms), the mirror into `current/` (0.27 to 0.31 s, a development
+checkout only). The first of the three copied the served tree (1.06 s).
 
 **A Stage of one page, part by part** (pipeline only, 7,240 pages, run
 49325193375, AMD EPYC 7763; three such Stages in a row, 5.8 s, 5.2 s and
