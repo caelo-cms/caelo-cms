@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1212 — what a pipeline Stage changes against the live record, by
+-- 1242 — what a pipeline Stage changes against the live record, by
 -- generation (epic #1872, docs/dev/stage-pipeline.md, "The record").
 --
 -- A Stage keeps, for the Publish live that ships it, every page that
@@ -11,7 +11,7 @@
 -- (5.5 s of a one-page Stage at 50,000 pages on the smallest database).
 --
 -- A Stage built by the pipeline keeps the same set by generation instead,
--- like its record (1210):
+-- like its record (1240):
 --
 --   stage_pipeline_changes — one row per page that differs from live and
 --       generation span. A Stage writes generation gen: a row only for a
@@ -79,7 +79,7 @@ BEGIN
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
     EXECUTE format('DROP POLICY IF EXISTS %I ON %I', t || '_authenticated_scope', t);
-    -- As the record's tables (1210): the Stage as system, the actor who
+    -- As the record's tables (1240): the Stage as system, the actor who
     -- staged, the Publish live that reads a Stage's changes.
     EXECUTE format(
       'CREATE POLICY %I ON %I '
@@ -89,7 +89,7 @@ BEGIN
   END LOOP;
 END $$;
 
--- A deleted deploy target takes the change rows with it (1210's trigger,
+-- A deleted deploy target takes the change rows with it (1240's trigger,
 -- with the new table).
 CREATE OR REPLACE FUNCTION caelo_stage_pipeline_on_target_delete() RETURNS trigger
 LANGUAGE plpgsql

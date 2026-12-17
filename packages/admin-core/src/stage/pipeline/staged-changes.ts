@@ -2,7 +2,7 @@
 
 /**
  * Epic #1872 (the Stage pipeline) — what a Stage changes against the live
- * record, kept by generation (migration 1212; docs/dev/stage-pipeline.md,
+ * record, kept by generation (migration 1242; docs/dev/stage-pipeline.md,
  * "The record"; docs/dev/search-engine-feed.md for what the set is).
  *
  * A Stage keeps every page that differs from what is live, for the Publish

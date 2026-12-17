@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1210 — the Stage pipeline's record (epic #1872, docs/dev/stage-pipeline.md,
+-- 1240 — the Stage pipeline's record (epic #1872, docs/dev/stage-pipeline.md,
 -- "The record").
 --
 -- A Stage built by the pipeline keeps in Postgres only what an incremental

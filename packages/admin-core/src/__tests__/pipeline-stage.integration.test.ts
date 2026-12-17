@@ -6,7 +6,7 @@
  * compared with the oracle: a build of every page by the generator from the
  * same state and the same run start, file for file and byte for byte.
  *
- * A Stage of the pipeline plans from its own record (migration 1210) and
+ * A Stage of the pipeline plans from its own record (migration 1240) and
  * renders only the pages a change reaches; the others keep their files and
  * give the site files their entries from their kept pack indexes. Where a
  * mutation reaches few pages the Stage must also have rendered few.

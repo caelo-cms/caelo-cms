@@ -14,7 +14,7 @@ Cloud Run has one CPU quota per project and region, shared by the services and e
 | Budget and the quotas an Owner asks for | `job-capacity/budget.ts` |
 | Booking, admission, helpers, the sweep | `job-capacity/ledger.ts`, ops in `ops/job_capacity.ts` |
 | Pieces of elastic work | `ops/job_pieces.ts` |
-| Tables (migration 0920; 1215 adds the role `render`) | `job_capacity_bookings`, `job_capacity_budget`, `job_pieces` |
+| Tables (migration 0920; 1243 adds the role `render`) | `job_capacity_bookings`, `job_capacity_budget`, `job_pieces` |
 | What a kind books | `ReportingJobKindDef.capacity` (`reporting-jobs/kind.ts`) |
 | The Owner's view | Settings → Deployments → Job capacity (`apps/admin/src/lib/components/CloudCapacityCard.svelte`) |
 

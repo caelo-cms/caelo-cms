@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1211 — the Stage pipeline keeps the content it read (epic #1872,
+-- 1241 — the Stage pipeline keeps the content it read (epic #1872,
 -- docs/dev/stage-pipeline.md, "Content reuse").
 --
 -- A Stage that renders every page again although no content changed (the

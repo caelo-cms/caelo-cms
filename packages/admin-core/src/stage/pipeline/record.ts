@@ -3,7 +3,7 @@
 /**
  * Epic #1872 (the Stage pipeline) — the pipeline's record in Postgres:
  * what an incremental Stage must look up, and nothing else
- * (`docs/dev/stage-pipeline.md`, "The record"; migration 1210).
+ * (`docs/dev/stage-pipeline.md`, "The record"; migration 1240).
  *
  * Per page one narrow row (its digests, the pack that holds its index, the
  * group of shared read keys it names) and its read keys outside that group;

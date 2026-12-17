@@ -841,7 +841,7 @@ one registered operation is the rebuild, `stage_pipeline.rebuild`.
 ## 12. The record (lean bookkeeping)
 
 Postgres keeps what an incremental Stage must look up; everything else about
-a page lives in its pack index (migration 1210,
+a page lives in its pack index (migration 1240,
 `packages/admin-core/src/stage/pipeline/record.ts`).
 
 | Table | Row | Holds |
@@ -913,7 +913,7 @@ short) collects them before it writes. The kept objects no row names any
 more go with them.
 
 **What a Stage changes against live** (the set Publish live ships with it)
-is kept by generation too (`staged-changes.ts`, migration 1212). The
+is kept by generation too (`staged-changes.ts`, migration 1242). The
 generator's Stage writes the whole set per run, one row per page that
 differs from live, which on a site that was never published is every page
 at every Stage. A pipeline Stage writes a row only for a page whose change

@@ -2,7 +2,7 @@
 
 /**
  * Epic #1872 (the Stage pipeline) — what a Stage changes against live,
- * kept by generation (`stage/pipeline/staged-changes.ts`, migration 1212).
+ * kept by generation (`stage/pipeline/staged-changes.ts`, migration 1242).
  *
  * The invariant: the set a Stage's run reads back is exactly the set its
  * build reported, however few rows the Stage wrote for it. A Stage that

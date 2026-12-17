@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: MPL-2.0
 --
--- 1215 — epic #1872: the capacity ledger books a Stage's render tasks.
+-- 1243 — epic #1872: the capacity ledger books a Stage's render tasks.
 --
 -- A Stage that renders enough pages runs them in the tasks of one execution
 -- of the render job (provisioning render-job-setup.ts, admin-core
