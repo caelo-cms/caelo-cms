@@ -22,7 +22,20 @@ describe("parseVersion", () => {
   });
 
   it("refuses what SemVer refuses", () => {
-    for (const bad of ["v0.12.38", "0.12", "0.12.38-", "0.12.38-rc..1", "0.12.38-rc 1", ""]) {
+    for (const bad of [
+      "v0.12.38",
+      "0.12",
+      "0.12.38-",
+      "0.12.38-rc..1",
+      "0.12.38-rc 1",
+      "",
+      // SemVer §2 and §9: numeric identifiers carry no leading zero.
+      "01.12.38",
+      "0.012.38",
+      "0.12.038",
+      "0.12.38-rc.01",
+      "0.12.38+build.1",
+    ]) {
       expect(() => parseVersion(bad)).toThrow(`invalid Caelo version: ${bad}`);
       expect(SEMVER_PATTERN.test(bad)).toBe(false);
     }
@@ -46,6 +59,14 @@ describe("compareVersions (SemVer 2.0.0 precedence)", () => {
     const shuffled = [...ordered].reverse();
     expect(shuffled.sort(compareVersions)).toEqual(ordered);
     expect(compareVersions(RC, RC)).toBe(0);
+  });
+
+  it("compares numeric identifiers beyond 2^53 exactly", () => {
+    expect(compareVersions("0.12.38-rc.9007199254740993", "0.12.38-rc.9007199254740992")).toBe(1);
+    expect(compareVersions("9007199254740993.0.0", "9007199254740992.0.0")).toBe(1);
+    // An identifier with letters is text, and text sorts after any number.
+    expect(compareVersions("0.12.38-rc.0a", "0.12.38-rc.99")).toBe(1);
+    expect(compareVersions("0.12.38-rc.0", "0.12.38-rc.0")).toBe(0);
   });
 
   it("throws on a string that is not a version", () => {

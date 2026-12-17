@@ -42,9 +42,11 @@ export const CALEO_VERSION = CAELO_VERSION;
  * `X.Y.Z` with an optional pre-release (`0.12.38-rc.1`). The one pattern
  * every reader of a Caelo version uses ({@link parseVersion}, the release
  * manifest's and the update request's schemas), so a release candidate
- * parses the same everywhere.
+ * parses the same everywhere. Numeric identifiers have no leading zero
+ * (SemVer §2, §9); build metadata (`+…`) is not part of a Caelo version.
  */
-export const SEMVER_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+export const SEMVER_PATTERN =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
 
 /**
  * Parsed shape — major/minor/patch + optional pre-release tag.
@@ -83,6 +85,16 @@ export function parseVersion(raw: string = CAELO_VERSION): CaeloVersion {
 }
 
 /**
+ * Two numeric identifiers in order, as the decimal strings they are: SemVer
+ * bounds them by nothing, and `Number` loses precision past 2^53. Without
+ * leading zeros, the longer string is the larger number.
+ */
+function compareNumericIds(a: string, b: string): number {
+  if (a.length !== b.length) return a.length - b.length;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
  * SemVer 2.0.0 §11 precedence of two pre-release tags (`rc.2` < `rc.10`):
  * identifier by identifier, numbers numerically and below text, a shorter
  * list first when all its identifiers are equal.
@@ -97,7 +109,11 @@ export function comparePreReleases(x: string, y: string): number {
     if (q === undefined) return 1;
     const pn = /^\d+$/.test(p);
     const qn = /^\d+$/.test(q);
-    if (pn && qn && Number(p) !== Number(q)) return Number(p) - Number(q);
+    if (pn && qn) {
+      const d = compareNumericIds(p, q);
+      if (d !== 0) return d;
+      continue;
+    }
     if (pn !== qn) return pn ? -1 : 1;
     if (p !== q) return p < q ? -1 : 1;
   }
@@ -113,15 +129,17 @@ export function comparePreReleases(x: string, y: string): number {
  * @throws Error when either is not SemVer (see {@link parseVersion}).
  */
 export function compareVersions(a: string, b: string): number {
-  const x = parseVersion(a);
-  const y = parseVersion(b);
-  for (const k of ["major", "minor", "patch"] as const) {
-    if (x[k] !== y[k]) return x[k] - y[k];
+  const x = SEMVER_PATTERN.exec(a);
+  const y = SEMVER_PATTERN.exec(b);
+  if (!x || !y) throw new Error(`invalid Caelo version: ${x ? b : a}`);
+  for (const i of [1, 2, 3]) {
+    const d = compareNumericIds(x[i] as string, y[i] as string);
+    if (d !== 0) return d;
   }
-  if (x.preRelease === null || y.preRelease === null) {
-    return x.preRelease === y.preRelease ? 0 : x.preRelease === null ? 1 : -1;
-  }
-  return comparePreReleases(x.preRelease, y.preRelease);
+  const xp = x[4] ?? null;
+  const yp = y[4] ?? null;
+  if (xp === null || yp === null) return xp === yp ? 0 : xp === null ? 1 : -1;
+  return comparePreReleases(xp, yp);
 }
 
 /**
