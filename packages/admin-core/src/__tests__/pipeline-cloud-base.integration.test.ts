@@ -30,6 +30,7 @@ import { resolveGeneratorCli, runGenerator } from "../deploy/generator-subproces
 import { setBucketWriteRateForTests, setWriteBackoffForTests } from "../deploy/provider-writes.js";
 import { setStagingBucketForTests } from "../deploy/staging-slots.js";
 import { firebaseHostingPublisher } from "../deploy/static-publisher-firebase.js";
+import { setInstallPipelineBackendForTests } from "../stage/pipeline/stage-build.js";
 import { FakeFirebase } from "./fixtures/fake-firebase-release.js";
 import { type FakeStagingBucket, fakeStagingBucket } from "./fixtures/fake-staging-bucket.js";
 import {
@@ -84,6 +85,10 @@ beforeAll(async () => {
   // Unpaced and quick retries: the pace and the retries have tests of their own.
   setBucketWriteRateForTests(1_000_000);
   setWriteBackoffForTests(1);
+  // What is under test is the publisher's delta; the shards render on the
+  // admin's own disk, as a self-hosted install's do (the render job has
+  // tests of its own).
+  setInstallPipelineBackendForTests({ kind: "local" });
   fake = new FakeFirebase(SITE);
   // Everything but Hosting (the shards' own requests, the database) is real.
   globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
@@ -105,6 +110,7 @@ afterAll(async () => {
   setStagingBucketForTests(null);
   setBucketWriteRateForTests(null);
   setWriteBackoffForTests(null);
+  setInstallPipelineBackendForTests(null);
   mock.module("google-auth-library", () => realGoogleAuthExports);
   for (const [name, value] of Object.entries(savedEnv)) {
     if (value === undefined) delete process.env[name];
