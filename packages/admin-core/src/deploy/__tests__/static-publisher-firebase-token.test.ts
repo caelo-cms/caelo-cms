@@ -35,6 +35,7 @@ import {
   assetReferences,
   writeAssetReferences,
 } from "../../__tests__/fixtures/asset-references.js";
+import { populateRefusalResponse } from "../../__tests__/fixtures/hosting-populate-limit.js";
 
 const realGoogleAuthExports = { ...realGoogleAuth };
 
@@ -100,8 +101,11 @@ class TokenCheckingHosting {
       return json({ name: `sites/${SITE}/versions/v${++this.#seq}` });
     }
     if (route.endsWith(":populateFiles")) {
-      this.seen.push({ kind: "populate", token });
       const files = JSON.parse(String(init?.body)).files as Record<string, string>;
+      // #2034 — more than 1,000 files in one request: refused, as Hosting does.
+      const refused = populateRefusalResponse(files);
+      if (refused) return refused;
+      this.seen.push({ kind: "populate", token });
       return json({
         uploadRequiredHashes: [...new Set(Object.values(files))],
         uploadUrl: `${UPLOAD}v`,

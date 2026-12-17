@@ -61,6 +61,7 @@ import { makePluginContext } from "./capabilities.js";
 import { registerPluginChangeOps } from "./change-consumers.js";
 import { ensureConfigOps } from "./config-handle.js";
 import { rememberWaitingRelease } from "./cost-measure/waiting-release.js";
+import { inspectPluginDefinition } from "./definition-inspect.js";
 import {
   hostSystemActorId,
   type LoadedPlugin,
@@ -97,7 +98,6 @@ import {
   recordPluginError,
   stopRuntimeHeartbeat,
 } from "./runtime-health.js";
-import { runSandbox } from "./sandbox-runtime.js";
 import { pluginWorkerScheduler } from "./scheduler.js";
 import { provisionPluginStorage } from "./tables/provision.js";
 import { pluginToolsRegistry } from "./tools-registry.js";
@@ -954,18 +954,9 @@ export async function activateApprovedExternalPlugin(
       // Inspection runs no SDK call (denySdkCalls); it acts for nobody.
       invocation: { origin: "system", actorId: system.actorId },
     });
-    await runSandbox({
-      source: artifact.source,
-      manifest,
-      operation: "$inspect",
-      // The child compares declarations with the definition; reviewed
-      // markup and files are host data it never needs (and they would
-      // crowd the 1 MB message line).
-      args: { ...manifest, deferralPlaceholders: undefined, clientFiles: undefined },
-      context,
-      authorize: async () => {},
-      denySdkCalls: true,
-    });
+    // The same check ran when the package was submitted
+    // (plugins.stage_installation); the approved artifact is checked again.
+    await inspectPluginDefinition(manifest, artifact.source, context);
     // #1843 (decision 5) — the measurement before activation ran when the
     // package was submitted (cost-measure/sandboxed.ts), and approval
     // refuses a package whose cost per page grows or that was not measured

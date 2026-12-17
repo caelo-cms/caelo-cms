@@ -28,8 +28,10 @@
  *    skips the projection-dirty check.
  *
  * There is no allowance beyond each flow's own noise: what lands in a
- * flow by chance (the plugin host's heartbeat, a cron worker's minute) is
- * kept out of the measurement by the profiler, not allowed for here.
+ * flow by chance (the plugin host's heartbeat, a cron worker's minute, an
+ * MCP token's last-use renewal, what the pool's connections planned
+ * before the flow) is kept out of the measurement by the profiler, not
+ * allowed for here.
  *
  * What it does not hold: growth with the pending work. Both sizes are
  * seeded with the same open changes, so a read that follows the number of

@@ -124,7 +124,6 @@ const writeResult = (value) => {
   write({ kind: "result", value: null, parts });
 };
 const RESERVED = ${reservedEntries};
-const announced = (value) => Array.isArray(value) ? value.length > 0 : value === true;
 const pending = new MapCtor();
 let nextId = 0;
 let callLimit = 1024;
@@ -305,10 +304,13 @@ const execute = async (message) => {
     if ((message.args.hasOnActivate === true) !== (typeof plugin.onActivate === "function")) throw new ErrorCtor("SandboxOnActivateMismatch: the manifest's hasOnActivate must say whether the definition has an onActivate");
     // #1729 — each composition point the manifest announces must name an
     // operation of the definition, and the definition answers no other.
+    // Which points it announces the host decides (definition-inspect.ts):
+    // a declared list source (#1893) is read from data and announces none.
+    const points = message.args.announcedPoints;
     for (const name in RESERVED) {
       const key = RESERVED[name][0];
       const field = RESERVED[name][1];
-      if (announced(message.args[field]) !== (typeof plugin[key] === "string"))
+      if (ArrayIncludes(points, name) !== (typeof plugin[key] === "string"))
         throw new ErrorCtor("SandboxRenderPointMismatch: the manifest's " + field + " must say whether the definition sets " + key);
       if (typeof plugin[key] === "string" && typeof plugin.operations?.[plugin[key]] !== "function")
         throw new ErrorCtor("SandboxRenderPointMissing: " + key + " names no operation of the definition");

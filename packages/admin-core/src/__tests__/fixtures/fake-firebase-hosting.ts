@@ -9,6 +9,7 @@
  */
 
 import { FakeChannelLifetimes } from "./firebase-channel-lifetime.js";
+import { populateRefusalResponse } from "./hosting-populate-limit.js";
 
 const API = "https://firebasehosting.googleapis.com/v1beta1/";
 const UPLOAD = "https://upload.fake-hosting/";
@@ -88,6 +89,9 @@ export class FakeFirebaseHosting {
     if (populate) {
       const id = populate[1] ?? "";
       const files = parsed.files as Record<string, string>;
+      // #2034 — more than 1,000 files in one request: refused, as Hosting does.
+      const refused = populateRefusalResponse(files);
+      if (refused) return refused;
       this.populateSizes.push(Object.keys(files).length);
       this.#populatesInFlight += 1;
       this.peakPopulates = Math.max(this.peakPopulates, this.#populatesInFlight);

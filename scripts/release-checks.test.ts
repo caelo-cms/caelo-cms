@@ -536,6 +536,9 @@ describe("readTags: a failing git is an error, not an empty history (#814 review
       f.git("commit", "-q", "--allow-empty", "-m", "base");
       f.git("tag", "v0.1.0");
       f.git("tag", "not-a-release");
+      // A hand-pushed v-tag that is no SemVer release is left out, not fatal.
+      f.git("tag", "v0.1.01");
+      f.git("tag", "vnext");
       expect(readTags(f.repo)).toEqual(["0.1.0"]);
       // `git show` of a file the tag does not have stays "absent".
       expect(infraContractVersionAt("v0.1.0", f.repo)).toBeNull();

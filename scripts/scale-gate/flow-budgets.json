@@ -2,22 +2,22 @@
   "pages": [362, 3620],
   "flows": {
     "editor page load (3 pages)": {
-      "statements": 944,
-      "buffers": 6114,
+      "statements": 954,
+      "buffers": 6275,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.03
     },
     "notifications and open changes (the editor's side panels)": {
-      "statements": 37,
-      "buffers": 346,
+      "statements": 42,
+      "buffers": 399,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.07
+      "bufferNoise": 0.04
     },
     "preview on the draft (3 pages, first render)": {
-      "statements": 943,
-      "buffers": 4438,
+      "statements": 953,
+      "buffers": 5085,
       "growth": "flat",
       "perPage": {
         "statements": 0.01,
@@ -35,36 +35,36 @@
       }
     },
     "preview on the draft (the same 3 pages again)": {
-      "statements": 897,
-      "buffers": 4012,
+      "statements": 907,
+      "buffers": 4805,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "agent reads (context, page list, one page)": {
-      "statements": 563,
-      "buffers": 3647,
+      "statements": 582,
+      "buffers": 4230,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "agent edit turn (3 content writes, 1 page write)": {
-      "statements": 823,
-      "buffers": 5731,
+      "statements": 837,
+      "buffers": 6527,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "agent translation step (create_variant + content)": {
-      "statements": 3090,
-      "buffers": 40444,
+      "statements": 3032,
+      "buffers": 41771,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "scheduler tick": {
       "statements": 1774,
-      "buffers": 6144,
+      "buffers": 6340,
       "growth": "pages",
       "perPage": {
         "statements": 0,
@@ -75,18 +75,18 @@
     },
     "scheduler tick with nothing due": {
       "statements": 176,
-      "buffers": 250,
+      "buffers": 277,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "Stage (the first after seeding: merge, staging build, finish)": {
-      "statements": 2367,
-      "buffers": 231014,
+      "statements": 2348,
+      "buffers": 232244,
       "growth": "pages",
       "perPage": {
         "statements": 0.56,
-        "buffers": 545.6
+        "buffers": 545.8
       },
       "noise": 0.02,
       "bufferNoise": 0.02,
@@ -114,14 +114,14 @@
       }
     },
     "Stage (one page changed)": {
-      "statements": 1602,
-      "buffers": 17652,
+      "statements": 1539,
+      "buffers": 18292,
       "growth": "flat",
       "perPage": {
-        "statements": 0.04,
+        "statements": 0.02,
         "buffers": 18.5
       },
-      "noise": 0.04,
+      "noise": 0.02,
       "bufferNoise": 0.02,
       "notFlat": "FIXME(#1882) statements are flat (#1881); the Stage still reads the whole site outside the page loop (list data, link index, faces, render fingerprint). The readers of the changed keys, in the planner and in the reference check, are an index lookup since #1964",
       "wholeReads": {
@@ -140,14 +140,14 @@
       }
     },
     "Stage (one shared module changed, used on every page)": {
-      "statements": 1548,
-      "buffers": 48189,
+      "statements": 1546,
+      "buffers": 49036,
       "growth": "pages",
       "perPage": {
-        "statements": 0.52,
-        "buffers": 154.3
+        "statements": 0.53,
+        "buffers": 154
       },
-      "noise": 0.02,
+      "noise": 0.03,
       "bufferNoise": 0.02,
       "wholeReads": {
         "small": ["content_instances", "page_modules"],
@@ -165,22 +165,22 @@
       }
     },
     "undo (this chat's one unstaged change)": {
-      "statements": 133,
-      "buffers": 1457,
+      "statements": 137,
+      "buffers": 1650,
       "growth": "flat",
-      "noise": 0.04,
+      "noise": 0.01,
       "bufferNoise": 0.02
     },
     "link check on the draft (one page changed)": {
-      "statements": 136,
-      "buffers": 2077,
+      "statements": 132,
+      "buffers": 2258,
       "growth": "flat",
       "perPage": {
         "statements": 0.01,
         "buffers": 1.9
       },
       "noise": 0.01,
-      "bufferNoise": 0.02,
+      "bufferNoise": 0.03,
       "notFlat": "FIXME(#1269) the scope a check resolves links against reads every page's path, terms and language versions (the wholeReads below). The rest follows the pages the draft's changes reach, not the site: they are checked again with their content and placements (content_instances, page_modules), 56 pages at 362 and 208 at 3,620 in the fixture. The readers of the changed keys are index lookups since #1964: own key rows by key, the groups that hold a key, and the pages that name those groups (#2001): 119 buffers for 41 readers at 362 pages, 139 for 76 at 3,620",
       "wholeReads": {
         "small": [],

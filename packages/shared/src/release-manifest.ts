@@ -14,6 +14,7 @@
  */
 
 import { z } from "zod";
+import { isStableVersion, SEMVER_PATTERN } from "./version.js";
 
 /** Release channels. Pre-release versions name theirs (`0.11.0-rc.1` → `rc`). */
 export const RELEASE_CHANNELS = ["stable", "rc", "beta", "alpha"] as const;
@@ -41,7 +42,6 @@ export const OPTIONAL_RELEASE_IMAGES: readonly ReleaseImage[] = ["mcp-auth-proxy
 /** A `sha256:<64 hex>` image / blob digest. */
 export const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
 
-const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
 const GHSA_ID = /^GHSA(-[23456789cfghjmpqrvwx]{4}){3}$/;
 
 const digest = z.string().regex(IMAGE_DIGEST, "expected sha256:<64 hex>");
@@ -96,7 +96,7 @@ export const RELEASE_WITHDRAWN_MAX = 200;
 
 /** #1910 — one release withdrawn from automatic installs, and why. */
 export const ReleaseWithdrawalSchema = z.object({
-  version: z.string().regex(SEMVER, "expected a SemVer version without a leading v"),
+  version: z.string().regex(SEMVER_PATTERN, "expected a SemVer version without a leading v"),
   reason: z.string().min(1).max(WITHDRAWAL_REASON_MAX_CHARS),
 });
 export type ReleaseWithdrawal = z.infer<typeof ReleaseWithdrawalSchema>;
@@ -104,7 +104,7 @@ export type ReleaseWithdrawal = z.infer<typeof ReleaseWithdrawalSchema>;
 /** Zod schema of `release-manifest.json` (manifestVersion 1). */
 export const ReleaseManifestSchema = z.object({
   manifestVersion: z.literal(1),
-  version: z.string().regex(SEMVER, "expected a SemVer version without a leading v"),
+  version: z.string().regex(SEMVER_PATTERN, "expected a SemVer version without a leading v"),
   channel: z.enum(RELEASE_CHANNELS),
   digests: z.object({
     admin: digest,
@@ -142,7 +142,7 @@ export const ReleaseManifestSchema = z.object({
    * stepping-stone path reaches (provisioning release-contract.ts). Read
    * the direct floor with {@link releaseDirectFromVersion}.
    */
-  minFromVersion: z.string().regex(SEMVER),
+  minFromVersion: z.string().regex(SEMVER_PATTERN),
   /**
    * The oldest installed release this one can be applied to directly. An
    * install between `minFromVersion` and this passes through a stepping
@@ -152,7 +152,7 @@ export const ReleaseManifestSchema = z.object({
    * so manifestVersion stays 1: a manifest without it applies directly
    * from `minFromVersion`, which is what that field meant before.
    */
-  directFromVersion: z.string().regex(SEMVER).optional(),
+  directFromVersion: z.string().regex(SEMVER_PATTERN).optional(),
   infraContractVersion: z.number().int().positive(),
   /**
    * #1993 — what the release's roll applies to the services besides their
@@ -173,7 +173,7 @@ export const ReleaseManifestSchema = z.object({
      * straight here would run those destructive steps while its old image
      * still serves — so it is manual too, even when `contract` is false.
      */
-    lastContractVersion: z.string().regex(SEMVER).nullable(),
+    lastContractVersion: z.string().regex(SEMVER_PATTERN).nullable(),
     /** Newest cms_admin migration in the release, e.g. `0262_tool_approval_branch`. */
     head: z.string().min(1),
   }),
@@ -378,7 +378,6 @@ export async function fetchReleaseArtifact(
 /** Pages of the tag list {@link fetchReleaseVersions} reads at most (100 tags each). */
 const RELEASE_TAG_PAGES_MAX = 20;
 const RELEASE_TAG_PAGE_SIZE = 100;
-const STABLE_TAG = /^\d+\.\d+\.\d+$/;
 
 export type ReleaseVersionsResult =
   | { readonly ok: true; readonly versions: readonly string[] }
@@ -445,7 +444,7 @@ export async function fetchReleaseVersions(
       };
     }
     for (const t of (tags ?? []) as unknown[]) {
-      if (typeof t === "string" && STABLE_TAG.test(t)) versions.add(t);
+      if (typeof t === "string" && isStableVersion(t)) versions.add(t);
     }
     // `<…/tags/list?n=100&last=…>; rel="next"`, relative to the registry host.
     // Followed only on the registry itself: the list is read from the fixed

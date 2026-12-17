@@ -33,7 +33,7 @@ import {
   type ReleaseArtifactError,
   sha256Digest,
 } from "./release-manifest.js";
-import { isNewerVersion } from "./version.js";
+import { isNewerVersion, isStableVersion } from "./version.js";
 
 /** At most this many releases in one list, newest first. */
 export const RELEASE_LIST_MAX = 30;
@@ -48,9 +48,6 @@ export const RELEASE_LIST_ARTIFACT_TYPE = "application/vnd.caelo.release-list.v1
 export const RELEASE_LIST_MEDIA_TYPE = "application/vnd.caelo.release-list.v1+json";
 /** A list of 30 releases with one release's notes is a few kilobytes. */
 const RELEASE_LIST_MAX_BYTES = 1_048_576;
-
-/** A stable SemVer version (no pre-release part, no leading v). */
-const STABLE_VERSION = /^\d+\.\d+\.\d+$/;
 
 /**
  * A publish date as GitHub writes it (`2026-12-15T16:24:58Z`). Anything else
@@ -71,7 +68,10 @@ function isHttpsUrl(value: string): boolean {
 
 /** One stable release, as the release check reads it. */
 export const ReleaseListEntrySchema = z.object({
-  version: z.string().regex(STABLE_VERSION, "expected a stable version without a leading v"),
+  version: z
+    .string()
+    .max(100)
+    .refine(isStableVersion, "expected a stable version without a leading v"),
   /** When GitHub published the release (ISO 8601, UTC); null when GitHub named no date. */
   publishedAt: PublishedAtSchema.nullable(),
   /**
@@ -136,7 +136,7 @@ export function releaseListFromGitHub(json: unknown): ReleaseListEntry[] {
         typeof r.tag_name === "string",
     )
     .map((r) => ({ r, version: (r.tag_name as string).replace(/^v/, "") }))
-    .filter((x) => STABLE_VERSION.test(x.version));
+    .filter((x) => isStableVersion(x.version));
   stable.sort((a, b) => (isNewerVersion(b.version, a.version) ? 1 : -1));
   return stable.slice(0, RELEASE_LIST_MAX).map(({ r, version }, i) => ({
     version,

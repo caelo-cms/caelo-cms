@@ -335,6 +335,9 @@ describe("predictReleaseRoute (#817)", () => {
   });
 
   it("#868: carries the release manifest's owner action", async () => {
+    // Above what runs, whatever the release stamp says (0.0.0 off a tag,
+    // 0.12.38-rc.1 on a release candidate): no direct update path.
+    const ABOVE = "98.0.0";
     const manifest = (version: string, over: Partial<ReleaseManifest> = {}): ReleaseManifest => ({
       manifestVersion: 1,
       version,
@@ -357,7 +360,10 @@ describe("predictReleaseRoute (#817)", () => {
         ok: true,
         manifest:
           version === "99.0.0"
-            ? manifest(version, { ownerAction: "Re-enter the SMTP password." })
+            ? manifest(version, {
+                ownerAction: "Re-enter the SMTP password.",
+                minFromVersion: ABOVE,
+              })
             : manifest(version),
       }),
     });
@@ -366,7 +372,7 @@ describe("predictReleaseRoute (#817)", () => {
       infraChange: false,
       ownerAction: "Re-enter the SMTP password.",
       plugins: null,
-      // Code from main runs 0.0.0, below the release's 0.1.0, and the list
+      // What runs is below the release's oldest direct source, and the list
       // does not reach back that far: the way is not known here.
       updatePath: null,
     });
@@ -384,7 +390,10 @@ describe("predictReleaseRoute (#817)", () => {
       provider: "gcp",
       readManifest: async (version) => ({
         ok: true,
-        manifest: version === "99.0.0" ? manifest(version, { plugins }) : manifest(version),
+        manifest:
+          version === "99.0.0"
+            ? manifest(version, { plugins, minFromVersion: ABOVE })
+            : manifest(version),
       }),
     });
     expect(withPlugins).toEqual({

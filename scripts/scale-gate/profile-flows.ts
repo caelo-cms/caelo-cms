@@ -26,6 +26,12 @@
  * left do not make a later flow read more. `statementBuffers` keeps the
  * statements' count, for reading a profile.
  *
+ * And each flow starts on new connections (the admin's pool is closed
+ * before it, `freshConnections` below): those blocks include the
+ * index metapages a connection reads the first time it plans a table, and
+ * which of the pool's connections had planned which table before the flow
+ * was chance (docs/dev/scale-gate.md, "Determinism").
+ *
  *   bun scripts/scale-gate/profile-flows.ts --fixture fixture.json \
  *     --base-url http://localhost:4391 --out flows.json [--baseline before.json] \
  *     [--undeclared-reads <the admin's CAELO_UNDECLARED_READS_FILE>]
@@ -97,7 +103,11 @@ export interface FlowCost {
   readonly buffers: number;
   /** The statements' own buffers (`pg_stat_statements`), catalog reads included. */
   readonly statementBuffers: number;
-  /** The eight tables (with their indexes and TOAST) the flow touched the most blocks of. */
+  /**
+   * Every table (with its indexes and TOAST) the flow touched, the most
+   * blocks first, so two runs' {@link buffers} can be compared table by
+   * table: the eight largest alone hid what moved.
+   */
   readonly bufferTables: Readonly<Record<string, number>>;
   readonly tempBytes: number;
   readonly execMs: number;
@@ -211,6 +221,23 @@ const STAGE_TIMEOUT_MS = 20 * 60 * 1000;
 const DRAFT_PASS_TIMEOUT_MS = 20 * 60 * 1000;
 /** Postgres's default `jit_above_cost`. */
 const JIT_ABOVE_COST = 100_000;
+/**
+ * How long the admin keeps a resolved AI provider (`TTL_MS` of
+ * packages/admin-core/src/ai/provider-resolver.ts). An MCP request reads
+ * the provider's key again (a transaction of four statements) once the
+ * entry is older; no flow starts sooner after the last tool call.
+ */
+const PROVIDER_CACHE_MS = 60_000;
+/**
+ * The least time between the starts of two of the profiler's requests. A
+ * request's start reads the plugin rows (`syncPluginHost`) unless one did
+ * within the last two seconds (`CHECK_INTERVAL_MS` of
+ * packages/plugin-host/src/reconcile.ts, five statements), so whether a
+ * request paid the read followed how long the one before it took: the
+ * agent reads measured 562 or 567 statements on the same code. Spaced,
+ * every request reads them once.
+ */
+const REQUEST_GAP_MS = 2_500;
 
 async function main(): Promise<void> {
   const fixture = (await Bun.file(arg("--fixture")).json()) as ScaleGateFixture;
@@ -292,15 +319,27 @@ async function main(): Promise<void> {
   if (!editor || !token) throw new Error("the fixture has no editor or no MCP token");
   const cookie = { cookie: `caelo_session=${editor.sessionToken}` };
   const mcp = { "content-type": "application/json", "x-caelo-mcp-token": token };
+  /** When the profiler last sent the admin a request. */
+  let lastRequestAt = 0;
+  /** Wait until {@link REQUEST_GAP_MS} has passed since the last request started. */
+  const pace = async (): Promise<void> => {
+    const wait = lastRequestAt + REQUEST_GAP_MS - Date.now();
+    if (wait > 0) await Bun.sleep(wait);
+    lastRequestAt = Date.now();
+  };
   const get = async (path: string): Promise<string> => {
+    await pace();
     const res = await fetch(`${baseUrl}${path}`, { headers: cookie });
     const text = await res.text();
     if (!res.ok) throw new Error(`GET ${path}: HTTP ${res.status} ${text.slice(0, 300)}`);
     return text;
   };
   let chatSessionId = "";
+  /** When the last MCP tool call answered, measured or not. */
+  let lastToolAt = 0;
   const tool = async (toolName: string, args: unknown): Promise<string> => {
     for (;;) {
+      await pace();
       const res = await fetch(`${baseUrl}/api/mcp/tool`, {
         method: "POST",
         headers: mcp,
@@ -314,6 +353,7 @@ async function main(): Promise<void> {
       if (!res.ok) throw new Error(`${toolName}: HTTP ${res.status} ${text.slice(0, 400)}`);
       const body = JSON.parse(text) as { ok: boolean; content: string };
       if (!body.ok) throw new Error(`${toolName}: ${body.content.slice(0, 600)}`);
+      lastToolAt = Date.now();
       return body.content;
     }
   };
@@ -416,6 +456,20 @@ async function main(): Promise<void> {
     );
   };
   /**
+   * Keep the MCP tokens' last-use renewal out of the flow. A tool call
+   * writes its token's `last_used_at` once that is a minute old
+   * (`LAST_USED_STALE_SECONDS`, mcp_principal.ts), in a transaction of
+   * five statements, so the renewal landed in whichever MCP flow started a
+   * minute after the last one had: the link check measured 128 or 133
+   * statements on the same code. Marked used right before the vacuum that
+   * removes the old row version, no flow shorter than a minute renews it.
+   * `mcp_tokens` is outside the change journal (`change-journal.ts`), so
+   * the write wakes no consumer.
+   */
+  const markMcpTokensUsed = async (): Promise<void> => {
+    await pg`UPDATE mcp_tokens SET last_used_at = now() WHERE revoked_at IS NULL`;
+  };
+  /**
    * Vacuum every site database once no other backend holds a snapshot:
    * row versions a snapshot can still see are not removed, and a later
    * lookup then reads the page they sit on too (one block more per read of
@@ -458,8 +512,65 @@ async function main(): Promise<void> {
     }
   };
 
+  /**
+   * Close the admin's pooled connections in every site database, so each
+   * flow starts on new ones and its blocks do not depend on what the pool
+   * served before it.
+   *
+   * A connection keeps per-table state the flow's blocks count. The first
+   * time it plans a table it reads the metapage of each of the table's
+   * B-tree indexes (`_bt_getrootheight`), and keeps it until the index's
+   * cache entry is invalidated, which the vacuum before each flow and the
+   * compaction before the first do; and it plans a prepared statement for
+   * its parameters on its first five runs. Bun hands each transaction the
+   * connection that has been idle the longest, so a flow's transactions go
+   * round all of the pool's connections, and which of them already knew a
+   * table was chance: on the same code, the first preview measured 4,482
+   * to 4,529 blocks in CI, and two runs differed by one block on every
+   * index of one table at a time. New connections at every flow's start
+   * are the same in every run; they are also what production runs on after
+   * each pool lifetime and after every pause past the idle time (#1971).
+   *
+   * Not the LISTEN connection (the journal's wake-ups, whose last statement
+   * is its LISTEN): closing it would tell the subscribers the stream had a
+   * gap. Only once no admin connection is busy (the vacuum before has
+   * waited for every snapshot). The pool opens the new ones at the flow's
+   * first statement; the settings they start with travel in the startup
+   * message, so opening them adds no statement.
+   */
+  const freshConnections = async (): Promise<void> => {
+    for (const db of databases) {
+      for (let waited = 0; ; waited += 100) {
+        const busy = (await db`
+          SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE datname = current_database() AND pid <> pg_backend_pid()
+             AND backend_type = 'client backend' AND usename <> current_user
+             AND state <> 'idle'`) as { n: number }[];
+        if ((busy[0]?.n ?? 0) === 0) break;
+        if (waited >= 30_000)
+          throw new Error("an admin connection stayed busy for 30 s: cannot close the pool");
+        await Bun.sleep(100);
+      }
+      const closed = (await db`
+        SELECT pid, pg_terminate_backend(pid, 10000) AS gone FROM pg_stat_activity
+         WHERE datname = current_database() AND pid <> pg_backend_pid()
+           AND backend_type = 'client backend' AND usename <> current_user
+           AND query !~* '^\\s*(un)?listen\\M'`) as { pid: number; gone: boolean }[];
+      const left = closed.filter((c) => !c.gone).map((c) => c.pid);
+      if (left.length > 0)
+        throw new Error(`admin connections ${left.join(", ")} did not close within 10 s`);
+    }
+  };
+
   const flows: Record<string, FlowCost> = {};
   const flow = async (name: string, run: () => Promise<string | undefined>): Promise<void> => {
+    // The provider the last tool call resolved has expired, so every flow
+    // that makes MCP calls reads it once, at its first: within a minute of
+    // the previous flow's calls (or of the write a Stage ships, made just
+    // before it) it was a matter of how long the waits below took, and the
+    // link check measured 128 or 132 statements on the same code.
+    const sinceTool = Date.now() - lastToolAt;
+    if (sinceTool <= PROVIDER_CACHE_MS) await Bun.sleep(PROVIDER_CACHE_MS + 1000 - sinceTool);
     // Everything before the flow has sent its table statistics, so none
     // of it is counted after the reset.
     await quiet(STATS_FLUSH_MS);
@@ -468,11 +579,15 @@ async function main(): Promise<void> {
     // and checked again in case the vacuum took up the heartbeat's window.
     for (let attempt = 0; ; attempt += 1) {
       await settleHeartbeat();
+      await markMcpTokensUsed();
       await vacuumAll();
       if (await heartbeatStaysYoung()) break;
       if (attempt === 3)
         throw new Error("the vacuum keeps outlasting the plugin heartbeat's window");
     }
+    // The terminated backends send their table statistics as they exit,
+    // before the reset below.
+    await freshConnections();
     await flushStats(pg);
     await pg`SELECT pg_stat_statements_reset()`;
     // The reset is not the admin's doing: the wait after the flow starts
@@ -656,7 +771,7 @@ async function main(): Promise<void> {
       buffers: dataBuffers,
       statementBuffers: Number(t.buffers ?? 0),
       bufferTables: Object.fromEntries(
-        [...blocksByTable.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8),
+        [...blocksByTable.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])),
       ),
       tempBytes: Number(t.temp ?? 0) * BLOCK_BYTES,
       execMs: Math.round(Number(t.ms ?? 0)),
@@ -691,8 +806,19 @@ async function main(): Promise<void> {
     return p;
   };
 
-  // The admin's first requests load every plugin and warm its caches: not a flow.
+  // The boot's own writes (every plugin's load, the draft feed's first
+  // passes) end before the warm-up below fills the admin's caches. A cached
+  // read is checked against the journal rows written since it was filled
+  // (and those of the transactions running then), so caches filled while
+  // the boot still wrote made the first flow read the boot's rows: the
+  // editor's page load fetched 1,456 to 2,430 journal rows in its 51
+  // checks on the same code, and none once the boot had ended first.
+  await quiet(STATS_FLUSH_MS);
+  await settleDraftPasses();
+  await quiet(STATS_FLUSH_MS);
+  // The admin's first requests warm its caches: not a flow.
   await get(`/edit?page=${page(0).id}&chat=${editor.chatSessionId}`);
+  await pace();
   const opened = await fetch(`${baseUrl}/api/mcp/session`, {
     method: "POST",
     headers: mcp,
@@ -735,6 +861,7 @@ async function main(): Promise<void> {
   await flow("agent reads (context, page list, one page)", async () => {
     // The agent's first call: the site model, playbook and skills index
     // (`caelo_get_context` of the MCP server is this endpoint, not a tool).
+    await pace();
     const context = await fetch(`${baseUrl}/api/mcp/context`, {
       method: "POST",
       headers: mcp,
@@ -813,6 +940,7 @@ async function main(): Promise<void> {
   });
   let lastTickKeys: string[] = [];
   const tick = async (): Promise<string> => {
+    await pace();
     const res = await fetch(`${baseUrl}/api/internal/scheduler/tick`, {
       method: "POST",
       headers: {

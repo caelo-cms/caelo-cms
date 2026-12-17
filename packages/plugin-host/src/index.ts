@@ -218,6 +218,7 @@ export {
   type ResolvedDeferrals,
   resolveModuleDeferrals,
 } from "./deferrals.js";
+export { inspectPluginDefinition } from "./definition-inspect.js";
 export {
   type DevKeyPair,
   type DevSignReport,

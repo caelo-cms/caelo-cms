@@ -29,6 +29,7 @@ import {
   CAELO_VERSION,
   type ExecutionContext,
   type PlatformUpdateAgentStatus,
+  parseVersion,
 } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { AUTO_UPDATE_LEASE_SECONDS, runAutoUpdateTick } from "../platform-updates/scheduler.js";
@@ -45,7 +46,8 @@ const P = "pu-auto";
 const OWNER_EMAIL = `${P}-owner@example.com`;
 const EDITOR_EMAIL = `${P}-editor@example.com`;
 
-const [MAJ, MIN, PAT] = CAELO_VERSION.split(".").map(Number) as [number, number, number];
+// A release candidate (`0.12.38-rc.1`) parses too: never split a version on ".".
+const { major: MAJ, minor: MIN, patch: PAT } = parseVersion(CAELO_VERSION);
 const NEXT_PATCH = `${MAJ}.${MIN}.${PAT + 1}`;
 const NEXT_MINOR = `${MAJ}.${MIN + 1}.0`;
 
