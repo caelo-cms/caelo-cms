@@ -97,9 +97,10 @@ function compareNumericIds(a: string, b: string): number {
 /**
  * SemVer 2.0.0 §11 precedence of two pre-release tags (`rc.2` < `rc.10`):
  * identifier by identifier, numbers numerically and below text, a shorter
- * list first when all its identifiers are equal.
+ * list first when all its identifiers are equal. Private: its callers pass
+ * tags {@link SEMVER_PATTERN} matched ({@link compareVersions}).
  */
-export function comparePreReleases(x: string, y: string): number {
+function comparePreReleases(x: string, y: string): number {
   const xs = x.split(".");
   const ys = y.split(".");
   for (let i = 0; i < Math.max(xs.length, ys.length); i++) {
@@ -140,6 +141,16 @@ export function compareVersions(a: string, b: string): number {
   const yp = y[4] ?? null;
   if (xp === null || yp === null) return xp === yp ? 0 : xp === null ? 1 : -1;
   return comparePreReleases(xp, yp);
+}
+
+/**
+ * True when `v` is a stable release version: SemVer by {@link SEMVER_PATTERN}
+ * without a pre-release (`0.12.38`, not `0.12.38-rc.1`, `v0.12.38` or
+ * `0.12.038`). Every "stable releases only" filter uses it.
+ */
+export function isStableVersion(v: string): boolean {
+  const m = SEMVER_PATTERN.exec(v);
+  return m !== null && m[4] === undefined;
 }
 
 /**

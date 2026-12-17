@@ -8,7 +8,7 @@
  */
 
 import { z } from "zod";
-import { type CaeloVersion, comparePreReleases, parseVersion, SEMVER_PATTERN } from "./version.js";
+import { type CaeloVersion, compareVersions, parseVersion, SEMVER_PATTERN } from "./version.js";
 
 /** Every state of an update request (`platform_update_requests.status`). */
 export const PLATFORM_UPDATE_STATUSES = [
@@ -135,9 +135,7 @@ export function updateKind(from: string, to: string): UpdateKind | null {
   if (b.patch !== a.patch) return b.patch > a.patch ? "patch" : null;
   // Same X.Y.Z: a stable release over its own pre-release, or a later
   // pre-release (rc.1 → rc.2), is a step.
-  if (a.preRelease === null) return null;
-  if (b.preRelease === null) return "patch";
-  return comparePreReleases(b.preRelease, a.preRelease) > 0 ? "patch" : null;
+  return compareVersions(to, from) > 0 ? "patch" : null;
 }
 
 /**

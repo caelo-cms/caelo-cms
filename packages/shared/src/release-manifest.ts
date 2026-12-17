@@ -14,7 +14,7 @@
  */
 
 import { z } from "zod";
-import { SEMVER_PATTERN } from "./version.js";
+import { isStableVersion, SEMVER_PATTERN } from "./version.js";
 
 /** Release channels. Pre-release versions name theirs (`0.11.0-rc.1` → `rc`). */
 export const RELEASE_CHANNELS = ["stable", "rc", "beta", "alpha"] as const;
@@ -376,7 +376,6 @@ export async function fetchReleaseArtifact(
 /** Pages of the tag list {@link fetchReleaseVersions} reads at most (100 tags each). */
 const RELEASE_TAG_PAGES_MAX = 20;
 const RELEASE_TAG_PAGE_SIZE = 100;
-const STABLE_TAG = /^\d+\.\d+\.\d+$/;
 
 export type ReleaseVersionsResult =
   | { readonly ok: true; readonly versions: readonly string[] }
@@ -443,7 +442,7 @@ export async function fetchReleaseVersions(
       };
     }
     for (const t of (tags ?? []) as unknown[]) {
-      if (typeof t === "string" && STABLE_TAG.test(t)) versions.add(t);
+      if (typeof t === "string" && isStableVersion(t)) versions.add(t);
     }
     // `<…/tags/list?n=100&last=…>; rel="next"`, relative to the registry host.
     // Followed only on the registry itself: the list is read from the fixed

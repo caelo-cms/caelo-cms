@@ -31,6 +31,7 @@ import {
   ROLL_CONFIG_VERSION,
   rollConfigVersionOf,
 } from "../packages/shared/src/roll-config.ts";
+import { SEMVER_PATTERN } from "../packages/shared/src/version.ts";
 import {
   formatFindings,
   lintMigrationsSince,
@@ -262,11 +263,18 @@ function git(
 export function readTags(repoRoot: string, timeoutMs: number = RELEASE_GIT_TIMEOUT_MS): string[] {
   const tags = git(["tag", "--list", "v*"], repoRoot, timeoutMs);
   if (!tags.ok) throw new Error(`git tag --list failed in ${repoRoot}: ${tags.err}`);
-  return tags.out
-    .split("\n")
-    .map((t) => t.trim())
-    .filter((t) => /^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(t))
-    .map((t) => t.slice(1));
+  const versions: string[] = [];
+  for (const tag of tags.out.split("\n").map((t) => t.trim())) {
+    if (tag === "") continue;
+    // One hand-pushed tag that is no release (`v0.12.038`, `vnext`) must
+    // not abort every cut: it is left out, and said.
+    if (!SEMVER_PATTERN.test(tag.slice(1))) {
+      console.warn(`release: ignoring tag ${tag}: not a SemVer release version (vX.Y.Z[-pre])`);
+      continue;
+    }
+    versions.push(tag.slice(1));
+  }
+  return versions;
 }
 
 /**

@@ -46,6 +46,7 @@ describe("release range", () => {
     expect(isStableTag("v0.10.52")).toBe(true);
     expect(isStableTag("v0.11.0-rc.1")).toBe(false);
     expect(isStableTag("0.10.52")).toBe(false);
+    expect(isStableTag("v0.10.052")).toBe(false);
   });
 
   it("picks the highest stable tag below the release, ignoring pre-releases", () => {

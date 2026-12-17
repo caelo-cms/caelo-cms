@@ -42,7 +42,7 @@
  */
 
 import { budgetLoosenedBetween, type RollConfigGap, rollConfigGap } from "./roll-config.js";
-import { isNewerVersion } from "./version.js";
+import { compareVersions, isNewerVersion, isStableVersion } from "./version.js";
 
 /** One release as the path sees it (from its release manifest). */
 export interface UpdatePathRelease {
@@ -127,10 +127,12 @@ export interface UpdatePathInput {
   readonly resumeStone?: string | null;
 }
 
-const STABLE = /^\d+\.\d+\.\d+$/;
-
-/** `a` is `b` or newer. */
-const atLeast = (a: string, b: string): boolean => !isNewerVersion(b, a);
+/**
+ * `a` is `b` or newer. Throws on a string that is not a version: read as
+ * "not newer", a malformed installed version would make every release
+ * apply directly (CLAUDE.md §2, no fallbacks).
+ */
+const atLeast = (a: string, b: string): boolean => compareVersions(a, b) >= 0;
 
 /** The configuration the services run now: whose contract and roll configuration. */
 interface LiveConfig {
@@ -200,7 +202,7 @@ export function planUpdatePath(input: UpdatePathInput): UpdatePathPlan {
     const eligible = input.candidates
       .filter(
         (c) =>
-          STABLE.test(c.version) &&
+          isStableVersion(c.version) &&
           isNewerVersion(c.version, current) &&
           isNewerVersion(target.version, c.version) &&
           atLeast(current, c.directFromVersion) &&

@@ -31,6 +31,7 @@ import {
   CAELO_VERSION,
   type ExecutionContext,
   isNewerVersion,
+  isStableVersion,
   OWNER_ACTION_MAX_CHARS,
   type PublishedRelease,
   RELEASE_PLUGINS_MAX,
@@ -204,9 +205,6 @@ interface GitHubListedRelease {
   readonly prerelease?: unknown;
 }
 
-/** A stable SemVer version (no pre-release part, no leading v). */
-const STABLE_VERSION = /^\d+\.\d+\.\d+$/;
-
 /**
  * Ask GitHub for the releases: the newest stable one, and the recent stable
  * ones with their publish dates (#1910). Never throws and never touches the
@@ -267,7 +265,7 @@ export async function fetchLatestRelease(
         typeof r.tag_name === "string",
     )
     .map((r) => ({ r, version: (r.tag_name as string).replace(/^v/, "") }))
-    .filter((x) => STABLE_VERSION.test(x.version));
+    .filter((x) => isStableVersion(x.version));
   // Newest by version, not by list position: a fix released for an older
   // line later than a newer release must not become "the newest".
   stable.sort((a, b) => (isNewerVersion(b.version, a.version) ? 1 : -1));

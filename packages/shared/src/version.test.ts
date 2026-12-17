@@ -2,7 +2,13 @@
 
 import { describe, expect, it } from "bun:test";
 import { updateKind } from "./platform-updates.js";
-import { compareVersions, isNewerVersion, parseVersion, SEMVER_PATTERN } from "./version.js";
+import {
+  compareVersions,
+  isNewerVersion,
+  isStableVersion,
+  parseVersion,
+  SEMVER_PATTERN,
+} from "./version.js";
 
 // A release candidate is what the release gate and the scratch installs
 // run (`0.12.38-rc.1`): splitting it on "." gave a patch of NaN, so the
@@ -38,6 +44,15 @@ describe("parseVersion", () => {
     ]) {
       expect(() => parseVersion(bad)).toThrow(`invalid Caelo version: ${bad}`);
       expect(SEMVER_PATTERN.test(bad)).toBe(false);
+    }
+  });
+});
+
+describe("isStableVersion", () => {
+  it("takes a release without a pre-release, by the one pattern", () => {
+    expect(isStableVersion("0.12.38")).toBe(true);
+    for (const not of [RC, "v0.12.38", "0.12.038", "0.12", "0.12.38+b"]) {
+      expect(isStableVersion(not)).toBe(false);
     }
   });
 });
