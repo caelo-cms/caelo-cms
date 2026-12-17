@@ -158,7 +158,10 @@ export {
   CAELO_VERSION,
   CALEO_VERSION,
   type CaeloVersion,
+  compareVersions,
   isNewerVersion,
+  isStableVersion,
   parseVersion,
+  SEMVER_PATTERN,
 } from "./version.js";
 export * from "./visitor-ai-origin.js";

@@ -214,7 +214,9 @@ async function fingerprint(names: InstallNames): Promise<string[]> {
         SELECT 'colacl|' || att.attrelid::regclass || '.' || att.attname || '|'
                || coalesce(pg_get_userbyid(nullif(a.grantee, 0)), 'PUBLIC') || '|' || a.privilege_type
           FROM pg_attribute att CROSS JOIN LATERAL aclexplode(att.attacl) a
-         WHERE att.attacl IS NOT NULL
+         -- A dropped column is no column: PostgreSQL 16 keeps its privileges
+         -- (17 clears them), and no GRANT can name it to move them.
+         WHERE att.attacl IS NOT NULL AND NOT att.attisdropped
         UNION ALL
         SELECT 'schema|' || n.nspname || '|' || pg_get_userbyid(n.nspowner) || '|' || coalesce(n.nspacl::text, '')
           FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'

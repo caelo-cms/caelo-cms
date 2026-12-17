@@ -8,6 +8,7 @@
  */
 
 import { z } from "zod";
+import { type CaeloVersion, compareVersions, parseVersion, SEMVER_PATTERN } from "./version.js";
 
 /** Every state of an update request (`platform_update_requests.status`). */
 export const PLATFORM_UPDATE_STATUSES = [
@@ -103,12 +104,10 @@ export const PLATFORM_UPDATE_STALE_REASON =
 /** Longest an event message may be (DB CHECK). */
 export const PLATFORM_UPDATE_EVENT_MAX = 4000;
 
-const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
-
 /** A SemVer release version without a leading `v` (`0.11.0`, `0.11.0-rc.1`). */
 export const releaseVersionSchema = z
   .string()
-  .regex(SEMVER, "expected a release version like 0.11.0 (no leading v)");
+  .regex(SEMVER_PATTERN, "expected a release version like 0.11.0 (no leading v)");
 
 /** How big a step from `from` to `to` is, by SemVer position. */
 export type UpdateKind = "major" | "minor" | "patch";
@@ -118,39 +117,25 @@ export type UpdateKind = "major" | "minor" | "patch";
  *
  * @returns null when `to` is not newer than `from` or either is not SemVer.
  * @example updateKind("0.10.45", "0.10.46") // → "patch"
+ * @example updateKind("0.12.38-rc.1", "0.12.39") // → "patch"
  */
 export function updateKind(from: string, to: string): UpdateKind | null {
-  const a = SEMVER.exec(from);
-  const b = SEMVER.exec(to);
+  const parse = (v: string): CaeloVersion | null => {
+    try {
+      return parseVersion(v);
+    } catch {
+      return null;
+    }
+  };
+  const a = parse(from);
+  const b = parse(to);
   if (!a || !b) return null;
-  const [fa, fb, fc] = [Number(a[1]), Number(a[2]), Number(a[3])];
-  const [ta, tb, tc] = [Number(b[1]), Number(b[2]), Number(b[3])];
-  if (ta !== fa) return ta > fa ? "major" : null;
-  if (tb !== fb) return tb > fb ? "minor" : null;
-  if (tc !== fc) return tc > fc ? "patch" : null;
+  if (b.major !== a.major) return b.major > a.major ? "major" : null;
+  if (b.minor !== a.minor) return b.minor > a.minor ? "minor" : null;
+  if (b.patch !== a.patch) return b.patch > a.patch ? "patch" : null;
   // Same X.Y.Z: a stable release over its own pre-release, or a later
   // pre-release (rc.1 → rc.2), is a step.
-  if (a[4] === undefined) return null;
-  if (b[4] === undefined) return "patch";
-  return comparePrerelease(b[4], a[4]) > 0 ? "patch" : null;
-}
-
-/** SemVer §11 precedence of two pre-release identifier lists. */
-function comparePrerelease(x: string, y: string): number {
-  const xs = x.split(".");
-  const ys = y.split(".");
-  for (let i = 0; i < Math.max(xs.length, ys.length); i++) {
-    const p = xs[i];
-    const q = ys[i];
-    if (p === undefined) return -1;
-    if (q === undefined) return 1;
-    const pn = /^\d+$/.test(p);
-    const qn = /^\d+$/.test(q);
-    if (pn && qn && Number(p) !== Number(q)) return Number(p) - Number(q);
-    if (pn !== qn) return pn ? -1 : 1;
-    if (p !== q) return p < q ? -1 : 1;
-  }
-  return 0;
+  return compareVersions(to, from) > 0 ? "patch" : null;
 }
 
 /**

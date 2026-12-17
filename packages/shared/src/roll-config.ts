@@ -32,7 +32,7 @@
  * files, up to {@link LEGACY_ROLL_CONFIG_UNTIL}.
  */
 
-import { isNewerVersion } from "./version.js";
+import { isNewerVersion, isStableVersion } from "./version.js";
 
 /**
  * What one raise of the roll configuration changed:
@@ -139,8 +139,6 @@ export const LEGACY_ROLL_CONFIG: readonly { readonly since: string; readonly ver
  */
 export const LEGACY_ROLL_CONFIG_UNTIL = "0.12.32";
 
-const STABLE = /^\d+\.\d+\.\d+$/;
-
 /**
  * The roll configuration a release rolls with: the signed field, else the
  * legacy record of a stable release up to {@link LEGACY_ROLL_CONFIG_UNTIL}.
@@ -153,7 +151,7 @@ export function rollConfigVersionOf(m: {
   readonly rollConfigVersion?: number;
 }): number | null {
   if (m.rollConfigVersion !== undefined) return m.rollConfigVersion;
-  if (!STABLE.test(m.version)) return null;
+  if (!isStableVersion(m.version)) return null;
   if (isNewerVersion(m.version, LEGACY_ROLL_CONFIG_UNTIL)) return null;
   let found: number | null = null;
   for (const entry of LEGACY_ROLL_CONFIG) {

@@ -17,6 +17,7 @@ import {
   fetchReleaseArtifact,
   isNewerVersion,
   isSecurityRelease,
+  isStableVersion,
   parseReleaseManifest,
   planUpdatePath,
   pluginsChangedBetween,
@@ -165,7 +166,7 @@ export async function readUpdatePath(
   if (!isNewerVersion(direct, input.installedVersion)) return { via: [] };
   const between = input.releases.filter(
     (v) =>
-      /^\d+\.\d+\.\d+$/.test(v) &&
+      isStableVersion(v) &&
       isNewerVersion(v, input.installedVersion) &&
       isNewerVersion(input.targetVersion, v),
   );

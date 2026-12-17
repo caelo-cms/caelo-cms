@@ -18,6 +18,7 @@
  */
 
 import { z } from "zod";
+import { compareVersions, isStableVersion } from "../packages/shared/src/version.ts";
 
 /** Label a PR carries when operators or editors notice the change. */
 export const USER_FACING_LABEL = "user-facing";
@@ -29,28 +30,21 @@ export const USER_DOCS_HEADING = "## User docs affected";
 export const SEED_BRANCH = "docs/cms-seed";
 export const SEED_DIR = "seed";
 
-/** Only stable `vX.Y.Z` releases get a docs run; pre-releases do not. */
-const STABLE_TAG = /^v(\d+)\.(\d+)\.(\d+)$/;
-
-/** Whether `tag` names a stable release (`v1.2.3`, no pre-release suffix). */
+/**
+ * Whether `tag` names a stable release (`v1.2.3`, no pre-release suffix):
+ * only those get a docs run. The one SemVer parser decides (no leading
+ * zeros, as `isStableVersion` everywhere).
+ */
 export function isStableTag(tag: string): boolean {
-  return STABLE_TAG.test(tag);
+  return tag.startsWith("v") && isStableVersion(tag.slice(1));
 }
 
-function semverKey(tag: string): [number, number, number] {
-  const m = STABLE_TAG.exec(tag);
-  if (!m) throw new Error(`not a stable release tag: ${tag}`);
-  return [Number(m[1]), Number(m[2]), Number(m[3])];
-}
-
+/** Two stable tags in release order. */
 function compareTags(a: string, b: string): number {
-  const ka = semverKey(a);
-  const kb = semverKey(b);
-  for (let i = 0; i < 3; i++) {
-    const d = (ka[i] as number) - (kb[i] as number);
-    if (d !== 0) return d;
+  for (const tag of [a, b]) {
+    if (!isStableTag(tag)) throw new Error(`not a stable release tag: ${tag}`);
   }
-  return 0;
+  return compareVersions(a.slice(1), b.slice(1));
 }
 
 /**

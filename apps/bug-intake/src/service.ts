@@ -589,6 +589,14 @@ export class IntakeService {
       current.fixedInVersion !== null &&
       current.issueNumber !== null
     ) {
+      // A fix version that is no release (a hand-written `fixed-in:0.12`
+      // label) cannot be compared: "not newer" would reopen the issue as a
+      // regression on every later report. Said, not guessed (CLAUDE.md §2).
+      if (!isKnownVersion(current.fixedInVersion)) {
+        throw new Error(
+          `bug intake: issue #${current.issueNumber} is marked fixed in "${current.fixedInVersion}", which is not a release version (X.Y.Z or X.Y.Z-pre). Correct its fixed-in:<version> label; until then a report from a later release cannot tell whether the fix came back.`,
+        );
+      }
       // Reported from a release that contains the fix: it came back. A
       // report whose filing version is unknown (filed before the install
       // recorded it, #1072) proves nothing about the fix, so it never

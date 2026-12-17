@@ -13,7 +13,7 @@
  * every place that shows it, so they can't drift.
  */
 
-import { isNewerVersion } from "./version.js";
+import { isNewerVersion, isStableVersion } from "./version.js";
 
 /** The repository the Cloud Shell button clones. */
 export const CLOUD_SHELL_INSTALL_REPO = "https://github.com/caelo-cms/install";
@@ -23,8 +23,6 @@ export const CLOUD_SHELL_BUTTON_IMAGE = "https://gstatic.com/cloudssh/images/ope
 
 /** Providers the Cloud Shell install covers (one tutorial each). */
 export type CloudShellProvider = "gcp" | "gcp-firebase";
-
-const STABLE = /^v?(\d+\.\d+\.\d+)$/;
 
 /**
  * The Cloud Shell install link: always the newest stable release.
@@ -72,13 +70,13 @@ export const CLOUD_SHELL_UPGRADE_FIRST_VERSION = "0.10.60";
  *   // → "https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/caelo-cms/install&cloudshell_git_branch=release-v0.10.60&cloudshell_tutorial=upgrade-gcp-firebase.md"
  */
 export function cloudShellUpgradeUrl(version: string, provider: CloudShellProvider): string | null {
-  const m = STABLE.exec(version);
-  if (!m?.[1]) return null;
-  if (isNewerVersion(CLOUD_SHELL_UPGRADE_FIRST_VERSION, m[1])) return null;
+  const stable = version.replace(/^v/, "");
+  if (!isStableVersion(stable)) return null;
+  if (isNewerVersion(CLOUD_SHELL_UPGRADE_FIRST_VERSION, stable)) return null;
   return [
     "https://shell.cloud.google.com/cloudshell/editor",
     `?cloudshell_git_repo=${CLOUD_SHELL_INSTALL_REPO}`,
-    `&cloudshell_git_branch=release-v${m[1]}`,
+    `&cloudshell_git_branch=release-v${stable}`,
     `&cloudshell_tutorial=upgrade-${provider}.md`,
   ].join("");
 }

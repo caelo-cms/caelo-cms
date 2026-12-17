@@ -63,6 +63,7 @@
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { compareVersions } from "../packages/shared/src/version.ts";
 import { writePowerCatalogue } from "./power-catalogue.ts";
 import {
   changelogBaseTag,
@@ -179,31 +180,9 @@ function getCurrent(tags: readonly string[]): string {
   return prev.slice(1);
 }
 
+/** True when `a` is a newer SemVer version than `b` (the update check orders releases the same way). */
 function semverGt(a: string, b: string): boolean {
-  // Simple major.minor.patch comparator. Pre-release tags (-alpha, -rc.1)
-  // are treated as < the same X.Y.Z without one. Sufficient for our
-  // pre-1.0 cadence; full SemVer 2 ordering lands when 1.0 ships.
-  const reg = /^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/;
-  const ma = reg.exec(a);
-  const mb = reg.exec(b);
-  if (!ma || !mb) throw new Error(`bad SemVer: ${a} vs ${b}`);
-  const [, a1, a2, a3, aPre] = ma;
-  const [, b1, b2, b3, bPre] = mb;
-  for (const [x, y] of [
-    [a1, b1],
-    [a2, b2],
-    [a3, b3],
-  ] as const) {
-    const xn = Number.parseInt(x ?? "0", 10);
-    const yn = Number.parseInt(y ?? "0", 10);
-    if (xn > yn) return true;
-    if (xn < yn) return false;
-  }
-  // Same X.Y.Z. A pre-release < no-pre-release.
-  if (aPre && !bPre) return false;
-  if (!aPre && bPre) return true;
-  if (aPre && bPre) return aPre > bPre;
-  return false; // equal
+  return compareVersions(a, b) > 0;
 }
 
 function bumpJsonVersions(newVersion: string, dryRun: boolean): string[] {

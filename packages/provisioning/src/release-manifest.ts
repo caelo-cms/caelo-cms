@@ -25,6 +25,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  compareVersions,
   fetchReleaseArtifact,
   isSecurityRelease,
   parseReleaseManifest,
@@ -33,6 +34,7 @@ import {
   type ReleaseChannel,
   type ReleaseImage,
   type ReleaseManifest,
+  SEMVER_PATTERN,
 } from "@caelo-cms/shared";
 import { infraStepsText } from "./infra-contract.js";
 import {
@@ -58,8 +60,6 @@ export {
   SIGSTORE_BUNDLE_MEDIA_TYPE,
 } from "@caelo-cms/shared";
 
-const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
-
 // The signer constants are shared with the image verification (one source).
 export { RELEASE_OIDC_ISSUER };
 
@@ -80,32 +80,10 @@ export function releaseManifestSignerIdentity(version: string): string {
  * @throws Error when either argument is not SemVer.
  */
 export function compareSemver(a: string, b: string): number {
-  const ma = SEMVER.exec(a);
-  const mb = SEMVER.exec(b);
-  if (!ma || !mb) throw new Error(`not a SemVer version: ${ma ? b : a}`);
-  for (let i = 1; i <= 3; i++) {
-    const d = Number(ma[i]) - Number(mb[i]);
-    if (d !== 0) return d;
+  if (!SEMVER_PATTERN.test(a) || !SEMVER_PATTERN.test(b)) {
+    throw new Error(`not a SemVer version: ${SEMVER_PATTERN.test(a) ? b : a}`);
   }
-  const pa = ma[4];
-  const pb = mb[4];
-  if (pa === undefined || pb === undefined) {
-    return pa === pb ? 0 : pa === undefined ? 1 : -1;
-  }
-  const ia = pa.split(".");
-  const ib = pb.split(".");
-  for (let i = 0; i < Math.max(ia.length, ib.length); i++) {
-    const x = ia[i];
-    const y = ib[i];
-    if (x === undefined) return -1;
-    if (y === undefined) return 1;
-    const xn = /^\d+$/.test(x);
-    const yn = /^\d+$/.test(y);
-    if (xn && yn && Number(x) !== Number(y)) return Number(x) - Number(y);
-    if (xn !== yn) return xn ? -1 : 1;
-    if (x !== y) return x < y ? -1 : 1;
-  }
-  return 0;
+  return compareVersions(a, b);
 }
 
 /**
@@ -114,7 +92,7 @@ export function compareSemver(a: string, b: string): number {
  * @returns null for a pre-release whose identifier names no known channel.
  */
 export function channelForVersion(version: string): ReleaseChannel | null {
-  const m = SEMVER.exec(version);
+  const m = SEMVER_PATTERN.exec(version);
   if (!m) return null;
   if (m[4] === undefined) return "stable";
   const id = m[4].split(".")[0];
@@ -186,7 +164,7 @@ export async function fetchVerifiedReleaseManifest(
   version: string,
   deps: ReleaseManifestDeps = defaultDeps,
 ): Promise<ReleaseManifestResult> {
-  if (!SEMVER.test(version)) return fail("schema", `"${version}" is not a SemVer version`);
+  if (!SEMVER_PATTERN.test(version)) return fail("schema", `"${version}" is not a SemVer version`);
   const artifact = await fetchReleaseArtifact(version, deps);
   if (!artifact.ok) return { ok: false, error: artifact.error };
 

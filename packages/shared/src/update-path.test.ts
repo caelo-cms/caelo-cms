@@ -40,6 +40,18 @@ describe("planUpdatePath", () => {
     expect(plan).toEqual({ ok: true, stones: [] });
   });
 
+  it("refuses an installed version that is no release instead of applying directly", () => {
+    // Read as "not newer", a malformed version would sit at every floor.
+    expect(() =>
+      planUpdatePath({
+        installed: { version: "0.12", releaseContract: 32, releaseRollConfig: 2 },
+        target: TARGET,
+        candidates: [r("0.12.28")],
+        withdrawn: [],
+      }),
+    ).toThrow("invalid Caelo version: 0.12");
+  });
+
   it("picks the newest release that applies to the install, not one that does not", () => {
     const plan = planUpdatePath({
       installed: { version: "0.12.22", releaseContract: 32, releaseRollConfig: 1 },
