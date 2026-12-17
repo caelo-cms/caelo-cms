@@ -14,6 +14,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { CAELO_VERSION } from "@caelo-cms/shared";
 import type {
   ConsumerContext,
   ModuleDefinition,
@@ -24,7 +25,7 @@ import { fileHash } from "@caelo-cms/static-generator/shard";
 import type { StagedPage } from "../../checks/check.js";
 import { CORE_FACTS_SHARED } from "../../checks/core-facts.js";
 import { joinFacts } from "../../checks/page-facts-parts.js";
-import { auditPagesOf } from "../../checks/page-facts-pipeline.js";
+import { AUDIT_FACTS_EPOCH, auditPagesOf } from "../../checks/page-facts-pipeline.js";
 import { createCoreCheckRegistry } from "../../checks/registry.js";
 import {
   entryKeysOfListType,
@@ -330,8 +331,15 @@ describe("#1872 — the consumer", () => {
   it("has a version another process computes alike from the source", async () => {
     const version = stageFactsVersion();
     expect(factsConsumer.version).toBe(version);
-    // Off a release tag: the epoch, the release and a digest of the facts code.
-    expect(version).toMatch(/^\d+\/0\.0\.0\/[0-9a-f]{24}$/);
+    // Typed `string`: a release commit stamps CAELO_VERSION with its own literal.
+    const unreleased: string = "0.0.0";
+    if (CAELO_VERSION === unreleased) {
+      // Off a release tag: the epoch, the release and a digest of the facts code.
+      expect(version).toMatch(/^\d+\/0\.0\.0\/[0-9a-f]{24}$/);
+    } else {
+      // On a release commit (a release candidate too): the epoch and the release.
+      expect(version).toBe(`${AUDIT_FACTS_EPOCH}/${CAELO_VERSION}`);
+    }
     const child = Bun.spawnSync([
       "bun",
       "-e",
