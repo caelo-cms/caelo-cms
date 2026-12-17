@@ -103,7 +103,8 @@ import type { ContentStates, RecordedState } from "./content-states.js";
 import type { MediaPass, OgImageOutcome } from "./media-pass.js";
 import type { RenderFailure } from "./nested-modules-pass.js";
 import { type HeadFieldRow, readSeoBundleRows, type SeoBundleRow } from "./seo-rows.js";
-import { sitemapImageLines, sitemapImagesOf } from "./sitemap-images.js";
+import { type SitemapUrlEntry, sitemapUrlBlock } from "./sitemap-entry.js";
+import { sitemapImagesOf } from "./sitemap-images.js";
 import { sitemapPartNames } from "./sitemap-index.js";
 import {
   ExtraSitemaps,
@@ -921,28 +922,23 @@ export async function prepareSeoPass(args: {
         const lastmod = contentStates.changedAt(b.pageId);
         const urlEntry = (
           loc: string,
-          alternates: readonly string[],
+          alternates: SitemapUrlEntry["alternates"],
           images: readonly string[] = [],
         ): string =>
-          [
-            "  <url>",
-            `    <loc>${enc(loc)}</loc>`,
-            ...alternates,
-            ...sitemapImageLines(images),
-            `    <lastmod>${lastmod}</lastmod>`,
-            `    <changefreq>${b.changefreq}</changefreq>`,
-            `    <priority>${b.priority.toFixed(1)}</priority>`,
-            "  </url>",
-          ].join("\n");
+          sitemapUrlBlock({
+            loc,
+            alternates,
+            images,
+            lastmod,
+            changefreq: b.changefreq,
+            priority: b.priority,
+          });
         // #391 — contributed xhtml alternates (hreflang) inside the
         // page's <url> entry, sorted for deterministic output. Follow-up
         // pages carry none: the alternates are page 1's twins.
         const alternates = [...(contributions.sitemap.get(b.pageId)?.alternates ?? [])]
           .sort((x, y) => x.hreflang.localeCompare(y.hreflang))
-          .map(
-            (a) =>
-              `    <xhtml:link rel="alternate" hreflang="${enc(a.hreflang)}" href="${enc(a.href)}" />`,
-          );
+          .map((a) => ({ hreflang: a.hreflang, href: a.href }));
         const images = imagesOf.get(b.pageId) ?? [];
         const canonical = absolute(url);
         const ownUrl = own.get(b.pageId);
@@ -1076,14 +1072,6 @@ export function isSitemapEntry(
   notFoundPageId: string | null,
 ): boolean {
   return !page.noindex && page.pageId !== notFoundPageId;
-}
-
-function enc(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 /**

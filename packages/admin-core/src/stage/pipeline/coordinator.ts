@@ -28,7 +28,7 @@
 import { createHash } from "node:crypto";
 import type { BuildPluginServices } from "@caelo-cms/plugin-host";
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import { PhaseTimer, type PhaseTiming, type StoredSetFace } from "@caelo-cms/shared";
+import { PhaseTimer, type PhaseTiming, runBatched, type StoredSetFace } from "@caelo-cms/shared";
 import {
   type AssembledSite,
   assertServableSite,
@@ -40,6 +40,7 @@ import {
   type ChunkRef,
   type ChunkResult,
   CONTENT_READ_CODE,
+  type CspPageFacts,
   chunkContentSchema,
   chunkPagesOf,
   chunkResultSchema,
@@ -52,6 +53,7 @@ import {
   fileHash,
   headPageOf,
   heldInstancesOf,
+  type KeptSegments,
   loadChanges,
   type MediaDelivery,
   MissingMetaDescriptionRefusal,
@@ -59,11 +61,14 @@ import {
   type PackPage,
   type PackPathRules,
   type PageEntries,
+  type PageFaceRow,
   type PageRow,
   PIPELINE_FORMAT,
   packFileBytes,
   packIndexSchema,
   packPathIssues,
+  pageCspFacts,
+  pageEntriesIssues,
   pageScriptNameFits,
   pagesMissingMetaDescription,
   pickSample,
@@ -78,12 +83,14 @@ import {
   SiteAssembly,
   type SiteContext,
   type SiteInputs,
+  type SiteSummary,
   type StagePlan,
   samplePagesOf,
   setFaceOf,
   sha256Hex,
   shardSummarySchema,
   siteContextOf,
+  siteSummarySchema,
   stableJson,
   stageConsumers,
   storeVerdictsAfterBuild,
@@ -438,6 +445,13 @@ interface PlannedRecord {
    * null: no record to keep faces from, every segment is written.
    */
   readonly faceSegments: Readonly<Record<string, string>> | null;
+  /**
+   * Per segment, the run whose entries object the committed record names,
+   * and the run whose summary of every segment it names; null: the record
+   * keeps neither (none yet, or of an earlier version).
+   */
+  readonly entrySegments: Readonly<Record<string, string>> | null;
+  readonly summaryRun: string | null;
   /** Where the plan spent its time (`plan.<part>`). */
   readonly phases: readonly PhaseTiming[];
 }
@@ -492,6 +506,8 @@ async function planRun(
       // The faces segments it wrote: no record names them.
       ...SEGMENTS.map((segment) => pipelineKeys.facesSegment(leftover, segment)),
     ]);
+    // Its entries by segment and its summary.
+    await deps.backend.store.deletePrefix(pipelineKeys.entriesPrefix(leftover));
     await deps.inTx("stage_pipeline.discard", async (tx) => {
       for (const host of consumerHosts()) await host.discarded?.(tx, { targetId, runId: leftover });
     });
@@ -602,9 +618,14 @@ async function planRun(
     const built = new Set([...recorded].filter(([, r]) => r.built).map(([id]) => id));
     parts.lap("groups-findings-changes");
     let force = args.record.force;
+    const entrySegments = state.facts.segments?.entries ?? null;
+    const summaryRun = state.facts.segments?.summary ?? null;
     if (force === null && base !== null) {
       const served = await newestStagedBuild(tx, targetId);
-      if (served?.id !== base.runId) {
+      if (entrySegments === null || summaryRun === null) {
+        force =
+          "the pipeline's record keeps no entries by segment (a record of an earlier version)";
+      } else if (served?.id !== base.runId) {
         force = `the pipeline's record describes build ${base.runId}, and staging serves ${served?.id ?? "none"}`;
       } else if (!(await (args.output.canKeepFrom?.(base.runId) ?? Promise.resolve(false)))) {
         force = `the files of the last Stage (build ${base.runId}) are no longer where this build could keep them from`;
@@ -709,6 +730,8 @@ async function planRun(
       noReuse,
       contentReset,
       faceSegments: base === null ? null : faceSegments,
+      entrySegments,
+      summaryRun,
       phases: parts.phases,
     };
   });
@@ -722,8 +745,33 @@ interface KeptEntry {
   readonly f: readonly string[];
 }
 
-/** The entries object's line that names the build's shared assets (`BuildAssets` as JSON). */
-const ASSETS_LINE = "#assets";
+/**
+ * What a page's CSP facts (or a segment's) add to the site's CSP, one
+ * string per source: an origin by kind, an object origin, an inline-script
+ * hash, an origin-bound body by its digest.
+ */
+function cspItemsOf(facts: {
+  readonly o: Readonly<Record<string, readonly string[]>>;
+  readonly obj: readonly string[];
+  readonly h: readonly string[];
+  readonly ob: readonly string[];
+}): string[] {
+  return [
+    ...Object.entries(facts.o).flatMap(([kind, origins]) => origins.map((o) => `o:${kind}:${o}`)),
+    ...facts.obj.map((o) => `obj:${o}`),
+    ...facts.h.map((h) => `h:${h}`),
+    ...facts.ob.map((body) => `ob:${digestOf(body)}`),
+  ];
+}
+
+/** The pages live shows that the build does not hold: their change is "removed". */
+function outsideOf(inputs: SiteInputs): string[] {
+  const built = new Set(inputs.host.pageRows.map((p) => p.page_id));
+  return [...inputs.host.contentStates.liveRecord().live.keys()].filter((id) => !built.has(id));
+}
+
+/** Segment objects read at once. */
+const SEGMENT_READS = 16;
 
 /** The served paths of a page's files as its entries line has them; none for no line. */
 function pathsOf(line: string | undefined): readonly string[] {
@@ -998,27 +1046,6 @@ export async function runPipelineBuild(
     timer.record([...contextParts.phases, ...(planned?.phases ?? []), ...chunkParts.phases]);
     const keptParts = new Parts("kept-pages");
 
-    // What the last Stage kept of its pages: their entries for the site
-    // files and their files' paths, and the build's shared assets.
-    let baseLines: Map<string, string> | null = null;
-    if (session !== null && planned?.baseRunId != null) {
-      const bytes = await deps.backend.store.get(pipelineKeys.entries(planned.baseRunId));
-      if (bytes === null) {
-        throw new PipelineRunError(
-          `what the last Stage (build ${planned.baseRunId}) kept of its pages for the site files is gone. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
-        );
-      }
-      baseLines = entryLinesOf(Buffer.from(bytes).toString("utf8"));
-    }
-    keptParts.lap("read-entries");
-    const assetsLine = baseLines?.get(ASSETS_LINE);
-    const baseAssets: BuildAssets =
-      assetsLine === undefined
-        ? { scripts: [], delivered: [] }
-        : (parseText(
-            assetsLine.slice(assetsLine.indexOf("\t") + 1),
-            "the last Stage's assets",
-          ) as BuildAssets);
     // The build starts from the one staging serves where the output can:
     // every file of it is part of this build until it is written or removed.
     // Only where most pages are kept: a Stage that renders most pages
@@ -1040,6 +1067,85 @@ export async function runPipelineBuild(
           ? "copy-served-tree"
           : "start-from-served",
     );
+
+    // What the last Stage kept of its pages, by segment: their entries for
+    // the site files and their files' paths. A Stage that starts from the
+    // served build reads the segments it renders or removes pages of, and
+    // takes every other segment's summary; any other Stage with a record
+    // reads every segment of it.
+    const baseRunId = planned?.baseRunId ?? null;
+    // A sampled page must come out as its record says, so its segment is
+    // read for that and not folded again: what it gives the site files is
+    // what the segment's summary holds.
+    const touchedSegments = new Set<string>(
+      plan?.kind === "incremental"
+        ? [...reached.map((p) => p.page_id), ...plan.remove].map(segmentOf)
+        : [],
+    );
+    const bySegment = baseRunId === null ? null : (planned?.entrySegments ?? null);
+    const readSegment = async (segment: string): Promise<Map<string, string>> => {
+      const run = bySegment?.[segment];
+      if (run === undefined) return new Map();
+      const bytes = await deps.backend.store.get(pipelineKeys.entriesSegment(run, segment));
+      if (bytes === null) {
+        throw new PipelineRunError(
+          `what the last Stage (build ${baseRunId}) kept of the pages of segment ${segment} for the site files is gone. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+        );
+      }
+      return entryLinesOf(Buffer.from(bytes).toString("utf8"));
+    };
+    let baseSummary: SiteSummary | null = null;
+    if (baseRunId !== null && bySegment !== null) {
+      const run = planned?.summaryRun as string;
+      const bytes = await deps.backend.store.get(pipelineKeys.entriesSummary(run));
+      const parsed =
+        bytes === null
+          ? null
+          : siteSummarySchema.safeParse(parseJson(bytes, "the last Stage's summary of its pages"));
+      if (parsed === null || !parsed.success) {
+        throw new PipelineRunError(
+          `what the last Stage (build ${baseRunId}) kept of its segments for the site files is ${parsed === null ? "gone" : "not readable"}. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+        );
+      }
+      baseSummary = parsed.data;
+    }
+    /** Segments read per page: only the touched ones when the build starts from the served one. */
+    const bySummary = linked && baseSummary !== null;
+    const baseSegments = new Map<string, Map<string, string>>();
+    if (bySegment !== null) {
+      const wanted = bySummary
+        ? [...new Set([...touchedSegments, ...sampled.map((p) => segmentOf(p.page_id))])]
+        : Object.keys(bySegment);
+      await runBatched(wanted.sort(), SEGMENT_READS, async (segment: string) => {
+        baseSegments.set(segment, await readSegment(segment));
+      });
+    }
+    const baseLineOf = (pageId: string): string | undefined =>
+      baseSegments.get(segmentOf(pageId))?.get(pageId);
+    keptParts.lap("read-entries");
+    const baseAssets: BuildAssets = baseSummary?.assets ?? { scripts: [], delivered: [] };
+    const keptSegments: KeptSegments | null = !bySummary
+      ? null
+      : {
+          touched: touchedSegments,
+          summaries: new Map(Object.entries(baseSummary?.segments ?? {})),
+          load: async (segment) =>
+            [...(await readSegment(segment))].map(([pageId, line]) => ({
+              pageId,
+              entries: (
+                parseText(line.slice(line.indexOf("\t") + 1), "a kept page's entries") as KeptEntry
+              ).e as PageEntries,
+            })),
+          readRoutingManifest: async () => {
+            const bytes = await args.output.readBase?.("routing-manifest.json");
+            if (bytes === undefined || bytes === null) {
+              throw new PipelineRunError(
+                `the build staging serves (build ${baseRunId}) has no routing manifest this Stage could start from. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+              );
+            }
+            return Buffer.from(bytes).toString("utf8");
+          },
+        };
     const assembly = new SiteAssembly({
       runId,
       root: args.root,
@@ -1049,14 +1155,15 @@ export async function runPipelineBuild(
       output: args.output,
       delivery: args.mediaDelivery,
       base:
-        planned?.baseRunId == null
+        baseRunId === null
           ? null
           : {
-              runId: planned.baseRunId,
-              siteFiles: planned.baseSiteFiles,
+              runId: baseRunId,
+              siteFiles: planned?.baseSiteFiles ?? {},
               assets: baseAssets,
               linked,
             },
+      segments: keptSegments,
       syncCurrent: args.syncCurrent,
       ...(args.retainBuilds !== undefined ? { retainBuilds: args.retainBuilds } : {}),
       ...(args.onServing ? { onServing: args.onServing } : {}),
@@ -1065,13 +1172,12 @@ export async function runPipelineBuild(
     const pagesTotal = built.length;
     args.onProgress?.({ pagesDone: 0, pagesTotal });
 
-    // The pages this Stage keeps: their entries from the entries object the
-    // record's Stage kept, one object for the site with a line per page. A
+    // The pages this Stage keeps: their entries from the segments read. A
     // sampled page's are what building it again must come out as.
     const sampleRecorded = new Map<string, { row: RecordedRow; entries: unknown }>();
     const sampleMismatches: PipelineSampleMismatch[] = [];
-    /** This Stage's entries object: a line per built page (kept lines as they were). */
-    const entryLines: string[] = [];
+    /** The entries lines of the pages this Stage rendered, by page. */
+    const renderedLines = new Map<string, string>();
     /** Paths the served build has that their pages no longer have (a build that started from it). */
     const dropped = new Set<string>();
     /**
@@ -1080,12 +1186,16 @@ export async function runPipelineBuild(
      * chunks carry) must hold the same bytes.
      */
     const handedOver = new Map<string, string>();
-    if (baseLines !== null && session !== null && planned?.baseRunId != null) {
-      const from = planned.baseRunId;
-      const lines = baseLines;
+    if (bySegment !== null && session !== null && baseRunId !== null) {
+      const from = baseRunId;
       for (const p of [...kept, ...sampled]) {
+        // A page of a segment taken by its summary is not handed in.
+        if (bySummary && !touchedSegments.has(segmentOf(p.page_id))) {
+          pagesDone += 1;
+          continue;
+        }
         const row = session.recorded.get(p.page_id);
-        const line = lines.get(p.page_id);
+        const line = baseLineOf(p.page_id);
         if (row === undefined || !row.built || line === undefined) {
           throw new PipelineRunError(
             `the plan keeps page ${p.page_id}, which the record of build ${from} does not hold as built (a Caelo bug)`,
@@ -1106,7 +1216,6 @@ export async function runPipelineBuild(
           entries: entry.e as unknown as PageEntries,
           keptFrom: from,
         });
-        entryLines.push(line);
         pagesDone += 1;
       }
       args.onProgress?.({ pagesDone, pagesTotal });
@@ -1115,7 +1224,7 @@ export async function runPipelineBuild(
       // is written (a page may now live where another one did).
       if (linked && plan?.kind === "incremental") {
         for (const pageId of plan.remove) {
-          for (const path of pathsOf(lines.get(pageId))) dropped.add(path);
+          for (const path of pathsOf(baseLineOf(pageId))) dropped.add(path);
         }
       }
     }
@@ -1249,6 +1358,28 @@ export async function runPipelineBuild(
           );
           return sitePageFiles.has(path);
         },
+      };
+      /** What the entries of every page are held to (entries-check.ts). */
+      const entriesRules = {
+        siteBaseUrl: inputs.site.seoSettings.siteBaseUrl,
+        pageUrlStyle: inputs.site.target.pageUrlStyle,
+      };
+      let faceRows: Map<string, PageFaceRow> | null = null;
+      const faceRowOf = (pageId: string): PageFaceRow | undefined => {
+        faceRows ??= new Map(inputs.pages.map((p) => [p.id, p]));
+        return faceRows.get(pageId);
+      };
+      // Only shards in the admin's own trust domain add to the CSP unseen.
+      const verifiesCsp = backend.launcher.addsVerdicts !== true;
+      let known: Set<string> | null = null;
+      const knownCsp = (): Set<string> => {
+        if (known === null) {
+          known = new Set();
+          for (const summary of Object.values(baseSummary?.segments ?? {})) {
+            for (const item of cspItemsOf(summary.csp)) known.add(item);
+          }
+        }
+        return known;
       };
       const watch = new ResultWatch(store, runId, shards, chunks.length);
       watch.listen(run.onChunk?.bind(run));
@@ -1389,6 +1520,53 @@ export async function runPipelineBuild(
             `the pack of chunk ${index} writes files the plan does not give its pages, and is refused: ${pathIssues.join("; ")}. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
           );
         }
+        // What its pages give the site files is held to the plan too: their
+        // URLs, sitemap entries, states, CSP facts' form (entries-check.ts).
+        const carried = new Set(packIndex.shared.map((f) => f.path));
+        const rowOf = new Map((chunks[index] as PageRow[]).map((p) => [p.page_id, p]));
+        const entryIssues = packIndex.pages.flatMap((page) => {
+          const row = rowOf.get(page.pageId) as PageRow;
+          return pageEntriesIssues(
+            page,
+            {
+              pageId: page.pageId,
+              slug: row.slug,
+              currentPath: row.current_path,
+              canonicalOverride: faceRowOf(page.pageId)?.canonical ?? null,
+              live: inputs.host.contentStates.liveState(page.pageId),
+            },
+            carried,
+            entriesRules,
+          );
+        });
+        if (entryIssues.length > 0) {
+          throw new PipelineRunError(
+            `the pack of chunk ${index} gives the site files what the plan does not give its pages, and is refused: ${entryIssues.slice(0, 5).join("; ")}. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
+          );
+        }
+        // An untrusted shard's CSP facts widen the CSP of every page: what
+        // neither the served build nor this run allowed yet is taken only
+        // from the admin's own scan of the page (stage-pipeline.md, section 8).
+        if (verifiesCsp) {
+          for (const page of packIndex.pages) {
+            for (const [at, c] of page.entries.csp.entries()) {
+              const items = cspItemsOf(c.facts as unknown as CspPageFacts);
+              if (items.every((item) => knownCsp().has(item))) continue;
+              const file = page.files[at] as PackPage["files"][number];
+              const scanned = pageCspFacts(
+                inputs.site.seoSettings.siteBaseUrl,
+                Buffer.from(packFileBytes(pack, file)).toString("utf8"),
+                c.path,
+              );
+              if (stableJson(scanned) !== stableJson(c.facts)) {
+                throw new PipelineRunError(
+                  `the pack of chunk ${index} says ${c.path} loads from other sources than the page does, and is refused. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
+                );
+              }
+              for (const item of items) knownCsp().add(item);
+            }
+          }
+        }
         // What the chunk's consumers attached: each as its result names it.
         const attachments = new Map<string, Uint8Array>();
         for (const att of result.attachments ?? []) {
@@ -1442,6 +1620,12 @@ export async function runPipelineBuild(
           pageFiles += 1;
         }
         for (const page of packIndex.pages) {
+          // A sampled page of a segment taken by its summary: its files are
+          // written, and the summary says what it gives the site files.
+          if (bySummary && !touchedSegments.has(segmentOf(page.pageId))) {
+            assembly.renderedAside(page.files.length);
+            continue;
+          }
           assembly.add({
             pageId: page.pageId,
             entries: page.entries as unknown as PageEntries,
@@ -1459,7 +1643,7 @@ export async function runPipelineBuild(
           // A page rendered again with fewer files (an overview that
           // lost a follow-up page): on a build that started from the
           // served one, the files it no longer has are taken out by name.
-          if (linked && baseLines !== null) {
+          if (linked && bySegment !== null) {
             for (const page of packIndex.pages) {
               const now = new Set(page.files.map((f) => f.path));
               // The record's digest of its paths says whether any changed.
@@ -1469,7 +1653,7 @@ export async function runPipelineBuild(
                 before.pathsDigest === digestOf(JSON.stringify([...now].sort()))
               )
                 continue;
-              for (const path of pathsOf(baseLines.get(page.pageId))) {
+              for (const path of pathsOf(baseLineOf(page.pageId))) {
                 if (!now.has(path)) dropped.add(path);
               }
             }
@@ -1548,7 +1732,7 @@ export async function runPipelineBuild(
           // the site files, and its files' paths.
           for (const page of packIndex.pages) {
             const entry: KeptEntry = { e: page.entries, f: page.files.map((f) => f.path) };
-            entryLines.push(`${page.pageId}\t${JSON.stringify(entry)}`);
+            renderedLines.set(page.pageId, `${page.pageId}\t${JSON.stringify(entry)}`);
           }
           recordMs += Date.now() - recordAt;
         }
@@ -1874,13 +2058,59 @@ export async function runPipelineBuild(
     const assembled = await deps.inTx("stage_pipeline.site_files", (tx) => assembly.finish(tx));
     timer.lap("site-files");
     timer.record([...assembled.phases]);
-    // Every built page's entries and the build's shared assets, for the
-    // Stage that keeps pages of this one.
-    if (session !== null) {
-      entryLines.push(`${ASSETS_LINE}\t${JSON.stringify(assembled.assets)}`);
-      const entriesText = entryLines.join("\n");
-      storedKb.entries = Math.ceil(Buffer.byteLength(entriesText) / 1024);
-      await deps.backend.store.put(pipelineKeys.entries(runId), entriesText);
+    // Every built page's entries by segment, every segment's summary and
+    // the build's shared assets, for the Stage that keeps pages of this
+    // one. A segment this Stage rendered or removed no page of keeps the
+    // object the record names.
+    let entrySegmentsNow: Record<string, string> | null = null;
+    if (session !== null && planned !== null) {
+      const recordSegments = planned.entrySegments ?? {};
+      const builtBySegment = new Map<string, string[]>();
+      for (const p of built) {
+        const segment = segmentOf(p.page_id);
+        const ids = builtBySegment.get(segment);
+        if (ids) ids.push(p.page_id);
+        else builtBySegment.set(segment, [p.page_id]);
+      }
+      const now: Record<string, string> = bySegment === null ? {} : { ...bySegment };
+      const write =
+        bySegment === null
+          ? new Set([...builtBySegment.keys(), ...Object.keys(recordSegments)])
+          : touchedSegments;
+      let entriesBytes = 0;
+      for (const segment of [...write].sort()) {
+        const lines = (builtBySegment.get(segment) ?? []).sort().map((id) => {
+          const line = renderedLines.get(id) ?? baseSegments.get(segment)?.get(id);
+          if (line === undefined) {
+            throw new PipelineRunError(`page ${id} has no entries in this Stage (a Caelo bug)`);
+          }
+          return line;
+        });
+        const old = recordSegments[segment];
+        if (lines.length === 0) delete now[segment];
+        else {
+          const text = lines.join("\n");
+          entriesBytes += Buffer.byteLength(text);
+          await deps.backend.store.put(pipelineKeys.entriesSegment(runId, segment), text);
+          now[segment] = runId;
+        }
+        if (old !== undefined && old !== runId) {
+          retire.push(pipelineKeys.entriesSegment(old, segment));
+        }
+      }
+      const summary: SiteSummary = {
+        v: 1,
+        segments: assembled.summaries,
+        assets: assembled.assets,
+      };
+      const summaryText = JSON.stringify(summary);
+      entriesBytes += Buffer.byteLength(summaryText);
+      await deps.backend.store.put(pipelineKeys.entriesSummary(runId), summaryText);
+      if (planned.summaryRun !== null && planned.summaryRun !== runId) {
+        retire.push(pipelineKeys.entriesSummary(planned.summaryRun));
+      }
+      entrySegmentsNow = now;
+      storedKb.entries = Math.ceil(entriesBytes / 1024);
       timer.lap("entries");
     }
 
@@ -1934,17 +2164,34 @@ export async function runPipelineBuild(
               facts: {
                 keyFacts: {},
                 siteFiles: assembled.siteFiles,
-                ...(faceSegmentsNow !== null ? { segments: { faces: faceSegmentsNow } } : {}),
+                ...(faceSegmentsNow !== null && entrySegmentsNow !== null
+                  ? {
+                      segments: {
+                        faces: faceSegmentsNow,
+                        entries: entrySegmentsNow,
+                        summary: runId,
+                      },
+                    }
+                  : {}),
               },
               throughSeq: planned.throughSeq,
               same,
               retire,
               retireRuns: [...retireRuns],
               contentReset: planned.contentReset,
+              // A Stage by segment reports the changes of the pages it
+              // folded and of the pages live shows that it does not build:
+              // those are the pages whose change it compares.
               touched:
-                plan.kind !== "incremental" || renders.length + plan.remove.size > TOUCHED_PAGES_MAX
+                !bySummary &&
+                (plan.kind !== "incremental" ||
+                  renders.length + plan.remove.size > TOUCHED_PAGES_MAX)
                   ? null
-                  : [...renders.map((p) => p.page_id), ...plan.remove],
+                  : [
+                      ...renders.map((p) => p.page_id),
+                      ...(plan.kind === "incremental" ? plan.remove : []),
+                      ...outsideOf(inputs),
+                    ],
             },
     };
   } catch (e) {

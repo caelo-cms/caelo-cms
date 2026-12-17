@@ -6,13 +6,24 @@
  * (`docs/dev/stage-pipeline.md`, step 7).
  *
  * The shards render pages; each page's entries say what it gives the site
- * files (`build-record/entries.ts`). This assembles those entries for every
- * built page, the ones this run rendered and the ones it keeps, into the
- * sitemap, the feed, robots.txt, the routing manifest, the redirects and
- * headers files, the CDN manifest and the asset references, and keeps the
- * files of kept pages. It is the generator's own assembly
- * (`build-record/site-files.ts`, and the end of generate.ts): a build that
- * keeps every page from entries is what an incremental Stage already was.
+ * files (`build-record/entries.ts`). This folds those entries by segment
+ * (`build-record/segments.ts`) into the sitemap, the feed, robots.txt, the
+ * routing manifest, the redirects and headers files, the CDN manifest and
+ * the asset references, and keeps the files of kept pages.
+ *
+ * Two ways, with the same files:
+ *
+ * - every built page is handed in (a build without a record, one that
+ *   renders most pages, one whose output does not start from the served
+ *   build): every segment is folded;
+ * - a Stage that starts from the served build hands in the pages of the
+ *   segments it renders or removes pages of, and gives the served build's
+ *   summary of every other segment ({@link KeptSegments}). What a site file
+ *   needs of those segments comes from their summaries; a segment whose
+ *   pages a file needs one by one (a sitemap part it shares with a segment
+ *   that changed, a feed head that ran out) is read and folded too. The
+ *   routing manifest is the served build's, with the pages of the folded
+ *   segments put in anew.
  *
  * It runs in the admin, with the database: the static files, the
  * redirects and the security policy are read here, never in a shard.
@@ -25,6 +36,7 @@ import {
   type BuildSearchFeed,
   composeSiteHeaders,
   FEED_CONTENT_TYPE,
+  FEED_ENTRY_LIMIT,
   FEED_FILE,
   formatStaticFilesManifest,
   indexNowKeyFile,
@@ -43,9 +55,19 @@ import { sql } from "drizzle-orm";
 import { ASSET_REFERENCES_FILE, serializeAssetReferences } from "../asset-references.js";
 import { renderAtomFeed } from "../atom-feed.js";
 import type { BuildOutput } from "../build-output.js";
-import type { PageEntries } from "../build-record/entries.js";
-import { SiteFiles } from "../build-record/site-files.js";
+import type { PageEntries, PageMediaRef } from "../build-record/entries.js";
+import { mergeSegmentFeeds, type SegmentFeed } from "../build-record/segment-feed.js";
+import {
+  type FeedCandidate,
+  mediaKeyOf,
+  mergeByPath,
+  pageSegmentOf,
+  SegmentFold,
+  type SegmentSummary,
+} from "../build-record/segments.js";
+import { type RoutingPage, sitemapPartXml } from "../build-record/site-files.js";
 import { BuildRefusal } from "../build-refusal.js";
+import type { ContentStatesResult } from "../content-states.js";
 import { publishFontFiles } from "../font-assets.js";
 import {
   assertStaticFilesFit,
@@ -64,15 +86,36 @@ import { followUpCollisionError, type TruncatedListReport } from "../pagination-
 import { redirectFiles } from "../redirects-pass.js";
 import { CspScanner } from "../security-headers-pass.js";
 import { buildRobotsTxtWithSitemap } from "../seo-pass.js";
-import { SITEMAP_INDEX_FILE, sitemapPartUrlsOf } from "../sitemap-index.js";
-import { ExtraSitemaps } from "../structured-data-pass.js";
+import {
+  SITEMAP_INDEX_FILE,
+  type SitemapPartRef,
+  type SitemapSplit,
+  sitemapIndexXml,
+  sitemapPartUrlsOf,
+  sitemapSplitFor,
+} from "../sitemap-index.js";
 import { syncContents } from "../sync-contents.js";
 import { fileHash } from "./render-chunk.js";
 import { type SiteContext, tableMediaSource } from "./site-context.js";
 import type { SiteInputs } from "./site-inputs.js";
+import {
+  partOfSegment,
+  routingFilesOf,
+  routingPagesOf,
+  sortRoutingPages,
+} from "./site-segments.js";
 
 /** Files taken over from an earlier build at once (a link each, or a copy in the provider). */
 const KEEP_PARALLELISM = 32;
+
+/** The split of the sitemap parts among `files`; null when there is none. */
+function splitOfParts(files: readonly string[]): SitemapSplit | null {
+  for (const file of files) {
+    const m = /^sitemap-pages(?:-([0-9a-f]{1,2}))?\.xml$/.exec(file);
+    if (m) return (m[1]?.length ?? 0) as SitemapSplit;
+  }
+  return null;
+}
 
 /** One built page as the assembly takes it. */
 export interface AssemblyPage {
@@ -98,6 +141,26 @@ export interface BuildAssets {
    * copied by a publisher). A publisher takes them from that list alone.
    */
   readonly delivered: readonly string[];
+}
+
+/**
+ * The segments a Stage that starts from the served build does not hand in
+ * page by page (see the file comment).
+ */
+export interface KeptSegments {
+  /**
+   * The segments whose every built page is handed in: the ones the Stage
+   * renders or removes pages of (one may have no page left).
+   */
+  readonly touched: ReadonlySet<string>;
+  /** The served build's summary of every segment that has a built page. */
+  readonly summaries: ReadonlyMap<string, SegmentSummary>;
+  /** The built pages of a segment as the served build has them, to fold it. */
+  load(
+    segment: string,
+  ): Promise<readonly { readonly pageId: string; readonly entries: PageEntries }[]>;
+  /** The served build's `routing-manifest.json`. */
+  readRoutingManifest(): Promise<string>;
 }
 
 /** What the assembly reports of the build. */
@@ -128,6 +191,13 @@ export interface AssembledSite {
   readonly truncatedLists: readonly TruncatedListReport[];
   readonly renderFailures: readonly RenderFailure[];
   readonly renderFailureCount: number;
+  /**
+   * Every segment's summary as this build has it, by segment: the next
+   * Stage's {@link KeptSegments.summaries}.
+   */
+  readonly summaries: Readonly<Record<string, SegmentSummary>>;
+  /** The segments the assembly folded beyond the ones handed in (it read them). */
+  readonly folded: readonly string[];
   /**
    * Where {@link SiteAssembly.finish} spent its time, part by part
    * (`site-files.<part>`): each of them grows with the site, and a Stage
@@ -162,6 +232,11 @@ export interface AssemblyArgs {
     readonly assets: BuildAssets;
     readonly linked: boolean;
   } | null;
+  /**
+   * The segments handed in by summary ({@link KeptSegments}); null: every
+   * built page is handed in. Only with a linked base.
+   */
+  readonly segments: KeptSegments | null;
   /** Mirror the build into `<outDir>/current/` (a publisher that serves it). */
   readonly syncCurrent: boolean;
   readonly retainBuilds?: number;
@@ -170,27 +245,28 @@ export interface AssemblyArgs {
 }
 
 /**
- * The site files of one build, assembled from every built page's entries:
- * {@link add} each page as its pack arrives (or as it is kept), then
- * {@link finish} once. It holds a small record per page, never the entries.
+ * The site files of one build, assembled from the built pages' entries
+ * folded by segment: {@link add} each page as its pack arrives (or as it
+ * is kept), then {@link finish} once. It holds a small record per page,
+ * never the entries.
  */
 export class SiteAssembly {
   readonly #args: AssemblyArgs;
-  readonly #extraSitemaps: ExtraSitemaps;
-  readonly #siteFiles: SiteFiles;
-  readonly #outputPaths = new OutputPathRegistry();
-  readonly #overviews: { path: string; slug: string }[] = [];
+  readonly #folds = new Map<string, SegmentFold>();
+  readonly #routing: RoutingPage[] = [];
   readonly #keeps: { path: string; from: string }[] = [];
   /** The run whose files hold a script only a kept page uses. */
   readonly #scriptFrom = new Map<string, string>();
   readonly #servedPaths = new Set<string>();
-  readonly #contentTypeOverrides: Record<string, string> = {};
-  #pageCount = 0;
+  /** Files of the pages this run rendered: page 1 and the follow-ups. */
+  #renderedFiles = 0;
 
   constructor(args: AssemblyArgs) {
+    if (args.segments !== null && args.base?.linked !== true) {
+      throw new Error("static-generator: an assembly by segment starts from the served build");
+    }
     this.#args = args;
-    this.#extraSitemaps = new ExtraSitemaps(args.inputs.site.seoSettings.siteName);
-    this.#siteFiles = new SiteFiles(this.#extraSitemaps);
+    for (const segment of args.segments?.touched ?? []) this.#fold(segment);
   }
 
   /** A served path this run wrote from a pack (a rendered page's file, a page script). */
@@ -198,36 +274,157 @@ export class SiteAssembly {
     this.#servedPaths.add(relPath);
   }
 
-  /** Take one built page: rendered by this run, or kept. */
+  /**
+   * Files of a page this run rendered whose segment is handed in by its
+   * summary (a page the sample check built again): they are written, and
+   * the page is not taken.
+   */
+  renderedAside(files: number): void {
+    if (this.#args.segments === null) {
+      throw new Error("static-generator: only an assembly by segment takes a page aside");
+    }
+    this.#renderedFiles += files;
+  }
+
+  /** The fold of a segment, made on first use. */
+  #fold(segment: string): SegmentFold {
+    let fold = this.#folds.get(segment);
+    if (fold === undefined) {
+      fold = new SegmentFold(this.#args.inputs.site.seoSettings.siteBaseUrl);
+      this.#folds.set(segment, fold);
+    }
+    return fold;
+  }
+
+  /**
+   * Take one built page: rendered by this run, or kept. With
+   * {@link AssemblyArgs.segments}, every built page of a segment it
+   * renders or removes a page of.
+   */
   add(page: AssemblyPage): void {
     const { entries } = page;
-    const pageUrlStyle = this.#args.inputs.site.target.pageUrlStyle;
-    const noteContentType = (path: string): void => {
-      if (pageUrlStyle === "no-extension" && !path.endsWith(".html")) {
-        this.#contentTypeOverrides[path] = "text/html; charset=utf-8";
-      }
-    };
-    this.#pageCount += 1;
-    // Media, share images and scripts are published from the entries for
-    // every page alike: a shard names them, the coordinator delivers them.
-    this.#siteFiles.add(page.pageId, entries, true);
+    this.#fold(pageSegmentOf(page.pageId)).add(page.pageId, entries);
     if (entries.state) this.#args.inputs.host.contentStates.keep(page.pageId, entries.state);
-    this.#outputPaths.add(entries.outputPath);
-    noteContentType(entries.outputPath);
-    for (const f of entries.followUps ?? []) {
-      this.#outputPaths.add(f);
-      noteContentType(f);
+    this.#routing.push({
+      pageId: page.pageId,
+      slug: entries.slug,
+      path: entries.path,
+      url: entries.url,
+      outputPath: entries.outputPath,
+      ...(entries.followUps && entries.followUps.length > 0
+        ? { followUpOutputPaths: entries.followUps }
+        : {}),
+    });
+    const files = [entries.outputPath, ...(entries.followUps ?? [])];
+    if (page.keptFrom === null) {
+      this.#renderedFiles += files.length;
+      return;
     }
-    if (entries.followUps && entries.followUps.length > 0) {
-      this.#overviews.push({ path: entries.path, slug: entries.slug });
+    for (const path of files) this.#keeps.push({ path, from: page.keptFrom });
+    for (const script of entries.scripts) {
+      if (!this.#scriptFrom.has(script)) this.#scriptFrom.set(script, page.keptFrom);
     }
-    if (page.keptFrom !== null) {
-      for (const path of [entries.outputPath, ...(entries.followUps ?? [])]) {
-        this.#keeps.push({ path, from: page.keptFrom });
+  }
+
+  /**
+   * Fold the segments the files need page by page that were handed in by
+   * summary, and rank the feed: see the file comment.
+   */
+  async #foldWhatTheFilesNeed(sitemapEmitted: boolean): Promise<{
+    readonly feed: Map<string, SegmentFeed>;
+    readonly states: ContentStatesResult;
+    readonly folded: string[];
+    /** The sitemap parts to write; null: every part. The others are the served build's. */
+    readonly parts: ReadonlySet<string> | null;
+  }> {
+    const kept = this.#args.segments;
+    const contentStates = this.#args.inputs.host.contentStates;
+    const folded: string[] = [];
+    const load = async (segment: string): Promise<void> => {
+      if (kept === null || this.#folds.has(segment)) return;
+      const runId = this.#args.base?.runId as string;
+      for (const p of await kept.load(segment)) {
+        this.add({ pageId: p.pageId, entries: p.entries, keptFrom: runId });
       }
-      for (const script of entries.scripts) {
-        if (!this.#scriptFrom.has(script)) this.#scriptFrom.set(script, page.keptFrom);
+      this.#fold(segment);
+      folded.push(segment);
+    };
+    const candidatesOf = (fold: SegmentFold): FeedCandidate[] =>
+      [...fold.states.values()].map((s) => contentStates.candidateOf(s));
+    const limit = FEED_ENTRY_LIMIT;
+    if (kept === null) {
+      const states = contentStates.finish();
+      const merged = mergeSegmentFeeds({
+        full: new Map([...this.#folds].map(([seg, fold]) => [seg, candidatesOf(fold)])),
+        heads: new Map(),
+        publishAt: contentStates.publishAt,
+        shipsAt: contentStates.shipsAt(),
+        limit,
+      });
+      if ("need" in merged)
+        throw new Error("static-generator: the feed of every page needs no head");
+      // The feed ranked by segment is the feed of every page, or the
+      // heads the next Stage ranks from are wrong: a Caelo bug, said loudly.
+      const bySegment = merged.entries.map((e) => e.pageId).join();
+      if (bySegment !== states.feed.map((e) => e.pageId).join()) {
+        throw new Error(
+          "static-generator: the feed ranked by segment is not the feed of every page (a Caelo bug)",
+        );
       }
+      return { feed: merged.heads, states, folded, parts: null };
+    }
+    // The sitemap parts this Stage writes need every page of theirs.
+    let parts: Set<string> | null = new Set();
+    const touched = [...this.#folds.keys()];
+    const urlsOf = (segment: string): number =>
+      this.#folds.get(segment)?.urls ?? kept.summaries.get(segment)?.urls ?? 0;
+    const segments = new Set([...kept.summaries.keys(), ...touched]);
+    if (sitemapEmitted) {
+      const partUrls = sitemapPartUrlsOf(process.env);
+      const split = sitemapSplitFor(
+        [...segments].reduce((n, seg) => n + urlsOf(seg), 0),
+        partUrls,
+      );
+      // The split the served build wrote its parts at, by their names.
+      const baseSplit = splitOfParts(Object.keys(this.#args.base?.siteFiles ?? {}));
+      // Across a size every part is written anew; else the parts of the
+      // segments that changed.
+      parts = split !== baseSplit ? null : new Set(touched.map((seg) => partOfSegment(seg, split)));
+      for (const segment of [...segments].sort()) {
+        if (parts === null || parts.has(partOfSegment(segment, split))) await load(segment);
+      }
+    }
+    // The feed: a segment whose head ran out is read too.
+    for (;;) {
+      const merged = mergeSegmentFeeds({
+        full: new Map([...this.#folds].map(([seg, fold]) => [seg, candidatesOf(fold)])),
+        heads: new Map(
+          [...kept.summaries]
+            .filter(([seg]) => !this.#folds.has(seg))
+            .map(([seg, s]) => [seg, { feed: s.feed, sentinel: s.feedSentinel, more: s.feedMore }]),
+        ),
+        publishAt: contentStates.publishAt,
+        shipsAt: contentStates.shipsAt(),
+        limit,
+      });
+      if ("need" in merged) {
+        for (const segment of merged.need) await load(segment);
+        continue;
+      }
+      const stateless = new Set<string>();
+      let changedElsewhere = 0;
+      for (const [seg, s] of kept.summaries) {
+        if (this.#folds.has(seg)) continue;
+        for (const id of s.stateless) stateless.add(id);
+        changedElsewhere += s.changed;
+      }
+      const built = new Set(this.#args.inputs.host.pageRows.map((p) => p.page_id));
+      const states = contentStates.finishBySegment({
+        shown: (pageId) => built.has(pageId) && !stateless.has(pageId),
+        feed: merged.entries.map(({ liveAt: _, ...entry }) => entry),
+        changedElsewhere,
+      });
+      return { feed: merged.heads, states, folded, parts };
     }
   }
 
@@ -264,16 +461,66 @@ export class SiteAssembly {
       lapCpu = process.cpuUsage();
     };
     const servedPaths = this.#servedPaths;
-    const contentTypeOverrides = this.#contentTypeOverrides;
-    const siteFiles = this.#siteFiles;
-    const extraSitemaps = this.#extraSitemaps;
-    const contentStates = inputs.host.contentStates;
-    const outputPaths = this.#outputPaths;
-    const overviews = this.#overviews;
-    const keeps = this.#keeps;
-    const scriptFrom = this.#scriptFrom;
-    const pageCount = this.#pageCount;
+    const contentTypeOverrides: Record<string, string> = {};
+    const pageCount = inputs.host.pageRows.length;
     const linked = args.base?.linked === true;
+    const kept = args.segments;
+    const sitemapEmitted =
+      pageCount > 0 && seoSettings.sitemapEnabled && seoSettings.siteBaseUrl.length > 0;
+
+    // The segments the files need page by page, and the feed.
+    const folding = await this.#foldWhatTheFilesNeed(sitemapEmitted);
+    const states = folding.states;
+    /** Every segment's summary as this build has it. */
+    const summaries = new Map<string, SegmentSummary>();
+    for (const [segment, fold] of this.#folds) {
+      // A segment whose last page left the build has no summary.
+      if (fold.pages === 0) continue;
+      const head = folding.feed.get(segment) ?? { feed: [], sentinel: null, more: false };
+      summaries.set(segment, fold.summary(head));
+    }
+    for (const [segment, summary] of kept?.summaries ?? []) {
+      if (this.#folds.has(segment)) continue;
+      const head = folding.feed.get(segment);
+      if (head === undefined)
+        throw new Error(`static-generator: segment ${segment} has no feed head`);
+      summaries.set(segment, {
+        ...summary,
+        feed: head.feed,
+        feedSentinel: head.sentinel,
+        feedMore: head.more,
+      });
+    }
+    const ordered = [...summaries.keys()].sort();
+    lap("fold-segments");
+
+    // The routing manifest's pages: every built page, the served build's
+    // for a segment handed in by summary.
+    const routing = sortRoutingPages(
+      kept === null
+        ? [...this.#routing]
+        : [
+            ...routingPagesOf(await kept.readRoutingManifest()).filter(
+              (p) => !this.#folds.has(pageSegmentOf(p.pageId)),
+            ),
+            ...this.#routing,
+          ],
+    );
+    if (routing.length !== pageCount) {
+      throw new Error(
+        `static-generator: the routing manifest holds ${routing.length} pages and the build ${pageCount} (a Caelo bug)`,
+      );
+    }
+    const pageFiles = routingFilesOf(routing);
+    const outputPaths = new OutputPathRegistry();
+    for (const f of pageFiles) {
+      outputPaths.add(f);
+      if (pageUrlStyle === "no-extension" && !f.endsWith(".html")) {
+        contentTypeOverrides[f] = "text/html; charset=utf-8";
+      }
+    }
+    lap("routing");
+
     /** Every site-level file of this build, by path: its hash. */
     const siteHashes: Record<string, string> = {};
     const writeBuildFile = async (
@@ -301,6 +548,9 @@ export class SiteAssembly {
 
     // issue #302 / #1257 — a page file that other pages need as a folder.
     outputPaths.assertNone();
+    const overviews = routing
+      .filter((p) => (p.followUpOutputPaths?.length ?? 0) > 0)
+      .map((p) => ({ path: p.path, slug: p.slug }));
     if (overviews.length > 0) {
       const collision = followUpCollisionError(
         overviews,
@@ -310,23 +560,32 @@ export class SiteAssembly {
     }
     if (linked) {
       // The kept pages' files are the base's: nothing to hand over.
-      for (const f of keeps) servedPaths.add(f.path);
-      fileCount += keeps.length;
-    } else if (keeps.length > 0) {
+      for (const f of pageFiles) servedPaths.add(f);
+      fileCount += pageFiles.length - this.#renderedFiles;
+    } else if (this.#keeps.length > 0) {
       const keep = output.keep?.bind(output);
       if (!keep) {
         throw new Error("static-generator: an incremental Stage needs an output that keeps files");
       }
-      await runBatched(keeps, KEEP_PARALLELISM, async (f: { path: string; from: string }) => {
+      await runBatched(this.#keeps, KEEP_PARALLELISM, async (f: { path: string; from: string }) => {
         await keep(f.path, f.from);
         servedPaths.add(f.path);
       });
-      fileCount += keeps.length;
+      fileCount += this.#keeps.length;
     }
     lap("keep-pages");
 
     // What the pages reference stays part of the build: their media (every
     // variant), share images and scripts.
+    const mediaRefs = new Map<string, PageMediaRef>();
+    const ogImages = new Set<string>();
+    const scripts = new Set<string>();
+    for (const segment of ordered) {
+      const s = summaries.get(segment) as SegmentSummary;
+      for (const m of s.media) mediaRefs.set(mediaKeyOf(m), m);
+      for (const id of s.og) ogImages.add(id);
+      for (const script of s.scripts) scripts.add(script);
+    }
     const media = new MediaPass({
       source: tableMediaSource(inputs.media).source,
       buildDir,
@@ -343,8 +602,8 @@ export class SiteAssembly {
       delivery: args.delivery,
     });
     fileCount += fontAssets.length;
-    await media.retain([...siteFiles.keptMedia.values()]);
-    for (const id of [...siteFiles.keptOgImages].sort()) {
+    await media.retain([...mediaRefs].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, m]) => m));
+    for (const id of [...ogImages].sort()) {
       const og = await media.publishOgImage(id);
       if (og.kind !== "published") {
         throw new Error(
@@ -352,7 +611,7 @@ export class SiteAssembly {
         );
       }
     }
-    for (const script of [...siteFiles.keptScripts].sort()) {
+    for (const script of [...scripts].sort()) {
       if (servedPaths.has(script)) continue;
       if (linked) {
         // A script only kept pages use was served by the base.
@@ -360,7 +619,7 @@ export class SiteAssembly {
         fileCount += 1;
         continue;
       }
-      const from = scriptFrom.get(script) ?? args.base?.runId;
+      const from = this.#scriptFrom.get(script) ?? args.base?.runId;
       const keep = output.keep?.bind(output);
       if (from === undefined || !keep) {
         throw new Error(
@@ -375,22 +634,66 @@ export class SiteAssembly {
     lap("media-fonts-scripts");
 
     // The Stage's reports cover every built page.
-    const reports = siteFiles.reports();
+    const reportOf = <T>(pick: (s: SegmentSummary) => readonly { path: string; v: unknown }[]) =>
+      mergeByPath(ordered.map((seg) => pick(summaries.get(seg) as SegmentSummary))).map(
+        (r) => r.v as T,
+      );
+    const reports = {
+      failures: reportOf<RenderFailure>((s) => s.reports.failures),
+      unpublishedLinkTargets: reportOf<UnpublishedLinkTarget>((s) => s.reports.unpublishedLinks),
+      crossVariantLinks: reportOf<CrossVariantLink>((s) => s.reports.crossVariantLinks),
+      truncatedLists: reportOf<TruncatedListReport>((s) => s.reports.truncatedLists),
+    };
     const reportedRenderFailures = stagedRenderFailures(reports.failures);
 
-    const sitemapEmitted =
-      pageCount > 0 && seoSettings.sitemapEnabled && seoSettings.siteBaseUrl.length > 0;
     const sitemapPartRefused = (file: string): BuildRefusal =>
       new BuildRefusal(
         `static-generator: a page is published at /${file}, where a part of the site's sitemap belongs. Give the page another URL, then Stage again.`,
       );
     if (sitemapEmitted) {
-      const sitemap = siteFiles.sitemapFiles(
-        seoSettings.siteBaseUrl,
-        sitemapPartUrlsOf(process.env),
+      const partUrls = sitemapPartUrlsOf(process.env);
+      const split = sitemapSplitFor(
+        ordered.reduce((n, seg) => n + (summaries.get(seg) as SegmentSummary).urls, 0),
+        partUrls,
       );
-      for (const [file, xml] of sitemap.parts) {
-        if (servedPaths.has(file)) throw sitemapPartRefused(file);
+      const bySegments = new Map<string, string[]>();
+      for (const seg of ordered) {
+        if ((summaries.get(seg) as SegmentSummary).urls === 0) continue;
+        const file = partOfSegment(seg, split);
+        bySegments.set(file, [...(bySegments.get(file) ?? []), seg]);
+      }
+      const refs: SitemapPartRef[] = [];
+      for (const [file, segs] of [...bySegments].sort(([a], [b]) => (a < b ? -1 : 1))) {
+        if (outputPaths.has(file) || servedPaths.has(file)) throw sitemapPartRefused(file);
+        let lastmod: string | null = null;
+        for (const seg of segs) {
+          const at = (summaries.get(seg) as SegmentSummary).lastmod;
+          if (at !== null && (lastmod === null || at > lastmod)) lastmod = at;
+        }
+        refs.push({ file, lastmod });
+        fileCount += 1;
+        // A part without a segment that changed is the served build's.
+        if (folding.parts !== null && !folding.parts.has(file)) {
+          const hash = args.base?.siteFiles[file];
+          if (hash === undefined) {
+            throw new Error(
+              `static-generator: the sitemap part ${file} of the served build is not in its record (a Caelo bug)`,
+            );
+          }
+          siteHashes[file] = hash;
+          servedPaths.add(file);
+          continue;
+        }
+        const pages = segs.flatMap((seg) => {
+          const fold = this.#folds.get(seg);
+          if (fold === undefined) {
+            throw new Error(
+              `static-generator: the sitemap part ${file} needs segment ${seg}, which was not read (a Caelo bug)`,
+            );
+          }
+          return fold.sitemap;
+        });
+        const xml = sitemapPartXml(pages).xml;
         const hash = fileHash(xml);
         if (!linked && args.base && args.base.siteFiles[file] === hash && output.keep) {
           await output.keep(file, args.base.runId);
@@ -399,33 +702,14 @@ export class SiteAssembly {
         } else {
           await writeBuildFile(file, xml);
         }
-        fileCount += 1;
       }
-      await writeBuildFile(SITEMAP_INDEX_FILE, sitemap.index);
+      await writeBuildFile(SITEMAP_INDEX_FILE, sitemapIndexXml(seoSettings.siteBaseUrl, refs));
       fileCount += 1;
     }
-    const extraSitemapFiles: string[] = [];
-    if (sitemapEmitted) {
-      const extra = await extraSitemaps.write(
-        async (file, xml) => {
-          if (servedPaths.has(file)) throw sitemapPartRefused(file);
-          const hash = fileHash(xml);
-          if (!linked && args.base && args.base.siteFiles[file] === hash && output.keep) {
-            await output.keep(file, args.base.runId);
-            servedPaths.add(file);
-            siteHashes[file] = hash;
-          } else await writeBuildFile(file, xml);
-        },
-        { partUrls: sitemapPartUrlsOf(process.env), hash: fileHash },
-      );
-      extraSitemapFiles.push(...extra.files);
-    }
-    fileCount += extraSitemapFiles.length;
     lap("sitemap");
 
     // docs/dev/search-engine-feed.md — what this build changes live, the feed
     // of the latest changes, and the IndexNow key file.
-    const states = contentStates.finish();
     const writeSearchFile = async (relPath: string, body: string, contentType: string) => {
       if (servedPaths.has(relPath)) {
         const [file, off] =
@@ -470,7 +754,8 @@ export class SiteAssembly {
       buildRobotsTxtWithSitemap(
         target.robotsDefault,
         seoSettings.siteBaseUrl,
-        { sitemap: sitemapEmitted, feed: feed !== null, extraSitemaps: extraSitemapFiles },
+        // No news or video sitemap: only a plugin contributes their entries.
+        { sitemap: sitemapEmitted, feed: feed !== null, extraSitemaps: [] },
         inputs.host.robotsRules,
       ),
     );
@@ -512,9 +797,9 @@ export class SiteAssembly {
       env: target.env,
       runId,
       builtAt: new Date().toISOString(),
-      pageCount: inputs.host.pageRows.length,
+      pageCount,
       siteBaseUrl: seoSettings.siteBaseUrl,
-      pages: siteFiles.routingPages(),
+      pages: routing,
       notFoundPage:
         site.notFoundPageId !== null && builtIds.has(site.notFoundPageId)
           ? NOT_FOUND_PAGE_FILE
@@ -552,9 +837,9 @@ export class SiteAssembly {
     );
     fileCount += 1;
 
-    // #1454 — every page is scanned now.
+    // #1454 — every page's facts, by segment.
     const csp = new CspScanner(seoSettings.siteBaseUrl);
-    siteFiles.mergeCsp(csp);
+    for (const segment of ordered) csp.mergePartial((summaries.get(segment) as SegmentSummary).csp);
     const securityHeaders = composeSiteHeaders(await readSiteSecurityPolicy(tx), csp.facts());
     await writeBuildFile(
       SECURITY_HEADERS_BUILD_FILE,
@@ -595,7 +880,7 @@ export class SiteAssembly {
     });
     // The build's shared assets, for the Stage that starts from this build.
     const assetPaths: BuildAssets = {
-      scripts: [...siteFiles.keptScripts].sort(),
+      scripts: [...scripts].sort(),
       delivered: [...new Set(assets.map((a) => a.path))].sort(),
     };
     if (linked && args.base) {
@@ -604,10 +889,10 @@ export class SiteAssembly {
       if (!remove) {
         throw new Error("static-generator: an output that starts from a build must remove files");
       }
-      const scripts = new Set(assetPaths.scripts);
+      const scriptSet = new Set(assetPaths.scripts);
       const gone = [
         ...Object.keys(args.base.siteFiles).filter((path) => !Object.hasOwn(siteHashes, path)),
-        ...args.base.assets.scripts.filter((path) => !scripts.has(path)),
+        ...args.base.assets.scripts.filter((path) => !scriptSet.has(path)),
       ];
       // A path this build serves in another role stays.
       for (const path of gone) if (!servedPaths.has(path)) await remove(path);
@@ -678,6 +963,10 @@ export class SiteAssembly {
       truncatedLists: reports.truncatedLists,
       renderFailures: reportedRenderFailures.failures,
       renderFailureCount: reportedRenderFailures.total,
+      summaries: Object.fromEntries(
+        ordered.map((seg) => [seg, summaries.get(seg) as SegmentSummary]),
+      ),
+      folded: folding.folded,
       phases,
     };
   }

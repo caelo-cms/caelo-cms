@@ -7,8 +7,10 @@
  * The invariant: the set a Stage's run reads back is exactly the set its
  * build reported, however few rows the Stage wrote for it. A Stage that
  * touched one page writes one row; a page that equals live again loses its
- * row; a live record that moved compares every page; the Stage before the
- * newest keeps its set, older ones go.
+ * row; after a Publish live the pages whose live state moved are the ones
+ * the Stage renders again and compares (a kept page's face carries what
+ * live holds of it); the Stage before the newest keeps its set, older ones
+ * go.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -134,12 +136,26 @@ describe("#1872 — a pipeline Stage's changes against live, by generation", () 
     expect(await setOf(first)).toBeNull();
   });
 
-  it("a live record that moved compares every page, whatever the Stage touched", async () => {
-    // Publish live happened: what was a change is live now, one page changed since.
+  it("after a Publish live, the pages it moved are rendered again and compared", async () => {
+    // Publish live happened: what was a change is live now, so the faces of
+    // pages 0 and 2 moved and the Stage renders them again. Page 0 equals
+    // live; page 2 changed since.
     const next = [change(2, "three, after the publish", "changed")];
-    const fourth = await stage(4, feed(7, next), []);
+    const fourth = await stage(4, feed(7, next), [0, 2]);
     expect(await setOf(fourth)).toEqual(next);
+    expect(await writtenAt(4)).toBe(1);
     const read = await inTx((tx) => readStagedChanges(tx, fourth));
     expect(read?.base).toBe(7);
+  });
+
+  it("a page the Stage keeps keeps its row, whatever the Stage reports of others", async () => {
+    // Page 1 is new and the Stage renders it; page 2 is kept: the Stage
+    // reports only what it compares, and page 2's row stays.
+    const fifth = await stage(5, feed(7, [change(1, "two, new")]), [1]);
+    expect(await setOf(fifth)).toEqual([
+      change(1, "two, new"),
+      change(2, "three, after the publish", "changed"),
+    ]);
+    expect(await writtenAt(5)).toBe(1);
   });
 });

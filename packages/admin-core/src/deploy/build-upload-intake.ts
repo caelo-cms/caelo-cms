@@ -76,6 +76,13 @@ export function uploadOutput(
     },
     // Epic #1872 — the build as the served one except what it writes and removes.
     startFrom: (runId) => around(async () => (await upload.startFrom?.(runId)) ?? false),
+    readBase: (relPath) =>
+      around(async () => {
+        if (!upload.readBase) {
+          throw new Error(`the upload cannot read ${relPath} of its base: it takes no base build`);
+        }
+        return upload.readBase(relPath);
+      }),
     remove: (relPath) =>
       around(async () => {
         if (!upload.remove) {

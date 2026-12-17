@@ -329,6 +329,19 @@ export class GcsSlotSync {
     return files && Object.hasOwn(files, path) ? (files[path]?.hash ?? null) : null;
   }
 
+  /**
+   * Epic #1872 — with a served build to start from ({@link startFrom}): the
+   * bytes it has at `path`, null when it lists none.
+   */
+  async readServed(path: string): Promise<Buffer | null> {
+    if (this.#startedFrom === null) {
+      throw new Error(
+        `staging slot: ${path} of the served build was asked, but the build names no base`,
+      );
+    }
+    return Object.hasOwn(this.#startedFrom.files, path) ? this.servedBytes(path) : null;
+  }
+
   /** #1881 — the bytes of `path` in the served build (a provider that lacks them asks). */
   async servedBytes(path: string): Promise<Buffer> {
     const served = this.#served;

@@ -53,7 +53,7 @@ One Stage:
 6. **Ingest** (coordinator): per result, one statement group; the pack's files
    go to the publisher.
 7. **Site files** (coordinator): sitemap, feed, robots, redirects, headers,
-   routing, from every built page's entries.
+   routing, from the built pages' entries folded by segment (section 12).
 8. **Commit** (coordinator): the record's generation moves; a run that fails
    leaves the record and the staged site as they were.
 
@@ -103,9 +103,11 @@ runs/<run>/out/chunks/<index>.index.json
 runs/<run>/out/chunks/<index>.result.json
 runs/<run>/out/chunks/<index>.att.<owner>.<check>   a consumer's attachment (section 10)
 runs/<run>/out/shards/<shard>.json
-entries/<run>.jsonl                    every built page's entries for the site files and its
-                                       files' paths, a line per page; kept while that Stage
-                                       is the record
+entries/<run>/<segment>.jsonl          the entries of one segment's built pages for the site
+                                       files and their files' paths, a line per page; kept
+                                       while the record names it
+entries/<run>/summary.json             a Stage's summary of every segment and the build's
+                                       shared assets; kept while the record names it
 packs/<run>/<index>.<owner>.<check>    what a consumer's host part keeps of a chunk;
                                        kept while a page row names the chunk
 faces/<run>/<segment>.json             what page sets read of the pages of one segment
@@ -330,7 +332,7 @@ The pack's files are needed until they are published, and a later Stage
 never reads them: the files of a page it keeps come from the build staging
 serves. The coordinator validates the index and takes from it what outlives
 the run: the record's rows, and each page's entries and file paths, which go
-into the Stage's entries object (section 12). What a shard wrote ends with
+into its segment's entries object (section 12). What a shard wrote ends with
 the run.
 
 ## 8. The chunk result and the shard summary
@@ -394,6 +396,37 @@ spoil at most its own chunks' pages, and nothing it writes reaches further:
   (`BUILD_INTERNAL_FILES`); and the site assembly refuses a site-level file
   a page sits at (a page published at `/robots.txt` in the no-extension
   style) with a refusal that names it.
+- **What a page gives the site files is the plan's where it reaches beyond
+  the page** (`entries-check.ts` in the generator). A page's entries go into
+  files of the whole site, next to every other page's, so none of them is
+  spliced in as the shard wrote it:
+  - its slug and URL are the plan's: the URL resolved from its path and its
+    canonical override as the render resolves it (`resolveCanonicalUrl`);
+  - each sitemap entry must read back as an entry the SEO pass writes, byte
+    for byte (`sitemap-entry.ts`: the fields are parsed and written again),
+    page 1's at the page's URL, each follow-up page's at that follow-up's
+    URL in order, without hreflang alternates (no plugin runs here), its
+    images only the site's own published files, dated as the page's state.
+    A part is the admin's own writing of entries it read back, so a block
+    cannot close the part, break its XML or add another address;
+  - its state names the page and its URL, its change is one the live record
+    allows (a page live does not show is added; one live shows elsewhere
+    moved, and names where live has it), with the page's own fingerprint,
+    title and summary;
+  - its llms.txt line names its own URL; it has no news or video entry
+    (only a plugin makes those);
+  - its CSP facts name its own files, have the form a scan writes them
+    (origins that cannot end a header string or add a directive,
+    `cspPageFactsSchema`), and every script it names is in its chunk's pack.
+- **CSP sources from an untrusted shard are the admin's own scan.** A page's
+  CSP facts widen the CSP of every page. So for a shard outside the admin's
+  trust domain, a source (an origin by kind, an object origin, an inline
+  script's hash, an origin-bound body) that neither the served build's
+  facts (the record's segment summaries) nor an earlier page of the run
+  holds makes the admin scan that file's HTML from the pack itself
+  (`pageCspFacts`); facts that differ from the scan fail the Stage. A source
+  is scanned once per run: a cold Stage scans the first page with each new
+  source, a Stage of one page scans nothing unless the page brings one.
 - **The rest:** every index and result is validated against the schema, each
   file's hash is taken from the bytes the coordinator publishes, and an
   attachment's bytes are checked against the digest its result names. What
@@ -410,7 +443,9 @@ the admin's own (`ShardLauncher.addsVerdicts`).
 
 | An untrusted shard … | |
 |---|---|
-| writes its own chunk's pages, their entries (sitemap lines, feed state, media, scripts), findings, read keys and a consumer's per-page value and attachment | **may**: it renders them, so nothing can check them beyond their shape |
+| writes its own chunk's pages: what they show, their titles and descriptions (in the feed and the changes), their media and scripts, their findings, read keys and reports, and a consumer's per-page value and attachment | **may**: it renders them, so nothing can check them beyond their shape |
+| gives the site files another address than its pages' (a sitemap entry, the routing manifest, llms.txt, the feed and the changes), markup in a sitemap part, or a change live does not allow | **may not** (`entries-check.ts`): every one is held to the plan, and the sitemap parts are the admin's writing of entries it read back |
+| widens the CSP of every page (a source in its CSP facts) | **only with what its page holds**: a source new to the site is taken from the admin's own scan of the page; a form that could end the header or add a directive is refused for every shard. It can add a blocker for its own pages (enforce is then not offered), as markup on them could |
 | writes another chunk's page, a site-level file, a file the build keeps for itself, a script under a name its bytes do not make | **may not** (`pack-check.ts`, the site assembly) |
 | makes the admin read more than the limits, or take an object someone put there before the run | **may not** (`shard-output.ts`) |
 | adds a clean check verdict (`verdicts.added` in its summary) | **may not**: a verdict is a hash of the input it was found for, so the coordinator cannot check it, and every later build, production builds too, would skip the check for that input. What an untrusted shard reports clean is dropped; a shard still uses the verdicts it works out itself within its run. Which stored keys it used is taken (a lie there only re-checks a value or keeps a true verdict) |
@@ -825,7 +860,8 @@ Beside them, in the store, and never read by a shard:
 
 | Object | Holds | Lives |
 |---|---|---|
-| `entries/<run>.jsonl` | every built page's entries for the site files (`PageEntries`) and its files' paths, a line per page (`<page id>`, a tab, JSON). A Stage reads the record's Stage's object once, takes the kept pages' lines over as they are and adds a line per page it rendered | while that Stage is the record |
+| `entries/<run>/<segment>.jsonl` | the entries of one segment's built pages for the site files (`PageEntries`) and their files' paths, a line per page (`<page id>`, a tab, JSON), by page id. The record's facts name, per segment, the run whose object holds it (`facts.segments.entries`). A Stage reads the segments it renders or removes pages of (and a sampled page's, for the sample check), and writes again only the first: their kept pages' lines as they were and a line per page it rendered | while the record names it; a rewritten segment's old object goes on the purge list |
+| `entries/<run>/summary.json` | `SiteSummary` (`build-record/segments.ts`): every segment's summary (below) and the build's shared assets (the page scripts and the delivered media and fonts, by path). Every Stage writes it (`facts.segments.summary`) | while the record names it |
 | `faces/<run>/<segment>.json` | what page sets read of the pages of one segment (the first two hex digits of a page id, the sitemap's buckets: 256 segments) when the run's Stage was built: the next plan's "before" for a page whose face changed. The record's facts name, per segment, the run whose object holds it (`facts.segments.faces`). A Stage reads only the segments of pages whose face changed, and writes only the segments where a face moved or a page came or went; `storedKb.faces` is what it wrote | while the record names it; a rewritten segment's old object goes on the purge list, and so does every named one when the record is dropped |
 | `content/<run>/<chunk>.json` | a content object (section 6) | while a page row names it |
 | `packs/<run>/<chunk>.<owner>.<check>` | what a consumer's host part keeps of a chunk (section 10) | while a page row names the chunk |
@@ -882,11 +918,15 @@ generator's Stage writes the whole set per run, one row per page that
 differs from live, which on a site that was never published is every page
 at every Stage. A pipeline Stage writes a row only for a page whose change
 is another one than the Stage before recorded. Which pages can have another
-change: the ones it rendered or dropped, while the live record is the one
-the Stage before compared with; when live moved in between, or the Stage
-rendered every page, every page's change is compared. The invariant, held
-by `pipeline-staged-changes.integration.test.ts`: a Stage's run reads back
-exactly the set its build reported. The two newest Stages keep their sets
+change: the ones it rendered or dropped, and the ones live shows that the
+build does not hold (their `removed` follows live). A kept page cannot,
+even when live moved in between: its face carries what live holds of it, so
+a Publish live or a rollback that changed that renders it again. The Stage
+names those pages (`touched`) and reports their changes; a Stage that
+rendered every page names none, reports every page's change, and every
+page's is compared. The invariant, held by
+`pipeline-staged-changes.integration.test.ts` and the Stage tests: a Stage's
+run reads back exactly the set a build of every page reports. The two newest Stages keep their sets
 (the Stage before the newest may still be going live), and so does a Stage
 a running Publish live ships.
 
@@ -908,7 +948,7 @@ moves (its path, its status) re-renders the pages that link to it, by their
 **The sample check** (#1881) is the generator's: a few kept pages at random
 and one of every template and page type are built again, in the run's first
 chunks, and must come out as the record says (the same files by their
-digest, the same entries as the entries object holds). A difference stops the
+digest, the same entries as its segment's object holds). A difference stops the
 run before a file is kept; `deploy.trigger` files the bug and builds every
 page in the same Stage. The sampled pages' reads go with the mismatch, so a
 change that landed while the Stage built is told apart from a planner miss.
@@ -919,17 +959,86 @@ the build staging serves (`BuildOutput.startFrom(baseRun)`): every file of
 that build is part of the new one until it is written or removed. The
 coordinator then hands over the files of the pages it rendered, each path
 once, and names what is gone (`remove`): the files of pages that left the
-build, a file a page rendered again no longer has (from the paths the
-entries object holds, once every page is written, so a path another page
-took over stays), a site-level file the base had and this build has not
-(the record's facts hold every site-level file's hash; one whose bytes the
-base holds is not written again), a page script no page names any more (the
-entries object names the build's shared assets). Media and fonts are not
+build, a file a page rendered again no longer has (from the paths its
+segment's entries object holds, once every page is written, so a path
+another page took over stays), a site-level file the base had and this
+build has not (the record's facts hold every site-level file's hash; one
+whose bytes the base holds is not written again), a page script no page
+names any more (the summary names the build's shared assets). Media and fonts are not
 the output's files: a publisher delivers what the asset references name;
 in a local build directory the assembly drops the links that are gone. A
 publisher's upload carries the served build's file list over. Where an
 output cannot start from the base, and in a Stage that renders most pages,
 every kept file is taken over by a `keep`, as before.
+
+**The site files by segment.** A Stage that starts from the served build
+does not read every page's entries to write the site files. The assembly
+(`pipeline/site-assembly.ts`) folds the segments the Stage renders or
+removes pages of, every built page of each, into a summary per segment
+(`SegmentFold`), and takes every other segment's summary from the served
+build's. A summary holds what the site files need of a segment without its
+pages: how many pages, files and sitemap entries it has, the latest
+`<lastmod>` of those and whether one lists an image, the pages without a
+state (noindex, the 404 page: live may show one, and then it is removed),
+how many pages are a change against live, what its pages add to the CSP (a
+scanner's partial: the sets, the smallest 50 blockers with their page count
+and first 5 pages, the smallest 50 origin-bound bodies), the media, share
+images and scripts its pages reference, the Stage's reports about its pages
+(by path), and the head of its feed candidates. Each part merges in any
+order and gives what taking every page at once gives, so the files are a
+build's of every page:
+
+- **Sitemap.** The parts are the sitemap index's buckets: one part up to
+  2,000 URLs, then 16 (a page id's first hex digit), then 256 (its first
+  two: a segment). A part with a segment that changed is written from the
+  entries of every segment in it, so at 16 parts the Stage also reads the
+  other 15 segments of that part, and below 2,000 URLs all of them. A part
+  without one is the served build's (its hash from the record's facts); the
+  index lists every part with the latest `<lastmod>` of its segments. A
+  Stage that moves the site across 2,000 or 32,000 URLs reads every segment
+  once and writes every part.
+- **Feed.** The feed holds the 100 pages whose version went live last, by
+  `feedEntryOrder`, so ranking needs every page. Each segment keeps the head
+  of its candidates (`build-record/segment-feed.ts`): those in the feed, the
+  ones whose entry can still move (never published and changed after their
+  Stage began: their publication date follows the run's start), and the
+  first other one, the sentinel; every candidate left out ranks below the
+  sentinel then and at every later Stage. The order a head is kept in puts
+  a change that goes live with the Stage that ships it above every page that
+  went live already, which the feed's own order agrees with for every page
+  a later Stage does not render. A Stage ranks the full lists of the
+  segments it folded with the heads of the others; a segment whose sentinel
+  makes the feed while it has more is read and folded too, and the ranking
+  runs again. A Stage that folds every segment checks that the feed by
+  segment is the feed of every page (`ContentStates.finish`) and stops
+  loudly if not.
+- **Changes against live.** A Stage by segment reports the changes of the
+  pages it folded and of the pages live shows that the build does not hold
+  (their change is `removed`), and names those as the pages whose change
+  it compares (`touched`: the pages it rendered or dropped and the pages
+  live shows outside the build). A kept page's change cannot move: it
+  shows what it showed, and its face carries what live holds of it, so a
+  Publish live or a rollback that changed that renders the page again.
+- **Routing manifest.** `routing-manifest.json` is the served build's,
+  read through the output (`BuildOutput.readBase`: the disk output reads
+  the base's directory, an upload the served staging slot), with the
+  routing entries of the folded segments' pages put in anew and sorted by
+  slug, path and page id: one read and one write of the whole file per
+  Stage, no change of its format. Its page count must be the build's.
+  The output-path checks (a page that others need as a folder, a page
+  where an overview's follow-up pages go) and `_content-types.json` (a
+  page file without `.html` in the no-extension style) are worked out from
+  it, so they cover every page. `llms.txt` is never written on the
+  pipeline: only a plugin switches it on.
+- **CSP, media, scripts and reports** are merged from every segment's
+  summary: the partials into one scanner, the sets united, the reports by
+  path.
+
+A build without a record, one that renders most pages, and one whose
+output did not start from the served build fold every segment and write
+every summary; the files are the same either way. The Stage tests
+(`pipeline-stage.integration.test.ts`) compare both ways with a build of
+every page.
 
 **The disk output takes an older directory over.** Making the new directory
 a copy of the served one, every file a hard link (`cp -al`), is one pass,
@@ -983,15 +1092,14 @@ site. Seconds are at 50,000 pages on the smallest install's caps (section
   read to compare them (1.6 s), and the bundle is encoded and written again
   (0.7 s). The way out is the one content reuse took: keep each page's site
   row with the record and read only the pages the journal names.
-- The entries object (76.5 MB) is read and written whole (about 0.7 s on a
-  disk with the faces, which are kept by segment since; on a bucket store
-  those bytes cross the network at every Stage; `storedKb` in the plan
-  summary says how much a Stage wrote), and the site files are assembled
-  from every page's entries (about 0.3 s). Next: the entries by segment,
-  the site files from per-segment summaries, and the files that list every
-  page in one file (`routing-manifest.json`, `llms.txt`,
-  `_content-types.json`) patched from the served build's copy (decision
-  2026-12-16).
+- The files that list every page in one file: the routing manifest is
+  read from the served build and written whole (one read and one write of
+  it per Stage, decision 2026-12-16), the summary of every segment is
+  written whole (`storedKb.entries` counts it with the segments a Stage
+  wrote), and the media of every segment's summary are resolved again for
+  the CDN manifest and the asset references, which list every asset. The
+  entries are kept by segment since step 4 (a Stage of one page reads and
+  writes its segment and the summary).
 - The shard of a small Stage is a process start: 1.6 s for six pages, 0.8
   of it loading its modules. A shard loads about 500 modules, the plugin host, the AI SDK, the search
   model loader and the Query API's adapter with its driver module among
@@ -1104,13 +1212,26 @@ free is taking a page's own facts across runs, by stretch:
   consecutive small Stages (an edit, a new page, its deletion) each take a
   directory over and equal a build of every page.
 - **Untrusted output:** `pack-check.test.ts` (every file a pack may and may
-  not write), `transports.test.ts` (create-only writes), `shard-output.test.ts`
-  (size before bytes, age), and `pipeline-untrusted-output.integration.test.ts`:
-  real Stages whose shard output is changed between the shard's write and
-  the coordinator's read (another chunk's page, `_redirects`, `robots.txt`
-  and `_content-types.json` on a Stage from the served build, a page script
+  not write), `entries-check.test.ts` (a sitemap entry read back, and every
+  entry a page may and may not give the site files), `transports.test.ts`
+  (create-only writes), `shard-output.test.ts` (size before bytes, age), and
+  `pipeline-untrusted-output.integration.test.ts`: real Stages whose shard
+  output is changed between the shard's write and the coordinator's read
+  (another chunk's page, `_redirects`, `robots.txt` and
+  `_content-types.json` on a Stage from the served build, a page script
   under another's name, a pack too large to read, an object older than the
-  run), each refused with the record and the served build as they were.
+  run, sitemap entries that close the part or name another page, a state of
+  another URL, a CSP source the page does not load), each refused with the
+  record and the served build as they were; and a page that loads from a
+  new origin, whose facts the admin's own scan confirms.
+- **Site files by segment:** `segment-feed.test.ts` (the feed ranked by
+  segment equals the feed of every page, Stage after Stage, on random
+  sites), `security-headers-pass.test.ts` (CSP partials merged in any order
+  give the facts of every page), and the Stage tests, whose Stages of few
+  pages fold only their segments and equal a build of every page; they also
+  check that the entries objects in the store are exactly the ones the
+  record names, and that a Stage wrote only the segments of the pages it
+  rendered.
 - **Formats:** `formats.test.ts`, `bundle.test.ts`, `store.test.ts`.
 
 ## 14. Measurements

@@ -444,6 +444,12 @@ export interface BuildUpload {
    * no such base, and the build hands over every file.
    */
   startFrom?(baseRunId: string): Promise<boolean>;
+  /**
+   * With a base ({@link startFrom}): the bytes the served build has at
+   * `relPath`, null when it has none (the Stage patches its routing
+   * manifest). Every upload with {@link startFrom} has it.
+   */
+  readBase?(relPath: string): Promise<Uint8Array | null>;
   /** With a base ({@link startFrom}): `relPath` is not part of this build. */
   remove?(relPath: string): Promise<void>;
 }

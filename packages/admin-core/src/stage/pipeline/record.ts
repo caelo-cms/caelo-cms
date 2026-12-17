@@ -55,6 +55,13 @@ export interface RecordFacts {
    */
   readonly segments?: {
     readonly faces: Readonly<Record<string, string>>;
+    /**
+     * Per segment, the run whose object holds its built pages' entries;
+     * absent in a record of version 2, which kept them in one object.
+     */
+    readonly entries?: Readonly<Record<string, string>>;
+    /** The run whose object holds the summary of every segment. */
+    readonly summary?: string;
   };
 }
 
@@ -937,8 +944,16 @@ export async function dropRecord(tx: TransactionRunner, targetId: string): Promi
   await tx.execute(sql`
     UPDATE stage_pipeline_state
     SET purge = purge || ARRAY(
-          SELECT 'faces/' || s.run || '/' || s.segment || '.json'
-          FROM jsonb_each_text(coalesce(facts->'segments'->'faces', '{}'::jsonb)) AS s(segment, run)
+          SELECT k FROM (
+            SELECT 'faces/' || s.run || '/' || s.segment || '.json' AS k
+            FROM jsonb_each_text(coalesce(facts->'segments'->'faces', '{}'::jsonb)) AS s(segment, run)
+            UNION ALL
+            SELECT 'entries/' || s.run || '/' || s.segment || '.jsonl'
+            FROM jsonb_each_text(coalesce(facts->'segments'->'entries', '{}'::jsonb)) AS s(segment, run)
+            UNION ALL
+            SELECT 'entries/' || (facts->'segments'->>'summary') || '/summary.json'
+            WHERE facts->'segments'->>'summary' IS NOT NULL
+          ) AS named
           ORDER BY 1
         ),
         site_key = NULL, site_key_parts = '{}'::jsonb, facts = '{}'::jsonb,

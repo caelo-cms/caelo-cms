@@ -13,11 +13,12 @@
  * writes a new one only when the page's change is another one.
  *
  * Which pages can have another change than before: the ones the Stage
- * rendered or dropped, as long as the live record is the one the Stage
- * before compared with (a kept page shows what it showed, and live is what
- * it was). When the live record moved (a Publish live or a rollback in
- * between) or the Stage rendered every page, every page's change is
- * compared.
+ * rendered or dropped, and the ones live shows that the build does not
+ * hold (their "removed" follows live). A kept page cannot: it shows what it
+ * showed, and its face carries what live holds of it, so a Publish live or
+ * a rollback that changed that renders it again. The Stage names those
+ * pages (`touched`); when it rendered every page it names none, and every
+ * page's change is compared.
  */
 
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
@@ -76,8 +77,10 @@ const COLUMNS = sql`c.page_id::text AS page_id, c.kind, c.url, c.fingerprint, c.
  * Record what the Stage of run `runId` (generation `gen`) changes against
  * live, in the transaction that commits the Stage.
  *
- * @param args.touched the pages the Stage rendered or dropped; null: every
- *   page is compared (it rendered every page).
+ * @param args.touched the pages the Stage rendered or dropped and the
+ *   pages live shows that it does not build; `feed.changes` holds every
+ *   change among them. Null: every page is compared, and `feed.changes`
+ *   holds every page's change.
  */
 export async function recordPipelineChanges(
   tx: TransactionRunner,
@@ -90,14 +93,7 @@ export async function recordPipelineChanges(
   },
 ): Promise<void> {
   const { runId, targetId, gen, feed } = args;
-  const [before] = (await tx.execute(sql`
-    SELECT g.live_base::text AS live_base FROM stage_pipeline_gens g
-    WHERE g.target_id = ${targetId}::uuid AND g.gen = ${gen - 1}
-  `)) as unknown as { live_base: string | null }[];
-  const sameLive =
-    before !== undefined &&
-    (before.live_base === null ? null : Number(before.live_base)) === feed.base;
-  const scope = sameLive && args.touched !== null ? new Set(args.touched) : null;
+  const scope = args.touched === null ? null : new Set(args.touched);
 
   // The rows that hold now, of the pages that may have another change.
   const held = new Map<string, string>();

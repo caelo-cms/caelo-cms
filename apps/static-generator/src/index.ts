@@ -64,7 +64,14 @@ export {
 } from "./build-record/record-io.js";
 // #1881 — the sample check's pick, shared with the Stage pipeline.
 export { pickSample, samplePagesOf, stratifiedSample } from "./build-record/sample.js";
-export { SiteFiles } from "./build-record/site-files.js";
+export {
+  PAGE_SEGMENTS,
+  pageSegmentOf,
+  type SegmentSummary,
+  type SiteSummary,
+  siteSummarySchema,
+} from "./build-record/segments.js";
+export { pageCspFacts, SiteFiles } from "./build-record/site-files.js";
 export { RENDER_EPOCH, siteKeyOf } from "./build-record/site-key.js";
 export { BuildRefusal } from "./build-refusal.js";
 // #1875 D2 — the check verdicts a build leaves, stored after its transaction.
@@ -173,6 +180,11 @@ export {
 } from "./pipeline/consumers.js";
 export { CONTENT_READ_CODE, heldInstancesOf } from "./pipeline/content.js";
 export {
+  type EntriesRules,
+  type PlannedEntriesPage,
+  pageEntriesIssues,
+} from "./pipeline/entries-check.js";
+export {
   CHUNK_PAGES,
   type ChunkContent,
   type ChunkHead,
@@ -218,6 +230,7 @@ export {
   type AssembledSite,
   type AssemblyPage,
   type BuildAssets,
+  type KeptSegments,
   SiteAssembly,
 } from "./pipeline/site-assembly.js";
 export { type SiteContext, siteContextOf } from "./pipeline/site-context.js";
@@ -248,7 +261,7 @@ export {
 } from "./published-digest.js";
 // #1454 — the CSP a build derives from its pages and plugin sources, for a
 // fixture that serves a page with the headers a host would send.
-export { CspScanner } from "./security-headers-pass.js";
+export { type CspPageFacts, type CspPartial, CspScanner } from "./security-headers-pass.js";
 export {
   buildRobotsTxtWithSitemap,
   extraSitemapFiles,

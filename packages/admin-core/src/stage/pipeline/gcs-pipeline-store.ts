@@ -13,8 +13,8 @@
  *   content/<run>/…    the admin writes and keeps, the tasks read (a page's
  *                      content, read again by later runs)
  *   packs/<run>/…      what the admin keeps beyond a run, for itself: what
- *   entries/<run>.jsonl  a consumer keeps of a chunk, every built page's
- *   faces/<run>…       entries for the site files, the faces (one
+ *   entries/<run>…     a consumer keeps of a chunk, the built pages'
+ *   faces/<run>…       entries for the site files and the faces (one
  *                      object, or one per segment of page ids)
  *
  * No URL is signed. A keyless account signs through one IAM call per URL,
@@ -36,7 +36,7 @@ import { keyClass, type PipelineStore } from "./store.js";
 const DELETES_AT_ONCE = 32;
 
 /** A run's prefix or one of its kept prefixes: what {@link PipelineStore.deletePrefix} takes. */
-const RUN_PREFIX = /^(runs|packs|content)\/[0-9a-f-]{36}\/?$/;
+const RUN_PREFIX = /^(runs|packs|content|entries)\/[0-9a-f-]{36}\/?$/;
 
 /** Run `fn` over `items`, at most `width` at once; the first failure is thrown after all ended. */
 async function eachLimited<T>(
@@ -113,7 +113,7 @@ export function gcsPipelineStore(bucket: string, deps: GcsDeps = defaultGcsDeps(
     async deletePrefix(prefix) {
       if (!RUN_PREFIX.test(prefix)) {
         throw new Error(
-          `pipeline store: "${prefix}" is no run's prefix; only runs/<run>, packs/<run> and content/<run> are deleted whole`,
+          `pipeline store: "${prefix}" is no run's prefix; only runs/<run>, packs/<run>, content/<run> and entries/<run> are deleted whole`,
         );
       }
       // The prefix names a directory: `runs/<run>` must not reach a longer

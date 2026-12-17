@@ -18,7 +18,10 @@
  * - a pack far larger than the admin may read;
  * - an output object created before the run's shards started;
  * - check verdicts an untrusted shard reports clean (never stored: every
- *   later build would skip the check for them).
+ *   later build would skip the check for them);
+ * - what a page gives the site files beyond its own (security re-check of
+ *   #2009): sitemap entries that close the part or name another page, a
+ *   state of another URL, CSP sources the page does not load.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -302,6 +305,69 @@ describe("#1872 — the coordinator does not take a shard's output on trust", ()
     } finally {
       trusted = false;
     }
+  }, 240_000);
+
+  it("refuses sitemap entries that close the part or name another page", async () => {
+    for (const edit of [
+      (block: string) => `${block}\n</urlset>`,
+      (block: string) => block.replace(/<loc>[^<]*<\/loc>/, "<loc>https://evil.example/</loc>"),
+    ]) {
+      await site.body(site.ids.team as string, `The team, before ${edit.length}`, null);
+      const failed = await stageAttacked((runId, chunk) =>
+        rewritePack(runId, chunk, (index, pack) => {
+          const page = index.pages.find((p) => (p.entries.sitemap?.length ?? 0) > 0);
+          const entries = page?.entries as { sitemap: string[] };
+          entries.sitemap = [edit(entries.sitemap[0] as string), ...entries.sitemap.slice(1)];
+          return pack;
+        }),
+      );
+      expect(failed).toContain("gives the site files what the plan does not give its pages");
+    }
+  }, 240_000);
+
+  it("refuses a page state of another URL, which the feed and Publish live would take", async () => {
+    await site.body(site.ids.team as string, "The team, before a state attack", null);
+    const failed = await stageAttacked((runId, chunk) =>
+      rewritePack(runId, chunk, (index, pack) => {
+        const page = index.pages.find((p) => p.entries.state !== undefined);
+        const state = page?.entries.state as { page: { url: string } };
+        state.page.url = "https://evil.example/";
+        return pack;
+      }),
+    );
+    expect(failed).toContain("its state names another page or URL");
+  }, 240_000);
+
+  it("refuses CSP sources a page does not load; takes new ones the admin's own scan finds", async () => {
+    await site.body(site.ids.team as string, "The team, before a CSP attack", null);
+    const failed = await stageAttacked((runId, chunk) =>
+      rewritePack(runId, chunk, (index, pack) => {
+        const facts = index.pages[0]?.entries.csp[0]?.facts as { o: Record<string, string[]> };
+        facts.o.script = ["https://evil.example"];
+        return pack;
+      }),
+    );
+    expect(failed).toContain("loads from other sources than the page does");
+    // A page that really loads from a new origin: the claim is the scan's.
+    await site.run("pages.build_page", {
+      page: { pageId: site.ids.team as string },
+      modules: [
+        {
+          blockName: "content",
+          displayName: `${PFX} team picture`,
+          description: "The team's picture.",
+          kind: "content",
+          html: '<figure><img src="https://images.example.com/team.png" alt="{{alt}}"></figure>',
+          fields: [{ name: "alt", kind: "text", label: "Alt text" }],
+          content: { source: "inline", values: { alt: "The team" } },
+        },
+      ],
+    });
+    const staged = await site.stage();
+    const headers = JSON.parse(
+      await readFile(join(staged.buildDir, "_security-headers.json"), "utf8"),
+    ) as { facts: { origins: { img?: string[] } } };
+    expect(headers.facts.origins.img).toContain("https://images.example.com");
   }, 240_000);
 
   it("the next Stage without an attack builds, from the record the attacked ones left", async () => {

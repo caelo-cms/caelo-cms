@@ -33,8 +33,12 @@ import type { SiteInputs } from "./site-inputs.js";
  * 2: the record's facts hold every site-level file of the build (they held
  * the sitemap parts), and the entries object names the build's shared
  * assets: a Stage that starts from the served build removes what is gone.
+ *
+ * 3: the entries are kept by segment with a summary of every segment
+ * (`build-record/segments.ts`), and a segment's summary is what the site
+ * files take of a segment the Stage does not read.
  */
-export const PIPELINE_RECORD = 2;
+export const PIPELINE_RECORD = 3;
 
 /** A page's face with its digests. */
 export interface FaceDigests {

@@ -67,7 +67,7 @@ const JOB = renderJobResource("acme", "europe-west1", "production");
 const KEY_ARGUMENTS: readonly (readonly unknown[])[] = [
   [],
   [3],
-  // A faces segment (store.ts `segmentOf`).
+  // A segment of page ids (store.ts `segmentOf`): faces and entries.
   ["3f"],
   ["site", "a".repeat(64)],
   [3, "core:references"],
@@ -134,7 +134,7 @@ describe("the pipeline's keys and the bucket's grants", () => {
   it("knows every key builder", () => {
     expect(keys.length).toBe(Object.keys(pipelineKeys).length - prefixes.length);
     expect(keys.length).toBeGreaterThanOrEqual(13);
-    expect(prefixes).toEqual([`runs/${RUN}`, `packs/${RUN}`, `content/${RUN}`]);
+    expect(prefixes).toEqual([`runs/${RUN}`, `packs/${RUN}`, `entries/${RUN}`, `content/${RUN}`]);
     for (const key of keys) {
       expect(["run-in", "run-out", "kept", "kept-in"]).toContain(keyClass(key));
     }
@@ -157,6 +157,7 @@ describe("the pipeline's keys and the bucket's grants", () => {
     expect(pipelineKeys.runPrefix(RUN).startsWith(PIPELINE_RUNS_PREFIX)).toBe(true);
     expect(pipelineKeys.keptPrefix(RUN).startsWith(PIPELINE_RUNS_PREFIX)).toBe(false);
     expect(pipelineKeys.contentPrefix(RUN).startsWith(PIPELINE_RUNS_PREFIX)).toBe(false);
+    expect(pipelineKeys.entriesPrefix(RUN).startsWith(PIPELINE_RUNS_PREFIX)).toBe(false);
   });
 });
 

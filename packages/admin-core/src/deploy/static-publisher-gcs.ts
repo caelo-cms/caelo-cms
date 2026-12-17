@@ -685,6 +685,10 @@ class GcsBuildUpload implements BuildUpload {
     if (this.#state !== "open") throw new Error(`gcs upload is ${this.#state}`);
     return this.#slot.startFrom(baseRunId);
   }
+  async readBase(relPath: string): Promise<Uint8Array | null> {
+    if (this.#state !== "open") throw new Error(`gcs upload is ${this.#state}`);
+    return this.#slot.readServed(relPath);
+  }
 
   async remove(relPath: string): Promise<void> {
     if (this.#state !== "open") throw new Error(`gcs upload is ${this.#state}`);

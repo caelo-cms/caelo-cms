@@ -787,6 +787,15 @@ class FirebaseBuildUpload implements BuildUpload {
     return this.#slot?.startFrom(baseRunId) ?? false;
   }
 
+  async readBase(relPath: string): Promise<Uint8Array | null> {
+    if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
+    const slot = this.#slot;
+    if (!slot) {
+      throw new Error("static-publisher-firebase: only a Stage starts from a build and reads it");
+    }
+    return slot.readServed(relPath);
+  }
+
   async remove(relPath: string): Promise<void> {
     if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
     if (this.#failure) throw this.#failure;

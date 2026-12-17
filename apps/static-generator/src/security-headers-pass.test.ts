@@ -226,6 +226,33 @@ describe("CspScanner — pages merged in any order", () => {
     expect(forward.originBoundScripts).toHaveLength(50);
     // Each blocker names its first pages by path.
     for (const b of forward.blockers) expect(b.pages).toEqual([...b.pages].sort());
+
+    // Epic #1872 — the same pages taken in as partials of parts of the
+    // site (a segment each), the parts in any order: the same facts.
+    const byParts = (parts: number, reverse: boolean) => {
+      const partials = Array.from({ length: parts }, (_, at) => {
+        const part = new CspScanner("https://www.example.com");
+        const mine = pages.filter((_p, i) => i % parts === at);
+        for (const p of reverse ? [...mine].reverse() : mine) part.mergePage(p.facts, p.path);
+        // A partial is data: it goes through JSON in the store.
+        return JSON.parse(JSON.stringify(part.partial())) as ReturnType<CspScanner["partial"]>;
+      });
+      const scanner = new CspScanner("https://www.example.com");
+      for (const partial of reverse ? partials.reverse() : partials) scanner.mergePartial(partial);
+      return scanner.facts();
+    };
+    expect(byParts(7, false)).toEqual(forward);
+    expect(byParts(16, true)).toEqual(forward);
+    expect(byParts(1, false)).toEqual(forward);
+  });
+
+  it("counts a blocker once per page however often the page shows it", () => {
+    const scanner = new CspScanner("https://www.example.com");
+    scanner.scanPage('<a onclick="a()">1</a><b onclick="b()">2</b>', "/a/index.html");
+    scanner.scanPage('<a onclick="c()">3</a>', "/b/index.html");
+    const [b] = scanner.facts().blockers;
+    expect(b?.pageCount).toBe(2);
+    expect(b?.pages).toEqual(["/a/index.html", "/b/index.html"]);
   });
 });
 

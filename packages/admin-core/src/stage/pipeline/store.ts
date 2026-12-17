@@ -155,9 +155,12 @@ export class DirectoryStore implements PipelineStore {
  *   needed until the run ends.
  * - `runs/<run>/out/…`: written by the shards, read by the coordinator,
  *   needed until the run ends. Untrusted.
- * - `entries/<run>.jsonl`: every built page's entries for the site files
- *   and its files' paths, as the run's Stage had them (a Stage that keeps
- *   a page reads them there), kept while that Stage is the record.
+ * - `entries/<run>/<segment>.jsonl`: the entries of the built pages of one
+ *   segment for the site files and their files' paths, as the run's Stage
+ *   had them (a Stage that folds the segment again reads them there), kept
+ *   while the record names it; `entries/<run>/summary.json`: that Stage's
+ *   summary of every segment. `entries/<run>.jsonl` is the one object of
+ *   every page a Stage wrote before (record version 2): only ever deleted.
  * - `packs/<run>/<chunk>.<owner>.<check>`: what a consumer's host part
  *   keeps of a chunk, for as long as a page row names the chunk.
  * - `faces/<run>/<segment>.json`: what page sets read of the pages of one
@@ -195,6 +198,17 @@ export const pipelineKeys = {
    * page. Kept while that Stage is the record.
    */
   entries: (runId: string): string => `entries/${runId}.jsonl`,
+  /**
+   * The entries a Stage kept of the built pages of one segment
+   * ({@link segmentOf}): a line per page, its entries for the site files
+   * and its files' paths. The record names, per segment, the run whose
+   * object holds it.
+   */
+  entriesSegment: (runId: string, segment: string): string => `entries/${runId}/${segment}.jsonl`,
+  /** A Stage's summary of every segment and the build's shared assets (`SiteSummary`). */
+  entriesSummary: (runId: string): string => `entries/${runId}/summary.json`,
+  /** Every entries object one run wrote by segment, and its summary. */
+  entriesPrefix: (runId: string): string => `entries/${runId}`,
   /**
    * What the host part of consumer `<owner>:<check>` keeps of a chunk
    * (`ConsumerHost.keep`): it lives while a page row names the chunk.
@@ -251,6 +265,7 @@ export function keyClass(key: string): "run-in" | "run-out" | "kept" | "kept-in"
     return "run-out";
   if (/^packs\/[0-9a-f-]{36}\/\d+\.[a-z0-9-]+\.[a-z0-9-]+$/.test(key)) return "kept";
   if (/^entries\/[0-9a-f-]{36}\.jsonl$/.test(key)) return "kept";
+  if (/^entries\/[0-9a-f-]{36}\/([0-9a-f]{2}\.jsonl|summary\.json)$/.test(key)) return "kept";
   if (/^faces\/[0-9a-f-]{36}\.json$/.test(key)) return "kept";
   if (/^faces\/[0-9a-f-]{36}\/[0-9a-f]{2}\.json$/.test(key)) return "kept";
   if (/^content\/[0-9a-f-]{36}\/\d+\.json$/.test(key)) return "kept-in";

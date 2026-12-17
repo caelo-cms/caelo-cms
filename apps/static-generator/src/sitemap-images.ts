@@ -25,6 +25,26 @@ export const MAX_SITEMAP_IMAGES_PER_URL = 1000;
 const PUBLISHED =
   /^\/_assets\/[a-z0-9][a-z0-9-]*(?:\/[a-z][a-z0-9-]*)?\.[0-9a-f]{16}\.[a-z0-9]{2,5}$/;
 
+/**
+ * Epic #1872 — whether `url` is a published library file of the site at
+ * `siteBaseUrl`, as {@link sitemapImagesOf} writes one: the site's origin
+ * and a path the media pass publishes.
+ */
+export function isPublishedAssetUrl(url: string, siteBaseUrl: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.href === url &&
+      parsed.origin === new URL(siteBaseUrl).origin &&
+      PUBLISHED.test(parsed.pathname) &&
+      !parsed.search &&
+      !parsed.hash
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** `<img …>` tags and their `src` attribute (the build writes attributes quoted). */
 const IMG_TAG = /<img\b[^>]*>/gi;
 const SRC_ATTR = /\ssrc\s*=\s*("([^"]*)"|'([^']*)')/i;

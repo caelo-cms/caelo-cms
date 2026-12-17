@@ -26,6 +26,7 @@ import {
   type SiteCspFacts,
 } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
+import { z } from "zod";
 
 /** Distinct blockers kept per build. */
 const MAX_BLOCKERS = 50;
@@ -50,11 +51,51 @@ function largestOf(values: Iterable<string>): string | undefined {
   return largest;
 }
 
-/** A blocker with every page it is on. */
+/**
+ * A blocker and the pages it is on: how many, and the first of them by
+ * path. Not every page: a blocker the chrome carries is on every page of
+ * the site, and a segment's facts are kept per segment (epic #1872).
+ */
 interface BlockerPages {
   readonly kind: CspBlocker["kind"];
   readonly detail: string;
-  readonly pages: Set<string>;
+  /** The first {@link MAX_BLOCKER_PAGES} pages by path, sorted. */
+  pages: string[];
+  /** On how many pages it is. */
+  count: number;
+  /** The page it was last noted on: one page notes a blocker once however often it shows it. */
+  last: string | null;
+}
+
+/**
+ * Epic #1872 — what a scanner holds of the pages it took in, so the pages
+ * of a part of the site (a segment) are taken in once and their facts are
+ * kept: merging the partials of every part ({@link CspScanner.mergePartial})
+ * gives the facts of taking in every page, in any order.
+ */
+export interface CspPartial {
+  readonly o: Readonly<Record<string, readonly string[]>>;
+  readonly obj: readonly string[];
+  readonly h: readonly string[];
+  /** The smallest origin-bound bodies, at most {@link MAX_ORIGIN_BOUND_SCRIPTS}. */
+  readonly ob: readonly string[];
+  /** The smallest blockers by kind and detail, at most {@link MAX_BLOCKERS}. */
+  readonly b: readonly {
+    readonly k: CspBlocker["kind"];
+    readonly d: string;
+    readonly n: number;
+    readonly p: readonly string[];
+  }[];
+}
+
+/** Insert `page` into a sorted list of the smallest pages, keeping at most `max`. */
+function keepSmallest(pages: string[], page: string, max: number): void {
+  if (pages.length >= max && page >= (pages[pages.length - 1] as string)) return;
+  let at = pages.length;
+  while (at > 0 && (pages[at - 1] as string) > page) at -= 1;
+  if (pages[at - 1] === page) return;
+  pages.splice(at, 0, page);
+  if (pages.length > max) pages.pop();
 }
 
 const URL_IN_CSS_RE = /url\(\s*['"]?((?:https?:)?\/\/[^'")\s]+)/gi;
@@ -113,6 +154,29 @@ export interface CspPageFacts {
   /** Blockers: kind and detail (the page is the one the facts belong to). */
   readonly b: readonly { readonly k: CspBlocker["kind"]; readonly d: string }[];
 }
+
+/**
+ * Epic #1872 — {@link CspPageFacts} as a scan writes them: origins of the
+ * form a scan keeps (nothing that ends a header string or adds a
+ * directive), `'self'` for an object on the site, inline-script hashes.
+ * A pipeline shard's facts are untrusted and read through this.
+ */
+export const cspPageFactsSchema = z
+  .object({
+    o: z.partialRecord(z.enum(CSP_SOURCE_KINDS), z.array(z.string().regex(SCANNED_ORIGIN_RE))),
+    obj: z.array(z.union([z.literal("'self'"), z.string().regex(SCANNED_ORIGIN_RE)])),
+    h: z.array(z.string().regex(/^'sha256-[A-Za-z0-9+/]{43}='$/)),
+    ob: z.array(z.string()),
+    b: z.array(
+      z
+        .object({
+          k: z.enum(["inline-handler", "javascript-url", "data-script", "foreign-base"]),
+          d: z.string().max(200),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
 
 /** Scans the pages of one build. */
 export class CspScanner {
@@ -182,18 +246,27 @@ export class CspScanner {
    * header.
    */
   #blocker(kind: CspBlocker["kind"], detail: string, page: string): void {
+    const entry = this.#blockerEntry(kind, detail);
+    if (entry === null || entry.last === page) return;
+    entry.last = page;
+    entry.count += 1;
+    keepSmallest(entry.pages, page, MAX_BLOCKER_PAGES);
+  }
+
+  /** The entry of a blocker, made when it is among the smallest; null when it is not kept. */
+  #blockerEntry(kind: CspBlocker["kind"], detail: string): BlockerPages | null {
     const key = `${kind}:${detail}`;
     let entry = this.#blockers.get(key);
     if (!entry) {
       if (this.#blockers.size >= MAX_BLOCKERS) {
         const largest = largestOf(this.#blockers.keys());
-        if (largest === undefined || key >= largest) return;
+        if (largest === undefined || key >= largest) return null;
         this.#blockers.delete(largest);
       }
-      entry = { kind, detail: detail.slice(0, 200), pages: new Set() };
+      entry = { kind, detail: detail.slice(0, 200), pages: [], count: 0, last: null };
       this.#blockers.set(key, entry);
     }
-    entry.pages.add(page);
+    return entry;
   }
 
   /** Keep `body` among the origin-bound scripts: the smallest ones, when there are more than the cap. */
@@ -374,6 +447,48 @@ export class CspScanner {
     for (const b of facts.b) this.#blocker(b.k, b.d, path);
   }
 
+  /**
+   * Epic #1872 — what this scanner holds of the pages it took in
+   * ({@link CspPartial}), to be merged with the partials of other pages
+   * later. Plugins are not part of it: they are added to the build's
+   * scanner once.
+   */
+  partial(): CspPartial {
+    const o: Record<string, string[]> = {};
+    for (const [kind, set] of [...this.#origins].sort(([a], [b]) => (a < b ? -1 : 1))) {
+      o[kind] = [...set].sort();
+    }
+    return {
+      o,
+      obj: [...this.#objects].sort(),
+      h: [...this.#hashes].sort(),
+      ob: [...this.#originBound].sort(),
+      b: [...this.#blockers]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([, b]) => ({ k: b.kind, d: b.detail, n: b.count, p: [...b.pages] })),
+    };
+  }
+
+  /**
+   * Take in the pages another scanner took in ({@link partial}). The pages
+   * of the two must be distinct: a page's blocker counts once.
+   */
+  mergePartial(partial: CspPartial): void {
+    for (const [kind, origins] of Object.entries(partial.o)) {
+      for (const origin of origins) this.#note(kind as CspSourceKind, origin);
+    }
+    for (const origin of partial.obj) this.#objects.add(origin);
+    for (const hash of partial.h) this.#hashes.add(hash);
+    for (const body of partial.ob) this.#keepOriginBound(body);
+    for (const b of partial.b) {
+      const entry = this.#blockerEntry(b.k, b.d);
+      if (entry === null) continue;
+      entry.count += b.n;
+      entry.last = null;
+      for (const page of b.p) keepSmallest(entry.pages, page, MAX_BLOCKER_PAGES);
+    }
+  }
+
   /** Take in what a plugin says its client code reaches. */
   addPlugin(slug: string, sources: PluginCspSources): void {
     const origins = new Set<string>();
@@ -405,12 +520,12 @@ export class CspScanner {
       blockers: [...this.#blockers]
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([, b]) => b)
-        .filter((b) => b.pages.size > 0)
+        .filter((b) => b.count > 0)
         .map((b) => ({
           kind: b.kind,
           detail: b.detail,
-          pages: [...b.pages].sort().slice(0, MAX_BLOCKER_PAGES),
-          pageCount: b.pages.size,
+          pages: [...b.pages],
+          pageCount: b.count,
         })),
       plugins: this.#plugins,
     };

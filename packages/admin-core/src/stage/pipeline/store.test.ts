@@ -25,6 +25,8 @@ describe("the pipeline's keys", () => {
       attachment: pipelineKeys.attachment(RUN, 12, "quality:facts"),
       summary: pipelineKeys.summary(RUN, 3),
       entries: pipelineKeys.entries(RUN),
+      entriesSegment: pipelineKeys.entriesSegment(RUN, "a7"),
+      entriesSummary: pipelineKeys.entriesSummary(RUN),
       consumerKept: pipelineKeys.consumerKept(RUN, 12, "quality:facts"),
       faces: pipelineKeys.faces(RUN),
       facesSegment: pipelineKeys.facesSegment(RUN, "a7"),
@@ -44,6 +46,8 @@ describe("the pipeline's keys", () => {
       attachment: "run-out",
       summary: "run-out",
       entries: "kept",
+      entriesSegment: "kept",
+      entriesSummary: "kept",
       consumerKept: "kept",
       faces: "kept",
       facesSegment: "kept",
@@ -83,6 +87,8 @@ describe("the pipeline's keys", () => {
       `packs/${RUN}`,
       `faces/${RUN}/a.json`,
       `faces/${RUN}/0g.json`,
+      `entries/${RUN}/a.jsonl`,
+      `entries/${RUN}/other.json`,
     ]) {
       expect(() => keyClass(key)).toThrow();
     }

@@ -99,6 +99,13 @@ export interface BuildOutput {
    */
   readonly startedBy?: "repair" | "copy" | null;
   /**
+   * Epic #1872 — with a base ({@link startFrom}): the bytes the base build
+   * has at `relPath`, null when it has none. A Stage that changes few
+   * pages patches the base's routing manifest instead of writing it from
+   * every page's entries. Every output with {@link startFrom} has it.
+   */
+  readBase?(relPath: string): Promise<Uint8Array | null>;
+  /**
    * With a base ({@link startFrom}): `relPath` is not part of this build
    * (a deleted page's file, a sitemap part that is gone). The output
    * cannot tell a removal by itself: it no longer sees every file. A path
@@ -520,6 +527,25 @@ export class DiskOutput implements BuildOutput {
     if (!/^[a-zA-Z0-9_-]+$/.test(runId))
       throw new Error(`static-generator: invalid run id "${runId}"`);
     return resolve(this.buildDir, "..", runId);
+  }
+
+  async readBase(relPath: string): Promise<Uint8Array | null> {
+    if (this.#base === null) {
+      throw new Error(
+        `static-generator: ${relPath} of the base was asked, but the build started from none`,
+      );
+    }
+    const base = this.#baseDir(this.#base);
+    const from = resolve(base, relPath);
+    if (!from.startsWith(`${base}/`)) {
+      throw new Error(`static-generator: base path "${relPath}" escapes its build directory`);
+    }
+    try {
+      return await readFile(from);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw e;
+    }
   }
 
   async canKeepFrom(runId: string): Promise<boolean> {

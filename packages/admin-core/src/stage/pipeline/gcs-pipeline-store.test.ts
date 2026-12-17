@@ -41,6 +41,8 @@ function everyKey(run: string): string[] {
     pipelineKeys.attachment(run, 3, "core:references"),
     pipelineKeys.summary(run, 1),
     pipelineKeys.entries(run),
+    pipelineKeys.entriesSegment(run, "3f"),
+    pipelineKeys.entriesSummary(run),
     pipelineKeys.consumerKept(run, 3, "core:references"),
     pipelineKeys.faces(run),
     pipelineKeys.content(run, 3),
@@ -170,13 +172,16 @@ describe("gcsPipelineStore", () => {
     expect([...gcs.objects.keys()].filter((k) => k.includes(RUN)).sort()).toEqual([
       `${BUCKET}/content/${RUN}/3.json`,
       `${BUCKET}/entries/${RUN}.jsonl`,
+      `${BUCKET}/entries/${RUN}/3f.jsonl`,
+      `${BUCKET}/entries/${RUN}/summary.json`,
       `${BUCKET}/faces/${RUN}.json`,
       `${BUCKET}/packs/${RUN}/3.core.references`,
     ]);
-    expect([...gcs.objects.keys()].filter((k) => k.includes(OTHER))).toHaveLength(13);
+    expect([...gcs.objects.keys()].filter((k) => k.includes(OTHER))).toHaveLength(15);
     await store.deletePrefix(pipelineKeys.keptPrefix(RUN));
-    // A run that never committed: its content goes whole too.
+    // A run that never committed: its content and its entries go whole too.
     await store.deletePrefix(pipelineKeys.contentPrefix(RUN));
+    await store.deletePrefix(pipelineKeys.entriesPrefix(RUN));
     // The one-object keeps are deleted by key.
     expect([...gcs.objects.keys()].filter((k) => k.includes(RUN)).sort()).toEqual([
       `${BUCKET}/entries/${RUN}.jsonl`,
@@ -201,7 +206,7 @@ describe("gcsPipelineStore", () => {
       `runs/${RUN}/in`,
       "runs/abc",
       `faces/${RUN}`,
-      `entries/${RUN}`,
+      "entries/abc",
     ]) {
       await expect(store.deletePrefix(prefix)).rejects.toThrow("is no run's prefix");
     }

@@ -133,6 +133,28 @@ async function mutateAndCompare(
   return staged;
 }
 
+/** The entries objects in the store, as `<run>/<segment>.jsonl` and `<run>/summary.json`. */
+async function entryObjects(): Promise<string[]> {
+  const out: string[] = [];
+  for (const run of await readdir(join(keptRoot(), "entries"))) {
+    for (const file of await readdir(join(keptRoot(), "entries", run))) out.push(`${run}/${file}`);
+  }
+  return out.sort();
+}
+
+/** The entries objects the committed record names. */
+async function entryPointers(): Promise<string[]> {
+  const [state] = (await site.sql(
+    (tx) =>
+      tx`SELECT facts FROM stage_pipeline_state WHERE target_id = ${site.stagingTargetId}::uuid`,
+  )) as { facts: { segments?: { entries?: Record<string, string>; summary?: string } } }[];
+  const segments = state?.facts.segments;
+  return [
+    ...Object.entries(segments?.entries ?? {}).map(([segment, run]) => `${run}/${segment}.jsonl`),
+    ...(segments?.summary ? [`${segments.summary}/summary.json`] : []),
+  ].sort();
+}
+
 /** The faces objects in the store, as `<run>/<segment>.json`. */
 async function faceObjects(): Promise<string[]> {
   const out: string[] = [];
@@ -319,6 +341,12 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
       `${segmentOf(site.ids.n3 as string)}.json`,
     ]);
     expect(await faceObjects()).toEqual(await facePointers());
+    // Its entries: the segments of the pages it rendered, and the summary;
+    // every other segment's object is the one the record named before.
+    const wrote = await readdir(join(keptRoot(), "entries", staged.runId));
+    expect(wrote).toContain("summary.json");
+    expect(wrote.length).toBeLessThanOrEqual(n + 1);
+    expect(await entryObjects()).toEqual(await entryPointers());
   }, 240_000);
 
   it("the shared menu reaches every page", async () => {
@@ -371,9 +399,8 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     expect(reused(next.plan)).toBe(PAGES);
     // Every kept content object is named by a page row, and none is left over.
     expect(await contentObjects()).toEqual(await contentPointers());
-    // One entries object, the committed Stage's, and the faces objects the
-    // record names by segment, none other.
-    expect(await readdir(join(keptRoot(), "entries"))).toEqual([`${next.runId}.jsonl`]);
+    // The entries and faces objects the record names by segment, none other.
+    expect(await entryObjects()).toEqual(await entryPointers());
     expect(await faceObjects()).toEqual(await facePointers());
     // What the Stage left to delete in the store is deleted.
     const [state] = (await site.sql(
@@ -491,6 +518,34 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     expect(rendered(added.plan)).toBeLessThan(PAGES + 1);
     const removed = await mutateAndCompare(() => site.run("pages.delete", { pageId: created }));
     expect(removed.plan.kind === "incremental" && removed.plan.removed).toBe(1);
+  }, 240_000);
+
+  it("the sitemap in parts: a Stage of one page writes its part and keeps the served build's others", async () => {
+    // Without sampled pages the build starts from the served one and folds
+    // only the segments it changes; a part of one URL splits the sitemap.
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "0";
+    process.env.CAELO_SITEMAP_PART_URLS = "1";
+    const parts = async (stage: OracleStage): Promise<string[]> =>
+      (await readdir(stage.buildDir))
+        .filter((f) => /^sitemap-pages-[0-9a-f]+\.xml$/.test(f))
+        .sort();
+    try {
+      // Across a size every part is written anew, each equal to a build of every page.
+      const split = await mutateAndCompare(() =>
+        site.body(site.ids.about as string, "About, in a sitemap of parts", null),
+      );
+      const before = await parts(split);
+      expect(before.length).toBeGreaterThan(1);
+      // One page: the Stage equals a build of every page.
+      const one = await mutateAndCompare(() =>
+        site.body(site.ids.team as string, "The team, in one part", null),
+      );
+      expect(rendered(one.plan)).toBe(1);
+      expect(await parts(one)).toEqual(before);
+    } finally {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+      delete process.env.CAELO_SITEMAP_PART_URLS;
+    }
   }, 240_000);
 
   it("a page the Stage builds without a meta description is refused by the plan", async () => {

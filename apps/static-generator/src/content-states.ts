@@ -44,6 +44,7 @@ import {
   type PageChange,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
+import type { FeedCandidate } from "./build-record/segments.js";
 
 /** A page's live state: `url` null when it is no longer live. */
 export interface LiveState {
@@ -407,18 +408,7 @@ export class ContentStates {
       .sort((a, b) => (a.pageId < b.pageId ? -1 : a.pageId > b.pageId ? 1 : 0));
     for (const [pageId, live] of this.live) {
       if (live.url === null || this.recorded.has(pageId)) continue;
-      changes.push({
-        pageId,
-        kind: "removed",
-        url: null,
-        fingerprint: null,
-        fingerprintVersion: FINGERPRINT_VERSION,
-        pluginFingerprint: null,
-        title: null,
-        summary: null,
-        prevUrl: live.url,
-        changedAt: this.publishAt,
-      });
+      changes.push(removedChange(pageId, live.url, this.publishAt));
     }
     // Review of #1972 — the feed holds the pages whose version went live
     // last, whatever their content dates say: this build's changes go live
@@ -454,11 +444,68 @@ export class ContentStates {
   }
 
   /**
+   * Epic #1872 — {@link finish} for a Stage that recorded or kept only the
+   * pages of some segments (`build-record/segments.ts`): the changes of
+   * those pages and of the pages live holds that the build does not show,
+   * and the feed the segments ranked (`build-record/segment-feed.ts`).
+   *
+   * @param args.shown every page that has a state in this build, of every
+   *   segment: the build's pages but the ones without one (noindex, the 404
+   *   page).
+   * @param args.changedElsewhere how many pages of the other segments are a
+   *   change against live.
+   */
+  finishBySegment(args: {
+    readonly shown: (pageId: string) => boolean;
+    readonly feed: readonly FeedEntry[];
+    readonly changedElsewhere: number;
+  }): ContentStatesResult {
+    const changes = [...this.recorded.values()]
+      .flatMap((r) => (r.change === null ? [] : [r.change]))
+      .sort((a, b) => (a.pageId < b.pageId ? -1 : a.pageId > b.pageId ? 1 : 0));
+    for (const [pageId, live] of this.live) {
+      if (live.url === null || this.recorded.has(pageId) || args.shown(pageId)) continue;
+      changes.push(removedChange(pageId, live.url, this.publishAt));
+    }
+    const latest = changes.length + args.changedElsewhere > 0 ? this.shipsAt() : this.latestLiveAt;
+    return {
+      base: this.base,
+      changes,
+      feed: [...args.feed],
+      feedUpdated: latest ?? this.publishAt,
+    };
+  }
+
+  /** Epic #1872 — the recorded states of this build, by page. */
+  recordedStates(): ReadonlyMap<string, RecordedState> {
+    return this.recorded;
+  }
+
+  /**
+   * Epic #1872 — a recorded page's candidacy for the feed
+   * (`build-record/segment-feed.ts`): what {@link finish} ranks it by,
+   * with the go-live of this build's own changes left open.
+   */
+  candidateOf(state: RecordedState): FeedCandidate {
+    const { page, changedAt, change } = state;
+    return {
+      pageId: page.pageId,
+      url: page.url,
+      title: page.title,
+      summary: page.summary,
+      changedAt,
+      firstPublishedAt: page.firstPublishedAt === null ? null : iso(page.firstPublishedAt),
+      updatedAt: page.updatedAt,
+      liveAt: this.liveAtOf(page.pageId, changedAt, change),
+    };
+  }
+
+  /**
    * When this build's changes go live, as the feed ranks them: its run's
    * start, but never before a run the record already holds (one that
    * recorded after the run began), since Publish live comes after both.
    */
-  private shipsAt(): string {
+  shipsAt(): string {
     const start = Date.parse(this.publishAt);
     if (this.latestLiveAt === null) return this.publishAt;
     const after = Date.parse(this.latestLiveAt) + 1;
@@ -472,8 +519,13 @@ export class ContentStates {
     change: PageChange | null,
     shipsAt: string,
   ): string {
+    return this.liveAtOf(pageId, changedAt, change) ?? shipsAt;
+  }
+
+  /** {@link entryLiveAt}, with null for a change that goes live with this build. */
+  private liveAtOf(pageId: string, changedAt: string, change: PageChange | null): string | null {
     if (change?.kind === "added" || change?.kind === "changed" || change?.kind === "moved") {
-      return shipsAt;
+      return null;
     }
     // A baseline is ranked by its date, as the record will hold it.
     if (change?.kind === "baseline") return changedAt;
@@ -485,6 +537,22 @@ export class ContentStates {
     }
     return live.liveAt;
   }
+}
+
+/** The change of a page live holds at `url` that the build does not show. */
+function removedChange(pageId: string, url: string, publishAt: string): PageChange {
+  return {
+    pageId,
+    kind: "removed",
+    url: null,
+    fingerprint: null,
+    fingerprintVersion: FINGERPRINT_VERSION,
+    pluginFingerprint: null,
+    title: null,
+    summary: null,
+    prevUrl: url,
+    changedAt: publishAt,
+  };
 }
 
 /** A recorded page's fingerprint under the formula `version` (a live row's). */

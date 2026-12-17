@@ -157,21 +157,11 @@ export class SiteFiles {
     const parts = new Map<string, string>();
     const refs: SitemapPartRef[] = [];
     for (const [file, list] of [...byPart].sort(byKey(([file]) => file))) {
-      // In the pages' order of a build (by slug), as before the index.
-      const entries = list.sort(byKey((e) => `${e.slug}\u0000${e.path}\u0000${e.pageId}`));
-      const lines = entries.flatMap((e) => e.xml);
-      parts.set(
-        file,
-        [
-          '<?xml version="1.0" encoding="UTF-8"?>',
-          // #1762 — the image namespace only where an entry lists an image.
-          `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml"${entries.some((e) => e.images) ? ` xmlns:image="${SITEMAP_IMAGE_NS}"` : ""}>`,
-          ...lines,
-          "</urlset>",
-          "",
-        ].join("\n"),
+      const part = sitemapPartXml(
+        list.map((e) => ({ key: `${e.slug}\u0000${e.path}`, xml: e.xml, images: e.images })),
       );
-      refs.push({ file, lastmod: latestLastmod(lines) });
+      parts.set(file, part.xml);
+      refs.push({ file, lastmod: part.lastmod });
     }
     return { index: sitemapIndexXml(siteBaseUrl, refs), parts };
   }
@@ -215,6 +205,33 @@ export class SiteFiles {
       truncatedLists: ordered(this.#truncated, (x: { list: TruncatedListReport }) => x.list),
     };
   }
+}
+
+/**
+ * One sitemap part (`<urlset>`) over its pages' entries, in the pages'
+ * order of a build (by `key`: slug, path and page id), and the latest
+ * `<lastmod>` the index lists for it.
+ */
+export function sitemapPartXml(
+  pages: readonly {
+    readonly key: string;
+    readonly xml: readonly string[];
+    readonly images: boolean;
+  }[],
+): { readonly xml: string; readonly lastmod: string | null } {
+  const entries = [...pages].sort(byKey((e) => e.key));
+  const lines = entries.flatMap((e) => e.xml);
+  return {
+    xml: [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      // #1762 — the image namespace only where an entry lists an image.
+      `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml"${entries.some((e) => e.images) ? ` xmlns:image="${SITEMAP_IMAGE_NS}"` : ""}>`,
+      ...lines,
+      "</urlset>",
+      "",
+    ].join("\n"),
+    lastmod: latestLastmod(lines),
+  };
 }
 
 /** A scanner for one page file's CSP facts (the build record keeps them per file). */
