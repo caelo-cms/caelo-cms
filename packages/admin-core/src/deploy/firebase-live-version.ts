@@ -12,7 +12,7 @@
  *   1. list the live version's files (pages of {@link LIST_PAGE_SIZE});
  *   2. clone the live version, unfinalized and WITHOUT a filter
  *      (`versions:clone`, a long-running operation);
- *   3. one `populateFiles` per {@link POPULATE_BATCH} of the delta: every
+ *   3. one `populateFiles` per `POPULATE_BATCH` (1,000) of the delta: every
  *      path whose hash the build changed or added, and `""` for every path
  *      the build no longer has (Hosting takes the path out of the version);
  *   4. upload whatever hash Hosting asks for, from the caller's bytes (the
@@ -33,15 +33,11 @@
  * completeness Caelo cannot see otherwise.
  */
 
+import { type FirebaseCall, populateVersionFiles } from "./firebase-populate.js";
 import type { FirebaseVersionConfig } from "./firebase-version-headers.js";
-import { retryingWrite } from "./provider-writes.js";
 import { UploadLanes } from "./upload-lanes.js";
 
-/** A Firebase Hosting REST call, authorised by the caller. */
-export type FirebaseCall = <T>(
-  path: string,
-  init?: { method?: string; body?: string },
-) => Promise<T>;
+export type { FirebaseCall };
 
 /**
  * Files per page of a version's file listing: Hosting's largest. Listing
@@ -49,16 +45,6 @@ export type FirebaseCall = <T>(
  * 5.5 s at this one.
  */
 export const LIST_PAGE_SIZE = 10_000;
-
-/**
- * Most entries one `populateFiles` request may carry: "a maximum of 1000
- * file hashes in each API request" (Hosting REST deploy guide). #1877 —
- * the batch size firebase-tools uses; 250 before.
- */
-export const POPULATE_BATCH = 1000;
-
-/** `populateFiles` calls in flight at once (firebase-tools: 10). */
-export const PARALLEL_POPULATES = 10;
 
 /** Uploads in flight while a Publish live fills what Hosting lost (rare: the Stages parked it). */
 const PARALLEL_LIVE_UPLOADS = 50;
@@ -181,43 +167,18 @@ async function cloneUnfinalized(
 }
 
 /**
- * `populateFiles` for `entries` in batches of {@link POPULATE_BATCH},
- * {@link PARALLEL_POPULATES} at once. Returns the upload URL (null when
- * nothing was populated) and every hash Hosting asked for.
+ * `populateFiles` for `entries` in batches of `POPULATE_BATCH`
+ * (firebase-populate.ts). Returns the upload URL (null when nothing was
+ * populated) and every hash Hosting asked for.
  */
 async function populateInBatches(
   deps: FullVersionDeps,
   site: string,
   versionName: string,
   entries: readonly (readonly [string, string])[],
-): Promise<{ uploadUrl: string | null; required: Set<string> }> {
+): Promise<{ uploadUrl: string | null; required: ReadonlySet<string> }> {
   const versionId = versionName.split("/").pop() ?? "";
-  const lanes = new UploadLanes(PARALLEL_POPULATES);
-  const required = new Set<string>();
-  let uploadUrl: string | null = null;
-  const batches: Record<string, string>[] = [];
-  for (let at = 0; at < entries.length; at += POPULATE_BATCH) {
-    batches.push(Object.fromEntries(entries.slice(at, at + POPULATE_BATCH)));
-  }
-  await Promise.all(
-    batches.map((files) =>
-      lanes.run(async () => {
-        // #1877 — retried like an upload: Hosting answers 429 under load.
-        const answer = await retryingWrite(() =>
-          deps.call<{ uploadUrl?: string; uploadRequiredHashes?: string[] }>(
-            `sites/${site}/versions/${versionId}:populateFiles`,
-            { method: "POST", body: JSON.stringify({ files }) },
-          ),
-        );
-        if (!answer.uploadUrl) {
-          throw new Error("firebase publisher: populateFiles returned no upload URL");
-        }
-        uploadUrl = answer.uploadUrl;
-        for (const h of answer.uploadRequiredHashes ?? []) required.add(h);
-      }),
-    ),
-  );
-  return { uploadUrl, required };
+  return populateVersionFiles({ call: deps.call, site, versionId, files: entries });
 }
 
 /** Upload every hash Hosting asked for, each once, from the bytes of a path that has it. */

@@ -42,6 +42,7 @@ import { publishProjectionOnce, stagingPublicAdapter } from "../public-projectio
 import { registerAdminOps } from "../register.js";
 import { type FakeStagingBucket, fakeStagingBucket } from "./fixtures/fake-staging-bucket.js";
 import { FakeChannelLifetimes } from "./fixtures/firebase-channel-lifetime.js";
+import { populateRefusalResponse } from "./fixtures/hosting-populate-limit.js";
 import { ensureRoleUser } from "./fixtures/role-user.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
@@ -149,6 +150,9 @@ class FakeFirebase {
     }
     const populate = route.match(/versions\/([^/:]+):populateFiles$/);
     if (populate) {
+      // #2034 — more than 1,000 files in one request: refused, as Hosting does.
+      const refused = populateRefusalResponse(parsed.files);
+      if (refused) return refused;
       await this.onPopulate?.();
       const v = this.versions.get(populate[1] ?? "");
       if (!v) throw new Error("populate on unknown version");

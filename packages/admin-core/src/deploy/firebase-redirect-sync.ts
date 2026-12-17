@@ -6,7 +6,8 @@
  * Hosting keeps redirect rules in a version's `config.redirects`, and a
  * version is immutable. So a sync creates a NEW version that reuses the
  * served version's files by hash (populateFiles asks for no upload: every
- * hash is already in the site's storage) and copies its config with only the
+ * hash is already in the site's storage; #2034 — named in requests of at
+ * most 1,000, Hosting's maximum) and copies its config with only the
  * redirects replaced — and the `/api/**` rewrite pointed at the current
  * gateway (firebase-gateway-rewrite.ts, #1328) and the fixed headers
  * (nosniff, SVG CSP, favicon type) set to the current ones
@@ -32,7 +33,8 @@
 import type { RedirectTableRow } from "@caelo-cms/shared";
 import type { DeployTarget } from "@caelo-cms/static-generator";
 import { hasCurrentGatewayRewrite, withCurrentGatewayRewrite } from "./firebase-gateway-rewrite.js";
-import { type FirebaseCall, LIST_PAGE_SIZE } from "./firebase-live-version.js";
+import { LIST_PAGE_SIZE } from "./firebase-live-version.js";
+import { type FirebaseCall, populateVersionFiles } from "./firebase-populate.js";
 import { firebaseRedirectsFromPlan, sameFirebaseRedirects } from "./firebase-redirects.js";
 import {
   type FirebaseVersionConfig,
@@ -167,17 +169,13 @@ export async function syncFirebaseRedirects(args: {
     }),
   });
   const newId = created.name.split("/").pop() ?? "";
-  const populate = await call<{ uploadRequiredHashes?: string[] }>(
-    `sites/${site}/versions/${newId}:populateFiles`,
-    { method: "POST", body: JSON.stringify({ files: Object.fromEntries(files) }) },
-  );
-  const missing = populate.uploadRequiredHashes ?? [];
-  if (missing.length > 0) {
+  const { required } = await populateVersionFiles({ call, site, versionId: newId, files });
+  if (required.size > 0) {
     // The served version's own files must all be in the site's storage; if
-    // Hosting asks for bytes this sync never had, finalizing would ship a
-    // version with missing files. Nothing was released.
+    // Hosting asks for bytes this sync never had, in any batch, finalizing
+    // would ship a version with missing files. Nothing was released.
     throw new Error(
-      `firebase redirect sync: Hosting asks to re-upload ${missing.length} file(s) of the served version ${servedVersion}, which a redirect sync cannot do. Nothing changed on the site; Stage and Publish live again to put the redirects live.`,
+      `firebase redirect sync: Hosting asks to re-upload ${required.size} file(s) of the served version ${servedVersion}, which a redirect sync cannot do. Nothing changed on the site; Stage and Publish live again to put the redirects live.`,
     );
   }
   await call(`sites/${site}/versions/${newId}?updateMask=status`, {

@@ -38,6 +38,7 @@ import {
   writeAssetReferences,
 } from "../../__tests__/fixtures/asset-references.js";
 import { fakeStagingBucket } from "../../__tests__/fixtures/fake-staging-bucket.js";
+import { populateRefusalResponse } from "../../__tests__/fixtures/hosting-populate-limit.js";
 import { setStagingBucketForTests } from "../staging-slots.js";
 
 const realGoogleAuthExports = { ...realGoogleAuth };
@@ -110,8 +111,11 @@ class TokenCheckingHosting {
       return json({ releases: [] });
     }
     if (route.endsWith(":populateFiles")) {
-      this.seen.push({ kind: "populate", token });
       const files = JSON.parse(String(init?.body)).files as Record<string, string>;
+      // #2034 — more than 1,000 files in one request: refused, as Hosting does.
+      const refused = populateRefusalResponse(files);
+      if (refused) return refused;
+      this.seen.push({ kind: "populate", token });
       const id = route.split("/").pop()?.replace(":populateFiles", "") ?? "";
       this.files.set(id, { ...this.files.get(id), ...files });
       return json({
