@@ -302,6 +302,33 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     expect(plan?.sampled).toBeGreaterThan(0);
   }, 240_000);
 
+  it("a Stage that samples kept pages keeps their changes for Publish live", async () => {
+    // A Stage without a change reaches no page, so every page it samples
+    // lies in a segment it takes by its summary: the sampled page is built
+    // only to check it, and its change is the one already recorded. A
+    // sample of 1 (with at most one page per template and page type beside
+    // it) keeps most pages, so the Stage starts from the served build
+    // whichever pages the sample picks: the case is not left to chance.
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "1";
+    try {
+      const staged = await mutateAndCompare(async () => {});
+      expect(rendered(staged.plan)).toBe(0);
+      const plan = staged.plan.kind === "incremental" ? staged.plan : null;
+      expect(plan?.sampled).toBeGreaterThan(0);
+      // More pages kept than built again: the build starts from the served one.
+      expect(plan?.kept).toBeGreaterThan(plan?.sampled ?? PAGES);
+      // None was ever live: a change for every page, the sampled ones too.
+      const set = await site.adapter.withAdminTransaction(
+        ORACLE_SYS,
+        (tx) => readStagedChanges(tx, staged.runId),
+        { holder: "test.staged_changes" },
+      );
+      expect(set?.changes).toHaveLength(PAGES);
+    } finally {
+      delete process.env.CAELO_STAGE_SAMPLE_PAGES;
+    }
+  }, 240_000);
+
   it("one page's content reaches that page only", async () => {
     const staged = await mutateAndCompare(() =>
       site.body(site.ids.team as string, "The team, in other words", null),

@@ -2181,14 +2181,26 @@ export async function runPipelineBuild(
               contentReset: planned.contentReset,
               // A Stage by segment reports the changes of the pages it
               // folded and of the pages live shows that it does not build:
-              // those are the pages whose change it compares.
+              // those are the pages whose change it compares. A sampled
+              // page of a segment taken by its summary is built only to
+              // check it and folds nothing (`renderedAside`): its change is
+              // the one recorded, and comparing it against a feed without
+              // it would close its row and write none (the release gate of
+              // v0.12.38-rc.1).
               touched:
                 !bySummary &&
                 (plan.kind !== "incremental" ||
                   renders.length + plan.remove.size > TOUCHED_PAGES_MAX)
                   ? null
                   : [
-                      ...renders.map((p) => p.page_id),
+                      ...renders
+                        .filter(
+                          (p) =>
+                            !bySummary ||
+                            !sample.has(p.page_id) ||
+                            touchedSegments.has(segmentOf(p.page_id)),
+                        )
+                        .map((p) => p.page_id),
                       ...(plan.kind === "incremental" ? plan.remove : []),
                       ...outsideOf(inputs),
                     ],

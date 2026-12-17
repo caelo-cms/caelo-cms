@@ -1018,7 +1018,11 @@ build's of every page:
   it compares (`touched`: the pages it rendered or dropped and the pages
   live shows outside the build). A kept page's change cannot move: it
   shows what it showed, and its face carries what live holds of it, so a
-  Publish live or a rollback that changed that renders the page again.
+  Publish live or a rollback that changed that renders the page again. A
+  sampled page of a segment taken by its summary is a kept page: it is
+  built only for the sample check, folds nothing, and is not named, or
+  its recorded change would be closed with nothing in its place
+  (`pipeline-stage.integration.test.ts`, "a Stage that samples kept pages").
 - **Routing manifest.** `routing-manifest.json` is the served build's,
   read through the output (`BuildOutput.readBase`: the disk output reads
   the base's directory, an upload the served staging slot), with the
