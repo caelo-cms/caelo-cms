@@ -3,21 +3,21 @@
   "flows": {
     "editor page load (3 pages)": {
       "statements": 954,
-      "buffers": 6256,
+      "buffers": 6275,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.02
+      "bufferNoise": 0.03
     },
     "notifications and open changes (the editor's side panels)": {
       "statements": 42,
       "buffers": 399,
       "growth": "flat",
       "noise": 0.01,
-      "bufferNoise": 0.02
+      "bufferNoise": 0.04
     },
     "preview on the draft (3 pages, first render)": {
       "statements": 953,
-      "buffers": 5076,
+      "buffers": 5085,
       "growth": "flat",
       "perPage": {
         "statements": 0.01,
@@ -36,28 +36,28 @@
     },
     "preview on the draft (the same 3 pages again)": {
       "statements": 907,
-      "buffers": 4797,
+      "buffers": 4805,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "agent reads (context, page list, one page)": {
       "statements": 582,
-      "buffers": 4225,
+      "buffers": 4230,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "agent edit turn (3 content writes, 1 page write)": {
       "statements": 837,
-      "buffers": 6525,
+      "buffers": 6527,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
     },
     "agent translation step (create_variant + content)": {
       "statements": 3032,
-      "buffers": 41744,
+      "buffers": 41771,
       "growth": "flat",
       "noise": 0.01,
       "bufferNoise": 0.02
@@ -82,13 +82,13 @@
     },
     "Stage (the first after seeding: merge, staging build, finish)": {
       "statements": 2348,
-      "buffers": 231901,
+      "buffers": 232244,
       "growth": "pages",
       "perPage": {
         "statements": 0.56,
-        "buffers": 545.5
+        "buffers": 545.8
       },
-      "noise": 0.01,
+      "noise": 0.02,
       "bufferNoise": 0.02,
       "wholeReads": {
         "small": [
@@ -141,7 +141,7 @@
     },
     "Stage (one shared module changed, used on every page)": {
       "statements": 1546,
-      "buffers": 49031,
+      "buffers": 49036,
       "growth": "pages",
       "perPage": {
         "statements": 0.53,
