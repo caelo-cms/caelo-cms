@@ -677,3 +677,86 @@ describe("a submission with an external source (#1990)", () => {
     ).toContain("must start with https://");
   });
 });
+
+describe("list sources read from data, and the definition check at submission", () => {
+  /** A declared list source: the build reads it from the table, no operation answers it. */
+  const DECLARED_LIST = {
+    name: "latest_updates",
+    label: "Updates",
+    description: "The newest updates, read from the plugin's table.",
+    from: { table: "updates", key: "site", order: [{ column: "entry_id", dir: "desc" }], max: 50 },
+    fields: { title: { column: "title", type: "text", label: "Title" } },
+  };
+
+  it("a plugin whose list sources are all read from data is approved and activated", async () => {
+    // The live-test plugin of #1990 on 0.12.36: approved, then activation
+    // failed with SandboxRenderPointMismatch on its listSources.
+    const slug = `t1990-list-${crypto.randomUUID().slice(0, 6)}`;
+    const staged = await op<{ installationId: string; pluginId: string; artifactDigest: string }>(
+      "plugins.stage_installation",
+      {
+        manifest: installedManifest(slug, {
+          requestedCapabilities: ["external_data", "list_sources"],
+          capabilityReasons: {
+            external_data: "Show the updates of our public feed",
+            list_sources: "Offer the updates to modules as a list",
+          },
+          listSources: [DECLARED_LIST],
+        }),
+        source: installedSource(slug),
+      },
+    );
+    installed.push({ slug, pluginId: staged.pluginId });
+    const list = await op<{ installations: { id: string; currentStateDigest: string }[] }>(
+      "plugins.list_installations",
+      {},
+    );
+    await op(
+      "plugins.approve_installation",
+      {
+        installationId: staged.installationId,
+        artifactDigest: staged.artifactDigest,
+        expectedStateDigest: list.installations.find((i) => i.id === staged.installationId)
+          ?.currentStateDigest,
+        capabilities: ["external_data", "list_sources"],
+      },
+      owner,
+    );
+    expect(await activateApprovedExternalPlugin(staged.installationId)).toEqual({ loaded: true });
+  }, 120_000);
+
+  it("a submission whose code does not answer a point its manifest announces is refused before staging", async () => {
+    const slug = `t1990-node-${crypto.randomUUID().slice(0, 6)}`;
+    // A list source with `node` is answered by code: the definition must
+    // name a listSourcesOperation, and this one does not.
+    const message = await refusal(
+      "plugins.stage_installation",
+      {
+        manifest: installedManifest(slug, {
+          requestedCapabilities: ["external_data", "list_sources"],
+          capabilityReasons: {
+            external_data: "Show the updates of our public feed",
+            list_sources: "Offer the updates to modules as a list",
+          },
+          listSources: [
+            {
+              name: "picked",
+              label: "Picked updates",
+              description: "Updates picked by code.",
+              node: { label: "Update", fields: [{ name: "title", label: "Title", type: "text" }] },
+            },
+          ],
+        }),
+        source: installedSource(slug),
+      },
+      SYSTEM,
+    );
+    expect(message).toContain("does not declare what its manifest says");
+    expect(message).toContain("SandboxRenderPointMismatch");
+    expect(message).toContain("nothing was staged");
+    const rows = await adapter.withAdminTransaction(SYSTEM, (tx) =>
+      tx.execute(sql`SELECT count(*)::int AS n FROM plugins WHERE slug = ${slug}`),
+    );
+    expect((rows as unknown as { n: number }[])[0]?.n).toBe(0);
+  }, 120_000);
+});

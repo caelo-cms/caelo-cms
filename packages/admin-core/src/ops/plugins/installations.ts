@@ -6,6 +6,7 @@ import {
   costMeasurement,
   describeCost,
   inactiveRequiredPlugins,
+  inspectPluginDefinition,
   measureSubmittedFeedCost,
   requirementsMessage,
   storedManifestOf,
@@ -60,7 +61,30 @@ function storedCost(raw: unknown): CostMeasurement | null {
 }
 
 /**
- * #1845 — submit a package for the Owner's installation review: validate
+ * Load a submitted package in the sandbox and compare its definition with
+ * its manifest (plugin-host definition-inspect.ts), after the static
+ * validator and before anything is staged. Activation runs the same check
+ * on the approved artifact; run here too, a mismatch reaches whoever
+ * submitted the package, not the Owner after approving it.
+ *
+ * @returns null when the package passes or the static validator refuses it
+ *   (staging then reports the validator's findings); otherwise why it fails
+ */
+async function definitionMismatch(manifest: unknown, source: string): Promise<string | null> {
+  const validation = validatePlugin({ manifest, source, allowExternalCapabilities: true });
+  if (!validation.ok || !validation.manifest || validation.manifest.tier !== 2) return null;
+  try {
+    await inspectPluginDefinition(validation.manifest, source);
+    return null;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return `The plugin's code does not declare what its manifest says (${message}). Every operation in manifest.operations must be a function in operations, hasOnActivate must match onActivate, and the definition must name an operation (listSourcesOperation, contributionsOperation, …) for exactly the composition points the manifest announces: listSources entries with \`node\`, contributes, and the has… flags. List sources with \`from\` need no operation. Fix the source or the manifest and submit again; nothing was staged.`;
+  }
+}
+
+/**
+ * #1845 — submit a package for the Owner's installation review: compare its
+ * definition with its manifest in the sandbox (`definitionMismatch`), validate
  * and stage it (`plugins.stage_installation_version`, one transaction),
  * then measure its content-feed handlers in the sandbox, outside any
  * transaction (cost-measure, decision 5), and store the result with the
@@ -85,6 +109,14 @@ export const stagePluginInstallationOp = defineStepwiseOperation({
     unfinished: z.string().nullable(),
   }),
   stepwise: async (ctx, input, steps) => {
+    const mismatch = await definitionMismatch(input.manifest, input.source);
+    if (mismatch !== null) {
+      return err({
+        kind: "HandlerError" as const,
+        operation: "plugins.stage_installation",
+        message: mismatch,
+      });
+    }
     const staged = await execute(
       steps.registry,
       steps.adapter,

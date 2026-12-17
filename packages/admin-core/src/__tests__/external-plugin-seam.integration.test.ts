@@ -202,12 +202,25 @@ it("an installed plugin's onActivate seeds private storage on main as the plugin
   expect((await readNotes()).notes).toHaveLength(1);
 });
 
-it("refuses an artifact whose hasOnActivate does not match its definition", async () => {
+it("refuses an artifact whose hasOnActivate does not match its definition: at submission, and again at activation", async () => {
   const slug = "seam-liar";
-  const staged = (await call("plugins.stage_installation", {
+  const liar = {
     manifest: { ...manifest, slug, config: undefined, hasOnActivate: false },
     source: source.replaceAll(SLUG, slug),
-  })) as { installationId: string; artifactDigest: string };
+  };
+  // Submission loads the code in the sandbox and refuses before the Owner
+  // is asked; nothing is staged.
+  const submitted = await execute(registry, adapter, system, "plugins.stage_installation", liar);
+  expect(submitted.ok).toBe(false);
+  expect(JSON.stringify(submitted.ok ? null : submitted.error)).toContain(
+    "SandboxOnActivateMismatch",
+  );
+  // An artifact staged without that check (before it existed, or by a
+  // caller of the transaction op alone) is still refused when it starts.
+  const staged = (await call("plugins.stage_installation_version", liar)) as {
+    installationId: string;
+    artifactDigest: string;
+  };
   const review = (await call("plugins.list_installations", {})) as {
     installations: { id: string; currentStateDigest: string }[];
   };

@@ -10,6 +10,7 @@
 
 import { describe, expect, it } from "bun:test";
 import type { PluginContext, PluginManifest } from "@caelo-cms/plugin-sdk";
+import { inspectionArgs, inspectPluginDefinition } from "./definition-inspect.js";
 import {
   announcedRenderPoints,
   assertAnswerSize,
@@ -96,23 +97,73 @@ describe("reserved entries (Q3 A)", () => {
 
   it("$inspect refuses a definition that answers no announced point, or one not announced", async () => {
     await expect(
-      run(sources, source(""), "$inspect", sources, { denySdkCalls: true }),
+      run(sources, source(""), "$inspect", inspectionArgs(sources), { denySdkCalls: true }),
     ).rejects.toThrow("SandboxRenderPointMismatch: the manifest's listSources");
     await expect(
-      run(base, source('listSourcesOperation:"sources",'), "$inspect", base, {
+      run(base, source('listSourcesOperation:"sources",'), "$inspect", inspectionArgs(base), {
         denySdkCalls: true,
       }),
     ).rejects.toThrow("SandboxRenderPointMismatch");
     await expect(
-      run(sources, source('listSourcesOperation:"missing",'), "$inspect", sources, {
+      run(sources, source('listSourcesOperation:"missing",'), "$inspect", inspectionArgs(sources), {
         denySdkCalls: true,
       }),
     ).rejects.toThrow("SandboxRenderPointMissing: listSourcesOperation");
     expect(
-      await run(sources, source('listSourcesOperation:"sources",'), "$inspect", sources, {
+      await run(
+        sources,
+        source('listSourcesOperation:"sources",'),
+        "$inspect",
+        inspectionArgs(sources),
+        { denySdkCalls: true },
+      ),
+    ).toBe(true);
+  });
+
+  it("list sources read from data announce no entry: $inspect passes without listSourcesOperation", async () => {
+    // The shape of a live-test plugin that failed activation on 0.12.36
+    // after its Owner approved it: every list source declared (`from`).
+    const declared = {
+      ...base,
+      tables: { items: { columns: { label: "text" }, direction: { adminOnly: { draft: false } } } },
+      listSources: [
+        {
+          name: "probe_items",
+          label: "Items",
+          description: "Items read from the plugin's table.",
+          from: { table: "items", key: "site", max: 10 },
+          fields: { label: { column: "label", type: "text", label: "Label" } },
+        },
+      ],
+    } as unknown as PluginManifest;
+    expect(announcedRenderPoints(declared)).toEqual([]);
+    expect(
+      await run(declared, source(""), "$inspect", inspectionArgs(declared), {
         denySdkCalls: true,
       }),
     ).toBe(true);
+    // A definition that names the operation anyway announces a point the
+    // manifest does not: refused as before.
+    await expect(
+      run(
+        declared,
+        source('listSourcesOperation:"sources",'),
+        "$inspect",
+        inspectionArgs(declared),
+        {
+          denySdkCalls: true,
+        },
+      ),
+    ).rejects.toThrow("SandboxRenderPointMismatch: the manifest's listSources");
+  });
+
+  it("inspectPluginDefinition runs the same check without a context of the caller's", async () => {
+    await expect(inspectPluginDefinition(sources, source(""))).rejects.toThrow(
+      "SandboxRenderPointMismatch",
+    );
+    await expect(
+      inspectPluginDefinition(sources, source('listSourcesOperation:"sources",')),
+    ).resolves.toBeUndefined();
   });
 
   it("an external definition carries each announced point as its entry", () => {
