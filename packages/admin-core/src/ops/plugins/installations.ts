@@ -304,6 +304,12 @@ export const listPluginInstallationsOp = defineOperation({
         currentStateDigest: z.string(),
         /** #1845 — the measurement before activation in the Owner's words; null: not measured. */
         feedCost: z.array(z.string()).nullable(),
+        /** #2047 — when the package was submitted, and by whom (the actor's display name). */
+        submittedAt: z.string(),
+        submittedBy: z.string().nullable(),
+        /** #2047 — when and by whom it was approved; null while it was not. */
+        approvedAt: z.string().nullable(),
+        approvedBy: z.string().nullable(),
       }),
     ),
   }),
@@ -312,8 +318,14 @@ export const listPluginInstallationsOp = defineOperation({
       SELECT v.id::text AS id, v.plugin_id::text AS "pluginId", p.slug,
         v.artifact_digest AS "artifactDigest", v.status, v.origin,
         v.manifest_json AS manifest, v.source_code AS source, v.feed_cost AS "feedCost",
-        p.manifest_json AS "currentManifest", p.source_code AS "currentSource", p.status AS "currentStatus", p.updated_at::text AS "currentUpdatedAt"
+        p.manifest_json AS "currentManifest", p.source_code AS "currentSource", p.status AS "currentStatus", p.updated_at::text AS "currentUpdatedAt",
+        to_char(v.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS "submittedAt",
+        submitter.display_name AS "submittedBy",
+        to_char(v.approved_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS "approvedAt",
+        approver.display_name AS "approvedBy"
       FROM plugin_installation_versions v JOIN plugins p ON p.id = v.plugin_id
+      LEFT JOIN actors submitter ON submitter.id = v.submitted_by
+      LEFT JOIN actors approver ON approver.id = v.approved_by
       -- Running and approved versions always appear (their revoke and
       -- retry controls live here); a flood of newer staged versions must
       -- not push them off the page.
@@ -341,6 +353,10 @@ export const listPluginInstallationsOp = defineOperation({
           currentStatus: string;
           currentUpdatedAt: Date;
           feedCost: unknown;
+          submittedAt: string;
+          submittedBy: string | null;
+          approvedAt: string | null;
+          approvedBy: string | null;
         }[]
       ).map(({ currentUpdatedAt, feedCost, ...row }) => ({
         ...row,

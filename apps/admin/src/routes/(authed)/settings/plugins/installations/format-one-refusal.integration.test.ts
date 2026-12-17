@@ -112,17 +112,31 @@ describe("Settings → Plugins → Installations with a format-1 package (#1895)
         user: { permissions: new Set(["plugins.install"]) },
       },
     };
+    type Version = { kind: string; id: string; slug: string; refusal?: string };
     const page = (await load(event as unknown as Parameters<typeof load>[0])) as {
-      installations: { kind: string; id: string; slug: string; refusal?: string }[];
+      plugins: {
+        slug: string;
+        current: Version | null;
+        waiting: Version | null;
+        history: { row: Version }[];
+      }[];
     };
-    const old = page.installations.find((i) => i.id === formatOneId);
+    // #2047 — one entry per plugin: both packages are versions of it.
+    const entries = page.plugins.filter((p) => p.slug === SLUG);
+    expect(entries).toHaveLength(1);
+    const versions = entries.flatMap((p) => [
+      ...(p.current ? [p.current] : []),
+      ...(p.waiting ? [p.waiting] : []),
+      ...p.history.map((h) => h.row),
+    ]);
+    const old = versions.find((i) => i.id === formatOneId);
     expect(old).toMatchObject({ kind: "refused", slug: SLUG });
     expect(old?.refusal).toContain("built for an earlier Caelo");
     expect(old?.refusal).toContain(
       "manifest format 1: rebuild this plugin against the current @caelo-cms/plugin-sdk",
     );
     expect(old?.refusal).toContain("submit_plugin");
-    expect(page.installations.find((i) => i.id === reviewableId)).toMatchObject({
+    expect(versions.find((i) => i.id === reviewableId)).toMatchObject({
       kind: "reviewable",
       slug: SLUG,
     });
