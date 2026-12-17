@@ -74,7 +74,9 @@ export function stageFactsStamp(): FactsStamp {
 }
 
 /** `CAELO_VERSION` off a release tag: the version then says nothing about the code. */
-const UNRELEASED = "0.0.0";
+// Typed `string`, not the literal: a release commit stamps CAELO_VERSION with
+// its own literal, and a comparison of two unrelated literals fails tsc there.
+const UNRELEASED: string = "0.0.0";
 
 /** Where this module's source lies inside its package. */
 const SOURCE_IN_PACKAGE = "quality/stage-facts/consumer.ts";
