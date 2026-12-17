@@ -3,12 +3,19 @@
 import { describe, expect, it } from "bun:test";
 import { groupInstallations, shortUtc, versionOf } from "./plugin-installations.js";
 
-const row = (pluginId: string, slug: string, status: string, submittedAt: string) => ({
+const row = (
+  pluginId: string,
+  slug: string,
+  status: string,
+  submittedAt: string,
+  installed = status === "active",
+) => ({
   id: `${slug}-${status}-${submittedAt}`,
   pluginId,
   slug,
   status,
   submittedAt,
+  installed,
 });
 
 describe("groupInstallations (#2047)", () => {
@@ -37,6 +44,16 @@ describe("groupInstallations (#2047)", () => {
     const [entry] = groupInstallations([row("p1", "a", "approved", "2026-12-17T10:00:00Z")]);
     expect(entry?.current?.status).toBe("approved");
     expect(entry?.waiting).toBeNull();
+  });
+
+  it("takes the installed version a revoke retired as the current one, switched off", () => {
+    // plugins.revoke_capability retires the running version and disables the plugin.
+    const [entry] = groupInstallations([
+      row("p1", "a", "retired", "2026-12-17T10:00:00Z", true),
+      row("p1", "a", "retired", "2026-12-16T10:00:00Z", false),
+    ]);
+    expect(entry?.current?.submittedAt).toBe("2026-12-17T10:00:00Z");
+    expect(entry?.history.map((h) => h.row.submittedAt)).toEqual(["2026-12-16T10:00:00Z"]);
   });
 
   it("a first submission waits, with nothing current", () => {

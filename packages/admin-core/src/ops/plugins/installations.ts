@@ -304,6 +304,13 @@ export const listPluginInstallationsOp = defineOperation({
         currentStateDigest: z.string(),
         /** #1845 — the measurement before activation in the Owner's words; null: not measured. */
         feedCost: z.array(z.string()).nullable(),
+        /**
+         * #2047 — this version is the plugin's installed artifact (the
+         * `plugins` row's manifest and source). True for the running
+         * version, and for the version a revoke retired and switched off,
+         * which the Owner approves again to start it.
+         */
+        installed: z.boolean(),
         /** #2047 — when the package was submitted, and by whom (the actor's display name). */
         submittedAt: z.string(),
         submittedBy: z.string().nullable(),
@@ -314,6 +321,14 @@ export const listPluginInstallationsOp = defineOperation({
     ),
   }),
   handler: async (_ctx, _input, tx) => {
+    // The installed artifact's digest, once per plugin (the revoke op tells
+    // the installed version the same way).
+    const digests = new Map<string, string | null>();
+    const installedDigest = (pluginId: string, manifest: unknown, source: string | null) => {
+      if (!digests.has(pluginId))
+        digests.set(pluginId, source === null ? null : externalArtifactDigest(manifest, source));
+      return digests.get(pluginId);
+    };
     const rows = await tx.execute(sql`
       SELECT v.id::text AS id, v.plugin_id::text AS "pluginId", p.slug,
         v.artifact_digest AS "artifactDigest", v.status, v.origin,
@@ -360,6 +375,9 @@ export const listPluginInstallationsOp = defineOperation({
         }[]
       ).map(({ currentUpdatedAt, feedCost, ...row }) => ({
         ...row,
+        installed:
+          installedDigest(row.pluginId, row.currentManifest, row.currentSource) ===
+          row.artifactDigest,
         feedCost: ((cost) => (cost ? describeCost(cost) : null))(storedCost(feedCost)),
         currentStateDigest: currentStateDigest(
           row.currentManifest,

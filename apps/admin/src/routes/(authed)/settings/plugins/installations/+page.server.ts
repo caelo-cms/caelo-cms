@@ -43,6 +43,7 @@ export const load: PageServerLoad = async ({ locals }) => {
         currentManifest: unknown;
         currentStatus: string;
         feedCost: string[] | null;
+        installed: boolean;
         submittedAt: string;
         submittedBy: string | null;
         approvedAt: string | null;
@@ -62,6 +63,7 @@ export const load: PageServerLoad = async ({ locals }) => {
         pluginId: row.pluginId,
         slug: row.slug,
         version: versionOf(row.manifest),
+        installed: row.installed,
         status: row.status,
         currentStatus: row.currentStatus,
         artifactDigest: row.artifactDigest,

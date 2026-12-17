@@ -7,8 +7,10 @@
  * Owner thinks in plugins: what runs, what waits for a decision, what came
  * before. So the page groups the rows by plugin:
  *
- * - **current**: the version that runs (`active`), or the approved one whose
- *   activation did not complete (`approved`);
+ * - **current**: the version that runs (`active`), the approved one whose
+ *   activation did not complete (`approved`), or, when neither exists, the
+ *   installed version a revoke retired and switched off (`installed`), which
+ *   the Owner approves again to start it;
  * - **waiting**: the newest version waiting for review (`pending`). Older
  *   pending versions were replaced by it before anyone reviewed them;
  * - **history**: everything else, newest first, each with a word for what
@@ -22,6 +24,8 @@ export interface InstallationRowLike {
   readonly slug: string;
   readonly status: string;
   readonly submittedAt: string;
+  /** The plugin's installed artifact (plugins.list_installations). */
+  readonly installed: boolean;
 }
 
 /** What became of a version in the history. */
@@ -57,6 +61,7 @@ export function groupInstallations<R extends InstallationRowLike>(
     const current =
       sorted.find((r) => r.status === "active") ??
       sorted.find((r) => r.status === "approved") ??
+      sorted.find((r) => r.status === "retired" && r.installed) ??
       null;
     const waiting = sorted.find((r) => r.status === "pending") ?? null;
     const history = sorted

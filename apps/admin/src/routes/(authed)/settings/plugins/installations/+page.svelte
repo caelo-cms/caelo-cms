@@ -30,7 +30,8 @@
     if (!c) return "Not running: no version of it has been approved yet.";
     const approved = c.approvedAt ? ` Approved by ${c.approvedBy ?? "someone"} on ${shortUtc(c.approvedAt)}.` : "";
     if (c.status === "approved") return `Version ${c.version} is approved, but starting it did not complete.${approved}`;
-    if (c.currentStatus === "disabled") return `Version ${c.version} is installed but switched off: one of its permissions was revoked. Approve its access again to start it.${approved}`;
+    if (c.status === "retired") return `Version ${c.version} is installed but switched off: one of its permissions was revoked. Approve its access again to start it.${approved}`;
+    if (c.currentStatus === "disabled") return `Version ${c.version} is installed but switched off. Approve its access again to start it.${approved}`;
     return `Running version ${c.version}.${approved}`;
   }
 </script>
@@ -271,7 +272,7 @@
         {@const current = entry.current}
         <section class="space-y-3" data-testid="installation-current-{entry.slug}">
           {@render sourceDetails(current, `Source and manifest of version ${current.version}`)}
-          {#if current.status === 'active' && current.currentStatus === 'disabled'}
+          {#if current.status === 'retired' || (current.status === 'active' && current.currentStatus === 'disabled')}
             {#if current.unavailable.length}
               {@render unavailableNotice(current)}
             {:else}
@@ -283,6 +284,7 @@
               <input type="hidden" name="installationId" value={current.id} /><Button type="submit" variant="outline">{current.status === 'active' ? 'Reload approved installation' : 'Retry approved installation'}</Button>
             </form>
           {/if}
+          {#if current.status !== 'retired'}
           <div class="flex flex-wrap gap-2">
             {#each current.manifest.requestedCapabilities ?? [] as capability}
               <form method="post" action="?/revoke" use:enhance use:confirmSubmit={{ title: `Revoke ${capability} from ${current.slug}?`, description: "The plugin can no longer use this capability; features that rely on it stop working.", confirmLabel: "Revoke" }}>
@@ -292,6 +294,7 @@
               </form>
             {/each}
           </div>
+          {/if}
         </section>
       {:else if entry.current && entry.current.kind === 'refused'}
         <div role="alert" class="space-y-1 rounded border border-red-500 p-3 text-sm" data-testid="installation-refused-{entry.slug}">
