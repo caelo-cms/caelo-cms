@@ -334,9 +334,11 @@ export const listPluginInstallationsOp = defineOperation({
         v.artifact_digest AS "artifactDigest", v.status, v.origin,
         v.manifest_json AS manifest, v.source_code AS source, v.feed_cost AS "feedCost",
         p.manifest_json AS "currentManifest", p.source_code AS "currentSource", p.status AS "currentStatus", p.updated_at::text AS "currentUpdatedAt",
-        to_char(v.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS "submittedAt",
+        -- Microseconds: the page orders versions by this, and two
+        -- submissions can fall within one second (Codex, #2048).
+        to_char(v.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "submittedAt",
         submitter.display_name AS "submittedBy",
-        to_char(v.approved_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS "approvedAt",
+        to_char(v.approved_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "approvedAt",
         approver.display_name AS "approvedBy"
       FROM plugin_installation_versions v JOIN plugins p ON p.id = v.plugin_id
       LEFT JOIN actors submitter ON submitter.id = v.submitted_by

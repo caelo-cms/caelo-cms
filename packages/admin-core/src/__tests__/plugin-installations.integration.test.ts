@@ -334,12 +334,17 @@ it("revoking a pending update preserves the active version and cancels its prepa
     plugin: { status: string; version: string };
   };
   expect(current.plugin).toMatchObject({ status: "active", version: "1.0.0" });
-  // #2047 — the page tells the installed version from the others.
+  // #2047 — the page tells the installed version from the others, and
+  // orders versions by submission time to the microsecond.
   const listed = (await call("plugins.list_installations", {})) as {
-    installations: { id: string; installed: boolean }[];
+    installations: { id: string; installed: boolean; submittedAt: string }[];
   };
-  expect(listed.installations.find((r) => r.id === item.installationId)?.installed).toBe(true);
-  expect(listed.installations.find((r) => r.id === next.installationId)?.installed).toBe(false);
+  const installedRow = listed.installations.find((r) => r.id === item.installationId);
+  const nextRow = listed.installations.find((r) => r.id === next.installationId);
+  expect(installedRow?.installed).toBe(true);
+  expect(nextRow?.installed).toBe(false);
+  expect(nextRow?.submittedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
+  expect((nextRow?.submittedAt ?? "") > (installedRow?.submittedAt ?? "")).toBe(true);
 });
 
 it("stages AI-authored capability packages through the author tool without activating them", async () => {

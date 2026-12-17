@@ -73,6 +73,14 @@ describe("groupInstallations (#2047)", () => {
     expect(later?.waiting?.submittedAt).toBe("2026-12-17T12:00:00Z");
   });
 
+  it("orders two submissions within one second by their microseconds (Codex, #2048)", () => {
+    const [entry] = groupInstallations([
+      row("p1", "a", "active", "2026-12-17T11:00:00.100000Z"),
+      row("p1", "a", "pending", "2026-12-17T11:00:00.900000Z"),
+    ]);
+    expect(entry?.waiting?.submittedAt).toBe("2026-12-17T11:00:00.900000Z");
+  });
+
   it("an approved update that did not start stays actionable beside the running version (Codex, #2048)", () => {
     const [entry] = groupInstallations([
       row("p1", "a", "active", "2026-12-17T10:00:00Z"),
@@ -109,6 +117,7 @@ describe("versionOf and shortUtc", () => {
     expect(versionOf({ version: "1.3.1" })).toBe("1.3.1");
     expect(versionOf(null)).toBe("?");
     expect(shortUtc("2026-12-17T14:05:09Z")).toBe("2026-12-17 14:05 UTC");
+    expect(shortUtc("2026-12-17T14:05:09.123456Z")).toBe("2026-12-17 14:05 UTC");
     expect(shortUtc(null)).toBeNull();
   });
 });
