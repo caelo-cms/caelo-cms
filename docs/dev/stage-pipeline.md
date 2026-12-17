@@ -1391,6 +1391,55 @@ left of a Stage of one page here: its shard (1.7 to 2.2 s, a boot of about
 16 to 102 ms), the mirror into `current/` (0.27 to 0.31 s, a development
 checkout only). The first of the three copied the served tree (1.06 s).
 
+**The same with untrusted shards, as a cloud render job runs**
+(paired, 7,240 pages, 3 shards, run 49949404361, AMD EPYC 9V45, head
+38f2470ae: no clean verdict a shard reports is stored, and the Stages
+start with none; a CSP source new to the run is taken from the admin's
+own scan):
+
+| Stage | generator | pipeline | Postgres CPU s | admin CPU s | shard CPU s |
+|---|---|---|---|---|---|
+| cold | 93.8 s | 29.4 s | 12.3 → 4.8 | 49.1 → 11.0 | 58.0 |
+| update | 67.0 s | 25.9 s | 8.8 → 1.0 | 40.0 → 6.4 | 56.3 |
+| header menu | 67.8 s | 25.4 s | 8.6 → 1.1 | 40.5 → 6.1 | 53.4 |
+| one page, three in a row | 4.9, 6.4, 6.8 s | 4.2, 2.8, 2.6 s | about 0.8 → 0.3 | about 3.1 → 1.5, 0.8, 0.7 | 0.5 |
+
+What untrusted shards cost is the verdict store: the shards' compose took
+29 to 32 s of CPU against about 18 s with their verdicts stored, so every
+Stage that renders every page checks every value again. The admin's scans
+of new CSP sources do not show: the fixture brings few sources, and the
+intake took no longer than with trusted shards.
+
+**Untrusted shards, paired, 50,000 pages, 3 shards** (run 49949408474,
+Intel Xeon Platinum 8573C, about a fifth slower than the runner of the
+50,000-page runs above; head 38f2470ae):
+
+| Stage | generator | pipeline | Postgres CPU s | admin CPU s | shard CPU s |
+|---|---|---|---|---|---|
+| cold | 1051.8 s | 259.5 s | 130.7 → 43.9 | 547.4 → 70.4 | 456.6 |
+| update | 739.6 s | 206.4 s | 86.0 → 7.7 | 426.8 → 43.5 | 466.4 |
+| header menu | 747.6 s | 196.7 s | 84.8 → 7.2 | 431.5 → 40.0 | 465.4 |
+| one page, three in a row | 42.1, 34.4, 57.6 s | 26.1, 10.0, 10.6 s | about 4.0 → 1.0 | about 15.6 → 9.1, 4.5, 5.2 | 0.6 to 0.7 |
+
+Against the targets of epic #1872 at 50,000 pages, core only: cold
+259.5 s holds 5 minutes; update and header menu, 206 and 197 s, hold the
+hard limit of 5 minutes and miss the 2 and 3 minutes; a Stage of one page
+10.0 and 10.6 s, 8.2 and 8.3 s without the mirror into `current/` that only
+a development checkout runs. The first Stage of one page after a build of
+every page copied the served tree once (8.2 s) and pruned old build
+directories (5.8 s): 26.1 s. Update and header menu are bound by the
+shards: compose 267 s of CPU (the value checks again on every Stage: an
+untrusted shard's verdicts are not stored), the quality facts 129 s and
+the CSP scan 27 s, over three shards; the admin's intake took 35 to 38 s.
+Cold is bound by the content read in Postgres (the stream 221 s of the
+chunk loop's 223 s). What a Stage of one page still spends: its shard 2.1
+to 2.3 s (a boot of 1.0 s), the site read 1.5 s, the plan 1.4 s (faces 0.5
+s, record rows 0.4 s), `deploy.trigger`'s start 1.0 s (the run row 0.7 s,
+the render fingerprint 0.35 s), the site files 0.25 to 0.5 s without the
+mirror (the routing manifest 0.15 to 0.39 s), the bundle 0.2 s, after the
+run 0.7 to 0.8 s. It wrote 501 to 527 KB for the next Stage, against 78.6
+MB a Stage that renders every page writes.
+
 **A Stage of one page, part by part** (pipeline only, 7,240 pages, run
 49325193375, AMD EPYC 7763; three such Stages in a row, 5.8 s, 5.2 s and
 6.3 s):
