@@ -247,7 +247,7 @@ describe("the Stage scenarios at the smallest install's caps (#1872, decision 20
     expect(text).toContain("| header-menu | 0.0 | 0.0 | 0.0 | 0.0 | 120.0 |");
     // CPU per page of the site: 50 s of Postgres and 280 s of admin over 50,000 pages.
     expect(text).toContain("| header-menu | 50000 | 50000 | 1.00 | 0.80 | 5.60 |");
-    expect(text).toContain("| key rows | 60.0 | 66.7 % | 4 | 9 | 2 |");
+    expect(text).toContain("| key rows | 60.0 | 66.7 % | 4 | 9 | – | 2 |");
     expect(text).toContain("Trigger functions 1.5 s, inside the writes that fired them");
     // A backslash is escaped before the pipes, so it cannot unescape one.
     expect(text).toContain("| other | cms_admin | `SELECT 'a\\\\' \\|\\| b` |");
@@ -671,6 +671,8 @@ describe("a Stage's statement families", () => {
       totalMs,
       meanMs: totalMs / 2,
       readMs: 0,
+      // A MB of WAL for every 100 ms.
+      walBytes: (totalMs / 100) * 2 ** 20,
       rows: 3,
       family,
       query: "q",
@@ -678,8 +680,8 @@ describe("a Stage's statement families", () => {
     expect(
       familiesOf([st("other", 100), st("key rows", 250), st("other", 50), st("key rows", 100)]),
     ).toEqual([
-      { family: "key rows", totalMs: 350, share: 70, calls: 4, rows: 6, statements: 2 },
-      { family: "other", totalMs: 150, share: 30, calls: 4, rows: 6, statements: 2 },
+      { family: "key rows", totalMs: 350, share: 70, calls: 4, rows: 6, walMb: 3.5, statements: 2 },
+      { family: "other", totalMs: 150, share: 30, calls: 4, rows: 6, walMb: 1.5, statements: 2 },
     ]);
   });
 });

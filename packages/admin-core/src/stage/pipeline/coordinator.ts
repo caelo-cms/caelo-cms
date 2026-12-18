@@ -1941,11 +1941,8 @@ export async function runPipelineBuild(
           streamMs += Date.now() - at;
         };
         try {
-          inputs: for (; written < chunks.length; written += 1) {
-            while (written - pickedUp >= window) {
-              if (abort.signal.aborted) break inputs;
-              await moved.next();
-            }
+          for (; written < chunks.length; written += 1) {
+            while (written - pickedUp >= window && !abort.signal.aborted) await moved.next();
             if (abort.signal.aborted) break;
             const at = Date.now();
             const write = await readInput(written);

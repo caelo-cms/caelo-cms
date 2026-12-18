@@ -146,6 +146,8 @@ export interface DatabaseTime {
   readonly statements: readonly StatementCost[];
   /** The 10 SQL functions with the most own time. */
   readonly functions: readonly FunctionCost[];
+  /** What Postgres wrote over the window; absent in results written before it was recorded. */
+  readonly writes?: WriteCost;
 }
 
 /** CPU per page of the site (and per page the Stage rendered, when it rendered fewer). */
@@ -338,6 +340,7 @@ async function allStatements(pgPostgres: SQL): Promise<StatementCost[]> {
                           (to_jsonb(s) ->> 'blk_read_time')::float8, 0)
                  + s.temp_blk_read_time)::int AS "readMs",
            (s.shared_blks_read + s.local_blks_read)::bigint::float8 AS "blocksRead",
+           s.wal_bytes::float8 AS "walBytes",
            s.rows::bigint::float8 AS rows,
            regexp_replace(s.query, '\\s+', ' ', 'g') AS query
       FROM pg_stat_statements s JOIN pg_database d ON d.oid = s.dbid
@@ -348,6 +351,7 @@ async function allStatements(pgPostgres: SQL): Promise<StatementCost[]> {
     totalMs: number;
     readMs: number;
     blocksRead: number;
+    walBytes: number;
     rows: number;
     query: string;
   }[];
@@ -358,6 +362,7 @@ async function allStatements(pgPostgres: SQL): Promise<StatementCost[]> {
     meanMs: r.calls === 0 ? 0 : Math.round((r.totalMs / r.calls) * 100) / 100,
     readMs: r.readMs,
     blocksRead: r.blocksRead,
+    walBytes: r.walBytes,
     rows: r.rows,
     family: familyOf(r.query),
     // Whole: the families can be derived again from the file.
@@ -370,7 +375,105 @@ async function topStatements(pgPostgres: SQL, limit: number): Promise<StatementC
   return (await allStatements(pgPostgres)).slice(0, limit);
 }
 
-type FunctionCounters = Map<string, { calls: number; selfMs: number; totalMs: number }>;
+/** The SQL functions' counters, and what Postgres wrote ({@link WriteCounters}). */
+type FunctionCounters = Map<string, { calls: number; selfMs: number; totalMs: number }> & {
+  writes?: WriteCounters;
+};
+
+/**
+ * perf/stage-cloud-bounds — what Postgres wrote, as counters: the WAL and
+ * the blocks each kind of process wrote (cluster-wide), and per table of
+ * cms_admin the rows inserted, updated (HOT or not) and deleted with its
+ * number of indexes.
+ */
+interface WriteCounters {
+  readonly walBytes: number;
+  readonly walFpi: number;
+  readonly blocksWritten: ReadonlyMap<string, number>;
+  readonly tables: ReadonlyMap<
+    string,
+    { ins: number; upd: number; hot: number; del: number; indexes: number }
+  >;
+}
+
+async function writeCounters(pg: SQL): Promise<WriteCounters> {
+  const [wal] = (await pg`
+    SELECT wal_bytes::float8 AS bytes, wal_fpi::float8 AS fpi FROM pg_stat_wal`) as {
+    bytes: number;
+    fpi: number;
+  }[];
+  const io = (await pg`
+    SELECT backend_type AS kind, sum(coalesce(writes, 0))::float8 AS writes
+      FROM pg_stat_io GROUP BY backend_type`) as { kind: string; writes: number }[];
+  const tables = (await pg`
+    SELECT s.relname AS name, s.n_tup_ins::float8 AS ins, s.n_tup_upd::float8 AS upd,
+           s.n_tup_hot_upd::float8 AS hot, s.n_tup_del::float8 AS del,
+           (SELECT count(*)::int FROM pg_index i WHERE i.indrelid = s.relid) AS indexes
+      FROM pg_stat_user_tables s`) as {
+    name: string;
+    ins: number;
+    upd: number;
+    hot: number;
+    del: number;
+    indexes: number;
+  }[];
+  return {
+    walBytes: wal?.bytes ?? 0,
+    walFpi: wal?.fpi ?? 0,
+    blocksWritten: new Map(io.map((r) => [r.kind, r.writes])),
+    tables: new Map(tables.map((t) => [t.name, t])),
+  };
+}
+
+/** What a Stage made Postgres write: its WAL, its blocks, its rows and index entries. */
+export interface WriteCost {
+  readonly walMb: number;
+  readonly walFullPageImages: number;
+  /** 8 KB blocks written to disk, by kind of process (`pg_stat_io`). */
+  readonly blocksWritten: Readonly<Record<string, number>>;
+  readonly rowsWritten: number;
+  /** The index entries the inserts and the updates that were not HOT wrote. */
+  readonly indexEntries: number;
+  /** The tables with the most rows written. */
+  readonly tables: readonly {
+    readonly table: string;
+    readonly inserted: number;
+    readonly updated: number;
+    readonly deleted: number;
+    readonly indexEntries: number;
+  }[];
+}
+
+function writesBetween(before: WriteCounters, after: WriteCounters): WriteCost {
+  const tables = [...after.tables.entries()]
+    .map(([table, a]) => {
+      const b = before.tables.get(table) ?? { ins: 0, upd: 0, hot: 0, del: 0, indexes: 0 };
+      const inserted = a.ins - b.ins;
+      const updated = a.upd - b.upd;
+      const cold = updated - (a.hot - b.hot);
+      return {
+        table,
+        inserted,
+        updated,
+        deleted: a.del - b.del,
+        indexEntries: (inserted + cold) * a.indexes,
+      };
+    })
+    .filter((t) => t.inserted + t.updated + t.deleted > 0)
+    .sort((x, y) => y.inserted + y.updated + y.deleted - (x.inserted + x.updated + x.deleted));
+  return {
+    walMb: Math.round(((after.walBytes - before.walBytes) / 2 ** 20) * 10) / 10,
+    walFullPageImages: after.walFpi - before.walFpi,
+    blocksWritten: Object.fromEntries(
+      [...after.blocksWritten.entries()]
+        .map(([kind, n]) => [kind, n - (before.blocksWritten.get(kind) ?? 0)] as const)
+        .filter(([, n]) => n > 0),
+    ),
+    rowsWritten: tables.reduce((n, t) => n + t.inserted + t.updated + t.deleted, 0),
+    indexEntries: tables.reduce((n, t) => n + t.indexEntries, 0),
+    tables: tables.slice(0, 8),
+  };
+}
 
 async function functionCounters(pg: SQL): Promise<FunctionCounters> {
   const rows = (await pg`
@@ -382,7 +485,11 @@ async function functionCounters(pg: SQL): Promise<FunctionCounters> {
     self: number;
     total: number;
   }[];
-  return new Map(rows.map((r) => [r.name, { calls: r.calls, selfMs: r.self, totalMs: r.total }]));
+  const counters: FunctionCounters = new Map(
+    rows.map((r) => [r.name, { calls: r.calls, selfMs: r.self, totalMs: r.total }]),
+  );
+  counters.writes = await writeCounters(pg);
+  return counters;
 }
 
 function functionsBetween(before: FunctionCounters, after: FunctionCounters): FunctionCost[] {
@@ -421,8 +528,12 @@ async function databaseTime(
   triggers: ReadonlySet<string>,
 ): Promise<DatabaseTime> {
   const statements = await allStatements(pgPostgres);
-  const functions = functionsBetween(functionsBefore, await functionCounters(pg));
+  const after = await functionCounters(pg);
+  const functions = functionsBetween(functionsBefore, after);
   return {
+    ...(functionsBefore.writes && after.writes
+      ? { writes: writesBetween(functionsBefore.writes, after.writes) }
+      : {}),
     statementMs: statements.reduce((sum, st) => sum + st.totalMs, 0),
     families: familiesOf(statements),
     triggerFunctionsMs: functions
@@ -927,14 +1038,31 @@ export function formatDatabaseTime(
   const pgLine = postgres
     ? ` Postgres CPU ${postgres.cpuSeconds} s, throttled ${postgres.throttledSeconds} s.`
     : "";
+  const w = db.writes;
+  const writesLine = w
+    ? [
+        `${label}: Postgres wrote ${w.walMb} MB of WAL (${w.walFullPageImages} full-page images), blocks to disk ${
+          Object.entries(w.blocksWritten)
+            .map(([kind, n]) => `${kind} ${n}`)
+            .join(", ") || "none"
+        }; ${w.rowsWritten} rows and ${w.indexEntries} index entries written: ${w.tables
+          .map(
+            (t) =>
+              `${t.table} ${t.inserted} in, ${t.updated} up, ${t.deleted} del (${t.indexEntries} index entries)`,
+          )
+          .join("; ")}.`,
+        "",
+      ]
+    : [];
   return [
     `${label}: statements ${seconds(db.statementMs)} s in all.${pgLine} Trigger functions ${seconds(db.triggerFunctionsMs)} s, inside the writes that fired them (not added below).`,
     "",
-    "| family | s | share | calls | rows | statements |",
-    "|---|---|---|---|---|---|",
+    ...writesLine,
+    "| family | s | share | calls | rows | WAL MB | statements |",
+    "|---|---|---|---|---|---|---|",
     ...db.families.map(
       (f) =>
-        `| ${f.family} | ${seconds(f.totalMs)} | ${f.share} % | ${f.calls} | ${f.rows} | ${f.statements} |`,
+        `| ${f.family} | ${seconds(f.totalMs)} | ${f.share} % | ${f.calls} | ${f.rows} | ${f.walMb ?? "–"} | ${f.statements} |`,
     ),
     "",
     `<details><summary>${label}: the ${Math.min(25, db.statements.length)} statements and ${db.functions.length} functions with the most time</summary>`,

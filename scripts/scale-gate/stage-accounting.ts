@@ -575,6 +575,8 @@ export interface StatementCost {
    * Absent in measurements made before it was recorded.
    */
   readonly blocksRead?: number;
+  /** The WAL it wrote, bytes. Absent in measurements made before it was recorded. */
+  readonly walBytes?: number;
   readonly rows: number;
   readonly family: StatementFamily;
   readonly query: string;
@@ -588,6 +590,8 @@ export interface FamilyCost {
   readonly share: number;
   readonly calls: number;
   readonly rows: number;
+  /** The WAL its statements wrote, MB (0 in measurements before it was recorded). */
+  readonly walMb?: number;
   readonly statements: number;
 }
 
@@ -603,6 +607,7 @@ export function familiesOf(statements: readonly StatementCost[]): FamilyCost[] {
       share: total === 0 ? 0 : Math.round((ms / total) * 1000) / 10,
       calls: of.reduce((sum, s) => sum + s.calls, 0),
       rows: of.reduce((sum, s) => sum + s.rows, 0),
+      walMb: Math.round((of.reduce((sum, s) => sum + (s.walBytes ?? 0), 0) / 2 ** 20) * 10) / 10,
       statements: of.length,
     };
   })
