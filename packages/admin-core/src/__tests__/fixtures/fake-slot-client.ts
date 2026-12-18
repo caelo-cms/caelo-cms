@@ -14,7 +14,7 @@
  * against Cloud Storage. Its waits between tries are skipped.
  */
 
-import type { SlotClient } from "../../deploy/staging-slots.js";
+import type { SlotClient, StagingSlotStorage } from "../../deploy/staging-slots.js";
 import { gcsObjects } from "@caelo-cms/static-generator/gcs";
 import { parseMultipart } from "@caelo-cms/static-generator/testing/fake-gcs";
 import type { Bucket } from "@google-cloud/storage";
@@ -110,4 +110,14 @@ export function fakeSlotClient(
     },
     copy: (from, to) => client.copy(from, to),
   };
+}
+
+/**
+ * A staging bucket and the slots' client over it, for
+ * `setStagingBucketForTests`: `bucket` is any in-memory bucket with the
+ * library's file calls (fake-staging-bucket.ts, fake-gcs-bucket.ts).
+ */
+export function fakeSlotStorage(bucket: unknown): StagingSlotStorage {
+  const asBucket = bucket as Bucket;
+  return { bucket: asBucket, slotClient: fakeSlotClient(asBucket) };
 }
