@@ -85,7 +85,7 @@ on:
         type: boolean
         default: false
       baseline:
-        description: "With pipeline: a commit (sha or branch) whose admin builds the cold Stage and the sequence first; then this commit's admin builds them again from a rebuild, on this runner and database. Its shards run this commit's code."
+        description: "With pipeline: a commit (sha or branch) whose admin builds the cold Stage and the sequence first; then this commit's admin builds them again from a rebuild, on this runner and database. Each admin's shards run its own commit's code, so the two may differ in the pipeline's format."
         type: string
         default: ""
 
@@ -286,7 +286,8 @@ jobs:
 
       # The baseline's admin, built in a worktree of its own and kept beside
       # this commit's as apps/admin/build-base: the measurement runs both
-      # from this checkout, with this checkout's shards.
+      # from this checkout; the baseline's shards run from its worktree
+      # (docker-shard.ts, CAELO_BENCH_HOST_SHARD_CODE).
       - name: Build the baseline's admin
         if: env.STAGE_BASELINE != ''
         run: |
@@ -447,8 +448,14 @@ jobs:
               docker exec stage-time-pg psql -U "$POSTGRES_USER" -d cms_admin -c "TRUNCATE check_verdicts"
             fi
           fi
-          # A baseline's admin builds first (the head's after it, below).
-          if [ -n "$STAGE_BASELINE" ]; then export STAGE_TIME_ADMIN_BUILD=build-base; fi
+          # A baseline's admin builds first (the head's after it, below),
+          # with the baseline's shards: a pipeline format change between the
+          # two commits would otherwise have its shards refuse its manifests.
+          if [ -n "$STAGE_BASELINE" ]; then
+            export STAGE_TIME_ADMIN_BUILD=build-base
+            export CAELO_BENCH_HOST_SHARD_CODE="$RUNNER_TEMP/baseline"
+            limits="$limits -e CAELO_BENCH_HOST_SHARD_CODE"
+          fi
           # shellcheck disable=SC2086 # the limits are separate options
           scripts/scale-gate/stage-time-admin.sh stage-time-admin $limits
           unset BUN_OPTIONS STAGE_TIME_ADMIN_BUILD
