@@ -28,12 +28,6 @@
  *                               mounted at CAELO_BENCH_WORKSPACE (default
  *                               /workspace) in the shard's container, where
  *                               the manifest's file URLs point.
- *   CAELO_BENCH_HOST_SHARD_CODE the checkout whose shard code runs, on the
- *                               Docker host (default: the workspace). A
- *                               baseline's pass (stage-time.yml `baseline`)
- *                               runs the baseline's shards: its pipeline
- *                               format may not be this commit's. Mounted
- *                               read-only at /shard-code.
  *   CAELO_BENCH_SHARD_IMAGE     default mirror.gcr.io/oven/bun:1.4.5 (Docker Hub through its mirror)
  *   CAELO_BENCH_SHARD_CPUS      default 1
  *   CAELO_BENCH_SHARD_MEMORY_MB default 2048
@@ -109,8 +103,6 @@ async function main(): Promise<number> {
     return 2;
   }
   const workspace = process.env.CAELO_BENCH_WORKSPACE ?? "/workspace";
-  const hostCode = process.env.CAELO_BENCH_HOST_SHARD_CODE || hostWorkspace;
-  const code = hostCode === hostWorkspace ? workspace : "/shard-code";
   const cpus = Number(process.env.CAELO_BENCH_SHARD_CPUS ?? "1");
   const memoryMb = Number(process.env.CAELO_BENCH_SHARD_MEMORY_MB ?? "2048");
   const name = `stage-time-shard-${crypto.randomUUID().slice(0, 8)}-${shard}`;
@@ -122,7 +114,7 @@ async function main(): Promise<number> {
       Cmd: [
         "bun",
         "run",
-        `${code}/packages/admin-core/src/stage/pipeline/shard-cli.ts`,
+        `${workspace}/packages/admin-core/src/stage/pipeline/shard-cli.ts`,
         "--manifest",
         manifest,
         "--shard",
@@ -133,10 +125,7 @@ async function main(): Promise<number> {
       NetworkDisabled: true,
       Env: [],
       HostConfig: {
-        Binds: [
-          `${hostWorkspace}:${workspace}`,
-          ...(code === workspace ? [] : [`${hostCode}:${code}:ro`]),
-        ],
+        Binds: [`${hostWorkspace}:${workspace}`],
         NanoCpus: Math.round(cpus * 1e9),
         Memory: memoryMb * 1024 * 1024,
         MemorySwap: memoryMb * 1024 * 1024,
