@@ -20,11 +20,7 @@ import {
   type ConsumerHost,
   registerConsumerHost,
 } from "../stage/pipeline/consumer-hosts.js";
-import {
-  type CommittedPage,
-  readCommittedPages,
-  readCommittedRun,
-} from "../stage/pipeline/record.js";
+import { readCommittedRun } from "../stage/pipeline/record.js";
 import { installStageConsumers } from "../stage/pipeline/stage-consumers.js";
 import { pipelineKeys } from "../stage/pipeline/store.js";
 import { ORACLE_SYS, OracleSite } from "./fixtures/incremental-oracle.js";
@@ -41,12 +37,7 @@ const undo: (() => void)[] = [];
 const keptRoot = (): string => join(site.root, "output/staging/pipeline");
 
 /** The committed record's built pages, as a reader outside the Stage gets them. */
-const committedPages = (): Promise<CommittedPage[]> =>
-  site.adapter.withAdminTransaction(
-    ORACLE_SYS,
-    (tx) => readCommittedPages(tx, site.stagingTargetId, null, 1000),
-    { holder: "test.committed_pages" },
-  );
+const committedPages = () => site.committedPipelinePages();
 
 /** What the host kept of a chunk: the consumer's attachment, parsed. */
 async function keptOf(
@@ -134,13 +125,9 @@ describe("#1872 — a consumer and its host part", () => {
     // The attachment came through untouched, and the hash the consumer saw
     // of each page's file is the one the record keeps.
     const recorded = new Map(
-      (
-        (await site.sql(
-          (tx) => tx`
-            SELECT page_id::text AS page_id, output_hash FROM stage_pipeline_pages
-            WHERE target_id = ${site.stagingTargetId}::uuid AND gen_to IS NULL AND built`,
-        )) as { page_id: string; output_hash: string }[]
-      ).map((r) => [r.page_id, r.output_hash]),
+      [...(await site.pipelineRecordRows())]
+        .filter(([, r]) => r.built)
+        .map(([id, r]) => [id, r.outputHash]),
     );
     for (const chunk of chunks) {
       expect(chunk.attachment).not.toBeNull();

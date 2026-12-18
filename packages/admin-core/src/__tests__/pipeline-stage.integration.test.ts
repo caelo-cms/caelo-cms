@@ -31,6 +31,12 @@ import { resolveGeneratorCli, runGenerator } from "../deploy/generator-subproces
 import { readStagedChanges } from "../search-feed/live-versions.js";
 import { runPipelineBuild } from "../stage/pipeline/coordinator.js";
 import { childProcessLauncher } from "../stage/pipeline/launcher.js";
+import {
+  parseRecordSegment,
+  type RecordRow,
+  readRecordRows,
+  recordSegmentText,
+} from "../stage/pipeline/record-segments.js";
 import { DirectoryStore, pipelineKeys, segmentOf } from "../stage/pipeline/store.js";
 import {
   comparable,
@@ -192,27 +198,52 @@ async function contentObjects(): Promise<string[]> {
   return out.sort();
 }
 
-/** The content objects the committed record's page rows name, sorted. */
-async function contentPointers(): Promise<string[]> {
-  const rows = (await site.sql(
-    (tx) => tx`
-      SELECT DISTINCT p.content_run::text || '/' || p.content_chunk AS at
-      FROM stage_pipeline_pages p
-      JOIN stage_pipeline_state s ON s.target_id = p.target_id
-      WHERE p.target_id = ${site.stagingTargetId}::uuid AND p.content_run IS NOT NULL
-        AND p.gen_from <= s.gen AND (p.gen_to IS NULL OR p.gen_to > s.gen)`,
-  )) as { at: string }[];
-  return rows.map((r) => r.at).sort();
+/** Per segment, the run whose object holds the committed record's page rows. */
+async function recordSegments(): Promise<Record<string, string>> {
+  const [state] = (await site.sql(
+    (tx) =>
+      tx`SELECT facts FROM stage_pipeline_state WHERE target_id = ${site.stagingTargetId}::uuid`,
+  )) as { facts: { segments?: { record?: Record<string, string> } } }[];
+  return state?.facts.segments?.record ?? {};
 }
 
-/** How often a run read a chunk's content from Postgres (the content read's placements statement). */
+/** The committed record's page rows, from the segments its state names. */
+async function recordRows(): Promise<Map<string, RecordRow>> {
+  return readRecordRows(new DirectoryStore(keptRoot()), await recordSegments());
+}
+
+/** The record segment objects in the store, as `<run>/<segment>.jsonl`. */
+async function recordObjects(): Promise<string[]> {
+  const out: string[] = [];
+  for (const run of await readdir(join(keptRoot(), "record")).catch(() => [])) {
+    for (const file of await readdir(join(keptRoot(), "record", run))) out.push(`${run}/${file}`);
+  }
+  return out.sort();
+}
+
+/** The record segment objects the committed record names. */
+async function recordPointers(): Promise<string[]> {
+  return Object.entries(await recordSegments())
+    .map(([segment, run]) => `${run}/${segment}.jsonl`)
+    .sort();
+}
+
+/** The content objects the committed record's page rows name, sorted. */
+async function contentPointers(): Promise<string[]> {
+  const at = new Set<string>();
+  for (const row of (await recordRows()).values()) {
+    if (row.contentRun !== null) at.add(`${row.contentRun}/${row.contentChunk}`);
+  }
+  return [...at].sort();
+}
+
+/** How many pages a run rendered from content it read from Postgres itself. */
 async function contentReads(runId: string): Promise<number> {
-  const [row] = (await site.sql(
-    (tx) => tx`
-      SELECT count(*)::int AS n FROM stage_pipeline_pages p
-      WHERE p.run_id = ${runId}::uuid AND p.content_run = ${runId}::uuid`,
-  )) as { n: number }[];
-  return row?.n ?? -1;
+  let n = 0;
+  for (const row of (await recordRows()).values()) {
+    if (row.runId === runId && row.contentRun === runId) n += 1;
+  }
+  return n;
 }
 
 const rendered = (plan: OracleStagePlan): number => {
@@ -226,47 +257,66 @@ const rendered = (plan: OracleStagePlan): number => {
  * Which run and chunk rendered a page is left out: a rebuild renders all.
  */
 async function recordOf(): Promise<unknown> {
-  return site.sql(async (tx) => {
-    const pages = await tx`
-      SELECT p.page_id::text AS page_id, p.face_digest, p.link_digest, p.built, p.clock,
-             p.page_sets, p.output_hash, p.files_digest, p.paths_digest, p.keys_digest,
-             ARRAY(
-               SELECT k.key FROM stage_pipeline_keys k
-               WHERE k.target_id = p.target_id AND k.page_id = p.page_id
-                 AND k.gen_from <= s.gen AND (k.gen_to IS NULL OR k.gen_to > s.gen)
-               UNION
-               SELECT unnest(g.keys) FROM stage_pipeline_key_groups g
-               WHERE g.target_id = p.target_id AND g.hash = p.key_group
-               ORDER BY 1
-             ) AS keys,
-             ARRAY(
-               SELECT f.consumer || ' ' || f.code || ' ' || coalesce(f.target_ref, '')
-               FROM stage_pipeline_findings f
-               WHERE f.target_id = p.target_id AND f.page_id = p.page_id
-                 AND f.gen_from <= s.gen AND (f.gen_to IS NULL OR f.gen_to > s.gen)
-               ORDER BY f.n
-             ) AS findings
-      FROM stage_pipeline_pages p
-      JOIN stage_pipeline_state s ON s.target_id = p.target_id
-      WHERE p.target_id = ${site.stagingTargetId}::uuid
-        AND p.gen_from <= s.gen AND (p.gen_to IS NULL OR p.gen_to > s.gen)
-      ORDER BY p.page_id`;
-    return JSON.parse(JSON.stringify(pages));
-  });
+  const rows = await recordRows();
+  const out: unknown[] = [];
+  for (const pageId of [...rows.keys()].sort()) {
+    const p = rows.get(pageId) as RecordRow;
+    const [keys] = (await site.sql(
+      (tx) => tx`
+        SELECT ARRAY(
+                 SELECT k.key FROM stage_pipeline_keys k JOIN stage_pipeline_state s
+                   ON s.target_id = k.target_id
+                 WHERE k.target_id = ${site.stagingTargetId}::uuid AND k.page_id = ${pageId}::uuid
+                   AND k.gen_from <= s.gen AND (k.gen_to IS NULL OR k.gen_to > s.gen)
+                 UNION
+                 SELECT unnest(g.keys) FROM stage_pipeline_key_groups g
+                 WHERE g.target_id = ${site.stagingTargetId}::uuid AND g.hash = ${p.keyGroup}
+                 ORDER BY 1
+               ) AS keys,
+               ARRAY(
+                 SELECT f.consumer || ' ' || f.code || ' ' || coalesce(f.target_ref, '')
+                 FROM stage_pipeline_findings f JOIN stage_pipeline_state s
+                   ON s.target_id = f.target_id
+                 WHERE f.target_id = ${site.stagingTargetId}::uuid AND f.page_id = ${pageId}::uuid
+                   AND f.gen_from <= s.gen AND (f.gen_to IS NULL OR f.gen_to > s.gen)
+                 ORDER BY f.n
+               ) AS findings`,
+    )) as { keys: string[]; findings: string[] }[];
+    out.push({
+      page_id: pageId,
+      face_digest: p.faceDigest,
+      link_digest: p.linkDigest,
+      built: p.built,
+      clock: p.clock,
+      page_sets: p.pageSets,
+      output_hash: p.outputHash,
+      files_digest: p.filesDigest,
+      paths_digest: p.pathsDigest,
+      keys_digest: p.keysDigest,
+      keys: keys?.keys ?? [],
+      findings: keys?.findings ?? [],
+    });
+  }
+  return out;
 }
 
-/** Rows of the record no reader sees any more (closed at or below the committed generation). */
+/**
+ * Rows of the record no reader sees any more (closed at or below the
+ * committed generation), and record segment objects the record does not
+ * name.
+ */
 async function supersededRows(): Promise<number> {
+  const named = new Set(await recordPointers());
+  const strays = (await recordObjects()).filter((o) => !named.has(o)).length;
   const [row] = (await site.sql(
     (tx) => tx`
-      SELECT (SELECT count(*) FROM stage_pipeline_pages p WHERE p.target_id = s.target_id AND p.gen_to <= s.gen)
-           + (SELECT count(*) FROM stage_pipeline_keys k WHERE k.target_id = s.target_id AND k.gen_to <= s.gen)
+      SELECT (SELECT count(*) FROM stage_pipeline_keys k WHERE k.target_id = s.target_id AND k.gen_to <= s.gen)
            + (SELECT count(*) FROM stage_pipeline_findings f WHERE f.target_id = s.target_id AND f.gen_to <= s.gen)
            + (SELECT count(*) FROM stage_pipeline_run_chunks c WHERE c.target_id = s.target_id)
              AS n
       FROM stage_pipeline_state s WHERE s.target_id = ${site.stagingTargetId}::uuid`,
   )) as { n: string }[];
-  return Number(row?.n ?? -1);
+  return Number(row?.n ?? -1) + strays;
 }
 
 describe("#1872 — Stages on the pipeline equal a build of every page", () => {
@@ -374,6 +424,13 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     expect(wrote).toContain("summary.json");
     expect(wrote.length).toBeLessThanOrEqual(n + 1);
     expect(await entryObjects()).toEqual(await entryPointers());
+    // Its record rows: the segments of the pages it rendered (the sampled
+    // ones included), nothing else.
+    const sampled = staged.plan.kind === "incremental" ? staged.plan.sampled : 0;
+    expect((await readdir(join(keptRoot(), "record", staged.runId))).length).toBeLessThanOrEqual(
+      n + sampled,
+    );
+    expect(await recordObjects()).toEqual(await recordPointers());
   }, 240_000);
 
   it("the shared menu reaches every page", async () => {
@@ -429,6 +486,7 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     // The entries and faces objects the record names by segment, none other.
     expect(await entryObjects()).toEqual(await entryPointers());
     expect(await faceObjects()).toEqual(await facePointers());
+    expect(await recordObjects()).toEqual(await recordPointers());
     // What the Stage left to delete in the store is deleted.
     const [state] = (await site.sql(
       (tx) =>
@@ -461,12 +519,8 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
   it("a kept content object that does not hold what Postgres holds stops the Stage: a bug is filed and every page is read", async () => {
     // Plant a difference in the kept content of one page: as if the planner
     // had missed a change to the page's own rows.
-    const [pointer] = (await site.sql(
-      (tx) => tx`
-        SELECT content_run::text AS run, content_chunk AS chunk FROM stage_pipeline_pages
-        WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${site.ids.about}::uuid
-          AND gen_to IS NULL`,
-    )) as { run: string; chunk: number }[];
+    const about = (await recordRows()).get(site.ids.about as string);
+    const pointer = { run: about?.contentRun, chunk: about?.contentChunk };
     const file = join(
       keptRoot(),
       pipelineKeys.content(pointer?.run as string, pointer?.chunk as number),
@@ -660,6 +714,18 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
 
   it("a build that fails leaves the record as it was", async () => {
     const before = await recordOf();
+    const segmentsBefore = await recordSegments();
+    const segmentBytes = async (): Promise<Record<string, string>> => {
+      const out: Record<string, string> = {};
+      for (const [segment, run] of Object.entries(segmentsBefore)) {
+        out[segment] = await readFile(
+          join(keptRoot(), pipelineKeys.recordSegment(run, segment)),
+          "utf8",
+        );
+      }
+      return out;
+    };
+    const bytesBefore = await segmentBytes();
     await site.body(site.ids.team as string, "The team, edited before a build that fails", null);
     const [staging] = (await site.sql(
       (tx) => tx`SELECT name, out_dir, base_url, robots_default, page_url_style
@@ -717,8 +783,11 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
         },
       ),
     ).rejects.toThrow("the disk is full");
-    // Nothing a reader sees moved.
+    // Nothing a reader sees moved: the state names the same segments,
+    // which hold the same bytes, whatever the failed run wrote beside them.
     expect(await recordOf()).toEqual(before);
+    expect(await recordSegments()).toEqual(segmentsBefore);
+    expect(await segmentBytes()).toEqual(bytesBefore);
     // The next Stage renders the changed page, as if the failed build had not run.
     const staged = await mutateAndCompare(async () => {});
     expect(rendered(staged.plan)).toBe(1);
@@ -814,11 +883,13 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
   it("a planted mismatch: the sample check files a bug and the same Stage builds every page", async () => {
     // The record claims a kept page built to other bytes: the planner's
     // word for it is wrong, as when it misses a read.
-    await site.sql(
-      (tx) => tx`UPDATE stage_pipeline_pages SET files_digest = 'planted'
-                 WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${site.ids.team}::uuid
-                   AND gen_to IS NULL`,
-    );
+    const team = site.ids.team as string;
+    const segment = segmentOf(team);
+    const run = (await recordSegments())[segment] as string;
+    const file = join(keptRoot(), pipelineKeys.recordSegment(run, segment));
+    const rows = parseRecordSegment(await readFile(file, "utf8"), segment, run);
+    rows.set(team, { ...(rows.get(team) as RecordRow), filesDigest: "planted" });
+    await writeFile(file, recordSegmentText(rows));
     const bugs = async (): Promise<number> =>
       (
         (await site.sql(

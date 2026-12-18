@@ -73,17 +73,24 @@ function codeParts(): Readonly<Record<string, string>> {
 
 /**
  * Pages of `targetId`'s record that read one of `keys`, counted up to
- * `cap`, together with `pageIds` (pages a key names directly).
+ * `cap`, together with `pageIds` (pages a key names directly). A page
+ * that reads a key of a group is counted by the group's size as the
+ * committed Stage recorded it (`groupPages`; the record's page rows are
+ * in the store, record-segments.ts): an estimate, as a page that reads a
+ * key of its own as well is counted twice.
  */
 async function readersUpTo(
   tx: TransactionRunner,
   targetId: string,
   keys: readonly string[],
   pageIds: ReadonlySet<string>,
+  groupPages: Readonly<Record<string, number>>,
   cap: number,
 ): Promise<number> {
   const found = new Set(pageIds);
-  for (let at = 0; at < keys.length && found.size < cap; at += KEYS_PER_STATEMENT) {
+  const groups = new Set<string>();
+  let inGroups = 0;
+  for (let at = 0; at < keys.length && found.size + inGroups < cap; at += KEYS_PER_STATEMENT) {
     const slice = keys.slice(at, at + KEYS_PER_STATEMENT);
     // The record's own lookup by key (stage/pipeline/record.ts readersOf):
     // the key alone behind a fence, then the target and the generation.
@@ -93,22 +100,20 @@ async function readersUpTo(
         WHERE k.key = ANY(${textArray(slice)}) OFFSET 0
       ) o
       WHERE o.target_id = ${targetId}::uuid AND o.gen_to IS NULL
-      UNION
-      SELECT p.page_id::text AS page_id
-      FROM (
-        SELECT DISTINCT g.hash FROM stage_pipeline_group_keys g
-        WHERE g.target_id = ${targetId}::uuid AND g.key = ANY(${textArray(slice)}) OFFSET 0
-      ) h
-      CROSS JOIN LATERAL (
-        SELECT q.page_id FROM stage_pipeline_pages q
-        WHERE q.target_id = ${targetId}::uuid AND q.key_group = h.hash AND q.gen_to IS NULL
-        OFFSET 0
-      ) p
       LIMIT ${cap}
     `)) as unknown as { page_id: string }[];
     for (const r of rows) found.add(r.page_id);
+    const named = (await tx.execute(sql`
+      SELECT DISTINCT g.hash FROM stage_pipeline_group_keys g
+      WHERE g.target_id = ${targetId}::uuid AND g.key = ANY(${textArray(slice)})
+    `)) as unknown as { hash: string }[];
+    for (const { hash } of named) {
+      if (groups.has(hash)) continue;
+      groups.add(hash);
+      inGroups += groupPages[hash] ?? 0;
+    }
   }
-  return Math.min(found.size, cap);
+  return Math.min(found.size + inGroups, cap);
 }
 
 export const stageRouteOp = defineOperation({
@@ -209,23 +214,36 @@ export const stageRouteOp = defineOperation({
     if (input.onPipeline) {
       const state = (
         (await tx.execute(sql`
-          SELECT gen::text AS gen, run_id::text AS run_id, site_key_parts
+          SELECT gen::text AS gen, run_id::text AS run_id, site_key_parts,
+                 coalesce(facts->'groupPages', '{}'::jsonb) AS group_pages,
+                 (facts->'segments'->'record') IS NOT NULL AS has_rows
             FROM stage_pipeline_state WHERE target_id = ${targetId}::uuid
         `)) as unknown as {
           gen: string;
           run_id: string | null;
           site_key_parts: Record<string, string>;
+          group_pages: Record<string, number>;
+          has_rows: boolean | null;
         }[]
       )[0];
       const now = codeParts();
       if (!state || state.gen === "0" || state.run_id === null) {
         facts.recordUnusable = "no Stage has a record to plan from yet";
+      } else if (state.has_rows !== true) {
+        facts.recordUnusable = "the record keeps its page rows in an earlier form";
       } else if (state.run_id !== last?.id) {
         facts.recordUnusable = "the record describes another build than the one staging serves";
       } else if (Object.entries(now).some(([k, v]) => state.site_key_parts[k] !== v)) {
         facts.recordUnusable = "Caelo was updated since the last Stage";
       } else if (facts.unfollowed === null) {
-        facts.readers = await readersUpTo(tx, targetId, [...keys], pageIds, RENDER_JOB_FROM_PAGES);
+        facts.readers = await readersUpTo(
+          tx,
+          targetId,
+          [...keys],
+          pageIds,
+          state.group_pages,
+          RENDER_JOB_FROM_PAGES,
+        );
       }
     }
     return ok(decideStageRoute(facts));

@@ -37,7 +37,6 @@
  */
 
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import type { readCommittedPages } from "./record.js";
 
 /** One chunk of a run as a consumer's host part takes it. */
 export interface ConsumerChunk {
@@ -51,7 +50,7 @@ export interface ConsumerChunk {
     readonly pageId: string;
     /** The page's public path. */
     readonly path: string;
-    /** The record's hash of the page's own file (`stage_pipeline_pages.output_hash`). */
+    /** The record's hash of the page's own file (its row's `outputHash`, record-segments.ts). */
     readonly outputHash: string | null;
     /** The consumer's `perPage` value for the page; undefined: none. */
     readonly value: unknown;
@@ -73,9 +72,10 @@ export interface ConsumerHost {
    * The coordinator keeps the bytes at `pipelineKeys.consumerKept(run,
    * chunk, name)` in the store that outlives the run. The object lives
    * exactly as long as a page row of the record names its run and chunk
-   * (`stage_pipeline_pages.run_id`, `chunk`: the chunk a page was last
-   * rendered in), so a reader finds a page's part of it through the page's
-   * row ({@link readCommittedPages}) and never by listing the store.
+   * (`runId`, `chunk`: the chunk a page was last rendered in,
+   * record-segments.ts), so a reader finds a page's part of it through the
+   * page's row (the quality audit: `quality_audits.claim` names the
+   * record's segments) and never by listing the store.
    */
   keep?(chunk: ConsumerChunk): Uint8Array | null | Promise<Uint8Array | null>;
   ingest?(tx: TransactionRunner, chunk: ConsumerChunk): Promise<void>;

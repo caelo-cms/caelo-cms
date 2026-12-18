@@ -1,23 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Epic #1872 (the Stage pipeline) — the pipeline's record in Postgres:
- * what an incremental Stage must look up, and nothing else
+ * Epic #1872 (the Stage pipeline) — the pipeline's record: what an
+ * incremental Stage must look up, and nothing else
  * (`docs/dev/stage-pipeline.md`, "The record"; migration 1240).
  *
  * Per page one narrow row (its digests, the pack that holds its index, the
- * group of shared read keys it names) and its read keys outside that group;
- * findings only for the pages that have one. Everything else about a page
- * lives in its pack index.
+ * group of shared read keys it names), kept in the store by segment
+ * (record-segments.ts); in Postgres its read keys outside that group, the
+ * groups, and findings only for the pages that have one. Everything else
+ * about a page lives in its pack index.
  *
- * **Generations.** A row is valid from `gen_from` until `gen_to` (NULL:
- * still valid). The record is the rows valid at the target's committed
- * generation. A Stage writes generation `gen + 1`: a page it renders gets a
- * new row and its old one is closed; a page it keeps is not touched.
- * {@link commitRecord} is one update of the state row. A run that fails
- * leaves rows no reader sees, and {@link openGeneration} removes them (by
- * the run's chunk log) before the next run writes. What a commit supersedes
- * is collected afterwards ({@link collectSuperseded}), by the same log.
+ * **Generations.** A Postgres row is valid from `gen_from` until `gen_to`
+ * (NULL: still valid). The record is the rows valid at the target's
+ * committed generation, and the segment objects its state row names. A
+ * Stage writes generation `gen + 1`: a page whose keys it rewrites gets new
+ * key rows and its old ones are closed; a segment with a row it changed is
+ * written under the Stage's run. {@link commitRecord} is one update of the
+ * state row. A run that fails leaves rows and objects no reader sees, and
+ * {@link openGeneration} removes the rows (by the run's chunk log) before
+ * the next run writes. What a commit supersedes is collected afterwards
+ * ({@link collectSuperseded}), by the same log.
  *
  * Every function here runs inside one transaction its caller opens; no
  * statement covers more than a chunk of pages.
@@ -34,12 +37,10 @@ import {
   type RecordReader,
 } from "@caelo-cms/static-generator";
 import { sql } from "drizzle-orm";
+import { pagesByGroup, type RecordRow, type RecordRows } from "./record-segments.js";
 
 /** Rows one statement writes or reads at most. */
 const ROWS_PER_STATEMENT = 5000;
-
-/** Pages one statement of a whole-record read covers. */
-const PAGES_PER_READ = 5000;
 
 /** What the committed Stage took over the whole site. */
 export interface RecordFacts {
@@ -54,7 +55,8 @@ export interface RecordFacts {
    * kept every page's faces in one object.
    */
   readonly segments?: {
-    readonly faces: Readonly<Record<string, string>>;
+    /** Absent after `stage_pipeline.rebuild`, which keeps only `record`. */
+    readonly faces?: Readonly<Record<string, string>>;
     /**
      * Per segment, the run whose object holds its built pages' entries;
      * absent in a record of version 2, which kept them in one object.
@@ -62,7 +64,18 @@ export interface RecordFacts {
     readonly entries?: Readonly<Record<string, string>>;
     /** The run whose object holds the summary of every segment. */
     readonly summary?: string;
+    /**
+     * Per segment, the run whose object holds the record's rows of its
+     * pages (record-segments.ts); absent in a record of an earlier version,
+     * whose rows were in Postgres.
+     */
+    readonly record?: Readonly<Record<string, string>>;
   };
+  /**
+   * How many built pages name each key group: what a key of the group
+   * reaches, for an estimate that reads no rows (`deploy.stage_route`).
+   */
+  readonly groupPages?: Readonly<Record<string, number>>;
 }
 
 /** The record's state for one target. */
@@ -225,6 +238,7 @@ export async function loadState(tx: TransactionRunner, targetId: string): Promis
       keyFacts: row?.facts.keyFacts ?? {},
       siteFiles: row?.facts.siteFiles ?? {},
       ...(row?.facts.segments ? { segments: row.facts.segments } : {}),
+      ...(row?.facts.groupPages ? { groupPages: row.facts.groupPages } : {}),
     },
     contentCode: row?.content_code ?? null,
     purge: row?.purge ?? [],
@@ -244,7 +258,8 @@ async function logChunks(
   ).map((r) => ({ chunk: r.chunk, pageIds: r.page_ids }));
 }
 
-const ROW_TABLES = ["stage_pipeline_pages", "stage_pipeline_keys", "stage_pipeline_findings"];
+/** The record's rows in Postgres that are kept by generation. */
+const ROW_TABLES = ["stage_pipeline_keys", "stage_pipeline_findings"];
 
 /**
  * Remove what run `runId` wrote beyond generation `gen` (it did not
@@ -281,8 +296,7 @@ export async function discardRun(
 
 /**
  * Collect the rows the committed run `runId` superseded (closed at or
- * below generation `gen`), by its chunk log, and the groups no page names
- * any more among `groups`.
+ * below generation `gen`), by its chunk log.
  *
  * @returns whether the log holds more chunks (call again in a new transaction).
  */
@@ -305,22 +319,30 @@ export async function collectSuperseded(
       DELETE FROM stage_pipeline_run_chunks WHERE run_id = ${runId}::uuid AND chunk = ${chunk}
     `);
   }
-  if (chunks.length === 50) return true;
-  // The groups no page row names any more (each lookup by the group index).
-  await tx.execute(sql`
-    WITH gone AS (
-      DELETE FROM stage_pipeline_key_groups g
-      WHERE g.target_id = ${targetId}::uuid
-        AND NOT EXISTS (
-          SELECT 1 FROM stage_pipeline_pages p
-          WHERE p.target_id = g.target_id AND p.key_group = g.hash
-        )
-      RETURNING g.hash
-    )
-    DELETE FROM stage_pipeline_group_keys k USING gone
-    WHERE k.target_id = ${targetId}::uuid AND k.hash = gone.hash
-  `);
-  return false;
+  return chunks.length === 50;
+}
+
+/**
+ * Remove the key groups `hashes` of the target, which no row of the
+ * committed record names (the Stage that committed it says which): each
+ * group's keys with it. A group a later Stage stores again is written anew.
+ */
+export async function collectGroups(
+  tx: TransactionRunner,
+  targetId: string,
+  hashes: readonly string[],
+): Promise<void> {
+  for (let at = 0; at < hashes.length; at += ROWS_PER_STATEMENT) {
+    const slice = textArray(hashes.slice(at, at + ROWS_PER_STATEMENT));
+    await tx.execute(sql`
+      DELETE FROM stage_pipeline_group_keys
+      WHERE target_id = ${targetId}::uuid AND hash = ANY(${slice})
+    `);
+    await tx.execute(sql`
+      DELETE FROM stage_pipeline_key_groups
+      WHERE target_id = ${targetId}::uuid AND hash = ANY(${slice})
+    `);
+  }
 }
 
 /**
@@ -365,16 +387,6 @@ export async function openGeneration(
   };
 }
 
-/** One built page of the committed record, as a reader outside the Stage sees it. */
-export interface CommittedPage {
-  readonly pageId: string;
-  /** The run and chunk it was last rendered in: where what a consumer kept of it lies. */
-  readonly runId: string;
-  readonly chunk: number;
-  /** The hash of its own file as staged. */
-  readonly outputHash: string | null;
-}
-
 /**
  * The record's committed state for a reader outside the Stage (the quality
  * audit): the run whose Stage is the record, or null when there is none.
@@ -388,92 +400,24 @@ export async function readCommittedRun(
 }
 
 /**
- * The built pages of the committed record, by page id: at most `limit`
- * after `after` (null: from the start). A Stage that is building writes
- * the next generation beside these rows; a reader here never sees it.
+ * The record's segments as its committed Stage left them, for a reader
+ * outside the Stage (the quality audit), or null when there is no
+ * committed record or it keeps no rows by segment (record-segments.ts
+ * reads them; a Stage that is building writes other objects beside them,
+ * which nothing names yet).
  */
-export async function readCommittedPages(
+export async function readCommittedSegments(
   tx: TransactionRunner,
   targetId: string,
-  after: string | null,
-  limit: number,
-): Promise<CommittedPage[]> {
-  const rows = (await tx.execute(sql`
-    SELECT p.page_id::text AS page_id, p.run_id::text AS run_id, p.chunk, p.output_hash
-    FROM stage_pipeline_state s
-    JOIN stage_pipeline_pages p ON p.target_id = s.target_id
-    WHERE s.target_id = ${targetId}::uuid
-      AND p.page_id > ${after ?? "00000000-0000-0000-0000-000000000000"}::uuid
-      AND p.built AND p.chunk IS NOT NULL
-      AND p.gen_from <= s.gen AND (p.gen_to IS NULL OR p.gen_to > s.gen)
-    ORDER BY p.page_id
-    LIMIT ${limit}
-  `)) as unknown as {
-    page_id: string;
-    run_id: string;
-    chunk: number;
-    output_hash: string | null;
-  }[];
-  return rows.map((r) => ({
-    pageId: r.page_id,
-    runId: r.run_id,
-    chunk: r.chunk,
-    outputHash: r.output_hash,
-  }));
-}
-
-/** Every page row of the record as a plan reads it, a page of pages per statement. */
-export async function loadRecordedPages(
-  tx: TransactionRunner,
-  targetId: string,
-): Promise<Map<string, RecordedRow>> {
-  const out = new Map<string, RecordedRow>();
-  let after = "00000000-0000-0000-0000-000000000000";
-  for (;;) {
-    const rows = (await tx.execute(sql`
-      SELECT p.page_id::text AS page_id, p.face_digest, p.link_digest, p.built, p.files_digest,
-             p.paths_digest, p.keys_digest, p.key_group, p.output_hash, p.run_id::text AS run_id,
-             p.chunk, p.content_run::text AS content_run, p.content_chunk
-      FROM stage_pipeline_pages p
-      WHERE p.target_id = ${targetId}::uuid AND p.page_id > ${after}::uuid AND p.gen_to IS NULL
-      ORDER BY p.page_id
-      LIMIT ${PAGES_PER_READ}
-    `)) as unknown as {
-      page_id: string;
-      face_digest: string;
-      link_digest: string;
-      built: boolean;
-      files_digest: string | null;
-      paths_digest: string | null;
-      keys_digest: string | null;
-      key_group: string | null;
-      output_hash: string | null;
-      run_id: string;
-      chunk: number | null;
-      content_run: string | null;
-      content_chunk: number | null;
-    }[];
-    for (const r of rows) {
-      out.set(r.page_id, {
-        faceDigest: r.face_digest,
-        linkDigest: r.link_digest,
-        built: r.built,
-        filesDigest: r.files_digest,
-        pathsDigest: r.paths_digest,
-        keysDigest: r.keys_digest,
-        keyGroup: r.key_group,
-        outputHash: r.output_hash,
-        runId: r.run_id,
-        chunk: r.chunk,
-        contentRun: r.content_run,
-        contentChunk: r.content_chunk,
-      });
-    }
-    const last = rows[rows.length - 1];
-    if (rows.length < PAGES_PER_READ || last === undefined) break;
-    after = last.page_id;
-  }
-  return out;
+): Promise<{
+  readonly runId: string;
+  readonly gen: number;
+  readonly segments: Readonly<Record<string, string>>;
+} | null> {
+  const state = await loadState(tx, targetId);
+  const segments = state.facts.segments?.record;
+  if (state.runId === null || state.gen === 0 || segments === undefined) return null;
+  return { runId: state.runId, gen: state.gen, segments };
 }
 
 /** The target's key groups (a handful: the sets of keys many pages share). */
@@ -501,19 +445,24 @@ export async function pagesWithFindings(
 
 /**
  * The planner's reads of the record (plan.ts `RecordReader`), at plan time:
- * no run is writing, so the record is the rows that are not closed.
+ * no run is writing, so the record is the rows that are not closed and the
+ * segments the state names.
  *
  * @param built the built pages of the record: a page's own `page:` key and
  *   the keys of the instances it holds by structure are not stored
  *   ({@link storedKeys}); their readers are found without a row.
  * @param setFaces the set faces the committed Stage kept (its faces object).
+ * @param rows the record's page rows (record-segments.ts): which pages name
+ *   a group, showed the clock or read page sets is answered from them.
  */
 export function recordReader(
   tx: TransactionRunner,
   targetId: string,
   built: ReadonlySet<string>,
   setFaces: RecordReader["setFaces"],
+  rows: RecordRows,
 ): RecordReader {
+  let groups: Map<string, string[]> | null = null;
   return {
     setFaces,
     async readersOf(keys: readonly ReadKey[]) {
@@ -527,47 +476,42 @@ export function recordReader(
       }
       // The pages that hold a changed instance by structure store no key for it.
       for (const id of await structuralReaders(tx, instances)) if (built.has(id)) out.add(id);
+      groups ??= pagesByGroup(rows);
       for (let at = 0; at < keys.length; at += ROWS_PER_STATEMENT) {
         const slice = keys.slice(at, at + ROWS_PER_STATEMENT);
         // The own rows are asked by key alone, behind a fence, and the
         // target and the generation are checked on the few rows that come
-        // back; the pages naming a group are looked up per group (1197 says
-        // why each lookup is written this way).
-        const rows = (await tx.execute(sql`
+        // back (1197 says why the lookup is written this way); the groups
+        // that hold a key are few, and their pages are the rows'.
+        const own = (await tx.execute(sql`
           SELECT o.page_id::text AS page_id FROM (
             SELECT k.target_id, k.page_id, k.gen_to FROM stage_pipeline_keys k
             WHERE k.key = ANY(${textArray(slice)}) OFFSET 0
           ) o
           WHERE o.target_id = ${targetId}::uuid AND o.gen_to IS NULL
-          UNION
-          SELECT p.page_id::text AS page_id
-          FROM (
-            SELECT DISTINCT g.hash FROM stage_pipeline_group_keys g
-            WHERE g.target_id = ${targetId}::uuid AND g.key = ANY(${textArray(slice)}) OFFSET 0
-          ) h
-          CROSS JOIN LATERAL (
-            SELECT q.page_id FROM stage_pipeline_pages q
-            WHERE q.target_id = ${targetId}::uuid AND q.key_group = h.hash AND q.gen_to IS NULL
-            OFFSET 0
-          ) p
         `)) as unknown as { page_id: string }[];
-        for (const r of rows) if (built.has(r.page_id)) out.add(r.page_id);
+        for (const r of own) if (built.has(r.page_id)) out.add(r.page_id);
+        const named = (await tx.execute(sql`
+          SELECT DISTINCT g.hash FROM stage_pipeline_group_keys g
+          WHERE g.target_id = ${targetId}::uuid AND g.key = ANY(${textArray(slice)})
+        `)) as unknown as { hash: string }[];
+        for (const { hash } of named) {
+          for (const id of groups.get(hash) ?? []) if (built.has(id)) out.add(id);
+        }
       }
       return out;
     },
     async clockPages() {
-      const rows = (await tx.execute(sql`
-        SELECT p.page_id::text AS page_id FROM stage_pipeline_pages p
-        WHERE p.target_id = ${targetId}::uuid AND p.clock AND p.gen_to IS NULL
-      `)) as unknown as { page_id: string }[];
-      return new Set(rows.filter((r) => built.has(r.page_id)).map((r) => r.page_id));
+      const out = new Set<string>();
+      for (const [id, row] of rows) if (row.clock && built.has(id)) out.add(id);
+      return out;
     },
     async pageSetReaders() {
-      const rows = (await tx.execute(sql`
-        SELECT p.page_id::text AS page_id, p.page_sets FROM stage_pipeline_pages p
-        WHERE p.target_id = ${targetId}::uuid AND p.page_sets IS NOT NULL AND p.gen_to IS NULL
-      `)) as unknown as { page_id: string; page_sets: PageSetPredicate[] }[];
-      return new Map(rows.filter((r) => built.has(r.page_id)).map((r) => [r.page_id, r.page_sets]));
+      const out = new Map<string, readonly PageSetPredicate[]>();
+      for (const [id, row] of rows) {
+        if (row.pageSets !== null && built.has(id)) out.set(id, row.pageSets);
+      }
+      return out;
     },
   };
 }
@@ -579,7 +523,7 @@ export interface RecordSession {
   /** The generation this run writes. */
   readonly gen: number;
   /** The record's rows at plan time. */
-  readonly recorded: ReadonlyMap<string, RecordedRow>;
+  readonly recorded: RecordRows;
   /** The target's groups, with the ones this run stored. */
   readonly groups: Map<string, KeyGroup>;
   /** The pages with a finding that stood at plan time. */
@@ -589,36 +533,31 @@ export interface RecordSession {
 }
 
 /**
- * How a page's files changed against the record, for the Publish live
- * review: `same` pages are counted on the run, not stored.
+ * Whether a page was rendered to the files the record held: such pages are
+ * counted on the run (`deploy_runs.build_plan.same`).
  */
-function changeOf(
-  before: RecordedRow | undefined,
-  page: IngestPage,
-): "added" | "changed" | "moved" | "same" | "removed" | null {
-  const wasBuilt = before?.built === true;
-  if (!page.built) return wasBuilt ? "removed" : null;
-  if (!wasBuilt) return "added";
-  if (before.filesDigest === page.filesDigest) return "same";
-  return before.pathsDigest === page.pathsDigest ? "changed" : "moved";
+function sameFiles(before: RecordRow | undefined, page: IngestPage): boolean {
+  return page.built && before?.built === true && before.filesDigest === page.filesDigest;
 }
 
 /**
- * The statement group of one chunk: the chunk's page rows, the read keys
- * that changed, its findings, its page changes, and its line of the run's
- * log, in the caller's transaction.
+ * The statement group of one chunk: the read keys that changed, its
+ * findings, and its line of the run's log, in the caller's transaction.
+ * The chunk's page rows are answered, not written: the caller keeps them
+ * for the record's segments once its transaction has committed.
  *
  * @param chunk the chunk's number; below zero for rows written outside a
  *   rendered chunk (pages that are not built).
- * @returns how many of its pages are the same files as recorded.
+ * @returns how many of its pages are the same files as recorded, and the
+ *   pages' rows of the generation the run writes.
  */
 export async function ingestChunk(
   tx: TransactionRunner,
   session: RecordSession,
   chunk: number,
   pages: readonly IngestPage[],
-): Promise<{ readonly same: number }> {
-  if (pages.length === 0) return { same: 0 };
+): Promise<{ readonly same: number; readonly rows: readonly (readonly [string, RecordRow])[] }> {
+  if (pages.length === 0) return { same: 0, rows: [] };
   const { targetId, runId, gen, recorded } = session;
   const ids = pages.map((p) => p.pageId);
   await tx.execute(sql`
@@ -662,39 +601,29 @@ export async function ingestChunk(
         ? (recorded.get(p.pageId)?.keyGroup ?? null)
         : null;
 
-  // The page rows: the old ones closed, the new ones in.
-  if (ids.some((id) => recorded.has(id))) {
-    await tx.execute(sql`
-      UPDATE stage_pipeline_pages SET gen_to = ${gen}
-      WHERE target_id = ${targetId}::uuid AND page_id = ANY(${uuidArray(ids)}) AND gen_to IS NULL
-    `);
-  }
-  await tx.execute(sql`
-    INSERT INTO stage_pipeline_pages
-      (target_id, page_id, gen_from, face_digest, link_digest, built, clock, page_sets,
-       output_hash, files_digest, paths_digest, keys_digest, key_group, run_id, chunk,
-       content_run, content_chunk)
-    SELECT ${targetId}::uuid, x.page_id, ${gen}, x.face_digest, x.link_digest, x.built, x.clock,
-           x.page_sets::jsonb, x.output_hash, x.files_digest, x.paths_digest, x.keys_digest,
-           x.key_group, ${runId}::uuid, CASE WHEN x.built THEN ${chunk}::integer END,
-           x.content_run::uuid, x.content_chunk::integer
-    FROM unnest(
-      ${uuidArray(ids)},
-      ${textArray(pages.map((p) => p.faceDigest))},
-      ${textArray(pages.map((p) => p.linkDigest))},
-      ${sql`${`{${pages.map((p) => (p.built ? "t" : "f")).join(",")}}`}::boolean[]`},
-      ${sql`${`{${pages.map((p) => (p.clock ? "t" : "f")).join(",")}}`}::boolean[]`},
-      ${nullableTextArray(pages.map((p) => (p.pageSets === null ? null : JSON.stringify(p.pageSets))))},
-      ${nullableTextArray(pages.map((p) => p.outputHash))},
-      ${nullableTextArray(pages.map((p) => p.filesDigest))},
-      ${nullableTextArray(pages.map((p) => p.pathsDigest))},
-      ${nullableTextArray(pages.map((p) => p.keysDigest))},
-      ${nullableTextArray(pages.map(groupOf))},
-      ${nullableTextArray(pages.map((p) => p.content?.runId ?? null))},
-      ${nullableTextArray(pages.map((p) => (p.content === null ? null : String(p.content.chunk))))}
-    ) AS x(page_id, face_digest, link_digest, built, clock, page_sets, output_hash, files_digest,
-           paths_digest, keys_digest, key_group, content_run, content_chunk)
-  `);
+  // The page rows of the generation the run writes.
+  const rows = pages.map(
+    (p) =>
+      [
+        p.pageId,
+        {
+          faceDigest: p.faceDigest,
+          linkDigest: p.linkDigest,
+          built: p.built,
+          clock: p.clock,
+          pageSets: p.pageSets,
+          outputHash: p.outputHash,
+          filesDigest: p.filesDigest,
+          pathsDigest: p.pathsDigest,
+          keysDigest: p.keysDigest,
+          keyGroup: groupOf(p),
+          runId,
+          chunk: p.built ? chunk : null,
+          contentRun: p.content?.runId ?? null,
+          contentChunk: p.content?.chunk ?? null,
+        },
+      ] as const,
+  );
 
   if (plan !== null) {
     for (const g of plan.newGroups) {
@@ -774,32 +703,15 @@ export async function ingestChunk(
     `);
   }
 
-  // The page changes of the run (the Publish live review); `same` is counted.
-  const changes = pages.flatMap((p) => {
-    const change = changeOf(recorded.get(p.pageId), p);
-    return change === null ? [] : [{ pageId: p.pageId, change, hash: p.filesDigest }];
-  });
-  const stored = changes.filter((c) => c.change !== "same");
-  if (stored.length > 0) {
-    await tx.execute(sql`
-      INSERT INTO stage_run_pages (run_id, page_id, change, output_hash)
-      SELECT ${runId}::uuid, x.page_id, x.change,
-             CASE WHEN x.change = 'removed' THEN NULL ELSE x.hash END
-      FROM unnest(
-        ${uuidArray(stored.map((c) => c.pageId))},
-        ${textArray(stored.map((c) => c.change))},
-        ${nullableTextArray(stored.map((c) => c.hash))}
-      ) AS x(page_id, change, hash)
-      ON CONFLICT (run_id, page_id) DO UPDATE SET
-        change = EXCLUDED.change, output_hash = EXCLUDED.output_hash
-    `);
-  }
-  return { same: changes.length - stored.length };
+  let same = 0;
+  for (const p of pages) if (sameFiles(recorded.get(p.pageId), p)) same += 1;
+  return { same, rows };
 }
 
 /**
- * Close the rows of pages that left the site (deleted since the record):
- * no new row follows them.
+ * Close the key and finding rows of pages that left the site (deleted
+ * since the record): no new row follows them, and the caller leaves their
+ * page rows out of the record's segments.
  */
 export async function closeGonePages(
   tx: TransactionRunner,
@@ -808,7 +720,7 @@ export async function closeGonePages(
   pageIds: readonly string[],
 ): Promise<void> {
   if (pageIds.length === 0) return;
-  const { targetId, runId, gen, recorded } = session;
+  const { targetId, runId, gen } = session;
   await tx.execute(sql`
     INSERT INTO stage_pipeline_run_chunks (run_id, chunk, target_id, page_ids)
     VALUES (${runId}::uuid, ${chunk}, ${targetId}::uuid, ${uuidArray(pageIds)})
@@ -818,14 +730,6 @@ export async function closeGonePages(
       UPDATE ${sql.raw(table)} SET gen_to = ${gen}
       WHERE target_id = ${targetId}::uuid AND page_id = ANY(${uuidArray(pageIds)})
         AND gen_to IS NULL
-    `);
-  }
-  const removed = pageIds.filter((id) => recorded.get(id)?.built === true);
-  if (removed.length > 0) {
-    await tx.execute(sql`
-      INSERT INTO stage_run_pages (run_id, page_id, change, output_hash)
-      SELECT ${runId}::uuid, id, 'removed', NULL FROM unnest(${uuidArray(removed)}) AS id
-      ON CONFLICT (run_id, page_id) DO UPDATE SET change = 'removed', output_hash = NULL
     `);
   }
 }
@@ -918,27 +822,13 @@ export async function pagesWithOwnChanges(
 }
 
 /**
- * Take the content pointers off every row of the committed record that
- * run `runId` did not write: the kept objects they name were written by
- * another code of the content read ({@link RecordState.contentCode}).
- */
-export async function forgetKeptContent(
-  tx: TransactionRunner,
-  targetId: string,
-  runId: string,
-): Promise<void> {
-  await tx.execute(sql`
-    UPDATE stage_pipeline_pages
-    SET content_run = NULL, content_chunk = NULL
-    WHERE target_id = ${targetId}::uuid AND content_run IS NOT NULL
-      AND run_id <> ${runId}::uuid
-  `);
-}
-
-/**
  * Empty the record of `targetId`: the next Stage builds every page (the
  * rebuild op). The kept objects the record named by segment go on its
  * purge list, as a commit's superseded ones do: no row names them now.
+ * Its page rows stay named (`facts.segments.record`): the next Stage reads
+ * them to collect the objects they name (the packs and content objects of
+ * earlier runs) and writes every segment anew, which puts these on the
+ * purge list in its commit.
  */
 export async function dropRecord(tx: TransactionRunner, targetId: string): Promise<void> {
   await tx.execute(sql`
@@ -953,19 +843,15 @@ export async function dropRecord(tx: TransactionRunner, targetId: string): Promi
             UNION ALL
             SELECT 'entries/' || (facts->'segments'->>'summary') || '/summary.json'
             WHERE facts->'segments'->>'summary' IS NOT NULL
+
           ) AS named
           ORDER BY 1
         ),
-        site_key = NULL, site_key_parts = '{}'::jsonb, facts = '{}'::jsonb,
+        site_key = NULL, site_key_parts = '{}'::jsonb,
+        facts = CASE WHEN facts->'segments'->'record' IS NULL THEN '{}'::jsonb
+                     ELSE jsonb_build_object('segments',
+                            jsonb_build_object('record', facts->'segments'->'record')) END,
         updated_at = clock_timestamp()
     WHERE target_id = ${targetId}::uuid
   `);
-}
-
-/** A text array with NULLs, bound as one parameter. */
-function nullableTextArray(values: readonly (string | null)[]): ReturnType<typeof sql> {
-  const quoted = values.map((v) =>
-    v === null ? "NULL" : `"${v.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`,
-  );
-  return sql`${`{${quoted.join(",")}}`}::text[]`;
 }

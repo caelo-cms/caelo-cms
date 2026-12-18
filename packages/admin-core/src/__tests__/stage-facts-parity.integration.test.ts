@@ -35,7 +35,6 @@ import { resetPluginHost } from "@caelo-cms/plugin-host";
 import { CORE_FACTS_SHARED } from "../quality/checks/core-facts.js";
 import { joinFacts } from "../quality/checks/page-facts-parts.js";
 import { decodeChunkFacts, STAGE_FACTS_CONSUMER } from "../quality/stage-facts/chunk-facts.js";
-import { readCommittedPages } from "../stage/pipeline/record.js";
 import { pipelineKeys } from "../stage/pipeline/store.js";
 import {
   auditOfStage,
@@ -50,7 +49,7 @@ import {
   reAuditOf,
   setFreeBody,
 } from "./fixtures/audit-facts-site.js";
-import { ORACLE_SYS, OracleSite, type OracleStage } from "./fixtures/incremental-oracle.js";
+import { OracleSite, type OracleStage } from "./fixtures/incremental-oracle.js";
 
 const PFX = "tsf";
 const GOLDEN = join(import.meta.dir, "audit-facts-parity.golden.json");
@@ -92,16 +91,11 @@ afterAll(async () => {
 
 /** How many pages a Stage rendered, and how many the site builds. */
 async function renderedOf(staged: OracleStage): Promise<{ rendered: number; built: number }> {
-  const [row] = (await site.sql(
-    (tx) => tx`
-      SELECT (SELECT count(*)::int FROM stage_pipeline_pages p
-               WHERE p.target_id = ${site.stagingTargetId}::uuid AND p.built
-                 AND p.gen_to IS NULL AND p.run_id = ${staged.runId}::uuid) AS rendered,
-             (SELECT count(*)::int FROM stage_pipeline_pages p
-               WHERE p.target_id = ${site.stagingTargetId}::uuid AND p.built
-                 AND p.gen_to IS NULL) AS built`,
-  )) as { rendered: number; built: number }[];
-  return { rendered: row?.rendered ?? -1, built: row?.built ?? -1 };
+  const rows = [...(await site.pipelineRecordRows()).values()].filter((r) => r.built);
+  return {
+    rendered: rows.filter((r) => r.runId === staged.runId).length,
+    built: rows.length,
+  };
 }
 
 /**
@@ -136,11 +130,7 @@ const has = (findings: readonly string[], rule: string, page: string) =>
 async function keptFacts(): Promise<
   Map<string, { address: unknown; hash: string; recorded: string | null; facts: unknown }>
 > {
-  const pages = await site.adapter.withAdminTransaction(
-    ORACLE_SYS,
-    (tx) => readCommittedPages(tx, site.stagingTargetId, null, 10_000),
-    { holder: "test.committed_pages" },
-  );
+  const pages = await site.committedPipelinePages();
   const objects = new Map<string, ReturnType<typeof decodeChunkFacts>>();
   const out = new Map<
     string,
@@ -313,11 +303,7 @@ describe("#1872 — kept facts that cannot be used fail the audit; no page is re
   it("a kept object that is gone", async () => {
     const staged = await site.stage();
     await auditOfStage(site, staged);
-    const pages = await site.adapter.withAdminTransaction(
-      ORACLE_SYS,
-      (tx) => readCommittedPages(tx, site.stagingTargetId, null, 10_000),
-      { holder: "test.committed_pages" },
-    );
+    const pages = await site.committedPipelinePages();
     const first = pages[0];
     if (first === undefined) throw new Error("the record holds no page");
     const inThatChunk = pages.filter((p) => p.runId === first.runId && p.chunk === first.chunk);

@@ -4,18 +4,15 @@
 -- "The record").
 --
 -- A Stage built by the pipeline keeps in Postgres only what an incremental
--- Stage must look up; everything else about a page (its files, its entries
--- for the site files, its read keys in full) lives in its pack index, in
--- the pipeline's store. Per staging target:
+-- Stage must look up by key; everything else about a page (its record row,
+-- its files, its entries for the site files, its read keys in full) lives
+-- in the pipeline's store. Per staging target:
 --
 --   stage_pipeline_state      — the committed generation, the run that
 --                               built it, the site key and facts it was
---                               built under, and the run that is writing
---                               the next generation, if one is.
---   stage_pipeline_pages      — one narrow row per page and generation
---                               span: its face and link digests, whether it
---                               is built, the pack that holds its index,
---                               the group of shared read keys it names.
+--                               built under (with the store objects of its
+--                               page rows by segment), and the run that is
+--                               writing the next generation, if one is.
 --   stage_pipeline_key_groups,
 --   stage_pipeline_group_keys — a set of read keys many pages share, stored
 --                               once (the shape of 1197), and its keys as
@@ -32,9 +29,14 @@
 -- Generations. A row is valid from `gen_from` until `gen_to` (NULL: still
 -- valid); the record a reader sees is the rows valid at the target's
 -- committed generation (`stage_pipeline_state.gen`). A Stage writes
--- generation gen + 1: a page it renders gets a new row and its old row is
--- closed, a page it keeps is not touched. Commit is one update of the state
--- row. A run that fails leaves rows no reader sees.
+-- generation gen + 1: a page whose keys it rewrites gets new rows and its
+-- old ones are closed, a page it keeps is not touched. Commit is one update
+-- of the state row. A run that fails leaves rows no reader sees.
+--
+-- Edited after v0.12.38-rc.1 (perf/stage-record-segments): the page rows
+-- (`stage_pipeline_pages`, and its `content_run` / `content_chunk` of 1241)
+-- moved to the store by segment before any stable release created the
+-- table. A database that ran rc.1 keeps an empty table nothing reads.
 --
 -- No foreign key from the row tables to deploy_targets: one would check
 -- every row written (as for 1192's key rows). A deleted target takes its
@@ -72,51 +74,6 @@ CREATE TABLE IF NOT EXISTS stage_pipeline_state (
   updated_at      timestamptz NOT NULL DEFAULT now(),
   CHECK ((gen = 0) = (run_id IS NULL))
 );
-
-CREATE TABLE IF NOT EXISTS stage_pipeline_pages (
-  target_id    uuid NOT NULL,
-  page_id      uuid NOT NULL,
-  gen_from     bigint NOT NULL CHECK (gen_from >= 1),
-  gen_to       bigint NULL CHECK (gen_to IS NULL OR gen_to > gen_from),
-  face_digest  text COLLATE "C" NOT NULL,
-  link_digest  text COLLATE "C" NOT NULL,
-  -- Whether the Stage ships the page. A page that is not built (a draft)
-  -- keeps its digests only: other pages link to it.
-  built        boolean NOT NULL,
-  -- It showed the run's start time: built again at every Stage.
-  clock        boolean NOT NULL DEFAULT false,
-  -- The page sets its render scanned (few pages have any).
-  page_sets    jsonb NULL CHECK (page_sets IS NULL OR jsonb_typeof(page_sets) = 'array'),
-  -- The hash of its own file (page 1), the digest of all its files (paths
-  -- and bytes) and the digest of their paths alone: a page whose paths
-  -- moved is "moved" in the Publish live review, one whose bytes did is
-  -- "changed".
-  output_hash  text COLLATE "C" NULL,
-  files_digest text COLLATE "C" NULL,
-  paths_digest text COLLATE "C" NULL,
-  -- The digest of its read keys: a page that reads the same keys again
-  -- writes no key row.
-  keys_digest  text COLLATE "C" NULL,
-  -- The group of shared read keys it names (stage_pipeline_key_groups).
-  key_group    text COLLATE "C" NULL,
-  -- The run that rendered it and the chunk of that run's pack that holds
-  -- its index (packs/<run>/<chunk>.json); NULL chunk: not built.
-  run_id       uuid NOT NULL,
-  chunk        integer NULL CHECK (chunk IS NULL OR chunk >= 0),
-  PRIMARY KEY (target_id, page_id, gen_from),
-  CHECK (built OR (chunk IS NULL AND output_hash IS NULL AND key_group IS NULL))
-);
-
--- The pages that name a group: the readers of a key the group holds.
-CREATE INDEX IF NOT EXISTS stage_pipeline_pages_key_group_idx
-  ON stage_pipeline_pages (target_id, key_group) WHERE key_group IS NOT NULL;
-
--- The few pages a plan asks for by what they showed: the pages that showed
--- the run's start time, and the pages whose render scanned a page set.
-CREATE INDEX IF NOT EXISTS stage_pipeline_pages_clock_idx
-  ON stage_pipeline_pages (target_id, page_id) WHERE clock;
-CREATE INDEX IF NOT EXISTS stage_pipeline_pages_sets_idx
-  ON stage_pipeline_pages (target_id, page_id) WHERE page_sets IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS stage_pipeline_key_groups (
   target_id  uuid NOT NULL,
@@ -190,7 +147,7 @@ DO $$
 DECLARE t text;
 BEGIN
   FOREACH t IN ARRAY ARRAY[
-    'stage_pipeline_state', 'stage_pipeline_pages', 'stage_pipeline_key_groups',
+    'stage_pipeline_state', 'stage_pipeline_key_groups',
     'stage_pipeline_group_keys', 'stage_pipeline_keys', 'stage_pipeline_findings',
     'stage_pipeline_run_chunks'
   ] LOOP
@@ -213,7 +170,6 @@ CREATE OR REPLACE FUNCTION caelo_stage_pipeline_on_target_delete() RETURNS trigg
 LANGUAGE plpgsql
 AS $fn$
 BEGIN
-  DELETE FROM stage_pipeline_pages p USING old_rows o WHERE p.target_id = o.id;
   DELETE FROM stage_pipeline_keys k USING old_rows o WHERE k.target_id = o.id;
   DELETE FROM stage_pipeline_group_keys k USING old_rows o WHERE k.target_id = o.id;
   DELETE FROM stage_pipeline_key_groups g USING old_rows o WHERE g.target_id = o.id;

@@ -86,6 +86,12 @@ export interface ClaimedAuditRun {
    * reads no page.
    */
   readonly factsPacks?: readonly FactsPack[];
+  /**
+   * Epic #1872 — what the claim names of the pipeline's record (the run
+   * holding each segment of its page rows); the admin turns it into
+   * `factsPacks` before the job sees the run (audit-job-kind.ts).
+   */
+  readonly recordSegments?: Readonly<Record<string, string>>;
 }
 
 /** A page of a claimed audit run. */

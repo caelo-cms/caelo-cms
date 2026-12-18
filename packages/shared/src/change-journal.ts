@@ -349,8 +349,6 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "derived state of the Stage's reference check (#2001): each page's reference read keys outside its shared set as rows, derived from stage_reference_pages in the same transaction; rebuilt from it by stage_build.rebuild_read_keys",
   stage_pipeline_state:
     "derived record of a Stage built by the pipeline (#1872): the committed generation and what it was built under; rebuilt by a build of every page (stage_pipeline.rebuild)",
-  stage_pipeline_pages:
-    "derived record of a Stage built by the pipeline (#1872): each page's digests and the pack that holds its index, per generation; rebuilt by a build of every page",
   stage_pipeline_key_groups:
     "derived record of a Stage built by the pipeline (#1872): the sets of read keys many built pages share, stored once; rebuilt by a build of every page",
   stage_pipeline_group_keys:

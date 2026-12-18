@@ -95,7 +95,6 @@ CREATE OR REPLACE FUNCTION caelo_stage_pipeline_on_target_delete() RETURNS trigg
 LANGUAGE plpgsql
 AS $fn$
 BEGIN
-  DELETE FROM stage_pipeline_pages p USING old_rows o WHERE p.target_id = o.id;
   DELETE FROM stage_pipeline_keys k USING old_rows o WHERE k.target_id = o.id;
   DELETE FROM stage_pipeline_group_keys k USING old_rows o WHERE k.target_id = o.id;
   DELETE FROM stage_pipeline_key_groups g USING old_rows o WHERE g.target_id = o.id;
