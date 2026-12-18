@@ -11,12 +11,17 @@
  *   of them (each would keep its chunk's pack index and attachments);
  * - a chunk input whose write fails ends the Stage at once with that
  *   failure, also when the stream waits for the intake to make room: the
- *   chunk's shard would otherwise wait out its input wait (ten minutes).
+ *   chunk's shard would otherwise wait out its input wait (ten minutes);
+ * - chunks take their intake bytes in the order the intake takes them in,
+ *   whichever result comes back first: a later chunk holding the bytes an
+ *   earlier one waits for, while the intake waits for the earlier one,
+ *   would stop the Stage for good.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { join } from "node:path";
 import { resetPluginHost } from "@caelo-cms/plugin-host";
+import { setIntakeBytesForTests } from "../stage/pipeline/coordinator.js";
 import { inProcessLauncher } from "../stage/pipeline/launcher.js";
 import { setInstallPipelineBackendForTests } from "../stage/pipeline/stage-build.js";
 import { DirectoryStore, type PipelineStore } from "../stage/pipeline/store.js";
@@ -30,6 +35,7 @@ const envBefore: Record<string, string | undefined> = {};
 /** What the test does to the store's calls; null: nothing. */
 let hooks: {
   readonly onPut?: (key: string) => Promise<void> | void;
+  readonly onStat?: (key: string) => Promise<void> | void;
   readonly onRange?: (key: string) => void;
   readonly beforeDelete?: (keys: readonly string[]) => Promise<void>;
 } | null = null;
@@ -42,7 +48,10 @@ function hookedStore(inner: PipelineStore): PipelineStore {
       await inner.put(key, body);
     },
     get: (key) => inner.get(key),
-    stat: (key) => inner.stat(key),
+    stat: async (key) => {
+      await hooks?.onStat?.(key);
+      return inner.stat(key);
+    },
     getRange: async (key, start, length) => {
       hooks?.onRange?.(key);
       return inner.getRange(key, start, length);
@@ -139,5 +148,35 @@ describe("perf/stage-cloud-bounds — the pipeline's overlapping intake", () => 
     expect(failed).toContain("the bucket refused chunk 0's head");
     // Far inside the shard's input wait (ten minutes).
     expect(Date.now() - at).toBeLessThan(120_000);
+  }, 240_000);
+  it("takes the chunks' bytes in the order it takes them in, whichever result comes back first", async () => {
+    await site.body(site.ids.about as string, "About, before a tight budget", null);
+    // A budget no two chunks fit in: each chunk is taken in alone. Every
+    // other result read is slow, so of two chunks picked up together the
+    // later one's result is back first.
+    setIntakeBytesForTests(1);
+    let results = 0;
+    hooks = {
+      onStat: async (key) => {
+        if (!key.endsWith(".result.json")) return;
+        results += 1;
+        if (results % 2 === 1) await new Promise((r) => setTimeout(r, 300));
+      },
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const outcome = await Promise.race([
+        site.stage({ rebuildAll: { reason: "every page, many chunks" } }).then(() => "staged"),
+        new Promise<string>((done) => {
+          timer = setTimeout(() => done("the intake stopped waiting for bytes"), 120_000);
+        }),
+      ]);
+      expect(outcome).toBe("staged");
+    } finally {
+      clearTimeout(timer);
+      hooks = null;
+      setIntakeBytesForTests(null);
+    }
+    expect(results).toBeGreaterThan(6);
   }, 240_000);
 });

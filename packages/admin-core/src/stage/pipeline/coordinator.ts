@@ -327,6 +327,14 @@ export const INTAKE_READ_AHEAD = 2;
  */
 export const INTAKE_BYTES = 48 * 1024 * 1024;
 
+/** The intake's bytes in this process: {@link INTAKE_BYTES} unless a test sets them. */
+let intakeBytes = INTAKE_BYTES;
+
+/** Test seam — the intake's byte budget (null: {@link INTAKE_BYTES}). */
+export function setIntakeBytesForTests(bytes: number | null): void {
+  intakeBytes = bytes ?? INTAKE_BYTES;
+}
+
 /**
  * The bytes of content objects the stream writes while it reads the next
  * chunk's content (about 6 MB a chunk at 30 KB a page).
@@ -1579,7 +1587,15 @@ export async function runPipelineBuild(
       let pickedUp = 0;
       let sampleTaken = 0;
       const window = readAheadOf(shards);
-      const intakeBudget = new ByteBudget(INTAKE_BYTES);
+      const intakeBudget = new ByteBudget(intakeBytes);
+      /**
+       * Settled once the chunk picked up last has taken its bytes (or
+       * failed before). The intake takes chunks in in the order it picked
+       * them up, so they take their bytes in that order too: a chunk whose
+       * result came back first must not hold bytes the chunk before it waits
+       * for, while the intake waits for that chunk.
+       */
+      let lastReserved: Promise<void> = Promise.resolve();
       const streamBudget = new ByteBudget(STREAM_BYTES);
 
       /**
@@ -1652,7 +1668,20 @@ export async function runPipelineBuild(
        * attachments at once. Only reads and checks that need no more than
        * the result: what the bytes say is {@link takeIn}'s.
        */
-      const readChunk = async (index: number): Promise<ChunkObjects> => {
+      const readChunk = (index: number): Promise<ChunkObjects> => {
+        const turn = lastReserved;
+        let reserved = (): void => undefined;
+        lastReserved = new Promise<void>((go) => {
+          reserved = go;
+        });
+        // Settled when its bytes are taken, or when it failed before.
+        return readChunkIn(index, turn, reserved).finally(reserved);
+      };
+      const readChunkIn = async (
+        index: number,
+        turn: Promise<void>,
+        reserved: () => void,
+      ): Promise<ChunkObjects> => {
         const at = Date.now();
         const resultBytes = await readShardObject(
           shardOutput,
@@ -1699,7 +1728,9 @@ export async function runPipelineBuild(
           result.pack.bytes +
           result.packIndex.bytes +
           (result.attachments ?? []).reduce((sum, att) => sum + att.bytes, 0);
+        await turn;
         await intakeBudget.take(heldBytes);
+        reserved();
         // Each is a stat and a range read on a bucket: asked side by side,
         // the chunk costs two round trips instead of eight.
         const [indexBytes, pack, attached] = await Promise.all([

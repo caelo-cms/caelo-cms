@@ -73,7 +73,9 @@ index and attachments counted from the moment they are asked for until its
 statement group has ended; the stream holds at most `STREAM_BYTES` (24 MiB)
 of content objects being written. Each is a gate in the order of asking,
 and one chunk always gets in alone, whatever its size (`ByteBudget` in
-`coordinator.ts`). Beside the windows the coordinator keeps a record per
+`coordinator.ts`). The intake's chunks ask in the order it takes them in,
+whichever result comes back first: a later chunk holding the bytes an
+earlier one waits for would stop the Stage for good. Beside the windows the coordinator keeps a record per
 page until the site files are written: the page's entries line (about
 1.9 KB) and what the site assembly folds of it (about 1.6 KB), 6.8–7.9 KB
 per page in all, against the generator's 4 KB (#2053 brings it down).
