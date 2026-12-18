@@ -27,16 +27,24 @@
  */
 
 import { crc32, inflateRawSync } from "node:zlib";
-
-/**
- * The header the coordinator frames every member with: ID1 ID2, CM 8
- * (DEFLATE), no flags, MTIME 0, XFL 0, OS 3 (Unix). The bytes a Linux
- * shard writes (`Bun.gzipSync`), so its members are kept as they are and
- * Hosting's files keep the hashes the coordinator's own gzip gave them.
- */
-export const MEMBER_HEADER = Uint8Array.of(0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03);
+import { gzipHostingBytes } from "@caelo-cms/static-generator";
 
 const HEADER_BYTES = 10;
+
+/**
+ * The header the coordinator frames every member with: the one its own
+ * Hosting gzip writes (`gzipHostingBytes`: ID1 ID2, CM 8, no flags, MTIME
+ * 0, XFL 0, and the OS byte of the system it runs on). A shard on the same
+ * system writes the same, so its members are kept as they are; and a file
+ * the publisher later gzips again from its plain bytes (a kept file Hosting
+ * no longer has) comes out framed as the member Hosting was given.
+ */
+export const MEMBER_HEADER = Uint8Array.from(
+  gzipHostingBytes(new Uint8Array(0)).subarray(0, HEADER_BYTES),
+);
+if (MEMBER_HEADER[3] !== 0) {
+  throw new Error("the Hosting gzip writes header fields: a member could not be framed as it");
+}
 const TRAILER_BYTES = 8;
 
 /** A member that is no plain gzip of the bytes the pack index names. */

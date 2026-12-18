@@ -376,11 +376,14 @@ and a trailer whose CRC-32 and size are those of what it inflates to. It
 inflates under the size the index names (a gzip bomb stops past it; the
 sizes of a chunk's files are held to `SHARD_OBJECT_LIMITS.packPlain` before
 any is inflated), and only then checks, hashes and writes the inflated
-bytes. Hosting is handed the member's DEFLATE stream in a header of the
-coordinator's own (MTIME 0, XFL 0, OS 3: a member written on Linux, as the
-shards' are, keeps its bytes), and the publisher computes the SHA-256 it is
-keyed by over exactly the bytes it uploads; a shard names no hash of a
-member. Nothing keeps a member once the output has it: beyond the pack, which
+bytes. Hosting is handed the member's DEFLATE stream in the header the
+coordinator's own Hosting gzip writes (MTIME 0, XFL 0, the OS byte of its
+system), and the publisher computes the SHA-256 it is keyed by over exactly
+the bytes it uploads; a shard names no hash of a member. A shard compresses
+with the coordinator's own call (same release, same zlib-ng, level 6), so
+its member is byte for byte the gzip the coordinator would have made: a
+kept file Hosting no longer has, which the publisher gzips again from the
+staging slot's plain bytes, hashes as Hosting's copy did. Nothing keeps a member once the output has it: beyond the pack, which
 the intake's byte budget holds, the coordinator holds one file's inflated
 bytes and gzip at a time (and what the publisher's upload window holds), so
 a page the CSP scan reads (section 8) is inflated a second time for the
@@ -522,6 +525,7 @@ the admin's own (`ShardLauncher.addsVerdicts`).
 | writes or reads the record's page rows (`record/<run>/<segment>.jsonl`), or any other object outside its run's `out/` | **may not**: a store hands a shard URLs only for `runs/<run>/out/` (write) and `runs/<run>/in/` and `content/` (read) (`keyClass`, the `record/` prefix is `kept`), and a render task's account may create objects under `runs/<run>/out/` alone (the render job's IAM condition, `render-job-setup.ts`). What a row says of a page the coordinator took from the pack it checked |
 | adds a clean check verdict (`verdicts.added` in its summary) | **may not**: a verdict is a hash of the input it was found for, so the coordinator cannot check it, and every later build, production builds too, would skip the check for that input. What an untrusted shard reports clean is dropped; a shard still uses the verdicts it works out itself within its run. Which stored keys it used is taken (a lie there only re-checks a value or keeps a true verdict) |
 | makes a consumer's host part keep something | only what that host part's `keep` accepts; the facts' reader caps what a chunk's facts may inflate to |
+| compresses a file otherwise than the coordinator would (another level or encoder, a stream that still inflates to the checked bytes) | **may**, and nothing is served but the checked bytes; it only makes a later Stage that has to give Hosting that file again from the staging slot (Hosting no longer has it) fail with its next step, "Build everything again", because the gzip made again does not hash as the one Hosting was given. Checking every member against the coordinator's own gzip would cost the compression the shards took over |
 
 **The accepted residual.** A shard that is not to be trusted can write
 whatever it likes into its own chunk's pages, and can under-report their read

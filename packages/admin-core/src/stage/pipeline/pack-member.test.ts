@@ -38,9 +38,11 @@ describe("a pack's gzip member, taken as untrusted input", () => {
     const gz = gzipHostingBytes(page);
     const taken = takeMember(gz, page.length, "the page");
     expect(Buffer.from(taken.plain).equals(page)).toBe(true);
-    // Bun's gzip on Linux writes the coordinator's header: nothing re-framed.
-    if (process.platform === "linux")
-      expect(Buffer.from(taken.gzip).equals(Buffer.from(gz))).toBe(true);
+    // The shard's gzip and the coordinator's frame are one compressor's:
+    // the member is kept byte for byte, on every system. A kept file the
+    // publisher gzips again from its plain bytes hashes as Hosting's copy
+    // (static-publisher-firebase.ts #keptBytes).
+    expect(Buffer.from(taken.gzip).equals(Buffer.from(gz))).toBe(true);
     expect(Buffer.from(taken.gzip.subarray(0, 10)).equals(Buffer.from(MEMBER_HEADER))).toBe(true);
     expect(Bun.gunzipSync(taken.gzip as Uint8Array<ArrayBuffer>).length).toBe(page.length);
   });
