@@ -24,7 +24,7 @@ Per staging target (migration 1130):
 | `stage_reference_keys` | migration 1192 (#1964): one row per key and page; written by v0.12.33 only, dropped by a later contract migration |
 | `stage_run_plugin_reads` | migration 1150 (#1883): per run, what its plugins' per-page calls read so far, for the Stage that continues it |
 | `stage_changed_keys` | the read keys the journal reports changed since the record's build, numbered; a Stage plans from them and clears what it read |
-| `stage_run_pages` | per run, each page's change (added, changed, moved, same, removed) for the Publish live review |
+| `stage_run_pages` | per run, each page's change (added, changed, moved, same, removed): what a continued build folds into the last run's (`foldLineagePageChanges`) and which pages a run built (`loadRunBuilds`). No view shows it: the Publish live review reads the snapshots and the render fingerprints (`deploy-publish-preview.ts`). A Stage of the pipeline writes none (docs/dev/stage-pipeline.md §12) |
 
 `entries` (`apps/static-generator/src/build-record/entries.ts`) is what a page
 gives the site-wide files: its sitemap entries, news and video entries, its

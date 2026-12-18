@@ -31,6 +31,7 @@ describe("the pipeline's keys", () => {
       faces: pipelineKeys.faces(RUN),
       facesSegment: pipelineKeys.facesSegment(RUN, "a7"),
       content: pipelineKeys.content(RUN, 12),
+      recordSegment: pipelineKeys.recordSegment(RUN, "a7"),
     };
     const classes = Object.fromEntries(
       Object.entries(made).flatMap(([name, key]) => (key === null ? [] : [[name, keyClass(key)]])),
@@ -53,6 +54,8 @@ describe("the pipeline's keys", () => {
       facesSegment: "kept",
       // Kept, and read by shards: a content object.
       content: "kept-in",
+      // The record's rows: the coordinator's alone (no shard gets a URL for it).
+      recordSegment: "kept",
     });
     // What ends with a run sits under its prefix; what outlives it does not.
     for (const [name, key] of Object.entries(made)) {

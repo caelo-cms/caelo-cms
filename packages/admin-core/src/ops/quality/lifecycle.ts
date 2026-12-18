@@ -43,7 +43,7 @@ import { withInstallRules } from "../../quality/classify.js";
 import { decideGate } from "../../quality/gate.js";
 import { BROWSER_MEASURED_RULE_IDS } from "../../quality/rendered-text.js";
 import { jsonbParam } from "../../sql-helpers.js";
-import { readCommittedPages, readCommittedRun } from "../../stage/pipeline/record.js";
+import { readCommittedSegments } from "../../stage/pipeline/record.js";
 import { iso, stageClassificationSchema } from "./_shared.js";
 import { loadAcceptances, loadGateAuditById } from "./gate-loader.js";
 import { deletePluginCallsOf } from "./plugin-calls.js";
@@ -566,6 +566,15 @@ const claimedRunSchema = z.object({
    * from (quality/stage-facts/). The audit then reads no page.
    */
   factsPacks: z.array(z.object({ runId: z.string(), chunk: z.number().int() })).optional(),
+  /**
+   * Epic #1872 — set by the claim when the audited Stage is the one the
+   * pipeline's record describes: per segment, the run whose object holds
+   * the record's page rows (stage/pipeline/record-segments.ts). The
+   * admin's `start` reads them outside the claim's transaction and turns
+   * them into `factsPacks` and each check page's `outputHash` and `pack`
+   * (quality/audit-job-kind.ts); the job never sees this field.
+   */
+  recordSegments: z.record(z.string(), z.string()).optional(),
   /** #1604 — the content the run's build could not render (the first of them). */
   renderFailures: z.array(renderFailureSchema),
   /** How many render failures the run recorded in all. */
@@ -608,48 +617,6 @@ function renderOfRun(stored: unknown): {
   if (stored === null || stored === undefined) return { renderFailures: [], renderFailureCount: 0 };
   const report = renderReportSchema.parse(stored);
   return { renderFailures: report.failures, renderFailureCount: report.total };
-}
-
-/** Pages of the pipeline's record read per statement for a claim. */
-const COMMITTED_PAGES_PER_READ = 2000;
-
-/**
- * Epic #1872 — where the facts of a pipeline Stage's pages are kept: per
- * built page of the committed record, the chunk it was last rendered in
- * (an index into `packs`) and the hash of its file. Null unless the
- * record's committed Stage is `deployRunId`.
- */
-async function storedFactsOf(
-  tx: Tx,
-  targetId: string,
-  deployRunId: string,
-): Promise<{
-  packs: { runId: string; chunk: number }[];
-  pages: Map<string, { pack: number; outputHash: string | null }>;
-} | null> {
-  const committed = await readCommittedRun(tx, targetId);
-  if (committed === null || committed.runId !== deployRunId) return null;
-  const packs: { runId: string; chunk: number }[] = [];
-  const packAt = new Map<string, number>();
-  const pages = new Map<string, { pack: number; outputHash: string | null }>();
-  let after: string | null = null;
-  for (;;) {
-    const rows = await readCommittedPages(tx, targetId, after, COMMITTED_PAGES_PER_READ);
-    for (const r of rows) {
-      const key = `${r.runId}/${r.chunk}`;
-      let at = packAt.get(key);
-      if (at === undefined) {
-        at = packs.length;
-        packs.push({ runId: r.runId, chunk: r.chunk });
-        packAt.set(key, at);
-      }
-      pages.set(r.pageId, { pack: at, outputHash: r.outputHash });
-    }
-    const last = rows[rows.length - 1];
-    if (rows.length < COMMITTED_PAGES_PER_READ || last === undefined) break;
-    after = last.pageId;
-  }
-  return { packs, pages };
 }
 
 /** What one claimed audit reads: its pages and where its build lies. */
@@ -725,8 +692,11 @@ async function loadClaimedRun(
   // took of it are kept, and the hash of its file. Only when the record's
   // committed Stage is the audited one (a newer Stage supersedes this
   // audit; after `stage_pipeline.rebuild` there is no record, and the
-  // pages are read).
-  const stored = await storedFactsOf(tx, info.target_id, row.deploy_run_id);
+  // pages are read). Its rows are in the store: the claim names their
+  // segments, and the admin reads them after this transaction.
+  const committed = await readCommittedSegments(tx, info.target_id);
+  const recordSegments =
+    committed !== null && committed.runId === row.deploy_run_id ? committed.segments : null;
   return ok({
     auditRunId: row.id,
     deployRunId: row.deploy_run_id,
@@ -737,17 +707,12 @@ async function loadClaimedRun(
     env: info.env,
     outDir: info.out_dir,
     pages: pages.map(toClaimedAuditPage),
-    checkPages: checkPages.map((r) => {
-      const kept = stored?.pages.get(r.page_id);
-      return {
-        ...toClaimedAuditPage(r),
-        ...(stored
-          ? { outputHash: kept?.outputHash ?? null, pack: kept?.pack ?? null }
-          : // An empty hash is a file the record could not name.
-            { outputHash: r.output_hash === "" ? null : r.output_hash }),
-      };
-    }),
-    ...(stored ? { factsPacks: stored.packs } : {}),
+    checkPages: checkPages.map((r) => ({
+      ...toClaimedAuditPage(r),
+      // An empty hash is a file the record could not name.
+      outputHash: r.output_hash === "" ? null : r.output_hash,
+    })),
+    ...(recordSegments !== null ? { recordSegments } : {}),
     ...renderOfRun(info.render_report),
   });
 }

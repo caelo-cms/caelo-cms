@@ -10,10 +10,12 @@
 -- content in the pipeline's store, and a later Stage renders a page from
 -- its kept content while none of the page's own rows changed.
 --
---   stage_pipeline_pages.content_run,
---   stage_pipeline_pages.content_chunk — the kept content object that holds
---       the page's content as it was last read (`content/<run>/<chunk>.json`
---       in the store); NULL: none kept, the page is read.
+--   A page's record row names the kept content object that holds the
+--       page's content as it was last read (`content/<run>/<chunk>.json`
+--       in the store; none: the page is read). The rows are in the store
+--       (record-segments.ts); this migration added the two columns to
+--       `stage_pipeline_pages` until the rows moved there, edited after
+--       v0.12.38-rc.1 (see 1240).
 --   stage_pipeline_state.content_code — the code of the content read the
 --       kept objects were written by. Another code reads everything again.
 --   stage_pipeline_state.purge        — keys and prefixes of the store that
@@ -32,10 +34,6 @@
 
 BEGIN;
 SET LOCAL caelo.actor_kind = 'system';
-
-ALTER TABLE stage_pipeline_pages
-  ADD COLUMN IF NOT EXISTS content_run uuid NULL,
-  ADD COLUMN IF NOT EXISTS content_chunk integer NULL;
 
 ALTER TABLE stage_pipeline_state
   ADD COLUMN IF NOT EXISTS content_code text COLLATE "C" NULL,

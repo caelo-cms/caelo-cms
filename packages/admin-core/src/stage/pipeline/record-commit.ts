@@ -25,19 +25,19 @@ import { clearPlannedKeys } from "../build-record.js";
 import { consumerHosts } from "./consumer-hosts.js";
 import { installConsumerHosts } from "./consumer-hosts-install.js";
 import { type PipelineRecordSummary, purgeStore, TOUCHED_PAGES_MAX } from "./coordinator.js";
-import {
-  collectSuperseded,
-  commitRecord,
-  dropRecord,
-  forgetKeptContent,
-  purged,
-} from "./record.js";
+import { collectGroups, collectSuperseded, commitRecord, dropRecord, purged } from "./record.js";
 import { recordPipelineChanges } from "./staged-changes.js";
 import { type PipelineStore, pipelineKeys } from "./store.js";
 
 const storedKbSchema = z
-  .object({ entries: z.number().int().nonnegative(), faces: z.number().int().nonnegative() })
+  .object({
+    entries: z.number().int().nonnegative(),
+    faces: z.number().int().nonnegative(),
+    record: z.number().int().nonnegative(),
+  })
   .strict();
+
+const segmentRunsSchema = z.record(z.string().regex(/^[0-9a-f]{2}$/), z.string().uuid());
 
 /** A {@link PipelineRecordSummary} as `deploy.finish_trigger` takes it. */
 export const pipelineRecordSummarySchema: z.ZodType<PipelineRecordSummary> = z
@@ -74,11 +74,15 @@ export const pipelineRecordSummarySchema: z.ZodType<PipelineRecordSummary> = z
         siteFiles: z.record(z.string(), z.string()),
         segments: z
           .object({
-            faces: z.record(z.string().regex(/^[0-9a-f]{2}$/), z.string().uuid()),
-            entries: z.record(z.string().regex(/^[0-9a-f]{2}$/), z.string().uuid()).optional(),
+            faces: segmentRunsSchema,
+            entries: segmentRunsSchema.optional(),
             summary: z.string().uuid().optional(),
+            record: segmentRunsSchema.optional(),
           })
           .strict()
+          .optional(),
+        groupPages: z
+          .record(z.string().regex(/^[0-9a-f]{64}$/), z.number().int().positive())
           .optional(),
       })
       .strict(),
@@ -87,6 +91,7 @@ export const pipelineRecordSummarySchema: z.ZodType<PipelineRecordSummary> = z
     retire: z.array(z.string().max(300)),
     retireRuns: z.array(z.string().uuid()),
     contentReset: z.boolean(),
+    retireGroups: z.array(z.string().regex(/^[0-9a-f]{64}$/)),
     touched: z.array(z.string().uuid()).max(TOUCHED_PAGES_MAX).nullable(),
   })
   .strict();
@@ -115,7 +120,6 @@ export async function commitPipelineRecord(
     contentCode: CONTENT_READ_CODE,
     purge: purgeOf(record),
   });
-  if (record.contentReset) await forgetKeptContent(tx, record.targetId, runId);
   // What the Stage changes against live, for the Publish live that ships it.
   await recordPipelineChanges(tx, {
     runId,
@@ -141,7 +145,8 @@ export async function commitPipelineRecord(
 
 /**
  * Collect what the committed generation superseded: the closed rows, by
- * the run's chunk log, and the kept objects no row names any more.
+ * the run's chunk log, the key groups no row names any more, and the kept
+ * objects nothing names any more.
  */
 export async function collectPipelineRecord(
   deps: {
@@ -158,6 +163,9 @@ export async function collectPipelineRecord(
   ) {
     // A few chunks of the log per transaction.
   }
+  await deps.inTx("stage_pipeline.collect", (tx) =>
+    collectGroups(tx, record.targetId, record.retireGroups),
+  );
   // The store's part: the commit put these on the target's purge list, so
   // a deletion that is cut short here is finished by the next Stage.
   const purge = purgeOf(record);

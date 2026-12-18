@@ -187,6 +187,10 @@ export async function failureNotesUrl(store: PipelineStore, runId: string): Prom
  *   segment ({@link segmentOf}) when the run's Stage was built, kept while
  *   the record names it: a Stage rewrites only the segments whose faces
  *   moved.
+ * - `record/<run>/<segment>.jsonl`: the record's row of every page of one
+ *   segment as the run's Stage left it (record-segments.ts), kept while
+ *   the record names it: a Stage rewrites only the segments with a row it
+ *   changed. Only the coordinator writes and reads it.
  */
 export const pipelineKeys = {
   /** Everything of one run that ends with it. */
@@ -261,6 +265,14 @@ export const pipelineKeys = {
   content: (runId: string, chunk: number): string => `content/${runId}/${chunk}.json`,
   /** Every content object one run wrote. */
   contentPrefix: (runId: string): string => `content/${runId}`,
+  /**
+   * The record's rows of the pages of one segment as the run's Stage left
+   * them (record-segments.ts). The record names, per segment, the run
+   * whose object holds it.
+   */
+  recordSegment: (runId: string, segment: string): string => `record/${runId}/${segment}.jsonl`,
+  /** Every record segment one run wrote. */
+  recordPrefix: (runId: string): string => `record/${runId}`,
 } as const;
 
 /**
@@ -295,6 +307,7 @@ export function keyClass(key: string): "run-in" | "run-out" | "kept" | "kept-in"
   if (/^entries\/[0-9a-f-]{36}\/([0-9a-f]{2}\.jsonl|summary\.json)$/.test(key)) return "kept";
   if (/^faces\/[0-9a-f-]{36}\.json$/.test(key)) return "kept";
   if (/^faces\/[0-9a-f-]{36}\/[0-9a-f]{2}\.json$/.test(key)) return "kept";
+  if (/^record\/[0-9a-f-]{36}\/[0-9a-f]{2}\.jsonl$/.test(key)) return "kept";
   if (/^content\/[0-9a-f-]{36}\/\d+\.json$/.test(key)) return "kept-in";
   throw new Error(`pipeline store: "${key}" is no key of the Stage pipeline`);
 }

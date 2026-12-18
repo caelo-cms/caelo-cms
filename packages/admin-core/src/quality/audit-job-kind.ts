@@ -34,8 +34,9 @@ import {
   REPORTING_JOB_CTX,
   type ReportingJobKindDef,
 } from "../reporting-jobs/kind.js";
+import { RecordSegmentError, readRecordRows } from "../stage/pipeline/record-segments.js";
 import { pipelineKeptStore } from "../stage/pipeline/stage-build.js";
-import { pipelineKeys } from "../stage/pipeline/store.js";
+import { type PipelineStore, pipelineKeys } from "../stage/pipeline/store.js";
 import {
   type AuditSourceRequest,
   type AuditStart,
@@ -68,6 +69,49 @@ import { STAGE_FACTS_CONSUMER } from "./stage-facts/chunk-facts.js";
 const STORED_FACTS_READS_AT_ONCE = 8;
 
 /** The admin env var naming the audit's Cloud Run job (Google Cloud). */
+/**
+ * Epic #1872 — the claimed run with where the audited Stage kept its facts:
+ * per check page the chunk it was last rendered in (an index into
+ * `factsPacks`) and the hash of its file, from the record's page rows the
+ * claim names by segment (`recordSegments`). They are read here, after the
+ * claim's transaction, from the store that keeps them. An object that is
+ * gone (a newer Stage committed and collected it meanwhile) leaves the
+ * run as a run without stored facts: the audit reads every page, as it
+ * does for a Stage the record no longer describes.
+ */
+async function withStoredFacts(
+  run: ClaimedAuditRun,
+  storeOf: () => Promise<PipelineStore>,
+): Promise<ClaimedAuditRun> {
+  const { recordSegments, ...claimed } = run;
+  if (recordSegments === undefined) return claimed;
+  let rows: Awaited<ReturnType<typeof readRecordRows>>;
+  try {
+    rows = await readRecordRows(await storeOf(), recordSegments);
+  } catch (e) {
+    if (e instanceof RecordSegmentError) return claimed;
+    throw e;
+  }
+  const packs: { runId: string; chunk: number }[] = [];
+  const packAt = new Map<string, number>();
+  const pageOf = (pageId: string): { outputHash: string | null; pack: number | null } => {
+    const row = rows.get(pageId);
+    if (row === undefined || !row.built || row.chunk === null) {
+      return { outputHash: null, pack: null };
+    }
+    const key = `${row.runId}/${row.chunk}`;
+    let at = packAt.get(key);
+    if (at === undefined) {
+      at = packs.length;
+      packs.push({ runId: row.runId, chunk: row.chunk });
+      packAt.set(key, at);
+    }
+    return { outputHash: row.outputHash, pack: at };
+  };
+  const checkPages = claimed.checkPages.map((p) => ({ ...p, ...pageOf(p.pageId) }));
+  return { ...claimed, checkPages, factsPacks: packs };
+}
+
 export const AUDIT_RUNNER_JOB_ENV_VAR = "CAELO_AUDIT_RUNNER_JOB";
 
 /** The admin env var naming the service account the audit's reports pass IAP as. */
@@ -201,7 +245,17 @@ export const qualityAuditJobKind: ReportingJobKindDef = {
           if (!claimed.run) throw new Error(`quality_audits.claim ${claimed.state} without a run`);
           const value: AuditStart = {
             kind: "run",
-            run: claimed.run,
+            run: await withStoredFacts(claimed.run, async () => {
+              const { target } = await op<{ target: z.infer<typeof targetRow> }>(
+                deps,
+                "quality_audits.stored_facts_target",
+                { auditRunId: subjectId },
+              );
+              return pipelineKeptStore(resolveOutputRoot(), {
+                ...target,
+                outDir: effectiveOutDir(process.env.CAELO_PROVIDER, target.env, target.outDir),
+              });
+            }),
             // Read per audit: activating or archiving a plugin changes what
             // the next Stage's audit runs without a restart (CLAUDE.md §2).
             feedContributors: feedAuditContributors(),

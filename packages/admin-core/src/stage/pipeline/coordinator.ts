@@ -111,17 +111,22 @@ import {
   type IngestPage,
   ingestChunk,
   loadKeyGroups,
-  loadRecordedPages,
   openGeneration,
   pagesWithFindings,
   pagesWithOwnChanges,
   purged,
-  type RecordedRow,
   type RecordFacts,
   type RecordSession,
   recordReader,
   storedKeys,
 } from "./record.js";
+import {
+  NextRecord,
+  type RecordRow,
+  RecordSegmentError,
+  readRecordRows,
+  bySegment as rowsBySegment,
+} from "./record-segments.js";
 import {
   linkWarningsOf,
   recordedCheckOf,
@@ -190,6 +195,13 @@ export interface PipelineArgs {
   };
 }
 
+/** What a Stage wrote for the next one, by kind, in KiB. */
+export interface StoredKb {
+  readonly entries: number;
+  readonly faces: number;
+  readonly record: number;
+}
+
 /** How a pipeline Stage was planned, and the record generation it wrote (not yet committed). */
 export interface PipelineRecordSummary {
   readonly targetId: string;
@@ -203,10 +215,10 @@ export interface PipelineRecordSummary {
         readonly reused?: number;
         /**
          * The size of what this Stage wrote for the next one that holds a
-         * line per page of the site (the entries object, the faces), in
-         * KiB: every Stage reads and writes them whole.
+         * line per page of the site (the entries, the faces, the record's
+         * rows), in KiB.
          */
-        readonly storedKb?: { readonly entries: number; readonly faces: number };
+        readonly storedKb?: StoredKb;
       }
     | {
         readonly kind: "incremental";
@@ -216,7 +228,7 @@ export interface PipelineRecordSummary {
         readonly removed: number;
         readonly reasons: Readonly<Record<string, number>>;
         readonly reused?: number;
-        readonly storedKb?: { readonly entries: number; readonly faces: number };
+        readonly storedKb?: StoredKb;
       };
   /** The run whose files the kept pages come from; null: none kept. */
   readonly baseRunId: string | null;
@@ -230,8 +242,14 @@ export interface PipelineRecordSummary {
   readonly retire: readonly string[];
   /** Runs none of whose chunks a row names any more: everything they kept goes. */
   readonly retireRuns: readonly string[];
-  /** The kept content was of another code of the content read: the rows this run did not write lose their pointers. */
+  /**
+   * The kept content was of another code of the content read: every kept
+   * content object goes (the record's segments lost their pointers to
+   * them already).
+   */
   readonly contentReset: boolean;
+  /** The key groups no row of this generation names: they go once it is committed. */
+  readonly retireGroups: readonly string[];
   /**
    * The pages the Stage rendered or dropped: the only ones whose change
    * against live can be another one than the Stage before recorded
@@ -564,6 +582,12 @@ interface PlannedRecord {
    */
   readonly entrySegments: Readonly<Record<string, string>> | null;
   readonly summaryRun: string | null;
+  /**
+   * Per segment, the run whose object holds the record's page rows
+   * (record-segments.ts); null: the record keeps none (no record yet, or
+   * one of an earlier version, or one that could not be read).
+   */
+  readonly recordSegments: Readonly<Record<string, string>> | null;
   /** Where the plan spent its time (`plan.<part>`). */
   readonly phases: readonly PhaseTiming[];
 }
@@ -618,8 +642,9 @@ async function planRun(
       // The faces segments it wrote: no record names them.
       ...SEGMENTS.map((segment) => pipelineKeys.facesSegment(leftover, segment)),
     ]);
-    // Its entries by segment and its summary.
+    // Its entries by segment and its summary, and its record segments.
     await deps.backend.store.deletePrefix(pipelineKeys.entriesPrefix(leftover));
+    await deps.backend.store.deletePrefix(pipelineKeys.recordPrefix(leftover));
     await deps.inTx("stage_pipeline.discard", async (tx) => {
       for (const host of consumerHosts()) await host.discarded?.(tx, { targetId, runId: leftover });
     });
@@ -728,9 +753,24 @@ async function planRun(
   const keepsBase =
     base === null ? false : await (args.output.canKeepFrom?.(base.runId) ?? Promise.resolve(false));
 
+  // The record's page rows, from the segments the committed Stage left:
+  // read here, outside the plan's transaction, a round trip each on a
+  // bucket. The run holds the staging publication: no other Stage commits
+  // meanwhile, and `stage_pipeline.rebuild` waits for it.
+  const namedSegments = state.facts.segments?.record ?? null;
+  let recorded = new Map<string, RecordRow>();
+  let unreadable: string | null = null;
+  if (namedSegments !== null) {
+    try {
+      recorded = await readRecordRows(deps.backend.store, namedSegments);
+    } catch (e) {
+      if (!(e instanceof RecordSegmentError)) throw e;
+      unreadable = e.message;
+    }
+  }
+  parts.lap("record-rows");
+
   return deps.inTx("stage_pipeline.plan", async (tx) => {
-    const recorded = await loadRecordedPages(tx, targetId);
-    parts.lap("record-rows");
     const groups = await loadKeyGroups(tx, targetId);
     const withFindings = await pagesWithFindings(tx, targetId);
     const changes = await loadChanges(tx, targetId, args.record.keysThrough);
@@ -741,7 +781,13 @@ async function planRun(
     const summaryRun = state.facts.segments?.summary ?? null;
     if (force === null && base !== null) {
       const served = await newestStagedBuild(tx, targetId);
-      if (entrySegments === null || summaryRun === null) {
+      if (unreadable !== null) {
+        // The objects its rows named stay where they are: no row names them.
+        force = `the pipeline's record cannot be read (${unreadable})`;
+      } else if (namedSegments === null) {
+        force =
+          "the pipeline's record keeps no page rows by segment (a record of an earlier version)";
+      } else if (entrySegments === null || summaryRun === null) {
         force =
           "the pipeline's record keeps no entries by segment (a record of an earlier version)";
       } else if (served?.id !== base.runId) {
@@ -757,7 +803,7 @@ async function planRun(
         recorded,
         now,
         changes,
-        reader: recordReader(tx, targetId, built, setFaces),
+        reader: recordReader(tx, targetId, built, setFaces, recorded),
       });
     let plan: StagePlan;
     try {
@@ -851,6 +897,7 @@ async function planRun(
       faceSegments: base === null ? null : faceSegments,
       entrySegments,
       summaryRun,
+      recordSegments: unreadable === null ? namedSegments : null,
       phases: parts.phases,
     };
   });
@@ -938,7 +985,7 @@ interface PlannedChunk {
 export function planChunks(args: {
   readonly sampled: readonly PageRow[];
   readonly reached: readonly PageRow[];
-  readonly recorded: ReadonlyMap<string, RecordedRow> | null;
+  readonly recorded: ReadonlyMap<string, RecordRow> | null;
   readonly reusable: ReadonlySet<string> | null;
   readonly chunkPages: number;
   /**
@@ -1385,7 +1432,7 @@ export async function runPipelineBuild(
 
     // The pages this Stage keeps: their entries from the segments read. A
     // sampled page's are what building it again must come out as.
-    const sampleRecorded = new Map<string, { row: RecordedRow; entries: unknown }>();
+    const sampleRecorded = new Map<string, { row: RecordRow; entries: unknown }>();
     const sampleMismatches: PipelineSampleMismatch[] = [];
     /** The entries lines of the pages this Stage rendered, by page. */
     const renderedLines = new Map<string, string>();
@@ -1464,6 +1511,12 @@ export async function runPipelineBuild(
     let recordMs = 0;
     let pageFiles = 0;
     let same = 0;
+    /**
+     * The page rows of the generation this run writes, as the chunks'
+     * statement groups committed them, and the pages that left the record:
+     * written to the record's segments once every chunk is in.
+     */
+    const nextRecord = session === null ? null : new NextRecord(session.recorded);
     let shardPeakRssMb = 0;
     let shardCpuMs = 0;
     const verdicts = BuildVerdicts.over(inputs.verdicts, { install: false });
@@ -2065,6 +2118,7 @@ export async function runPipelineBuild(
               return written;
             });
             same += wrote.same;
+            for (const [id, row] of wrote.rows) nextRecord?.put(id, row);
           }
           await store.delete([
             pipelineKeys.input(runId, index),
@@ -2307,9 +2361,13 @@ export async function runPipelineBuild(
     const retire: string[] = [];
     const retireRuns = new Set<string>();
     /** What this Stage writes for the next one that grows with the site, in KiB. */
-    const storedKb = { entries: 0, faces: 0 };
+    const storedKb = { entries: 0, faces: 0, record: 0 };
     /** The faces segments the committed record will name. */
     let faceSegmentsNow: Record<string, string> | null = null;
+    /** The record segments it will name, and how many built pages name each key group. */
+    let recordSegmentsNow: Record<string, string> | null = null;
+    const groupPages: Record<string, number> = {};
+    const retireGroups: string[] = [];
     if (session !== null && planned !== null) {
       const recordParts = new Parts("record");
       const builtIds = new Set(built.map((p) => p.page_id));
@@ -2345,9 +2403,10 @@ export async function runPipelineBuild(
       for (let at = 0; at < unbuilt.length; at += UNBUILT_ROWS, slot -= 1) {
         const rows = unbuilt.slice(at, at + UNBUILT_ROWS);
         const chunk = slot;
-        await deps.inTx("stage_pipeline.ingest_chunk", (tx) =>
+        const wrote = await deps.inTx("stage_pipeline.ingest_chunk", (tx) =>
           ingestChunk(tx, session, chunk, rows),
         );
+        for (const [id, row] of wrote.rows) nextRecord?.put(id, row);
       }
       for (let at = 0; at < gone.length; at += UNBUILT_ROWS, slot -= 1) {
         const ids = gone.slice(at, at + UNBUILT_ROWS);
@@ -2363,6 +2422,7 @@ export async function runPipelineBuild(
             });
           }
         });
+        for (const id of ids) nextRecord?.drop(id);
       }
       recordParts.lap("unbuilt-and-gone");
       // What page sets read of every page now, the next plan's "before",
@@ -2408,6 +2468,46 @@ export async function runPipelineBuild(
       faceSegmentsNow = segments;
       storedKb.faces = Math.ceil(facesBytes / 1024);
       recordParts.lap("faces");
+      // The record's page rows, by segment (record-segments.ts): a segment
+      // with a row this Stage wrote or dropped is written again under its
+      // run; the others stay the objects the record names. When every kept
+      // content object goes (another code of the content read), the rows
+      // this run did not write lose their pointer to one, and every
+      // segment is written.
+      const recordBefore = planned.recordSegments ?? {};
+      const recordedBySegment = rowsBySegment(session.recorded);
+      const next = nextRecord as NextRecord;
+      const rewrite = new Set(next.segments());
+      if (planned.contentReset)
+        for (const segment of recordedBySegment.keys()) rewrite.add(segment);
+      const recordNow: Record<string, string> = { ...recordBefore };
+      let recordBytes = 0;
+      await runBatched([...rewrite].sort(), SEGMENT_WRITES, async (segment: string) => {
+        const text = next.segmentText(
+          segment,
+          recordedBySegment.get(segment) ?? [],
+          planned.contentReset,
+        );
+        if (text === "") delete recordNow[segment];
+        else {
+          recordBytes += Buffer.byteLength(text);
+          await deps.backend.store.put(pipelineKeys.recordSegment(runId, segment), text);
+          recordNow[segment] = runId;
+        }
+        const old = recordBefore[segment];
+        if (old !== undefined && old !== runId) {
+          retire.push(pipelineKeys.recordSegment(old, segment));
+        }
+      });
+      recordSegmentsNow = recordNow;
+      storedKb.record = Math.ceil(recordBytes / 1024);
+      // The key groups of the generation: how many built pages name each
+      // (for an estimate that reads no rows), and which no row names now.
+      Object.assign(groupPages, next.groupPages());
+      for (const hash of session.groups.keys()) {
+        if (groupPages[hash] === undefined) retireGroups.push(hash);
+      }
+      recordParts.lap("rows");
       // What the consumers kept of a chunk goes once no row names the
       // chunk: a whole run's by its prefix when no kept page is of that
       // run, else chunk by chunk.
@@ -2419,7 +2519,7 @@ export async function runPipelineBuild(
         keptPacks.add(`${row.runId}/${row.chunk}`);
         keptRuns.add(row.runId);
       }
-      const earlier = new Map<string, RecordedRow>();
+      const earlier = new Map<string, RecordRow>();
       for (const row of session.recorded.values()) {
         if (row.built && row.chunk !== null) earlier.set(`${row.runId}/${row.chunk}`, row);
       }
@@ -2452,7 +2552,7 @@ export async function runPipelineBuild(
           if (chunk.kept !== null) contentKept.add(`${chunk.kept.runId}/${chunk.kept.chunk}`);
         }
       }
-      const contentBefore = new Map<string, RecordedRow>();
+      const contentBefore = new Map<string, RecordRow>();
       for (const row of session.recorded.values()) {
         if (row.contentRun !== null)
           contentBefore.set(`${row.contentRun}/${row.contentChunk}`, row);
@@ -2594,13 +2694,17 @@ export async function runPipelineBuild(
               facts: {
                 keyFacts: {},
                 siteFiles: assembled.siteFiles,
-                ...(faceSegmentsNow !== null && entrySegmentsNow !== null
+                ...(faceSegmentsNow !== null &&
+                entrySegmentsNow !== null &&
+                recordSegmentsNow !== null
                   ? {
                       segments: {
                         faces: faceSegmentsNow,
                         entries: entrySegmentsNow,
                         summary: runId,
+                        record: recordSegmentsNow,
                       },
+                      groupPages,
                     }
                   : {}),
               },
@@ -2609,6 +2713,7 @@ export async function runPipelineBuild(
               retire,
               retireRuns: [...retireRuns],
               contentReset: planned.contentReset,
+              retireGroups,
               // A Stage by segment reports the changes of the pages it
               // folded and of the pages live shows that it does not build:
               // those are the pages whose change it compares. A sampled

@@ -141,6 +141,8 @@ describe("the pipeline's keys and the bucket's grants", () => {
       `packs/${RUN}`,
       `entries/${RUN}`,
       `content/${RUN}`,
+      // The record's page rows by segment: the coordinator's alone.
+      `record/${RUN}`,
     ]);
     for (const key of keys) {
       expect(["run-in", "run-out", "kept", "kept-in"]).toContain(keyClass(key));

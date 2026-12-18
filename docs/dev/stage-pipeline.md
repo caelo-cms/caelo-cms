@@ -146,6 +146,9 @@ faces/<run>/<segment>.json             what page sets read of the pages of one s
 content/<run>/<index>.json             a content object (section 6): the coordinator writes
                                        it, shards of this and later runs read it; kept
                                        while a page row names it
+record/<run>/<segment>.jsonl           the record's row of every page of one segment as
+                                       the run's Stage left it (section 12); the
+                                       coordinator's alone, kept while the record names it
 runs/<run>/in/content/<index>.json     a content object for this run alone
 ```
 
@@ -478,6 +481,7 @@ the admin's own (`ShardLauncher.addsVerdicts`).
 | widens the CSP of every page (a source in its CSP facts) | **only with what its page holds**: a source new to the site is taken from the admin's own scan of the page; a form that could end the header or add a directive is refused for every shard. It can add a blocker for its own pages (enforce is then not offered), as markup on them could |
 | writes another chunk's page, a site-level file, a file the build keeps for itself, a script under a name its bytes do not make | **may not** (`pack-check.ts`, the site assembly) |
 | makes the admin read more than the limits, or take an object someone put there before the run | **may not** (`shard-output.ts`) |
+| writes or reads the record's page rows (`record/<run>/<segment>.jsonl`), or any other object outside its run's `out/` | **may not**: a store hands a shard URLs only for `runs/<run>/out/` (write) and `runs/<run>/in/` and `content/` (read) (`keyClass`, the `record/` prefix is `kept`), and a render task's account may create objects under `runs/<run>/out/` alone (the render job's IAM condition, `render-job-setup.ts`). What a row says of a page the coordinator took from the pack it checked |
 | adds a clean check verdict (`verdicts.added` in its summary) | **may not**: a verdict is a hash of the input it was found for, so the coordinator cannot check it, and every later build, production builds too, would skip the check for that input. What an untrusted shard reports clean is dropped; a shard still uses the verdicts it works out itself within its run. Which stored keys it used is taken (a lie there only re-checks a value or keeps a true verdict) |
 | makes a consumer's host part keep something | only what that host part's `keep` accepts; the facts' reader caps what a chunk's facts may inflate to |
 
@@ -819,20 +823,24 @@ which only the admin loads.
 **What `keep` returns is kept by the coordinator** at
 `packs/<run>/<chunk>.<owner>.<check>` in the store that outlives the run
 (`pipelineKeys.consumerKept`). The object lives exactly as long as a page
-row of the record names its run and chunk (`stage_pipeline_pages.run_id`,
-`chunk`: the chunk a page was last rendered in). A page a Stage keeps is not
+row of the record names its run and chunk (its row's `runId` and `chunk`,
+section 12: the chunk a page was last rendered in). A page a Stage keeps is not
 handed over again and its row keeps naming the old chunk, so what was kept
 of it stands; a page rendered again names the new chunk, and the old object
 is deleted once no row names it. The object holds every page the chunk
 rendered then, so a reader takes from it only the pages whose row names it.
 
-**Reading it from outside the Stage** (the quality audit):
-`readCommittedRun(tx, targetId)` and `readCommittedPages(tx, targetId,
-after, limit)` (`record.ts`) answer the committed record's run and, by page
-id, each built page's `runId`, `chunk` and `outputHash`. A Stage that is
-building writes the next generation beside those rows; these readers never
-see it. The object is read from `pipelineKeptStore(repoRoot, target)` by its
-key. Nothing reads the store by listing it.
+**Reading it from outside the Stage** (the quality audit): the claim
+(`quality_audits.claim`) names the committed record's segments when the
+audited Stage is the one the record describes (`readCommittedSegments`,
+`record.ts`), and the admin's `start` (`quality/audit-job-kind.ts`) reads
+them after the claim's transaction (`readRecordRows`) and hands the job,
+per page, its `chunk` and `outputHash`. A Stage that is building writes its
+segments under its own run, and nothing names them until it commits; a
+segment a newer Stage has since collected leaves the audit reading every
+page, as it does for a Stage the record no longer describes. The kept
+object is read from `pipelineKeptStore(repoRoot, target)` by its key.
+Nothing reads the store by listing it.
 
 **A sampled page** (section 12) is rendered again and handed over like any
 rendered page.
@@ -861,10 +869,10 @@ guard). None is open while a shard renders or a file uploads.
 | `stage_pipeline.read_site` | the bundle's inputs: settings, theme, templates, layouts, modules, lists, every page's face, the media table, the verdicts, the live record |
 | `stage_pipeline.open` | locks the target's state row and names the run that writes the next generation |
 | `stage_pipeline.discard`, `stage_pipeline.collect` | what an unfinished run left, and what a commit superseded, a few chunks of the run's log at a time |
-| `stage_pipeline.plan` | every page's narrow row, the key groups, the changed keys, the readers of changed keys, the pages without a meta description |
+| `stage_pipeline.plan` | the key groups, the changed keys, the readers of changed keys (own key rows, and the groups that hold a key), the pages without a meta description; the page rows are read from the store before it (section 12) |
 | `stage_pipeline.read_order` | where each page's placements lie on disk (`page_modules`, one pass), when a Stage reads 1,000 pages or more from Postgres: those pages are cut into chunks in that order (section 14, "The cloud's bounds") |
 | `stage_pipeline.read_chunk` | one chunk's pages, their placements with values and the instances they nest |
-| `stage_pipeline.ingest_chunk` | **the statement group**: the chunk's page rows, the read keys that changed, its findings, its page changes, its line of the run's log |
+| `stage_pipeline.ingest_chunk` | **the statement group**: the read keys that changed, its findings, its line of the run's log (the chunk's page rows go to the record's segments at the end of the Stage) |
 | `stage_pipeline.reference_check` | the reference findings that stand, written to the run as its link check |
 | `stage_pipeline.site_files` | static files, redirects, the security policy |
 | `stage_pipeline.store_verdicts` | the clean check verdicts the shards found |
@@ -884,26 +892,31 @@ one registered operation is the rebuild, `stage_pipeline.rebuild`.
 
 ## 12. The record (lean bookkeeping)
 
-Postgres keeps what an incremental Stage must look up; everything else about
-a page lives in its pack index (migration 1240,
-`packages/admin-core/src/stage/pipeline/record.ts`).
+Postgres keeps what an incremental Stage must look up by key; each page's
+row is in the store by segment, and everything else about a page lives in
+its pack index (migration 1240, `packages/admin-core/src/stage/pipeline/record.ts`,
+`record-segments.ts`).
 
 | Table | Row | Holds |
 |---|---|---|
 | `stage_pipeline_state` | per target | the committed generation, the run that built it, the site key and facts, the run that writes the next generation, the code of the content read the kept content was written by, and the store keys a commit left to delete (`purge`) |
-| `stage_pipeline_pages` | per page and generation span | face digest, link digest, built, clock, its page sets (few pages have any), the hash of its own file, the digests of its files, of their paths and of its read keys, the run and chunk it was last rendered in (where what a consumer kept of it lies), the run and chunk of the content object that holds its own rows as last read, the key group it names |
 | `stage_pipeline_key_groups`, `stage_pipeline_group_keys` | per set of keys many pages share | the keys, once (the shape of migration 1197) |
 | `stage_pipeline_keys` | per page and key outside its group, and generation span | the readers of a changed key |
 | `stage_pipeline_findings` | per finding and generation span | only pages that have one |
 | `stage_pipeline_run_chunks` | per run and chunk | the pages the chunk wrote: the run's log |
 | `stage_pipeline_changes` | per page that differs from what is live, and generation span | what the Stage changes for that page against the live record (`docs/dev/search-engine-feed.md`): kind, URL, fingerprint, title, summary, date |
 | `stage_pipeline_gens` | per Stage of the two newest generations | its generation and the live record's head its changes are against |
-| `stage_run_pages` | per run and changed page | the page changes (added, changed, moved, removed); pages rendered to the files the record held are counted on the run (`deploy_runs.build_plan.same`), not stored |
+
+A pipeline Stage writes no `stage_run_pages` (the generator's per-run page
+changes, which its continuation folds): nothing reads them for a pipeline
+run. The pages it rendered to the files the record held are counted on the
+run (`deploy_runs.build_plan.same`).
 
 Beside them, in the store, and never read by a shard:
 
 | Object | Holds | Lives |
 |---|---|---|
+| `record/<run>/<segment>.jsonl` | the record's row of every page of one segment (`record-segments.ts`): face digest, link digest, built, clock, its page sets (few pages have any), the hash of its own file, the digests of its files, of their paths and of its read keys, the key group it names, the run and chunk it was last rendered in (where what a consumer kept of it lies), and the run and chunk of the content object that holds its own rows as last read; a line per page (`<page id>`, a tab, JSON), by page id. The record's facts name, per segment, the run whose object holds it (`facts.segments.record`), and how many built pages name each key group (`facts.groupPages`, the route's estimate). A Stage reads every named segment before it plans (outside the plan's transaction: the run holds the staging publication) and writes again only the segments with a row it changed or dropped; `storedKb.record` is what it wrote. The plan's readers of a key group, the clock pages and the page sets are answered from these rows | while the record names it; a rewritten segment's old object goes on the purge list. `stage_pipeline.rebuild` keeps them named: the next Stage reads them to collect what their rows name, and rewrites every segment |
 | `entries/<run>/<segment>.jsonl` | the entries of one segment's built pages for the site files (`PageEntries`) and their files' paths, a line per page (`<page id>`, a tab, JSON), by page id. The record's facts name, per segment, the run whose object holds it (`facts.segments.entries`). A Stage reads the segments it renders or removes pages of (and a sampled page's, for the sample check), and writes again only the first: their kept pages' lines as they were and a line per page it rendered | while the record names it; a rewritten segment's old object goes on the purge list |
 | `entries/<run>/summary.json` | `SiteSummary` (`build-record/segments.ts`): every segment's summary (below) and the build's shared assets (the page scripts and the delivered media and fonts, by path). Every Stage writes it (`facts.segments.summary`) | while the record names it |
 | `faces/<run>/<segment>.json` | what page sets read of the pages of one segment (the first two hex digits of a page id, the sitemap's buckets: 256 segments) when the run's Stage was built: the next plan's "before" for a page whose face changed. The record's facts name, per segment, the run whose object holds it (`facts.segments.faces`). A Stage reads only the segments of pages whose face changed, and writes only the segments where a face moved or a page came or went; `storedKb.faces` is what it wrote | while the record names it; a rewritten segment's old object goes on the purge list, and so does every named one when the record is dropped |
@@ -941,14 +954,26 @@ named by each page's row; the groups are chosen by the build record's own
 `planKeyRows`. A page that reads the same keys again (its `keys_digest`)
 writes no key row and reads none.
 
-**Generations.** A row is valid from `gen_from` until `gen_to` (null: still
-valid). The record a reader sees is the rows valid at the target's committed
-generation. A Stage writes generation `gen + 1`: a page it renders gets a new
-row and its old row is closed; a page it keeps is not touched. Commit is one
-update of the state row, in the transaction that records the Stage. A run
-that fails leaves rows no reader sees; the next Stage removes them, by the
-failed run's log, before it writes. So a failed Stage never costs a build of
-every page, and nothing is copied.
+**Generations.** A Postgres row is valid from `gen_from` until `gen_to`
+(null: still valid). The record a reader sees is the rows valid at the
+target's committed generation and the segment objects its state row names.
+A Stage writes generation `gen + 1`: a page whose read keys it rewrites gets
+new key rows and its old ones are closed; its page row goes into the
+segments it writes under its own run at the end; a page it keeps is not
+touched. Commit is one update of the state row, in the transaction that
+records the Stage. A run that fails leaves rows and objects no reader sees;
+the next Stage removes the rows, by the failed run's log, and the objects,
+by the run's prefix, before it writes. So a failed Stage never costs a
+build of every page, and nothing is copied.
+
+**Why the page rows are in the store.** In Postgres a Stage that renders
+every page closed, wrote and later deleted a row per page, with its index
+entries, WAL and the autovacuum after it, on the smallest install's
+0.06 vCPU: at 50,000 pages 150,000 row changes, about 380,000 index entries
+and most of 110 MB of WAL a Stage, the update's statement groups 136 s of
+its 159 s of chunks in the cloud model (stage-time run 50282138596). Every
+Stage read every row back to plan anyway. A segment object is written
+whole by the one process that reads it.
 
 Rows a commit supersedes (`gen_to` at or below the committed generation) are
 collected after it, by the committed run's log, a few chunks per transaction,

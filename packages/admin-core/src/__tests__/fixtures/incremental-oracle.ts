@@ -23,6 +23,8 @@ import { resolveGeneratorCli, runGenerator } from "../../deploy/generator-subpro
 import { LocalVolumeAdapter, setMediaStorage } from "../../media/storage.js";
 import { setDeployBridge } from "../../ops/deploy.js";
 import { registerAdminOps } from "../../register.js";
+import { type RecordRow, readRecordRows } from "../../stage/pipeline/record-segments.js";
+import { DirectoryStore } from "../../stage/pipeline/store.js";
 import { TEST_MEDIA_DIGEST } from "./media-digest.js";
 import { pinSiteBaseUrl } from "./site-base-url.js";
 import { pinSiteLanguage } from "./site-language.js";
@@ -608,6 +610,39 @@ export class OracleSite {
                  WHERE run_id = ${runId}::uuid AND change <> 'removed' ORDER BY 1`,
     )) as { id: string }[];
     return rows.map((r) => r.id);
+  }
+
+  /**
+   * Epic #1872 — the pipeline record's page rows as its committed Stage
+   * left them in the staging target's store (record-segments.ts).
+   */
+  async pipelineRecordRows(): Promise<Map<string, RecordRow>> {
+    const [state] = (await this.sql(
+      (tx) =>
+        tx`SELECT facts FROM stage_pipeline_state WHERE target_id = ${this.stagingTargetId}::uuid`,
+    )) as { facts: { segments?: { record?: Record<string, string> } } }[];
+    return readRecordRows(
+      new DirectoryStore(join(this.root, "output/staging/pipeline")),
+      state?.facts.segments?.record ?? {},
+    );
+  }
+
+  /**
+   * The pipeline record's built pages, by page id: the run and chunk each
+   * was last rendered in and the hash of its file, as the audit finds them.
+   */
+  async committedPipelinePages(): Promise<
+    { pageId: string; runId: string; chunk: number; outputHash: string | null }[]
+  > {
+    return [...(await this.pipelineRecordRows())]
+      .filter(([, r]) => r.built && r.chunk !== null)
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([pageId, r]) => ({
+        pageId,
+        runId: r.runId,
+        chunk: r.chunk as number,
+        outputHash: r.outputHash,
+      }));
   }
 
   /** #1880 — the pages whose record holds `key`. */

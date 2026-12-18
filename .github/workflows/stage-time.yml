@@ -317,6 +317,13 @@ jobs:
         run: |
           chmod +x packages/migrations/src/bootstrap.sh
           packages/migrations/src/bootstrap.sh
+          # A baseline's admin stages on this database first: its own
+          # migrations make the schema, then this commit's add theirs. A
+          # migration both have under one name keeps the baseline's form
+          # (the runner never applies a name twice), which is what its
+          # admin reads: 1240 lost a table after v0.12.38-rc.1, and the
+          # baseline's admin still writes it.
+          if [ -n "$STAGE_BASELINE" ]; then (cd "$RUNNER_TEMP/baseline" && bun run db:migrate); fi
           bun run db:migrate
           mkdir -p stage-time/site
           # The scenarios' site has searchVIU's chrome (a mega menu in the
