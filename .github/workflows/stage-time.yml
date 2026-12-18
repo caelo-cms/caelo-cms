@@ -53,7 +53,7 @@ on:
         type: boolean
         default: false
       cpu_profile:
-        description: "With the scenarios: CPU profiles of the admin and of each generator run (Bun --cpu-prof-md, in the artifact). Slows the run; time it without."
+        description: "With the scenarios: CPU profiles of the admin and of each generator run (Bun --cpu-prof-md at 100 Hz, in the artifact). Slows the run and grows the admin's memory; time it and read its memory without. At the smallest install's caps with cloud, at most 10000 pages."
         type: boolean
         default: false
       plugins:
@@ -195,6 +195,15 @@ jobs:
           # the generator would pay the caps without them.
           if [ "$STAGE_CLOUD" = "1" ] && [ "$STAGE_PIPELINE" != "1" ]; then
             echo "cloud models the pipeline's store and output: it needs pipeline"; exit 1
+          fi
+          # Bun's profiler keeps every sample until the process ends: at its
+          # 1 ms default the admin grew 15 MB a second through a cold Stage
+          # and its 2 GiB ran out in two minutes at 10,000 pages (run
+          # 50282144433; without the profile it peaked at 633 MB, run
+          # 50283871124). At 100 Hz a 10,000-page sequence fits; a 50,000-page
+          # one in the cloud model does not.
+          if [ "$CPU_PROFILE" = "1" ] && [ "$STAGE_CLOUD" = "1" ] && [ "$SMALLEST_INSTALL" = "1" ] && [ "$SCALE_GATE_PAGES" -gt 10000 ]; then
+            echo "cpu_profile keeps its samples in the admin's 2 GiB: in the cloud model at the smallest install's caps profile at most 10000 pages"; exit 1
           fi
           case "$STAGE_BASELINE" in
             '') ;;
@@ -407,7 +416,7 @@ jobs:
           fi
           if [ "$CPU_PROFILE" = "1" ]; then
             mkdir -p stage-time/profiles
-            export BUN_OPTIONS="--cpu-prof-md --cpu-prof-dir=/workspace/stage-time/profiles"
+            export BUN_OPTIONS="--cpu-prof-md --cpu-prof-interval=10000 --cpu-prof-dir=/workspace/stage-time/profiles"
           fi
           # Epic #1872 — the pipeline: the admin starts each shard through
           # scripts/scale-gate/docker-shard.ts, which runs it in a container
@@ -532,7 +541,7 @@ jobs:
           export CAELO_BENCH_HOST_WORKSPACE="$PWD"
           limits="$limits -e CAELO_STAGE_PIPELINE -e CAELO_PIPELINE_SHARDS -e CAELO_SHARD_CLI -e CAELO_BENCH_HOST_WORKSPACE -e CAELO_PIPELINE_SHARD_VERDICTS -v /var/run/docker.sock:/var/run/docker.sock"
           if [ "$CPU_PROFILE" = "1" ]; then
-            export BUN_OPTIONS="--cpu-prof-md --cpu-prof-dir=/workspace/stage-time/profiles"
+            export BUN_OPTIONS="--cpu-prof-md --cpu-prof-interval=10000 --cpu-prof-dir=/workspace/stage-time/profiles"
           fi
           # shellcheck disable=SC2086 # the limits are separate options
           scripts/scale-gate/stage-time-admin.sh stage-time-admin $limits
