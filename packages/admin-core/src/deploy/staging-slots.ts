@@ -165,7 +165,14 @@ export async function levelIdleSlot(
   objects: SlotObjects,
   opts: { readonly renew?: () => Promise<void> } = {},
 ): Promise<SlotSyncSummary> {
-  const sync = await GcsSlotSync.open(bucket, servedLocation, objects);
+  // Review of #2054 — the lease is confirmed before the open deletes the
+  // slot's manifest, as before every later change.
+  const sync = await GcsSlotSync.open(
+    bucket,
+    servedLocation,
+    objects,
+    opts.renew ? { beforeChange: opts.renew } : {},
+  );
   try {
     return await sync.level(opts.renew ? { renew: opts.renew } : {});
   } catch (e) {
@@ -273,17 +280,21 @@ export class GcsSlotSync {
    * Start syncing the slot `servedLocation` does not name: read its
    * manifest as the base of the diff, then delete it (see the module
    * comment). `objects` carries the per-file writes and copies
-   * ({@link stagingSlotObjects}).
+   * ({@link stagingSlotObjects}). `beforeChange` runs right before the
+   * first change to the slot (its manifest's deletion) and may refuse it
+   * by throwing: a levelling confirms it still holds the slot's lease.
    */
   static async open(
     bucket: Bucket,
     servedLocation: string | null,
     objects: SlotObjects,
+    opts: { readonly beforeChange?: () => Promise<void> } = {},
   ): Promise<GcsSlotSync> {
     const location = stagingSlotLocation(nextStagingSlot(servedLocation));
     const manifestFile = bucket.file(stagedManifestKey(location));
     const previous = await readManifest(manifestFile);
     if (previous !== undefined) {
+      await opts.beforeChange?.();
       await bucketWrite(bucket.name, () => manifestFile.delete({ ignoreNotFound: true }));
     }
     // #1883 — no manifest: a sync stopped halfway; its checkpoints say what
@@ -838,6 +849,9 @@ export class GcsSlotSync {
     // levelling: the copies, the deletes and the manifest, which is written
     // only after a renewal confirmed the slot is still this levelling's.
     const lease = slotLease(opts.renew, opts.renewEveryMs ?? 30_000, opts.now ?? Date.now);
+    // Still this levelling's slot after the reads that opened it: checked
+    // before the first copy, and the renewals count from here.
+    await lease.confirm();
     for (const [path, entry] of Object.entries(served.manifest.files)) {
       await this.#takeWith(path, entry, (key) =>
         this.#objects.copy(stagedFileKey(served.location, path), key),

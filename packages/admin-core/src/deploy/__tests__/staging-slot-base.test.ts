@@ -457,6 +457,8 @@ describe("epic #1872 — a Stage levels the other slot with its build once recor
       renewEveryMs: 0,
     });
     expect(slotADeletes(b)).toBe(120);
+    // Confirmed before the first change (only the manifest the open deleted).
+    expect(deletesAtRenewal[0]).toBe(0);
     expect(deletesAtRenewal.some((n) => n > 0 && n < 120)).toBe(true);
     // The last renewal confirmed the lease after every delete, before the manifest.
     expect(deletesAtRenewal.at(-1)).toBe(120);
@@ -482,6 +484,24 @@ describe("epic #1872 — a Stage levels the other slot with its build once recor
     await cut.abort();
     expect(slotADeletes(lost)).toBe(atFailure);
     expect(renewals).toBeGreaterThan(0);
+  });
+
+  it("opens no slot whose lease is gone: its manifest stays, nothing is copied (review of #2054)", async () => {
+    const b = fakeStagingBucket();
+    await stageAll(b, null, RUN_A, pages(10));
+    await stageAll(b, "_slots/a", RUN_B, { ...pages(10), "p1.html": "one, edited" });
+    const before = b.objects.get(stagedManifestKey("_slots/a"));
+    b.copies.length = 0;
+    await expect(
+      levelIdleSlot(b.bucket, "_slots/b", slotObjectsOf(b), {
+        renew: async () => {
+          throw new Error("another run holds staging slot a");
+        },
+      }),
+    ).rejects.toThrow("another run holds staging slot a");
+    // The slot is another run's now: its manifest and its files are untouched.
+    expect(b.objects.get(stagedManifestKey("_slots/a"))).toEqual(before);
+    expect(b.copies).toEqual([]);
   });
 
   it("leaves a slot it could not finish without a manifest, and the next Stage copies what it needs", async () => {
