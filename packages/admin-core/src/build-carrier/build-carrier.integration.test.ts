@@ -1183,6 +1183,67 @@ describe("epic #1872 — a Stage the admin's own child renders builds in its cal
   });
 });
 
+describe("review of #2054 — a levelling keeps its slot's lease only while it holds it unexpired", () => {
+  it("renews a held lease, and never takes back one that lapsed or that another run took", async () => {
+    const target = (
+      (await withSql(
+        (tx) => tx`SELECT id::text AS id FROM deploy_targets WHERE env = 'staging'`,
+      )) as { id: string }[]
+    )[0]?.id;
+    if (!target) throw new Error("the test site has no staging target");
+    const levelling = crypto.randomUUID();
+    const next = crypto.randomUUID();
+    await withSql(async (tx) => {
+      for (const id of [levelling, next]) {
+        await tx`INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at, lease_expires_at)
+                 VALUES (${id}::uuid, ${target}::uuid, ${HUMAN.actorId}::uuid, 'running', now(),
+                         now() + interval '1 hour')`;
+      }
+    });
+    const renew = async (runId: string) => {
+      const r = await execute(registry, adapter, SYSTEM, "deploy.renew_staging_slot", {
+        runId,
+        ttlMs: 60_000,
+        slot: "b",
+      });
+      if (!r.ok) throw new Error(describeError(r.error));
+      return (r.value as { state: string }).state;
+    };
+    const acquire = async (runId: string) => {
+      const r = await execute(registry, adapter, SYSTEM, "deploy.acquire_staging_slot", {
+        runId,
+        ttlMs: 60_000,
+        slot: "b",
+      });
+      if (!r.ok) throw new Error(describeError(r.error));
+      return (r.value as { acquired: boolean }).acquired;
+    };
+    try {
+      expect(await acquire(levelling)).toBe(true);
+      expect(await renew(levelling)).toBe("renewed");
+      // The levelling stalled past its lease.
+      await withSql(
+        (tx) => tx`UPDATE deploy_leases SET expires_at = now() - interval '1 second'
+                   WHERE name = 'staging-slot-b'`,
+      );
+      expect(await renew(levelling)).toBe("lost");
+      // A renewal by acquiring would have taken it back here; the next Stage takes it.
+      expect(await acquire(next)).toBe(true);
+      expect(await renew(levelling)).toBe("not-held");
+    } finally {
+      for (const runId of [levelling, next]) {
+        await execute(registry, adapter, SYSTEM, "deploy.release_staging_slot", {
+          runId,
+          slot: "b",
+        });
+      }
+      await withSql(
+        (tx) => tx`DELETE FROM deploy_runs WHERE id IN (${levelling}::uuid, ${next}::uuid)`,
+      );
+    }
+  });
+});
+
 describe("epic #1872 — a Stage waiting for the slot the Stage before still levels says why", () => {
   it("shows the wait in its status, and clears it when the wait is over", async () => {
     const target = (

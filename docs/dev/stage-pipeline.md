@@ -1324,9 +1324,11 @@ slot's lease in the transaction that records the run, the tail copies
 exactly the files whose hash differs, deletes what the build lacks and
 writes the served manifest there (the same run: a twin), then gives the
 lease up. It renews that lease through the copies and the deletes, and
-renews it once more right before the manifest; a renewal that fails (the
-lease lapsed and another run holds the slot) stops it there: nothing more
-is deleted and no manifest is written. The next Stage finds its slot
+renews it once more right before the manifest, and only while it still
+holds it unexpired (`deploy.renew_staging_slot`: a lease that lapsed is
+never taken back, since another run may have filled the slot meanwhile).
+A renewal that fails stops it there: nothing more is deleted and no
+manifest is written. The next Stage finds its slot
 identical but for its own changes.
 
 | | Before | Levelled (now) |

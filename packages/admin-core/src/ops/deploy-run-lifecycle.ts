@@ -9,6 +9,8 @@
  *   deploy.renew_run_lease             heartbeat of a run: its own lease and
  *                                      every publish lease it holds
  *   deploy.acquire_staging_publication take the staging-publication lease
+ *   deploy.renew_staging_slot          review of #2054 — keep the lease of one
+ *                                      staging slot only while held unexpired
  *   deploy.acquire_staging_slot        #1877 — take the lease of one staging
  *                                      slot (staging-slot-pin.ts)
  *   deploy.acquire_live_release        take the live-release lease
@@ -47,6 +49,7 @@ import {
   acquireStagingSlotPin,
   releaseOneStagingSlotPin,
   releaseStagingSlotPin,
+  renewOneStagingSlotPin,
   renewStagingSlotPin,
 } from "../deploy/staging-slot-pin.js";
 import { jsonbParam } from "../sql-helpers.js";
@@ -356,6 +359,20 @@ export const acquireStagingSlotOp = defineOperation({
         : { acquired: false, heldByRunId: r.heldBy?.runId ?? null },
     );
   },
+});
+
+export const renewStagingSlotOp = defineOperation({
+  name: "deploy.renew_staging_slot",
+  readScope: "request",
+  // Why human-only: internal step of deploy.trigger (system actor). Review
+  // of #2054 — a Stage's levelling of the other staging slot keeps that
+  // slot's lease only while it holds it unexpired: "lost" or "not-held"
+  // stops the levelling (deploy-trigger.ts levelIdleSlot).
+  actorScope: ["human", "system"],
+  database: "cms_admin",
+  input: z.object({ runId: z.string().uuid(), ttlMs: leaseTtl, slot: z.enum(["a", "b"]) }).strict(),
+  output: z.object({ state: z.enum(["renewed", "lost", "not-held"]) }),
+  handler: async (_ctx, input, tx) => ok({ state: await renewOneStagingSlotPin(tx, input) }),
 });
 
 export const releaseStagingSlotOp = defineOperation({

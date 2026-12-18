@@ -1251,15 +1251,19 @@ function levelIdleSlot(
     try {
       const summary = await publisher.levelStagingSlot?.({
         servedLocation: args.servedLocation,
+        // Review of #2054 — renewed only while still held unexpired: a
+        // lease that lapsed is never taken back (another run may have
+        // filled the slot meanwhile), and the levelling stops.
         renew: async () => {
-          const r = await execute(deps.registry, deps.adapter, sys, "deploy.acquire_staging_slot", {
+          const r = await execute(deps.registry, deps.adapter, sys, "deploy.renew_staging_slot", {
             runId: args.runId,
             ttlMs: args.ttlMs,
             slot: args.slot,
           });
-          if (!r.ok || !(r.value as { acquired: boolean }).acquired) {
+          const state = r.ok ? (r.value as { state: string }).state : null;
+          if (state !== "renewed") {
             throw new Error(
-              `the lease of staging slot ${args.slot} lapsed while it was levelled (${r.ok ? "another run holds it" : describeError(r.error)})`,
+              `the lease of staging slot ${args.slot} was not this levelling's any more (${r.ok ? state : describeError(r.error)})`,
             );
           }
         },
