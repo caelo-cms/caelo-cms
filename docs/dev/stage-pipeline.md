@@ -1597,9 +1597,9 @@ With `smallest_install` and `cloud`, each part is set and read back:
 | Part | Setting | From |
 |---|---|---|
 | Postgres | `postgres:16-alpine` | Cloud SQL's `POSTGRES_16` (the stacks) |
-| Postgres's CPU | 0.2 × (1 − 0.5) / 1.6 vCPU (`cpu.max` 6250 100000) | the f1-micro's sustained share, less Cloud SQL's own processes (`CLOUD_SQL_OWN_SHARE`), on a core 1.6 times slower (`CLOUD_CPU_FACTOR`) |
+| Postgres's CPU | 0.2 × (1 − 0.5) / 1.6 vCPU, on systemd's 1 % steps 0.06 (`cpu.max` 6000 100000) | the f1-micro's sustained share, less Cloud SQL's own processes (`CLOUD_SQL_OWN_SHARE`), on a core 1.6 times slower (`CLOUD_CPU_FACTOR`) |
 | Postgres's disk | `io.max` 600 reads and 600 writes a second, 9.6 MiB/s each way (`scripts/scale-gate/cap-postgres-disk.sh`) | a 20 GB Cloud SQL SSD (`CLOUD_SQL_DISK_GB`) at Persistent Disk SSD's rates per GB |
-| Admin and shards | 1 / 1.6 vCPU each, 2 GiB | Cloud Run's vCPU against this runner's (the shards' compose and facts CPU, 1.5–1.6x) |
+| Admin and shards | 1 / 1.6 vCPU each, 0.62 on the 1 % steps, 2 GiB | Cloud Run's vCPU against this runner's (the shards' compose and facts CPU, 1.5–1.6x) |
 | Bucket and Hosting | `CAELO_BENCH_CLOUD`: each store call a round trip to `scripts/scale-gate/fake-cloud.ts` (a write 55 ms, a read or stat 30 ms, a delete 30 ms, 100 MB/s), each file gzipped, hashed and sent twice as the Firebase upload sends it (`cloud-emulation.ts`); the shards report nothing, so the coordinator polls | the Stages' bucket writes on gcp-firebase (the faces' 256 in 13.5 s, a chunk head 61 ms) |
 
 Still missing from the model: TLS on every call, the slot's

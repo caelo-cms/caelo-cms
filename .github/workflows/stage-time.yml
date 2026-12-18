@@ -386,9 +386,11 @@ jobs:
           # data, written in the container's cgroup as Docker has no update
           # for it). Each is read back and printed.
           if [ "$STAGE_CLOUD" = "1" ]; then
+            # On the 1 % steps systemd's CPU quota takes (Docker's cgroup
+            # driver here rounds 0.0625 up to 0.07): 0.06 and 0.62.
             quota() { awk -v c="$1" 'BEGIN { printf "%d", c * 100000 + 0.5 }'; }
-            pg_cpus=$(awk -v f="$CLOUD_CPU_FACTOR" -v o="$CLOUD_SQL_OWN_SHARE" 'BEGIN { printf "%.4f", 0.2 * (1 - o) / f }')
-            node_cpus=$(awk -v f="$CLOUD_CPU_FACTOR" 'BEGIN { printf "%.4f", 1 / f }')
+            pg_cpus=$(awk -v f="$CLOUD_CPU_FACTOR" -v o="$CLOUD_SQL_OWN_SHARE" 'BEGIN { printf "%.2f", 0.2 * (1 - o) / f }')
+            node_cpus=$(awk -v f="$CLOUD_CPU_FACTOR" 'BEGIN { printf "%.2f", 1 / f }')
             docker update --cpus="$pg_cpus" stage-time-pg >/dev/null
             expect stage-time-pg cpu.max "$(quota "$pg_cpus") 100000"
             scripts/scale-gate/cap-postgres-disk.sh stage-time-pg "$CLOUD_SQL_DISK_GB"
@@ -521,7 +523,7 @@ jobs:
           limits=""
           if [ "$SMALLEST_INSTALL" = "1" ]; then limits="--cpus=1 --memory=2g --memory-swap=2g"; fi
           if [ "$STAGE_CLOUD" = "1" ]; then
-            node_cpus=$(awk -v f="$CLOUD_CPU_FACTOR" 'BEGIN { printf "%.4f", 1 / f }')
+            node_cpus=$(awk -v f="$CLOUD_CPU_FACTOR" 'BEGIN { printf "%.2f", 1 / f }')
             export CAELO_BENCH_SHARD_CPUS="$node_cpus" CAELO_BENCH_CLOUD=http://127.0.0.1:4399
             limits="--cpus=$node_cpus --memory=2g --memory-swap=2g -e CAELO_BENCH_CLOUD -e CAELO_SCALE_GATE_THROWAWAY_DB -e CAELO_BENCH_SHARD_CPUS"
           fi
