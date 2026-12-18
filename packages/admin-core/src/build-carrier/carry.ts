@@ -55,6 +55,7 @@ import {
 import { ADMIN_REQUEST_LIMIT_SECONDS } from "../reporting-jobs/protocol.js";
 import { stageBuildsOnPipeline } from "../stage/pipeline/stage-build.js";
 import type { StagedChats, StageFailure } from "../stage/stage-chats.js";
+import { carryingHere, waitForCarriedEnd } from "./carried-here.js";
 import { BUILD_CARRIER_JOB_ENV_VAR, buildCarrierJobKind } from "./kind.js";
 import {
   actorOf,
@@ -77,10 +78,13 @@ const LIMIT_MARGIN_SECONDS = 2 * 60;
  * The waiting request's look at its order: from this pause, doubling, up to
  * the next. Epic #1872 — at most a second (5 s before): one primary-key
  * read, and the cloud test measured 2 to 6 s between a carried build's end
- * and its caller's answer.
+ * and its caller's answer. While this process carries the order, its end
+ * wakes the request at once (carried-here.ts), and the looks stay 5 s
+ * apart, for what else can end it.
  */
 const FIRST_LOOK_MS = 250;
 const LONGEST_LOOK_MS = 1_000;
+const LONGEST_LOOK_CARRIED_HERE_MS = 5_000;
 
 /** A signal that never aborts (a wait nobody can stop). */
 const NEVER = new AbortController().signal;
@@ -438,8 +442,12 @@ async function waitForOrder(
     }
     const left = until - Date.now();
     if (left <= 0) return { state: "running", id };
-    await abortableSleep(Math.min(pause, left), stopPassedOn ? NEVER : (stopSignal ?? NEVER));
-    pause = Math.min(pause * 2, LONGEST_LOOK_MS);
+    await waitForCarriedEnd(
+      id,
+      Math.min(pause, left),
+      stopPassedOn ? NEVER : (stopSignal ?? NEVER),
+    );
+    pause = Math.min(pause * 2, carryingHere(id) ? LONGEST_LOOK_CARRIED_HERE_MS : LONGEST_LOOK_MS);
   }
 }
 

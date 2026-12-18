@@ -41,6 +41,7 @@ import {
 } from "../reporting-jobs/kind.js";
 import { ADMIN_REQUEST_LIMIT_SECONDS } from "../reporting-jobs/protocol.js";
 import { stageChatSessions } from "../stage/stage-chats.js";
+import { endCarrying, startCarrying } from "./carried-here.js";
 import {
   type BuildOrder,
   type BuildOrderKind,
@@ -138,12 +139,19 @@ export async function runBuildOrder(
   console.info(
     `[build-carrier] ${orderId}: its carrier took the ${order.kind} order ${order.waitedMs} ms after it was written`,
   );
-  const outcome = await runClaimed(deps, orderId, order, {
-    request: request.signal,
-    requestEnded: CARRIER_GONE,
-  });
-  await recordOutcome(deps, orderId, plain(outcome));
-  return answer(outcome);
+  // Epic #1872 — a request waiting on this order in this process is woken
+  // once its outcome is recorded (carried-here.ts).
+  startCarrying(orderId);
+  try {
+    const outcome = await runClaimed(deps, orderId, order, {
+      request: request.signal,
+      requestEnded: CARRIER_GONE,
+    });
+    await recordOutcome(deps, orderId, plain(outcome));
+    return answer(outcome);
+  } finally {
+    endCarrying(orderId);
+  }
 }
 
 /** Why a carried build stopped when its carrier's request ended first. */
