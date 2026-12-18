@@ -264,6 +264,22 @@ describe("#1872 — the coordinator does not take a shard's output on trust", ()
     expect(failed).toContain("before this run's shards started");
   }, 240_000);
 
+  it("refuses a result that names one consumer's attachment more than once, before reading it", async () => {
+    await site.body(site.ids.team as string, "The team, before a repeated attachment", null);
+    const failed = await stageAttacked(async (runId, chunk) => {
+      const resultPath = pathOf(pipelineKeys.result(runId, chunk));
+      const result = JSON.parse(await readFile(resultPath, "utf8")) as {
+        attachments?: unknown[];
+      };
+      const [first] = result.attachments ?? [];
+      expect(first).toBeDefined();
+      // The same (valid) attachment, named forty times: each read would hold its bytes.
+      result.attachments = Array.from({ length: 40 }, () => first);
+      await writeFile(resultPath, JSON.stringify(result));
+    });
+    expect(failed).toContain("more than once");
+  }, 240_000);
+
   it("stores no check verdict an untrusted shard reports clean; a trusted shard's are stored", async () => {
     const stored = async (): Promise<number> =>
       Number(

@@ -415,6 +415,10 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
     const head = step("The same Stages built by this commit (paired against the baseline)");
     expect(head?.if).toBe("env.STAGE_SCENARIOS == '1' && env.STAGE_BASELINE != ''");
     expect(head?.run).toContain("echo 3 | sudo tee /proc/sys/vm/drop_caches");
+    // The baseline's pass starts from the same cold state.
+    const first = capRun.indexOf("echo 3 | sudo tee /proc/sys/vm/drop_caches");
+    expect(first).toBeGreaterThan(capRun.indexOf("VACUUM (ANALYZE)"));
+    expect(first).toBeLessThan(capRun.indexOf("scripts/scale-gate/stage-time-admin.sh"));
     expect(head?.run).toContain('--sequence "rebuild,$STAGE_SEQUENCE"');
     expect(head?.run).toContain("--label head");
     expect(parseSequence("rebuild,update")).toEqual(["rebuild", "update"]);

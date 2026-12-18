@@ -356,6 +356,17 @@ jobs:
           done
           docker exec stage-time-pg psql -X -At -U "$POSTGRES_USER" -d cms_admin \
             -c "SELECT pg_size_pretty(sum(pg_database_size(datname))) FROM pg_database"
+          # A baseline's two passes start alike: Postgres started again and
+          # the host's page cache dropped, here and before this commit's pass.
+          if [ -n "$STAGE_BASELINE" ]; then
+            docker restart -t 60 stage-time-pg >/dev/null
+            sync
+            echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+            for i in $(seq 1 90); do
+              docker exec stage-time-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" && break
+              sleep 1
+            done
+          fi
           # Each check prints what it read before it compares.
           expect() {
             got=$(docker exec "$1" cat "/sys/fs/cgroup/$2")

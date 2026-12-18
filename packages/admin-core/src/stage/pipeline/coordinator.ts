@@ -1608,12 +1608,22 @@ export async function runPipelineBuild(
         if (!result.ok) {
           throw new PipelineRunError(result.error.message, result.error.kind === "refusal");
         }
+        // At most one attachment per consumer that attaches, named before a
+        // byte of any is read: a result is untrusted, and the same 64 MiB
+        // attachment named over and over would be read and held each time.
+        const named = new Set<string>();
         for (const att of result.attachments ?? []) {
           if (!attaching.some((c) => c.name === att.consumer)) {
             throw new PipelineRunError(
               `chunk ${index} carries an attachment of ${att.consumer}, which attaches nothing here`,
             );
           }
+          if (named.has(att.consumer)) {
+            throw new PipelineRunError(
+              `the result of chunk ${index} names the attachment of ${att.consumer} more than once, and is refused. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
+            );
+          }
+          named.add(att.consumer);
         }
         // Each is a stat and a range read on a bucket: asked side by side,
         // the chunk costs two round trips instead of eight.
