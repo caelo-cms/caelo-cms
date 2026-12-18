@@ -31,6 +31,9 @@ import { gzipHostingBytes } from "@caelo-cms/static-generator";
 
 const HEADER_BYTES = 10;
 
+/** {@link memberHeader}, once made. */
+let header: Uint8Array | null = null;
+
 /**
  * The header the coordinator frames every member with: the one its own
  * Hosting gzip writes (`gzipHostingBytes`: ID1 ID2, CM 8, no flags, MTIME
@@ -39,11 +42,17 @@ const HEADER_BYTES = 10;
  * the publisher later gzips again from its plain bytes (a kept file Hosting
  * no longer has) comes out framed as the member Hosting was given.
  */
-export const MEMBER_HEADER = Uint8Array.from(
-  gzipHostingBytes(new Uint8Array(0)).subarray(0, HEADER_BYTES),
-);
-if (MEMBER_HEADER[3] !== 0) {
-  throw new Error("the Hosting gzip writes header fields: a member could not be framed as it");
+export function memberHeader(): Uint8Array {
+  // Made on first use, not at import: the admin's build imports this
+  // module to analyse its routes, outside Bun.
+  if (header === null) {
+    const made = Uint8Array.from(gzipHostingBytes(new Uint8Array(0)).subarray(0, HEADER_BYTES));
+    if (made[3] !== 0) {
+      throw new Error("the Hosting gzip writes header fields: a member could not be framed as it");
+    }
+    header = made;
+  }
+  return header;
 }
 const TRAILER_BYTES = 8;
 
@@ -118,9 +127,10 @@ export function takeMember(member: Uint8Array, size: number, what: string): Pack
   }
   // A copy either way: the output holds a file's gzip until it is
   // uploaded, and a view would keep the whole pack alive with it.
-  const framed = MEMBER_HEADER.every((b, i) => member[i] === b);
+  const frame = memberHeader();
+  const framed = frame.every((b, i) => member[i] === b);
   const gzip = framed
     ? Buffer.from(member)
-    : Buffer.concat([MEMBER_HEADER, deflate, trailer], member.length);
+    : Buffer.concat([frame, deflate, trailer], member.length);
   return { plain, gzip };
 }

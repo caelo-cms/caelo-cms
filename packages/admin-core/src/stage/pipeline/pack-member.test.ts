@@ -9,7 +9,7 @@
 import { describe, expect, it } from "bun:test";
 import { crc32, deflateRawSync } from "node:zlib";
 import { gzipHostingBytes } from "@caelo-cms/static-generator";
-import { MEMBER_HEADER, PackMemberError, takeMember } from "./pack-member.js";
+import { memberHeader, PackMemberError, takeMember } from "./pack-member.js";
 
 const page = Buffer.from(`<!doctype html><title>A page</title>${"<p>words</p>".repeat(400)}`);
 
@@ -26,7 +26,7 @@ function member(parts: {
   trailer.writeUInt32LE(parts.crc ?? crc32(page), 0);
   trailer.writeUInt32LE(parts.size ?? page.length, 4);
   return Buffer.concat([
-    parts.header ?? MEMBER_HEADER,
+    parts.header ?? memberHeader(),
     deflate,
     ...(parts.after ? [parts.after] : []),
     trailer,
@@ -43,14 +43,14 @@ describe("a pack's gzip member, taken as untrusted input", () => {
     // publisher gzips again from its plain bytes hashes as Hosting's copy
     // (static-publisher-firebase.ts #keptBytes).
     expect(Buffer.from(taken.gzip).equals(Buffer.from(gz))).toBe(true);
-    expect(Buffer.from(taken.gzip.subarray(0, 10)).equals(Buffer.from(MEMBER_HEADER))).toBe(true);
+    expect(Buffer.from(taken.gzip.subarray(0, 10)).equals(Buffer.from(memberHeader()))).toBe(true);
     expect(Bun.gunzipSync(taken.gzip as Uint8Array<ArrayBuffer>).length).toBe(page.length);
   });
 
   it("frames a member written elsewhere (MTIME, XFL, OS) with the coordinator's header", () => {
     const elsewhere = Uint8Array.of(0x1f, 0x8b, 0x08, 0x00, 1, 2, 3, 4, 0x02, 0x13);
     const taken = takeMember(member({ header: elsewhere }), page.length, "the page");
-    expect(Buffer.from(taken.gzip.subarray(0, 10)).equals(Buffer.from(MEMBER_HEADER))).toBe(true);
+    expect(Buffer.from(taken.gzip.subarray(0, 10)).equals(Buffer.from(memberHeader()))).toBe(true);
     expect(Buffer.from(Bun.gunzipSync(taken.gzip as Uint8Array<ArrayBuffer>)).equals(page)).toBe(
       true,
     );
@@ -58,7 +58,7 @@ describe("a pack's gzip member, taken as untrusted input", () => {
 
   it("refuses header fields: a name, a comment, an extra field, a header CRC", () => {
     for (const flag of [0x08, 0x10, 0x04, 0x02, 0x01]) {
-      const header = Uint8Array.from(MEMBER_HEADER);
+      const header = Uint8Array.from(memberHeader());
       header[3] = flag;
       expect(() => takeMember(member({ header }), page.length, "the page")).toThrow(
         PackMemberError,
@@ -83,7 +83,7 @@ describe("a pack's gzip member, taken as untrusted input", () => {
   it("refuses a gzip bomb: inflating stops past the size the index names", () => {
     const zeros = Buffer.alloc(64 * 1024 * 1024);
     const bomb = Buffer.concat([
-      MEMBER_HEADER,
+      memberHeader(),
       deflateRawSync(zeros),
       Buffer.from(Uint32Array.of(crc32(zeros), zeros.length).buffer),
     ]);
