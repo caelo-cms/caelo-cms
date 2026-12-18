@@ -370,7 +370,7 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
       "docker update --cpus=0.2 stage-time-pg",
       'limits="--cpus=1 --memory=2g --memory-swap=2g"',
       'export BUN_OPTIONS="--cpu-prof-md',
-      "scripts/scale-gate/stage-time-admin.sh stage-time-admin $limits",
+      'scripts/scale-gate/stage-time-admin.sh" stage-time-admin $limits',
       'expect stage-time-admin memory.max "2147483648"',
     ].map((needle) => capRun.indexOf(needle));
     expect(order.every((at) => at >= 0)).toBe(true);
@@ -403,15 +403,27 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
       "scripts/scale-gate/fake-cloud.ts --port 4399",
       "export CAELO_BENCH_CLOUD=http://127.0.0.1:4399",
       'expect stage-time-admin cpu.max "$(quota "$node_cpus") 100000"',
-      "export STAGE_TIME_ADMIN_BUILD=build-base",
     ]) {
       expect(capRun).toContain(needle);
     }
-    // A baseline: built in a worktree of its own, then this commit's pass
-    // after Postgres started again with its caches dropped.
-    expect(step("Build the baseline's admin")?.run).toContain(
-      'cp -R "$RUNNER_TEMP/baseline/apps/admin/build" apps/admin/build-base',
+    // A baseline: built in a worktree of its own, its pass run wholly from
+    // there (its admin and its shards: their pipeline format and the code
+    // digests they compare are its own), with stage-time/ bound into it;
+    // then this commit's pass after Postgres started again with its caches
+    // dropped.
+    const baseline = step("Build the baseline's admin")?.run ?? "";
+    expect(baseline).toContain('git worktree add --detach "$RUNNER_TEMP/baseline" FETCH_HEAD');
+    expect(baseline).toContain(
+      'grep -rqF CAELO_BENCH_CLOUD "$RUNNER_TEMP/baseline/apps/admin/build"',
     );
+    for (const needle of [
+      'admin_root="$RUNNER_TEMP/baseline"',
+      'sudo mount --bind "$PWD/stage-time" "$admin_root/stage-time"',
+      'export CAELO_BENCH_HOST_WORKSPACE="$admin_root"',
+      '(cd "$admin_root" && "$GITHUB_WORKSPACE/scripts/scale-gate/stage-time-admin.sh" stage-time-admin $limits)',
+    ]) {
+      expect(capRun).toContain(needle);
+    }
     const head = step("The same Stages built by this commit (paired against the baseline)");
     expect(head?.if).toBe("env.STAGE_SCENARIOS == '1' && env.STAGE_BASELINE != ''");
     expect(head?.run).toContain("echo 3 | sudo tee /proc/sys/vm/drop_caches");
