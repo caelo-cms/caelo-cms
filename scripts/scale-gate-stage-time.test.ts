@@ -38,6 +38,7 @@ import {
   partOf,
   perPageOf,
   type ScenarioRun,
+  shardCpuPerPage,
 } from "./scale-gate/stage-scenarios.ts";
 import {
   judge,
@@ -421,6 +422,14 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
     expect(step("Check the inputs")?.run).toContain(
       'if [ "$STAGE_CLOUD" = "1" ] && [ "$STAGE_PAIRED" = "1" ]; then',
     );
+    // The model is the pipeline's: the generator would pay the caps alone.
+    expect(step("Check the inputs")?.run).toContain(
+      'if [ "$STAGE_CLOUD" = "1" ] && [ "$STAGE_PIPELINE" != "1" ]; then',
+    );
+    // This commit's pass has the first pass's caps, also without smallest_install.
+    expect(head?.run).toContain(
+      'if [ "$SMALLEST_INSTALL" = "1" ]; then limits="--cpus=1 --memory=2g --memory-swap=2g"; fi',
+    );
   });
 
   it("starts the admin under test with what a measured Stage needs", () => {
@@ -603,6 +612,21 @@ describe("a Stage's resources phase by phase (stage-accounting.ts)", () => {
     expect(() => anonOf("file 1\n")).toThrow("no anon line");
     expect(oomKillsOf("low 0\nhigh 0\nmax 12\noom 1\noom_kill 1\noom_group_kill 0\n")).toBe(1);
     expect(() => oomKillsOf("max 0\n")).toThrow("no oom_kill line");
+  });
+});
+
+describe("the pipeline's shards' CPU per page (perf/stage-cloud-bounds)", () => {
+  it("adds the shards' steps per page rendered, without their start; none for the generator", () => {
+    const phases = [
+      { phase: "generator.shard.compose", ms: 9000, cpuMs: 8000 },
+      { phase: "generator.shard.consumer.quality:facts", ms: 4000, cpuMs: 4000 },
+      { phase: "generator.shard.csp-scan", ms: 1000, cpuMs: 1000 },
+      { phase: "generator.shard.minify", ms: 1000, cpuMs: 1000 },
+      { phase: "generator.shard.start.boot", ms: 3000, cpuMs: 3000 },
+      { phase: "generator.chunks", ms: 20000, cpuMs: 500 },
+    ];
+    expect(shardCpuPerPage(phases, 1000)).toEqual({ compose: 8, facts: 4, csp: 1, all: 14 });
+    expect(shardCpuPerPage([{ phase: "generator.compose", ms: 1, cpuMs: 1 }], 10)).toBeNull();
   });
 });
 

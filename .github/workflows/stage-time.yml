@@ -191,6 +191,11 @@ jobs:
           if [ "$STAGE_CLOUD" = "1" ] && [ "$STAGE_PAIRED" = "1" ]; then
             echo "cloud measures the pipeline as Google Cloud runs it; paired compares the generator with the pipeline and is not modelled: compare two commits with baseline instead"; exit 1
           fi
+          # The bucket's and Hosting's costs are the pipeline's (stage-build.ts):
+          # the generator would pay the caps without them.
+          if [ "$STAGE_CLOUD" = "1" ] && [ "$STAGE_PIPELINE" != "1" ]; then
+            echo "cloud models the pipeline's store and output: it needs pipeline"; exit 1
+          fi
           case "$STAGE_BASELINE" in
             '') ;;
             *[!a-zA-Z0-9._/-]*) echo "baseline must be a commit or a branch name, got '$STAGE_BASELINE'"; exit 1 ;;
@@ -501,7 +506,9 @@ jobs:
           if [ "$STAGE_CLOUD" = "1" ]; then
             scripts/scale-gate/cap-postgres-disk.sh stage-time-pg "$CLOUD_SQL_DISK_GB"
           fi
-          limits="--cpus=1 --memory=2g --memory-swap=2g"
+          # The same caps as the first pass (the step before the cold Stage).
+          limits=""
+          if [ "$SMALLEST_INSTALL" = "1" ]; then limits="--cpus=1 --memory=2g --memory-swap=2g"; fi
           if [ "$STAGE_CLOUD" = "1" ]; then
             node_cpus=$(awk -v f="$CLOUD_CPU_FACTOR" 'BEGIN { printf "%.4f", 1 / f }')
             export CAELO_BENCH_SHARD_CPUS="$node_cpus" CAELO_BENCH_CLOUD=http://127.0.0.1:4399

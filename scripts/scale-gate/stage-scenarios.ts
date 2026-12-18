@@ -947,6 +947,31 @@ export function perPageOf(
   };
 }
 
+/**
+ * perf/stage-cloud-bounds — the pipeline's shards' CPU per page they
+ * rendered, by step: composing, the quality facts, the CSP scan, and all
+ * of it (the shards' phases, without their start). Null for a Stage the
+ * generator built or that rendered no page.
+ */
+export function shardCpuPerPage(
+  phases: readonly RunPhase[],
+  rendered: number,
+): { compose: number; facts: number; csp: number; all: number } | null {
+  const shard = phases.filter(
+    (p) => /^(deploy\.)?generator\.shard\./.test(p.phase) && !/\.shard\.start\./.test(p.phase),
+  );
+  if (shard.length === 0 || rendered === 0) return null;
+  const cpu = (pattern: RegExp) =>
+    shard.filter((p) => pattern.test(p.phase)).reduce((sum, p) => sum + (p.cpuMs ?? 0), 0);
+  const per = (ms: number) => Math.round((ms / rendered) * 100) / 100;
+  return {
+    compose: per(cpu(/\.shard\.compose$/)),
+    facts: per(cpu(/\.shard\.consumer\.quality:facts$/)),
+    csp: per(cpu(/\.shard\.csp-scan$/)),
+    all: per(cpu(/./)),
+  };
+}
+
 /** The change a scenario makes before its Stage. */
 async function change(
   scenario: Scenario,
@@ -1118,6 +1143,20 @@ export function formatScenarios(result: ScenarioResult): string {
       (r) =>
         `| ${stageName(r)} | ${r.perPage.pages} | ${r.perPage.rendered ?? "all"} | ${cell(r.perPage.postgresCpuMs, 2)} | ${cell(r.perPage.postgresThrottledMs, 2)} | ${cell(r.perPage.adminCpuMs, 2)} |`,
     ),
+    "",
+    "The pipeline's shards' CPU per page they rendered (the work a Stage that renders every page pays on its shards):",
+    "",
+    "| Stage | rendered | compose ms/page | quality facts ms/page | CSP scan ms/page | all shard steps ms/page |",
+    "|---|---|---|---|---|---|",
+    ...result.runs.flatMap((r) => {
+      const rendered = r.perPage.rendered ?? r.perPage.pages;
+      const cost = shardCpuPerPage(r.phases, rendered);
+      return cost === null
+        ? []
+        : [
+            `| ${stageName(r)} | ${rendered} | ${cost.compose} | ${cost.facts} | ${cost.csp} | ${cost.all} |`,
+          ];
+    }),
     "",
     `| Stage | ${BREAKDOWN_PARTS.join(" | ")} |`,
     `|---|${BREAKDOWN_PARTS.map(() => "---").join("|")}|`,
