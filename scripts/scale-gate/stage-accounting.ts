@@ -523,7 +523,7 @@ const TABLE_RULES: ReadonlyArray<readonly [StatementFamily, RegExp]> = [
   ],
   [
     "build record",
-    /\bstage_(page_records|page_records_pending|build_\w+|run_pages|pages|output_commits|run_plugin_reads)\b|\bstaged_page_changes\b|\bdeploy_(runs|leases)\b|\bbuild_orders\b/,
+    /\bstage_(page_records|page_records_pending|build_\w+|run_pages|pages|output_commits|run_plugin_reads)\b|\bstage_pipeline_\w+|\bstaged_page_changes\b|\bdeploy_(runs|leases)\b|\bbuild_orders\b/,
   ],
   ["feed deliveries/findings", /\bplugin_feed_\w+|\bplugin_draft_feed_states\b/],
   [

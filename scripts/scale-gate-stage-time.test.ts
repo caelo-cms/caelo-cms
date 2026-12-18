@@ -614,6 +614,9 @@ describe("a Stage's statement families", () => {
         "key rows",
       ],
       ["INSERT INTO stage_page_dep_own_keys (target_id, page_id, key) SELECT $1", "key rows"],
+      // The pipeline's record (epic #1872): its page rows, changes, chunks and keys.
+      ["INSERT INTO stage_pipeline_pages (target_id, page_id) SELECT $1", "build record"],
+      ["UPDATE stage_pipeline_changes SET gen_to = $1 WHERE target_id = $2", "build record"],
       [
         "INSERT INTO stage_reference_pages AS x (target_id, page_id) SELECT $1",
         "reference records",
