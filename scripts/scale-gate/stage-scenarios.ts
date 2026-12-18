@@ -1346,18 +1346,19 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
               const killed = timeline.oomKillsSince();
               if (killed.admin > 0 || killed.postgres > 0) {
                 throw new Error(
-                  `the kernel killed ${killed.admin} process(es) in the admin container and ${killed.postgres} in Postgres's for memory during the Stage (memory.events oom_kill); it would wait without a word`,
+                  `the kernel killed ${killed.admin} process(es) in the admin container and ${killed.postgres} in Postgres's for memory during the Stage (memory.events oom_kill); it would wait without a word. ${timeline.adminAnonCurve()}`,
                 );
               }
               // A container that stopped answers no read: the Stage it ran is over.
               const lost = timeline.snapshot().errors;
               if (lost.length > 0) {
                 throw new Error(
-                  `a container stopped during the Stage (admin: ${await containerState(containers.admin)}; postgres: ${await containerState(containers.postgres)}): ${lost.join("; ")}`,
+                  `a container stopped during the Stage (admin: ${await containerState(containers.admin)}; postgres: ${await containerState(containers.postgres)}): ${lost.join("; ")}. ${timeline.adminAnonCurve()}`,
                 );
               }
+              const anon = timeline.adminAnonMb();
               console.log(
-                `[scenarios] ${scenario} after ${probe.t} s: ${JSON.stringify(probe).slice(0, 4000)}`,
+                `[scenarios] ${scenario} after ${probe.t} s${anon ? ` (admin's own memory ${anon.now} MB, most ${anon.peak} MB)` : ""}: ${JSON.stringify(probe).slice(0, 4000)}`,
               );
             },
           },

@@ -233,6 +233,37 @@ export class ResourceTimeline {
     return { admin: [...this.#admin], postgres: [...this.#postgres], errors: [...this.#errors] };
   }
 
+  /**
+   * The admin's own memory (anonymous: its processes', not the page cache)
+   * at the last sample and the most since sampling began, MB: a Stage that
+   * runs out of memory shows where it was going in its progress lines.
+   */
+  adminAnonMb(): { readonly now: number; readonly peak: number } | null {
+    const last = this.#admin[this.#admin.length - 1];
+    if (last === undefined) return null;
+    let peak = 0;
+    for (const s of this.#admin) peak = Math.max(peak, s.anonBytes);
+    return { now: Math.round(last.anonBytes / 1048576), peak: Math.round(peak / 1048576) };
+  }
+
+  /**
+   * The admin's own memory over the last `seconds` of samples, one figure
+   * (MB) per `stepSeconds`: how a container that ran out of memory got there.
+   */
+  adminAnonCurve(seconds = 120, stepSeconds = 5): string {
+    const last = this.#admin[this.#admin.length - 1];
+    if (last === undefined) return "no sample of the admin";
+    const from = last.t - seconds * 1000;
+    const figures: number[] = [];
+    let next = from;
+    for (const s of this.#admin) {
+      if (s.t < next) continue;
+      figures.push(Math.round(s.anonBytes / 1048576));
+      next = s.t + stepSeconds * 1000;
+    }
+    return `the admin's own memory over its last ${seconds} s, MB every ${stepSeconds} s: ${figures.join(", ")}`;
+  }
+
   /** Processes the kernel killed for memory in each container since sampling began. */
   oomKillsSince(): { readonly admin: number; readonly postgres: number } {
     const since = (s: readonly CgroupSample[]) =>

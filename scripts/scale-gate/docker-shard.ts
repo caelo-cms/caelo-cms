@@ -33,8 +33,16 @@ function arg(name: string): string | undefined {
   return at === -1 ? undefined : process.argv[at + 1];
 }
 
+/**
+ * A call to the Docker API. `timeout: false` takes away Bun's idle timeout
+ * (5 minutes without a byte, `BUN_CONFIG_HTTP_IDLE_TIMEOUT`): the logs
+ * follow and the wait stay silent while a shard waits for its input, and a
+ * Stage as slow as the cloud's keeps a shard that long. With the timeout
+ * this script ended with "TimeoutError" while its shard still rendered
+ * (stage-time run 50273056587), a failure no render task has.
+ */
 async function docker(path: string, init: RequestInit = {}): Promise<Response> {
-  return fetch(`http://docker${path}`, { ...init, unix: SOCKET } as RequestInit);
+  return fetch(`http://docker${path}`, { ...init, unix: SOCKET, timeout: false } as RequestInit);
 }
 
 /** Pass the container's output on: stdout lines to stdout, stderr to stderr. */
