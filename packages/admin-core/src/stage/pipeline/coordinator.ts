@@ -116,6 +116,7 @@ import {
   openGeneration,
   pagesWithFindings,
   pagesWithOwnChanges,
+  pagesWithRows,
   purged,
   type RecordFacts,
   type RecordSession,
@@ -587,10 +588,23 @@ interface PlannedRecord {
   readonly summaryRun: string | null;
   /**
    * Per segment, the run whose object holds the record's page rows
-   * (record-segments.ts); null: the record keeps none (no record yet, or
-   * one of an earlier version, or one that could not be read).
+   * (record-segments.ts), as the committed record names them; null: it
+   * names none (no record yet, or one of an earlier version).
    */
   readonly recordSegments: Readonly<Record<string, string>> | null;
+  /**
+   * The segments it names could not be read: the Stage builds every page
+   * without the rows, and what the lost rows named of earlier runs (their
+   * kept packs and content objects) goes with this Stage's commit.
+   */
+  readonly recordUnread: boolean;
+  /**
+   * Pages with key or finding rows in Postgres that the page rows read do
+   * not name: set when there was a record and its page rows could not be
+   * read (or were of an earlier version). The ones that left the site are
+   * closed as gone, so a deleted page's finding stops standing.
+   */
+  readonly unnamed: readonly string[];
   /** Where the plan spent its time (`plan.<part>`). */
   readonly phases: readonly PhaseTiming[];
 }
@@ -776,6 +790,14 @@ async function planRun(
   return deps.inTx("stage_pipeline.plan", async (tx) => {
     const groups = await loadKeyGroups(tx, targetId);
     const withFindings = await pagesWithFindings(tx, targetId);
+    // A record whose page rows are not what Postgres's rows were written
+    // with: the pages its key and finding rows name come from Postgres
+    // (Codex review of #2055: else a page deleted meanwhile keeps a
+    // finding that blocks Publish live).
+    const unnamed =
+      state.gen > 0 && (unreadable !== null || namedSegments === null)
+        ? (await pagesWithRows(tx, targetId)).filter((id) => !recorded.has(id))
+        : [];
     const changes = await loadChanges(tx, targetId, args.record.keysThrough);
     const built = new Set([...recorded].filter(([, r]) => r.built).map(([id]) => id));
     parts.lap("groups-findings-changes");
@@ -900,7 +922,9 @@ async function planRun(
       faceSegments: base === null ? null : faceSegments,
       entrySegments,
       summaryRun,
-      recordSegments: unreadable === null ? namedSegments : null,
+      recordSegments: namedSegments,
+      recordUnread: unreadable !== null,
+      unnamed,
       phases: parts.phases,
     };
   });
@@ -2471,7 +2495,9 @@ export async function runPipelineBuild(
           content: null,
         });
       }
-      const gone = [...session.recorded.keys()].filter((id) => !planned.faces.has(id));
+      const gone = [...new Set([...session.recorded.keys(), ...planned.unnamed])].filter(
+        (id) => !planned.faces.has(id),
+      );
       let slot = -1;
       for (let at = 0; at < unbuilt.length; at += UNBUILT_ROWS, slot -= 1) {
         const rows = unbuilt.slice(at, at + UNBUILT_ROWS);
@@ -2547,13 +2573,14 @@ export async function runPipelineBuild(
       // content object goes (another code of the content read), the rows
       // this run did not write lose their pointer to one, and every
       // segment is written.
-      const recordBefore = planned.recordSegments ?? {};
+      const named = planned.recordSegments ?? {};
       const recordedBySegment = rowsBySegment(session.recorded);
       const next = nextRecord as NextRecord;
       const rewrite = new Set(next.segments());
       if (planned.contentReset)
         for (const segment of recordedBySegment.keys()) rewrite.add(segment);
-      const recordNow: Record<string, string> = { ...recordBefore };
+      // Rows that could not be read are no rows: no segment of them stays.
+      const recordNow: Record<string, string> = planned.recordUnread ? {} : { ...named };
       let recordBytes = 0;
       await runBatched([...rewrite].sort(), SEGMENT_WRITES, async (segment: string) => {
         const text = next.segmentText(
@@ -2567,11 +2594,27 @@ export async function runPipelineBuild(
           await deps.backend.store.put(pipelineKeys.recordSegment(runId, segment), text);
           recordNow[segment] = runId;
         }
-        const old = recordBefore[segment];
-        if (old !== undefined && old !== runId) {
-          retire.push(pipelineKeys.recordSegment(old, segment));
-        }
       });
+      // Each object the record named that it names no more goes.
+      for (const [segment, old] of Object.entries(named)) {
+        if (recordNow[segment] !== old) retire.push(pipelineKeys.recordSegment(old, segment));
+      }
+      if (planned.recordUnread) {
+        // What the unread rows named of earlier runs is known by run only:
+        // the runs the record names a part of. This Stage keeps none of
+        // their packs or content (it reads every page from Postgres).
+        const runs = new Set<string>([
+          ...Object.values(named),
+          ...Object.values(planned.faceSegments ?? {}),
+          ...Object.values(planned.entrySegments ?? {}),
+          ...(planned.summaryRun === null ? [] : [planned.summaryRun]),
+        ]);
+        runs.delete(runId);
+        for (const run of runs) {
+          retireRuns.add(run);
+          retire.push(`${pipelineKeys.contentPrefix(run)}/`);
+        }
+      }
       recordSegmentsNow = recordNow;
       storedKb.record = Math.ceil(recordBytes / 1024);
       // The key groups of the generation: how many built pages name each
