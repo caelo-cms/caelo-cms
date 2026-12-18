@@ -979,7 +979,22 @@ Rows a commit supersedes (`gen_to` at or below the committed generation) are
 collected after it, by the committed run's log, a few chunks per transaction,
 off the Stage's path; a Stage that finds some left (the collection was cut
 short) collects them before it writes. The kept objects no row names any
-more go with them.
+more go with them. The collection runs after the commit's transaction has
+released the staging publication, beside the next Stage, so it removes
+nothing a Stage reads: the key groups no page row of the new generation
+names (`retireGroups`) go in the commit's own transaction. Taken after it,
+a group the next Stage had planned with (it takes a stored group whose keys
+its pages read, without storing it again) would go from under its rows
+(`pipeline-record-groups.integration.test.ts`).
+
+**A record whose page rows cannot be read** (a segment the state names is
+gone or is no segment) builds every page without them, which leaves the
+Stage without the old rows' account of what left the site. The pages that
+Postgres's key and finding rows still name come from Postgres instead
+(`pagesWithRows`), and those that left are closed as gone: a deleted page's
+finding stops standing in the link check Publish live refuses on. The
+unread segments go on the purge list, and so does what the runs the record
+named kept (their packs and content objects): this Stage keeps none of it.
 
 **What a Stage changes against live** (the set Publish live ships with it)
 is kept by generation too (`staged-changes.ts`, migration 1242). The

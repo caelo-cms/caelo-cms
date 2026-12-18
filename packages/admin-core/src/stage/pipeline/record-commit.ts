@@ -120,6 +120,13 @@ export async function commitPipelineRecord(
     contentCode: CONTENT_READ_CODE,
     purge: purgeOf(record),
   });
+  // The key groups no row of this generation names go with the commit:
+  // this transaction also releases the staging publication, so the next
+  // Stage plans with them gone and stores any it needs again. Collected
+  // after the release, a group the next Stage had planned with (taken
+  // from the record, not stored anew) would go from under its rows
+  // (Codex review of #2055).
+  await collectGroups(tx, record.targetId, record.retireGroups);
   // What the Stage changes against live, for the Publish live that ships it.
   await recordPipelineChanges(tx, {
     runId,
@@ -143,10 +150,24 @@ export async function commitPipelineRecord(
   }
 }
 
+/** Test seam: awaited as a collection begins (null: nothing). */
+let beforeCollection: ((runId: string) => Promise<void>) | null = null;
+
+/**
+ * Test seam — hold every collection at its start: the next Stage can run
+ * in between, as it can in production once the commit has released the
+ * staging publication.
+ */
+export function setBeforeCollectionForTests(hook: ((runId: string) => Promise<void>) | null): void {
+  beforeCollection = hook;
+}
+
 /**
  * Collect what the committed generation superseded: the closed rows, by
- * the run's chunk log, the key groups no row names any more, and the kept
- * objects nothing names any more.
+ * the run's chunk log, and the kept objects nothing names any more. It
+ * runs after the staging publication is released, beside the next Stage:
+ * nothing it removes is anything a Stage reads (the key groups went with
+ * the commit, `commitPipelineRecord`).
  */
 export async function collectPipelineRecord(
   deps: {
@@ -156,6 +177,7 @@ export async function collectPipelineRecord(
   runId: string,
   record: PipelineRecordSummary,
 ): Promise<void> {
+  await beforeCollection?.(runId);
   while (
     await deps.inTx("stage_pipeline.collect", (tx) =>
       collectSuperseded(tx, record.targetId, runId, record.gen),
@@ -163,9 +185,6 @@ export async function collectPipelineRecord(
   ) {
     // A few chunks of the log per transaction.
   }
-  await deps.inTx("stage_pipeline.collect", (tx) =>
-    collectGroups(tx, record.targetId, record.retireGroups),
-  );
   // The store's part: the commit put these on the target's purge list, so
   // a deletion that is cut short here is finished by the next Stage.
   const purge = purgeOf(record);

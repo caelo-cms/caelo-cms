@@ -323,9 +323,10 @@ export async function collectSuperseded(
 }
 
 /**
- * Remove the key groups `hashes` of the target, which no row of the
- * committed record names (the Stage that committed it says which): each
- * group's keys with it. A group a later Stage stores again is written anew.
+ * Remove the key groups `hashes` of the target, which no row of the record
+ * being committed names (the Stage that commits it says which), in the
+ * commit's transaction: each group's keys with it. A group a later Stage
+ * needs again it stores anew.
  */
 export async function collectGroups(
   tx: TransactionRunner,
@@ -441,6 +442,21 @@ export async function pagesWithFindings(
     WHERE f.target_id = ${targetId}::uuid AND f.gen_to IS NULL
   `)) as unknown as { page_id: string }[];
   return new Set(rows.map((r) => r.page_id));
+}
+
+/**
+ * The pages with key or finding rows that stand: what Postgres names of
+ * the record when its page rows cannot be read.
+ */
+export async function pagesWithRows(tx: TransactionRunner, targetId: string): Promise<string[]> {
+  const rows = (await tx.execute(sql`
+    SELECT f.page_id::text AS page_id FROM stage_pipeline_findings f
+    WHERE f.target_id = ${targetId}::uuid AND f.gen_to IS NULL
+    UNION
+    SELECT k.page_id::text AS page_id FROM stage_pipeline_keys k
+    WHERE k.target_id = ${targetId}::uuid AND k.gen_to IS NULL
+  `)) as unknown as { page_id: string }[];
+  return rows.map((r) => r.page_id);
 }
 
 /**
