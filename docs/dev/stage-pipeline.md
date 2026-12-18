@@ -1654,6 +1654,54 @@ dropped, stages them again from a rebuild (`rebuild`: the cold Stage's
 change with "Build everything again"). The shards run this commit's code
 in both passes.
 
+**Paired, 50,000 pages, 5 untrusted shards, in the cloud model** (run
+50282138596, 2026-12-18): baseline ff5a56e7c, head 1f27b006e (the intake
+overlapping itself, cold reads in disk order, the byte budgets):
+
+| Stage | gcp-firebase (0.12.38-rc.1) | model, baseline | model, head |
+|---|---|---|---|
+| cold | 1,992 s | 811.5 s | 575.3 s (a rebuild, below) |
+| update | 510 s | 336.2 s | 245.1 s |
+| header menu | 484 s | 312.3 s | 248.7 s |
+| one page | – | 36.3 s | 45.3 s |
+
+| Phase, s (baseline → head) | cold | update | header menu |
+|---|---|---|---|
+| content stream | 702.6 → 500.3 | 14.1 → 8.0 | 14.3 → 7.0 |
+| intake (busy) | 226.1 → 125.9 | 222.9 → 149.3 | 215.7 → 149.0 |
+| statement groups | 67.5 → 130.1 | 56.5 → 136.4 | 46.9 → 138.3 |
+| chunks | 705.9 → 502.8 | 253.8 → 159.1 | 246.1 → 159.7 |
+| entries | 15.5 → 1.0 | 15.2 → 1.1 | 15.3 → 1.0 |
+| admin's own memory, peak MB | 1,084 → 1,390 | 1,377 → 1,462 | 1,348 → 1,530 |
+| shard steps, ms a page | 5.96 → 6.05 | 7.19 → 8.52 | 7.35 → 8.27 |
+
+How far to read it:
+
+- **The model is faster than the cloud.** Its baseline took 41 % of the
+  cloud's cold Stage (the content stream 703 s against 1,890 s) and 65 % of
+  its update and header menu. Its Postgres spent 0.70 ms of CPU a page
+  where Cloud SQL's spent about 2 ms: the f1-micro's core is slower than
+  `CLOUD_CPU_FACTOR` says, or Cloud SQL keeps more of it. The next cloud run
+  measures it (below); until then the model ranks changes, it does not
+  predict the cloud's seconds.
+- **Five shards do not fit the runner.** Five at 0.62 vCPU, the admin at
+  0.62 and Postgres at 0.06 are 3.8 vCPU on a 4-vCPU runner, with Docker
+  and the far end beside them. The head's busier admin took CPU from the
+  shards: the same shard code took 18 % longer a page in its update. A
+  render task has its own vCPU. Four shards fit.
+- **The head's first Stage is a rebuild**, not a cold Stage: it reads every
+  page as the cold one does and, with a record there, closes and collects
+  every page's row as well (statement groups 130 s against 68 s).
+- **The one-page Stage's 9 s are the runner's disk**:
+  `site-files.prune-builds` removes the baseline's builds from the local
+  output (9.5 s; 16–17 s in the head's update and header menu). A Google
+  Cloud install has no such step; `site-files.mirror-into-current`
+  (about 10 s a Stage) is the self-hosted output's too.
+- **The statement groups are the update's bound now.** With the intake's
+  round trips overlapped, the groups run back to back for 136–138 s of
+  the 159 s of chunks, on Postgres's 0.06 vCPU: what they write is the
+  next step (the record, §12).
+
 ### A seed by dump and restore
 
 Seeding the fixture on the scratch install's Cloud SQL took 11 h 16 min.
