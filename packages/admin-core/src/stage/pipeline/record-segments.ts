@@ -28,6 +28,7 @@
 
 import type { PageSetPredicate } from "@caelo-cms/shared";
 import { z } from "zod";
+import type { LineSpill } from "./line-spill.js";
 import type { RecordedRow } from "./record.js";
 import { type PipelineStore, pipelineKeys, segmentOf } from "./store.js";
 
@@ -227,34 +228,44 @@ export function pagesByGroup(rows: RecordRows): Map<string, string[]> {
 
 /**
  * The generation a run writes, as its chunks' statement groups commit it:
- * each new page row held as its line (a string costs the admin less than
- * the row's object and its digests, a few hundred bytes a page of a Stage
- * that renders every page), each page that left the record as null, and
- * how many built pages name each key group, kept up to date as rows come.
+ * each new page row's line spilled to the run store with its chunk
+ * (line-spill.ts, #2053: held here, the lines cost the admin about 650
+ * bytes a page of a Stage that renders every page), each page that left
+ * the record, and how many built pages name each key group, kept up to
+ * date as rows come. What stays here is the pages' ids in a list per
+ * segment (a map of every page would cost about 100 bytes a page more).
  */
 export class NextRecord {
   readonly #before: RecordRows;
-  readonly #lines = new Map<string, string | null>();
-  /** The pages written or dropped, by segment. */
-  readonly #segments = new Map<string, string[]>();
+  readonly #spill: LineSpill;
+  /** The pages written and the pages dropped, by segment. */
+  readonly #segments = new Map<string, { written: string[]; dropped: string[] }>();
   readonly #groups = new Map<string, number>();
 
-  constructor(before: RecordRows) {
+  constructor(before: RecordRows, spill: LineSpill) {
     this.#before = before;
+    this.#spill = spill;
     for (const row of before.values()) this.#count(row.built, row.keyGroup, 1);
   }
 
-  /** Page `pageId`'s row of the generation. */
-  put(pageId: string, row: RecordRow): void {
-    this.#replace(pageId);
-    this.#lines.set(pageId, recordLine(pageId, row));
-    this.#count(row.built, row.keyGroup, 1);
+  /**
+   * The rows of part `part` of the generation (a chunk, or a batch of rows
+   * written after the chunks; each part once): counted here, their lines
+   * spilled.
+   */
+  async put(part: number, rows: Iterable<readonly [string, RecordRow]>): Promise<void> {
+    const lines: string[] = [];
+    for (const [pageId, row] of rows) {
+      this.#replace(pageId, true);
+      lines.push(recordLine(pageId, row));
+      this.#count(row.built, row.keyGroup, 1);
+    }
+    await this.#spill.put(part, lines);
   }
 
   /** Page `pageId` leaves the record. */
   drop(pageId: string): void {
-    this.#replace(pageId);
-    this.#lines.set(pageId, null);
+    this.#replace(pageId, false);
   }
 
   /** The segments with a page this run wrote or dropped. */
@@ -262,26 +273,42 @@ export class NextRecord {
     return this.#segments.keys();
   }
 
-  /** Whether this run wrote or dropped page `pageId`. */
-  has(pageId: string): boolean {
-    return this.#lines.has(pageId);
+  /** `segments` cut into groups of about `1/parts` of the spilled rows each ({@link LineSpill.groups}). */
+  groups(segments: readonly string[], parts: number): string[][] {
+    return this.#spill.groups(segments, parts);
+  }
+
+  /** The lines this run wrote of `segments`, read back from the spill. */
+  read(segments: readonly string[]): Promise<Map<string, Map<string, string>>> {
+    return this.#spill.read(segments);
   }
 
   /**
    * The text of segment `segment`: the rows `before` holds of it that the
    * run did not write (`clear` takes their content pointers off), and the
-   * run's own; empty when the segment holds no page any more.
+   * run's own, `written` ({@link read}); empty when the segment holds no
+   * page any more.
    */
-  segmentText(segment: string, beforeIds: readonly string[], clear: boolean): string {
+  segmentText(
+    segment: string,
+    beforeIds: readonly string[],
+    clear: boolean,
+    written: ReadonlyMap<string, string>,
+  ): string {
+    const own = this.#segments.get(segment) ?? { written: [], dropped: [] };
+    const touched = new Set([...own.written, ...own.dropped]);
     const lines = new Map<string, string>();
     for (const id of beforeIds) {
-      if (this.#lines.has(id)) continue;
+      if (touched.has(id)) continue;
       const row = this.#before.get(id) as RecordRow;
       lines.set(id, recordLine(id, clear ? { ...row, contentRun: null, contentChunk: null } : row));
     }
-    for (const id of this.#segments.get(segment) ?? []) {
-      const line = this.#lines.get(id);
-      if (line !== null && line !== undefined) lines.set(id, line);
+    for (const id of own.written) {
+      const line = written.get(id);
+      if (line === undefined) {
+        throw new Error(`the record's page ${id} has no row in the run's spill (a Caelo bug)`);
+      }
+      lines.set(id, line);
     }
     return [...lines.keys()]
       .sort()
@@ -295,16 +322,20 @@ export class NextRecord {
   }
 
   /** A page is written once a run; the row it had before stops counting. */
-  #replace(pageId: string): void {
-    if (this.#lines.has(pageId)) {
+  #replace(pageId: string, written: boolean): void {
+    const segment = segmentOf(pageId);
+    let own = this.#segments.get(segment);
+    if (own === undefined) {
+      own = { written: [], dropped: [] };
+      this.#segments.set(segment, own);
+    }
+    // A segment holds about 200 pages at 50,000: a scan costs less than a set.
+    if (own.written.includes(pageId) || own.dropped.includes(pageId)) {
       throw new Error(`the record's page ${pageId} was written twice in one run (a Caelo bug)`);
     }
+    (written ? own.written : own.dropped).push(pageId);
     const before = this.#before.get(pageId);
     if (before !== undefined) this.#count(before.built, before.keyGroup, -1);
-    const segment = segmentOf(pageId);
-    const ids = this.#segments.get(segment);
-    if (ids) ids.push(pageId);
-    else this.#segments.set(segment, [pageId]);
   }
 
   #count(built: boolean, group: string | null, by: 1 | -1): void {

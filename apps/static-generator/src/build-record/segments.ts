@@ -24,7 +24,6 @@
  */
 
 import { z } from "zod";
-import type { RecordedState } from "../content-states.js";
 import { type CspPartial, CspScanner } from "../security-headers-pass.js";
 import { latestLastmod } from "../sitemap-index.js";
 import type { PageEntries, PageMediaRef } from "./entries.js";
@@ -210,8 +209,14 @@ const byPath = (a: PathReport, b: PathReport): number =>
  */
 export class SegmentFold {
   readonly sitemap: SitemapPage[] = [];
-  /** The recorded state of each page that has one: the feed's candidates and the changes. */
-  readonly states = new Map<string, RecordedState>();
+  /**
+   * The pages that have a recorded state: the feed's candidates. Their
+   * states are the build's content states' (#2053: a second map of them
+   * cost about 100 bytes a page).
+   */
+  readonly stated: string[] = [];
+  /** How many of them are a change against live. */
+  #changed = 0;
   readonly #stateless: string[] = [];
   readonly #csp: CspScanner;
   readonly #media = new Map<string, PageMediaRef>();
@@ -268,8 +273,10 @@ export class SegmentFold {
     if (e.news || e.video) {
       throw new Error(`segments: page ${pageId} has a news or video sitemap entry (a Caelo bug)`);
     }
-    if (e.state) this.states.set(pageId, e.state);
-    else this.#stateless.push(pageId);
+    if (e.state) {
+      this.stated.push(pageId);
+      if (e.state.change !== null) this.#changed += 1;
+    } else this.#stateless.push(pageId);
     for (const c of e.csp) this.#csp.mergePage(c.facts, c.path);
     for (const m of e.media) this.#media.set(mediaKeyOf(m), m);
     if (e.ogImage) this.#og.add(e.ogImage);
@@ -291,7 +298,7 @@ export class SegmentFold {
     readonly sentinel: string | null;
     readonly more: boolean;
   }): SegmentSummary {
-    const changed = [...this.states.values()].filter((s) => s.change !== null).length;
+    const changed = this.#changed;
     return {
       pages: this.#pages,
       files: this.#files,

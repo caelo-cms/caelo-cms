@@ -61,7 +61,6 @@ import {
   type PackPage,
   type PackPathRules,
   type PageEntries,
-  type PageFaceRow,
   type PageRow,
   PIPELINE_FORMAT,
   packFileBytes,
@@ -104,6 +103,7 @@ import { type ConsumerChunk, consumerHosts } from "./consumer-hosts.js";
 import { installConsumerHosts } from "./consumer-hosts-install.js";
 import { PipelineRunError } from "./errors.js";
 import type { ShardEnd, ShardLauncher } from "./launcher.js";
+import { LineSpill } from "./line-spill.js";
 import {
   closeGonePages,
   collectSuperseded,
@@ -551,7 +551,12 @@ class RecordUnreadable extends Error {
 interface PlannedRecord {
   readonly session: RecordSession;
   readonly plan: StagePlan;
-  readonly faces: ReadonlyMap<string, FaceDigests>;
+  /**
+   * Every page's face digests. #2053 — not the faces: about 160 bytes a
+   * page held to the end; the record's step makes the faces it writes
+   * again ({@link facesOf}).
+   */
+  readonly faces: ReadonlyMap<string, FaceKeys>;
   readonly siteKey: { readonly key: string; readonly parts: Readonly<Record<string, string>> };
   readonly throughSeq: string | null;
   /** The run the kept pages' files come from; null: none kept. */
@@ -907,7 +912,9 @@ async function planRun(
         writePages: renders,
       },
       plan,
-      faces,
+      faces: new Map(
+        [...faces].map(([id, f]) => [id, { digest: f.digest, linkDigest: f.linkDigest }]),
+      ),
       siteKey,
       throughSeq: changes.throughSeq,
       baseRunId: plan.kind === "incremental" && base !== null ? base.runId : null,
@@ -969,6 +976,12 @@ const SEGMENT_READS = 16;
  * trip of about 50 ms on a bucket, 13 s apiece one after another.
  */
 const SEGMENT_WRITES = 16;
+/**
+ * Issue #2053 — the groups the end step reads the spilled lines back in
+ * (line-spill.ts): it holds about this share of them at once, and reads one
+ * range of each chunk's object per group.
+ */
+const SPILL_GROUPS = 8;
 
 /** The served paths of a page's files as its entries line has them; none for no line. */
 function pathsOf(line: string | undefined): readonly string[] {
@@ -1117,10 +1130,13 @@ export async function readPhysicalOrder(tx: TransactionRunner): Promise<Map<stri
   return new Map(rows.map((r) => [r.page_id, Number(r.block)]));
 }
 
+/** A page's face digests, without the face (`FaceDigests`). */
+type FaceKeys = Pick<FaceDigests, "digest" | "linkDigest">;
+
 /** One rendered page as the record's statement group takes it. */
 function ingestPageOf(
   page: PackPage,
-  face: FaceDigests,
+  face: FaceKeys,
   hashes: ReadonlyMap<string, string>,
   content: IngestPage["content"],
 ): IngestPage {
@@ -1458,8 +1474,15 @@ export async function runPipelineBuild(
     // sampled page's are what building it again must come out as.
     const sampleRecorded = new Map<string, { row: RecordRow; entries: unknown }>();
     const sampleMismatches: PipelineSampleMismatch[] = [];
-    /** The entries lines of the pages this Stage rendered, by page. */
-    const renderedLines = new Map<string, string>();
+    /**
+     * The entries lines of the pages this Stage rendered, spilled to the
+     * run store chunk by chunk (line-spill.ts): written by segment at the
+     * end, never all held here.
+     */
+    const renderedLines =
+      session === null
+        ? null
+        : new LineSpill(store, (part) => pipelineKeys.spill(runId, "entries", part));
     /** Paths the served build has that their pages no longer have (a build that started from it). */
     const dropped = new Set<string>();
     /**
@@ -1540,7 +1563,13 @@ export async function runPipelineBuild(
      * statement groups committed them, and the pages that left the record:
      * written to the record's segments once every chunk is in.
      */
-    const nextRecord = session === null ? null : new NextRecord(session.recorded);
+    const nextRecord =
+      session === null
+        ? null
+        : new NextRecord(
+            session.recorded,
+            new LineSpill(store, (part) => pipelineKeys.spill(runId, "record", part)),
+          );
     let shardPeakRssMb = 0;
     let shardCpuMs = 0;
     const verdicts = BuildVerdicts.over(inputs.verdicts, { install: false });
@@ -1670,10 +1699,14 @@ export async function runPipelineBuild(
         siteBaseUrl: inputs.site.seoSettings.siteBaseUrl,
         pageUrlStyle: inputs.site.target.pageUrlStyle,
       };
-      let faceRows: Map<string, PageFaceRow> | null = null;
-      const faceRowOf = (pageId: string): PageFaceRow | undefined => {
-        faceRows ??= new Map(inputs.pages.map((p) => [p.id, p]));
-        return faceRows.get(pageId);
+      // #2053 — the pages whose canonical URL is set by hand, a few: a
+      // map of every page's row would cost about 100 bytes a page.
+      let canonicals: Map<string, string> | null = null;
+      const canonicalOf = (pageId: string): string | null => {
+        canonicals ??= new Map(
+          inputs.pages.flatMap((p) => (p.canonical === null ? [] : [[p.id, p.canonical]])),
+        );
+        return canonicals.get(pageId) ?? null;
       };
       // Only shards in the admin's own trust domain add to the CSP unseen.
       const verifiesCsp = backend.launcher.addsVerdicts !== true;
@@ -1936,7 +1969,7 @@ export async function runPipelineBuild(
               pageId: page.pageId,
               slug: row.slug,
               currentPath: row.current_path,
-              canonicalOverride: faceRowOf(page.pageId)?.canonical ?? null,
+              canonicalOverride: canonicalOf(page.pageId),
               live: inputs.host.contentStates.liveState(page.pageId),
             },
             carried,
@@ -2080,10 +2113,13 @@ export async function runPipelineBuild(
           }
           // What the next Stage needs of a page it keeps: its entries for
           // the site files, and its files' paths.
-          for (const page of packIndex.pages) {
-            const entry: KeptEntry = { e: page.entries, f: page.files.map((f) => f.path) };
-            renderedLines.set(page.pageId, `${page.pageId}\t${JSON.stringify(entry)}`);
-          }
+          await (renderedLines as LineSpill).put(
+            index,
+            packIndex.pages.map((page) => {
+              const entry: KeptEntry = { e: page.entries, f: page.files.map((f) => f.path) };
+              return `${page.pageId}\t${JSON.stringify(entry)}`;
+            }),
+          );
         }
 
         // The chunk's statement group, and its objects let go: run by the
@@ -2142,7 +2178,7 @@ export async function runPipelineBuild(
               return written;
             });
             same += wrote.same;
-            for (const [id, row] of wrote.rows) nextRecord?.put(id, row);
+            await nextRecord?.put(index, wrote.rows);
           }
           await store.delete([
             pipelineKeys.input(runId, index),
@@ -2432,7 +2468,8 @@ export async function runPipelineBuild(
         const wrote = await deps.inTx("stage_pipeline.ingest_chunk", (tx) =>
           ingestChunk(tx, session, chunk, rows),
         );
-        for (const [id, row] of wrote.rows) nextRecord?.put(id, row);
+        // Its rows' part of the spill: past the chunks' (slots count down from -1).
+        await nextRecord?.put(chunks.length - 1 - slot, wrote.rows);
       }
       for (let at = 0; at < gone.length; at += UNBUILT_ROWS, slot -= 1) {
         const ids = gone.slice(at, at + UNBUILT_ROWS);
@@ -2466,9 +2503,14 @@ export async function runPipelineBuild(
         if (!planned.faces.has(id)) moved.add(segmentOf(id));
       }
       const bySegment = new Map<string, Record<string, StoredSetFace>>();
-      for (const [id, f] of planned.faces) {
+      // The faces of the moved segments, made again from the same inputs.
+      for (const [id, f] of facesOf(inputs, (id) => moved.has(segmentOf(id)))) {
+        if (planned.faces.get(id)?.digest !== f.digest) {
+          throw new PipelineRunError(
+            `page ${id}'s face is not the one the plan read (a Caelo bug)`,
+          );
+        }
         const segment = segmentOf(id);
-        if (!moved.has(segment)) continue;
         const faces = bySegment.get(segment) ?? {};
         faces[id] = setFaceOf(f.face);
         bySegment.set(segment, faces);
@@ -2509,19 +2551,25 @@ export async function runPipelineBuild(
       // Rows that could not be read are no rows: no segment of them stays.
       const recordNow: Record<string, string> = planned.recordUnread ? {} : { ...named };
       let recordBytes = 0;
-      await runBatched([...rewrite].sort(), SEGMENT_WRITES, async (segment: string) => {
-        const text = next.segmentText(
-          segment,
-          recordedBySegment.get(segment) ?? [],
-          planned.contentReset,
-        );
-        if (text === "") delete recordNow[segment];
-        else {
-          recordBytes += Buffer.byteLength(text);
-          await deps.backend.store.put(pipelineKeys.recordSegment(runId, segment), text);
-          recordNow[segment] = runId;
-        }
-      });
+      // The rows this run wrote come back from the spill a group of
+      // segments at a time (line-spill.ts).
+      for (const group of next.groups([...rewrite].sort(), SPILL_GROUPS)) {
+        const written = await next.read(group);
+        await runBatched(group, SEGMENT_WRITES, async (segment: string) => {
+          const text = next.segmentText(
+            segment,
+            recordedBySegment.get(segment) ?? [],
+            planned.contentReset,
+            written.get(segment) ?? new Map(),
+          );
+          if (text === "") delete recordNow[segment];
+          else {
+            recordBytes += Buffer.byteLength(text);
+            await deps.backend.store.put(pipelineKeys.recordSegment(runId, segment), text);
+            recordNow[segment] = runId;
+          }
+        });
+      }
       // Each object the record named that it names no more goes.
       for (const [segment, old] of Object.entries(named)) {
         if (recordNow[segment] !== old) retire.push(pipelineKeys.recordSegment(old, segment));
@@ -2659,18 +2707,24 @@ export async function runPipelineBuild(
           retire.push(pipelineKeys.entriesSegment(old, segment));
         }
       }
-      await runBatched(entriesToWrite, SEGMENT_WRITES, async (segment: string) => {
-        const lines = (builtBySegment.get(segment) ?? []).sort().map((id) => {
-          const line = renderedLines.get(id) ?? baseSegments.get(segment)?.get(id);
-          if (line === undefined) {
-            throw new PipelineRunError(`page ${id} has no entries in this Stage (a Caelo bug)`);
-          }
-          return line;
+      // The rendered pages' lines come back from the spill a group of
+      // segments at a time: the admin holds an eighth of them at most.
+      const spilled = renderedLines as LineSpill;
+      for (const group of spilled.groups(entriesToWrite, SPILL_GROUPS)) {
+        const rendered = await spilled.read(group);
+        await runBatched(group, SEGMENT_WRITES, async (segment: string) => {
+          const lines = (builtBySegment.get(segment) ?? []).sort().map((id) => {
+            const line = rendered.get(segment)?.get(id) ?? baseSegments.get(segment)?.get(id);
+            if (line === undefined) {
+              throw new PipelineRunError(`page ${id} has no entries in this Stage (a Caelo bug)`);
+            }
+            return line;
+          });
+          const text = lines.join("\n");
+          entriesBytes += Buffer.byteLength(text);
+          await deps.backend.store.put(pipelineKeys.entriesSegment(runId, segment), text);
         });
-        const text = lines.join("\n");
-        entriesBytes += Buffer.byteLength(text);
-        await deps.backend.store.put(pipelineKeys.entriesSegment(runId, segment), text);
-      });
+      }
       const summary: SiteSummary = {
         v: 1,
         segments: assembled.summaries,

@@ -67,7 +67,7 @@ import {
 } from "../build-record/segments.js";
 import { type RoutingPage, sitemapPartXml } from "../build-record/site-files.js";
 import { BuildRefusal } from "../build-refusal.js";
-import type { ContentStatesResult } from "../content-states.js";
+import type { ContentStatesResult, RecordedState } from "../content-states.js";
 import { publishFontFiles } from "../font-assets.js";
 import {
   assertStaticFilesFit,
@@ -244,6 +244,38 @@ export interface AssemblyArgs {
   readonly onServing?: () => void;
 }
 
+/** Strings shorter than this are not worth a lookup: their copies cost little. */
+const SHARED_STRING_MIN = 16;
+
+/**
+ * Issue #2053 — `value` with each string it repeats kept once, in place
+ * (`value` is the caller's own parse). JSON gives every occurrence of a
+ * string a copy of its own, and a page's state repeats its id, URL,
+ * fingerprint, title, summary and dates in the change it carries: about
+ * 500 bytes a page the assembly keeps until the site files are written.
+ * `seed` are strings kept elsewhere already (the page's id, its URL in the
+ * routing manifest): an equal string becomes one of them.
+ */
+function keepStringsOnce(value: object, seed: readonly string[]): void {
+  const seen = new Map<string, string>();
+  for (const s of seed) if (s.length >= SHARED_STRING_MIN) seen.set(s, s);
+  const once = (v: unknown): unknown => {
+    if (typeof v === "string") {
+      if (v.length < SHARED_STRING_MIN) return v;
+      const first = seen.get(v);
+      if (first !== undefined) return first;
+      seen.set(v, v);
+      return v;
+    }
+    if (v !== null && typeof v === "object") {
+      const o = v as Record<string, unknown>;
+      for (const key of Object.keys(o)) o[key] = once(o[key]);
+    }
+    return v;
+  };
+  once(value);
+}
+
 /**
  * The site files of one build, assembled from the built pages' entries
  * folded by segment: {@link add} each page as its pack arrives (or as it
@@ -303,6 +335,9 @@ export class SiteAssembly {
    */
   add(page: AssemblyPage): void {
     const { entries } = page;
+    // #2053 — the state is kept to the end (the feed, the changes, the live
+    // record): one copy of each string it repeats.
+    if (entries.state) keepStringsOnce(entries.state, [page.pageId, entries.url]);
     this.#fold(pageSegmentOf(page.pageId)).add(page.pageId, entries);
     if (entries.state) this.#args.inputs.host.contentStates.keep(page.pageId, entries.state);
     this.#routing.push({
@@ -349,8 +384,9 @@ export class SiteAssembly {
       this.#fold(segment);
       folded.push(segment);
     };
+    const recorded = contentStates.recordedStates();
     const candidatesOf = (fold: SegmentFold): FeedCandidate[] =>
-      [...fold.states.values()].map((s) => contentStates.candidateOf(s));
+      fold.stated.map((id) => contentStates.candidateOf(recorded.get(id) as RecordedState));
     const limit = FEED_ENTRY_LIMIT;
     if (kept === null) {
       const states = contentStates.finish();

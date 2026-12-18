@@ -75,17 +75,49 @@ of content objects being written. Each is a gate in the order of asking,
 and one chunk always gets in alone, whatever its size (`ByteBudget` in
 `coordinator.ts`). The intake's chunks ask in the order it takes them in,
 whichever result comes back first: a later chunk holding the bytes an
-earlier one waits for would stop the Stage for good. Beside the windows the coordinator keeps a record per
-page until the site files are written: the page's entries line (about
-1.9 KB) and what the site assembly folds of it (about 1.6 KB), 6.8–7.9 KB
-per page in all, against the generator's 4 KB (#2053 brings it down).
+earlier one waits for would stop the Stage for good.
+
+**What the coordinator keeps per page** (#2053). Beside the windows, the
+coordinator holds a small record per page until the site files are
+written, about 5 KB in all:
+
+- the page's row of the site's inputs (its page row, its face's inputs, the
+  list data and link index the render context reads), as the generator
+  holds them;
+- its face digests for the record, and the ids the plan and the next
+  record list it under;
+- what the site assembly folds of it: its recorded state (the feed, the
+  changes and the live record need every page's at the end), its sitemap
+  entry (the parts are written once every page of their segments is in),
+  its routing entry and its served paths. One copy of each string a state
+  repeats is kept (`keepStringsOnce`, `site-assembly.ts`);
+- a map entry or two per page in the upload and the staging slot.
+
+The lines it writes by segment at the end are not among them: each built
+page's entries for the next Stage (about 1.9 KB a page) and the record's
+page rows (about 650 bytes) go to the run store with their chunk
+(`runs/<run>/own/<kind>/<part>.jsonl`, `line-spill.ts`), which only the
+coordinator writes, and the end step reads them back in eight groups of
+segments, one range of each chunk's object per group. Before, they were
+held to the end: 7.3 KB a page.
+
 `build-memory.integration.test.ts` measures it from 1,000 to 10,000 pages
 on a Stage built as a Google Cloud install builds it: the Firebase upload,
 a run store whose every call waits a bucket's round trip
 (`scripts/scale-gate/fake-cloud.ts`), and shards that report nothing, so
 the coordinator polls. Only there do results pile up as they do in the
 cloud; with the windows unbounded on purpose the same Stage kept 10.3 KB
-per page.
+per page. It measures 4.9–5.3 KB a page and holds the pipeline to 6 KB.
+
+**Why not the generator's 4 KB.** The generator keeps the same records in
+a process of its own; the coordinator is the admin. The states and the
+sitemap entries (about 1.3 KB a page) could leave memory too: the
+assembly would fold the rendered pages from the spilled entries at its
+end, a group of segments at a time, writing each group's sitemap parts and
+feed heads and keeping only the run's changes. That is one more pass over
+the spill at every full Stage's finish, about 2,000 range reads at 50,000
+pages, for about 65 MB of a 2 GiB admin whose cloud peak is about 1.5 GB.
+Speed comes first here, so the assembly keeps them.
 
 ## 3. Objects and URLs
 
@@ -133,6 +165,10 @@ runs/<run>/out/shards/<shard>.json
 runs/<run>/out/failed/<shard>.txt      what a render task that failed said (gcp/render-task.ts):
                                        the one object a shard writes outside the manifest, under
                                        the prefix its launcher names (CAELO_SHARD_FAILURE_NOTES)
+runs/<run>/own/<kind>/<part>.jsonl     the coordinator's own: the lines it writes by segment at
+                                       the end (entries, record rows), spilled chunk by chunk
+                                       (line-spill.ts); no shard reads or writes them; end with
+                                       the run
 entries/<run>/<segment>.jsonl          the entries of one segment's built pages for the site
                                        files and their files' paths, a line per page; kept
                                        while the record names it
