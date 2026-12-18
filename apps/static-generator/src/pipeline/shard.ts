@@ -19,11 +19,11 @@ import { BuildVerdicts } from "../check-verdicts.js";
 import { decodeBundle, sha256Hex } from "./bundle.js";
 import { consumerVersions, renderedPageOf, runConsumers, stageConsumers } from "./consumers.js";
 import { chunkInputOf, heldInstancesOf, type PageTypeSeo } from "./content.js";
+import { chunkContentSchema } from "./content-format.js";
 import {
   type ChunkInput,
   type ChunkRef,
   type ChunkResult,
-  chunkContentSchema,
   chunkHeadSchema,
   chunksOfShard,
   INPUT_POLL_MS,
@@ -239,7 +239,7 @@ export async function runShard(args: {
           pages: pack.index.pages.length,
           files:
             pack.index.pages.reduce((n, p) => n + p.files.length, 0) + pack.index.shared.length,
-          pack: { bytes: pack.files.length, sha256: sha256Hex(pack.files) },
+          pack: { bytes: pack.files.length },
           packIndex: { bytes: index.length, sha256: sha256Hex(index) },
           ...(attachments.length > 0 ? { attachments } : {}),
           phases: [...rendered.phases, ...checked.phases],

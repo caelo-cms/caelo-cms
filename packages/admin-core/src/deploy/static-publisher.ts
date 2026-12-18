@@ -388,6 +388,11 @@ export interface BuildUploadFile {
   /** Build-relative, `/`-separated — the served path. */
   readonly relPath: string;
   readonly body: Uint8Array;
+  /**
+   * `body`'s Hosting gzip, checked to inflate to `body` (`BuildFileWrite.gzip`):
+   * a publisher that keeps files gzipped takes it and hashes it itself.
+   */
+  readonly gzip?: Uint8Array;
   /** Set when the extension does not say (a bare-slug page) or a static file declares it. */
   readonly contentType?: string;
   /**

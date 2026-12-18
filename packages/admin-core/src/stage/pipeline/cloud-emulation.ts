@@ -195,7 +195,7 @@ export function emulatedCloudOutput(output: BuildOutput, e: CloudEmulation): Bui
     async write(file) {
       if (failure !== null) throw failure;
       const raw = typeof file.content === "string" ? Buffer.from(file.content) : file.content;
-      const gz = gzipHostingBytes(raw);
+      const gz = file.gzip ?? gzipHostingBytes(raw);
       createHash("sha256").update(gz).digest("hex");
       crc32cBase64(raw);
       await until(() => slots < UPLOADS_IN_FLIGHT);

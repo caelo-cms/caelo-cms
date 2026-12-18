@@ -12,12 +12,16 @@ This page is the contract between the three parts: the coordinator (admin),
 the shard, and whatever starts shards (a child process on a self-hosted
 install, a container job on a cloud install). Status: **work in progress on
 `program/stage-pipeline`**. The formats of sections 3 to 8 and the interfaces
-of sections 9 and 10 are version 1 and fixed; a change to them raises the
-version and is announced. Sections 11 to 13 describe the admin's own side and
+of sections 9 and 10 are version 2 (version 1 kept a pack's files plain and
+named the pack's digest in the result; the content object of section 6 keeps
+a version of its own, 1) and fixed; a change to them raises the version and
+is announced. Sections 11 to 13 describe the admin's own side and
 still move.
 
-The schemas live in `apps/static-generator/src/pipeline/formats.ts` (Zod);
-this page describes them, the code decides.
+The schemas live in `apps/static-generator/src/pipeline/formats.ts` (Zod),
+and the content object's in `content-format.ts`: it is the one object a
+later run reads, so it carries a version of its own (section 6). This page
+describes them, the code decides.
 
 ## 1. When the pipeline builds
 
@@ -148,7 +152,8 @@ first chunk. `PipelineStore` (section 10) hands out the URLs, so the scheme is
 the store's choice.
 
 A shard never builds a URL, never lists, and never deletes. All JSON is
-UTF-8 without a byte order mark. Objects are not compressed in version 1.
+UTF-8 without a byte order mark. Objects are not compressed, but for the
+pack, which holds each file as its gzip member (section 7).
 
 The coordinator's key names (`pipelineKeys` and `keyClass` in
 `packages/admin-core/src/stage/pipeline/store.ts`; a shard does not depend on
@@ -202,7 +207,7 @@ Written once, before the shards start. `RunManifest`:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `v` | `1` | format version |
+| `v` | `2` | format version |
 | `runId` | string | the deploy run |
 | `shards` | integer ≥ 1 | `N`. Shard `i` (0-based) renders the chunks with `index % N === i`, in ascending `index` |
 | `bundle` | `SegmentRef[]` | the shared inputs (section 5) |
@@ -263,9 +268,10 @@ rows of up to 200 pages, and nothing else:
 
 ```jsonc
 {
+  // The content object's own format version (`CONTENT_FORMAT`), not the run's.
   "v": 1,
   // The code of the read that wrote it (`CONTENT_READ_CODE`).
-  "code": "fb8f…",
+  "code": "aaee…",
   "pages": {
     "<page id>": {
       // The page's `pages` and `pages_seo` columns as the SEO pass reads
@@ -291,7 +297,7 @@ object this chunk renders, with what each page's row says now:
 
 ```jsonc
 {
-  "v": 1, "runId": "…", "chunk": 12,
+  "v": 2, "runId": "…", "chunk": 12,
   // The content object was read by an earlier run (below).
   "reuse": false,
   // Definitions that differ from the bundle's (a module changed after the
@@ -330,7 +336,12 @@ when all of this holds:
   again, and what changed since the last Stage can be followed page by page;
 - the kept objects were written by this release's content read
   (`CONTENT_READ_CODE`, a digest of the files that decide what an object
-  holds; `content-code.test.ts`);
+  holds; `content-code.test.ts`). Those files include the object's schema
+  and its version (`content-format.ts`, which imports nothing but zod), so
+  an object the coordinator reuses always parses: a run format that changes
+  only the pack or the result keeps the kept objects, and a change to the
+  object itself is a new code, after which the next Stage reads every page
+  again instead of failing on the objects it kept;
 - none of the page's own keys changed: its `page:` key (the page's row, its
   SEO row, its terms, its placements) and the keys of the content instances
   it holds by structure. This is asked after the bundle is read, against
@@ -373,7 +384,14 @@ record.
 
 What one chunk's render produced, in two objects.
 
-**`pack`** is the files' bytes back to back, nothing else.
+**`pack`** is the files' gzip members back to back, nothing else (format 2):
+each file gzipped as Hosting keeps it (`gzipHostingBytes`, level 6), by the
+shard. On a cloud install the coordinator's one vCPU used to compress every
+file of the site before it could upload it; five shards share that work now,
+and the coordinator inflates instead, several times cheaper. Every byte of
+the pack is one file's member, each once (the coordinator refuses a pack
+with a gap or an overlap), so nothing hashes the pack as a whole: each
+member is hashed once, by the publisher, as Hosting's key.
 
 **`packIndex`** is one JSON object, `PackIndex`:
 
@@ -383,8 +401,30 @@ What one chunk's render produced, in two objects.
 | `shared` | `PackFile[]`: files no single page owns (page scripts named by their hash) |
 | `pages` | `PackPage[]`, in the input's page order |
 
-`PackFile`: `{ path, start, length, contentType? }`: the served path, and the
-file's bytes in `pack`.
+`PackFile`: `{ path, start, length, size, contentType? }`: the served path,
+the file's gzip member in `pack`, and the file's own size (what the member
+inflates to).
+
+**What the coordinator does with a member** (`pack-member.ts`): it takes it
+as untrusted input. It accepts one plain gzip only: the ten-byte header and
+no field more (no FEXTRA, FNAME, FCOMMENT or header CRC), a DEFLATE stream
+that ends where the trailer begins (no second member, no trailing bytes),
+and a trailer whose CRC-32 and size are those of what it inflates to. It
+inflates under the size the index names (a gzip bomb stops past it; the
+sizes of a chunk's files are held to `SHARD_OBJECT_LIMITS.packPlain` before
+any is inflated), and only then checks, hashes and writes the inflated
+bytes. Hosting is handed the member's DEFLATE stream in the header the
+coordinator's own Hosting gzip writes (MTIME 0, XFL 0, the OS byte of its
+system), and the publisher computes the SHA-256 it is keyed by over exactly
+the bytes it uploads; a shard names no hash of a member. A shard compresses
+with the coordinator's own call (same release, same zlib-ng, level 6), so
+its member is byte for byte the gzip the coordinator would have made: a
+kept file Hosting no longer has, which the publisher gzips again from the
+staging slot's plain bytes, hashes as Hosting's copy did. Nothing keeps a member once the output has it: beyond the pack, which
+the intake's byte budget holds, the coordinator holds one file's inflated
+bytes and gzip at a time (and what the publisher's upload window holds), so
+a page the CSP scan reads (section 8) is inflated a second time for the
+output rather than kept.
 
 `PackPage`:
 
@@ -412,15 +452,15 @@ means the pack is complete. `ChunkResult`:
 
 ```jsonc
 // success
-{ "v": 1, "runId": "…", "chunk": 12, "shard": 0, "ok": true,
+{ "v": 2, "runId": "…", "chunk": 12, "shard": 0, "ok": true,
   "pages": 200, "files": 203,
-  "pack": { "bytes": 13207114, "sha256": "…" },
+  "pack": { "bytes": 2641422 },
   "packIndex": { "bytes": 412004, "sha256": "…" },
   // only when a consumer attached something (section 10):
   "attachments": [ { "consumer": "quality:facts", "bytes": 204118, "sha256": "…" } ],
   "phases": [ { "phase": "compose", "ms": 412, "cpuMs": 398 } ] }
 // failure
-{ "v": 1, "runId": "…", "chunk": 12, "shard": 0, "ok": false,
+{ "v": 2, "runId": "…", "chunk": 12, "shard": 0, "ok": false,
   "error": { "kind": "refusal" | "failure", "message": "…" } }
 ```
 
@@ -518,9 +558,11 @@ the admin's own (`ShardLauncher.addsVerdicts`).
 | widens the CSP of every page (a source in its CSP facts) | **only with what its page holds**: a source new to the site is taken from the admin's own scan of the page; a form that could end the header or add a directive is refused for every shard. It can add a blocker for its own pages (enforce is then not offered), as markup on them could |
 | writes another chunk's page, a site-level file, a file the build keeps for itself, a script under a name its bytes do not make | **may not** (`pack-check.ts`, the site assembly) |
 | makes the admin read more than the limits, or take an object someone put there before the run | **may not** (`shard-output.ts`) |
+| serves through a file's gzip anything but the bytes the coordinator checked: a header field, a second member, trailing bytes, a stream that inflates past or short of the size the index names, a CRC or size that is not the inflated bytes', or a hash of its choosing | **may not** (`pack-member.ts`): the member is inflated under the named size and checked, its stream is re-framed in the coordinator's header, and Hosting's hash is the publisher's own over the bytes it uploads |
 | writes or reads the record's page rows (`record/<run>/<segment>.jsonl`), or any other object outside its run's `out/` | **may not**: a store hands a shard URLs only for `runs/<run>/out/` (write) and `runs/<run>/in/` and `content/` (read) (`keyClass`, the `record/` prefix is `kept`), and a render task's account may create objects under `runs/<run>/out/` alone (the render job's IAM condition, `render-job-setup.ts`). What a row says of a page the coordinator took from the pack it checked |
 | adds a clean check verdict (`verdicts.added` in its summary) | **may not**: a verdict is a hash of the input it was found for, so the coordinator cannot check it, and every later build, production builds too, would skip the check for that input. What an untrusted shard reports clean is dropped; a shard still uses the verdicts it works out itself within its run. Which stored keys it used is taken (a lie there only re-checks a value or keeps a true verdict) |
 | makes a consumer's host part keep something | only what that host part's `keep` accepts; the facts' reader caps what a chunk's facts may inflate to |
+| compresses a file otherwise than the coordinator would (another level or encoder, a stream that still inflates to the checked bytes) | **may**, and nothing is served but the checked bytes; it only makes a later Stage that has to give Hosting that file again from the staging slot (Hosting no longer has it) fail with its next step, "Build everything again", because the gzip made again does not hash as the one Hosting was given. Checking every member against the coordinator's own gzip would cost the compression the shards took over |
 
 **The accepted residual.** A shard that is not to be trusted can write
 whatever it likes into its own chunk's pages, and can under-report their read

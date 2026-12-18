@@ -243,8 +243,10 @@ export function siteHeaderEntry(set: SiteHeaderSet): FirebaseHeaderEntry {
  * it. #1875 — one call at the hosting level (`gzipHostingBytes`), whose one
  * result is both hashed and uploaded.
  */
-function gzipAndHashBytes(input: Buffer): { body: Buffer; sha256: string } {
-  const gz = gzipHostingBytes(input);
+function gzipAndHashBytes(input: Buffer, gzipped?: Uint8Array): { body: Buffer; sha256: string } {
+  // A file whose gzip the build holds already (a pipeline Stage's, checked
+  // to inflate to `input`) is not compressed again; its hash is taken here.
+  const gz = gzipped ?? gzipHostingBytes(input);
   const body = Buffer.from(gz.buffer, gz.byteOffset, gz.byteLength);
   const sha256 = createHash("sha256").update(body).digest("hex");
   return { body, sha256 };
@@ -892,7 +894,7 @@ class FirebaseBuildUpload implements BuildUpload {
     if (file.relPath === SECURITY_HEADERS_BUILD_FILE) {
       this.#siteHeaders = parseSiteHeaderSet(raw.toString("utf8"));
     }
-    const { body, sha256 } = gzipAndHashBytes(raw);
+    const { body, sha256 } = gzipAndHashBytes(raw, file.gzip);
     // #1330 — the slot keeps the plain bytes; the gzip hash names them.
     // #1877 — saved in one request with their CRC32C, which Cloud Storage
     // checks; the storage library does not hash them a second time.

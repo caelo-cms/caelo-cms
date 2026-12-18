@@ -2,11 +2,15 @@
 
 /**
  * Epic #1872 (the Stage pipeline) — the pack of one rendered chunk
- * (`docs/dev/stage-pipeline.md`, section 7): the files' bytes back to
- * back, and an index that names each file's range and carries, per page,
- * everything the record keeps of it.
+ * (`docs/dev/stage-pipeline.md`, section 7): each file as its Hosting gzip
+ * (`gzipHostingBytes`), the members back to back, and an index that names
+ * each member's range and the file's size and carries, per page,
+ * everything the record keeps of it. The shard compresses: on a cloud
+ * install the coordinator's one vCPU gzipped every file of the site before
+ * it could upload it, and the shards' CPU is spread over five of them.
  */
 
+import { gzipHostingBytes } from "../published-digest.js";
 import type { Finding, PackFile, PackIndex, PackPage } from "./formats.js";
 import { PIPELINE_FORMAT } from "./formats.js";
 import type { RenderedChunk } from "./render-chunk.js";
@@ -42,12 +46,14 @@ export function buildPack(
     readonly content: string;
     readonly contentType?: string;
   }): PackFile => {
-    const body = Buffer.from(file.content, "utf8");
+    const plain = Buffer.from(file.content, "utf8");
+    const body = Buffer.from(gzipHostingBytes(plain));
     bodies.push(body);
     const entry: PackFile = {
       path: file.relPath,
       start: offset,
       length: body.length,
+      size: plain.length,
       ...(file.contentType ? { contentType: file.contentType } : {}),
     };
     offset += body.length;
@@ -89,7 +95,7 @@ export function buildPack(
   };
 }
 
-/** The bytes of one file of a pack. */
+/** The gzip member of one file of a pack, as the pack holds it. */
 export function packFileBytes(pack: Uint8Array, file: PackFile): Uint8Array {
   if (file.start + file.length > pack.length) {
     throw new Error(

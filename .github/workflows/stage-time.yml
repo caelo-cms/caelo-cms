@@ -85,7 +85,7 @@ on:
         type: boolean
         default: false
       baseline:
-        description: "With pipeline: a commit (sha or branch) whose admin builds the cold Stage and the sequence first; then this commit's admin builds them again from a rebuild, on this runner and database. Its shards run this commit's code."
+        description: "With pipeline: a commit (sha or branch) whose admin builds the cold Stage and the sequence first; then this commit's admin builds them again from a rebuild, on this runner and database. Each admin's shards run its own commit's code, so the two may differ in the pipeline's format."
         type: string
         default: ""
 
@@ -284,9 +284,12 @@ jobs:
           bun run plugins:build
           bun run build
 
-      # The baseline's admin, built in a worktree of its own and kept beside
-      # this commit's as apps/admin/build-base: the measurement runs both
-      # from this checkout, with this checkout's shards.
+      # The baseline's admin, built in a worktree of its own. Its pass runs
+      # wholly from that worktree, the admin and its shards: two commits can
+      # differ in the pipeline's format, and in the code digests admin and
+      # shards compare (the facts consumer's version digests its source as
+      # the admin's checkout holds it). Only stage-time/ is shared (bound
+      # into the worktree before the baseline's admin starts).
       - name: Build the baseline's admin
         if: env.STAGE_BASELINE != ''
         run: |
@@ -302,13 +305,12 @@ jobs:
             bun run plugins:build
             bun run build
           )
-          cp -R "$RUNNER_TEMP/baseline/apps/admin/build" apps/admin/build-base
           # With cloud, both passes must pay the bucket's and Hosting's
           # round trips: an admin built before the emulation ignores
           # CAELO_BENCH_CLOUD and stages to a plain directory, and the pair
           # would compare two workloads. The emulation reads that variable
           # by name, so its build carries the name.
-          if [ "$STAGE_CLOUD" = "1" ] && ! grep -rqF CAELO_BENCH_CLOUD apps/admin/build-base; then
+          if [ "$STAGE_CLOUD" = "1" ] && ! grep -rqF CAELO_BENCH_CLOUD "$RUNNER_TEMP/baseline/apps/admin/build"; then
             echo "::error::baseline $STAGE_BASELINE has no cloud emulation (cloud-emulation.ts): its pass would skip the bucket's and Hosting's costs that this commit's pass pays. Pick a baseline that has it, or run without cloud."
             exit 1
           fi
@@ -447,11 +449,20 @@ jobs:
               docker exec stage-time-pg psql -U "$POSTGRES_USER" -d cms_admin -c "TRUNCATE check_verdicts"
             fi
           fi
-          # A baseline's admin builds first (the head's after it, below).
-          if [ -n "$STAGE_BASELINE" ]; then export STAGE_TIME_ADMIN_BUILD=build-base; fi
+          # A baseline's admin builds first (the head's after it, below), from
+          # the baseline's worktree with its own shards (docker-shard.ts mounts
+          # CAELO_BENCH_HOST_WORKSPACE): stage-time/ is bound into it, so the
+          # fixture, the site, the log and the results are this checkout's.
+          admin_root="$PWD"
+          if [ -n "$STAGE_BASELINE" ]; then
+            admin_root="$RUNNER_TEMP/baseline"
+            mkdir -p "$admin_root/stage-time"
+            sudo mount --bind "$PWD/stage-time" "$admin_root/stage-time"
+            export CAELO_BENCH_HOST_WORKSPACE="$admin_root"
+          fi
           # shellcheck disable=SC2086 # the limits are separate options
-          scripts/scale-gate/stage-time-admin.sh stage-time-admin $limits
-          unset BUN_OPTIONS STAGE_TIME_ADMIN_BUILD
+          (cd "$admin_root" && "$GITHUB_WORKSPACE/scripts/scale-gate/stage-time-admin.sh" stage-time-admin $limits)
+          unset BUN_OPTIONS
           if [ "$SMALLEST_INSTALL" = "1" ] && [ "$STAGE_CLOUD" != "1" ]; then
             expect stage-time-admin cpu.max "100000 100000"
             expect stage-time-admin memory.max "2147483648"

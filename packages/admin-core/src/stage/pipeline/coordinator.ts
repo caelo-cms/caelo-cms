@@ -57,6 +57,7 @@ import {
   loadChanges,
   type MediaDelivery,
   MissingMetaDescriptionRefusal,
+  type PackFile,
   type PackIndex,
   type PackPage,
   type PackPathRules,
@@ -104,6 +105,7 @@ import { installConsumerHosts } from "./consumer-hosts-install.js";
 import { PipelineRunError } from "./errors.js";
 import type { ShardEnd, ShardLauncher } from "./launcher.js";
 import { LineSpill } from "./line-spill.js";
+import { type PackMember, PackMemberError, takeMember } from "./pack-member.js";
 import {
   closeGonePages,
   collectSuperseded,
@@ -138,6 +140,7 @@ import {
   readShardFailureNote,
   readShardObject,
   readSizedShardObject,
+  SHARD_OBJECT_LIMITS,
   type ShardOutputSource,
   shardObjectThere,
   withShardNote,
@@ -1559,6 +1562,12 @@ export async function runPipelineBuild(
     let intakeMs = 0;
     let readMs = 0;
     let recordMs = 0;
+    /** Where the intake's own time goes: the pack's checks, inflating, hashing, the output, the site files' entries. */
+    let checkMs = 0;
+    let inflateMs = 0;
+    let hashMs = 0;
+    let outputMs = 0;
+    let entriesMs = 0;
     let pageFiles = 0;
     let same = 0;
     /**
@@ -1923,11 +1932,11 @@ export async function runPipelineBuild(
        */
       const takeIn = async (fetched: ChunkObjects): Promise<() => Promise<void>> => {
         const { index, result, indexBytes, pack } = fetched;
-        if (
-          sha256Hex(indexBytes) !== result.packIndex.sha256 ||
-          sha256Hex(pack) !== result.pack.sha256
-        ) {
-          throw new PipelineRunError(`the pack of chunk ${index} is not the one its result names`);
+        const checkAt = performance.now();
+        if (sha256Hex(indexBytes) !== result.packIndex.sha256) {
+          throw new PipelineRunError(
+            `the pack index of chunk ${index} is not the one its result names`,
+          );
         }
         const checked = packIndexSchema.safeParse(
           parseJson(indexBytes, `the pack index of chunk ${index}`),
@@ -1938,6 +1947,55 @@ export async function runPipelineBuild(
           );
         }
         const packIndex: PackIndex = checked.data;
+        // Every byte of the pack is one file's gzip member, each once: the
+        // members are what is checked and hashed (format 2), so the pack
+        // itself is hashed by nobody. Every file must start where the one
+        // before it ended: two files on one member (an overlap) would each
+        // be inflated and written while the size cap below counted one.
+        const members = [...packIndex.pages.flatMap((p) => p.files), ...packIndex.shared].sort(
+          (a, b) => a.start - b.start,
+        );
+        const notTiled = (): PipelineRunError =>
+          new PipelineRunError(
+            `the pack of chunk ${index} is not its files' gzip members back to back, each once, and is refused. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
+          );
+        let tiled = 0;
+        let plainBytes = 0;
+        for (const file of members) {
+          if (file.start !== tiled) throw notTiled();
+          tiled += file.length;
+          plainBytes += file.size;
+        }
+        if (tiled !== pack.length) throw notTiled();
+        if (plainBytes > SHARD_OBJECT_LIMITS.packPlain) {
+          throw new PipelineRunError(
+            `the files of chunk ${index} would inflate to ${plainBytes} bytes, more than the ${SHARD_OBJECT_LIMITS.packPlain} a chunk's files may hold, and are refused unread. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
+          );
+        }
+        /**
+         * One file inflated and checked (pack-member.ts). Nothing keeps it:
+         * the intake's budget holds the pack's bytes, and a file's inflated
+         * bytes and its gzip copy live only while that one file is scanned
+         * or handed over. The few pages the CSP scan reads are inflated
+         * again for the output.
+         */
+        const memberOf = (file: PackFile): PackMember => {
+          const at = performance.now();
+          try {
+            return takeMember(
+              packFileBytes(pack, file),
+              file.size,
+              `${file.path} in the pack of chunk ${index}`,
+            );
+          } catch (e) {
+            if (!(e instanceof PackMemberError)) throw e;
+            throw new PipelineRunError(
+              `${e.message}, and the pack is refused. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
+            );
+          } finally {
+            inflateMs += performance.now() - at;
+          }
+        };
         const expected = new Map(
           (chunks[index] as PageRow[]).map((p) => [
             p.page_id,
@@ -1997,7 +2055,7 @@ export async function runPipelineBuild(
               const file = page.files[at] as PackPage["files"][number];
               const scanned = pageCspFacts(
                 inputs.site.seoSettings.siteBaseUrl,
-                Buffer.from(packFileBytes(pack, file)).toString("utf8"),
+                Buffer.from(memberOf(file).plain).toString("utf8"),
                 c.path,
               );
               if (stableJson(scanned) !== stableJson(c.facts)) {
@@ -2019,17 +2077,21 @@ export async function runPipelineBuild(
           }
           attachments.set(att.consumer, bytes);
         }
+        checkMs += performance.now() - checkAt;
         // Each file's hash is taken from the bytes that are published.
         const hashes = new Map<string, string>();
         const shared = new Set(packIndex.shared.map((f) => f.path));
         for (const file of [...packIndex.pages.flatMap((p) => p.files), ...packIndex.shared]) {
-          const bytes = packFileBytes(pack, file);
+          const member = memberOf(file);
+          const bytes = member.plain;
           if (shared.has(file.path) && !pageScriptNameFits(file.path, bytes)) {
             throw new PipelineRunError(
               `the pack of chunk ${index} carries ${file.path}, whose bytes are not the script its name was made of, and is refused. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
             );
           }
+          const hashAt = performance.now();
           const hash = fileHash(bytes);
+          hashMs += performance.now() - hashAt;
           // A path goes to the output once: a page script several chunks'
           // packs carry is the same file, byte for byte.
           const before = handedOver.get(file.path);
@@ -2041,14 +2103,18 @@ export async function runPipelineBuild(
           if (session !== null) hashes.set(file.path, hash);
           if (before !== undefined) continue;
           handedOver.set(file.path, hash);
+          const outputAt = performance.now();
           await args.output.write({
             relPath: file.path,
             content: bytes,
+            gzip: member.gzip,
             ...(file.contentType ? { contentType: file.contentType } : {}),
           });
+          outputMs += performance.now() - outputAt;
           assembly.wrote(file.path);
           pageFiles += 1;
         }
+        const entriesAt = performance.now();
         for (const page of packIndex.pages) {
           // A sampled page of a segment taken by its summary: its files are
           // written, and the summary says what it gives the site files.
@@ -2130,6 +2196,8 @@ export async function runPipelineBuild(
               }),
           );
         }
+
+        entriesMs += performance.now() - entriesAt;
 
         // The chunk's statement group, and its objects let go: run by the
         // intake in the order the chunks were taken in.
@@ -2361,6 +2429,11 @@ export async function runPipelineBuild(
         { phase: "chunks.content-stream", ms: streamMs },
         { phase: "chunks.intake", ms: intakeMs },
         { phase: "chunks.intake.read", ms: readMs },
+        { phase: "chunks.intake.check", ms: Math.round(checkMs) },
+        { phase: "chunks.intake.inflate", ms: Math.round(inflateMs) },
+        { phase: "chunks.intake.hash", ms: Math.round(hashMs) },
+        { phase: "chunks.intake.output", ms: Math.round(outputMs) },
+        { phase: "chunks.intake.entries", ms: Math.round(entriesMs) },
         { phase: "chunks.record", ms: recordMs },
         ...[...shardPhases].map(([phase, sum]) => ({
           phase: `shard.${phase}`,
