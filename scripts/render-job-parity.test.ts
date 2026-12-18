@@ -80,8 +80,16 @@ function pipelineNames(): { keys: string[]; prefixes: string[] } {
   const keys: string[] = [];
   const prefixes: string[] = [];
   for (const [name, build] of Object.entries(pipelineKeys)) {
-    const candidates = KEY_ARGUMENTS.filter((args) => args.length === build.length - 1).map(
-      (args) => (build as (...a: unknown[]) => string)(RUN, ...args),
+    // A shape that does not fit may not even make a string (a number where
+    // a digest goes): it is no candidate.
+    const candidates = KEY_ARGUMENTS.filter((args) => args.length === build.length - 1).flatMap(
+      (args) => {
+        try {
+          return [(build as (...a: unknown[]) => string)(RUN, ...args)];
+        } catch {
+          return [];
+        }
+      },
     );
     if (name.endsWith("Prefix")) {
       prefixes.push(...candidates);
