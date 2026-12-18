@@ -880,6 +880,52 @@ describe("#1872 — Stages on the pipeline equal a build of every page", () => {
     expect(await supersededRows()).toBe(0);
   }, 240_000);
 
+  it("a record that cannot be read: a page that left meanwhile takes its finding with it (Codex review of #2055)", async () => {
+    // A page whose link reaches a draft: its finding blocks Publish live.
+    const draft = await site.page("r-draft", { status: "draft" });
+    const linker = await site.page("r-linker");
+    await site.body(linker, "A link to a draft", draft);
+    const linked = await site.stage();
+    const issuesOf = async (runId: string) =>
+      (
+        (await site.sql(
+          (tx) => tx`SELECT reference_check FROM deploy_runs WHERE id = ${runId}::uuid`,
+        )) as { reference_check: { issues: { targetPageId: string; pageIds: string[] }[] } }[]
+      )[0]?.reference_check.issues ?? [];
+    expect((await issuesOf(linked.runId)).map((i) => [i.targetPageId, i.pageIds])).toContainEqual([
+      draft,
+      [linker],
+    ]);
+    const openFindings = async (): Promise<number> =>
+      (
+        (await site.sql(
+          (tx) => tx`SELECT count(*)::int AS n FROM stage_pipeline_findings
+                     WHERE target_id = ${site.stagingTargetId}::uuid AND page_id = ${linker}::uuid
+                       AND gen_to IS NULL`,
+        )) as { n: number }[]
+      )[0]?.n ?? -1;
+    expect(await openFindings()).toBeGreaterThan(0);
+
+    // The page goes, and a segment of the record's page rows is no longer
+    // one: the Stage builds every page without the rows.
+    await site.run("pages.delete", { pageId: linker });
+    const [segment, run] = Object.entries(await recordSegments())[0] as [string, string];
+    await writeFile(join(keptRoot(), pipelineKeys.recordSegment(run, segment)), "not a row");
+    const staged = await site.stage();
+    expect(staged.plan.kind === "full" && staged.plan.cause).toContain(
+      "the pipeline's record cannot be read",
+    );
+    await expectOracleEquals(staged);
+    // Its finding is closed, and the Stage's link check (what Publish live
+    // refuses) does not carry it.
+    expect(await openFindings()).toBe(0);
+    expect((await issuesOf(staged.runId)).flatMap((i) => i.pageIds)).not.toContain(linker);
+    expect(await supersededRows()).toBe(0);
+    expect(await recordObjects()).toEqual(await recordPointers());
+    await site.run("pages.delete", { pageId: draft });
+    await site.stage();
+  }, 300_000);
+
   it("a planted mismatch: the sample check files a bug and the same Stage builds every page", async () => {
     // The record claims a kept page built to other bytes: the planner's
     // word for it is wrong, as when it misses a read.
