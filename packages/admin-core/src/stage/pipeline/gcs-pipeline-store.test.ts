@@ -40,6 +40,8 @@ function everyKey(run: string): string[] {
     pipelineKeys.result(run, 3),
     pipelineKeys.attachment(run, 3, "core:references"),
     pipelineKeys.summary(run, 1),
+    // The coordinator's own: no shard reads or writes it.
+    pipelineKeys.spill(run, "entries", 3),
     pipelineKeys.entries(run),
     pipelineKeys.entriesSegment(run, "3f"),
     pipelineKeys.entriesSummary(run),
@@ -177,7 +179,10 @@ describe("gcsPipelineStore", () => {
       `${BUCKET}/faces/${RUN}.json`,
       `${BUCKET}/packs/${RUN}/3.core.references`,
     ]);
-    expect([...gcs.objects.keys()].filter((k) => k.includes(OTHER))).toHaveLength(15);
+    // The spill went with its run; the other run keeps all of its own.
+    expect([...gcs.objects.keys()].filter((k) => k.includes(OTHER))).toHaveLength(
+      everyKey(OTHER).length,
+    );
     await store.deletePrefix(pipelineKeys.keptPrefix(RUN));
     // A run that never committed: its content and its entries go whole too.
     await store.deletePrefix(pipelineKeys.contentPrefix(RUN));
