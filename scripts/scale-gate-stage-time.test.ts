@@ -23,6 +23,7 @@ import {
   familiesOf,
   familyOf,
   firstWriteTarget,
+  ioOf,
   oomKillsOf,
   RECORD_WRITE,
   runWindows,
@@ -288,6 +289,8 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
   it("takes the page count and the caps as inputs; the nightly stays at 3,620 pages", () => {
     const inputs = workflow.on.workflow_dispatch?.inputs ?? {};
     expect(Object.keys(inputs).sort()).toEqual([
+      "baseline",
+      "cloud",
       "cpu_profile",
       "pages",
       "paired",
@@ -385,12 +388,44 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
     expect(step("Check the inputs")?.run).toContain('case "$STAGE_PLUGINS" in');
   });
 
+  it("as on Google Cloud: Postgres 16, its CPU share and disk capped and read back, the round trips emulated", () => {
+    expect(job?.env?.STAGE_CLOUD).toBe(
+      ["$", "{{ inputs.smallest_install && inputs.cloud && '1' || '' }}"].join(""),
+    );
+    expect(job?.env?.CLOUD_SQL_DISK_GB).toBe("20");
+    const pg = step("Start Postgres (db-f1-micro sized)")?.run ?? "";
+    expect(pg).toContain("postgres:16-alpine");
+    const capRun = step("Vacuum, cap Postgres, start the admin at the smallest install")?.run ?? "";
+    for (const needle of [
+      'expect stage-time-pg cpu.max "$(quota "$pg_cpus") 100000"',
+      'scripts/scale-gate/cap-postgres-disk.sh stage-time-pg "$CLOUD_SQL_DISK_GB"',
+      "scripts/scale-gate/fake-cloud.ts --port 4399",
+      "export CAELO_BENCH_CLOUD=http://127.0.0.1:4399",
+      'expect stage-time-admin cpu.max "$(quota "$node_cpus") 100000"',
+      "export STAGE_TIME_ADMIN_BUILD=build-base",
+    ]) {
+      expect(capRun).toContain(needle);
+    }
+    // A baseline: built in a worktree of its own, then this commit's pass
+    // after Postgres started again with its caches dropped.
+    expect(step("Build the baseline's admin")?.run).toContain(
+      'cp -R "$RUNNER_TEMP/baseline/apps/admin/build" apps/admin/build-base',
+    );
+    const head = step("The same Stages built by this commit (paired against the baseline)");
+    expect(head?.if).toBe("env.STAGE_SCENARIOS == '1' && env.STAGE_BASELINE != ''");
+    expect(head?.run).toContain("echo 3 | sudo tee /proc/sys/vm/drop_caches");
+    expect(head?.run).toContain('--sequence "rebuild,$STAGE_SEQUENCE"');
+    expect(head?.run).toContain("--label head");
+    expect(parseSequence("rebuild,update")).toEqual(["rebuild", "update"]);
+  });
+
   it("starts the admin under test with what a measured Stage needs", () => {
     const script = readFileSync(join(import.meta.dir, "scale-gate/stage-time-admin.sh"), "utf8");
     for (const needle of [
       "SPDX-License-Identifier: MPL-2.0",
       'docker run -d --name "$name" --network host "$@" -e BUN_OPTIONS',
-      "oven/bun:1.4.5 bun run build/index.js",
+      // A shell expansion, not a template: `$` and `{` joined.
+      ['oven/bun:1.4.5 bun run "$', '{STAGE_TIME_ADMIN_BUILD:-build}/index.js"'].join(""),
       "-e CAELO_PROVIDER=self-hosted",
       "-e CAELO_COLLECTIONS_STAGING_STORE=",
       "-e CAELO_SCHEDULER_CLOCK=off",
@@ -455,6 +490,13 @@ describe("a Stage's resources phase by phase (stage-accounting.ts)", () => {
     memoryBytes: memMb * 2 ** 20,
     anonBytes: (memMb / 2) * 2 ** 20,
     oomKills: 0,
+    // Postgres reads 100 blocks of 8 KB a second and writes 20.
+    io: {
+      readBytes: t * 100 * 8.192,
+      writeBytes: t * 20 * 8.192,
+      readOps: t / 10,
+      writeOps: t / 50,
+    },
   });
   const admin = Array.from({ length: 11 }, (_, i) => sample(1000 + i * 1000, i, 0, 100 + i));
   const postgres = Array.from({ length: 11 }, (_, i) =>
@@ -473,6 +515,10 @@ describe("a Stage's resources phase by phase (stage-accounting.ts)", () => {
       throttledSeconds: 2.4,
       peakMemoryMb: 600,
       peakAnonMb: 300,
+      readIops: 100,
+      writeIops: 20,
+      readMb: 2.3,
+      writeMb: 0.5,
     });
     // Shorter than the interval: the sample nearest to it.
     expect(useBetween(admin, 3100, 3300)?.peakMemoryMb).toBe(102);
@@ -537,6 +583,15 @@ describe("a Stage's resources phase by phase (stage-accounting.ts)", () => {
     expect(compose?.postgresCpuSeconds).toBeNull();
     expect(compose?.processCpuSeconds).toBe(2);
     expect(compose?.processPeakRssMb).toBe(400);
+  });
+
+  it("adds up io.stat over its devices; a cgroup without I/O has none", () => {
+    expect(
+      ioOf(
+        "8:0 rbytes=8192 wbytes=4096 rios=2 wios=1 dbytes=0 dios=0\n259:0 rbytes=8192 wbytes=0 rios=1 wios=0 dbytes=0 dios=0\n",
+      ),
+    ).toEqual({ readBytes: 16_384, writeBytes: 4096, readOps: 3, writeOps: 1 });
+    expect(ioOf("")).toEqual({ readBytes: 0, writeBytes: 0, readOps: 0, writeOps: 0 });
   });
 
   it("reads anonymous memory from memory.stat and the kills for memory from memory.events", () => {

@@ -4,7 +4,7 @@
  * Epic #1872 — where a measured Stage's resources went, phase by phase.
  *
  * A timeline samples both containers' cgroup v2 counters twice a second
- * (`cpu.stat`, `memory.current`, `memory.stat`), read from the host's
+ * (`cpu.stat`, `memory.current`, `memory.stat`, `io.stat`), read from the host's
  * cgroup tree, so the reads cost the capped containers nothing (a
  * `docker exec` would run inside their quota). Where the host's tree is
  * not readable it falls back to `docker exec` once a second and says so.
@@ -41,6 +41,39 @@ export interface CgroupSample {
   readonly anonBytes: number;
   /** Processes the kernel killed for memory in the cgroup since it started (`memory.events` oom_kill). */
   readonly oomKills: number;
+  /**
+   * The block I/O the cgroup issued to its devices since it started
+   * (`io.stat`, every device added up): what reached a disk, not what the
+   * page cache answered. Postgres' reads and writes per second over a
+   * Stage are what Cloud SQL's disk metrics count.
+   */
+  readonly io: IoCounters;
+}
+
+/** The counters of a cgroup v2 `io.stat`, every device added up. */
+export interface IoCounters {
+  readonly readBytes: number;
+  readonly writeBytes: number;
+  readonly readOps: number;
+  readonly writeOps: number;
+}
+
+/** A cgroup v2 `io.stat` added up over its devices (an empty file: no I/O yet). */
+export function ioOf(ioStat: string): IoCounters {
+  const sum = { readBytes: 0, writeBytes: 0, readOps: 0, writeOps: 0 };
+  for (const line of ioStat.split("\n")) {
+    if (line.trim() === "") continue;
+    for (const field of line.trim().split(/\s+/).slice(1)) {
+      const [key, value] = field.split("=");
+      const n = Number(value);
+      if (!Number.isFinite(n)) continue;
+      if (key === "rbytes") sum.readBytes += n;
+      else if (key === "wbytes") sum.writeBytes += n;
+      else if (key === "rios") sum.readOps += n;
+      else if (key === "wios") sum.writeOps += n;
+    }
+  }
+  return sum;
 }
 
 /** Where a container's cgroup is read. */
@@ -70,6 +103,7 @@ function sampleOf(
   memoryCurrent: string,
   memoryStat: string,
   memoryEvents: string,
+  ioStat: string,
 ) {
   const cpu = parseCpuStat(cpuStat);
   return {
@@ -78,6 +112,7 @@ function sampleOf(
     memoryBytes: Number(memoryCurrent.trim()),
     anonBytes: anonOf(memoryStat),
     oomKills: oomKillsOf(memoryEvents),
+    io: ioOf(ioStat),
   };
 }
 
@@ -111,13 +146,15 @@ export async function openCgroup(container: string): Promise<CgroupSource> {
       container,
       via: "host",
       read: async () => {
-        const [cpu, current, stat, events] = await Promise.all([
+        const [cpu, current, stat, events, io] = await Promise.all([
           file("cpu.stat"),
           file("memory.current"),
           file("memory.stat"),
           file("memory.events"),
+          // A cgroup without the io controller has no io.stat: no I/O counted.
+          file("io.stat").catch(() => ""),
         ]);
-        return sampleOf(cpu, current, stat, events);
+        return sampleOf(cpu, current, stat, events, io);
       },
     };
   }
@@ -128,10 +165,10 @@ export async function openCgroup(container: string): Promise<CgroupSource> {
       const out = await dockerExec(container, [
         "sh",
         "-c",
-        "cat /sys/fs/cgroup/cpu.stat; echo ---; cat /sys/fs/cgroup/memory.current; echo ---; cat /sys/fs/cgroup/memory.stat; echo ---; cat /sys/fs/cgroup/memory.events",
+        "cat /sys/fs/cgroup/cpu.stat; echo ---; cat /sys/fs/cgroup/memory.current; echo ---; cat /sys/fs/cgroup/memory.stat; echo ---; cat /sys/fs/cgroup/memory.events; echo ---; cat /sys/fs/cgroup/io.stat 2>/dev/null || true",
       ]);
-      const [cpu = "", current = "", stat = "", events = ""] = out.split("---\n");
-      return sampleOf(cpu, current, stat, events);
+      const [cpu = "", current = "", stat = "", events = "", io = ""] = out.split("---\n");
+      return sampleOf(cpu, current, stat, events, io);
     },
   };
 }
@@ -214,15 +251,18 @@ export class ResourceTimeline {
   }
 }
 
-type Counter = "usageUsec" | "throttledUsec";
+type Counter = "usageUsec" | "throttledUsec" | keyof IoCounters;
+
+const counterOf = (s: CgroupSample, key: Counter): number =>
+  key === "usageUsec" || key === "throttledUsec" ? s[key] : s.io[key];
 
 /** A counter's value at `t`, linear between the samples around it; null outside the samples. */
 export function valueAt(samples: readonly CgroupSample[], t: number, key: Counter): number | null {
   const first = samples[0];
   const last = samples[samples.length - 1];
   if (!first || !last || t < first.t - 1000 || t > last.t + 1000) return null;
-  if (t <= first.t) return first[key];
-  if (t >= last.t) return last[key];
+  if (t <= first.t) return counterOf(first, key);
+  if (t >= last.t) return counterOf(last, key);
   let lo = 0;
   let hi = samples.length - 1;
   while (hi - lo > 1) {
@@ -232,7 +272,9 @@ export function valueAt(samples: readonly CgroupSample[], t: number, key: Counte
   }
   const a = samples[lo] as CgroupSample;
   const b = samples[hi] as CgroupSample;
-  return b.t === a.t ? b[key] : a[key] + ((b[key] - a[key]) * (t - a.t)) / (b.t - a.t);
+  const va = counterOf(a, key);
+  const vb = counterOf(b, key);
+  return b.t === a.t ? vb : va + ((vb - va) * (t - a.t)) / (b.t - a.t);
 }
 
 /** A container's CPU and memory over one window. */
@@ -243,6 +285,11 @@ export interface WindowUse {
   readonly peakMemoryMb: number;
   /** The highest anonymous memory sampled in the window, MB. */
   readonly peakAnonMb: number;
+  /** Block reads and writes that reached a disk in the window, per second, and their MB. */
+  readonly readIops: number;
+  readonly writeIops: number;
+  readonly readMb: number;
+  readonly writeMb: number;
 }
 
 const round1 = (v: number) => Math.round(v * 10) / 10;
@@ -269,11 +316,18 @@ export function useBetween(
     );
     inside = [nearest];
   }
+  const delta = (key: keyof IoCounters): number =>
+    Math.max(0, (valueAt(samples, to, key) ?? 0) - (valueAt(samples, from, key) ?? 0));
+  const seconds = Math.max(0.001, (to - from) / 1000);
   return {
     cpuSeconds: round1((u1 - u0) / 1e6),
     throttledSeconds: round1((t1 - t0) / 1e6),
     peakMemoryMb: mb(Math.max(...inside.map((s) => s.memoryBytes))),
     peakAnonMb: mb(Math.max(...inside.map((s) => s.anonBytes))),
+    readIops: Math.round(delta("readOps") / seconds),
+    writeIops: Math.round(delta("writeOps") / seconds),
+    readMb: round1(delta("readBytes") / 2 ** 20),
+    writeMb: round1(delta("writeBytes") / 2 ** 20),
   };
 }
 
@@ -345,6 +399,9 @@ export interface PhaseUse {
   readonly generatorCpuSeconds: number | null;
   readonly postgresCpuSeconds: number | null;
   readonly postgresThrottledSeconds: number | null;
+  /** Postgres' block reads and writes that reached a disk, per second over the phase (io.stat). */
+  readonly postgresReadIops: number | null;
+  readonly postgresWriteIops: number | null;
   readonly adminPeakMemoryMb: number | null;
   readonly adminPeakAnonMb: number | null;
   readonly postgresPeakMemoryMb: number | null;
@@ -390,6 +447,8 @@ export function accountPhases(input: {
         : null,
       postgresCpuSeconds: postgres?.cpuSeconds ?? null,
       postgresThrottledSeconds: postgres?.throttledSeconds ?? null,
+      postgresReadIops: postgres?.readIops ?? null,
+      postgresWriteIops: postgres?.writeIops ?? null,
       adminPeakMemoryMb: admin?.peakMemoryMb ?? null,
       adminPeakAnonMb: admin?.peakAnonMb ?? null,
       postgresPeakMemoryMb: postgres?.peakMemoryMb ?? null,
@@ -416,6 +475,8 @@ export function accountPhases(input: {
           generatorCpuSeconds: null,
           postgresCpuSeconds: null,
           postgresThrottledSeconds: null,
+          postgresReadIops: null,
+          postgresWriteIops: null,
           adminPeakMemoryMb: null,
           adminPeakAnonMb: null,
           postgresPeakMemoryMb: null,
@@ -508,6 +569,12 @@ export interface StatementCost {
   readonly meanMs: number;
   /** Of `totalMs`, the time spent reading blocks from outside shared buffers (`track_io_timing`). */
   readonly readMs: number;
+  /**
+   * Blocks it read from outside shared buffers (the page cache or the
+   * disk): with the disk's reads per second, what a Stage asks of it.
+   * Absent in measurements made before it was recorded.
+   */
+  readonly blocksRead?: number;
   readonly rows: number;
   readonly family: StatementFamily;
   readonly query: string;

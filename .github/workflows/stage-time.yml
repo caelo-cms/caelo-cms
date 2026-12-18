@@ -24,6 +24,16 @@
 # reports its phases' CPU, throttled time and memory and where its database
 # time went. It measures and holds no budget; docs/dev/scale-gate.md has
 # the numbers.
+#
+# perf/stage-cloud-bounds — `cloud`: the smallest install as Google Cloud
+# runs it (gcp-firebase, measured on 2026-12-18; docs/dev/stage-pipeline.md,
+# section 14): Postgres 16 (Cloud SQL's) with its disk held to a 20 GB
+# Cloud SQL SSD's rates, Cloud SQL's own processes' share of the shared
+# core, Cloud Run's slower vCPU for the admin and the shards, and the
+# bucket's and Hosting's round trips per object and per file
+# (cloud-emulation.ts, scripts/scale-gate/fake-cloud.ts). `baseline`: the
+# same Stages built first by the admin of another commit, then by this
+# one, on one runner and one database (pipeline only).
 
 name: Stage time
 
@@ -70,6 +80,14 @@ on:
         description: "With the scenarios and plugins none: the cold Stage and the sequence built by the generator, then the same again built by the pipeline, in this job on this runner and this database. A comparison between two jobs is no comparison: runners of one label differ by a third in CPU."
         type: boolean
         default: false
+      cloud:
+        description: "With smallest_install: as on Google Cloud (gcp-firebase). Postgres 16 on a 20 GB Cloud SQL SSD's disk rates with Cloud SQL's own CPU share, Cloud Run's slower vCPU, the bucket's and Hosting's round trips."
+        type: boolean
+        default: false
+      baseline:
+        description: "With pipeline: a commit (sha or branch) whose admin builds the cold Stage and the sequence first; then this commit's admin builds them again from a rebuild, on this runner and database. Its shards run this commit's code."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -127,6 +145,24 @@ jobs:
       # "1": a paired measurement. The first pass builds with the generator;
       # the admin is then started again on the pipeline for the second.
       STAGE_PAIRED: ${{ inputs.paired && '1' || '' }}
+      # perf/stage-cloud-bounds — "1": the smallest install as Google Cloud
+      # runs it (the header above); with it, the measured ratios below.
+      STAGE_CLOUD: ${{ inputs.smallest_install && inputs.cloud && '1' || '' }}
+      # Cloud Run's vCPU did the shards' compose and facts in 1.5-1.6 times
+      # the CPU of this runner model's (Intel Xeon Platinum 8573C, run
+      # 49949408474 against 0.12.38-rc.1): every cap is divided by it.
+      CLOUD_CPU_FACTOR: "1.6"
+      # Of db-f1-micro's sustained fifth of a core, Cloud SQL's own processes
+      # took about half (10 % of a vCPU with the database idle, 17-18 % at
+      # the cold Stage's read): Postgres gets the rest.
+      CLOUD_SQL_OWN_SHARE: "0.5"
+      # A 20 GB Cloud SQL SSD (packages/provisioning/stacks/*: diskSize 20,
+      # PD_SSD) at Persistent Disk SSD's rates per GB: 30 reads and 30 writes
+      # per second, 0.48 MiB/s. The cold Stage measured 220 reads and 270
+      # writes a second, together close to the 600.
+      CLOUD_SQL_DISK_GB: "20"
+      # A commit whose admin builds the Stages first (pipeline only).
+      STAGE_BASELINE: ${{ inputs.baseline || '' }}
       ORIGIN: http://localhost:4391
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -150,6 +186,14 @@ jobs:
           if [ "$STAGE_SCENARIOS" != "1" ] && [ "$STAGE_PLUGINS" != "all" ]; then
             echo "the nightly run (3620 pages, no caps) runs with every plugin; plugins needs smallest_install or another page count"; exit 1
           fi
+          case "$STAGE_BASELINE" in
+            '') ;;
+            *[!a-zA-Z0-9._/-]*) echo "baseline must be a commit or a branch name, got '$STAGE_BASELINE'"; exit 1 ;;
+            *)
+              if [ "$STAGE_PIPELINE" != "1" ] || [ "$STAGE_SCENARIOS" != "1" ]; then
+                echo "baseline compares two admins' pipelines: it needs pipeline (and not paired) and the scenarios"; exit 1
+              fi ;;
+          esac
 
       # 50,000 pages of about 66 KB are some 3 GB a build and the self-hosted
       # publisher keeps the builds a Stage still serves from; the database
@@ -189,9 +233,15 @@ jobs:
       - name: Start Postgres (db-f1-micro sized)
         if: env.STAGE_SCENARIOS == '1'
         run: |
-          docker run -d --name stage-time-pg --network host \
+          # Cloud SQL runs Postgres 16 (the stacks' databaseVersion).
+          image=mirror.gcr.io/library/postgres:17-alpine
+          if [ "$STAGE_CLOUD" = "1" ]; then image=mirror.gcr.io/library/postgres:16-alpine; fi
+          # --shm-size: a parallel VACUUM's shared memory outgrows Docker's
+          # 64 MB /dev/shm after a bulk seed ("could not resize shared memory
+          # segment"); the memory cap below still holds what it uses.
+          docker run -d --name stage-time-pg --network host --shm-size=256m \
             -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_DB \
-            mirror.gcr.io/library/postgres:17-alpine \
+            "$image" \
             -c shared_preload_libraries=pg_stat_statements -c track_functions=pl -c track_io_timing=on \
             -c max_connections=100 \
             -c shared_buffers=128MB -c effective_cache_size=400MB -c work_mem=4MB \
@@ -215,6 +265,26 @@ jobs:
           cd apps/admin
           bun run plugins:build
           bun run build
+
+      # The baseline's admin, built in a worktree of its own and kept beside
+      # this commit's as apps/admin/build-base: the measurement runs both
+      # from this checkout, with this checkout's shards.
+      - name: Build the baseline's admin
+        if: env.STAGE_BASELINE != ''
+        run: |
+          git fetch --no-tags --depth=1 origin "$STAGE_BASELINE"
+          git worktree add --detach "$RUNNER_TEMP/baseline" FETCH_HEAD
+          (
+            cd "$RUNNER_TEMP/baseline"
+            echo "baseline: $(git log -1 --format='%H %s')"
+            bun install --frozen-lockfile
+            bun run --filter '@caelo-cms/shared' build
+            bun run --filter '@caelo-cms/mcp-server' build
+            cd apps/admin
+            bun run plugins:build
+            bun run build
+          )
+          cp -R "$RUNNER_TEMP/baseline/apps/admin/build" apps/admin/build-base
 
       - name: Seed the fixture
         run: |
@@ -283,10 +353,34 @@ jobs:
             test "$got" = "$3"
           }
           limits=""
-          if [ "$SMALLEST_INSTALL" = "1" ]; then
+          if [ "$SMALLEST_INSTALL" = "1" ] && [ "$STAGE_CLOUD" != "1" ]; then
             docker update --cpus=0.2 stage-time-pg >/dev/null
             expect stage-time-pg cpu.max "20000 100000"
             limits="--cpus=1 --memory=2g --memory-swap=2g"
+          fi
+          # perf/stage-cloud-bounds — as on Google Cloud: every CPU cap divided
+          # by Cloud Run's slowness against this runner, Postgres's share
+          # without Cloud SQL's own processes, and its disk held to a Cloud
+          # SQL SSD of CLOUD_SQL_DISK_GB (io.max on the device under Docker's
+          # data, written in the container's cgroup as Docker has no update
+          # for it). Each is read back and printed.
+          if [ "$STAGE_CLOUD" = "1" ]; then
+            quota() { awk -v c="$1" 'BEGIN { printf "%d", c * 100000 + 0.5 }'; }
+            pg_cpus=$(awk -v f="$CLOUD_CPU_FACTOR" -v o="$CLOUD_SQL_OWN_SHARE" 'BEGIN { printf "%.4f", 0.2 * (1 - o) / f }')
+            node_cpus=$(awk -v f="$CLOUD_CPU_FACTOR" 'BEGIN { printf "%.4f", 1 / f }')
+            docker update --cpus="$pg_cpus" stage-time-pg >/dev/null
+            expect stage-time-pg cpu.max "$(quota "$pg_cpus") 100000"
+            scripts/scale-gate/cap-postgres-disk.sh stage-time-pg "$CLOUD_SQL_DISK_GB"
+            limits="--cpus=$node_cpus --memory=2g --memory-swap=2g"
+            export CAELO_BENCH_SHARD_CPUS="$node_cpus"
+            # The bucket's and Hosting's far end, outside the admin's cgroup.
+            docker run -d --name stage-time-cloud --network host -v "$PWD":/workspace -w /workspace \
+              mirror.gcr.io/oven/bun:1.4.5 bun run scripts/scale-gate/fake-cloud.ts --port 4399
+            for i in $(seq 1 30); do curl -sf -o /dev/null http://127.0.0.1:4399/op/stat && break; sleep 1; done
+            curl -sf http://127.0.0.1:4399/op/stat
+            docker logs stage-time-cloud
+            export CAELO_BENCH_CLOUD=http://127.0.0.1:4399
+            limits="$limits -e CAELO_BENCH_CLOUD -e CAELO_SCALE_GATE_THROWAWAY_DB -e CAELO_BENCH_SHARD_CPUS"
           fi
           if [ "$CPU_PROFILE" = "1" ]; then
             mkdir -p stage-time/profiles
@@ -306,11 +400,17 @@ jobs:
               docker exec stage-time-pg psql -U "$POSTGRES_USER" -d cms_admin -c "TRUNCATE check_verdicts"
             fi
           fi
+          # A baseline's admin builds first (the head's after it, below).
+          if [ -n "$STAGE_BASELINE" ]; then export STAGE_TIME_ADMIN_BUILD=build-base; fi
           # shellcheck disable=SC2086 # the limits are separate options
           scripts/scale-gate/stage-time-admin.sh stage-time-admin $limits
-          unset BUN_OPTIONS
-          if [ "$SMALLEST_INSTALL" = "1" ]; then
+          unset BUN_OPTIONS STAGE_TIME_ADMIN_BUILD
+          if [ "$SMALLEST_INSTALL" = "1" ] && [ "$STAGE_CLOUD" != "1" ]; then
             expect stage-time-admin cpu.max "100000 100000"
+            expect stage-time-admin memory.max "2147483648"
+          fi
+          if [ "$STAGE_CLOUD" = "1" ]; then
+            expect stage-time-admin cpu.max "$(quota "$node_cpus") 100000"
             expect stage-time-admin memory.max "2147483648"
           fi
           echo "capped admin: memory.current $(docker exec stage-time-admin cat /sys/fs/cgroup/memory.current) bytes"
@@ -371,6 +471,59 @@ jobs:
           # Time for a graceful exit, in which Bun writes the admin's profile.
           docker stop -t 120 stage-time-admin || true
           df -h /
+          exit "$status"
+
+      # perf/stage-cloud-bounds — a baseline's measurement, second pass: this
+      # commit's admin, at the same caps, after Postgres was started again
+      # with its caches dropped (the first pass's cold Stage found none
+      # either). Its first Stage builds every page again ("Build everything
+      # again": every page read from Postgres, as the baseline's cold one).
+      - name: The same Stages built by this commit (paired against the baseline)
+        if: env.STAGE_SCENARIOS == '1' && env.STAGE_BASELINE != ''
+        run: |
+          set -o pipefail
+          docker rm -f stage-time-admin >/dev/null 2>&1 || true
+          docker restart -t 60 stage-time-pg >/dev/null
+          sync
+          echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+          for i in $(seq 1 90); do
+            docker exec stage-time-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" && break
+            sleep 1
+          done
+          # The CPU and memory caps hold across a restart (docker update);
+          # the disk's is written into the new cgroup again.
+          for f in cpu.max memory.max; do echo "stage-time-pg $f: $(docker exec stage-time-pg cat /sys/fs/cgroup/$f)"; done
+          if [ "$STAGE_CLOUD" = "1" ]; then
+            scripts/scale-gate/cap-postgres-disk.sh stage-time-pg "$CLOUD_SQL_DISK_GB"
+          fi
+          limits="--cpus=1 --memory=2g --memory-swap=2g"
+          if [ "$STAGE_CLOUD" = "1" ]; then
+            node_cpus=$(awk -v f="$CLOUD_CPU_FACTOR" 'BEGIN { printf "%.4f", 1 / f }')
+            export CAELO_BENCH_SHARD_CPUS="$node_cpus" CAELO_BENCH_CLOUD=http://127.0.0.1:4399
+            limits="--cpus=$node_cpus --memory=2g --memory-swap=2g -e CAELO_BENCH_CLOUD -e CAELO_SCALE_GATE_THROWAWAY_DB -e CAELO_BENCH_SHARD_CPUS"
+          fi
+          export CAELO_STAGE_PIPELINE=1 CAELO_PIPELINE_SHARDS="$STAGE_SHARDS"
+          export CAELO_SHARD_CLI=/workspace/scripts/scale-gate/docker-shard.ts
+          export CAELO_BENCH_HOST_WORKSPACE="$PWD"
+          limits="$limits -e CAELO_STAGE_PIPELINE -e CAELO_PIPELINE_SHARDS -e CAELO_SHARD_CLI -e CAELO_BENCH_HOST_WORKSPACE -e CAELO_PIPELINE_SHARD_VERDICTS -v /var/run/docker.sock:/var/run/docker.sock"
+          if [ "$CPU_PROFILE" = "1" ]; then
+            export BUN_OPTIONS="--cpu-prof-md --cpu-prof-dir=/workspace/stage-time/profiles"
+          fi
+          # shellcheck disable=SC2086 # the limits are separate options
+          scripts/scale-gate/stage-time-admin.sh stage-time-admin $limits
+          unset BUN_OPTIONS
+          echo "stage-time-admin cpu.max: $(docker exec stage-time-admin cat /sys/fs/cgroup/cpu.max)"
+          status=0
+          bun scripts/scale-gate/stage-time.ts --scenarios --append --label head \
+            --sequence "rebuild,$STAGE_SEQUENCE" \
+            --fixture stage-time/fixture.json --base-url "$ORIGIN" --out stage-time/scenarios.json \
+            --pg-container stage-time-pg --admin-container stage-time-admin \
+            --audit-timeout-minutes 30 --stage-timeout-minutes 60 2>&1 | tee stage-time/verdict-paired.txt || status=$?
+          {
+            echo "### The same Stages built by this commit after the baseline ($STAGE_BASELINE), $STAGE_SHARDS shards ($SCALE_GATE_PAGES pages${STAGE_CLOUD:+, as on Google Cloud}, same runner)"
+            sed -n '/^[0-9]* pages, /,$p' stage-time/verdict-paired.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker stop -t 120 stage-time-admin || true
           exit "$status"
 
       # A paired measurement's second pass: the admin is started again at the

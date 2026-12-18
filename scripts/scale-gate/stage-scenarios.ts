@@ -76,7 +76,12 @@ import {
 } from "./stage-client.ts";
 
 /** What a measured Stage changed first. */
-export type Scenario = "cold" | "update" | "header-menu" | "one-page";
+/**
+ * `rebuild`: the cold Stage's change, staged with "Build everything again"
+ * (every page read from Postgres, as a Stage without a record reads them):
+ * the cold Stage of a second pass on a database the first pass staged.
+ */
+export type Scenario = "cold" | "rebuild" | "update" | "header-menu" | "one-page";
 
 /** The epic's budget table's parts of a Stage (#1872), in milliseconds. */
 export const BREAKDOWN_PARTS = [
@@ -186,9 +191,10 @@ export interface AuditTiming {
 }
 
 /** One measured Stage. */
-/** A run's name in the tables: its scenario, and what built it when the result holds both builders. */
+/** A run's name in the tables: its scenario, what built it when the result holds both builders, and its pass's label. */
 function stageName(r: ScenarioRun): string {
-  return r.builder === "pipeline" ? `${r.scenario} (pipeline)` : r.scenario;
+  const name = r.builder === "pipeline" ? `${r.scenario} (pipeline)` : r.scenario;
+  return r.label ? `${name} [${r.label}]` : name;
 }
 
 export interface ScenarioRun {
@@ -199,6 +205,11 @@ export interface ScenarioRun {
    * Absent in results written before the field existed.
    */
   readonly builder?: "generator" | "pipeline";
+  /**
+   * The pass's name (`--label`): a measurement of two admins' pipelines
+   * (stage-time.yml `baseline`) tells its passes apart by it.
+   */
+  readonly label?: string;
   readonly runId: string;
   /** From the `stage_changes` call until its build order was done. */
   readonly wallMs: number;
@@ -321,7 +332,12 @@ async function allStatements(pgPostgres: SQL): Promise<StatementCost[]> {
   const rows = (await pgPostgres.unsafe(`
     SELECT d.datname AS database, s.calls::int AS calls,
            s.total_exec_time::float8 AS "totalMs",
-           round(s.shared_blk_read_time + s.local_blk_read_time + s.temp_blk_read_time)::int AS "readMs",
+           -- Postgres 17 split blk_read_time (16, Cloud SQL's) into shared and local.
+           round(COALESCE((to_jsonb(s) ->> 'shared_blk_read_time')::float8
+                            + (to_jsonb(s) ->> 'local_blk_read_time')::float8,
+                          (to_jsonb(s) ->> 'blk_read_time')::float8, 0)
+                 + s.temp_blk_read_time)::int AS "readMs",
+           (s.shared_blks_read + s.local_blks_read)::bigint::float8 AS "blocksRead",
            s.rows::bigint::float8 AS rows,
            regexp_replace(s.query, '\\s+', ' ', 'g') AS query
       FROM pg_stat_statements s JOIN pg_database d ON d.oid = s.dbid
@@ -331,6 +347,7 @@ async function allStatements(pgPostgres: SQL): Promise<StatementCost[]> {
     calls: number;
     totalMs: number;
     readMs: number;
+    blocksRead: number;
     rows: number;
     query: string;
   }[];
@@ -340,6 +357,7 @@ async function allStatements(pgPostgres: SQL): Promise<StatementCost[]> {
     totalMs: Math.round(r.totalMs),
     meanMs: r.calls === 0 ? 0 : Math.round((r.totalMs / r.calls) * 100) / 100,
     readMs: r.readMs,
+    blocksRead: r.blocksRead,
     rows: r.rows,
     family: familyOf(r.query),
     // Whole: the families can be derived again from the file.
@@ -825,7 +843,7 @@ async function change(
   tool: ToolCall,
   ids: { articleModuleId: string; menuItemId: string; pages: readonly string[] },
 ): Promise<void> {
-  if (scenario === "cold") {
+  if (scenario === "cold" || scenario === "rebuild") {
     await tool("update_modules_many", {
       items: [
         {
@@ -881,8 +899,8 @@ const statementCell = (query: string) =>
 /** One run's phase table: wall, CPU, throttled time and peak memory per phase. */
 export function formatPhaseUse(rows: readonly PhaseUse[]): string[] {
   const lines = [
-    "| phase | wall s | admin CPU s | of it: process / generator s | PG CPU s | PG throttled s | admin peak MB (anon) | PG peak MB (anon) | process peak RSS MB |",
-    "|---|---|---|---|---|---|---|---|---|",
+    "| phase | wall s | admin CPU s | of it: process / generator s | PG CPU s | PG throttled s | PG disk reads / writes per s | admin peak MB (anon) | PG peak MB (anon) | process peak RSS MB |",
+    "|---|---|---|---|---|---|---|---|---|---|",
   ];
   for (const r of rows) {
     const name = r.level === 1 ? `&nbsp;&nbsp;${r.phase}` : r.phase;
@@ -891,8 +909,10 @@ export function formatPhaseUse(rows: readonly PhaseUse[]): string[] {
         ? "–"
         : `${cell(r.processCpuSeconds)} / ${cell(r.generatorCpuSeconds)}`;
     const peak = (m: number | null, a: number | null) => (m === null ? "–" : `${m} (${a ?? "–"})`);
+    const iops =
+      r.postgresReadIops === null ? "–" : `${r.postgresReadIops} / ${r.postgresWriteIops ?? "–"}`;
     lines.push(
-      `| ${name} | ${seconds(r.ms)} | ${cell(r.adminCpuSeconds)} | ${own} | ${cell(r.postgresCpuSeconds)} | ${cell(r.postgresThrottledSeconds)} | ${peak(r.adminPeakMemoryMb, r.adminPeakAnonMb)} | ${peak(r.postgresPeakMemoryMb, r.postgresPeakAnonMb)} | ${r.processPeakRssMb ?? "–"} |`,
+      `| ${name} | ${seconds(r.ms)} | ${cell(r.adminCpuSeconds)} | ${own} | ${cell(r.postgresCpuSeconds)} | ${cell(r.postgresThrottledSeconds)} | ${iops} | ${peak(r.adminPeakMemoryMb, r.adminPeakAnonMb)} | ${peak(r.postgresPeakMemoryMb, r.postgresPeakAnonMb)} | ${r.processPeakRssMb ?? "–"} |`,
     );
   }
   return lines;
@@ -919,13 +939,13 @@ export function formatDatabaseTime(
     "",
     `<details><summary>${label}: the ${Math.min(25, db.statements.length)} statements and ${db.functions.length} functions with the most time</summary>`,
     "",
-    "| ms | mean ms | read ms | calls | rows | family | database | statement |",
-    "|---|---|---|---|---|---|---|---|",
+    "| ms | mean ms | read ms | blocks read | calls | rows | family | database | statement |",
+    "|---|---|---|---|---|---|---|---|---|",
     ...db.statements
       .slice(0, 25)
       .map(
         (st) =>
-          `| ${st.totalMs} | ${st.meanMs} | ${st.readMs} | ${st.calls} | ${st.rows} | ${st.family} | ${st.database} | ${statementCell(st.query)} |`,
+          `| ${st.totalMs} | ${st.meanMs} | ${st.readMs} | ${st.blocksRead ?? "–"} | ${st.calls} | ${st.rows} | ${st.family} | ${st.database} | ${statementCell(st.query)} |`,
       ),
     "",
     "| own ms | total ms | calls | function |",
@@ -1019,7 +1039,7 @@ export function formatScenarios(result: ScenarioResult): string {
 
 /** The scenarios of `--sequence` (comma-separated), checked. */
 export function parseSequence(text: string): Scenario[] {
-  const known: readonly Scenario[] = ["cold", "update", "header-menu", "one-page"];
+  const known: readonly Scenario[] = ["cold", "rebuild", "update", "header-menu", "one-page"];
   return text.split(",").map((s) => {
     const scenario = s.trim() as Scenario;
     if (!known.includes(scenario)) {
@@ -1046,6 +1066,7 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
   const sequence: Scenario[] = sequenceArg ? parseSequence(sequenceArg) : ["cold"];
   if (!sequenceArg) for (let i = 0; i < repeat; i += 1) sequence.push("header-menu", "one-page");
   const settleOnly = argv.includes("--settle-only");
+  const label = arg(argv, "--label");
   const settleTimeoutMs = Number(arg(argv, "--settle-timeout-minutes") ?? "120") * 60_000;
   const auditTimeoutMs = Number(arg(argv, "--audit-timeout-minutes") ?? "60") * 60_000;
   const stageTimeoutMs = Number(arg(argv, "--stage-timeout-minutes") ?? "120") * 60_000;
@@ -1144,6 +1165,7 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
           pg,
           tool,
           fixture.pages,
+          scenario === "rebuild" ? { rebuildAll: "measurement: every page read again" } : {},
           async () => {
             read.database = await databaseTime(pg, pgPostgres, functionsBefore, triggers);
           },
@@ -1207,6 +1229,7 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
         const postgres = useBetween(samples.postgres, stage.stagedAt, stage.doneAt);
         return {
           scenario,
+          ...(label ? { label } : {}),
           // The pipeline's build reads the site as a phase of its own.
           builder: stage.phases.some((p) => p.phase.endsWith("generator.read-site"))
             ? "pipeline"

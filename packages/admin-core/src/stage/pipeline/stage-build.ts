@@ -26,6 +26,7 @@ import {
 } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import {
+  type BuildOutput,
   BuildRefusal,
   type DeployTarget,
   DiskOutput,
@@ -43,6 +44,12 @@ import { ProgressThrottle } from "../../deploy/progress-throttle.js";
 import type { BuildUpload } from "../../deploy/static-publisher.js";
 import type { RecordedReads } from "../later-changes.js";
 import {
+  cloudEmulationOf,
+  emulatedCloudOutput,
+  emulatedCloudStore,
+  pollingLauncher,
+} from "./cloud-emulation.js";
+import {
   type PipelineBackend,
   type PipelineRecordSummary,
   PipelineRunError,
@@ -52,6 +59,13 @@ import {
 import { type InstallPipelineBackend, installPipelineBackendFromEnv } from "./install-backend.js";
 import { childProcessLauncher } from "./launcher.js";
 import { DirectoryStore, type PipelineStore } from "./store.js";
+
+/** The build's directory as its output; with the cloud emulation, each file put as Hosting's are. */
+function diskOutputOf(buildDir: string): BuildOutput {
+  const emulation = cloudEmulationOf(process.env);
+  const disk = new DiskOutput(buildDir);
+  return emulation === null ? disk : emulatedCloudOutput(disk, emulation);
+}
 
 /** How often a build's progress lands on its run row. */
 const PROGRESS_INTERVAL_MS = 1000;
@@ -78,12 +92,20 @@ export function setInstallPipelineBackendForTests(next: InstallPipelineBackend |
   installBackend = next;
 }
 
-/** The directory store of a target on the admin's own disk, with child-process shards. */
+/**
+ * The directory store of a target on the admin's own disk, with child-process
+ * shards. In a measurement with the cloud emulation (cloud-emulation.ts)
+ * each object is a bucket's round trip too, and the shards report nothing.
+ */
 function localBackend(repoRoot: string, target: DeployTarget): PipelineBackend {
-  return {
-    store: new DirectoryStore(join(resolve(repoRoot, target.outDir), "pipeline")),
-    launcher: childProcessLauncher(),
-  };
+  const store = new DirectoryStore(join(resolve(repoRoot, target.outDir), "pipeline"));
+  const emulation = cloudEmulationOf(process.env);
+  return emulation === null
+    ? { store, launcher: childProcessLauncher() }
+    : {
+        store: emulatedCloudStore(store, emulation),
+        launcher: pollingLauncher(childProcessLauncher()),
+      };
 }
 
 /**
@@ -194,7 +216,7 @@ export async function runStagePipeline(
         target: args.target,
         root: args.repoRoot,
         publishAt: args.publishAt,
-        output: args.upload ? uploadOutput(args.upload) : new DiskOutput(buildDir),
+        output: args.upload ? uploadOutput(args.upload) : diskOutputOf(buildDir),
         mediaDelivery: args.mediaDelivery,
         syncCurrent: args.syncCurrent,
         ...(args.retainBuilds !== undefined ? { retainBuilds: args.retainBuilds } : {}),

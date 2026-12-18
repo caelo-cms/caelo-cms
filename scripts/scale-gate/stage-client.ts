@@ -102,6 +102,8 @@ export async function stageUntilDone(
   pg: SQL,
   tool: ToolCall,
   minPages: number,
+  /** The `stage_changes` call's arguments (`rebuildAll` with a reason: build every page again). */
+  stageArgs: Record<string, unknown>,
   /** Run as soon as the Stage is seen done, before the tool's answer is awaited. */
   onDone?: () => Promise<void>,
   /** Called once a minute while the Stage runs; past `timeoutMs` the wait gives up with an error. */
@@ -111,7 +113,7 @@ export async function stageUntilDone(
   const stagedAt = Date.now();
   let toolError: unknown = null;
   let answeredAt: number | null = null;
-  const answered = tool("stage_changes", {}).then(
+  const answered = tool("stage_changes", stageArgs).then(
     () => {
       answeredAt = Date.now();
     },
