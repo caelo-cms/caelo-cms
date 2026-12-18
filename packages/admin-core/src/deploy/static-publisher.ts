@@ -409,6 +409,12 @@ export interface BuildUpload {
   /** Give the upload up (the build failed); nothing it took is served. */
   abort(): Promise<void>;
   /**
+   * Epic #1872 — resolves once the upload is open, for an upload still
+   * being opened (deferred-upload.ts): {@link keepsFrom} and
+   * {@link keepsFromRuns} are read after it. Absent: it is open.
+   */
+  ready?(): Promise<void>;
+  /**
    * Epic #1872 (#1881) — the run whose files this upload can take over
    * unread ({@link keep}): the build staging serves now, which an
    * incremental Stage plans from. Null or absent: none (a Stage then builds

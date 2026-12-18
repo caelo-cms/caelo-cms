@@ -12,6 +12,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { ObjectAccessRefusedError } from "../transports.js";
 import { type FakeGcsCaller, fakeGcs } from "./fake-gcs.js";
 import { GcsError } from "./gcs-objects.js";
 import { gcsTransport } from "./gcs-transport.js";
@@ -52,9 +53,10 @@ describe("gcsTransport", () => {
     } catch (e) {
       caught = e;
     }
-    expect(caught).toBeInstanceOf(GcsError);
-    expect((caught as GcsError).status).toBe(403);
-    expect((caught as GcsError).message).toContain("was refused (403)");
+    // The shard's "could not start" (exit 2), with Cloud Storage's words and the step.
+    expect(caught).toBeInstanceOf(ObjectAccessRefusedError);
+    expect((caught as Error).message).toContain("was refused (403)");
+    expect((caught as Error).message).toContain("`cms-provision upgrade` sets the grants");
     expect(gcs.requests).toHaveLength(1);
   });
 
@@ -110,6 +112,9 @@ describe("gcsTransport", () => {
   it("cannot write an input or a kept object", async () => {
     const { gcs, transport } = setup();
     for (const object of [`runs/${RUN}/in/chunks/4.json`, `packs/${RUN}/4.json`]) {
+      await expect(transport.write(url(object), bytes("x"))).rejects.toBeInstanceOf(
+        ObjectAccessRefusedError,
+      );
       await expect(transport.write(url(object), bytes("x"))).rejects.toThrow("was refused (403)");
     }
     expect(gcs.objects.size).toBe(0);
@@ -120,6 +125,9 @@ describe("gcsTransport", () => {
     await expect(transport.read("gs://another-bucket/runs/x/in/manifest.json")).rejects.toThrow(
       `this task works in gs://${BUCKET} only`,
     );
+    await expect(
+      transport.read("gs://another-bucket/runs/x/in/manifest.json"),
+    ).rejects.toBeInstanceOf(ObjectAccessRefusedError);
     await expect(transport.write("https://example.com/o", bytes("x"))).rejects.toThrow(
       "not a gs://<bucket>/<object> URL",
     );

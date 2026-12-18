@@ -241,6 +241,30 @@ describe("starting the shards", () => {
     await run.ended;
   });
 
+  it("names where a failed task leaves its message, as a second override, when the coordinator gives one", async () => {
+    const s = setup();
+    const notes = `gs://acme-caelo-production-pipeline/runs/${RUN}/out/failed/`;
+    const run = await s.launcher.start({
+      runId: RUN,
+      manifestUrl: MANIFEST,
+      shards: 3,
+      failureNotesUrl: notes,
+      signal: new AbortController().signal,
+    });
+    const body = s.calls.find((c) => c.url.endsWith(":run"))?.body as {
+      overrides: { containerOverrides: { env: { name: string; value: string }[] }[] };
+    };
+    expect(body.overrides.containerOverrides).toEqual([
+      {
+        env: [
+          { name: "CAELO_SHARD_MANIFEST", value: MANIFEST },
+          { name: "CAELO_SHARD_FAILURE_NOTES", value: notes },
+        ],
+      },
+    ]);
+    await run.ended;
+  });
+
   it("names when it started the shards, taken before Cloud Run is asked: no task's output is older", async () => {
     // A task can create its first object before Cloud Run's answer arrives;
     // the coordinator refuses an output created before startedAt.

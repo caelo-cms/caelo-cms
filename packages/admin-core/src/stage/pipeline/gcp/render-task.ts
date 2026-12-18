@@ -26,12 +26,69 @@
  *
  * Like `../stage-consumers.ts`, this module and what it imports open no
  * database. Exit codes are the shard's (0 rendered, 1 a chunk failed, 2 it
- * could not start); a task without its bucket, or with an argument, is 2.
+ * could not start); a task without its bucket, or with an argument, is 2,
+ * and so is one whose account may not read or write the run's objects
+ * (`cms-provision upgrade` sets the grants).
+ *
+ * A task that fails leaves its message where the admin reads it: the
+ * object `<CAELO_SHARD_FAILURE_NOTES><task index>.txt`, a second override
+ * the admin passes (the run's `out/failed/` prefix, which the job's create
+ * grant covers). The admin cannot read a task's log, and Cloud Run reports
+ * only its exit code, so without the note the Stage's error could say only
+ * "exit 2". A task whose create grant is gone too leaves none; the admin
+ * then says what exit 2 means and where the log is.
  */
 
 import { gcsTransport, PIPELINE_BUCKET_ENV_VAR } from "@caelo-cms/static-generator/gcs";
-import { registerTransport, shardMain } from "@caelo-cms/static-generator/shard";
+import { registerTransport, runShardCommand, writeObject } from "@caelo-cms/static-generator/shard";
 import { installStageConsumers } from "../stage-consumers.js";
+
+/** The override naming the prefix a failed task leaves its message under (cloud-run-shard-launcher.ts). */
+export const SHARD_FAILURE_NOTES_ENV_VAR = "CAELO_SHARD_FAILURE_NOTES";
+
+/** The most of a failure's message a note holds (the admin reads at most this). */
+export const FAILURE_NOTE_MAX_CHARS = 2000;
+
+/**
+ * Whether `prefix` is the failure notes prefix of the run whose manifest
+ * the task was given: `gs://<bucket>/runs/<run>/out/failed/`, the same
+ * bucket and run as `gs://<bucket>/runs/<run>/in/manifest.json`. So the
+ * second override cannot make a task write anywhere else: not another
+ * run's objects, not an input, not a kept object. (The gs transport also
+ * takes the job's bucket only, the write is create-only, and IAM lets the
+ * job create under a run's `out/` only.)
+ */
+function failureNotesOfOwnRun(prefix: string, manifestUrl: string | undefined): boolean {
+  const notes = /^gs:\/\/([^/]+)\/runs\/([0-9a-f-]{36})\/out\/failed\/$/.exec(prefix);
+  const manifest = /^gs:\/\/([^/]+)\/runs\/([0-9a-f-]{36})\/in\/manifest\.json$/.exec(
+    manifestUrl?.trim() ?? "",
+  );
+  return (
+    notes !== null && manifest !== null && notes[1] === manifest[1] && notes[2] === manifest[2]
+  );
+}
+
+/**
+ * Leave `message` for the admin under the notes prefix the execution names,
+ * as this task's note. Never throws: a note that cannot be written is told
+ * on stderr, and the exit code stands.
+ */
+export async function leaveFailureNote(
+  env: Readonly<Record<string, string | undefined>>,
+  message: string,
+): Promise<void> {
+  const prefix = env[SHARD_FAILURE_NOTES_ENV_VAR]?.trim() ?? "";
+  const index = env.CLOUD_RUN_TASK_INDEX ?? "";
+  if (!/^\d{1,4}$/.test(index) || !failureNotesOfOwnRun(prefix, env.CAELO_SHARD_MANIFEST)) return;
+  try {
+    // The gs transport takes this job's bucket only; the write is create-only.
+    await writeObject(`${prefix}${index}.txt`, message.slice(0, FAILURE_NOTE_MAX_CHARS));
+  } catch (e) {
+    process.stderr.write(
+      `the task's failure could not be left for the admin: ${e instanceof Error ? e.message : String(e)}\n`,
+    );
+  }
+}
 
 /**
  * Run one render task.
@@ -57,7 +114,9 @@ export async function renderTaskMain(
   }
   registerTransport("gs", gcsTransport({ bucket }));
   installStageConsumers();
-  return shardMain([], env);
+  const end = await runShardCommand([], env);
+  if (end.code !== 0 && end.message !== null) await leaveFailureNote(env, end.message);
+  return end.code;
 }
 
 if (import.meta.main) {

@@ -190,6 +190,13 @@ export const pipelineKeys = {
   attachment: (runId: string, chunk: number, consumer: string): string =>
     `runs/${runId}/out/chunks/${chunk}.att.${consumer.replace(":", ".")}`,
   summary: (runId: string, shard: number): string => `runs/${runId}/out/shards/${shard}.json`,
+  /**
+   * Where a render task that failed leaves its message for the admin
+   * (`<prefix><task index>.txt`, render-task.ts): a task's log is out of
+   * the admin's reach, and Cloud Run reports only its exit code.
+   */
+  failureNotesPrefix: (runId: string): string => `runs/${runId}/out/failed/`,
+  failureNote: (runId: string, shard: number): string => `runs/${runId}/out/failed/${shard}.txt`,
   /** What the consumers' host parts kept of one run's chunks. */
   keptPrefix: (runId: string): string => `packs/${runId}`,
   /**
@@ -258,7 +265,7 @@ export function keyClass(key: string): "run-in" | "run-out" | "kept" | "kept-in"
   )
     return "run-in";
   if (
-    /^runs\/[0-9a-f-]{36}\/out\/(chunks\/\d+\.(pack|index\.json|result\.json|att\.[a-z0-9-]+\.[a-z0-9-]+)|shards\/\d+\.json)$/.test(
+    /^runs\/[0-9a-f-]{36}\/out\/(chunks\/\d+\.(pack|index\.json|result\.json|att\.[a-z0-9-]+\.[a-z0-9-]+)|shards\/\d+\.json|failed\/\d+\.txt)$/.test(
       key,
     )
   )

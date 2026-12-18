@@ -24,6 +24,7 @@
  * generator).
  */
 
+import { siteData } from "@caelo-cms/shared";
 import { PipelineRunError } from "./errors.js";
 import type { PipelineStore } from "./store.js";
 
@@ -46,6 +47,8 @@ export const SHARD_OBJECT_LIMITS = {
   attachment: 64 * MiB,
   /** A shard's summary: its timings and the verdict keys it found clean. */
   summary: 64 * MiB,
+  /** What a render task that failed says (render-task.ts keeps it to 2,000 characters). */
+  failureNote: 8 * 1024,
 } as const;
 
 /** The kinds of {@link SHARD_OBJECT_LIMITS}. */
@@ -110,6 +113,55 @@ export async function readShardObject(
     );
   }
   return stat.bytes === 0 ? new Uint8Array(0) : from.store.getRange(key, 0, stat.bytes);
+}
+
+/** The most of a task's note a message quotes. */
+const NOTE_QUOTED_CHARS = 1000;
+
+/**
+ * What a failed render task left for the admin
+ * (`pipelineKeys.failureNote`, render-task.ts), as a quote for the Stage's
+ * error: null when it left none or what it left breaks the rules. It is a
+ * shard's output, so untrusted: held to its limit and its age like every
+ * other one, decoded as text, its control characters, quotes and angle
+ * brackets taken out and cut to {@link NOTE_QUOTED_CHARS}, and only ever
+ * shown as the task's words inside `<site-data>` (the coordinator), never
+ * acted on.
+ */
+export async function readShardFailureNote(
+  from: ShardOutputSource,
+  key: string,
+  shard: number,
+): Promise<string | null> {
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await readShardObject(from, key, "failureNote", `the failure note of shard ${shard}`);
+  } catch {
+    // A note that breaks the rules is no message worth a second failure.
+    return null;
+  }
+  if (bytes === null) return null;
+  const text = new TextDecoder("utf-8", { fatal: false })
+    .decode(bytes)
+    // Control characters (bidi and zero-width ones included), quotes and
+    // angle brackets: the note is one line of plain text, no markup can
+    // open or close an element in a message.
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what is removed.
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff"<>]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, NOTE_QUOTED_CHARS);
+  return text === "" ? null : text;
+}
+
+/**
+ * A shard's failure with what the shard itself said ({@link readShardFailureNote}),
+ * the note inside `<site-data>`: it is a shard's output, untrusted, and the
+ * AI reads the Stage's error (stage_changes, get_stage_status) and must take
+ * it as data, as it takes crawled text.
+ */
+export function withShardNote(message: string, note: string | null): string {
+  return note === null ? message : `${message}. The task said: ${siteData(`"${note}"`)}`;
 }
 
 /** What the operator does when a shard's output is refused. */

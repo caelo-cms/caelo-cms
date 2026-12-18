@@ -12,11 +12,12 @@
  * environment and refuses to run with one: it must not be able to reach a
  * database, whatever a bug in it would try. It prints one JSON line per
  * chunk on stdout. Exit 0: every chunk rendered; 1: a chunk failed; 2: it
- * could not start.
+ * could not start, which includes a read or write of the run's objects
+ * that its process may not make (a missing grant: no retry repairs it).
  */
 
 import { runShard, ShardSetupError } from "./shard.js";
-import { UnknownTransportError } from "./transports.js";
+import { ObjectAccessRefusedError, UnknownTransportError } from "./transports.js";
 
 /** Environment variables that name a database: none may reach a shard. */
 export const DATABASE_ENV = [
@@ -60,6 +61,61 @@ export function shardInvocation(
   };
 }
 
+/** How a shard's command ended: its exit code, and what it said when it did not render. */
+export interface ShardCommandEnd {
+  readonly code: 0 | 1 | 2;
+  /** The failure's message (null on success, or when only a chunk's result names it). */
+  readonly message: string | null;
+}
+
+/** Whether `e` means the shard could not start (exit 2). */
+function couldNotStart(e: unknown): boolean {
+  return (
+    e instanceof ShardSetupError ||
+    e instanceof UnknownTransportError ||
+    e instanceof ObjectAccessRefusedError
+  );
+}
+
+/**
+ * Run one shard as the command line asks: its exit code and its message.
+ * An entry point that registers a transport of its own calls this (or
+ * {@link main}) after it (`registerTransport`, transports.ts).
+ */
+export async function runShardCommand(
+  argv: readonly string[] = process.argv.slice(2),
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  opts: {
+    /**
+     * How long the process took to load (a shard started ahead of its run
+     * measures it before it waits for the run). Default: from the process's
+     * start to here.
+     */
+    readonly bootMs?: number;
+  } = {},
+): Promise<ShardCommandEnd> {
+  try {
+    const { manifestUrl, shard, taskCount } = shardInvocation(argv, env);
+    const { ok } = await runShard({
+      manifestUrl,
+      shard,
+      // From the process's start to here: the runtime and the modules it loaded.
+      bootMs: opts.bootMs ?? Math.round(performance.now()),
+      onChunk: (event) => {
+        process.stdout.write(`${JSON.stringify(event)}\n`);
+      },
+      ...(taskCount === null ? {} : { expectedShards: taskCount }),
+    });
+    return ok ? { code: 0, message: null } : { code: 1, message: null };
+  } catch (e) {
+    process.stderr.write(`${e instanceof Error ? (e.stack ?? e.message) : String(e)}\n`);
+    return {
+      code: couldNotStart(e) ? 2 : 1,
+      message: e instanceof Error ? e.message : String(e),
+    };
+  }
+}
+
 /**
  * Run one shard as the command line asks and answer its exit code. An
  * entry point that registers a transport of its own calls this after it
@@ -68,24 +124,9 @@ export function shardInvocation(
 export async function main(
   argv: readonly string[] = process.argv.slice(2),
   env: Readonly<Record<string, string | undefined>> = process.env,
+  opts: { readonly bootMs?: number } = {},
 ): Promise<number> {
-  try {
-    const { manifestUrl, shard, taskCount } = shardInvocation(argv, env);
-    const { ok } = await runShard({
-      manifestUrl,
-      shard,
-      // From the process's start to here: the runtime and the modules it loaded.
-      bootMs: Math.round(performance.now()),
-      onChunk: (event) => {
-        process.stdout.write(`${JSON.stringify(event)}\n`);
-      },
-      ...(taskCount === null ? {} : { expectedShards: taskCount }),
-    });
-    return ok ? 0 : 1;
-  } catch (e) {
-    process.stderr.write(`${e instanceof Error ? (e.stack ?? e.message) : String(e)}\n`);
-    return e instanceof ShardSetupError || e instanceof UnknownTransportError ? 2 : 1;
-  }
+  return (await runShardCommand(argv, env, opts)).code;
 }
 
 if (import.meta.main) {

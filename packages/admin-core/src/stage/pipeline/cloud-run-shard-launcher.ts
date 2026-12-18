@@ -47,6 +47,7 @@ import {
   type GoogleDeps,
   googleCall,
 } from "../../security/operator-access/google-iam.js";
+import { SHARD_FAILURE_NOTES_ENV_VAR } from "./gcp/render-task.js";
 import type { ShardEnd, ShardLauncher, ShardRun } from "./launcher.js";
 
 /** The admin env var naming the render job (`projects/<p>/locations/<r>/jobs/<j>`). */
@@ -370,7 +371,7 @@ export function cloudRunShardLauncher(job: string, deps: CloudRunShardLauncherDe
       return renderShardsFor(pages, (await deps.readBudget()).budgetVcpu);
     },
 
-    async start({ runId, manifestUrl, shards, signal }): Promise<ShardRun> {
+    async start({ runId, manifestUrl, shards, signal, failureNotesUrl }): Promise<ShardRun> {
       if (!Number.isInteger(shards) || shards < 1) {
         throw new Error(`a run has at least one shard, got ${shards}`);
       }
@@ -409,7 +410,16 @@ export function cloudRunShardLauncher(job: string, deps: CloudRunShardLauncherDe
         const op = (await googleCall(google, `https://run.googleapis.com/v2/${job}:run`, "POST", {
           overrides: {
             taskCount: shards,
-            containerOverrides: [{ env: [{ name: SHARD_MANIFEST_ENV_VAR, value: manifestUrl }] }],
+            containerOverrides: [
+              {
+                env: [
+                  { name: SHARD_MANIFEST_ENV_VAR, value: manifestUrl },
+                  ...(failureNotesUrl
+                    ? [{ name: SHARD_FAILURE_NOTES_ENV_VAR, value: failureNotesUrl }]
+                    : []),
+                ],
+              },
+            ],
           },
         })) as { metadata?: { name?: string } };
         const name = op.metadata?.name;

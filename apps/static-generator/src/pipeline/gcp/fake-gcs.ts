@@ -37,6 +37,41 @@ export interface FakeGcsCaller {
   readonly replace: boolean;
 }
 
+/** CRC32C (Castagnoli) of `bytes` as Cloud Storage writes it: base64 of the big-endian value. */
+export function fakeCrc32c(bytes: Uint8Array): string {
+  let c = 0xffffffff;
+  for (const b of bytes) {
+    c ^= b;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? (c >>> 1) ^ 0x82f63b78 : c >>> 1;
+  }
+  const v = (c ^ 0xffffffff) >>> 0;
+  return Buffer.from([v >>> 24, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]).toString("base64");
+}
+
+/** A multipart upload's metadata and bytes (`uploadType=multipart`). */
+function parseMultipart(
+  contentType: string,
+  body: Uint8Array,
+): { readonly meta: Record<string, unknown>; readonly bytes: Uint8Array } | null {
+  const boundary = /boundary=([^;]+)/.exec(contentType)?.[1];
+  if (!boundary) return null;
+  const buf = Buffer.from(body);
+  const sep = Buffer.from(`--${boundary}`);
+  const first = buf.indexOf(sep);
+  const second = buf.indexOf(sep, first + sep.length);
+  const end = buf.indexOf(Buffer.from(`\r\n--${boundary}--`), second);
+  if (first !== 0 || second < 0 || end < 0) return null;
+  const part = (from: number, to: number) => {
+    const blank = buf.indexOf(Buffer.from("\r\n\r\n"), from);
+    return buf.subarray(blank + 4, to);
+  };
+  const metaBytes = part(first, second - 2);
+  return {
+    meta: JSON.parse(metaBytes.toString("utf8")) as Record<string, unknown>,
+    bytes: new Uint8Array(part(second, end)),
+  };
+}
+
 /** A caller that may do everything in the bucket. */
 export const FULL_ACCESS: FakeGcsCaller = { read: true, create: () => true, replace: true };
 
@@ -51,6 +86,11 @@ export interface FakeGcs {
    */
   readonly created: Map<string, Date>;
   readonly requests: FakeGcsRequest[];
+  /**
+   * What a multipart write or a copy set on each object besides its bytes,
+   * by `<bucket>/<object>`: its content type, cache control and CRC32C.
+   */
+  readonly metadata: Map<string, { contentType?: string; cacheControl?: string; crc32c?: string }>;
   /** Tokens the client asked for (`fresh` asks included). */
   readonly tokenAsks: { fresh: boolean }[];
   /** Change what the caller may do. */
@@ -99,6 +139,10 @@ export function fakeGcs(
     }
   }
   const objects: Map<string, Uint8Array> = new Objects();
+  const metadata = new Map<
+    string,
+    { contentType?: string; cacheControl?: string; crc32c?: string }
+  >();
   const requests: FakeGcsRequest[] = [];
   const tokenAsks: { fresh: boolean }[] = [];
   const failures: {
@@ -144,7 +188,19 @@ export function fakeGcs(
     const upload = /^\/upload\/storage\/v1\/b\/([^/]+)\/o$/.exec(req.path);
     if (upload && req.method === "POST") {
       const bucket = decodeURIComponent(upload[1] as string);
-      const name = req.query.name ?? "";
+      const raw = init?.body;
+      const rawBytes =
+        raw instanceof Blob
+          ? new Uint8Array(await raw.arrayBuffer())
+          : new Uint8Array(await new Response(raw as BodyInit).arrayBuffer());
+      const multipart =
+        req.query.uploadType === "multipart"
+          ? parseMultipart(headers.get("content-type") ?? "", rawBytes)
+          : null;
+      if (req.query.uploadType === "multipart" && multipart === null) {
+        return error(400, "Metadata part is too large or the multipart body is malformed.");
+      }
+      const name = multipart ? String(multipart.meta.name ?? "") : (req.query.name ?? "");
       const key = `${bucket}/${name}`;
       const there = objects.has(key);
       const createOnly = req.query.ifGenerationMatch === "0";
@@ -160,12 +216,23 @@ export function fakeGcs(
       if (there && !caller.replace) {
         return error(403, `caller does not have storage.objects.delete access to ${key}`);
       }
-      const body = init?.body;
-      const bytes =
-        body instanceof Blob
-          ? new Uint8Array(await body.arrayBuffer())
-          : new Uint8Array(await new Response(body as BodyInit).arrayBuffer());
+      const bytes = multipart ? multipart.bytes : rawBytes;
+      const meta = multipart?.meta ?? {};
+      if (typeof meta.crc32c === "string" && meta.crc32c !== fakeCrc32c(bytes)) {
+        return error(
+          400,
+          `Provided CRC32C "${meta.crc32c}" doesn't match calculated CRC32C "${fakeCrc32c(bytes)}".`,
+        );
+      }
       objects.set(key, bytes);
+      metadata.set(key, {
+        contentType:
+          typeof meta.contentType === "string"
+            ? meta.contentType
+            : (headers.get("content-type") ?? undefined),
+        ...(typeof meta.cacheControl === "string" ? { cacheControl: meta.cacheControl } : {}),
+        crc32c: fakeCrc32c(bytes),
+      });
       return json(200, { bucket, name, size: String(bytes.byteLength) });
     }
 
@@ -184,6 +251,26 @@ export function fakeGcs(
         items: page.map((name) => ({ name })),
         ...(from + pageSize < names.length ? { nextPageToken: String(from + pageSize) } : {}),
       });
+    }
+
+    // A server-side copy (`rewriteTo`): done in one call, as within a
+    // location and storage class.
+    const rewrite =
+      /^\/storage\/v1\/b\/([^/]+)\/o\/([^/]+)\/rewriteTo\/b\/([^/]+)\/o\/([^/]+)$/.exec(req.path);
+    if (rewrite && req.method === "POST") {
+      const fromKey = `${decodeURIComponent(rewrite[1] as string)}/${decodeURIComponent(rewrite[2] as string)}`;
+      const toName = decodeURIComponent(rewrite[4] as string);
+      const toKey = `${decodeURIComponent(rewrite[3] as string)}/${toName}`;
+      if (!caller.read) return error(403, "caller does not have storage.objects.get access");
+      const bytes = objects.get(fromKey);
+      if (!bytes) return error(404, `No such object: ${fromKey}`);
+      if (objects.has(toKey) ? !caller.replace : !caller.create?.(toName)) {
+        return error(403, `caller does not have storage.objects.create access to ${toKey}`);
+      }
+      objects.set(toKey, bytes.slice());
+      const meta = metadata.get(fromKey) ?? { crc32c: fakeCrc32c(bytes) };
+      metadata.set(toKey, { ...meta });
+      return json(200, { done: true, resource: { crc32c: meta.crc32c ?? fakeCrc32c(bytes) } });
     }
 
     const one = /^\/storage\/v1\/b\/([^/]+)\/o\/([^/]+)$/.exec(req.path);
@@ -251,6 +338,7 @@ export function fakeGcs(
     objects,
     created,
     requests,
+    metadata,
     tokenAsks,
     as(next) {
       caller = next;

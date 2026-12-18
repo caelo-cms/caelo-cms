@@ -13,7 +13,7 @@
  * job instead.
  */
 
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
@@ -53,10 +53,26 @@ export interface ShardLauncher {
   readonly addsVerdicts?: true;
   /** How many shards this install runs for a Stage that renders `pages` pages. */
   shardsFor(pages: number): Promise<number>;
+  /**
+   * Epic #1872 — start one shard's process now, before the run is planned:
+   * it loads its code and waits, and {@link start} hands it the run as
+   * shard 0. Absent where a shard's start is not the admin's process (a
+   * cloud render task) or costs nothing (in this process).
+   */
+  warm?(): void;
+  /** End a process {@link warm} started that no run took. */
+  release?(): void;
   start(args: {
     readonly runId: string;
     readonly manifestUrl: string;
     readonly shards: number;
+    /**
+     * Where a shard that fails leaves its message (`<this><shard>.txt`,
+     * pipelineKeys.failureNotes): for a launcher whose shards' own output
+     * the admin cannot see (a cloud render task's log). A child process
+     * hands its stderr over instead and ignores it.
+     */
+    readonly failureNotesUrl?: string;
     /** Aborted when the run fails or is stopped: every shard ends. */
     readonly signal: AbortSignal;
   }): Promise<ShardRun>;
@@ -145,13 +161,56 @@ export function shardEnv(parent: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return env;
 }
 
+/** A shard process started ahead of its run (`--await-run`), with what it said so far. */
+interface WarmShard {
+  readonly child: ChildProcess;
+  /** Its stderr's last 8,000 characters, collected from its start. */
+  stderr: string;
+  /** Set once it ended (it should not before it has its run). */
+  exited: boolean;
+}
+
 /**
  * Shards as child processes of the admin, each without database access:
  * as many as the machine has cores, at most {@link MAX_LOCAL_SHARDS}
  * (`CAELO_PIPELINE_SHARDS` fixes the number).
+ *
+ * Epic #1872 — {@link ShardLauncher.warm} starts shard 0's process ahead of
+ * its run (`--await-run`, shard-cli.ts): its 1.2 to 2.1 s of loading runs
+ * beside the coordinator's read and plan instead of after them.
  */
 export function childProcessLauncher(cliPath: string = resolveShardCli()): ShardLauncher {
+  let warm: WarmShard | null = null;
   return {
+    warm() {
+      if (warm !== null) return;
+      const child = spawn("bun", ["run", cliPath, "--await-run"], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: shardEnv(process.env),
+      });
+      const started: WarmShard = { child, stderr: "", exited: false };
+      child.stderr?.setEncoding("utf8");
+      child.stderr?.on("data", (text: string) => {
+        started.stderr = (started.stderr + text).slice(-8000);
+      });
+      child.on("error", () => {
+        started.exited = true;
+      });
+      child.on("close", () => {
+        started.exited = true;
+      });
+      warm = started;
+    },
+    release() {
+      const left = warm;
+      warm = null;
+      if (left === null || left.exited) return;
+      // No run: its stdin ends, and it exits by itself; the kill is the backstop.
+      left.child.stdin?.end();
+      setTimeout(() => {
+        if (!left.exited) left.child.kill("SIGTERM");
+      }, 5_000).unref();
+    },
     // `CAELO_PIPELINE_SHARD_VERDICTS=0` has these shards counted as
     // untrusted ones (a cloud render task): the measurement of what not
     // storing their verdicts costs, and its tests.
@@ -165,17 +224,25 @@ export function childProcessLauncher(cliPath: string = resolveShardCli()): Shard
     async start({ manifestUrl, shards, signal }) {
       const startedAt = new Date();
       const events = new ChunkEvents();
+      // Shard 0 in the process started ahead of the run, while it still waits.
+      const ready = warm !== null && !warm.exited ? warm : null;
+      warm = null;
       const one = (shard: number): Promise<ShardEnd> =>
         new Promise((done) => {
-          const child = spawn(
-            "bun",
-            ["run", cliPath, "--manifest", manifestUrl, "--shard", String(shard)],
-            { stdio: ["ignore", "pipe", "pipe"], env: shardEnv(process.env) },
-          );
-          let stderr = "";
+          const waiting = shard === 0 ? ready : null;
+          const child =
+            waiting?.child ??
+            spawn("bun", ["run", cliPath, "--manifest", manifestUrl, "--shard", String(shard)], {
+              stdio: ["ignore", "pipe", "pipe"],
+              env: shardEnv(process.env),
+            });
+          if (waiting) {
+            waiting.child.stdin?.end(`${JSON.stringify({ manifest: manifestUrl, shard })}\n`);
+          }
+          let stderr = waiting?.stderr ?? "";
           let buffered = "";
-          child.stdout.setEncoding("utf8");
-          child.stdout.on("data", (text: string) => {
+          child.stdout?.setEncoding("utf8");
+          child.stdout?.on("data", (text: string) => {
             buffered += text;
             for (;;) {
               const end = buffered.indexOf("\n");
@@ -191,8 +258,8 @@ export function childProcessLauncher(cliPath: string = resolveShardCli()): Shard
               }
             }
           });
-          child.stderr.setEncoding("utf8");
-          child.stderr.on("data", (text: string) => {
+          child.stderr?.setEncoding("utf8");
+          child.stderr?.on("data", (text: string) => {
             stderr = (stderr + text).slice(-8000);
           });
           const stop = (): void => {

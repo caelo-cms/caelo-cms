@@ -9,8 +9,17 @@
 import { heapStats } from "bun:jsc";
 import { describe, expect, it } from "bun:test";
 import { stagedManifestKey, stagingSlotLocation } from "@caelo-cms/shared";
+import { gcsObjects } from "@caelo-cms/static-generator/gcs";
+import { fakeCrc32c, fakeGcs } from "@caelo-cms/static-generator/testing/fake-gcs";
 import type { Bucket, File } from "@google-cloud/storage";
-import { GcsSlotSync, SLOT_PARALLEL_WRITES } from "../staging-slots.js";
+import {
+  GcsSlotSync,
+  jsonApiSlotObjects,
+  librarySlotObjects,
+  SLOT_PARALLEL_WRITES,
+  setStagingBucketForTests,
+  stagingSlotObjects,
+} from "../staging-slots.js";
 
 const RUN_A = "0b7c0d6e-1111-4111-8111-111111111111";
 const RUN_B = "0b7c0d6e-2222-4222-8222-222222222222";
@@ -310,6 +319,48 @@ describe("readStagedSlotManifest", () => {
       const read = readStagedSlotManifest(bucket, location, RUN_A);
       await expect(read).rejects.toBeInstanceOf(StagedRunError);
       await expect(readStagedSlotManifest(bucket, location, RUN_A)).rejects.toThrow(/Stage again/);
+    }
+  });
+});
+
+describe("epic #1872 — a slot's files over Cloud Storage's JSON API", () => {
+  const SLOT = "acme-caelo-production-staging";
+
+  it("writes a file in one request, typed and checked against its CRC32C, and copies server-side", async () => {
+    const gcs = fakeGcs();
+    const objects = jsonApiSlotObjects(SLOT, gcsObjects(gcs.deps));
+    const page = new TextEncoder().encode("<!doctype html><p>a page</p>");
+    await objects.save("_slots/a/index.html", page, {
+      contentType: "text/html; charset=utf-8",
+      cacheControl: "no-store",
+    });
+    expect(gcs.metadata.get(`${SLOT}/_slots/a/index.html`)).toEqual({
+      contentType: "text/html; charset=utf-8",
+      cacheControl: "no-store",
+      crc32c: fakeCrc32c(page),
+    });
+    await objects.copy("_slots/a/index.html", "_slots/b/index.html");
+    expect(gcs.objects.get(`${SLOT}/_slots/b/index.html`)).toEqual(page);
+    // One request per write and per copy, nothing else.
+    expect(gcs.requests.map((r) => r.method)).toEqual(["POST", "POST"]);
+  });
+
+  it("is what a Google Cloud admin uses; a test's in-memory bucket keeps the library's", () => {
+    const bucket = { name: SLOT } as unknown as Bucket;
+    const asJson = jsonApiSlotObjects(SLOT).save.toString();
+    const asLibrary = librarySlotObjects(bucket).save.toString();
+    expect(stagingSlotObjects(bucket, { CAELO_PROVIDER: "gcp-firebase" }).save.toString()).toBe(
+      asJson,
+    );
+    expect(stagingSlotObjects(bucket, { CAELO_PROVIDER: "gcp" }).save.toString()).toBe(asJson);
+    expect(stagingSlotObjects(bucket, {}).save.toString()).toBe(asLibrary);
+    setStagingBucketForTests(bucket);
+    try {
+      expect(stagingSlotObjects(bucket, { CAELO_PROVIDER: "gcp-firebase" }).save.toString()).toBe(
+        asLibrary,
+      );
+    } finally {
+      setStagingBucketForTests(null);
     }
   });
 });

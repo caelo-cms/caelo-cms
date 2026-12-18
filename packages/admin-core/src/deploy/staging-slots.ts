@@ -43,6 +43,16 @@
  * fonts are not carried: every build names the ones it references, and the
  * manifest lists them apart (`assets`) so the next build knows which of its
  * base's paths they are.
+ *
+ * The per-file traffic (a file's write, a server-side copy) goes through
+ * {@link SlotObjects}: on an install, plain `fetch` against Cloud Storage's
+ * JSON API (`@caelo-cms/static-generator/gcs`, the client the pipeline's run
+ * store uses), one multipart request per write with the CRC32C Cloud Storage
+ * checks, one `rewriteTo` per copy. The storage library cost about 1 ms of
+ * the admin's CPU per call (52 s for the 50,000 copies of the first
+ * incremental Stage after full ones on the 0.12.38-rc.1 cloud test), the
+ * client a fraction of it. The few whole-slot calls (manifests,
+ * checkpoints, listing, deletes) stay on the library.
  */
 
 import {
@@ -57,8 +67,10 @@ import {
   stagedManifestSchema,
   stagingSlotLocation,
 } from "@caelo-cms/shared";
+import { defaultGcsDeps, type GcsObjects, gcsObjects } from "@caelo-cms/static-generator/gcs";
 import type { Bucket, File } from "@google-cloud/storage";
 import { z } from "zod";
+import { crc32cBase64 } from "./crc32c.js";
 import { bucketWrite } from "./provider-writes.js";
 import { StagedRunError } from "./staged-build-files.js";
 
@@ -82,12 +94,79 @@ export interface SlotSyncSummary {
 /** The env var naming the private staging bucket on the admin (gcp, gcp-firebase). */
 export const STAGING_BUCKET_ENV = "CAELO_STAGING_BUCKET";
 
+/** What a slot write sets on the object besides its bytes. */
+export interface SlotWriteOptions {
+  readonly contentType: string;
+  readonly cacheControl?: string;
+  /** The bytes' CRC32C (base64), when the caller computed it already. */
+  readonly crc32c?: string;
+}
+
+/**
+ * How a slot's files are written and copied, one call per file: the hot
+ * path of a Stage (see the module comment). Same objects, same pacing
+ * ({@link bucketWrite} wraps every call), same integrity check: Cloud
+ * Storage refuses a write whose bytes do not match the CRC32C sent with it.
+ */
+export interface SlotObjects {
+  /**
+   * Write `bytes` as object `key`, replacing what is there. `crc32c`: their
+   * CRC32C when the caller has it already (computed here otherwise).
+   */
+  save(key: string, bytes: Uint8Array, opts: SlotWriteOptions): Promise<void>;
+  /** Copy object `from` to `to` in the bucket, server-side, over what `to` holds. */
+  copy(from: string, to: string): Promise<void>;
+}
+
+/** {@link SlotObjects} over Cloud Storage's JSON API with plain `fetch` (an install). */
+export function jsonApiSlotObjects(
+  bucket: string,
+  objects: GcsObjects = gcsObjects(defaultGcsDeps()),
+): SlotObjects {
+  return {
+    async save(key, bytes, opts) {
+      await objects.write(bucket, key, bytes, {
+        metadata: {
+          contentType: opts.contentType,
+          crc32c: opts.crc32c ?? crc32cBase64(bytes),
+          ...(opts.cacheControl ? { cacheControl: opts.cacheControl } : {}),
+        },
+      });
+    },
+    async copy(from, to) {
+      await objects.copy({ bucket, object: from }, { bucket, object: to });
+    },
+  };
+}
+
+/** {@link SlotObjects} over the storage library's bucket (the tests' in-memory buckets). */
+export function librarySlotObjects(bucket: Bucket): SlotObjects {
+  return {
+    async save(key, bytes, opts) {
+      await bucket.file(key).save(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), {
+        contentType: opts.contentType,
+        resumable: false,
+        validation: false,
+        metadata: {
+          crc32c: opts.crc32c ?? crc32cBase64(bytes),
+          ...(opts.cacheControl ? { cacheControl: opts.cacheControl } : {}),
+        },
+      });
+    },
+    async copy(from, to) {
+      await bucket.file(from).copy(bucket.file(to));
+    },
+  };
+}
+
 /** A file a build took over unchanged from the served build it started from: its path and entry. */
 export type CarriedFile = readonly [path: string, entry: StagedFileEntry];
 
 /** A slot of a GCS staging bucket being synced to one build. */
 export class GcsSlotSync {
   readonly #bucket: Bucket;
+  /** The per-file writes and copies ({@link SlotObjects}). */
+  readonly #objects: SlotObjects;
   readonly #location: string;
   readonly #previous: StagedManifest | null;
   /** #1881 — the slot staging serves now, and its manifest: what a kept file is copied from. */
@@ -158,12 +237,14 @@ export class GcsSlotSync {
 
   private constructor(
     bucket: Bucket,
+    objects: SlotObjects,
     location: string,
     previous: StagedManifest | null,
     served: { readonly location: string; readonly manifest: StagedManifest } | null,
     checkpoints: FoldedCheckpoints,
   ) {
     this.#bucket = bucket;
+    this.#objects = objects;
     this.#location = location;
     this.#previous = previous;
     this.#served = served;
@@ -176,9 +257,15 @@ export class GcsSlotSync {
   /**
    * Start syncing the slot `servedLocation` does not name: read its
    * manifest as the base of the diff, then delete it (see the module
-   * comment).
+   * comment). `objects` carries the per-file writes and copies (default:
+   * the library's, which the tests' in-memory buckets answer; an install
+   * passes {@link stagingSlotObjects}).
    */
-  static async open(bucket: Bucket, servedLocation: string | null): Promise<GcsSlotSync> {
+  static async open(
+    bucket: Bucket,
+    servedLocation: string | null,
+    objects: SlotObjects = librarySlotObjects(bucket),
+  ): Promise<GcsSlotSync> {
     const location = stagingSlotLocation(nextStagingSlot(servedLocation));
     const manifestFile = bucket.file(stagedManifestKey(location));
     const previous = await readManifest(manifestFile);
@@ -198,6 +285,7 @@ export class GcsSlotSync {
         : await readManifest(bucket.file(stagedManifestKey(servedLocation)));
     return new GcsSlotSync(
       bucket,
+      objects,
       location,
       previous ?? null,
       servedLocation !== null && servedManifest
@@ -357,10 +445,42 @@ export class GcsSlotSync {
   async keep(path: string): Promise<StagedFileEntry> {
     const entry = this.servedEntry(path);
     const served = this.#served as { readonly location: string };
-    await this.take(path, entry, async (destination) => {
-      await this.#bucket.file(stagedFileKey(served.location, path)).copy(destination);
-    });
+    await this.#takeKey(path, entry, (key) =>
+      this.#objects.copy(stagedFileKey(served.location, path), key),
+    );
     return entry;
+  }
+
+  /**
+   * Take `path` with these bytes: written as one object of type
+   * `opts.contentType` (with the CRC32C Cloud Storage checks) when the slot
+   * holds other bytes, else only recorded. The put path of every build;
+   * {@link take} with the write done by {@link SlotObjects}.
+   */
+  async takeBytes(
+    path: string,
+    entry: StagedFileEntry,
+    bytes: Uint8Array,
+    opts: SlotWriteOptions,
+    writtenBy?: string,
+  ): Promise<void> {
+    await this.#takeKey(path, entry, (key) => this.#objects.save(key, bytes, opts), writtenBy);
+  }
+
+  /** {@link take} whose write gets the object's key ({@link SlotObjects}) instead of a library file. */
+  async #takeKey(
+    path: string,
+    entry: StagedFileEntry,
+    write: (key: string) => Promise<void>,
+    writtenBy?: string,
+  ): Promise<void> {
+    if (this.#carried !== null) {
+      throw new Error(
+        `staging slot: ${path} arrived after the base's files were carried over; a file of the build comes before that`,
+      );
+    }
+    this.#removed.delete(path);
+    await this.#takeWith(path, entry, write, writtenBy);
   }
 
   /**
@@ -481,9 +601,9 @@ export class GcsSlotSync {
     for (const [path, entry] of Object.entries(from.files)) {
       if (this.#files.has(path) || this.#removed.has(path) || from.assets.has(path)) continue;
       carried.push([path, entry]);
-      await this.#take(path, entry, async (destination) => {
-        await this.#bucket.file(stagedFileKey(served.location, path)).copy(destination);
-      });
+      await this.#takeWith(path, entry, (key) =>
+        this.#objects.copy(stagedFileKey(served.location, path), key),
+      );
     }
     return carried;
   }
@@ -547,6 +667,16 @@ export class GcsSlotSync {
     write: (destination: File) => Promise<void>,
     writtenBy?: string,
   ): Promise<void> {
+    await this.#takeWith(path, entry, (key) => write(this.#bucket.file(key)), writtenBy);
+  }
+
+  /** {@link #take} with a write that gets the object's key. */
+  async #takeWith(
+    path: string,
+    entry: StagedFileEntry,
+    write: (key: string) => Promise<void>,
+    writtenBy?: string,
+  ): Promise<void> {
     if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
     if (this.#files.has(path)) throw new Error(`staging slot: ${path} was taken twice`);
     this.#files.set(path, entry);
@@ -578,10 +708,10 @@ export class GcsSlotSync {
     // write started now would land after abort() returned.
     if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
     if (this.#failure) throw this.#failure;
-    const destination = this.#bucket.file(stagedFileKey(this.#location, path));
+    const key = stagedFileKey(this.#location, path);
     // #1877 — at the bucket's pace, retried when Cloud Storage says later.
     const running: Promise<void> = (retracted ?? Promise.resolve())
-      .then(() => bucketWrite(this.#bucket.name, () => write(destination)))
+      .then(() => bucketWrite(this.#bucket.name, () => write(key)))
       .then(
         () => {
           this.#written += 1;
@@ -817,6 +947,22 @@ let bucketForTests: Bucket | null = null;
 /** Test seam — the bucket {@link stagingBucket} returns; null restores the real one. */
 export function setStagingBucketForTests(bucket: Bucket | null): void {
   bucketForTests = bucket;
+}
+
+/**
+ * The per-file writes and copies of a slot of `bucket`
+ * ({@link SlotObjects}): on a Google Cloud admin (`CAELO_PROVIDER` gcp or
+ * gcp-firebase, the only installs with staging slots) plain `fetch` against
+ * Cloud Storage's JSON API with the admin's own service account; the
+ * library's for a bucket a test set ({@link setStagingBucketForTests}) or
+ * made, whose in-memory files answer it.
+ */
+export function stagingSlotObjects(
+  bucket: Bucket,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): SlotObjects {
+  const cloud = env.CAELO_PROVIDER === "gcp" || env.CAELO_PROVIDER === "gcp-firebase";
+  return cloud && !bucketForTests ? jsonApiSlotObjects(bucket.name) : librarySlotObjects(bucket);
 }
 
 /** The private staging bucket the admin's env names. */

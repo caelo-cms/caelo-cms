@@ -21,9 +21,13 @@
  *
  * The transport takes URLs of its own bucket only (`CAELO_PIPELINE_BUCKET`
  * on the job), so a manifest cannot point a task's token at another bucket.
+ *
+ * A refusal (401, 403, an object of another bucket) is thrown as an
+ * {@link ObjectAccessRefusedError}: the shard ends with exit 2, "could not
+ * start", and the message names the object and the grant.
  */
 
-import type { ObjectTransport } from "../transports.js";
+import { ObjectAccessRefusedError, type ObjectTransport } from "../transports.js";
 import {
   defaultGcsDeps,
   type GcsDeps,
@@ -33,6 +37,21 @@ import {
   gsUrl,
   parseGsUrl,
 } from "./gcs-objects.js";
+
+/**
+ * A refusal as the shard reads it ({@link ObjectAccessRefusedError}: exit 2),
+ * with Cloud Storage's own words; any other failure as it was.
+ */
+async function refusalsAsSetupErrors<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (e) {
+    if (e instanceof GcsError && (e.status === 401 || e.status === 403)) {
+      throw new ObjectAccessRefusedError(e.message);
+    }
+    throw e;
+  }
+}
 
 /** The env var naming the pipeline bucket, on the render job and on the admin. */
 export const PIPELINE_BUCKET_ENV_VAR = "CAELO_PIPELINE_BUCKET";
@@ -51,7 +70,7 @@ export function gcsTransport(opts: {
   const objectOf = (url: string): string => {
     const { bucket, object } = parseGsUrl(url);
     if (bucket !== opts.bucket) {
-      throw new GcsError(
+      throw new ObjectAccessRefusedError(
         `this task works in gs://${opts.bucket} only, and its run names an object in gs://${bucket}`,
       );
     }
@@ -59,13 +78,16 @@ export function gcsTransport(opts: {
   };
   return {
     async read(url) {
-      return objects.read(opts.bucket, objectOf(url));
+      const object = objectOf(url);
+      return refusalsAsSetupErrors(() => objects.read(opts.bucket, object));
     },
     async write(url, bytes) {
       const object = objectOf(url);
-      const answer = await objects.write(opts.bucket, object, bytes, { createOnly: true });
+      const answer = await refusalsAsSetupErrors(() =>
+        objects.write(opts.bucket, object, bytes, { createOnly: true }),
+      );
       if (answer === "written") return;
-      const there = await objects.stat(opts.bucket, object);
+      const there = await refusalsAsSetupErrors(() => objects.stat(opts.bucket, object));
       if (there?.md5Hash !== gcsMd5(bytes) || there.bytes !== bytes.byteLength) {
         throw new GcsError(
           `${gsUrl(opts.bucket, object)} is there already${there ? ` with other bytes (${there.bytes} bytes, created ${there.createdAt.toISOString()})` : ""}: this shard did not write it, and does not take it for its own`,

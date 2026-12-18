@@ -22,6 +22,17 @@ export {
 } from "./consumers.js";
 export type { Finding } from "./formats.js";
 export { fileHash } from "./render-chunk.js";
-export { DATABASE_ENV, main as shardMain, shardInvocation } from "./shard-cli.js";
+export {
+  DATABASE_ENV,
+  main as shardMain,
+  runShardCommand,
+  type ShardCommandEnd,
+  shardInvocation,
+} from "./shard-cli.js";
 export type { SiteSegment } from "./site-inputs.js";
-export { type ObjectTransport, registerTransport } from "./transports.js";
+export {
+  ObjectAccessRefusedError,
+  type ObjectTransport,
+  registerTransport,
+  writeObject,
+} from "./transports.js";
