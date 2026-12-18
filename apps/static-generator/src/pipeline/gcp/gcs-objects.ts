@@ -32,7 +32,7 @@
  * missing object to a caller that may read and list.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 /** A call to Cloud Storage that failed, with the HTTP status when there was one. */
 export class GcsError extends Error {
@@ -79,6 +79,17 @@ export interface GcsObjectMeta {
   readonly md5Hash: string | null;
 }
 
+/**
+ * What a write sets on the object besides its bytes. Cloud Storage checks
+ * the bytes against `crc32c` (base64 of the big-endian CRC32C) and refuses
+ * the write when they differ.
+ */
+export interface GcsWriteMetadata {
+  readonly contentType?: string;
+  readonly cacheControl?: string;
+  readonly crc32c?: string;
+}
+
 /** The objects of buckets, by name. */
 export interface GcsObjects {
   /** The object's bytes (or `range` of them), or null when it is not there. */
@@ -88,13 +99,29 @@ export interface GcsObjects {
   /**
    * Write the object whole. With `createOnly` an object that exists is left
    * as it is and the answer is `"exists"`; without it the object is replaced.
+   * With `metadata` the write is one multipart request that sets it (and
+   * has Cloud Storage check `crc32c`); without, one media upload.
    */
   write(
     bucket: string,
     object: string,
     bytes: Uint8Array,
-    opts?: { readonly createOnly?: boolean },
+    opts?: { readonly createOnly?: boolean; readonly metadata?: GcsWriteMetadata },
   ): Promise<"written" | "exists">;
+  /**
+   * Copy an object server-side (`rewriteTo`), its bytes and metadata, over
+   * whatever the destination holds; no byte passes this process. Rewrite
+   * calls repeat until Cloud Storage says it is done (one call within a
+   * location and storage class).
+   *
+   * @returns the copy's CRC32C as Cloud Storage reports it (null when it
+   *   reported none).
+   * @throws GcsError with status 404 when the source is not there.
+   */
+  copy(
+    from: { readonly bucket: string; readonly object: string },
+    to: { readonly bucket: string; readonly object: string },
+  ): Promise<{ readonly crc32c: string | null }>;
   /** Delete the object; one that is not there is fine. */
   remove(bucket: string, object: string): Promise<void>;
   /** The names of every object under `prefix`. */
@@ -185,6 +212,33 @@ export function gsUrl(bucket: string, object: string): string {
 
 function notAllowed(doing: string, bucket: string, object: string, status: number): string {
   return `${doing} ${gsUrl(bucket, object)} was refused (${status}): this process's service account lacks the grant on the bucket. \`cms-provision upgrade\` sets the grants; a new one can take a minute to apply`;
+}
+
+/**
+ * One multipart upload's body (the JSON API's `uploadType=multipart`): the
+ * object's metadata as JSON, then its bytes. The boundary is random per
+ * request, so no file's bytes can end a part.
+ */
+function multipartBody(
+  object: string,
+  bytes: Uint8Array,
+  metadata: GcsWriteMetadata,
+): { readonly contentType: string; readonly body: Uint8Array } {
+  const boundary = `caelo-${randomBytes(12).toString("hex")}`;
+  const head = Buffer.from(
+    `--${boundary}\r\ncontent-type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({
+      name: object,
+      ...(metadata.contentType ? { contentType: metadata.contentType } : {}),
+      ...(metadata.cacheControl ? { cacheControl: metadata.cacheControl } : {}),
+      ...(metadata.crc32c ? { crc32c: metadata.crc32c } : {}),
+    })}\r\n--${boundary}\r\ncontent-type: ${metadata.contentType ?? "application/octet-stream"}\r\n\r\n`,
+    "utf8",
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--`, "utf8");
+  return {
+    contentType: `multipart/related; boundary=${boundary}`,
+    body: Buffer.concat([head, bytes, tail]),
+  };
 }
 
 /** The objects client over `deps`. */
@@ -331,16 +385,31 @@ export function gcsObjects(deps: GcsDeps = defaultGcsDeps()): GcsObjects {
 
     async write(bucket, object, bytes, opts) {
       const doing = `writing ${gsUrl(bucket, object)}`;
-      const query = new URLSearchParams({ uploadType: "media", name: object });
+      const metadata = opts?.metadata;
+      const query = new URLSearchParams(
+        metadata
+          ? // Only what tells the write went through: the object's whole
+            // metadata would be read for nothing on every file.
+            { uploadType: "multipart", fields: "generation" }
+          : { uploadType: "media", name: object },
+      );
       if (opts?.createOnly) query.set("ifGenerationMatch", "0");
+      const request = metadata ? multipartBody(object, bytes, metadata) : null;
       const res = await call(
         doing,
         `${origin}/upload/storage/v1/b/${encodeURIComponent(bucket)}/o?${query.toString()}`,
-        () => ({
-          method: "POST",
-          headers: { "content-type": "application/octet-stream" },
-          body: bytes,
-        }),
+        () =>
+          request
+            ? {
+                method: "POST",
+                headers: { "content-type": request.contentType },
+                body: request.body,
+              }
+            : {
+                method: "POST",
+                headers: { "content-type": "application/octet-stream" },
+                body: bytes,
+              },
       );
       if (res.status === 200) {
         await res.arrayBuffer();
@@ -361,6 +430,45 @@ export function gcsObjects(deps: GcsDeps = defaultGcsDeps()): GcsObjects {
         throw new GcsError(notAllowed("writing", bucket, object, res.status), res.status);
       }
       throw await failure(doing, res);
+    },
+
+    async copy(from, to) {
+      const doing = `copying ${gsUrl(from.bucket, from.object)} to ${gsUrl(to.bucket, to.object)}`;
+      const base = `${objectUrl(from.bucket, from.object)}/rewriteTo/b/${encodeURIComponent(to.bucket)}/o/${encodeURIComponent(to.object)}`;
+      let rewriteToken: string | null = null;
+      for (;;) {
+        const query = new URLSearchParams({ fields: "done,rewriteToken,resource/crc32c" });
+        if (rewriteToken !== null) query.set("rewriteToken", rewriteToken);
+        const res = await call(doing, `${base}?${query.toString()}`, () => ({ method: "POST" }));
+        if (res.status === 404) {
+          await res.arrayBuffer();
+          throw new GcsError(`${doing}: the source is not there (404)`, 404);
+        }
+        if (res.status === 401 || res.status === 403) {
+          await res.arrayBuffer();
+          throw new GcsError(
+            notAllowed("copying to", to.bucket, to.object, res.status),
+            res.status,
+          );
+        }
+        if (res.status !== 200) throw await failure(doing, res);
+        const body = (await res.json()) as {
+          done?: unknown;
+          rewriteToken?: unknown;
+          resource?: { crc32c?: unknown };
+        };
+        if (body.done === true) {
+          const crc = body.resource?.crc32c;
+          return { crc32c: typeof crc === "string" && crc !== "" ? crc : null };
+        }
+        if (typeof body.rewriteToken !== "string" || body.rewriteToken === "") {
+          throw new GcsError(
+            `${doing}: Cloud Storage answered a rewrite that is not done without a token to continue it`,
+            res.status,
+          );
+        }
+        rewriteToken = body.rewriteToken;
+      }
     },
 
     async remove(bucket, object) {

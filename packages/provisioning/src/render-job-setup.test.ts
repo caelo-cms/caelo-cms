@@ -21,6 +21,7 @@ import {
   PIPELINE_BUCKET_LIFECYCLE,
   RENDER_FORBIDDEN_ROLES,
   RENDER_TASK_SCRIPT,
+  RENDER_TASKS_LIST_ROLE,
   type RenderJobTarget,
   renderJobDeployArgs,
   renderOutputsCondition,
@@ -68,6 +69,7 @@ function fakeGcloud(overrides: [RegExp, GcloudResult][] = []) {
   const rules: [RegExp, GcloudResult][] = [
     ...overrides,
     [/^iam service-accounts describe/, fail("NOT_FOUND")],
+    [/^iam roles describe/, fail("NOT_FOUND")],
     [/^storage buckets list/, ok("gs://acme-caelo-production-static/\n")],
     [/^compute networks subnets describe/, ok(SUBNET_JSON)],
     [/^compute routers list/, ok("[]")],
@@ -316,9 +318,42 @@ describe("ensureRenderJob", () => {
         undefined,
       ],
       ["run jobs add-iam-policy-binding caelo-production-render", "roles/run.viewer", undefined],
+      // Listing an execution's tasks: Cloud Run checks it on the project.
+      ["projects add-iam-policy-binding acme", "projects/acme/roles/caeloRenderTasksList", "None"],
     ]);
     // No signing: the admin gets no token-creator grant from this setup.
     expect(calls.some((c) => c.join(" ").includes("serviceAccountTokenCreator"))).toBe(false);
+  });
+
+  it("lets the admin list a render execution's tasks and nothing else on the project", async () => {
+    // The 0.12.38-rc.1 cloud test: run.viewer on the job read the execution,
+    // and listing its tasks was refused (run.tasks.list is not checked on the job).
+    expect(RENDER_TASKS_LIST_ROLE.permissions).toEqual(["run.tasks.list"]);
+    const { run, calls } = fakeGcloud();
+    const r = await ensureRenderJob(TARGET, { run, sleep: async () => {} });
+    expect(r.ok).toBe(true);
+    const create = calls.find((c) => c[0] === "iam" && c[1] === "roles" && c[2] === "create");
+    expect(create?.[3]).toBe("caeloRenderTasksList");
+    expect(create).toContain("--permissions=run.tasks.list");
+    // The one project-level grant of the admin: exactly that role, unconditional.
+    const project = grants(calls).filter(
+      (g) => g.where === "projects add-iam-policy-binding acme" && g.member === ADMIN_SA,
+    );
+    expect(project.map((g) => [g.role, g.condition])).toEqual([
+      ["projects/acme/roles/caeloRenderTasksList", "None"],
+    ]);
+    // An existing role with other permissions is brought back to just this one.
+    const drifted = fakeGcloud([
+      [
+        /^iam roles describe/,
+        ok(JSON.stringify({ includedPermissions: ["run.tasks.list", "run.jobs.run"] })),
+      ],
+    ]);
+    await ensureRenderJob(TARGET, { run: drifted.run, sleep: async () => {} });
+    const update = drifted.calls.find(
+      (c) => c[0] === "iam" && c[1] === "roles" && c[2] === "update",
+    );
+    expect(update).toContain("--permissions=run.tasks.list");
   });
 
   it("no principal but the job and the admin gets a grant", async () => {

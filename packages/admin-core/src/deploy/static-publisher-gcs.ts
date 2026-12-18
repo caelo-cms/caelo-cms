@@ -85,6 +85,7 @@ import {
   readStagedSlotManifest,
   SLOT_PARALLEL_WRITES,
   stagedSlotFiles,
+  stagingSlotObjects,
 } from "./staging-slots.js";
 import { contentTypeFor, gcsObjectMetadata } from "./static-file-policy.js";
 import type {
@@ -645,7 +646,11 @@ class GcsBuildUpload implements BuildUpload {
     }
     const h = await bucketHandles();
     const live = await readLiveManifest(h.staticBucket);
-    const slot = await GcsSlotSync.open(h.stagingBucket, servedStagingLocation);
+    const slot = await GcsSlotSync.open(
+      h.stagingBucket,
+      servedStagingLocation,
+      stagingSlotObjects(h.stagingBucket),
+    );
     return new GcsBuildUpload(h, live, slot, runId);
   }
 
@@ -722,16 +727,11 @@ class GcsBuildUpload implements BuildUpload {
     // copies a file whose type alone changed, #1461).
     const type = file.contentType ?? contentTypeFor(file.relPath);
     const crc32c = crc32cBase64(body);
-    await this.#slot.take(
+    await this.#slot.takeBytes(
       file.relPath,
       { type, hash: crc32c },
-      (destination) =>
-        destination.save(body, {
-          contentType: type,
-          resumable: false,
-          validation: false,
-          metadata: { cacheControl: "no-store", crc32c },
-        }),
+      body,
+      { contentType: type, cacheControl: "no-store", crc32c },
       this.#runId,
     );
   }

@@ -118,7 +118,7 @@ beforeAll(async () => {
 
   process.env.CAELO_PROVIDER = "gcp-firebase";
   slots = fakeStagingBucket();
-  setStagingBucketForTests(slots.bucket);
+  setStagingBucketForTests(slots);
   await withSql((tx) => tx`UPDATE staging_access SET staging_host = ${STAGING_HOST} WHERE id = 1`);
 });
 

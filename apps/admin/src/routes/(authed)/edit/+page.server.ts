@@ -9,7 +9,7 @@ import {
 } from "@caelo-cms/admin-core";
 import { loadedPlugins } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
-import type { ExecutionContext } from "@caelo-cms/shared";
+import { type ExecutionContext, withoutSiteDataMarkers } from "@caelo-cms/shared";
 import { error, fail, redirect } from "@sveltejs/kit";
 import { groupAgentChats } from "#lib/agent-chat-groups.js";
 import type { ChatMessage, ChatSession, ChatSuggestion } from "#lib/components/chat/types.js";
@@ -721,13 +721,15 @@ export const actions: Actions = {
       form.get("rebuildAll") === "1"
         ? { rebuildAll: { reason: "the operator chose Build everything again" } }
         : {};
-    const staged = await carryStage(
-      { adapter, registry },
-      locals.ctx,
-      selection.chatSessionIds,
-      rebuildAll,
-    );
-    if (!staged.ok) return fail(500, { error: staged.error.message });
+    // Epic #1872 — a Stage the admin's own child renders builds in this
+    // request, and stops with the reason when it ends (a closed tab).
+    const staged = await carryStage({ adapter, registry }, locals.ctx, selection.chatSessionIds, {
+      ...rebuildAll,
+      requestSignal: request.signal,
+    });
+    // A failed render task's own words reach the AI marked as site data; a
+    // person reads them without the markers.
+    if (!staged.ok) return fail(500, { error: withoutSiteDataMarkers(staged.error.message) });
     const described = await describeStagedBuild(locals.ctx, staged.value, pageId || null);
     return {
       staged: stagedActionResult(staged.value, described, {

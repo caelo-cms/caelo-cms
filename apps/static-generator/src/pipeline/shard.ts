@@ -36,7 +36,7 @@ import {
 import { buildPack } from "./pack.js";
 import { ChunkRenderer } from "./render-chunk.js";
 import { siteContextOf } from "./site-context.js";
-import { readObject, writeObject } from "./transports.js";
+import { ObjectAccessRefusedError, readObject, writeObject } from "./transports.js";
 
 /** A shard could not start: its invocation, manifest or bundle is not usable (exit 2). */
 export class ShardSetupError extends Error {
@@ -245,6 +245,10 @@ export async function runShard(args: {
           phases: [...rendered.phases, ...checked.phases],
         };
       } catch (e) {
+        // A refused read or write is the task's grant, not the chunk: the
+        // shard ends with exit 2 (shard-cli.ts), and a result it might not
+        // be allowed to write would only hide the message.
+        if (e instanceof ObjectAccessRefusedError) throw e;
         ok = false;
         result = {
           ...base,

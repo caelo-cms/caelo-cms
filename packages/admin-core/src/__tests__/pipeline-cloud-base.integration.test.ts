@@ -98,7 +98,7 @@ beforeAll(async () => {
       : realFetch(input, init);
   }) as typeof fetch;
   slots = fakeStagingBucket();
-  setStagingBucketForTests(slots.bucket);
+  setStagingBucketForTests(slots);
   site = await OracleSite.open(PFX);
   // The bucket is new: staging serves nothing of it yet.
   await forgetServedBuild();

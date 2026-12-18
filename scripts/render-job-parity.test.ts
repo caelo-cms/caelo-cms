@@ -134,7 +134,14 @@ describe("the pipeline's keys and the bucket's grants", () => {
   it("knows every key builder", () => {
     expect(keys.length).toBe(Object.keys(pipelineKeys).length - prefixes.length);
     expect(keys.length).toBeGreaterThanOrEqual(13);
-    expect(prefixes).toEqual([`runs/${RUN}`, `packs/${RUN}`, `entries/${RUN}`, `content/${RUN}`]);
+    expect(prefixes).toEqual([
+      `runs/${RUN}`,
+      // Where a failed task leaves its message: under its run's out/.
+      `runs/${RUN}/out/failed/`,
+      `packs/${RUN}`,
+      `entries/${RUN}`,
+      `content/${RUN}`,
+    ]);
     for (const key of keys) {
       expect(["run-in", "run-out", "kept", "kept-in"]).toContain(keyClass(key));
     }

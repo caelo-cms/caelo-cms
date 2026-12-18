@@ -95,6 +95,7 @@ import {
   retainedBuildsFor,
 } from "../deploy/build-cleanup.js";
 import type { GracefulStopKind } from "../deploy/build-stop.js";
+import { DeferredBuildUpload } from "../deploy/deferred-upload.js";
 import {
   DEPLOY_RUN_HEARTBEAT_MS,
   DEPLOY_RUN_LEASE_TTL_MS,
@@ -686,8 +687,8 @@ export const startTriggerOp = defineOperation({
 /**
  * Epic #1872 — how many earlier Stages' recorded locations a Stage hands
  * the publisher to retire ({@link StaticPublisher.retireStagedBuilds}): the
- * one it replaced, and a few before it whose retirement may have failed,
- * so a failure is tried again by the next Stages.
+ * ones before the Stage staging serves, so a failure is tried again by the
+ * next Stages.
  */
 export const RETIRED_STAGES_LOOKBACK = 5;
 
@@ -700,7 +701,12 @@ export const supersededStagedLocationsOp = defineOperation({
   actorScope: ["human", "system"],
   database: "cms_admin",
   input: z.object({ runId: z.string().uuid(), targetId: z.string().uuid() }).strict(),
-  output: z.object({ locations: z.array(z.string()) }),
+  output: z.object({
+    /** The newest succeeded Stage's location but `runId`'s: the one staging serves, kept. */
+    keep: z.string().nullable(),
+    /** The ones before it, newest first, at most {@link RETIRED_STAGES_LOOKBACK}. */
+    locations: z.array(z.string()),
+  }),
   handler: async (_ctx, input, tx) => {
     // deploy_runs_target_idx (target_id, started_at DESC): the few newest
     // runs of the target, never the whole history.
@@ -712,9 +718,10 @@ export const supersededStagedLocationsOp = defineOperation({
         AND id <> ${input.runId}::uuid
         AND publish_summary->>'location' IS NOT NULL
       ORDER BY started_at DESC
-      LIMIT ${RETIRED_STAGES_LOOKBACK}
+      LIMIT ${RETIRED_STAGES_LOOKBACK + 1}
     `)) as unknown as { location: string }[];
-    return ok({ locations: rows.map((r) => r.location) });
+    const [keep, ...locations] = rows.map((r) => r.location);
+    return ok({ keep: keep ?? null, locations });
   },
 });
 
@@ -1125,16 +1132,25 @@ async function drainForStage(
 
 /**
  * Epic #1872 — hand the publisher the recorded locations of the Stages
- * before `runId` on its target to retire
- * ({@link StaticPublisher.retireStagedBuilds}). Never fails the Stage, which
- * is recorded already: what is not retired now, the next Stages try again
- * ({@link RETIRED_STAGES_LOOKBACK} of them look back).
+ * before the one staging serves on `runId`'s target to retire
+ * ({@link StaticPublisher.retireStagedBuilds}): Firebase deletes their
+ * Hosting versions. Run at the START of the next Stage, beside its build,
+ * not after a Stage is recorded: on the 0.12.38-rc.1 cloud test it took 3
+ * to 4.6 s at the end of every one-page Stage. The admin has CPU only while
+ * a request runs (CLAUDE.md §11.B Tier 5), so it runs inside a build's
+ * request either way; the next Stage's start already holds one, holds the
+ * staging publication lease (no two retire at once), and costs nothing
+ * while nobody stages, which a scheduler task would (a listing on every
+ * tick). An unreleased version is served nowhere, and Hosting keeps a
+ * deleted version's hashes reusable, so a version waiting one Stage longer
+ * costs nothing. Never fails the Stage: what is not retired now, the next
+ * Stages try again ({@link RETIRED_STAGES_LOOKBACK} of them look back).
  */
 async function retireSupersededStages(
   deps: Pick<OperationSteps, "adapter" | "registry">,
   sys: ExecutionContext,
   publisher: StaticPublisher,
-  args: { readonly runId: string; readonly targetId: string; readonly keepLocation: string },
+  args: { readonly runId: string; readonly targetId: string },
 ): Promise<void> {
   if (!publisher.retireStagedBuilds) return;
   const listed = await execute(
@@ -1151,11 +1167,11 @@ async function retireSupersededStages(
     });
     return;
   }
+  const { keep, locations } = listed.value as { keep: string | null; locations: string[] };
+  // No Stage succeeded yet, or none before the one staging serves.
+  if (keep === null || locations.length === 0) return;
   try {
-    const done = await publisher.retireStagedBuilds({
-      keepLocation: args.keepLocation,
-      locations: (listed.value as { locations: string[] }).locations,
-    });
+    const done = await publisher.retireStagedBuilds({ keepLocation: keep, locations });
     if (done.failed.length > 0) {
       console.error("[deploy] some earlier Stages were not retired; the next Stage tries again", {
         runId: args.runId,
@@ -1258,6 +1274,13 @@ async function runTrigger(
   let upload: BuildUpload | null = null;
 
   /** Record the failure (releasing every lease) and answer with `reply`. */
+  /**
+   * Epic #1872 — the retirement of earlier Stages' provider leftovers,
+   * started beside this Stage's build (retireSupersededStages); awaited
+   * before the request answers, whatever the outcome.
+   */
+  let retiring: Promise<void> | null = null;
+
   const fail = async (
     stored: string,
     reply: string = stored,
@@ -1265,6 +1288,8 @@ async function runTrigger(
     /** Review of #1883 — a clean stop: its content-feed deliveries wait for the Stage that continues it. */
     opts: { readonly stopped?: boolean } = {},
   ): Promise<Result<TriggerOutput, QueryError>> => {
+    // Never fails (it logs): waited for so it does not outlive the request.
+    await retiring;
     // A given-up upload serves nothing (no-op once publishStaging finished
     // it). #1877 — given up BEFORE the run records its failure, which
     // releases the staging publication lease: abort waits for the slot
@@ -1385,6 +1410,14 @@ async function runTrigger(
       timer.lap("prepare");
       return await fail(`publish failed: ${e instanceof Error ? e.message : String(e)}`);
     }
+    // Epic #1872 — earlier Stages' leftovers go beside this build, under the
+    // staging publication lease it holds (retireSupersededStages says why).
+    if (plan.target.env === "staging" && publisher.retireStagedBuilds) {
+      retiring = retireSupersededStages({ adapter, registry }, sys, publisher, {
+        runId,
+        targetId: plan.target.id,
+      });
+    }
     // #1877 — where a Publish live copies out of the staging slots (gcp) or
     // reads from them (gcp-firebase, epic #1872),
     // the Stage pins the slot it fills: it waits only for a Publish live
@@ -1408,16 +1441,26 @@ async function runTrigger(
       heartbeat.expectSlotPin(true);
       slotPinned = true;
     }
-    try {
-      // #1271 — an uploading publisher takes the build file by file while it
-      // is written, so it never lands on this container's disk (memory on
-      // Cloud Run).
-      upload = publisher.openBuildUpload
-        ? await publisher.openBuildUpload({ runId, target, servedStagingLocation })
-        : null;
-    } catch (e) {
-      timer.lap("prepare");
-      return await fail(`publish failed: ${e instanceof Error ? e.message : String(e)}`);
+    // #1271 — an uploading publisher takes the build file by file while it
+    // is written, so it never lands on this container's disk (memory on
+    // Cloud Run). Epic #1872 — a pipeline Stage opens it beside the site's
+    // read and its plan (deferred-upload.ts): the plan is the first to need
+    // it. The open starts here, after the staging leases, as before.
+    if (publisher.openBuildUpload && onPipeline) {
+      upload = new DeferredBuildUpload(
+        publisher.openBuildUpload({ runId, target, servedStagingLocation }).catch((e: unknown) => {
+          throw new Error(`publish failed: ${e instanceof Error ? e.message : String(e)}`);
+        }),
+      );
+    } else {
+      try {
+        upload = publisher.openBuildUpload
+          ? await publisher.openBuildUpload({ runId, target, servedStagingLocation })
+          : null;
+      } catch (e) {
+        timer.lap("prepare");
+        return await fail(`publish failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
     }
     timer.lap("prepare");
 
@@ -1618,12 +1661,13 @@ async function runTrigger(
     // uploads to the staging bucket / preview channel.
     let publishSummary: Record<string, unknown>;
     try {
+      const opened = upload instanceof DeferredBuildUpload ? await upload.opened() : upload;
       const { phases: publishPhases, ...summary } = await publisher.publishStaging({
         buildDir: built.buildDir,
         runId,
         target,
         servedStagingLocation,
-        ...(upload ? { upload } : {}),
+        ...(opened ? { upload: opened } : {}),
         ...(subprocess.files ? { files: subprocess.files } : {}),
       });
       publishSummary = summary as Record<string, unknown>;
@@ -1767,19 +1811,11 @@ async function runTrigger(
       });
     }
     // Epic #1872 — what earlier Stages left with the provider that nothing
-    // reads any more (Firebase: their Hosting versions) goes now that this
-    // one is recorded. Off the Stage's outcome: a failure is logged, and the
-    // next Stages try again.
-    if (
-      plan.target.env === "staging" &&
-      publisher.retireStagedBuilds &&
-      typeof publishSummary.location === "string"
-    ) {
-      await retireSupersededStages({ adapter, registry }, sys, publisher, {
-        runId,
-        targetId: plan.target.id,
-        keepLocation: publishSummary.location,
-      });
+    // reads any more (Firebase: their Hosting versions) was retired beside
+    // this build since its start; the request waits for that here, so it
+    // never runs on after the answer (no CPU then).
+    if (retiring !== null) {
+      await retiring;
       timer.lap("retire-staged");
     }
     const heldBack = (finished.value as { redirectsHeldBack: string | null }).redirectsHeldBack;

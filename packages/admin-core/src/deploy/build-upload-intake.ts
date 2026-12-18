@@ -61,10 +61,15 @@ export function uploadOutput(
     // uploads themselves (publishStaging).
     flush: async () => undefined,
     // #1881 — a file of the build staging serves, taken over unread.
-    canKeepFrom: async (runId) =>
-      upload.keep !== undefined && keepsFromRunsOf(upload).includes(runId),
+    // Epic #1872 — an upload still being opened (deferred-upload.ts) knows
+    // the served build only once it is open.
+    canKeepFrom: async (runId) => {
+      await upload.ready?.();
+      return upload.keep !== undefined && keepsFromRunsOf(upload).includes(runId);
+    },
     keep: (relPath, runId) =>
       around(async () => {
+        await upload.ready?.();
         if (!upload.keep || !keepsFromRunsOf(upload).includes(runId)) {
           throw new Error(`the upload cannot keep ${relPath} from build ${runId}`);
         }

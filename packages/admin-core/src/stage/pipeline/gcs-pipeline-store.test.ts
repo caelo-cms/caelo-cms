@@ -12,7 +12,7 @@ import { gcsObjects } from "@caelo-cms/static-generator/gcs";
 import { type FakeGcsCaller, fakeGcs } from "@caelo-cms/static-generator/testing/fake-gcs";
 import { gcsPipelineStore } from "./gcs-pipeline-store.js";
 import { readShardObject } from "./shard-output.js";
-import { keyClass, pipelineKeys } from "./store.js";
+import { DirectoryStore, failureNotesUrl, keyClass, pipelineKeys } from "./store.js";
 
 const BUCKET = "acme-caelo-production-pipeline";
 const RUN = "0b8f6c1e-6c55-4c6e-9d0a-0d6a3a0f7a11";
@@ -286,5 +286,22 @@ describe("one run through the store and the render job's account", () => {
       `${BUCKET}/content/${OTHER}/0.json`,
       `${BUCKET}/entries/${RUN}.jsonl`,
     ]);
+  });
+});
+
+describe("epic #1872 — where a failed render task leaves its message", () => {
+  const RUN_ID = "0b8f6c1e-6c55-4c6e-9d0a-0d6a3a0f7a11";
+
+  it("is a prefix under the run's outputs, from a key the store hands a write URL for", async () => {
+    // Codex review of #2052: a store gives URLs for whole keys only (the
+    // bucket store only for outputs), never for a prefix.
+    const gcs = gcsPipelineStore("acme-caelo-production-pipeline", fakeGcs().deps);
+    await expect(gcs.readUrl(pipelineKeys.failureNotesPrefix(RUN_ID))).rejects.toThrow();
+    const url = await failureNotesUrl(gcs, RUN_ID);
+    expect(url).toBe(`gs://acme-caelo-production-pipeline/runs/${RUN_ID}/out/failed/`);
+    expect(keyClass(pipelineKeys.failureNote(RUN_ID, 4))).toBe("run-out");
+    expect(await gcs.writeUrl(pipelineKeys.failureNote(RUN_ID, 4))).toBe(`${url}4.txt`);
+    const local = await failureNotesUrl(new DirectoryStore("/tmp/caelo-pipeline"), RUN_ID);
+    expect(local).toBe(`file:///tmp/caelo-pipeline/runs/${RUN_ID}/out/failed/`);
   });
 });

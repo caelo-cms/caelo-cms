@@ -169,7 +169,14 @@ export const stageChangesTool: ToolDefinitionWithHandler<z.infer<typeof stageInp
             stagedBy: "other_agent",
             id: deployRunId,
             waitMs: stageToolWaitMs(),
-            ...(toolCtx.abortSignal ? { stopSignal: operatorStopOf(toolCtx.abortSignal) } : {}),
+            ...(toolCtx.abortSignal
+              ? {
+                  stopSignal: operatorStopOf(toolCtx.abortSignal),
+                  // Epic #1872 — a Stage that builds in this call's request
+                  // (the admin's own child renders it) ends with the call.
+                  requestSignal: toolCtx.abortSignal,
+                }
+              : {}),
             ...(input.rebuildAll ? { rebuildAll: { reason: input.rebuildAll } } : {}),
           });
     if ("state" in staged) return stillRunningResult(toolCtx, opCtx, deployRunId);

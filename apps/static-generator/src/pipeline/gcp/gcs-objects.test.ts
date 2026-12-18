@@ -9,7 +9,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { type FakeGcsCaller, fakeGcs } from "./fake-gcs.js";
+import { type FakeGcsCaller, fakeCrc32c, fakeGcs } from "./fake-gcs.js";
 import {
   GcsError,
   gcsMd5,
@@ -229,6 +229,87 @@ describe("gcsObjects: write", () => {
     ).toBe(403);
     expect((await thrown(objects.remove(BUCKET, "runs/r/out/shards/0.json"))).status).toBe(403);
     expect(text(gcs.objects.get(`${BUCKET}/runs/r/out/shards/0.json`) ?? null)).toBe("a");
+  });
+});
+
+describe("gcsObjects: a write with metadata, and a server-side copy (the staging slot's files)", () => {
+  const SLOT = "acme-caelo-production-staging";
+
+  it("writes the bytes with their type and cache control in one request, which Cloud Storage checks against the CRC32C", async () => {
+    const gcs = fakeGcs();
+    const objects = gcsObjects(gcs.deps);
+    const page = bytes("<!doctype html><p>a page</p>");
+    const answer = await objects.write(SLOT, "_slots/a/about/index.html", page, {
+      metadata: {
+        contentType: "text/html; charset=utf-8",
+        cacheControl: "no-store",
+        crc32c: fakeCrc32c(page),
+      },
+    });
+    expect(answer).toBe("written");
+    expect(text(gcs.objects.get(`${SLOT}/_slots/a/about/index.html`) ?? null)).toBe(
+      "<!doctype html><p>a page</p>",
+    );
+    expect(gcs.metadata.get(`${SLOT}/_slots/a/about/index.html`)).toEqual({
+      contentType: "text/html; charset=utf-8",
+      cacheControl: "no-store",
+      crc32c: fakeCrc32c(page),
+    });
+    expect(gcs.requests.map((r) => [r.method, r.query.uploadType])).toEqual([
+      ["POST", "multipart"],
+    ]);
+  });
+
+  it("refuses bytes that do not match the CRC32C they were sent with", async () => {
+    const gcs = fakeGcs();
+    const err = await thrown(
+      gcsObjects(gcs.deps).write(SLOT, "_slots/a/x.html", bytes("these bytes"), {
+        metadata: { contentType: "text/html", crc32c: fakeCrc32c(bytes("other bytes")) },
+      }),
+    );
+    expect(err.status).toBe(400);
+    expect(err.message).toContain("CRC32C");
+    expect(gcs.objects.size).toBe(0);
+  });
+
+  it("copies an object server-side, bytes and metadata, over what the destination holds", async () => {
+    const gcs = fakeGcs();
+    const objects = gcsObjects(gcs.deps);
+    const page = bytes("served page");
+    await objects.write(SLOT, "_slots/b/index.html", page, {
+      metadata: { contentType: "text/html", cacheControl: "no-store", crc32c: fakeCrc32c(page) },
+    });
+    gcs.objects.set(`${SLOT}/_slots/a/index.html`, bytes("older page"));
+    const copied = await objects.copy(
+      { bucket: SLOT, object: "_slots/b/index.html" },
+      { bucket: SLOT, object: "_slots/a/index.html" },
+    );
+    expect(copied.crc32c).toBe(fakeCrc32c(page));
+    expect(text(gcs.objects.get(`${SLOT}/_slots/a/index.html`) ?? null)).toBe("served page");
+    expect(gcs.metadata.get(`${SLOT}/_slots/a/index.html`)?.contentType).toBe("text/html");
+    const rewrite = gcs.requests.at(-1);
+    expect(rewrite?.path).toBe(
+      `/storage/v1/b/${SLOT}/o/${encodeURIComponent("_slots/b/index.html")}/rewriteTo/b/${SLOT}/o/${encodeURIComponent("_slots/a/index.html")}`,
+    );
+  });
+
+  it("says when the source of a copy is gone (404), and tries a passing failure again", async () => {
+    const gcs = fakeGcs();
+    const objects = gcsObjects(gcs.deps);
+    const gone = await thrown(
+      objects.copy(
+        { bucket: SLOT, object: "_slots/b/gone.html" },
+        { bucket: SLOT, object: "_slots/a/gone.html" },
+      ),
+    );
+    expect(gone.status).toBe(404);
+    gcs.objects.set(`${SLOT}/_slots/b/x.html`, bytes("x"));
+    gcs.failNext((r) => r.path.includes("/rewriteTo/"), 503);
+    await objects.copy(
+      { bucket: SLOT, object: "_slots/b/x.html" },
+      { bucket: SLOT, object: "_slots/a/x.html" },
+    );
+    expect(text(gcs.objects.get(`${SLOT}/_slots/a/x.html`) ?? null)).toBe("x");
   });
 });
 

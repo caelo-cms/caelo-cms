@@ -19,10 +19,17 @@
  * killed, nothing more is published, the run is recorded as failed with
  * the reason (deploy-trigger.ts, deploy-promote.ts). Publishing itself
  * stays the op's own step, so a stop never leaves a build half-published.
+ *
+ * Epic #1872 — a Stage that renders in the admin's own child runs in the
+ * request of whoever asked for it ({@link runOrderInRequest},
+ * build-carrier/stage-route.ts): the same order, claim, limits and record,
+ * with that request in the carrier's place. Its end stops the build with
+ * its own reason.
  */
 
 import { execute, type QueryError } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
+import { stoppedByOperator } from "../ai/chat-runner/agent-runs.js";
 import { describeError } from "../ai/tools/_describe-error.js";
 import { GracefulBuildStop } from "../deploy/build-stop.js";
 import {
@@ -34,6 +41,7 @@ import {
 } from "../reporting-jobs/kind.js";
 import { ADMIN_REQUEST_LIMIT_SECONDS } from "../reporting-jobs/protocol.js";
 import { stageChatSessions } from "../stage/stage-chats.js";
+import { endCarrying, startCarrying } from "./carried-here.js";
 import {
   type BuildOrder,
   type BuildOrderKind,
@@ -131,22 +139,86 @@ export async function runBuildOrder(
   console.info(
     `[build-carrier] ${orderId}: its carrier took the ${order.kind} order ${order.waitedMs} ms after it was written`,
   );
-  let outcome: BuildOutcome;
-  if (order.stopReason !== null) {
-    outcome = stoppedBeforeStart(order.kind, order.stopReason);
-  } else {
-    outcome = await withLimits(deps, orderId, order, request.signal, (signal) =>
-      executeBuildOrder(
-        deps,
-        contextOf(order.actor),
-        orderId,
-        { kind: order.kind, input: order.input } as BuildOrder,
-        signal,
-      ),
+  // Epic #1872 — a request waiting on this order in this process is woken
+  // once its outcome is recorded (carried-here.ts).
+  startCarrying(orderId);
+  try {
+    const outcome = await runClaimed(deps, orderId, order, {
+      request: request.signal,
+      requestEnded: CARRIER_GONE,
+    });
+    await recordOutcome(deps, orderId, plain(outcome));
+    return answer(outcome);
+  } finally {
+    endCarrying(orderId);
+  }
+}
+
+/** Why a carried build stopped when its carrier's request ended first. */
+const CARRIER_GONE =
+  "its build carrier job stopped: the request that carried the build ended before the build did";
+
+/** Why a build run in its caller's request stopped when that request ended first. */
+const CALLER_GONE =
+  "the request that asked for it ended before the build did (the browser tab was closed, or the agent's call ended); it ran in that request, not in a build carrier, because it renders in the admin's own child. Stage again";
+
+/** Run a claimed order's build under its limits (see {@link withLimits}). */
+async function runClaimed(
+  deps: AdminJobDeps,
+  orderId: string,
+  order: ClaimedOrder,
+  signals: {
+    readonly request: AbortSignal | undefined;
+    readonly requestEnded: string;
+    readonly stop?: AbortSignal;
+  },
+): Promise<BuildOutcome> {
+  if (order.stopReason !== null) return stoppedBeforeStart(order.kind, order.stopReason);
+  return withLimits(deps, orderId, order, signals, (signal) =>
+    executeBuildOrder(
+      deps,
+      contextOf(order.actor),
+      orderId,
+      { kind: order.kind, input: order.input } as BuildOrder,
+      signal,
+    ),
+  );
+}
+
+/**
+ * Epic #1872 — run order `orderId`'s build in THIS request: the request of
+ * whoever asked for it (carry.ts, for a Stage the admin's own child
+ * renders). The order is claimed and its outcome recorded as a carrier
+ * would, so `get_stage_status` and the backstop see it as any other; the
+ * operator's Stop (`stop`) reaches the build at once, and through the order
+ * from any other request, and the end of `request` stops it with that
+ * reason (its CPU ends with it, CLAUDE.md §11.B Tier 5).
+ */
+export async function runOrderInRequest(
+  deps: AdminJobDeps,
+  orderId: string,
+  signals: { readonly request?: AbortSignal; readonly stop?: AbortSignal },
+): Promise<BuildOutcome> {
+  const claimed = await op<{
+    state: "claimed" | "running" | "done" | "missing";
+    order: ClaimedOrder | null;
+    outcome: BuildOutcome | null;
+  }>(deps, "build_orders.claim", { id: orderId });
+  if (claimed.state === "done")
+    return claimed.outcome ?? { ok: false, error: "no outcome recorded" };
+  if (claimed.state !== "claimed" || !claimed.order) {
+    throw new Error(
+      `build order ${orderId} was written by this request and found ${claimed.state}: every build gets a fresh id`,
     );
   }
-  await recordOutcome(deps, orderId, plain(outcome));
-  return answer(outcome);
+  const outcome = await runClaimed(deps, orderId, claimed.order, {
+    request: signals.request,
+    requestEnded: CALLER_GONE,
+    ...(signals.stop ? { stop: signals.stop } : {}),
+  });
+  const stored = plain(outcome);
+  await recordOutcome(deps, orderId, stored);
+  return stored;
 }
 
 function stoppedBeforeStart(kind: BuildOrderKind, reason: string): BuildOutcome {
@@ -173,24 +245,38 @@ async function withLimits(
   deps: AdminJobDeps,
   orderId: string,
   order: ClaimedOrder,
-  requestSignal: AbortSignal | undefined,
+  signals: {
+    readonly request: AbortSignal | undefined;
+    /** Why the build stopped when `request` ended first. */
+    readonly requestEnded: string;
+    /** The operator's Stop, passed in directly (a build in its caller's request). */
+    readonly stop?: AbortSignal;
+  },
   work: (signal: AbortSignal) => Promise<BuildOutcome>,
 ): Promise<BuildOutcome> {
+  const requestSignal = signals.request;
   const stop = new AbortController();
   const carrierGone = (): void => {
+    // A caller whose one signal carries both its Stop and its request's end
+    // (an agent's tool call): an operator's Stop is the graceful stop below,
+    // never the request ending, which would kill the chunk it lets finish.
+    if (signals.stop !== undefined && stoppedByOperator(requestSignal)) return;
     // Review of #1883 — a build already ending its chunk ends at once.
     if (stop.signal.reason instanceof GracefulBuildStop) {
       stop.signal.reason.kill();
       return;
     }
-    stop.abort(
-      new Error(
-        "its build carrier job stopped: the request that carried the build ended before the build did",
-      ),
-    );
+    stop.abort(new Error(signals.requestEnded));
   };
   if (requestSignal?.aborted) carrierGone();
   requestSignal?.addEventListener("abort", carrierGone, { once: true });
+  // The operator's Stop ends the chunk and keeps what was built, as through the order.
+  const operatorStop = (): void => {
+    if (!stop.signal.aborted)
+      stop.abort(new GracefulBuildStop("operator", stopReasonOf(signals.stop?.reason)));
+  };
+  if (signals.stop?.aborted) operatorStop();
+  signals.stop?.addEventListener("abort", operatorStop, { once: true });
   const limit =
     order.maxRunSeconds === null
       ? undefined
@@ -223,7 +309,17 @@ async function withLimits(
     clearTimeout(limit);
     endWatch();
     requestSignal?.removeEventListener("abort", carrierGone);
+    signals.stop?.removeEventListener("abort", operatorStop);
   }
+}
+
+/** What a Stop says on the stopped run (as carry.ts passes it through the order). */
+function stopReasonOf(reason: unknown): string {
+  if (reason instanceof Error && reason.name === "OperatorStoppedError") {
+    return "the operator stopped it";
+  }
+  const text = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "";
+  return (text || "the operator stopped it").slice(0, 500);
 }
 
 function describe(e: unknown): string {

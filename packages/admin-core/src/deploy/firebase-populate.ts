@@ -36,6 +36,36 @@ export const POPULATE_BATCH = 1000;
 /** `populateFiles` calls in flight at once (firebase-tools: 10). */
 export const PARALLEL_POPULATES = 10;
 
+/**
+ * Hosting's reserved namespace. Every version's file listing names
+ * `/__/firebase/init.js` and `/__/firebase/init.json`, also on a project
+ * without a web app and in a version that never named them (measured on
+ * the 0.12.38-rc.1 cloud test: a staged build of 2,031 files listed as
+ * 2,033). Hosting serves the namespace itself; Caelo never names a path
+ * in it, and leaves it out of every listing it compares or copies.
+ */
+export const HOSTING_RESERVED_PREFIX = "/__/";
+
+/** Whether `path` (`/`-led, as Hosting names files) is in Hosting's reserved namespace. */
+export function isHostingReservedPath(path: string): boolean {
+  return path.startsWith(HOSTING_RESERVED_PREFIX);
+}
+
+/**
+ * Refuse a path in Hosting's reserved namespace before it is named in a
+ * version: Hosting answers such paths itself, so the file would never be
+ * served, and a listing would no longer tell Caelo's files from its own.
+ *
+ * @throws Error naming the path.
+ */
+export function assertNotHostingReserved(path: string): void {
+  if (isHostingReservedPath(path)) {
+    throw new Error(
+      `firebase publisher: ${path} lies in Firebase Hosting's reserved namespace (${HOSTING_RESERVED_PREFIX}), which Hosting serves itself; no build file may use it. Rename the page or file whose address starts with /__/, then Stage again.`,
+    );
+  }
+}
+
 /** Hosting's answer to one `populateFiles` request. */
 export interface PopulateFilesResponse {
   uploadRequiredHashes?: string[];
@@ -56,6 +86,7 @@ export async function populateVersionFiles(args: {
   readonly files: Iterable<readonly [string, string]>;
 }): Promise<{ readonly uploadUrl: string | null; readonly required: ReadonlySet<string> }> {
   const entries = [...args.files];
+  for (const [path] of entries) assertNotHostingReserved(path);
   const lanes = new UploadLanes(PARALLEL_POPULATES);
   const required = new Set<string>();
   let uploadUrl: string | null = null;

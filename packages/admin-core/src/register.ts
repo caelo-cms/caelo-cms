@@ -776,6 +776,7 @@ import { revertPageOp } from "./ops/snapshots/revert_page.js";
 import { revertSiteOp } from "./ops/snapshots/revert_site.js";
 import { revertTemplateOp } from "./ops/snapshots/revert_template.js";
 import { stageReadinessOp } from "./ops/stage_readiness.js";
+import { stageRouteOp } from "./ops/stage_route.js";
 import {
   getStagingAccessOp,
   issueStagingOpenLinkOp,
@@ -1699,6 +1700,8 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(giveUpBuildOrderOp);
   registry.register(listUnstartedBuildOrdersOp);
   registry.register(sweepBuildOrdersOp);
+  // Epic #1872 — whether a Stage runs in its caller's request or a carrier.
+  registry.register(stageRouteOp);
   // #1337 — the Owner's caps on the mails the admin sends.
   registry.register(getMailCapsOp);
   registry.register(setMailCapsOp);

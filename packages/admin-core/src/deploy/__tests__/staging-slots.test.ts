@@ -9,8 +9,18 @@
 import { heapStats } from "bun:jsc";
 import { describe, expect, it } from "bun:test";
 import { stagedManifestKey, stagingSlotLocation } from "@caelo-cms/shared";
+import { gcsObjects } from "@caelo-cms/static-generator/gcs";
+import { fakeCrc32c, fakeGcs } from "@caelo-cms/static-generator/testing/fake-gcs";
 import type { Bucket, File } from "@google-cloud/storage";
-import { GcsSlotSync, SLOT_PARALLEL_WRITES } from "../staging-slots.js";
+import { fakeSlotClient } from "../../__tests__/fixtures/fake-slot-client.js";
+import {
+  GcsSlotSync,
+  jsonApiSlotObjects,
+  SLOT_PARALLEL_WRITES,
+  type SlotObjects,
+  setStagingBucketForTests,
+  stagingSlotObjects,
+} from "../staging-slots.js";
 
 const RUN_A = "0b7c0d6e-1111-4111-8111-111111111111";
 const RUN_B = "0b7c0d6e-2222-4222-8222-222222222222";
@@ -49,13 +59,18 @@ function fakeBucket() {
   return { bucket, objects, writes, deletes };
 }
 
+/** The slot writes and copies over `bucket`, through the client an install runs. */
+function slotObjects(bucket: Bucket): SlotObjects {
+  return jsonApiSlotObjects("fake-slots", fakeSlotClient(bucket));
+}
+
 async function stage(
   bucket: Bucket,
   served: string | null,
   runId: string,
   files: Record<string, string>,
 ) {
-  const sync = await GcsSlotSync.open(bucket, served);
+  const sync = await GcsSlotSync.open(bucket, served, slotObjects(bucket));
   for (const [path, body] of Object.entries(files)) {
     await sync.take(path, { type: "text/html", hash: `h:${body}` }, async (dest) => {
       await dest.save(body);
@@ -104,7 +119,7 @@ describe("#1330 GcsSlotSync", () => {
     const b = fakeBucket();
     await stage(b.bucket, null, RUN_A, { "index.html": "one", "keep.html": "k" });
     // A sync of slot a that dies after deleting the manifest and writing one file.
-    const broken = await GcsSlotSync.open(b.bucket, "_slots/b");
+    const broken = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjects(b.bucket));
     await broken.take("index.html", { type: "text/html", hash: "h:half" }, async (d) => {
       await d.save("half");
     });
@@ -119,7 +134,7 @@ describe("#1330 GcsSlotSync", () => {
 
   it("fails the finish when a write failed, and serves nothing of it", async () => {
     const b = fakeBucket();
-    const sync = await GcsSlotSync.open(b.bucket, null);
+    const sync = await GcsSlotSync.open(b.bucket, null, slotObjects(b.bucket));
     await sync.take("index.html", { type: "text/html", hash: "h" }, async () => {
       throw new Error("quota");
     });
@@ -146,7 +161,7 @@ describe("#1971 GcsSlotSync's write window", () => {
     expect(liveReactions() - raceBefore).toBeGreaterThan(WAITING * SLOT_PARALLEL_WRITES * 0.9);
 
     const b = fakeBucket();
-    const sync = await GcsSlotSync.open(b.bucket, null);
+    const sync = await GcsSlotSync.open(b.bucket, null, slotObjects(b.bucket));
     const release: (() => void)[] = [];
     const held = async (dest: File) => {
       await new Promise<void>((resolve) => release.push(resolve));
@@ -182,7 +197,8 @@ describe("#1971 GcsSlotSync's write window", () => {
     end: (sync: GcsSlotSync, release: ((ok: boolean) => void)[]) => Promise<void>,
   ): Promise<{ settled: number; waiting: number }> {
     const WAITING = 300;
-    const sync = await GcsSlotSync.open(fakeBucket().bucket, null);
+    const { bucket } = fakeBucket();
+    const sync = await GcsSlotSync.open(bucket, null, slotObjects(bucket));
     const release: ((ok: boolean) => void)[] = [];
     const held = async (dest: File) => {
       if (!(await new Promise<boolean>((resolve) => release.push(resolve)))) {
@@ -241,7 +257,7 @@ describe("#1971 GcsSlotSync's write window", () => {
     // written, and the take stops before its write would chain on it,
     // because an earlier write failed.
     const b = fakeBucket();
-    const stopped = await GcsSlotSync.open(b.bucket, null);
+    const stopped = await GcsSlotSync.open(b.bucket, null, slotObjects(b.bucket));
     await stopped.take(
       "r.html",
       { type: "text/html", hash: "old" },
@@ -251,7 +267,7 @@ describe("#1971 GcsSlotSync's write window", () => {
       RUN_A,
     );
     await stopped.checkpoint({ final: true });
-    const next = await GcsSlotSync.open(b.bucket, null);
+    const next = await GcsSlotSync.open(b.bucket, null, slotObjects(b.bucket));
     const original = b.bucket.file.bind(b.bucket);
     (b.bucket as unknown as { file: typeof original }).file = (name: string) => {
       const f = original(name);
@@ -310,6 +326,54 @@ describe("readStagedSlotManifest", () => {
       const read = readStagedSlotManifest(bucket, location, RUN_A);
       await expect(read).rejects.toBeInstanceOf(StagedRunError);
       await expect(readStagedSlotManifest(bucket, location, RUN_A)).rejects.toThrow(/Stage again/);
+    }
+  });
+});
+
+describe("epic #1872 — a slot's files over Cloud Storage's JSON API", () => {
+  const SLOT = "acme-caelo-production-staging";
+
+  it("writes a file in one request, typed and checked against its CRC32C, and copies server-side", async () => {
+    const gcs = fakeGcs();
+    const objects = jsonApiSlotObjects(SLOT, gcsObjects(gcs.deps));
+    const page = new TextEncoder().encode("<!doctype html><p>a page</p>");
+    await objects.save("_slots/a/index.html", page, {
+      contentType: "text/html; charset=utf-8",
+      cacheControl: "no-store",
+    });
+    expect(gcs.metadata.get(`${SLOT}/_slots/a/index.html`)).toEqual({
+      contentType: "text/html; charset=utf-8",
+      cacheControl: "no-store",
+      crc32c: fakeCrc32c(page),
+    });
+    await objects.copy("_slots/a/index.html", "_slots/b/index.html");
+    expect(gcs.objects.get(`${SLOT}/_slots/b/index.html`)).toEqual(page);
+    // One request per write and per copy, nothing else.
+    expect(gcs.requests.map((r) => r.method)).toEqual(["POST", "POST"]);
+  });
+
+  it("is the one client: an install's writes go through the endpoint and credentials it is given, a test's through the seam's", async () => {
+    const gcs = fakeGcs();
+    const bucket = { name: SLOT } as unknown as Bucket;
+    const page = new TextEncoder().encode("<p>x</p>");
+    // No runtime is consulted: the client is the JSON API's over the given deps.
+    await stagingSlotObjects(bucket, gcs.deps).save("_slots/a/x.html", page, {
+      contentType: "text/html",
+    });
+    expect(gcs.objects.get(`${SLOT}/_slots/a/x.html`)).toEqual(page);
+    expect(gcs.requests).toHaveLength(1);
+    expect(gcs.requests[0]?.authorization).toMatch(/^Bearer /);
+    // A test's bucket and client: the same JSON API client, over its fake endpoint.
+    const other = fakeGcs();
+    setStagingBucketForTests({ bucket, slotClient: gcsObjects(other.deps) });
+    try {
+      await stagingSlotObjects(bucket, gcs.deps).save("_slots/a/y.html", page, {
+        contentType: "text/html",
+      });
+      expect(other.objects.get(`${SLOT}/_slots/a/y.html`)).toEqual(page);
+      expect(gcs.requests).toHaveLength(1);
+    } finally {
+      setStagingBucketForTests(null);
     }
   });
 });
