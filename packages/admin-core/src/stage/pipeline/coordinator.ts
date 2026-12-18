@@ -313,12 +313,70 @@ export function readAheadOf(shards: number): number {
  * Chunks whose objects the intake reads while it takes one in. On a
  * bucket a chunk's objects are about a second of round trips and its
  * 13 MB pack, which the admin's one vCPU would otherwise wait for between
- * chunks; two keep the reads ahead at about 30 MB held.
+ * chunks. The bytes they hold are bounded by {@link INTAKE_BYTES}.
  */
 export const INTAKE_READ_AHEAD = 2;
 
-/** Chunks whose objects the content stream writes while it reads the next one. */
-const STREAM_WRITES = 2;
+/**
+ * The bytes of shard output the intake holds at once: a chunk's pack, pack
+ * index and attachments, from the moment they are asked for until the
+ * chunk's statement group has ended. About three chunks of the
+ * measurement's pages (13 MB packs). A 2 GiB admin on Cloud Run peaked at
+ * 1.45 GB through a cold Stage before the intake read ahead (0.12.38-rc.1,
+ * 50,000 pages), so the headroom is counted in bytes, not in chunks.
+ */
+export const INTAKE_BYTES = 48 * 1024 * 1024;
+
+/**
+ * The bytes of content objects the stream writes while it reads the next
+ * chunk's content (about 6 MB a chunk at 30 KB a page).
+ */
+export const STREAM_BYTES = 24 * 1024 * 1024;
+
+/**
+ * A part of the coordinator's memory, as a gate in the order of asking: a
+ * task takes its bytes before it holds them and gives them back when it
+ * lets them go. A task waits while the bytes held and its own would pass
+ * the limit, and a later task never passes an earlier one, so the tasks
+ * the intake waits for in order are served in that order. One task always
+ * gets in, whatever its size: a chunk larger than the limit goes alone.
+ */
+export class ByteBudget {
+  #held = 0;
+  readonly #queue: { readonly bytes: number; readonly go: () => void }[] = [];
+
+  constructor(readonly limit: number) {}
+
+  /** The bytes taken and not given back. */
+  get held(): number {
+    return this.#held;
+  }
+
+  /** Resolves once `bytes` are taken. */
+  take(bytes: number): Promise<void> {
+    if (this.#queue.length === 0 && this.#fits(bytes)) {
+      this.#held += bytes;
+      return Promise.resolve();
+    }
+    return new Promise((go) => this.#queue.push({ bytes, go }));
+  }
+
+  /** Give `bytes` back, and let in the tasks that fit now. */
+  give(bytes: number): void {
+    this.#held -= bytes;
+    for (;;) {
+      const next = this.#queue[0];
+      if (next === undefined || !this.#fits(next.bytes)) return;
+      this.#queue.shift();
+      this.#held += next.bytes;
+      next.go();
+    }
+  }
+
+  #fits(bytes: number): boolean {
+    return this.#held === 0 || this.#held + bytes <= this.limit;
+  }
+}
 
 /** A chunk's attachment as its result names it. */
 type AttachmentRef = NonNullable<Extract<ChunkResult, { ok: true }>["attachments"]>[number];
@@ -330,6 +388,8 @@ interface ChunkObjects {
   readonly indexBytes: Uint8Array;
   readonly pack: Uint8Array;
   readonly attached: readonly (readonly [AttachmentRef, Uint8Array | null])[];
+  /** The bytes it holds of the intake's {@link INTAKE_BYTES}, given back when its group ends. */
+  readonly heldBytes: number;
   /** How long its reads took. */
   readonly readMs: number;
 }
@@ -1519,6 +1579,8 @@ export async function runPipelineBuild(
       let pickedUp = 0;
       let sampleTaken = 0;
       const window = readAheadOf(shards);
+      const intakeBudget = new ByteBudget(INTAKE_BYTES);
+      const streamBudget = new ByteBudget(STREAM_BYTES);
 
       /**
        * Read chunk `index`'s content from Postgres (or name the kept object
@@ -1527,14 +1589,16 @@ export async function runPipelineBuild(
        * its content is. The stream writes them while it reads the next
        * chunk's content.
        */
-      const readInput = async (index: number): Promise<() => Promise<void>> => {
+      const readInput = async (
+        index: number,
+      ): Promise<{ readonly write: () => Promise<void>; readonly bytes: number }> => {
         const pages = chunks[index] as PageRow[];
         const keys = contentKeyOf(index);
         const writeHead = (head: ChunkHead): Promise<void> =>
           store.put(pipelineKeys.input(runId, index), JSON.stringify(head));
         if (chunkPlan[index]?.kept != null) {
           // Rendered from the content an earlier run read: Postgres is not asked.
-          return async () => {
+          const write = async (): Promise<void> => {
             if (keys.read !== keys.kept) {
               const bytes = await deps.backend.store.get(keys.kept as string);
               if (bytes === null) {
@@ -1554,6 +1618,9 @@ export async function runPipelineBuild(
               pages: pages.map(headPageOf),
             });
           };
+          // A copy of the kept object, when the run reads another store, is
+          // about a chunk's content; else only the head.
+          return { write, bytes: keys.read !== keys.kept ? 6 * 1024 * 1024 : 64 * 1024 };
         }
         const read = await deps.inTx("stage_pipeline.read_chunk", (tx) =>
           readChunkContent(tx, {
@@ -1563,7 +1630,7 @@ export async function runPipelineBuild(
           }),
         );
         const bytes = JSON.stringify(read.content);
-        return async () => {
+        const write = async (): Promise<void> => {
           // The content object first: it is there once the head is.
           if (keys.kept !== null) await deps.backend.store.put(keys.kept, bytes);
           if (keys.read !== keys.kept) await store.put(keys.read, bytes);
@@ -1577,6 +1644,7 @@ export async function runPipelineBuild(
             pages: pages.map(headPageOf),
           });
         };
+        return { write, bytes: bytes.length };
       };
 
       /**
@@ -1625,6 +1693,13 @@ export async function runPipelineBuild(
           }
           named.add(att.consumer);
         }
+        // The chunk's bytes are taken before they are read, and given back
+        // when its statement group has ended.
+        const heldBytes =
+          result.pack.bytes +
+          result.packIndex.bytes +
+          (result.attachments ?? []).reduce((sum, att) => sum + att.bytes, 0);
+        await intakeBudget.take(heldBytes);
         // Each is a stat and a range read on a bucket: asked side by side,
         // the chunk costs two round trips instead of eight.
         const [indexBytes, pack, attached] = await Promise.all([
@@ -1661,7 +1736,7 @@ export async function runPipelineBuild(
         if (indexBytes === null || pack === null) {
           throw new PipelineRunError(`chunk ${index} has a result and no pack`);
         }
-        return { index, result, indexBytes, pack, attached, readMs: Date.now() - at };
+        return { index, result, indexBytes, pack, attached, heldBytes, readMs: Date.now() - at };
       };
 
       /**
@@ -1876,6 +1951,14 @@ export async function runPipelineBuild(
         // The chunk's statement group, and its objects let go: run by the
         // intake in the order the chunks were taken in.
         return async () => {
+          try {
+            await commitChunk();
+          } finally {
+            intakeBudget.give(fetched.heldBytes);
+          }
+        };
+
+        async function commitChunk(): Promise<void> {
           const recordAt = Date.now();
           if (session !== null && rows !== null) {
             const ingested = rows;
@@ -1932,7 +2015,7 @@ export async function runPipelineBuild(
           pagesDone += packIndex.pages.length;
           args.onProgress?.({ pagesDone, pagesTotal });
           recordMs += Date.now() - recordAt;
-        };
+        }
       };
 
       // The stream and the intake overlap: one waits on the database, the
@@ -1955,10 +2038,14 @@ export async function runPipelineBuild(
             while (written - pickedUp >= window && !abort.signal.aborted) await moved.next();
             if (abort.signal.aborted) break;
             const at = Date.now();
-            const write = await readInput(written);
-            while (writes.size >= STREAM_WRITES) await Promise.race([...writes]);
-            if (failed.length > 0) break;
-            const job: Promise<void> = write()
+            const input = await readInput(written);
+            await streamBudget.take(input.bytes);
+            if (failed.length > 0) {
+              streamBudget.give(input.bytes);
+              break;
+            }
+            const job: Promise<void> = input
+              .write()
               .catch((error: unknown) => {
                 // A chunk without its input holds its shard up until the
                 // input wait runs out: the run ends now, with this failure.
@@ -1967,6 +2054,7 @@ export async function runPipelineBuild(
                 moved.pass();
               })
               .finally(() => {
+                streamBudget.give(input.bytes);
                 writes.delete(job);
               });
             writes.add(job);

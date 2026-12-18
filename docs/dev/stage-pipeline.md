@@ -65,6 +65,26 @@ one in, and a chunk's statement group runs while the next chunk is taken in
 bucket each object is a round trip, and the admin's one vCPU would otherwise
 wait for them between chunks.
 
+**The coordinator's memory budget.** What these windows hold is bounded in
+bytes, not in chunks: a 2 GiB admin on Cloud Run peaked at 1.45 GB through
+a cold Stage of 50,000 pages before any of them (0.12.38-rc.1). The intake
+holds at most `INTAKE_BYTES` (48 MiB) of shard output, a chunk's pack, pack
+index and attachments counted from the moment they are asked for until its
+statement group has ended; the stream holds at most `STREAM_BYTES` (24 MiB)
+of content objects being written. Each is a gate in the order of asking,
+and one chunk always gets in alone, whatever its size (`ByteBudget` in
+`coordinator.ts`). Beside the windows the coordinator keeps a record per
+page until the site files are written: the page's entries line (about
+1.9 KB) and what the site assembly folds of it (about 1.6 KB), 6.8–7.9 KB
+per page in all, against the generator's 4 KB (#2053 brings it down).
+`build-memory.integration.test.ts` measures it from 1,000 to 10,000 pages
+on a Stage built as a Google Cloud install builds it: the Firebase upload,
+a run store whose every call waits a bucket's round trip
+(`scripts/scale-gate/fake-cloud.ts`), and shards that report nothing, so
+the coordinator polls. Only there do results pile up as they do in the
+cloud; with the windows unbounded on purpose the same Stage kept 10.3 KB
+per page.
+
 ## 3. Objects and URLs
 
 Every object of a run is named in the manifest by a URL the shard uses as it

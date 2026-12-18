@@ -62,6 +62,14 @@ import { runMediaPipeline } from "../media/pipeline.js";
 import { LocalVolumeAdapter, setMediaStorage } from "../media/storage.js";
 import { effectiveOutDir, setDeployBridge } from "../ops/deploy.js";
 import { registerAdminOps } from "../register.js";
+import {
+  type CloudEmulation,
+  emulatedCloudStore,
+  pollingLauncher,
+} from "../stage/pipeline/cloud-emulation.js";
+import { childProcessLauncher } from "../stage/pipeline/launcher.js";
+import { setInstallPipelineBackendForTests } from "../stage/pipeline/stage-build.js";
+import { DirectoryStore } from "../stage/pipeline/store.js";
 import { FakeFirebaseHosting } from "./fixtures/fake-firebase-hosting.js";
 import { fakeStagingBucket } from "./fixtures/fake-staging-bucket.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
@@ -108,6 +116,15 @@ const MAX_GROWTH_MB = 128;
  * read ~8 KB per page when tried on purpose.
  */
 const MAX_ADMIN_LIVE_BYTES_PER_PAGE = 4096;
+/**
+ * The same for a Stage the pipeline builds. Measured 6.8–7.9 KB per page
+ * with its windows bounded in bytes (the entries line of each rendered page,
+ * about 1.9 KB, and the site assembly, about 1.6 KB, kept until the site
+ * files), and 10.3 KB with the windows unbounded on purpose in the cloud
+ * model.
+ * FIXME(issue #2053): bring the pipeline to MAX_ADMIN_LIVE_BYTES_PER_PAGE.
+ */
+const PIPELINE_LIVE_BYTES_PER_PAGE = 9 * 1024;
 /**
  * How far apart the admin's live memory is sampled. Dense: a Stage's largest
  * moment is a short read, and sparse samples hit or miss it (250 ms read
@@ -171,6 +188,44 @@ async function wipe(): Promise<void> {
     await tx`DELETE FROM templates WHERE slug = 'memory-tpl'`;
     await tx`DELETE FROM media_assets WHERE slug LIKE 'memory-photo-%'`;
   });
+}
+
+/**
+ * The cloned pages and their rows, and the runs: the next Stage starts from
+ * the seed page alone, with no record (the pipeline's measurement after the
+ * generator's).
+ */
+async function removePages(): Promise<void> {
+  await system(async (tx) => {
+    await tx`DELETE FROM deploy_runs`;
+    await tx`DELETE FROM page_modules WHERE page_id IN (SELECT id FROM pages WHERE slug LIKE 'mem-%')`;
+    await tx`DELETE FROM pages_seo WHERE page_id IN (SELECT id FROM pages WHERE slug LIKE 'mem-%')`;
+    await tx`DELETE FROM pages WHERE slug LIKE 'mem-%'`;
+    await tx`DELETE FROM content_instances WHERE module_id = ${heroId}::uuid`;
+  });
+  seeded = 0;
+}
+
+/**
+ * The far end of a bucket's round trips (scripts/scale-gate/fake-cloud.ts,
+ * the stage-time harness's): each call waits as long as it does from Cloud
+ * Run. Stopped by the returned function.
+ */
+async function startFakeCloud(): Promise<[CloudEmulation, () => void]> {
+  const script = join(import.meta.dir, "../../../../scripts/scale-gate/fake-cloud.ts");
+  const child = Bun.spawn(["bun", script, "--port", "0"], { stdout: "pipe", stderr: "inherit" });
+  const reader = child.stdout.getReader();
+  let text = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) throw new Error(`fake-cloud ended before it listened: ${text}`);
+    text += new TextDecoder().decode(value);
+    const port = /on 127\.0\.0\.1:(\d+)/.exec(text)?.[1];
+    if (port !== undefined) {
+      reader.releaseLock();
+      return [{ origin: `http://127.0.0.1:${port}` }, () => child.kill()];
+    }
+  }
 }
 
 /** A small photo-like PNG: smoothed noise, so its variants are real files. */
@@ -605,6 +660,58 @@ describe("#1271 Stage memory is flat in the site's size", () => {
       expect(liveGrowthMb * 1048576).toBeLessThan(
         (SIZES[1] - SIZES[0]) * MAX_ADMIN_LIVE_BYTES_PER_PAGE,
       );
+    },
+    { timeout: 900_000 },
+  );
+
+  // perf/stage-cloud-bounds — the same measurement for a Stage the pipeline
+  // builds as a Google Cloud install does: the Firebase upload, a run store
+  // whose every call waits a bucket's round trip (fake-cloud.ts) and shards
+  // that report nothing, so the coordinator polls. Results pile up only
+  // where the round trips are as slow as the cloud's: there the coordinator
+  // reads ahead, writes ahead and lets a statement group run beside its
+  // intake, each window bounded in bytes (INTAKE_BYTES, STREAM_BYTES), so
+  // what it holds must not grow with the site. On Cloud Run the admin
+  // peaked at 1.45 GB of its 2 GiB before any of them (0.12.38-rc.1).
+  it(
+    "the pipeline's coordinator: 1k vs 10k pages, flat live memory",
+    async () => {
+      await removePages();
+      process.env.CAELO_STAGE_PIPELINE = "1";
+      process.env.CAELO_PIPELINE_SHARD_VERDICTS = "0";
+      const [cloud, stopCloud] = await startFakeCloud();
+      setInstallPipelineBackendForTests({
+        kind: "job",
+        backend: {
+          store: emulatedCloudStore(new DirectoryStore(join(root, "pipeline-store")), cloud),
+          launcher: pollingLauncher(childProcessLauncher()),
+        },
+      });
+      try {
+        await seedTo(WARM_UP_PAGES);
+        await stage();
+        const results = new Map<number, StageResult>();
+        for (const n of SIZES) {
+          await seedTo(n);
+          results.set(n, await stage());
+        }
+        const small = results.get(SIZES[0]) as StageResult;
+        const large = results.get(SIZES[1]) as StageResult;
+        const liveGrowthMb = large.adminLivePeakMb - small.adminLivePeakMb;
+        console.info(
+          `[build-memory] pipeline: admin live growth ${liveGrowthMb.toFixed(1)} MB; peaks: 1k ${small.adminLivePeakMb.toFixed(1)} MB in ${small.adminLivePeakIn}, 10k ${large.adminLivePeakMb.toFixed(1)} MB in ${large.adminLivePeakIn}`,
+        );
+        expect(large.uploadedPages).toBeGreaterThan(0);
+        expect(large.adminLiveSamples).toBeGreaterThan(10);
+        expect(liveGrowthMb * 1048576).toBeLessThan(
+          (SIZES[1] - SIZES[0]) * PIPELINE_LIVE_BYTES_PER_PAGE,
+        );
+      } finally {
+        stopCloud();
+        setInstallPipelineBackendForTests(null);
+        delete process.env.CAELO_STAGE_PIPELINE;
+        delete process.env.CAELO_PIPELINE_SHARD_VERDICTS;
+      }
     },
     { timeout: 900_000 },
   );
