@@ -1478,7 +1478,7 @@ export async function runPipelineBuild(
     const sampleMismatches: PipelineSampleMismatch[] = [];
     /**
      * The entries lines of the pages this Stage rendered, spilled to the
-     * run store chunk by chunk (line-spill.ts): written by segment at the
+     * run store as the chunks come in (line-spill.ts): written by segment at the
      * end, never all held here.
      */
     const renderedLines =
@@ -2122,7 +2122,6 @@ export async function runPipelineBuild(
           // of a segment it keeps is rendered to check it, and its line is
           // the kept one.
           await (renderedLines as LineSpill).put(
-            index,
             packIndex.pages
               .filter((page) => bySegment === null || touchedSegments.has(segmentOf(page.pageId)))
               .map((page) => {
@@ -2188,7 +2187,7 @@ export async function runPipelineBuild(
               return written;
             });
             same += wrote.same;
-            await nextRecord?.put(index, wrote.rows);
+            await nextRecord?.put(wrote.rows);
           }
           await store.delete([
             pipelineKeys.input(runId, index),
@@ -2478,8 +2477,7 @@ export async function runPipelineBuild(
         const wrote = await deps.inTx("stage_pipeline.ingest_chunk", (tx) =>
           ingestChunk(tx, session, chunk, rows),
         );
-        // Its rows' part of the spill: past the chunks' (slots count down from -1).
-        await nextRecord?.put(chunks.length - 1 - slot, wrote.rows);
+        await nextRecord?.put(wrote.rows);
       }
       for (let at = 0; at < gone.length; at += UNBUILT_ROWS, slot -= 1) {
         const ids = gone.slice(at, at + UNBUILT_ROWS);

@@ -121,8 +121,8 @@ const MAX_ADMIN_LIVE_BYTES_PER_PAGE = 4096;
  * admin what the generator does in a process of its own: it keeps every
  * page's recorded state and sitemap entry until the site files are
  * written. #2053 spilled the entries and record lines to the run store and
- * cut the per-page maps: 4.9–5.3 KB per page measured in the cloud model
- * (43.4–45.2 MB from 1k to 10k pages; 7.3 KB before). The rest is what the
+ * cut the per-page maps: 4.9–5.4 KB per page measured in the cloud model
+ * (43.4–46.1 MB from 1k to 10k pages; 7.3 KB before). The rest is what the
  * site assembly needs at its end; moving that out of memory as well would
  * add a pass of range reads to every full Stage's finish, and the
  * trade-off is in docs/dev/stage-pipeline.md, section 2.

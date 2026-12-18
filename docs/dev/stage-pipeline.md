@@ -95,10 +95,11 @@ written, about 5 KB in all:
 
 The lines it writes by segment at the end are not among them: each built
 page's entries for the next Stage (about 1.9 KB a page) and the record's
-page rows (about 650 bytes) go to the run store with their chunk
+page rows (about 650 bytes) go to the run store as the chunks come in
 (`runs/<run>/own/<kind>/<part>.jsonl`, `line-spill.ts`), which only the
-coordinator writes, and the end step reads them back in eight groups of
-segments, one range of each chunk's object per group. Before, they were
+coordinator writes, gathered into objects of about 2 MiB (some 60 at
+50,000 pages, not one per chunk), and the end step reads them back in
+eight groups of segments, one range of each object per group. Before, they were
 held to the end: 7.3 KB a page.
 
 `build-memory.integration.test.ts` measures it from 1,000 to 10,000 pages
@@ -107,7 +108,7 @@ a run store whose every call waits a bucket's round trip
 (`scripts/scale-gate/fake-cloud.ts`), and shards that report nothing, so
 the coordinator polls. Only there do results pile up as they do in the
 cloud; with the windows unbounded on purpose the same Stage kept 10.3 KB
-per page. It measures 4.9–5.3 KB a page and holds the pipeline to 6 KB.
+per page. It measures 4.9–5.4 KB a page and holds the pipeline to 6 KB.
 
 **Why not the generator's 4 KB.** The generator keeps the same records in
 a process of its own; the coordinator is the admin. The states and the
@@ -166,9 +167,9 @@ runs/<run>/out/failed/<shard>.txt      what a render task that failed said (gcp/
                                        the one object a shard writes outside the manifest, under
                                        the prefix its launcher names (CAELO_SHARD_FAILURE_NOTES)
 runs/<run>/own/<kind>/<part>.jsonl     the coordinator's own: the lines it writes by segment at
-                                       the end (entries, record rows), spilled chunk by chunk
-                                       (line-spill.ts); no shard reads or writes them; end with
-                                       the run
+                                       the end (entries, record rows), spilled in objects of
+                                       about 2 MiB as the chunks come in (line-spill.ts); no
+                                       shard reads or writes them; end with the run
 entries/<run>/<segment>.jsonl          the entries of one segment's built pages for the site
                                        files and their files' paths, a line per page; kept
                                        while the record names it

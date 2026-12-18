@@ -140,7 +140,7 @@ describe("the record's rows by segment", () => {
       pipelineKeys.spill(RUN, "record", part),
     );
     const next = new NextRecord(before, spill);
-    await next.put(0, [[b, row({ keyGroup: "g2" })]]);
+    await next.put([[b, row({ keyGroup: "g2" })]]);
     next.drop(c);
     expect([...next.segments()].sort()).toEqual(["a7", "c3"]);
     const written = await next.read(["a7", "c3"]);
@@ -160,6 +160,6 @@ describe("the record's rows by segment", () => {
     );
     // g1: a; g2: b (c left); no group of zero.
     expect(next.groupPages()).toEqual({ g1: 1, g2: 1 });
-    await expect(next.put(1, [[b, row()]])).rejects.toThrow("written twice");
+    await expect(next.put([[b, row()]])).rejects.toThrow("written twice");
   });
 });

@@ -248,19 +248,15 @@ export class NextRecord {
     for (const row of before.values()) this.#count(row.built, row.keyGroup, 1);
   }
 
-  /**
-   * The rows of part `part` of the generation (a chunk, or a batch of rows
-   * written after the chunks; each part once): counted here, their lines
-   * spilled.
-   */
-  async put(part: number, rows: Iterable<readonly [string, RecordRow]>): Promise<void> {
+  /** Rows of the generation: counted here, their lines spilled. */
+  async put(rows: Iterable<readonly [string, RecordRow]>): Promise<void> {
     const lines: string[] = [];
     for (const [pageId, row] of rows) {
       this.#replace(pageId, true);
       lines.push(recordLine(pageId, row));
       this.#count(row.built, row.keyGroup, 1);
     }
-    await this.#spill.put(part, lines);
+    await this.#spill.put(lines);
   }
 
   /** Page `pageId` leaves the record. */
