@@ -303,6 +303,15 @@ jobs:
             bun run build
           )
           cp -R "$RUNNER_TEMP/baseline/apps/admin/build" apps/admin/build-base
+          # With cloud, both passes must pay the bucket's and Hosting's
+          # round trips: an admin built before the emulation ignores
+          # CAELO_BENCH_CLOUD and stages to a plain directory, and the pair
+          # would compare two workloads. The emulation reads that variable
+          # by name, so its build carries the name.
+          if [ "$STAGE_CLOUD" = "1" ] && ! grep -rqF CAELO_BENCH_CLOUD apps/admin/build-base; then
+            echo "::error::baseline $STAGE_BASELINE has no cloud emulation (cloud-emulation.ts): its pass would skip the bucket's and Hosting's costs that this commit's pass pays. Pick a baseline that has it, or run without cloud."
+            exit 1
+          fi
 
       - name: Seed the fixture
         run: |

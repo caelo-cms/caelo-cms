@@ -155,6 +155,13 @@ export interface ToolContext {
    */
   readonly operatorBrowserAttached?: boolean;
   /**
+   * Epic #1872 — hand on work that needs the admin's CPU after the tool
+   * answered (a Stage's levelling, deploy/slot-tail.ts): it runs beside the
+   * rest of the turn, which waits for it before it ends
+   * (chat-runner/turn-held-work.ts). Set by the chat-runner only.
+   */
+  readonly holdUntilTurnEnds?: (work: Promise<void>) => void;
+  /**
    * This turn's tool catalogue as the provider sends it: every tool name,
    * and the ones it defers behind its tool search (`AIProvider.
    * deferredToolNames`). Set by the chat-runner only — surfaces that list

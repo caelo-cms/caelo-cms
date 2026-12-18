@@ -1358,6 +1358,58 @@ free is taking a page's own facts across runs, by stretch:
   rendered.
 - **Formats:** `formats.test.ts`, `bundle.test.ts`, `store.test.ts`.
 
+### The staging slots after a Stage (epic #1872)
+
+On gcp and gcp-firebase a Stage fills the staging slot staging does not
+serve (`_slots/a` or `_slots/b`, [gateway-hardening.md](./gateway-hardening.md)).
+A Stage of the pipeline starts from the build staging serves and carries
+every file it did not write over into its slot: a file the slot holds
+already costs nothing, one it lacks is copied server-side, at Cloud
+Storage's pace of 1,000 writes a second per bucket (`provider-writes.ts`).
+The slot used to stay one Stage behind, so a one-page Stage right after a
+Stage that rebuilt every page copied all 50,000 files: 54.6 s on the
+0.12.38-rc.1 cloud test (`publish.base-files`), and 50 s however cheap each
+copy, by the pace alone.
+
+So a Stage levels the other slot once it is recorded (`GcsSlotSync.level`,
+deploy-trigger.ts `levelIdleSlot`): `deploy.finish_trigger` takes that
+slot's lease in the transaction that records the run, the tail copies
+exactly the files whose hash differs, deletes what the build lacks and
+writes the served manifest there (the same run: a twin), then gives the
+lease up. It renews that lease through the copies and the deletes, and
+renews it once more right before the manifest, and only while it still
+holds it unexpired (`deploy.renew_staging_slot`: a lease that lapsed is
+never taken back, since another run may have filled the slot meanwhile).
+A renewal that fails stops it there: nothing more is deleted and no
+manifest is written. The next Stage finds its slot
+identical but for its own changes.
+
+| | Before | Levelled (now) |
+|---|---|---|
+| One-page Stage after one that rebuilt 50,000 pages | 50,000 copies on its path, >= 50 s | none |
+| A Stage's own tail | none | the copies of what it changed: a handful for one page; 50,000 copies, 50.0 s at the pace (measured against the pacing code with a test clock, `staging-slot-base.test.ts`), after a Stage that changed every page |
+| Who waits for the tail | | a carried Stage: nobody, its carrier's request keeps the CPU after the order's outcome is recorded (`deploy/slot-tail.ts`); the Live Edit chat's Stage (`stage_changes`, `deploy_staging`): the AI gets the result at once and works on beside the tail, and the turn waits for whatever of it still runs before it ends (`chat-runner/turn-held-work.ts`; not after its `done`: the editor reads a turn's stream until it closes, and a stream held open past `done` would overlap the operator's next message); a Stage in its caller's request: that request, before it answers (a few copies after a small Stage) |
+| A Stage that starts while the tail runs | | waits for the slot's lease, its status saying "the previous Stage is still bringing the other staging slot up to date" (`deploy.note_stage_wait`, `deploy.stage_status` `waitingFor`); its time counts from its own start |
+| A tail cut off (its request ended) | | the slot keeps no manifest (the sync deletes it first), so the next Stage reads it as not levelled and copies what it needs, as before |
+
+Readers, the manifest format and the grants do not change: the staging
+gateway, the quality audit (`staged-origin.ts`), Publish live and the next
+Stage read a levelled slot like any other.
+
+**The later root fix: content-addressed slots.** Files stored once as
+`_blobs/<sha256>` (create-only), the two slots only manifests (path → type,
+hash). Carrying over is then no write at all, and a Stage that changed every
+page pays its 50,000 writes once instead of twice (its build and its
+levelling). It needs a strong key on gcp (its slot hash is CRC32C, 32 bits:
+collisions are near certain at 50,000 files), manifest version 2, every
+reader above changed (the gateway maps a manifest entry to its blob key,
+validated as `_blobs/<64 hex>`), and garbage collection of blobs no
+manifest names, off any Stage's path in bounded batches (they are writes
+under the same pace). **Rollout constraint:** the readers ship one release
+before the writers. During an update the admin and the gateways roll
+seconds apart, and a gateway that reads only version 1 would answer every
+staged file of a version 2 manifest with a 404 until it rolled.
+
 ## 14. Measurements
 
 All on GitHub's standard runners with the smallest install's caps: Postgres

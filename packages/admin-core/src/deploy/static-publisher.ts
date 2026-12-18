@@ -217,6 +217,18 @@ export interface StaticPublisher {
   }): Promise<PromoteSummary>;
 
   /**
+   * Epic #1872 — bring the staging slot `servedLocation` does not name level
+   * with the build at `servedLocation` (staging-slots.ts `levelIdleSlot`),
+   * right after a Stage recorded that build: the next Stage then carries
+   * nothing over. `renew` keeps the slot's lease while it runs. Present on
+   * the publishers whose Stages fill staging slots (GCS, Firebase).
+   */
+  levelStagingSlot?(args: {
+    readonly servedLocation: string;
+    readonly renew: () => Promise<void>;
+  }): Promise<{ readonly written: number; readonly unchanged: number; readonly deleted: number }>;
+
+  /**
    * Epic #1872 — called once a Stage is recorded: delete what the provider
    * keeps of the staged builds in `locations` (earlier Stages' recorded
    * `publish_summary.location`s) that nothing reads any more. Never

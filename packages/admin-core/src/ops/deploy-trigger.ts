@@ -127,12 +127,13 @@ import {
   renderReportSchema,
   stagedRenderReport,
 } from "../deploy/render-failures.js";
+import { startSlotTail } from "../deploy/slot-tail.js";
 import { liveSiteOrigin, readStagingHost, stagingGateSecret } from "../deploy/staging-domain.js";
 import {
   releaseStagingPublication,
   STAGING_PUBLICATION_WAIT_MS,
 } from "../deploy/staging-publication-lock.js";
-import { releaseStagingSlotPin } from "../deploy/staging-slot-pin.js";
+import { acquireStagingSlotPin, releaseStagingSlotPin } from "../deploy/staging-slot-pin.js";
 import {
   type BuildUpload,
   loadStaticPublisher,
@@ -805,9 +806,26 @@ export const finishTriggerOp = defineOperation({
           }),
         )
         .default({}),
+      /**
+       * Epic #1872 — the staging slot this Stage did NOT fill, which it
+       * brings level with its build once recorded (levelIdleSlot): its
+       * lease is taken in this transaction, as the publication lease goes,
+       * so no next Stage can start filling it in between. Null: no levelling
+       * (a publisher without slots, a build that is no Stage).
+       */
+      levelSlot: z
+        .object({ slot: z.enum(["a", "b"]), ttlMs: z.number().int().min(1_000).max(3_600_000) })
+        .nullable()
+        .default(null),
     })
     .strict(),
   output: z.object({
+    /**
+     * Epic #1872 — whether this run holds the lease of `levelSlot` now and
+     * levels it; false when a Publish live holds it (that slot then stays
+     * one Stage behind, and the next Stage copies what it needs).
+     */
+    levelling: z.boolean(),
     draftPages: draftPagesSummary,
     /** #1330 — `https://<staging host>/` for a Stage while a host is set; null otherwise. */
     stagingUrl: z.string().nullable(),
@@ -848,6 +866,7 @@ export const finishTriggerOp = defineOperation({
         `staging build ${input.runId} has no planned quality check (deploy_runs.planned_audit: ${planned.error.message}), so it is not recorded as staged. Stage again.`,
       );
     }
+    let levelling = false;
     if (input.env === "staging") {
       // Released first: this transaction keeps the row locked until it
       // commits, so the redirect sync below sees it free and no other
@@ -877,6 +896,17 @@ export const finishTriggerOp = defineOperation({
       // #1330 — the build staging serves from now on: the drain after this
       // commit points the staging gateway at its complete slot.
       await setStagingOrigin(tx, { servedLocation, runId: input.runId });
+      // Epic #1872 — the other slot's lease, for the levelling that follows
+      // this commit: taken before any next Stage can take the publication
+      // lease released above (this transaction holds its row until it commits).
+      if (input.levelSlot !== null) {
+        const pin = await acquireStagingSlotPin(tx, {
+          runId: input.runId,
+          ttlMs: input.levelSlot.ttlMs,
+          slot: input.levelSlot.slot,
+        });
+        levelling = pin.acquired;
+      }
     }
     // The publish-anyway decision is recorded only now that the build it
     // allowed is live; a failed build leaves the quality gate closed.
@@ -1005,6 +1035,7 @@ export const finishTriggerOp = defineOperation({
     if (input.env === "production") await markRedirectsBehind(tx, [input.targetId]);
     const host = input.env === "staging" ? await readStagingHost(tx) : null;
     return ok({
+      levelling,
       draftPages: await mainDraftPages(tx),
       stagingUrl: host ? `https://${host}/` : null,
       redirectsApplied,
@@ -1184,6 +1215,89 @@ async function retireSupersededStages(
       error: e instanceof Error ? e.message : String(e),
     });
   }
+}
+
+/** The staging slot that is not `slot`. */
+function otherStagingSlot(slot: "a" | "b"): "a" | "b" {
+  return slot === "a" ? "b" : "a";
+}
+
+/**
+ * Epic #1872 — bring the staging slot this Stage did not fill level with
+ * the build it just recorded (StaticPublisher.levelStagingSlot), holding
+ * that slot's lease (taken by deploy.finish_trigger, renewed between
+ * copies, given up at the end). The slot used to stay one Stage behind, so
+ * the next Stage copied every file the Stage before it changed: 54.6 s for
+ * one page after a Stage that rebuilt every page (0.12.38-rc.1 cloud test).
+ * Now this Stage's tail does those copies once, and the next Stage finds
+ * its slot identical but for its own changes. A next Stage that starts
+ * meanwhile waits for the slot and says so in its status. Never fails the
+ * Stage, which is recorded already: a levelling cut off leaves the slot
+ * without a manifest, and the next Stage copies what it needs, as before.
+ */
+function levelIdleSlot(
+  deps: Pick<OperationSteps, "adapter" | "registry">,
+  sys: ExecutionContext,
+  publisher: StaticPublisher,
+  args: {
+    readonly runId: string;
+    readonly slot: "a" | "b";
+    readonly ttlMs: number;
+    readonly servedLocation: string;
+  },
+): () => Promise<void> {
+  return async () => {
+    const started = Date.now();
+    try {
+      const summary = await publisher.levelStagingSlot?.({
+        servedLocation: args.servedLocation,
+        // Review of #2054 — renewed only while still held unexpired: a
+        // lease that lapsed is never taken back (another run may have
+        // filled the slot meanwhile), and the levelling stops.
+        renew: async () => {
+          const r = await execute(deps.registry, deps.adapter, sys, "deploy.renew_staging_slot", {
+            runId: args.runId,
+            ttlMs: args.ttlMs,
+            slot: args.slot,
+          });
+          const state = r.ok ? (r.value as { state: string }).state : null;
+          if (state !== "renewed") {
+            throw new Error(
+              `the lease of staging slot ${args.slot} was not this levelling's any more (${r.ok ? state : describeError(r.error)})`,
+            );
+          }
+        },
+      });
+      console.info(
+        `[deploy] ${args.runId}: staging slot ${args.slot} is level with this Stage in ${Date.now() - started} ms`,
+        summary ?? {},
+      );
+    } catch (e) {
+      console.error(
+        `[deploy] ${args.runId}: staging slot ${args.slot} was not levelled; the next Stage copies what it needs`,
+        { error: e instanceof Error ? e.message : String(e), ms: Date.now() - started },
+      );
+    } finally {
+      const released = await execute(
+        deps.registry,
+        deps.adapter,
+        sys,
+        "deploy.release_staging_slot",
+        {
+          runId: args.runId,
+          slot: args.slot,
+        },
+      );
+      if (!released.ok) {
+        console.error(
+          `[deploy] ${args.runId}: staging slot ${args.slot}'s lease was not given up (it lapses)`,
+          {
+            error: describeError(released.error),
+          },
+        );
+      }
+    }
+  };
 }
 
 /**
@@ -1425,6 +1539,8 @@ async function runTrigger(
     if (publisher.promoteReadsStagingSlot && plan.target.env === "staging") {
       const fills = nextStagingSlot(servedStagingLocation);
       timer.lap("prepare");
+      /** Epic #1872 — why it waits, as its status said it (null: a Publish live, as before). */
+      let waitedFor: string | null = null;
       const pin = await acquireLeaseStep(steps, sys, {
         op: "deploy.acquire_staging_slot",
         runId,
@@ -1434,7 +1550,20 @@ async function runTrigger(
         waitMs: STAGING_PUBLICATION_WAIT_MS,
         what: `staging slot ${fills}`,
         busyMessage: (heldBy) =>
-          `${heldBy ? `a Publish live (run ${heldBy})` : "a Publish live"} kept copying the staged build out of staging slot ${fills}, which this Stage would refill, for ${Math.round(STAGING_PUBLICATION_WAIT_MS / 60_000)} minutes, so this build was not started. Stage again once it finished (Settings → Deployments shows it).`,
+          waitedFor !== null && heldBy !== null && waitedFor.includes(heldBy)
+            ? `${waitedFor.replace(/; this Stage starts.*$/, "")} for ${Math.round(STAGING_PUBLICATION_WAIT_MS / 60_000)} minutes, so this build was not started. Stage again (Settings → Deployments shows that Stage).`
+            : `${heldBy ? `a Publish live (run ${heldBy})` : "a Publish live"} kept copying the staged build out of staging slot ${fills}, which this Stage would refill, for ${Math.round(STAGING_PUBLICATION_WAIT_MS / 60_000)} minutes, so this build was not started. Stage again once it finished (Settings → Deployments shows it).`,
+        // Epic #1872 — the slot this Stage fills may be held by the Stage
+        // before, still levelling it (levelIdleSlot): the status says so.
+        onWait: async (heldBy) => {
+          const noted = await execute(registry, adapter, sys, "deploy.note_stage_wait", {
+            runId,
+            heldByRunId: heldBy,
+            slot: fills,
+          });
+          if (noted.ok)
+            waitedFor = (noted.value as { waitingFor: string | null }).waitingFor ?? waitedFor;
+        },
       });
       timer.lap("slot-wait");
       if (!pin.ok) return await fail(pin.message);
@@ -1765,10 +1894,18 @@ async function runTrigger(
     }
 
     timer.lap("finish");
+    // Epic #1872 — the slot this Stage did not fill is levelled with its
+    // build once it is recorded (levelIdleSlot), on a publisher whose
+    // Stages fill slots.
+    const levelSlot =
+      slotPinned && publisher.levelStagingSlot && plan.target.env === "staging"
+        ? { slot: otherStagingSlot(nextStagingSlot(servedStagingLocation)), ttlMs }
+        : null;
     const finished = await execute(registry, adapter, ctx, "deploy.finish_trigger", {
       runId,
       targetId: plan.target.id,
       env: plan.target.env,
+      levelSlot,
       pageCount: built.pageCount,
       fileCount: built.fileCount,
       publishSummary,
@@ -1817,6 +1954,33 @@ async function runTrigger(
     if (retiring !== null) {
       await retiring;
       timer.lap("retire-staged");
+    }
+    // Epic #1872 — the other staging slot is brought level with this build,
+    // so the next Stage carries nothing over (levelIdleSlot). In a build
+    // carrier's request it runs after the order's outcome is recorded (the
+    // person waiting is answered first); elsewhere this request waits.
+    if (
+      levelSlot !== null &&
+      (finished.value as { levelling: boolean }).levelling &&
+      typeof publishSummary.stagingLocation === "string"
+    ) {
+      // The run is recorded: its heartbeat has nothing left to keep, and a
+      // beat now would read the finished run as lost. The tail renews the
+      // one lease it holds itself.
+      await heartbeat.stop();
+      const inline = startSlotTail(
+        runId,
+        levelIdleSlot({ adapter, registry }, sys, publisher, {
+          runId,
+          slot: levelSlot.slot,
+          ttlMs,
+          servedLocation: publishSummary.stagingLocation,
+        }),
+      );
+      if (inline !== null) {
+        await inline;
+        timer.lap("level-slot");
+      }
     }
     const heldBack = (finished.value as { redirectsHeldBack: string | null }).redirectsHeldBack;
     if (heldBack !== null) {

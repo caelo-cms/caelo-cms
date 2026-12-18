@@ -107,3 +107,31 @@ export async function releaseStagingSlotPin(
   }
   return held;
 }
+
+/**
+ * Epic #1872 — renew the lease of `slot` alone while `runId` still holds it
+ * unexpired: the renewal of a Stage's levelling of the other slot, which
+ * must never take back a lease that lapsed (another run may have filled
+ * the slot meanwhile; `claimLease` would accept the lapsed row).
+ */
+export function renewOneStagingSlotPin(
+  tx: TransactionRunner,
+  args: { readonly runId: string; readonly ttlMs: number; readonly slot: StagingSlot },
+): Promise<"renewed" | "lost" | "not-held"> {
+  return renewLease(tx, stagingSlotLease(args.slot), args);
+}
+
+/**
+ * Epic #1872 — give up the lease of `slot` alone, held by `runId`: the end
+ * of a Stage's levelling of the other slot (deploy-trigger.ts), which
+ * holds that slot's lease after its run was recorded.
+ *
+ * @returns whether `runId` held it; null when the row does not exist.
+ */
+export function releaseOneStagingSlotPin(
+  tx: TransactionRunner,
+  runId: string,
+  slot: StagingSlot,
+): Promise<boolean | null> {
+  return releaseLease(tx, stagingSlotLease(slot), runId);
+}

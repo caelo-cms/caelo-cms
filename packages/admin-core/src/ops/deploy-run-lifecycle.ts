@@ -9,6 +9,8 @@
  *   deploy.renew_run_lease             heartbeat of a run: its own lease and
  *                                      every publish lease it holds
  *   deploy.acquire_staging_publication take the staging-publication lease
+ *   deploy.renew_staging_slot          review of #2054 — keep the lease of one
+ *                                      staging slot only while held unexpired
  *   deploy.acquire_staging_slot        #1877 — take the lease of one staging
  *                                      slot (staging-slot-pin.ts)
  *   deploy.acquire_live_release        take the live-release lease
@@ -45,7 +47,9 @@ import {
 } from "../deploy/staging-publication-lock.js";
 import {
   acquireStagingSlotPin,
+  releaseOneStagingSlotPin,
   releaseStagingSlotPin,
+  renewOneStagingSlotPin,
   renewStagingSlotPin,
 } from "../deploy/staging-slot-pin.js";
 import { jsonbParam } from "../sql-helpers.js";
@@ -354,6 +358,83 @@ export const acquireStagingSlotOp = defineOperation({
         ? { acquired: true, heldByRunId: null }
         : { acquired: false, heldByRunId: r.heldBy?.runId ?? null },
     );
+  },
+});
+
+export const renewStagingSlotOp = defineOperation({
+  name: "deploy.renew_staging_slot",
+  readScope: "request",
+  // Why human-only: internal step of deploy.trigger (system actor). Review
+  // of #2054 — a Stage's levelling of the other staging slot keeps that
+  // slot's lease only while it holds it unexpired: "lost" or "not-held"
+  // stops the levelling (deploy-trigger.ts levelIdleSlot).
+  actorScope: ["human", "system"],
+  database: "cms_admin",
+  input: z.object({ runId: z.string().uuid(), ttlMs: leaseTtl, slot: z.enum(["a", "b"]) }).strict(),
+  output: z.object({ state: z.enum(["renewed", "lost", "not-held"]) }),
+  handler: async (_ctx, input, tx) => ok({ state: await renewOneStagingSlotPin(tx, input) }),
+});
+
+export const releaseStagingSlotOp = defineOperation({
+  name: "deploy.release_staging_slot",
+  readScope: "request",
+  // Why human-only: internal step of deploy.trigger (system actor). Epic
+  // #1872 — a Stage that levelled the other staging slot after it was
+  // recorded gives that slot's lease up (deploy-trigger.ts levelIdleSlot).
+  actorScope: ["human", "system"],
+  database: "cms_admin",
+  input: z.object({ runId: z.string().uuid(), slot: z.enum(["a", "b"]) }).strict(),
+  output: z.object({ held: z.boolean().nullable() }),
+  handler: async (_ctx, input, tx) =>
+    ok({ held: await releaseOneStagingSlotPin(tx, input.runId, input.slot) }),
+});
+
+/** The longest wait note a Stage's status shows. */
+const WAIT_NOTE_CHARS = 400;
+
+export const noteStageWaitOp = defineOperation({
+  name: "deploy.note_stage_wait",
+  readScope: "request",
+  // Why human-only: internal step of deploy.trigger (system actor). Epic
+  // #1872 — a Stage waiting for its staging slot says why in its status
+  // (deploy.stage_status `waitingFor`), not in silence.
+  actorScope: ["human", "system"],
+  database: "cms_admin",
+  input: z
+    .object({
+      runId: z.string().uuid(),
+      /** The run holding the slot; null: it waits no more (the note is cleared). */
+      heldByRunId: z.string().uuid().nullable(),
+      slot: z.enum(["a", "b"]),
+    })
+    .strict(),
+  output: z.object({ waitingFor: z.string().nullable() }),
+  handler: async (_ctx, input, tx) => {
+    if (input.heldByRunId === null) {
+      await tx.execute(sql`
+        UPDATE deploy_runs SET progress = NULL
+         WHERE id = ${input.runId}::uuid AND progress->>'waiting' IS NOT NULL
+      `);
+      return ok({ waitingFor: null });
+    }
+    const holder = (
+      (await tx.execute(sql`
+        SELECT r.status, t.env FROM deploy_runs r JOIN deploy_targets t ON t.id = r.target_id
+         WHERE r.id = ${input.heldByRunId}::uuid
+      `)) as unknown as { status: string; env: string }[]
+    )[0];
+    const note = (
+      holder?.env === "staging" && holder.status === "succeeded"
+        ? `the previous Stage (build ${input.heldByRunId}) is still bringing the other staging slot (${input.slot}) up to date; this Stage starts as soon as it is done`
+        : holder?.env === "production"
+          ? `a Publish live (run ${input.heldByRunId}) is copying the staged build out of staging slot ${input.slot}, which this Stage refills; it starts when that is done`
+          : `run ${input.heldByRunId} holds staging slot ${input.slot}, which this Stage refills; it starts when the slot is free`
+    ).slice(0, WAIT_NOTE_CHARS);
+    await tx.execute(sql`
+      UPDATE deploy_runs SET progress = jsonb_build_object('waiting', ${note}::text)
+       WHERE id = ${input.runId}::uuid AND status = 'running'
+    `);
+    return ok({ waitingFor: note });
   },
 });
 

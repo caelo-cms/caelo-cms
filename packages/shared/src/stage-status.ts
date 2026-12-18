@@ -63,6 +63,12 @@ export const stageStatusRunSchema = z.object({
   /** Why there is no estimate for a queued or running run; null otherwise. */
   etaUnavailable: z.string().nullable(),
   /**
+   * Epic #1872 — what a run that has not started building waits for (the
+   * Stage before it still levelling the staging slot it refills, a Publish
+   * live copying it). Absent when it waits for nothing.
+   */
+  waitingFor: z.string().optional(),
+  /**
    * #1648 — the search indexes (plugin collections) this Stage built, once
    * its build succeeded: Publish live waits for every one to be ready.
    * Absent for a run that has none (no plugin keeps a collection) or no row yet.
@@ -231,7 +237,9 @@ export function describeStageRun(run: StageStatusRun): string {
     case "queued":
       return `Queued — ${describeStageEta(run)}`;
     case "preparing":
-      return `Preparing the build (${formatStageDuration(run.elapsedMs)} so far) — ${describeStageEta(run)}`;
+      return run.waitingFor
+        ? `Waiting before the build (${formatStageDuration(run.elapsedMs)} so far): ${run.waitingFor}`
+        : `Preparing the build (${formatStageDuration(run.elapsedMs)} so far) — ${describeStageEta(run)}`;
     case "building":
       return `Building pages ${n(run.pagesDone ?? 0)} of ${n(run.pagesTotal ?? 0)} — ${describeStageEta(run)}`;
     case "publishing":

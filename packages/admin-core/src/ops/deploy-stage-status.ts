@@ -42,6 +42,8 @@ const progressSchema = z.object({
   firstDone: z.number().int().nonnegative().optional(),
 });
 const phaseTimingsSchema = z.array(phaseTimingSchema).nullable();
+/** Epic #1872 — a run that waits before its build says why (deploy.note_stage_wait). */
+const waitNoteSchema = z.object({ waiting: z.string() }).strict();
 
 interface StageRunDbRow {
   id: string;
@@ -255,8 +257,9 @@ function describeOrderError(error: unknown): string {
 }
 
 function toStageStatus(r: StageRunDbRow, history: readonly PhaseTiming[][]): StageStatusRun {
+  const wait = waitNoteSchema.safeParse(r.progress);
   const progress: StageProgress | null =
-    r.progress === null ? null : progressSchema.parse(r.progress);
+    r.progress === null || wait.success ? null : progressSchema.parse(r.progress);
   const startedAt = iso(r.started_at);
   const finishedAt = r.finished_at === null ? null : iso(r.finished_at);
   const nowMs = Date.parse(iso(r.now));
@@ -278,5 +281,6 @@ function toStageStatus(r: StageRunDbRow, history: readonly PhaseTiming[][]): Sta
       r.status === "failed" ? failedPhaseOf(phaseTimingsSchema.parse(r.phase_timings)) : null,
     eta: estimate.eta,
     etaUnavailable: estimate.etaUnavailable,
+    ...(wait.success && r.status === "running" ? { waitingFor: wait.data.waiting } : {}),
   };
 }
