@@ -58,7 +58,12 @@ One Stage:
    leaves the record and the staged site as they were.
 
 Steps 4 to 6 overlap: a shard waits for a chunk input that is not written yet,
-and the coordinator ingests results as they appear.
+and the coordinator ingests results as they appear. The intake overlaps its
+own steps too: it reads the objects of the next two results while it takes
+one in, and a chunk's statement group runs while the next chunk is taken in
+(the groups one at a time, in the order their chunks were taken in). On a
+bucket each object is a round trip, and the admin's one vCPU would otherwise
+wait for them between chunks.
 
 ## 3. Objects and URLs
 
@@ -819,6 +824,7 @@ guard). None is open while a shard renders or a file uploads.
 | `stage_pipeline.open` | locks the target's state row and names the run that writes the next generation |
 | `stage_pipeline.discard`, `stage_pipeline.collect` | what an unfinished run left, and what a commit superseded, a few chunks of the run's log at a time |
 | `stage_pipeline.plan` | every page's narrow row, the key groups, the changed keys, the readers of changed keys, the pages without a meta description |
+| `stage_pipeline.read_order` | where each page's placements lie on disk (`page_modules`, one pass), when a Stage reads 1,000 pages or more from Postgres: those pages are cut into chunks in that order (section 14, "The cloud's bounds") |
 | `stage_pipeline.read_chunk` | one chunk's pages, their placements with values and the instances they nest |
 | `stage_pipeline.ingest_chunk` | **the statement group**: the chunk's page rows, the read keys that changed, its findings, its page changes, its line of the run's log |
 | `stage_pipeline.reference_check` | the reference findings that stand, written to the run as its link check |

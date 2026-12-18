@@ -112,6 +112,63 @@ export async function readShardObject(
   return stat.bytes === 0 ? new Uint8Array(0) : from.store.getRange(key, 0, stat.bytes);
 }
 
+/**
+ * {@link readShardObject} for an object whose size the chunk's result
+ * names: the size is held to the limit of its kind before anything is
+ * asked, and then the object's metadata and its `bytes` bytes are asked
+ * at once. On a bucket each is a round trip (a stat about 25 ms, then the
+ * range), and the intake reads three or four such objects per chunk.
+ *
+ * The rules are the same: nothing beyond `bytes` (at most the limit) is
+ * read, an object of another size or created before the run's shards
+ * started is refused, and the bytes are returned only once the metadata
+ * allows them. A shorter object fails the range read, which reads exactly
+ * `bytes`. Null when the object is not there.
+ */
+export async function readSizedShardObject(
+  from: ShardOutputSource,
+  key: string,
+  kind: ShardObjectKind,
+  what: string,
+  bytes: number,
+): Promise<Uint8Array | null> {
+  const limit = SHARD_OBJECT_LIMITS[kind];
+  if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > limit) {
+    throw new PipelineRunError(
+      `${what} is named with ${bytes} bytes, more than the ${limit} a shard's ${kind} may hold: the run's output is refused unread. ${NEXT_STEP}`,
+    );
+  }
+  // The range read fails for an object that is not there or is shorter;
+  // the metadata says which, so that failure waits for the stat.
+  const range: Promise<{ ok: true; bytes: Uint8Array } | { ok: false; error: unknown }> =
+    bytes === 0
+      ? Promise.resolve({ ok: true, bytes: new Uint8Array(0) })
+      : from.store.getRange(key, 0, bytes).then(
+          (b) => ({ ok: true as const, bytes: b }),
+          (error: unknown) => ({ ok: false as const, error }),
+        );
+  const stat = await from.store.stat(key);
+  if (stat === null) {
+    await range;
+    return null;
+  }
+  if (stat.bytes !== bytes) {
+    await range;
+    throw new PipelineRunError(
+      `${what} is ${stat.bytes} bytes, and the chunk's result names ${bytes}: the run's output is refused unread. ${NEXT_STEP}`,
+    );
+  }
+  if (stat.createdAt.getTime() < from.startedAt.getTime() - CREATED_SLACK_MS) {
+    await range;
+    throw new PipelineRunError(
+      `${what} was created at ${stat.createdAt.toISOString()}, before this run's shards started (${from.startedAt.toISOString()}): no shard of this run wrote it, and it is refused. ${NEXT_STEP}`,
+    );
+  }
+  const read = await range;
+  if (!read.ok) throw read.error;
+  return read.bytes;
+}
+
 /** What the operator does when a shard's output is refused. */
 const NEXT_STEP =
   "Nothing of this Stage was kept; Stage again. If it happens again, report it with bug_report: a shard's output that breaks the rules is a fault, or someone else writing into the Stage's store.";
