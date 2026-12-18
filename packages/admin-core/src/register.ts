@@ -283,7 +283,10 @@ import {
   acquireStagingPublicationOp,
   acquireStagingSlotOp,
   failDeployRunOp,
+  noteStageWaitOp,
+  releaseStagingSlotOp,
   renewDeployRunLeaseOp,
+  renewStagingSlotOp,
 } from "./ops/deploy-run-lifecycle.js";
 import { getDeployRunOriginOp } from "./ops/deploy-run-origin.js";
 import { stageStatusOp } from "./ops/deploy-stage-status.js";
@@ -1322,6 +1325,10 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // #1877 — the lease of one staging slot (a Stage fills it, a gcp Publish
   // live copies it).
   registry.register(acquireStagingSlotOp);
+  // Epic #1872 — a Stage levels the other staging slot after it is recorded.
+  registry.register(releaseStagingSlotOp);
+  registry.register(renewStagingSlotOp);
+  registry.register(noteStageWaitOp);
   registry.register(rollbackDeployOp);
   registry.register(startRollbackOp);
   registry.register(finishRollbackOp);

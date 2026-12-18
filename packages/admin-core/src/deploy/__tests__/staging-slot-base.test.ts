@@ -17,7 +17,13 @@ import {
   fakeStagingBucket,
   slotObjectsOf,
 } from "../../__tests__/fixtures/fake-staging-bucket.js";
-import { GcsSlotSync } from "../staging-slots.js";
+import {
+  START_WRITES_PER_SECOND,
+  setBucketWriteRateForTests,
+  setWriteBackoffForTests,
+  setWriteClockForTests,
+} from "../provider-writes.js";
+import { GcsSlotSync, levelIdleSlot } from "../staging-slots.js";
 
 const RUN_A = "0b7c0d6e-1111-4111-8111-111111111111";
 const RUN_B = "0b7c0d6e-2222-4222-8222-222222222222";
@@ -395,4 +401,179 @@ describe("epic #1872 — what a slot sync refuses of a build that starts from th
     await expect(finish(sync, RUN_B)).rejects.toThrow(/could not be written/);
     expect(b.objects.has(stagedManifestKey("_slots/b"))).toBe(false);
   });
+});
+
+describe("epic #1872 — a Stage levels the other slot with its build once recorded", () => {
+  it("copies what differs, drops what the build lacks, and writes the served manifest: a twin", async () => {
+    const b = fakeStagingBucket();
+    // Slot a holds Stage 1, slot b Stage 2, which changed p3, added a page and dropped p19.
+    await stageAll(b, null, RUN_A, pages(20), { "media/a.png": "a" });
+    const { "p19.html": _dropped, ...kept } = pages(20);
+    await stageAll(
+      b,
+      "_slots/a",
+      RUN_B,
+      { ...kept, "p3.html": "three, edited", "new.html": "new" },
+      { "media/a.png": "a" },
+    );
+    b.copies.length = 0;
+    const summary = await levelIdleSlot(b.bucket, "_slots/b", slotObjectsOf(b));
+    expect(summary).toMatchObject({ location: "_slots/a", written: 2, deleted: 1 });
+    expect(b.copies.sort()).toEqual(["_slots/a/new.html", "_slots/a/p3.html"]);
+    // Slot a is now what staging serves (slot b): the same manifest, the same run.
+    expect(manifest(b, "a")).toEqual(manifest(b, "b"));
+    expect(b.objects.get("_slots/a/p3.html")?.toString()).toBe("three, edited");
+    expect(b.objects.has("_slots/a/p19.html")).toBe(false);
+    // The next Stage fills slot a and carries nothing over: no copy at all.
+    b.copies.length = 0;
+    const next = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjectsOf(b));
+    expect(next.startFrom(RUN_B)).toBe(true);
+    await put(next, "p5.html", "five, edited");
+    await asset(next, "media/a.png", "a");
+    expect(await finish(next, RUN_C)).toMatchObject({ written: 1 });
+    expect(b.copies).toEqual([]);
+  });
+
+  it("renews the slot's lease through its deletes and right before its manifest, and stops without a manifest once the lease is gone (review of #2054)", async () => {
+    // Slot a holds 130 pages, slot b (served) 10 of them: levelling a
+    // deletes 120 files (more than run at once), then writes the manifest.
+    const setUp = async () => {
+      const b = fakeStagingBucket();
+      await stageAll(b, null, RUN_A, pages(130));
+      await stageAll(b, "_slots/a", RUN_B, pages(10));
+      return b;
+    };
+    const slotADeletes = (b: FakeStagingBucket) =>
+      b.deletes.filter((d) => d.startsWith("_slots/a/")).length;
+
+    // Renewed at every step (renewEveryMs 0): during the deletes, and after the last of them.
+    const b = await setUp();
+    const deletesAtRenewal: number[] = [];
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjectsOf(b));
+    await sync.level({
+      renew: async () => {
+        deletesAtRenewal.push(slotADeletes(b));
+      },
+      renewEveryMs: 0,
+    });
+    expect(slotADeletes(b)).toBe(120);
+    // Confirmed before the first change (only the manifest the open deleted).
+    expect(deletesAtRenewal[0]).toBe(0);
+    expect(deletesAtRenewal.some((n) => n > 0 && n < 120)).toBe(true);
+    // The last renewal confirmed the lease after every delete, before the manifest.
+    expect(deletesAtRenewal.at(-1)).toBe(120);
+    expect(manifest(b, "a")).toEqual(manifest(b, "b"));
+
+    // The lease is gone mid-deletes: nothing more is deleted, no manifest is written.
+    const lost = await setUp();
+    let renewals = 0;
+    const cut = await GcsSlotSync.open(lost.bucket, "_slots/b", slotObjectsOf(lost));
+    await expect(
+      cut.level({
+        renew: async () => {
+          renewals += 1;
+          if (slotADeletes(lost) > 0) throw new Error("another run holds staging slot a");
+        },
+        renewEveryMs: 0,
+      }),
+    ).rejects.toThrow("another run holds staging slot a");
+    // Deletes already past their renewal may finish; none starts after it failed.
+    const atFailure = slotADeletes(lost);
+    expect(atFailure).toBeLessThan(120);
+    expect(lost.objects.has(stagedManifestKey("_slots/a"))).toBe(false);
+    await cut.abort();
+    expect(slotADeletes(lost)).toBe(atFailure);
+    expect(renewals).toBeGreaterThan(0);
+  });
+
+  it("opens no slot whose lease is gone: its manifest stays, nothing is copied (review of #2054)", async () => {
+    const b = fakeStagingBucket();
+    await stageAll(b, null, RUN_A, pages(10));
+    await stageAll(b, "_slots/a", RUN_B, { ...pages(10), "p1.html": "one, edited" });
+    const before = b.objects.get(stagedManifestKey("_slots/a"));
+    b.copies.length = 0;
+    await expect(
+      levelIdleSlot(b.bucket, "_slots/b", slotObjectsOf(b), {
+        renew: async () => {
+          throw new Error("another run holds staging slot a");
+        },
+      }),
+    ).rejects.toThrow("another run holds staging slot a");
+    // The slot is another run's now: its manifest and its files are untouched.
+    expect(b.objects.get(stagedManifestKey("_slots/a"))).toEqual(before);
+    expect(b.copies).toEqual([]);
+  });
+
+  it("leaves a slot it could not finish without a manifest, and the next Stage copies what it needs", async () => {
+    const b = fakeStagingBucket();
+    await stageAll(b, null, RUN_A, pages(10));
+    await stageAll(b, "_slots/a", RUN_B, {
+      ...pages(10),
+      "p1.html": "one, edited",
+      "p2.html": "two, edited",
+    });
+    // The levelling is cut off: its second copy fails for good.
+    let copied = 0;
+    const objects = slotObjectsOf(b);
+    const failing = {
+      ...objects,
+      copy: async (from: string, to: string) => {
+        copied += 1;
+        if (copied === 2) throw Object.assign(new Error("the carrier went away"), { code: 400 });
+        await objects.copy(from, to);
+      },
+    };
+    await expect(levelIdleSlot(b.bucket, "_slots/b", failing)).rejects.toThrow();
+    // Not level: no manifest, so no Stage trusts what it holds.
+    expect(b.objects.has(stagedManifestKey("_slots/a"))).toBe(false);
+    // The next Stage fills slot a and copies what it needs, correctly.
+    b.copies.length = 0;
+    const next = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjectsOf(b));
+    expect(next.startFrom(RUN_B)).toBe(true);
+    await put(next, "p5.html", "five, edited");
+    await finish(next, RUN_C);
+    // Without a manifest it cannot tell what the slot holds: it copies every carried file.
+    expect(b.copies).toHaveLength(9);
+    const built = manifest(b, "a");
+    expect(built.runId).toBe(RUN_C);
+    expect(b.objects.get("_slots/a/p1.html")?.toString()).toBe("one, edited");
+    expect(b.objects.get("_slots/a/p5.html")?.toString()).toBe("five, edited");
+  });
+
+  it("takes about 50 s for 50,000 changed files at Cloud Storage's first write rate (the tail, off the next Stage's path)", async () => {
+    // The pace of every slot write (provider-writes.ts): 1,000 writes a
+    // second per bucket at first. A clock of the test's own advances by the
+    // waits the pace asks for, so this measures the pace, not this machine.
+    let now = 0;
+    setWriteClockForTests({
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    });
+    setBucketWriteRateForTests(null);
+    setWriteBackoffForTests(1);
+    try {
+      const b = fakeStagingBucket({ keepBodies: false });
+      const n = 50_000;
+      const full = (tag: string) =>
+        Object.fromEntries(Array.from({ length: n }, (_, i) => [`p${i}/index.html`, `${tag}${i}`]));
+      await stageAll(b, null, RUN_A, full("a"));
+      // A Stage that changed every page (a header change), into slot b.
+      await stageAll(b, "_slots/a", RUN_B, full("b"));
+      const started = now;
+      const summary = await levelIdleSlot(b.bucket, "_slots/b", slotObjectsOf(b));
+      const seconds = (now - started) / 1000;
+      expect(summary.written).toBe(n);
+      expect(START_WRITES_PER_SECOND).toBe(1_000);
+      // 50,000 copies at 1,000 a second, and the manifest.
+      expect(seconds).toBeGreaterThanOrEqual(49.9);
+      expect(seconds).toBeLessThan(51);
+      console.info(`[measure] levelling 50,000 changed files: ${seconds.toFixed(1)} s at the pace`);
+    } finally {
+      setWriteClockForTests(null);
+      setBucketWriteRateForTests(null);
+      setWriteBackoffForTests(null);
+    }
+  }, 120_000);
 });

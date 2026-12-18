@@ -12,8 +12,11 @@
  * deletes what the build no longer has, and writes the new manifest last.
  * The Stage then points the projection at that slot in the transaction that
  * records the run (deploy.finish_trigger), so visitors of staging never see
- * a half-synced build. The slot is one Stage behind the served one, so its
- * diff is the diff of two Stages: usually a handful of files.
+ * a half-synced build. Epic #1872 — then it levels the other slot with its
+ * build ({@link GcsSlotSync.level}), so the next Stage's slot differs from
+ * the served one only by that Stage's own changes. (It used to stay one
+ * Stage behind, and a Stage after one that rebuilt every page copied every
+ * file on its path.)
  *
  * A sync deletes the slot's manifest before it writes anything: should it
  * stop halfway, the next sync finds no manifest and does not trust one that
@@ -151,6 +154,33 @@ export function jsonApiSlotObjects(bucket: string, objects: SlotClient): SlotObj
   };
 }
 
+/**
+ * Epic #1872 — bring the slot `servedLocation` does not name level with the
+ * build staging serves ({@link GcsSlotSync.level}), in `bucket`, through
+ * `objects` ({@link stagingSlotObjects}).
+ */
+export async function levelIdleSlot(
+  bucket: Bucket,
+  servedLocation: string,
+  objects: SlotObjects,
+  opts: { readonly renew?: () => Promise<void> } = {},
+): Promise<SlotSyncSummary> {
+  // Review of #2054 — the lease is confirmed before the open deletes the
+  // slot's manifest, as before every later change.
+  const sync = await GcsSlotSync.open(
+    bucket,
+    servedLocation,
+    objects,
+    opts.renew ? { beforeChange: opts.renew } : {},
+  );
+  try {
+    return await sync.level(opts.renew ? { renew: opts.renew } : {});
+  } catch (e) {
+    await sync.abort();
+    throw e;
+  }
+}
+
 /** A file a build took over unchanged from the served build it started from: its path and entry. */
 export type CarriedFile = readonly [path: string, entry: StagedFileEntry];
 
@@ -250,17 +280,21 @@ export class GcsSlotSync {
    * Start syncing the slot `servedLocation` does not name: read its
    * manifest as the base of the diff, then delete it (see the module
    * comment). `objects` carries the per-file writes and copies
-   * ({@link stagingSlotObjects}).
+   * ({@link stagingSlotObjects}). `beforeChange` runs right before the
+   * first change to the slot (its manifest's deletion) and may refuse it
+   * by throwing: a levelling confirms it still holds the slot's lease.
    */
   static async open(
     bucket: Bucket,
     servedLocation: string | null,
     objects: SlotObjects,
+    opts: { readonly beforeChange?: () => Promise<void> } = {},
   ): Promise<GcsSlotSync> {
     const location = stagingSlotLocation(nextStagingSlot(servedLocation));
     const manifestFile = bucket.file(stagedManifestKey(location));
     const previous = await readManifest(manifestFile);
     if (previous !== undefined) {
+      await opts.beforeChange?.();
       await bucketWrite(bucket.name, () => manifestFile.delete({ ignoreNotFound: true }));
     }
     // #1883 — no manifest: a sync stopped halfway; its checkpoints say what
@@ -566,9 +600,10 @@ export class GcsSlotSync {
    * that this build neither wrote nor removed into the slot's list, once,
    * after the build's last file and last asset. A file the slot being filled
    * already holds costs nothing; one it lacks or holds with other bytes is
-   * copied from the served slot, server-side. The slot is one Stage behind
-   * the served one, so those are the files the Stage before this one
-   * changed. The served build's media and fonts are not carried: the build
+   * copied from the served slot, server-side. The Stage before this one
+   * levelled this slot with its build ({@link level}), so usually there are
+   * none; a levelling cut off left no manifest here, and then every carried
+   * file is copied. The served build's media and fonts are not carried: the build
    * took the ones it references ({@link takeAsset}).
    *
    * One pass over the served manifest in memory, no request per file: both
@@ -763,6 +798,78 @@ export class GcsSlotSync {
     // A build that starts from the served one: what nobody wrote or removed
     // is the base's (a caller that needs the list first has carried it over).
     await this.carryBaseOver();
+    return this.#complete({
+      version: 1,
+      runId: args.runId,
+      pageUrlStyle: args.pageUrlStyle,
+      files: Object.fromEntries([...this.#files].sort(([a], [b]) => (a < b ? -1 : 1))),
+      ...(args.siteHeaders ? stagedHeaderFields(args.siteHeaders) : {}),
+      // Epic #1872 — always written, also when empty: it is what lets the
+      // next Stage start from this build.
+      assets: [...this.#assets].sort(),
+    });
+  }
+
+  /**
+   * Epic #1872 — make this slot (the one staging does not serve) a twin of
+   * the build staging serves, right after a Stage was recorded
+   * (deploy-trigger.ts `levelIdleSlot`): copy server-side exactly the files
+   * whose hash differs from what this slot holds, delete what that build
+   * does not have, and write its manifest here, the same run's. The next
+   * Stage fills this slot and then finds it identical but for its own
+   * changes: no carry-over copies on its path, also right after a Stage
+   * that rebuilt every page (the 0.12.38-rc.1 cloud test measured 54.6 s
+   * for those copies on a one-page Stage).
+   *
+   * The slot's manifest was deleted when this sync opened, as for any sync:
+   * a levelling cut off midway leaves the slot without one, and the next
+   * Stage reads it as not levelled and copies what it needs, as before.
+   *
+   * @param opts.renew keeps the slot's lease while the copies run (called
+   *   between files at most every `renewEveryMs`).
+   */
+  async level(
+    opts: {
+      readonly renew?: () => Promise<void>;
+      readonly renewEveryMs?: number;
+      readonly now?: () => number;
+    } = {},
+  ): Promise<SlotSyncSummary> {
+    if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
+    const served = this.#served;
+    if (served === null) {
+      throw new Error(
+        "staging slot: there is no served build (with a manifest) to bring the other slot level with",
+      );
+    }
+    if (this.#files.size > 0 || this.#startedFrom !== null) {
+      throw new Error("staging slot: a slot is levelled with the served build, not built into");
+    }
+    // Review of #2054 — the slot's lease is renewed through the whole
+    // levelling: the copies, the deletes and the manifest, which is written
+    // only after a renewal confirmed the slot is still this levelling's.
+    const lease = slotLease(opts.renew, opts.renewEveryMs ?? 30_000, opts.now ?? Date.now);
+    // Still this levelling's slot after the reads that opened it: checked
+    // before the first copy, and the renewals count from here.
+    await lease.confirm();
+    for (const [path, entry] of Object.entries(served.manifest.files)) {
+      await this.#takeWith(path, entry, (key) =>
+        this.#objects.copy(stagedFileKey(served.location, path), key),
+      );
+      await lease.beat();
+      if (this.#failure) break;
+    }
+    for (const asset of served.manifest.assets ?? []) this.#assets.add(asset);
+    return this.#complete(served.manifest, lease);
+  }
+
+  /**
+   * Wait for every write, delete what `manifest` does not list, write
+   * `manifest`: the slot is complete. `lease` (a levelling's): renewed
+   * between the steps and before every delete, and confirmed right before
+   * the manifest; a lease that is gone stops it there, without a manifest.
+   */
+  async #complete(manifest: StagedManifest, lease: SlotLease = NO_LEASE): Promise<SlotSyncSummary> {
     this.#state = "finished";
     this.#wakeAllWaiters();
     await Promise.all(this.#inflight.keys());
@@ -772,24 +879,17 @@ export class GcsSlotSync {
         `the staging slot ${this.#location} could not be written (${this.#failure.message}); staging keeps serving the previous build. Stage again.`,
       );
     }
+    await lease.beat();
     const stale = await this.#stale();
     await runBatched(stale, PARALLEL_DELETES, async (o) => {
+      await lease.beat();
       await bucketWrite(this.#bucket.name, () => o.delete({ ignoreNotFound: true }));
     });
     // #1883 — the slot is complete: its checkpoints (a stopped sync's, or
     // this one's) go before the manifest says so, so a slot with a manifest
     // never has checkpoints a later sync would trust.
-    if (this.#hasCheckpoints) await deleteCheckpoints(this.#bucket, this.#location);
-    const manifest: StagedManifest = {
-      version: 1,
-      runId: args.runId,
-      pageUrlStyle: args.pageUrlStyle,
-      files: Object.fromEntries([...this.#files].sort(([a], [b]) => (a < b ? -1 : 1))),
-      ...(args.siteHeaders ? stagedHeaderFields(args.siteHeaders) : {}),
-      // Epic #1872 — always written, also when empty: it is what lets the
-      // next Stage start from this build.
-      assets: [...this.#assets].sort(),
-    };
+    if (this.#hasCheckpoints) await deleteCheckpoints(this.#bucket, this.#location, lease);
+    await lease.confirm();
     await bucketWrite(this.#bucket.name, () =>
       this.#bucket.file(stagedManifestKey(this.#location)).save(JSON.stringify(manifest), {
         contentType: "application/json",
@@ -915,11 +1015,63 @@ async function readCheckpoints(bucket: Bucket, location: string): Promise<Folded
 }
 
 /** Delete a slot's checkpoint objects. */
-async function deleteCheckpoints(bucket: Bucket, location: string): Promise<void> {
+async function deleteCheckpoints(
+  bucket: Bucket,
+  location: string,
+  lease: SlotLease = NO_LEASE,
+): Promise<void> {
   const [objects] = await bucket.getFiles({ prefix: checkpointPrefix(location) });
   await runBatched(objects, PARALLEL_DELETES, async (o) => {
+    await lease.beat();
     await bucketWrite(bucket.name, () => o.delete({ ignoreNotFound: true }));
   });
+}
+
+/**
+ * A levelling's hold on its slot's lease ({@link GcsSlotSync.level}):
+ * `beat` renews it once `every` ms passed since the last renewal (callers
+ * at once share one renewal), `confirm` renews it now. A renewal that
+ * failed fails every later call: once the lease is gone, nothing more is
+ * deleted or written.
+ */
+interface SlotLease {
+  beat(): Promise<void>;
+  confirm(): Promise<void>;
+}
+
+/** A sync that holds no lease of its own (a Stage's: its run holds the slot). */
+const NO_LEASE: SlotLease = { beat: async () => undefined, confirm: async () => undefined };
+
+function slotLease(
+  renew: (() => Promise<void>) | undefined,
+  every: number,
+  now: () => number,
+): SlotLease {
+  if (!renew) return NO_LEASE;
+  let renewed = now();
+  let running: Promise<void> | null = null;
+  let lost: unknown = null;
+  const renewNow = (): Promise<void> => {
+    if (lost !== null) return Promise.reject(lost);
+    running ??= renew()
+      .then(
+        () => {
+          renewed = now();
+        },
+        (e: unknown) => {
+          lost = e;
+          throw e;
+        },
+      )
+      .finally(() => {
+        running = null;
+      });
+    return running;
+  };
+  return {
+    beat: () => (lost !== null || now() - renewed >= every ? renewNow() : Promise.resolve()),
+    confirm: renewNow,
+  };
 }
 
 /** A slot's manifest, or undefined when it has none (or one this release cannot read). */

@@ -65,10 +65,19 @@ export async function acquireLeaseStep<T extends { acquired: boolean; heldByRunI
     readonly waitMs: number;
     readonly what: string;
     readonly busyMessage: (heldByRunId: string | null) => string;
+    /**
+     * Epic #1872 — called when the run starts waiting (and with null once
+     * it waits no more), so its status can say why it waits.
+     */
+    readonly onWait?: (heldByRunId: string | null) => Promise<void>;
   },
 ): Promise<LeaseAcquisition<T>> {
   const deadline = Date.now() + args.waitMs;
   let pause = 100;
+  let waiting = false;
+  const settle = async (): Promise<void> => {
+    if (waiting) await args.onWait?.(null);
+  };
   for (;;) {
     if (args.stop.aborted) return { ok: false, message: abortMessage(args.stop), busy: false };
     const r = await execute(steps.registry, steps.adapter, sys, args.op, {
@@ -84,9 +93,16 @@ export async function acquireLeaseStep<T extends { acquired: boolean; heldByRunI
       };
     }
     const v = r.value as T;
-    if (v.acquired) return { ok: true, value: v };
+    if (v.acquired) {
+      await settle();
+      return { ok: true, value: v };
+    }
     if (Date.now() >= deadline) {
       return { ok: false, message: args.busyMessage(v.heldByRunId), busy: true };
+    }
+    if (!waiting && args.onWait) {
+      waiting = true;
+      await args.onWait(v.heldByRunId);
     }
     await abortableSleep(pause, args.stop);
     pause = Math.min(pause * 2, 2_000);

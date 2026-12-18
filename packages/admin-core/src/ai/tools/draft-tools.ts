@@ -27,6 +27,7 @@ import { z } from "zod";
 import { carryStage, operatorStopOf } from "../../build-carrier/carry.js";
 import { describeDraftPages } from "../../deploy/draft-pages.js";
 import { describeStagedPluginProblems } from "../../deploy/plugin-problems.js";
+import { collectedByTurn } from "../../deploy/slot-tail.js";
 import { describeTruncatedLists } from "../../deploy/truncated-lists.js";
 import { describeUnpublishedLinks } from "../../deploy/unpublished-links.js";
 import type { AffectedChat } from "../../draft.js";
@@ -158,13 +159,17 @@ export const stageChangesTool: ToolDefinitionWithHandler<z.infer<typeof stageInp
     // operator's Stop reaches the build while this call waits for it.
     const staged =
       toolCtx.operatorBrowserAttached === true
-        ? await stageChatSessions(deps, opCtx, ids, {
-            // #685 — the chat's fix request says who staged.
-            stagedBy: "live_edit_ai",
-            deployRunId,
-            ...(toolCtx.abortSignal ? { abortSignal: toolCtx.abortSignal } : {}),
-            ...(input.rebuildAll ? { rebuildAll: { reason: input.rebuildAll } } : {}),
-          })
+        ? // Epic #1872 — the Stage's levelling of the other staging slot
+          // runs beside the rest of the turn, which waits for it at its end.
+          await collectedByTurn(deployRunId, toolCtx.holdUntilTurnEnds, () =>
+            stageChatSessions(deps, opCtx, ids, {
+              // #685 — the chat's fix request says who staged.
+              stagedBy: "live_edit_ai",
+              deployRunId,
+              ...(toolCtx.abortSignal ? { abortSignal: toolCtx.abortSignal } : {}),
+              ...(input.rebuildAll ? { rebuildAll: { reason: input.rebuildAll } } : {}),
+            }),
+          )
         : await carryStage(deps, opCtx, ids, {
             stagedBy: "other_agent",
             id: deployRunId,

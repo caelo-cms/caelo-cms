@@ -262,6 +262,11 @@ export interface ChatRunnerOptions {
    * server-side instead of contending for the operator's browser.
    */
   readonly operatorBrowserAttached?: boolean;
+  /**
+   * Epic #1872 — where the turn's tools hand on work for after the turn
+   * (turn-held-work.ts). Set by `runChatTurn` for the turn it runs.
+   */
+  readonly holdUntilTurnEnds?: (work: Promise<void>) => void;
 }
 
 /**
