@@ -19,13 +19,8 @@
  */
 
 import { collectNestedRefs } from "@caelo-cms/shared";
-import {
-  type ChunkContent,
-  type ChunkHead,
-  type ChunkInput,
-  type ContentPage,
-  PIPELINE_FORMAT,
-} from "./formats.js";
+import type { ChunkContent, ContentPage } from "./content-format.js";
+import { type ChunkHead, type ChunkInput, PIPELINE_FORMAT } from "./formats.js";
 
 /**
  * The code of the content read: the SHA-256 of the files that decide what
@@ -33,7 +28,7 @@ import {
  * until this is the computed value). A kept object written by another code
  * is not used: the page is read again.
  */
-export const CONTENT_READ_CODE = "fb8f8d6a90ce974e2a5d1c82a70c3ffdaca7d3e21cf2935d1a503f351624fbef";
+export const CONTENT_READ_CODE = "aaee47a3ca651f1353b656d53fc700122a561d339c1a3ade3ca1636ff579d24f";
 
 /**
  * The content instances a page holds by the site's own structure: the ones

@@ -41,8 +41,13 @@ export const SHARD_OBJECT_LIMITS = {
   result: 1 * MiB,
   /** A chunk's pack index: every page's entries, reads, findings and files. */
   packIndex: 64 * MiB,
-  /** A chunk's files back to back. */
+  /** A chunk's files back to back, each as its gzip member. */
   pack: 256 * MiB,
+  /**
+   * What a chunk's files inflate to, together (the sizes its pack index
+   * names; no member inflates past its own): checked before one is.
+   */
+  packPlain: 256 * MiB,
   /** What one consumer attached to a chunk. */
   attachment: 64 * MiB,
   /** A shard's summary: its timings and the verdict keys it found clean. */

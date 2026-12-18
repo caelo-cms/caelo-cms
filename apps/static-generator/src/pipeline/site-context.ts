@@ -45,7 +45,7 @@ import {
   layoutModulesOf,
 } from "../site-reads.js";
 import type { PageTypeSeo } from "./content.js";
-import type { ChunkInstance } from "./formats.js";
+import type { ChunkInstance } from "./content-format.js";
 import { noPluginServices } from "./no-plugins.js";
 import {
   listRenderBaseOf,

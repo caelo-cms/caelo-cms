@@ -58,7 +58,8 @@ import {
   readTemplatesAndLayouts,
 } from "../site-reads.js";
 import type { PageTypeSeo } from "./content.js";
-import type { ChunkInstance, ModuleDefinitionRow } from "./formats.js";
+import type { ChunkInstance } from "./content-format.js";
+import type { ModuleDefinitionRow } from "./formats.js";
 
 /** One live main-line page as every render may read it (drafts too): the valid-targets table's row. */
 export interface PageFaceRow extends ListSourcePage {

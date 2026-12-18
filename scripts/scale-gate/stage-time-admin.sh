@@ -13,9 +13,9 @@
 # through when it is exported (a CPU profile: Bun reads it in the admin
 # and in every generator it spawns); unset, `-e` passes nothing.
 # STAGE_TIME_ADMIN_BUILD names the admin's build directory under
-# apps/admin (default `build`; `build-base`: a baseline commit's admin,
-# stage-time.yml `baseline`). Run from the repository root with the job's
-# environment.
+# apps/admin (default `build`). Run from the root of the checkout whose
+# admin it starts (stage-time.yml `baseline`: the baseline's worktree, with
+# stage-time/ bound into it) with the job's environment.
 
 set -eu
 name=$1
