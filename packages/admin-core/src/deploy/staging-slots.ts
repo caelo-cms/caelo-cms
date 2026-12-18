@@ -12,8 +12,11 @@
  * deletes what the build no longer has, and writes the new manifest last.
  * The Stage then points the projection at that slot in the transaction that
  * records the run (deploy.finish_trigger), so visitors of staging never see
- * a half-synced build. The slot is one Stage behind the served one, so its
- * diff is the diff of two Stages: usually a handful of files.
+ * a half-synced build. Epic #1872 — then it levels the other slot with its
+ * build ({@link GcsSlotSync.level}), so the next Stage's slot differs from
+ * the served one only by that Stage's own changes. (It used to stay one
+ * Stage behind, and a Stage after one that rebuilt every page copied every
+ * file on its path.)
  *
  * A sync deletes the slot's manifest before it writes anything: should it
  * stop halfway, the next sync finds no manifest and does not trust one that
@@ -149,6 +152,26 @@ export function jsonApiSlotObjects(bucket: string, objects: SlotClient): SlotObj
       await objects.copy({ bucket, object: from }, { bucket, object: to });
     },
   };
+}
+
+/**
+ * Epic #1872 — bring the slot `servedLocation` does not name level with the
+ * build staging serves ({@link GcsSlotSync.level}), in `bucket`, through
+ * `objects` ({@link stagingSlotObjects}).
+ */
+export async function levelIdleSlot(
+  bucket: Bucket,
+  servedLocation: string,
+  objects: SlotObjects,
+  opts: { readonly renew?: () => Promise<void> } = {},
+): Promise<SlotSyncSummary> {
+  const sync = await GcsSlotSync.open(bucket, servedLocation, objects);
+  try {
+    return await sync.level(opts.renew ? { renew: opts.renew } : {});
+  } catch (e) {
+    await sync.abort();
+    throw e;
+  }
 }
 
 /** A file a build took over unchanged from the served build it started from: its path and entry. */
@@ -566,9 +589,10 @@ export class GcsSlotSync {
    * that this build neither wrote nor removed into the slot's list, once,
    * after the build's last file and last asset. A file the slot being filled
    * already holds costs nothing; one it lacks or holds with other bytes is
-   * copied from the served slot, server-side. The slot is one Stage behind
-   * the served one, so those are the files the Stage before this one
-   * changed. The served build's media and fonts are not carried: the build
+   * copied from the served slot, server-side. The Stage before this one
+   * levelled this slot with its build ({@link level}), so usually there are
+   * none; a levelling cut off left no manifest here, and then every carried
+   * file is copied. The served build's media and fonts are not carried: the build
    * took the ones it references ({@link takeAsset}).
    *
    * One pass over the served manifest in memory, no request per file: both
@@ -763,6 +787,72 @@ export class GcsSlotSync {
     // A build that starts from the served one: what nobody wrote or removed
     // is the base's (a caller that needs the list first has carried it over).
     await this.carryBaseOver();
+    return this.#complete({
+      version: 1,
+      runId: args.runId,
+      pageUrlStyle: args.pageUrlStyle,
+      files: Object.fromEntries([...this.#files].sort(([a], [b]) => (a < b ? -1 : 1))),
+      ...(args.siteHeaders ? stagedHeaderFields(args.siteHeaders) : {}),
+      // Epic #1872 — always written, also when empty: it is what lets the
+      // next Stage start from this build.
+      assets: [...this.#assets].sort(),
+    });
+  }
+
+  /**
+   * Epic #1872 — make this slot (the one staging does not serve) a twin of
+   * the build staging serves, right after a Stage was recorded
+   * (deploy-trigger.ts `levelIdleSlot`): copy server-side exactly the files
+   * whose hash differs from what this slot holds, delete what that build
+   * does not have, and write its manifest here, the same run's. The next
+   * Stage fills this slot and then finds it identical but for its own
+   * changes: no carry-over copies on its path, also right after a Stage
+   * that rebuilt every page (the 0.12.38-rc.1 cloud test measured 54.6 s
+   * for those copies on a one-page Stage).
+   *
+   * The slot's manifest was deleted when this sync opened, as for any sync:
+   * a levelling cut off midway leaves the slot without one, and the next
+   * Stage reads it as not levelled and copies what it needs, as before.
+   *
+   * @param opts.renew keeps the slot's lease while the copies run (called
+   *   between files at most every `renewEveryMs`).
+   */
+  async level(
+    opts: {
+      readonly renew?: () => Promise<void>;
+      readonly renewEveryMs?: number;
+      readonly now?: () => number;
+    } = {},
+  ): Promise<SlotSyncSummary> {
+    if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
+    const served = this.#served;
+    if (served === null) {
+      throw new Error(
+        "staging slot: there is no served build (with a manifest) to bring the other slot level with",
+      );
+    }
+    if (this.#files.size > 0 || this.#startedFrom !== null) {
+      throw new Error("staging slot: a slot is levelled with the served build, not built into");
+    }
+    const now = opts.now ?? Date.now;
+    const every = opts.renewEveryMs ?? 30_000;
+    let renewed = now();
+    for (const [path, entry] of Object.entries(served.manifest.files)) {
+      await this.#takeWith(path, entry, (key) =>
+        this.#objects.copy(stagedFileKey(served.location, path), key),
+      );
+      if (opts.renew && now() - renewed >= every) {
+        renewed = now();
+        await opts.renew();
+      }
+      if (this.#failure) break;
+    }
+    for (const asset of served.manifest.assets ?? []) this.#assets.add(asset);
+    return this.#complete(served.manifest);
+  }
+
+  /** Wait for every write, delete what `manifest` does not list, write `manifest`: the slot is complete. */
+  async #complete(manifest: StagedManifest): Promise<SlotSyncSummary> {
     this.#state = "finished";
     this.#wakeAllWaiters();
     await Promise.all(this.#inflight.keys());
@@ -780,16 +870,6 @@ export class GcsSlotSync {
     // this one's) go before the manifest says so, so a slot with a manifest
     // never has checkpoints a later sync would trust.
     if (this.#hasCheckpoints) await deleteCheckpoints(this.#bucket, this.#location);
-    const manifest: StagedManifest = {
-      version: 1,
-      runId: args.runId,
-      pageUrlStyle: args.pageUrlStyle,
-      files: Object.fromEntries([...this.#files].sort(([a], [b]) => (a < b ? -1 : 1))),
-      ...(args.siteHeaders ? stagedHeaderFields(args.siteHeaders) : {}),
-      // Epic #1872 — always written, also when empty: it is what lets the
-      // next Stage start from this build.
-      assets: [...this.#assets].sort(),
-    };
     await bucketWrite(this.#bucket.name, () =>
       this.#bucket.file(stagedManifestKey(this.#location)).save(JSON.stringify(manifest), {
         contentType: "application/json",

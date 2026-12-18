@@ -216,6 +216,13 @@ async function everyPageBuilt(staged: {
 }
 
 /** What the staging slot at `location` holds by its manifest: path → bytes. */
+/** The manifest of the slot at `location`. */
+function slotManifest(location: string): StagedManifest {
+  const body = slots.objects.get(stagedManifestKey(location));
+  if (!body) throw new Error(`the slot ${location} has no manifest`);
+  return JSON.parse(body.toString()) as StagedManifest;
+}
+
 function slotFiles(location: string): Map<string, string> {
   const manifestBody = slots.objects.get(stagedManifestKey(location));
   if (!manifestBody) throw new Error(`the slot ${location} has no manifest`);
@@ -340,7 +347,7 @@ describe("#1872 — a pipeline Stage on gcp-firebase starts from the build stagi
     expect(fake.clones).toEqual([]);
   }, 300_000);
 
-  it("a Stage of one page hands over that page: the empty slot takes the rest as copies, Hosting gets one page's bytes", async () => {
+  it("a Stage of one page hands over that page: the Stage before levelled its slot, Hosting gets one page's bytes", async () => {
     const uploadsBefore = fake.uploadCount;
     slots.writes.length = 0;
     slots.copies.length = 0;
@@ -355,17 +362,22 @@ describe("#1872 — a pipeline Stage on gcp-firebase starts from the build stagi
 
     const teamFile = await pageFile(site.ids.team as string);
     const homeFile = await pageFile(site.ids.home as string);
-    // The changed page's bytes passed the admin; the kept page's did not:
-    // slot b was empty, so it came over as a server-side copy.
+    // The changed page's bytes passed the admin; the kept page's did not,
+    // and needed no copy either: epic #1872 — the first Stage levelled
+    // slot b with its build once it was recorded.
     expect(slots.writes).toContain(stagedFileKey("_slots/b", teamFile));
     expect(slots.writes).not.toContain(stagedFileKey("_slots/b", homeFile));
-    expect(slots.copies).toContain(stagedFileKey("_slots/b", homeFile));
+    expect(slots.copies.filter((k) => k.startsWith("_slots/b/"))).toEqual([]);
+    // This Stage's own tail levelled slot a: the changed page went over, the kept one did not.
+    expect(slots.copies).toContain(stagedFileKey("_slots/a", teamFile));
+    expect(slots.copies).not.toContain(stagedFileKey("_slots/a", homeFile));
+    expect(slotManifest("_slots/a")).toEqual(slotManifest("_slots/b"));
     // Hosting held every kept file already: far fewer uploads than files.
     const files = slotFiles(second.published.stagingLocation).size;
     expect(fake.uploadCount - uploadsBefore).toBeLessThan(files / 2);
   }, 300_000);
 
-  it("the next one finds the slot one Stage behind: it copies what the Stage before changed", async () => {
+  it("the next one finds its slot level: it carries nothing over, and its tail levels the other", async () => {
     slots.writes.length = 0;
     slots.copies.length = 0;
     await site.body(site.ids.n2 as string, "News 2, staged from the served build", null);
@@ -376,15 +388,16 @@ describe("#1872 — a pipeline Stage on gcp-firebase starts from the build stagi
     await expectEveryPageBuild(third);
 
     const teamFile = await pageFile(site.ids.team as string);
-    const homeFile = await pageFile(site.ids.home as string);
     const newsFile = await pageFile(site.ids.n2 as string);
-    // Slot a holds the first Stage's build: the team page (changed by the
-    // Stage before) is copied, the page of this Stage written, the home
-    // page untouched.
-    expect(slots.copies).toContain(stagedFileKey("_slots/a", teamFile));
+    // Slot a holds the second Stage's build already (its tail): the team
+    // page (changed by the Stage before) is no copy any more; the page of
+    // this Stage is written, and nothing is copied into slot a.
+    expect(slots.copies.filter((k) => k.startsWith("_slots/a/"))).toEqual([]);
+    expect(slots.copies).not.toContain(stagedFileKey("_slots/a", teamFile));
     expect(slots.writes).toContain(stagedFileKey("_slots/a", newsFile));
-    expect(slots.copies).not.toContain(stagedFileKey("_slots/a", homeFile));
-    expect(slots.writes).not.toContain(stagedFileKey("_slots/a", homeFile));
+    // Its tail: slot b becomes this build's twin.
+    expect(slots.copies).toContain(stagedFileKey("_slots/b", newsFile));
+    expect(slotManifest("_slots/b")).toEqual(slotManifest("_slots/a"));
   }, 300_000);
 
   it("Publish live after two Stages that each changed one page serves exactly the build of every page", async () => {

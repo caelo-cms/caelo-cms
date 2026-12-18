@@ -32,6 +32,7 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import { stoppedByOperator } from "../ai/chat-runner/agent-runs.js";
 import { describeError } from "../ai/tools/_describe-error.js";
 import { GracefulBuildStop } from "../deploy/build-stop.js";
+import { awaitSlotTail, collectSlotTail } from "../deploy/slot-tail.js";
 import {
   ActionRefusal,
   type ActionRequest,
@@ -142,15 +143,23 @@ export async function runBuildOrder(
   // Epic #1872 — a request waiting on this order in this process is woken
   // once its outcome is recorded (carried-here.ts).
   startCarrying(orderId);
+  // Epic #1872 — a Stage's levelling of the other staging slot runs after
+  // its outcome is recorded, in this request (deploy/slot-tail.ts): the
+  // person waiting is answered first, the carrier keeps the CPU for it.
+  collectSlotTail(orderId);
   try {
     const outcome = await runClaimed(deps, orderId, order, {
       request: request.signal,
       requestEnded: CARRIER_GONE,
     });
     await recordOutcome(deps, orderId, plain(outcome));
+    // The waiting request is answered now, before the levelling.
+    endCarrying(orderId);
+    await awaitSlotTail(orderId);
     return answer(outcome);
   } finally {
     endCarrying(orderId);
+    await awaitSlotTail(orderId);
   }
 }
 

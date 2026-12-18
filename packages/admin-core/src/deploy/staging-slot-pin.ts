@@ -107,3 +107,18 @@ export async function releaseStagingSlotPin(
   }
   return held;
 }
+
+/**
+ * Epic #1872 — give up the lease of `slot` alone, held by `runId`: the end
+ * of a Stage's levelling of the other slot (deploy-trigger.ts), which
+ * holds that slot's lease after its run was recorded.
+ *
+ * @returns whether `runId` held it; null when the row does not exist.
+ */
+export function releaseOneStagingSlotPin(
+  tx: TransactionRunner,
+  runId: string,
+  slot: StagingSlot,
+): Promise<boolean | null> {
+  return releaseLease(tx, stagingSlotLease(slot), runId);
+}

@@ -1182,3 +1182,57 @@ describe("epic #1872 — a Stage the admin's own child renders builds in its cal
     }
   });
 });
+
+describe("epic #1872 — a Stage waiting for the slot the Stage before still levels says why", () => {
+  it("shows the wait in its status, and clears it when the wait is over", async () => {
+    const target = (
+      (await withSql(
+        (tx) => tx`SELECT id::text AS id FROM deploy_targets WHERE env = 'staging'`,
+      )) as { id: string }[]
+    )[0]?.id;
+    if (!target) throw new Error("the test site has no staging target");
+    const before = crypto.randomUUID();
+    const waiting = crypto.randomUUID();
+    await withSql(async (tx) => {
+      await tx`INSERT INTO deploy_runs (id, target_id, actor_id, status, page_count, build_id, started_at, finished_at)
+               VALUES (${before}::uuid, ${target}::uuid, ${HUMAN.actorId}::uuid, 'succeeded', 50000,
+                       ${before}, now(), now())`;
+      // A run that holds its lease: it waits, it did not die.
+      await tx`INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at, lease_expires_at)
+               VALUES (${waiting}::uuid, ${target}::uuid, ${HUMAN.actorId}::uuid, 'running', now(),
+                       now() + interval '1 hour')`;
+    });
+    try {
+      const noted = await execute(registry, adapter, SYSTEM, "deploy.note_stage_wait", {
+        runId: waiting,
+        heldByRunId: before,
+        slot: "a",
+      });
+      if (!noted.ok) throw new Error(describeError(noted.error));
+      expect((noted.value as { waitingFor: string }).waitingFor).toContain(
+        "is still bringing the other staging slot (a) up to date",
+      );
+      const status = async () => {
+        const r = await execute(registry, adapter, HUMAN, "deploy.stage_status", {
+          deployRunId: waiting,
+        });
+        if (!r.ok) throw new Error(describeError(r.error));
+        return (r.value as { runs: { phase: string; waitingFor?: string }[] }).runs[0];
+      };
+      const shown = await status();
+      expect(shown?.phase).toBe("preparing");
+      expect(shown?.waitingFor).toContain(`the previous Stage (build ${before})`);
+      const cleared = await execute(registry, adapter, SYSTEM, "deploy.note_stage_wait", {
+        runId: waiting,
+        heldByRunId: null,
+        slot: "a",
+      });
+      if (!cleared.ok) throw new Error(describeError(cleared.error));
+      expect((await status())?.waitingFor).toBeUndefined();
+    } finally {
+      await withSql(
+        (tx) => tx`DELETE FROM deploy_runs WHERE id IN (${before}::uuid, ${waiting}::uuid)`,
+      );
+    }
+  });
+});

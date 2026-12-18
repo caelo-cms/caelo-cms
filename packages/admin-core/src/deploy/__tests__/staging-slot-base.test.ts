@@ -17,7 +17,13 @@ import {
   fakeStagingBucket,
   slotObjectsOf,
 } from "../../__tests__/fixtures/fake-staging-bucket.js";
-import { GcsSlotSync } from "../staging-slots.js";
+import {
+  START_WRITES_PER_SECOND,
+  setBucketWriteRateForTests,
+  setWriteBackoffForTests,
+  setWriteClockForTests,
+} from "../provider-writes.js";
+import { GcsSlotSync, levelIdleSlot } from "../staging-slots.js";
 
 const RUN_A = "0b7c0d6e-1111-4111-8111-111111111111";
 const RUN_B = "0b7c0d6e-2222-4222-8222-222222222222";
@@ -395,4 +401,109 @@ describe("epic #1872 — what a slot sync refuses of a build that starts from th
     await expect(finish(sync, RUN_B)).rejects.toThrow(/could not be written/);
     expect(b.objects.has(stagedManifestKey("_slots/b"))).toBe(false);
   });
+});
+
+describe("epic #1872 — a Stage levels the other slot with its build once recorded", () => {
+  it("copies what differs, drops what the build lacks, and writes the served manifest: a twin", async () => {
+    const b = fakeStagingBucket();
+    // Slot a holds Stage 1, slot b Stage 2, which changed p3, added a page and dropped p19.
+    await stageAll(b, null, RUN_A, pages(20), { "media/a.png": "a" });
+    const { "p19.html": _dropped, ...kept } = pages(20);
+    await stageAll(
+      b,
+      "_slots/a",
+      RUN_B,
+      { ...kept, "p3.html": "three, edited", "new.html": "new" },
+      { "media/a.png": "a" },
+    );
+    b.copies.length = 0;
+    const summary = await levelIdleSlot(b.bucket, "_slots/b", slotObjectsOf(b));
+    expect(summary).toMatchObject({ location: "_slots/a", written: 2, deleted: 1 });
+    expect(b.copies.sort()).toEqual(["_slots/a/new.html", "_slots/a/p3.html"]);
+    // Slot a is now what staging serves (slot b): the same manifest, the same run.
+    expect(manifest(b, "a")).toEqual(manifest(b, "b"));
+    expect(b.objects.get("_slots/a/p3.html")?.toString()).toBe("three, edited");
+    expect(b.objects.has("_slots/a/p19.html")).toBe(false);
+    // The next Stage fills slot a and carries nothing over: no copy at all.
+    b.copies.length = 0;
+    const next = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjectsOf(b));
+    expect(next.startFrom(RUN_B)).toBe(true);
+    await put(next, "p5.html", "five, edited");
+    await asset(next, "media/a.png", "a");
+    expect(await finish(next, RUN_C)).toMatchObject({ written: 1 });
+    expect(b.copies).toEqual([]);
+  });
+
+  it("leaves a slot it could not finish without a manifest, and the next Stage copies what it needs", async () => {
+    const b = fakeStagingBucket();
+    await stageAll(b, null, RUN_A, pages(10));
+    await stageAll(b, "_slots/a", RUN_B, {
+      ...pages(10),
+      "p1.html": "one, edited",
+      "p2.html": "two, edited",
+    });
+    // The levelling is cut off: its second copy fails for good.
+    let copied = 0;
+    const objects = slotObjectsOf(b);
+    const failing = {
+      ...objects,
+      copy: async (from: string, to: string) => {
+        copied += 1;
+        if (copied === 2) throw Object.assign(new Error("the carrier went away"), { code: 400 });
+        await objects.copy(from, to);
+      },
+    };
+    await expect(levelIdleSlot(b.bucket, "_slots/b", failing)).rejects.toThrow();
+    // Not level: no manifest, so no Stage trusts what it holds.
+    expect(b.objects.has(stagedManifestKey("_slots/a"))).toBe(false);
+    // The next Stage fills slot a and copies what it needs, correctly.
+    b.copies.length = 0;
+    const next = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjectsOf(b));
+    expect(next.startFrom(RUN_B)).toBe(true);
+    await put(next, "p5.html", "five, edited");
+    await finish(next, RUN_C);
+    // Without a manifest it cannot tell what the slot holds: it copies every carried file.
+    expect(b.copies).toHaveLength(9);
+    const built = manifest(b, "a");
+    expect(built.runId).toBe(RUN_C);
+    expect(b.objects.get("_slots/a/p1.html")?.toString()).toBe("one, edited");
+    expect(b.objects.get("_slots/a/p5.html")?.toString()).toBe("five, edited");
+  });
+
+  it("takes about 50 s for 50,000 changed files at Cloud Storage's first write rate (the tail, off the next Stage's path)", async () => {
+    // The pace of every slot write (provider-writes.ts): 1,000 writes a
+    // second per bucket at first. A clock of the test's own advances by the
+    // waits the pace asks for, so this measures the pace, not this machine.
+    let now = 0;
+    setWriteClockForTests({
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    });
+    setBucketWriteRateForTests(null);
+    setWriteBackoffForTests(1);
+    try {
+      const b = fakeStagingBucket({ keepBodies: false });
+      const n = 50_000;
+      const full = (tag: string) =>
+        Object.fromEntries(Array.from({ length: n }, (_, i) => [`p${i}/index.html`, `${tag}${i}`]));
+      await stageAll(b, null, RUN_A, full("a"));
+      // A Stage that changed every page (a header change), into slot b.
+      await stageAll(b, "_slots/a", RUN_B, full("b"));
+      const started = now;
+      const summary = await levelIdleSlot(b.bucket, "_slots/b", slotObjectsOf(b));
+      const seconds = (now - started) / 1000;
+      expect(summary.written).toBe(n);
+      expect(START_WRITES_PER_SECOND).toBe(1_000);
+      // 50,000 copies at 1,000 a second, and the manifest.
+      expect(seconds).toBeGreaterThanOrEqual(49.9);
+      expect(seconds).toBeLessThan(51);
+      console.info(`[measure] levelling 50,000 changed files: ${seconds.toFixed(1)} s at the pace`);
+    } finally {
+      setWriteClockForTests(null);
+      setBucketWriteRateForTests(null);
+      setWriteBackoffForTests(null);
+    }
+  }, 120_000);
 });

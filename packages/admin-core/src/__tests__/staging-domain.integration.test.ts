@@ -22,7 +22,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { deriveStagingCredential, type ExecutionContext } from "@caelo-cms/shared";
+import {
+  deriveStagingCredential,
+  type ExecutionContext,
+  stagedManifestKey,
+} from "@caelo-cms/shared";
 import { SQL } from "bun";
 import * as realGoogleAuth from "google-auth-library";
 import { DEPLOY_RUN_LOCK_PREFIX } from "../deploy/deploy-run-lock.js";
@@ -242,6 +246,13 @@ let adapter: DatabaseAdapter;
 let stagingAdapter: DatabaseAdapter;
 let registry: OperationRegistry;
 let slots: FakeStagingBucket;
+
+/** The manifest of staging slot `location` in the fake bucket, parsed. */
+function manifestOf(location: string): unknown {
+  const body = slots.objects.get(stagedManifestKey(location));
+  if (!body) throw new Error(`staging slot ${location} has no manifest`);
+  return JSON.parse(body.toString("utf8"));
+}
 let testRoot: string;
 let moduleId = "";
 const ENV = {
@@ -452,13 +463,19 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
     ]);
     expect(await stagingSite(PUBLIC_URL!)).toEqual([]);
 
-    // The next Stage fills the other slot and leaves the served one alone.
+    // The next Stage fills the other slot and leaves the served one alone
+    // while it builds. Once it is recorded and staging serves slot b, slot a
+    // is brought level with it (epic #1872): server-side copies, then its
+    // manifest, the one object written there.
     slots.writes.length = 0;
     const second = await ok<{ runId: string }>("deploy.trigger", {
       targetName: "staging",
       repoRoot: testRoot,
     });
-    expect(slots.writes.every((w) => w.startsWith("_slots/b"))).toBe(true);
+    expect(slots.writes.filter((w) => !w.startsWith("_slots/b"))).toEqual([
+      stagedManifestKey("_slots/a"),
+    ]);
+    expect(manifestOf("_slots/a")).toEqual(manifestOf("_slots/b"));
     expect((await stagingRow())[0]).toMatchObject({
       origin_run_id: second.runId,
       served_location: "_slots/b",
@@ -618,6 +635,9 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
       "finish",
       // Epic #1872 — the earlier Stages' Hosting versions go once this one is recorded.
       "retire-staged",
+      // Epic #1872 — the other slot is brought level with this build (here
+      // inside the trigger; a carried Stage's runs after its order is answered).
+      "level-slot",
     ]);
     expect(staged.phases.map((p) => p.phase)).toEqual(
       expect.arrayContaining([

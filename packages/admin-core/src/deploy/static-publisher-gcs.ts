@@ -82,6 +82,7 @@ import { bucketWrite } from "./provider-writes.js";
 import { planRedirectSync } from "./redirect-sync-plan.js";
 import {
   GcsSlotSync,
+  levelIdleSlot,
   readStagedSlotManifest,
   SLOT_PARALLEL_WRITES,
   stagedSlotFiles,
@@ -392,6 +393,14 @@ export function createGcsStaticPublisher(
     async readStagedBuildFiles({ runId, location }) {
       // #1330 — the slot manifest the staging gateway serves the build by.
       return stagedSlotFiles(location, runId);
+    },
+
+    async levelStagingSlot({ servedLocation, renew }) {
+      // Epic #1872 — the other slot, a twin of the build just staged.
+      const h = await bucketHandles();
+      return levelIdleSlot(h.stagingBucket, servedLocation, stagingSlotObjects(h.stagingBucket), {
+        renew,
+      });
     },
 
     async readServedFiles({ target }) {

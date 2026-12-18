@@ -101,6 +101,7 @@ import { retryingWrite } from "./provider-writes.js";
 import {
   type CarriedFile,
   GcsSlotSync,
+  levelIdleSlot,
   readStagedSlotManifest,
   stagedSlotFiles,
   stagingBucket,
@@ -1704,6 +1705,11 @@ export const firebaseHostingPublisher: StaticPublisher = {
     } finally {
       timer.close();
     }
+  },
+
+  async levelStagingSlot({ servedLocation, renew }) {
+    const bucket = await stagingBucket();
+    return levelIdleSlot(bucket, servedLocation, stagingSlotObjects(bucket), { renew });
   },
 
   async retireStagedBuilds({ keepLocation, locations }) {
