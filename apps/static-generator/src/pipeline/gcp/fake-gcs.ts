@@ -48,8 +48,8 @@ export function fakeCrc32c(bytes: Uint8Array): string {
   return Buffer.from([v >>> 24, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]).toString("base64");
 }
 
-/** A multipart upload's metadata and bytes (`uploadType=multipart`). */
-function parseMultipart(
+/** A multipart upload's metadata and bytes (`uploadType=multipart`); null: malformed. */
+export function parseMultipart(
   contentType: string,
   body: Uint8Array,
 ): { readonly meta: Record<string, unknown>; readonly bytes: Uint8Array } | null {

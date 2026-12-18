@@ -502,7 +502,7 @@ async function withStagingBucket<T>(
   fake: FakeStagingBucket | null,
   fn: () => Promise<T>,
 ): Promise<T> {
-  setStagingBucketForTests(fake?.bucket ?? null);
+  setStagingBucketForTests(fake ?? null);
   try {
     return await fn();
   } finally {

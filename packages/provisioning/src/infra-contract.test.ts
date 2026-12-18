@@ -65,6 +65,10 @@ describe("infrastructure contract steps", () => {
   });
 
   it("names a version a newer release added by number", () => {
-    expect(infraStepsText(35, 36)).toBe("infrastructure step 36 (see that release's notes)");
+    // One past this release's own: a step this release cannot describe.
+    const newer = INFRA_CONTRACT_VERSION + 1;
+    expect(infraStepsText(INFRA_CONTRACT_VERSION, newer)).toBe(
+      `infrastructure step ${newer} (see that release's notes)`,
+    );
   });
 });

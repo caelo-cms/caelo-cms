@@ -125,7 +125,7 @@ beforeEach(async () => {
   setWriteBackoffForTests(1);
   fake = new FakeFirebase(SITE);
   slots = fakeStagingBucket();
-  setStagingBucketForTests(slots.bucket);
+  setStagingBucketForTests(slots);
   globalThis.fetch = fake.fetch as typeof fetch;
   for (const k of ENV_KEYS) savedEnv[k] = process.env[k];
   process.env.CAELO_FIREBASE_SITE = SITE;

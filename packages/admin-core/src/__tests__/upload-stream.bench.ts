@@ -175,7 +175,7 @@ it(`#1877 upload of ${PAGES} pages, ${PROVIDER}`, async () => {
   let publisher: import("../deploy/static-publisher.js").StaticPublisher;
   if (PROVIDER === "firebase") {
     globalThis.fetch = hosting.fetch as typeof fetch;
-    setStagingBucketForTests(slots.bucket);
+    setStagingBucketForTests(slots);
     publisher = (await import("../deploy/static-publisher-firebase.js")).firebaseHostingPublisher;
   } else {
     buckets.set("bench-static", makeBucket("bench-static", { latencyMs: LATENCY_MS / 2 }));

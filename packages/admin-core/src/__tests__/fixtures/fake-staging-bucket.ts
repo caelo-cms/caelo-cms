@@ -4,15 +4,24 @@
  * #1330 — an in-memory staging bucket with exactly the Cloud Storage calls
  * the staging slots make (staging-slots.ts, the Firebase publisher's slot
  * uploads, the audit's slot source), for tests that must not reach GCS.
+ *
+ * Epic #1872 — the slots' per-file writes and copies go through the JSON
+ * API client an install runs, over a fake endpoint into this bucket
+ * (`slotClient`, fake-slot-client.ts): `setStagingBucketForTests(fake)`
+ * hands both to the code under test.
  */
 
 import { Writable } from "node:stream";
 import type { Bucket, File } from "@google-cloud/storage";
 import { crc32cBase64 } from "../../deploy/crc32c.js";
+import { jsonApiSlotObjects, type SlotClient, type SlotObjects } from "../../deploy/staging-slots.js";
+import { fakeSlotClient } from "./fake-slot-client.js";
 
 /** The fake and what was written into it. */
 export interface FakeStagingBucket {
   readonly bucket: Bucket;
+  /** The slots' JSON API client, writing and copying into {@link bucket}. */
+  readonly slotClient: SlotClient;
   readonly objects: Map<string, Buffer>;
   readonly writes: string[];
   /** #1881 — server-side copies into the slot (kept files), by destination. */
@@ -21,7 +30,11 @@ export interface FakeStagingBucket {
   readonly reads: string[];
   /** Epic #1872 — objects deleted, by name, in order. */
   readonly deletes: string[];
-  /** #1877 — the options of every write (`save` or a write stream), in order. */
+  /**
+   * #1877 — the options of every write (`save` or a write stream), in order:
+   * a slot write's as its JSON request set them (`contentType`, and
+   * `metadata` with the `crc32c` Cloud Storage checks and `cacheControl`).
+   */
   readonly writeOptions: Record<string, unknown>[];
   /** #1877 — `getFiles` calls: a listing of the slot. */
   readonly listings: { count: number };
@@ -34,7 +47,8 @@ export interface FakeStagingBucket {
 /**
  * A fresh, empty fake staging bucket. `keepBodies: false` stores only
  * manifests (a memory test must not count the fake's own copies).
- * `onSave` sees each body `save` is handed, before the fake copies it.
+ * `onSave` sees the bytes each slot write is handed, before the client
+ * builds its request.
  */
 export function fakeStagingBucket(
   opts: {
@@ -112,7 +126,6 @@ export function fakeStagingBucket(
         return [destination];
       },
       async save(body: string | Buffer | Uint8Array, options: Record<string, unknown> = {}) {
-        opts.onSave?.(name, body);
         writeOptions.push(options);
         await asWrite(() => {
           // As Cloud Storage: a CRC32C sent along must be the body's.
@@ -152,5 +165,23 @@ export function fakeStagingBucket(
       return [[...objects.keys()].filter((k) => k.startsWith(prefix ?? "")).map((k) => file(k))];
     },
   } as unknown as Bucket;
-  return { bucket, objects, writes, copies, reads, deletes, writeOptions, listings, peak, faults };
+  const slotClient = fakeSlotClient(bucket, opts.onSave ? { onWrite: opts.onSave } : {});
+  return {
+    bucket,
+    slotClient,
+    objects,
+    writes,
+    copies,
+    reads,
+    deletes,
+    writeOptions,
+    listings,
+    peak,
+    faults,
+  };
+}
+
+/** The slot writes and copies of `fake`, as an install's slot sync makes them (GcsSlotSync.open). */
+export function slotObjectsOf(fake: Pick<FakeStagingBucket, "bucket" | "slotClient">): SlotObjects {
+  return jsonApiSlotObjects(fake.bucket.name, fake.slotClient);
 }

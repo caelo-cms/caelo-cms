@@ -45,14 +45,17 @@
  * base's paths they are.
  *
  * The per-file traffic (a file's write, a server-side copy) goes through
- * {@link SlotObjects}: on an install, plain `fetch` against Cloud Storage's
- * JSON API (`@caelo-cms/static-generator/gcs`, the client the pipeline's run
- * store uses), one multipart request per write with the CRC32C Cloud Storage
- * checks, one `rewriteTo` per copy. The storage library cost about 1 ms of
- * the admin's CPU per call (52 s for the 50,000 copies of the first
- * incremental Stage after full ones on the 0.12.38-rc.1 cloud test), the
- * client a fraction of it. The few whole-slot calls (manifests,
- * checkpoints, listing, deletes) stay on the library.
+ * {@link SlotObjects} over one client, plain `fetch` against Cloud
+ * Storage's JSON API (`@caelo-cms/static-generator/gcs`, the client the
+ * pipeline's run store uses): one multipart request per write with the
+ * CRC32C Cloud Storage checks, one `rewriteTo` per copy. The storage library
+ * cost about 1 ms of the admin's CPU per call (52 s for the 50,000 copies of
+ * the first incremental Stage after full ones on the 0.12.38-rc.1 cloud
+ * test), the client a fraction of it. There is no other path for them: a
+ * test hands in the same client over a fake endpoint
+ * ({@link setStagingBucketForTests}), so what CI runs is what an install
+ * runs. The few whole-slot calls (manifests, checkpoints, listing, deletes)
+ * stay on the library.
  */
 
 import {
@@ -67,7 +70,12 @@ import {
   stagedManifestSchema,
   stagingSlotLocation,
 } from "@caelo-cms/shared";
-import { defaultGcsDeps, type GcsObjects, gcsObjects } from "@caelo-cms/static-generator/gcs";
+import {
+  defaultGcsDeps,
+  type GcsDeps,
+  type GcsObjects,
+  gcsObjects,
+} from "@caelo-cms/static-generator/gcs";
 import type { Bucket, File } from "@google-cloud/storage";
 import { z } from "zod";
 import { crc32cBase64 } from "./crc32c.js";
@@ -118,11 +126,15 @@ export interface SlotObjects {
   copy(from: string, to: string): Promise<void>;
 }
 
-/** {@link SlotObjects} over Cloud Storage's JSON API with plain `fetch` (an install). */
-export function jsonApiSlotObjects(
-  bucket: string,
-  objects: GcsObjects = gcsObjects(defaultGcsDeps()),
-): SlotObjects {
+/** The JSON API client calls a slot's per-file traffic makes. */
+export type SlotClient = Pick<GcsObjects, "write" | "copy">;
+
+/**
+ * {@link SlotObjects} of `bucket` over Cloud Storage's JSON API, through
+ * `objects` (the client an install builds over its credentials,
+ * {@link stagingSlotObjects}; a test's over a fake endpoint).
+ */
+export function jsonApiSlotObjects(bucket: string, objects: SlotClient): SlotObjects {
   return {
     async save(key, bytes, opts) {
       await objects.write(bucket, key, bytes, {
@@ -135,26 +147,6 @@ export function jsonApiSlotObjects(
     },
     async copy(from, to) {
       await objects.copy({ bucket, object: from }, { bucket, object: to });
-    },
-  };
-}
-
-/** {@link SlotObjects} over the storage library's bucket (the tests' in-memory buckets). */
-export function librarySlotObjects(bucket: Bucket): SlotObjects {
-  return {
-    async save(key, bytes, opts) {
-      await bucket.file(key).save(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), {
-        contentType: opts.contentType,
-        resumable: false,
-        validation: false,
-        metadata: {
-          crc32c: opts.crc32c ?? crc32cBase64(bytes),
-          ...(opts.cacheControl ? { cacheControl: opts.cacheControl } : {}),
-        },
-      });
-    },
-    async copy(from, to) {
-      await bucket.file(from).copy(bucket.file(to));
     },
   };
 }
@@ -257,14 +249,13 @@ export class GcsSlotSync {
   /**
    * Start syncing the slot `servedLocation` does not name: read its
    * manifest as the base of the diff, then delete it (see the module
-   * comment). `objects` carries the per-file writes and copies (default:
-   * the library's, which the tests' in-memory buckets answer; an install
-   * passes {@link stagingSlotObjects}).
+   * comment). `objects` carries the per-file writes and copies
+   * ({@link stagingSlotObjects}).
    */
   static async open(
     bucket: Bucket,
     servedLocation: string | null,
-    objects: SlotObjects = librarySlotObjects(bucket),
+    objects: SlotObjects,
   ): Promise<GcsSlotSync> {
     const location = stagingSlotLocation(nextStagingSlot(servedLocation));
     const manifestFile = bucket.file(stagedManifestKey(location));
@@ -942,39 +933,41 @@ async function readManifest(file: File): Promise<StagedManifest | undefined> {
   return parsed.success ? parsed.data : undefined;
 }
 
-let bucketForTests: Bucket | null = null;
+/** A staging bucket and the client its slots' per-file traffic goes through. */
+export interface StagingSlotStorage {
+  readonly bucket: Bucket;
+  readonly slotClient: SlotClient;
+}
 
-/** Test seam — the bucket {@link stagingBucket} returns; null restores the real one. */
-export function setStagingBucketForTests(bucket: Bucket | null): void {
-  bucketForTests = bucket;
+let storageForTests: StagingSlotStorage | null = null;
+
+/**
+ * Test seam — the bucket {@link stagingBucket} returns and the client
+ * {@link stagingSlotObjects} writes through (the JSON API client over a
+ * fake endpoint, `__tests__/fixtures/fake-slot-client.ts`); null restores
+ * the real ones.
+ */
+export function setStagingBucketForTests(storage: StagingSlotStorage | null): void {
+  storageForTests = storage;
 }
 
 /**
- * The per-file writes and copies of a slot of `bucket`
- * ({@link SlotObjects}): on a Google Cloud admin (`CAELO_PROVIDER` gcp or
- * gcp-firebase, the only installs with staging slots) plain `fetch` against
- * Cloud Storage's JSON API with the admin's own service account; the
- * library's for a bucket a test set ({@link setStagingBucketForTests}) or
- * made, whose in-memory files answer it.
+ * The per-file writes and copies of a slot of `bucket` ({@link SlotObjects}):
+ * Cloud Storage's JSON API through `deps`. An install's are the admin's own
+ * service account from the metadata server, as for the pipeline's run store
+ * (install-backend.ts): staging slots exist only on Google Cloud installs,
+ * whose admin runs on Cloud Run. A test's client comes from
+ * {@link setStagingBucketForTests}.
  */
-export function stagingSlotObjects(
-  bucket: Bucket,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): SlotObjects {
-  const provider = env.CAELO_PROVIDER === "gcp" || env.CAELO_PROVIDER === "gcp-firebase";
-  // The JSON API client takes its token from the metadata server, which
-  // answers on Cloud Run (it sets K_SERVICE on a service, CLOUD_RUN_JOB on a job).
-  const onCloudRun = Boolean(env.K_SERVICE?.trim() || env.CLOUD_RUN_JOB?.trim());
-  return provider && onCloudRun && !bucketForTests
-    ? jsonApiSlotObjects(bucket.name)
-    : librarySlotObjects(bucket);
+export function stagingSlotObjects(bucket: Bucket, deps: GcsDeps = defaultGcsDeps()): SlotObjects {
+  return jsonApiSlotObjects(bucket.name, storageForTests?.slotClient ?? gcsObjects(deps));
 }
 
 /** The private staging bucket the admin's env names. */
 export async function stagingBucket(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): Promise<Bucket> {
-  if (bucketForTests) return bucketForTests;
+  if (storageForTests) return storageForTests.bucket;
   const name = env[STAGING_BUCKET_ENV];
   if (!name) {
     throw new Error(

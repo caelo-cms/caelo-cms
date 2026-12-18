@@ -154,7 +154,7 @@ beforeEach(async () => {
   fake = new FakeFirebase(SITE);
   // #1330 — a Stage mirrors its build into the private staging bucket.
   slots = fakeStagingBucket();
-  setStagingBucketForTests(slots.bucket);
+  setStagingBucketForTests(slots);
   globalThis.fetch = fake.fetch as typeof fetch;
   for (const k of ENV_KEYS) savedEnv[k] = process.env[k];
   process.env.CAELO_FIREBASE_SITE = SITE;
@@ -978,7 +978,7 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
         onSave: (_name, body) => {
           if (typeof body !== "string") handed.push(body);
         },
-      }).bucket,
+      }),
     );
     const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
     const upload = await firebaseHostingPublisher.openBuildUpload!({
@@ -1125,7 +1125,7 @@ describe("firebaseHostingPublisher — the streamed upload's bounds (#1877 revie
 
   it("abort waits for the staging slot's writes in flight", async () => {
     const slow = fakeStagingBucket({ latencyMs: 40 });
-    setStagingBucketForTests(slow.bucket);
+    setStagingBucketForTests(slow);
     const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
     const upload = await firebaseHostingPublisher.openBuildUpload!({
       runId: "run-abort-slot",
@@ -1135,9 +1135,10 @@ describe("firebaseHostingPublisher — the streamed upload's bounds (#1877 revie
     for (let i = 0; i < 10; i += 1) {
       await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>${i}</p>`) });
     }
-    // Each slot save is one request with the body's CRC32C for the server to check.
+    // Each slot save is one JSON API request with the body's CRC32C for the
+    // server to check (the fake endpoint refuses one that does not match).
+    expect(slow.writeOptions.length).toBeGreaterThanOrEqual(10);
     for (const o of slow.writeOptions) {
-      expect(o).toMatchObject({ resumable: false, validation: false });
       expect((o.metadata as { crc32c?: string } | undefined)?.crc32c).toMatch(
         /^[A-Za-z0-9+/]{6}==$/,
       );
@@ -1181,7 +1182,7 @@ describe("firebaseHostingPublisher — 429s and a given-up upload (#1877 review)
 
   it("abort resolves only after every slot write, those waiting for room included", async () => {
     const slow = fakeStagingBucket({ latencyMs: 30 });
-    setStagingBucketForTests(slow.bucket);
+    setStagingBucketForTests(slow);
     const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
     const { SLOT_PARALLEL_WRITES } = await import("../staging-slots.js");
     const upload = await firebaseHostingPublisher.openBuildUpload!({

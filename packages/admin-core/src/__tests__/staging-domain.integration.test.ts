@@ -327,7 +327,7 @@ beforeAll(async () => {
   }
   globalThis.fetch = fake.fetch as typeof fetch;
   slots = fakeStagingBucket();
-  setStagingBucketForTests(slots.bucket);
+  setStagingBucketForTests(slots);
   await wipe();
   restoreSiteBaseUrl = await pinSiteBaseUrl(ADMIN_URL!, LIVE);
   restoreSiteLanguage = await pinSiteLanguage(ADMIN_URL!, "en");
