@@ -497,7 +497,7 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
     expect(await stagingRow()).toEqual(servedBefore);
   });
 
-  it("an earlier Stage's Hosting version goes once a later Stage is recorded; Publish live and rollback still find theirs (#2013)", async () => {
+  it("an earlier Stage's Hosting version goes with the next Stage but one; Publish live and rollback still find theirs (#2013)", async () => {
     const id = (location: string) => location.split("/").pop() ?? "";
     const locationOf = async (runId: string): Promise<string> => {
       const [row] = (await withSql(
@@ -516,8 +516,9 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
     };
     const first = await stageOnce();
     const second = await stageOnce();
-    // The first Stage's version is gone; the recorded one stays (Publish live may ship it).
-    expect(fake.versions.has(id(first.location))).toBe(false);
+    // Epic #1872 — a Stage retires the versions before the one staging
+    // serves at its start, beside its build: the second keeps the first.
+    expect(fake.versions.has(id(first.location))).toBe(true);
     expect(fake.versions.has(id(second.location))).toBe(true);
     const published = await publish<{ toRunId: string }>({
       fromTarget: "staging",
@@ -527,7 +528,14 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
     const liveOfSecond = fake.live[0] ?? "";
     const liveFiles = { ...fake.versions.get(id(liveOfSecond))?.files };
     await stageOnce();
-    // The second Stage's version goes too; what went live is another version and stays.
+    // The third Stage retired the first's version (the one before what
+    // staging served at its start); the recorded second stays, and what
+    // went live is another version and stays.
+    expect(fake.versions.has(id(first.location))).toBe(false);
+    expect(fake.versions.has(id(second.location))).toBe(true);
+    expect(fake.versions.has(id(liveOfSecond))).toBe(true);
+    await stageOnce();
+    // The next one retires the second's too.
     expect(fake.versions.has(id(second.location))).toBe(false);
     expect(fake.versions.has(id(liveOfSecond))).toBe(true);
     await publish({ fromTarget: "staging", toTarget: "production", repoRoot: testRoot });

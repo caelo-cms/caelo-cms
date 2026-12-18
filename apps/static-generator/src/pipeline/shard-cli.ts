@@ -6,6 +6,7 @@
  * (`docs/dev/stage-pipeline.md`, section 9):
  *
  *   bun run shard-cli.ts --manifest <url> --shard <i>
+ *   bun run shard-cli.ts --await-run   (the run on stdin, see `main`)
  *
  * `--manifest` or `CAELO_SHARD_MANIFEST`; `--shard` or
  * `CLOUD_RUN_TASK_INDEX`. A shard is started without database URLs in its
@@ -16,6 +17,7 @@
  * that its process may not make (a missing grant: no retry repairs it).
  */
 
+import { z } from "zod";
 import { runShard, ShardSetupError } from "./shard.js";
 import { ObjectAccessRefusedError, UnknownTransportError } from "./transports.js";
 
@@ -116,17 +118,74 @@ export async function runShardCommand(
   }
 }
 
+/** The one argument of a shard started ahead of its run. */
+export const AWAIT_RUN_FLAG = "--await-run";
+
+/** The line a shard started ahead of its run waits for on stdin. */
+const awaitedRunSchema = z
+  .object({ manifest: z.string().min(1).max(4096), shard: z.number().int().min(0).max(9999) })
+  .strict();
+
+/** The first line of `input` (empty when it ends first; cut at 8 KiB). */
+async function firstLine(input: AsyncIterable<string | Uint8Array>): Promise<string> {
+  let text = "";
+  for await (const chunk of input) {
+    text += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    const end = text.indexOf("\n");
+    if (end !== -1) return text.slice(0, end);
+    if (text.length > 8192) break;
+  }
+  return text;
+}
+
+/** The shard command a waiting shard was handed on stdin; null: none (or not one). */
+async function awaitedRun(
+  input: AsyncIterable<string | Uint8Array>,
+): Promise<{ readonly argv: readonly string[] } | { readonly refused: string } | null> {
+  const line = await firstLine(input);
+  if (line.trim() === "") return null;
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    // Not JSON: refused below.
+  }
+  const run = awaitedRunSchema.safeParse(parsed);
+  if (!run.success) return { refused: run.error.message };
+  return { argv: ["--manifest", run.data.manifest, "--shard", String(run.data.shard)] };
+}
+
 /**
  * Run one shard as the command line asks and answer its exit code. An
  * entry point that registers a transport of its own calls this after it
  * (`registerTransport`, transports.ts).
+ *
+ * Epic #1872 — `--await-run` (the admin's child started ahead of its run,
+ * admin-core launcher.ts `warm`): the code is loaded already; the shard
+ * reads one line on stdin, `{"manifest":"<url>","shard":<i>}`, and runs as
+ * if started with them, its boot measured before it waited. A stdin that
+ * ends without a run ends it with 0 (the run went elsewhere).
  */
 export async function main(
   argv: readonly string[] = process.argv.slice(2),
   env: Readonly<Record<string, string | undefined>> = process.env,
-  opts: { readonly bootMs?: number } = {},
+  opts: {
+    readonly bootMs?: number;
+    /** Where `--await-run` reads its run (default: the process's stdin). */
+    readonly stdin?: AsyncIterable<string | Uint8Array>;
+  } = {},
 ): Promise<number> {
-  return (await runShardCommand(argv, env, opts)).code;
+  if (argv.length !== 1 || argv[0] !== AWAIT_RUN_FLAG) {
+    return (await runShardCommand(argv, env, opts)).code;
+  }
+  const bootMs = opts.bootMs ?? Math.round(performance.now());
+  const run = await awaitedRun(opts.stdin ?? process.stdin);
+  if (run === null) return 0;
+  if ("refused" in run) {
+    process.stderr.write(`the run handed to the waiting shard is not one: ${run.refused}\n`);
+    return 2;
+  }
+  return (await runShardCommand(run.argv, env, { bootMs })).code;
 }
 
 if (import.meta.main) {

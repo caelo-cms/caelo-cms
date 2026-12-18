@@ -14,7 +14,7 @@ Epic #1872, issue #2013. On a `gcp-firebase` install every Stage and every Publi
 
 Every file listing asks for pages of 10,000 files, Hosting's largest, and leaves out Hosting's reserved namespace `/__/` (`listVersionFileMap`): Hosting lists `/__/firebase/init.js` and `/__/firebase/init.json` in every version, also on a project without a web app and in a version that never named them. The 0.12.38-rc.1 cloud test's Publish live counted them and failed every time ("it lists 2033 files and the build has 2031"). Caelo never names a `/__/` path in a version (`assertNotHostingReserved`; no page slug or static file can start with `_`).
 
-A Stage's other Hosting work runs beside its build, not after it: the upload's version is opened while the site is read and the Stage planned (`deferred-upload.ts`, 2 to 3.6 s on the cloud test), and the preview channels of older releases (#1331) are deleted from the upload's open on, the Stage waiting for them only before it counts.
+A Stage's other Hosting work runs beside its build, not after it: the upload's version is opened while the site is read and the Stage planned (`deferred-upload.ts`, 2 to 3.6 s on the cloud test), and the preview channels of older releases (#1331) are deleted beside the version's finish (its last files, assets, config and staging slot), the Stage waiting for them only before it counts.
 
 ## Never `versions.clone` with a filter
 

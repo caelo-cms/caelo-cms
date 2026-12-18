@@ -349,16 +349,17 @@ describe("epic #1872 — a slot's files over Cloud Storage's JSON API", () => {
     const bucket = { name: SLOT } as unknown as Bucket;
     const asJson = jsonApiSlotObjects(SLOT).save.toString();
     const asLibrary = librarySlotObjects(bucket).save.toString();
-    expect(stagingSlotObjects(bucket, { CAELO_PROVIDER: "gcp-firebase" }).save.toString()).toBe(
-      asJson,
-    );
-    expect(stagingSlotObjects(bucket, { CAELO_PROVIDER: "gcp" }).save.toString()).toBe(asJson);
+    const admin = { CAELO_PROVIDER: "gcp-firebase", K_SERVICE: "caelo-production-admin" };
+    expect(stagingSlotObjects(bucket, admin).save.toString()).toBe(asJson);
+    const job = { CAELO_PROVIDER: "gcp", CLOUD_RUN_JOB: "caelo-production-build" };
+    expect(stagingSlotObjects(bucket, job).save.toString()).toBe(asJson);
+    // Off Cloud Run there is no metadata server to take a token from: the library.
+    const offCloudRun = { CAELO_PROVIDER: "gcp-firebase" };
+    expect(stagingSlotObjects(bucket, offCloudRun).save.toString()).toBe(asLibrary);
     expect(stagingSlotObjects(bucket, {}).save.toString()).toBe(asLibrary);
     setStagingBucketForTests(bucket);
     try {
-      expect(stagingSlotObjects(bucket, { CAELO_PROVIDER: "gcp-firebase" }).save.toString()).toBe(
-        asLibrary,
-      );
+      expect(stagingSlotObjects(bucket, admin).save.toString()).toBe(asLibrary);
     } finally {
       setStagingBucketForTests(null);
     }

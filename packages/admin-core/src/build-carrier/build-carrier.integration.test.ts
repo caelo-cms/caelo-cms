@@ -61,7 +61,7 @@ import { inProcessJobLauncher } from "../reporting-jobs/in-process.js";
 import { JOB_MAINS } from "../reporting-jobs/job-mains.js";
 import { createJobReporter, type ReportTransport } from "../reporting-jobs/job-reporter.js";
 import type { AdminJobDeps } from "../reporting-jobs/kind.js";
-import type { JobLauncher } from "../reporting-jobs/launcher.js";
+import { type JobLauncher, startReportingJob } from "../reporting-jobs/launcher.js";
 import { runJobAttempt } from "../reporting-jobs/run-job.js";
 import { carryBuild, executeBuild, operatorStopOf } from "./carry.js";
 import { stageOrderInputSchema } from "./order.js";
@@ -778,6 +778,13 @@ describe("a build inside the request its carrier holds open (#1574)", () => {
     const id = crypto.randomUUID();
     const created = await createOrder(id, "deploy.trigger", { targetName: "staging" });
     if (!created.ok) throw new Error(describeError(created.error));
+    // A carried order: its carrier job is started (and never reports here).
+    // Epic #1872 — an order without one is built in its caller's request,
+    // which the give-up leaves alone (the tests of that below).
+    const started = await startReportingJob(deps(), "build", id, {
+      launcher: watchingLauncher().launcher,
+    });
+    expect(started.outcome).toBe("started");
     const claimed = await execute(registry, adapter, SYSTEM, "build_orders.claim", { id });
     if (!claimed.ok) throw new Error(describeError(claimed.error));
     const targets = (await withSql(

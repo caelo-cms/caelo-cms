@@ -961,8 +961,13 @@ export function stagingSlotObjects(
   bucket: Bucket,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): SlotObjects {
-  const cloud = env.CAELO_PROVIDER === "gcp" || env.CAELO_PROVIDER === "gcp-firebase";
-  return cloud && !bucketForTests ? jsonApiSlotObjects(bucket.name) : librarySlotObjects(bucket);
+  const provider = env.CAELO_PROVIDER === "gcp" || env.CAELO_PROVIDER === "gcp-firebase";
+  // The JSON API client takes its token from the metadata server, which
+  // answers on Cloud Run (it sets K_SERVICE on a service, CLOUD_RUN_JOB on a job).
+  const onCloudRun = Boolean(env.K_SERVICE?.trim() || env.CLOUD_RUN_JOB?.trim());
+  return provider && onCloudRun && !bucketForTests
+    ? jsonApiSlotObjects(bucket.name)
+    : librarySlotObjects(bucket);
 }
 
 /** The private staging bucket the admin's env names. */

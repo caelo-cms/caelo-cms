@@ -706,12 +706,6 @@ class FirebaseBuildUpload implements BuildUpload {
   readonly #slot: GcsSlotSync | null;
   /** #1883 — the run whose build this is: the slot's checkpoints name it for its files. */
   readonly #runId: string;
-  /**
-   * Epic #1872 — a Stage's deletion of the preview channels older releases
-   * left (#1331), started when the upload opens so it runs beside the
-   * build: {@link legacyPreviewsLeft} waits for it before the Stage counts.
-   */
-  #previews: Promise<readonly { readonly channel: string; readonly error: string }[]> | null = null;
 
   private constructor(
     site: string,
@@ -748,28 +742,7 @@ class FirebaseBuildUpload implements BuildUpload {
       body: JSON.stringify({}),
       token: await token(),
     });
-    const upload = new FirebaseBuildUpload(site, token, created.name, slot, args.runId);
-    if (args.target.env === "staging") upload.#startRetiringPreviews();
-    return upload;
-  }
-
-  #startRetiringPreviews(): void {
-    const retiring = retireLegacyPreviewChannels();
-    // Told where it is awaited (legacyPreviewsLeft); never as an unhandled rejection.
-    retiring.catch(() => undefined);
-    this.#previews = retiring;
-  }
-
-  /**
-   * #1331 — the preview channels of older releases still there after this
-   * Stage deleted them: waits for the deletion started when the upload
-   * opened, or starts it now. Rejects when the channels could not be listed.
-   */
-  legacyPreviewsLeft(): Promise<readonly { readonly channel: string; readonly error: string }[]> {
-    if (this.#previews === null) this.#startRetiringPreviews();
-    return this.#previews as Promise<
-      readonly { readonly channel: string; readonly error: string }[]
-    >;
+    return new FirebaseBuildUpload(site, token, created.name, slot, args.runId);
   }
 
   describe(references: AssetReferences): void {
@@ -1574,15 +1547,19 @@ export const firebaseHostingPublisher: StaticPublisher = {
     try {
       const filled = await uploadOf(upload, buildDir, { runId, target, servedStagingLocation });
       timer.lap("upload-files");
+      // #1331 — no preview channel of an older release stays reachable.
+      // Epic #1872 — deleted beside the version's finish (its last files,
+      // the assets, the config, the staging slot), not after it.
+      const previews = target.env === "staging" ? retireLegacyPreviewChannels() : null;
+      // Told below, where it is awaited; never as an unhandled rejection.
+      previews?.catch(() => undefined);
       // Finalized, never released: an unreleased version is served nowhere.
       // Publish live releases exactly this version (promoteToProduction).
       const version = await filled.finish({ target, timer, runId });
-      // #1331 — no preview channel of an older release stays reachable.
       // A channel left behind is a public, ungated path to staged pages, so
       // the Stage does not succeed while one is still there.
-      if (target.env === "staging") {
-        // Epic #1872 — deleted beside the build since the upload opened.
-        const left = await filled.legacyPreviewsLeft();
+      if (previews !== null) {
+        const left = await previews;
         timer.lap("retire-previews");
         if (left.length > 0) {
           throw new Error(
