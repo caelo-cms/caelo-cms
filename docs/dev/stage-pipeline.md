@@ -1478,3 +1478,175 @@ text; the placements statement and the nested-instances statement share it.
 
 **A shard's collections** with the heap-growth rule: 0.3 to 0.4 s per Stage
 at 7,240 pages and about 2 s at 50,000, of 228 to 300 s of shard CPU.
+
+### The cloud's bounds (gcp-firebase, 2026-12-18)
+
+The same Stages on a scratch gcp-firebase install of 0.12.38-rc.1 (50,000
+pages, `--history searchviu --history-factor 0.1 --plugins none
+--header-menu --article-kb 14`, a 5.8 GB database on db-f1-micro, 5 render
+tasks) took 4 to 8 times what the harness measured (run 49949408474, 3
+shards):
+
+| Stage | cloud | harness | where the cloud's time went |
+|---|---|---|---|
+| cold | 1,992 s | 259.5 s | the content stream 1,890 s against 221 s |
+| update | 510 s | 206 s | the intake 386 s against 38 s; 225 s of admin CPU in the chunk loop against 32 s |
+| header menu | 484 s | 197 s | the intake 376 s against 35 s; 220 s of admin CPU against 31 s |
+
+Phase by phase, besides those: the shards' compose, quality facts and CSP
+scan took 1.5 to 1.6 times the CPU (Cloud Run's vCPU against the runner's
+Xeon Platinum 8573C); the record's statement groups 230 ms a chunk against
+59 ms; the faces and the entries segments 13.5 and 13.7 s (256 bucket
+writes each, one after another), the bundle, the heads of reused chunks
+and the publish a few seconds each. Nothing of that is in the harness: its
+store is a directory, its output a disk, its Postgres 17 has a fifth of a
+runner core to itself.
+
+**Cold: Postgres on db-f1-micro.** Cloud SQL's CPU sat at 17–18 % through
+the cold Stage's read and at 13–14 % through the update's (10–11 % with the
+database idle): of the f1-micro's sustained fifth of a core, Cloud SQL's
+own processes take about half. The first three minutes ran at 26–30 % (the
+shared core's burst) and read 17,600 pages; then 1,200 pages a minute. The
+read itself, measured locally on the same fixture (Postgres 16 at 0.2
+vCPU and 614 MB, caches dropped, the read alone):
+
+| chunks cut | wall | Postgres CPU per page | blocks per page from outside shared buffers | disk reads per page |
+|---|---|---|---|---|
+| by page id | 471 s | 1.87 ms | 14.2 | 6.6 (3.4 GB) |
+| in the order the pages' placements lie on disk | 319 s | 1.27 ms | 3.6 | 1.9 (1.2 GB) |
+
+By page id every chunk touched about 400 random blocks of `page_modules`
+and of `content_instances`, so a 24 MB table was read 40 times over and
+the 729 MB heap 3.5 times. In the order of the rows on disk the heap is
+read about once. Both runs were Postgres-CPU-bound (CPU = 0.2 × wall).
+
+Where a chunk's Postgres time goes (warm, `EXPLAIN (ANALYZE, BUFFERS)`, a
+chunk in disk order, per 200 pages): the placements 41 ms (the joins 13 ms,
+the rest detoasting and writing out the articles' values), the nested
+instances 33 ms (6,400 primary-key probes 23 ms), the SEO rows 5 ms, the
+withheld contents 1.5 ms, planning 1 to 2 ms per statement. The floor of
+any design that reads the same columns, a sequential pass over everything
+a cold Stage needs: 0.30 to 0.37 ms a page locally (`content_instances`
+without values 0.06, its values' detoast 0.06 with pglz and 0.02 with lz4,
+`jsonb_out` and sending the text the rest, `page_modules`, `pages` and
+`pages_seo` 0.01). `jsonb_out` costs more than the detoast: the article
+bodies as raw strings (`->>`) took 1.8 s of Postgres user CPU against 4.1
+s as `values::text`.
+
+**The 270 write IOPS** during the read are not the read's: after a vacuum
+the local read wrote nothing (`wal_fpi` 0, no backend writes). What wrote
+on Cloud SQL is open; the next cloud run takes these around a Stage (as
+the `postgres` user, before and after, the difference):
+
+```sql
+SELECT backend_type, object, context, reads, writes, writebacks, extends, evictions, fsyncs
+  FROM pg_stat_io WHERE reads + writes + extends + writebacks > 0;
+SELECT wal_records, wal_fpi, wal_bytes, wal_write, wal_sync FROM pg_stat_wal;
+SELECT checkpoints_timed, checkpoints_req, buffers_checkpoint, buffers_clean, buffers_backend
+  FROM pg_stat_bgwriter;
+SELECT datname, temp_files, temp_bytes, blks_read, blks_hit FROM pg_stat_database
+ WHERE datname LIKE 'cms_%';
+SELECT name, setting FROM pg_settings
+ WHERE name IN ('shared_buffers', 'effective_cache_size', 'work_mem', 'checkpoint_timeout',
+                'max_wal_size', 'wal_log_hints', 'data_checksums', 'full_page_writes',
+                'default_toast_compression', 'effective_io_concurrency');
+```
+
+and Cloud SQL's `database/disk/{read,write}_ops_count`,
+`database/memory/components` and `database/cpu/reserved_cores` over the
+same minutes.
+
+**What the next cloud run captures to settle Postgres's CPU share.** The
+cold budget rests on Postgres getting about 0.075 vCPU of the f1-micro
+(0.2 sustained, less Cloud SQL's own processes) on a core 1.6 times slower
+than the runner's. Each of these, 60 s aligned, from ten minutes before
+each Stage to ten minutes after it:
+
+- `cloudsql.googleapis.com/database/cpu/usage_time` (CPU seconds per
+  second, no denominator to guess), `cpu/utilization` and
+  `cpu/reserved_cores` (what utilization divides by on a shared core);
+- the same over 15 minutes with the database idle: the admin at zero
+  instances and no scheduler tick (Cloud SQL's own share);
+- a CPU probe inside Postgres, as the `postgres` user, before the Stages:
+  `SELECT clock_timestamp(), sum(i) FROM generate_series(1, 20000000) i`
+  in a loop for 15 minutes, one line each. Its duration against the same
+  statement on the runner gives the burst and the sustained share
+  Postgres gets, and the core's speed, in one number each;
+- `database/memory/components` (`cache`, `usage`, `free`): how much of the
+  614 MB is left for the page cache;
+- `database/disk/{read,write}_{ops,bytes}_count` and `disk/bytes_used`,
+  `disk/quota` (the disk's size: autoresize may have grown it);
+- the pg_stat SQL above, before and after each Stage, and
+  `pg_stat_statements` (`total_exec_time`, `shared_blks_read`,
+  `blk_read_time` per statement) reset before each.
+
+**Update and header menu: the admin's intake.** The admin took chunks in
+one at a time, 1.54 s each: eight sequential bucket round trips for the
+chunk's result, pack index, pack and facts, then the files (each gzipped
+at Hosting's level, hashed, written to the staging slot through
+`@google-cloud/storage` and uploaded to Hosting), then the statement
+group's transaction and the deletes. The render tasks were busy about 150
+s of a 433 s loop. A scratch measurement of the slot's library writes: 150
+ms of CPU per 200 files against 30 ms for the same bytes through `fetch`
+(about 0.6 ms a file, 0.35 to 0.45 s a chunk on a Cloud Run vCPU).
+
+### The harness as Google Cloud runs it (`stage-time.yml` `cloud`)
+
+With `smallest_install` and `cloud`, each part is set and read back:
+
+| Part | Setting | From |
+|---|---|---|
+| Postgres | `postgres:16-alpine` | Cloud SQL's `POSTGRES_16` (the stacks) |
+| Postgres's CPU | 0.2 × (1 − 0.5) / 1.6 vCPU (`cpu.max` 6250 100000) | the f1-micro's sustained share, less Cloud SQL's own processes (`CLOUD_SQL_OWN_SHARE`), on a core 1.6 times slower (`CLOUD_CPU_FACTOR`) |
+| Postgres's disk | `io.max` 600 reads and 600 writes a second, 9.6 MiB/s each way (`scripts/scale-gate/cap-postgres-disk.sh`) | a 20 GB Cloud SQL SSD (`CLOUD_SQL_DISK_GB`) at Persistent Disk SSD's rates per GB |
+| Admin and shards | 1 / 1.6 vCPU each, 2 GiB | Cloud Run's vCPU against this runner's (the shards' compose and facts CPU, 1.5–1.6x) |
+| Bucket and Hosting | `CAELO_BENCH_CLOUD`: each store call a round trip to `scripts/scale-gate/fake-cloud.ts` (a write 55 ms, a read or stat 30 ms, a delete 30 ms, 100 MB/s), each file gzipped, hashed and sent twice as the Firebase upload sends it (`cloud-emulation.ts`); the shards report nothing, so the coordinator polls | the Stages' bucket writes on gcp-firebase (the faces' 256 in 13.5 s, a chunk head 61 ms) |
+
+Still missing from the model: TLS on every call, the slot's
+`@google-cloud/storage` writes (the emulation sends both uploads through
+`fetch`, as the slot will once it is changed), the shared core's burst,
+and Cloud SQL's smaller page cache (the container's 614 MB are Postgres's
+alone). `pipeline-bench.ts --cloud <origin>` runs the coordinator against
+the same emulation in one process, to profile it.
+
+`baseline` measures two commits on one runner: the baseline's admin
+(built in a worktree of its own) stages the cold Stage and the sequence,
+then this commit's admin, after Postgres started again with its caches
+dropped, stages them again from a rebuild (`rebuild`: the cold Stage's
+change with "Build everything again"). The shards run this commit's code
+in both passes.
+
+### A seed by dump and restore
+
+Seeding the fixture on the scratch install's Cloud SQL took 11 h 16 min.
+`scripts/scale-gate/seed-dump.sh <dir>`, run from a checkout of the release
+the install runs, seeds the same fixture into a Postgres 16 container and
+writes `cms_admin.dump`, `cms_public.dump`, `cms_public_staging.dump`
+(`pg_dump -Fc`, 586 MB for cms_admin at 50,000 pages) and the
+`fixture.json` the scenarios drive (its MCP tokens work on the install
+the dumps go to; its AI provider and mail transport are sealed with the
+fixture's key, which the install cannot open, and a Stage reads neither).
+
+Into a scratch install's Cloud SQL, from a VM in the install's network
+(the seeding VM of the 2026-12-17 run: `e2-small`, `postgresql-client-16`),
+for each of the three databases, as `admin_role` (it owns them and every
+object in them; its password is the install's secret):
+
+```sh
+psql "$URL" -c 'DROP SCHEMA public CASCADE' -c 'CREATE SCHEMA public'
+pg_restore --no-owner --exit-on-error --jobs 2 -d "$URL" "$db.dump"
+psql "$URL" -c 'ANALYZE'
+```
+
+No step needs a superuser: the tables, policies, `FORCE ROW LEVEL
+SECURITY`, triggers and `pg_trgm` (a trusted extension) are created by
+their owner, and the data is copied before the policies and triggers
+exist. Checked locally: the 50,000-page dump restored as `admin_role` in
+3 min 22 s with all 339 policies and 337 triggers. On db-f1-micro the
+index builds take longer; a restore during a temporary larger tier is an
+option the maintainer decides. The dump's `__drizzle_migrations` must
+equal the install's (the same release); the install's own settings live
+in its environment and secrets, not in these tables, and the fixture
+brings an Owner (its login is in `fixture.json`), so the install's Owner
+setup link is not used. Then roll the admin (a new revision) so it reads
+the restored rows.
