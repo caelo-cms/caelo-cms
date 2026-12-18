@@ -180,18 +180,21 @@ export {
 } from "./pipeline/consumers.js";
 export { CONTENT_READ_CODE, heldInstancesOf } from "./pipeline/content.js";
 export {
+  type ChunkContent,
+  CONTENT_FORMAT,
+  chunkContentSchema,
+} from "./pipeline/content-format.js";
+export {
   type EntriesRules,
   type PlannedEntriesPage,
   pageEntriesIssues,
 } from "./pipeline/entries-check.js";
 export {
   CHUNK_PAGES,
-  type ChunkContent,
   type ChunkHead,
   type ChunkInput,
   type ChunkRef,
   type ChunkResult,
-  chunkContentSchema,
   chunkResultSchema,
   type Finding,
   INPUT_POLL_MS,

@@ -27,15 +27,13 @@ import { type PageRow, parseContentValues } from "../page-batch.js";
 import { readSeoBundleRows } from "../seo-rows.js";
 import { CONTENT_READ_CODE, contentSeoOf } from "./content.js";
 import {
-  CHUNK_PAGES,
   type ChunkContent,
-  type ChunkHead,
   type ChunkInstance,
   type ChunkPlacement,
+  CONTENT_FORMAT,
   type ContentPage,
-  type ModuleDefinitionRow,
-  PIPELINE_FORMAT,
-} from "./formats.js";
+} from "./content-format.js";
+import { CHUNK_PAGES, type ChunkHead, type ModuleDefinitionRow } from "./formats.js";
 import { moduleRowOf } from "./site-inputs.js";
 
 const iso = (v: string | Date): string => (v instanceof Date ? v : new Date(v)).toISOString();
@@ -238,7 +236,7 @@ export async function readChunkContent(
   }
 
   return {
-    content: { v: PIPELINE_FORMAT, code: CONTENT_READ_CODE, pages, instances },
+    content: { v: CONTENT_FORMAT, code: CONTENT_READ_CODE, pages, instances },
     modules: [...overrides.values()].sort((a, b) => (a.id < b.id ? -1 : 1)),
     gone,
   };

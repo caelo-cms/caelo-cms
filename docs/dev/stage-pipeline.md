@@ -13,12 +13,15 @@ the shard, and whatever starts shards (a child process on a self-hosted
 install, a container job on a cloud install). Status: **work in progress on
 `program/stage-pipeline`**. The formats of sections 3 to 8 and the interfaces
 of sections 9 and 10 are version 2 (version 1 kept a pack's files plain and
-named the pack's digest in the result) and fixed; a change to them raises the
-version and is announced. Sections 11 to 13 describe the admin's own side and
+named the pack's digest in the result; the content object of section 6 keeps
+a version of its own, 1) and fixed; a change to them raises the version and
+is announced. Sections 11 to 13 describe the admin's own side and
 still move.
 
-The schemas live in `apps/static-generator/src/pipeline/formats.ts` (Zod);
-this page describes them, the code decides.
+The schemas live in `apps/static-generator/src/pipeline/formats.ts` (Zod),
+and the content object's in `content-format.ts`: it is the one object a
+later run reads, so it carries a version of its own (section 6). This page
+describes them, the code decides.
 
 ## 1. When the pipeline builds
 
@@ -228,9 +231,10 @@ rows of up to 200 pages, and nothing else:
 
 ```jsonc
 {
-  "v": 2,
+  // The content object's own format version (`CONTENT_FORMAT`), not the run's.
+  "v": 1,
   // The code of the read that wrote it (`CONTENT_READ_CODE`).
-  "code": "fb8f…",
+  "code": "aaee…",
   "pages": {
     "<page id>": {
       // The page's `pages` and `pages_seo` columns as the SEO pass reads
@@ -295,7 +299,12 @@ when all of this holds:
   again, and what changed since the last Stage can be followed page by page;
 - the kept objects were written by this release's content read
   (`CONTENT_READ_CODE`, a digest of the files that decide what an object
-  holds; `content-code.test.ts`);
+  holds; `content-code.test.ts`). Those files include the object's schema
+  and its version (`content-format.ts`, which imports nothing but zod), so
+  an object the coordinator reuses always parses: a run format that changes
+  only the pack or the result keeps the kept objects, and a change to the
+  object itself is a new code, after which the next Stage reads every page
+  again instead of failing on the objects it kept;
 - none of the page's own keys changed: its `page:` key (the page's row, its
   SEO row, its terms, its placements) and the keys of the content instances
   it holds by structure. This is asked after the bundle is read, against
@@ -371,7 +380,11 @@ bytes. Hosting is handed the member's DEFLATE stream in a header of the
 coordinator's own (MTIME 0, XFL 0, OS 3: a member written on Linux, as the
 shards' are, keeps its bytes), and the publisher computes the SHA-256 it is
 keyed by over exactly the bytes it uploads; a shard names no hash of a
-member.
+member. Nothing keeps a member once the output has it: beyond the pack, which
+the intake's byte budget holds, the coordinator holds one file's inflated
+bytes and gzip at a time (and what the publisher's upload window holds), so
+a page the CSP scan reads (section 8) is inflated a second time for the
+output rather than kept.
 
 `PackPage`:
 

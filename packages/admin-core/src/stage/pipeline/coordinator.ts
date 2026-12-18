@@ -1908,28 +1908,29 @@ export async function runPipelineBuild(
             `the files of chunk ${index} would inflate to ${plainBytes} bytes, more than the ${SHARD_OBJECT_LIMITS.packPlain} a chunk's files may hold, and are refused unread. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
           );
         }
-        /** Each file inflated and checked once (pack-member.ts), as it is first needed. */
-        const taken = new Map<PackFile, PackMember>();
+        /**
+         * One file inflated and checked (pack-member.ts). Nothing keeps it:
+         * the intake's budget holds the pack's bytes, and a file's inflated
+         * bytes and its gzip copy live only while that one file is scanned
+         * or handed over. The few pages the CSP scan reads are inflated
+         * again for the output.
+         */
         const memberOf = (file: PackFile): PackMember => {
-          let member = taken.get(file);
-          if (member === undefined) {
-            const at = performance.now();
-            try {
-              member = takeMember(
-                packFileBytes(pack, file),
-                file.size,
-                `${file.path} in the pack of chunk ${index}`,
-              );
-            } catch (e) {
-              if (!(e instanceof PackMemberError)) throw e;
-              throw new PipelineRunError(
-                `${e.message}, and the pack is refused. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
-              );
-            }
-            taken.set(file, member);
+          const at = performance.now();
+          try {
+            return takeMember(
+              packFileBytes(pack, file),
+              file.size,
+              `${file.path} in the pack of chunk ${index}`,
+            );
+          } catch (e) {
+            if (!(e instanceof PackMemberError)) throw e;
+            throw new PipelineRunError(
+              `${e.message}, and the pack is refused. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
+            );
+          } finally {
             inflateMs += performance.now() - at;
           }
-          return member;
         };
         const expected = new Map(
           (chunks[index] as PageRow[]).map((p) => [

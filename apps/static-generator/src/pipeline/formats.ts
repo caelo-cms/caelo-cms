@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Epic #1872 — the objects of one Stage pipeline run, version 1
+ * Epic #1872 — the objects of one Stage pipeline run, version 2
  * (`docs/dev/stage-pipeline.md`): the run manifest the coordinator writes,
  * the chunk input it streams, the pack and result a shard writes per chunk,
- * and a shard's summary.
+ * and a shard's summary. The content object, the one object a later run
+ * reads, is `content-format.ts`.
  *
  * The coordinator (the admin, the only process with a database) and the
  * shards (no database, no secret) share nothing but these objects, each
@@ -17,6 +18,12 @@
 import { phaseTimingSchema } from "@caelo-cms/shared";
 import { z } from "zod";
 import { pageEntriesSchema } from "../build-record/entries.js";
+import {
+  chunkInstanceSchema,
+  chunkPlacementSchema,
+  seoRowSchema,
+  uuidSchema as uuid,
+} from "./content-format.js";
 
 /**
  * The format version every object of a run carries. 2: a pack holds each
@@ -36,7 +43,6 @@ export const SEGMENT_NAMES = ["site", "targets", "pages", "media", "verdicts"] a
 export type SegmentName = (typeof SEGMENT_NAMES)[number];
 
 const sha256Hex = z.string().regex(/^[0-9a-f]{64}$/);
-const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
 /**
  * An object's URL. The scheme decides the transport (`transports.ts`): a
  * shard ships `file` and `https` and takes further schemes by registration
@@ -147,40 +153,6 @@ export const moduleDefinitionRowSchema = z
   .strict();
 export type ModuleDefinitionRow = z.infer<typeof moduleDefinitionRowSchema>;
 
-const contentValues = z.record(z.string(), z.unknown()).nullable();
-
-export const chunkPlacementSchema = z
-  .object({
-    /** Block name. */
-    b: z.string(),
-    /** Position in the block. */
-    p: z.number().int(),
-    /** Module id. */
-    m: uuid,
-    /** Content instance id. */
-    i: uuid,
-    /** The instance's `updated_at`, ISO. */
-    u: z.string(),
-    s: z.enum(["synced", "unsynced"]),
-    /** The page keeps this placement's content out of snippets. */
-    n: z.boolean(),
-    /** The instance's values (null: none stored). */
-    v: contentValues,
-  })
-  .strict();
-export type ChunkPlacement = z.infer<typeof chunkPlacementSchema>;
-
-export const chunkInstanceSchema = z.object({ m: uuid, u: z.string(), v: contentValues }).strict();
-/** A content instance a page reaches through a module or module-list field. */
-export type ChunkInstance = z.infer<typeof chunkInstanceSchema>;
-
-/**
- * A page's SEO row as the SEO pass reads it (`seo-pass.ts` `PageSeoBundle`),
- * written by the coordinator and parsed by the pass in the shard; the
- * schema of its inside is the pass's own.
- */
-const seoRow = z.record(z.string(), z.unknown());
-
 export const chunkPageSchema = z
   .object({
     id: uuid,
@@ -190,7 +162,7 @@ export const chunkPageSchema = z
     status: z.enum(["draft", "published"]),
     templateId: uuid,
     layoutId: uuid,
-    seo: seoRow,
+    seo: seoRowSchema,
     placements: z.array(chunkPlacementSchema),
   })
   .strict();
@@ -231,41 +203,6 @@ export const chunkHeadSchema = z
   })
   .strict();
 export type ChunkHead = z.infer<typeof chunkHeadSchema>;
-
-/**
- * A page's own rows as a content object keeps them: its `pages` and
- * `pages_seo` columns (the SEO pass's row without what the page type adds)
- * and its placements with their values.
- */
-export const contentPageSchema = z
-  .object({
-    /**
-     * `readSeoBundleRows`' row without `type_seo` and `own_rows_at`, which
-     * follow the page type and are added from the bundle; `page_rows_at` is
-     * the later of the page's and its SEO row's `updated_at`.
-     */
-    seo: seoRow,
-    placements: z.array(chunkPlacementSchema),
-  })
-  .strict();
-export type ContentPage = z.infer<typeof contentPageSchema>;
-
-/**
- * A content object: the own rows of up to 200 pages and the content
- * instances their placements list in their stored values, at any depth.
- * Nothing in it follows from a row another page shares, so it holds for a
- * page exactly as long as none of the page's own rows changed.
- */
-export const chunkContentSchema = z
-  .object({
-    v: z.literal(PIPELINE_FORMAT),
-    /** The code of the read that wrote it (`CONTENT_READ_CODE`). */
-    code: z.string(),
-    pages: z.record(z.string(), contentPageSchema),
-    instances: z.record(z.string(), chunkInstanceSchema),
-  })
-  .strict();
-export type ChunkContent = z.infer<typeof chunkContentSchema>;
 
 export const chunkInputSchema = z
   .object({

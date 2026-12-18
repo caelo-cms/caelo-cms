@@ -19,11 +19,11 @@ import { BuildVerdicts } from "../check-verdicts.js";
 import { decodeBundle, sha256Hex } from "./bundle.js";
 import { consumerVersions, renderedPageOf, runConsumers, stageConsumers } from "./consumers.js";
 import { chunkInputOf, heldInstancesOf, type PageTypeSeo } from "./content.js";
+import { chunkContentSchema } from "./content-format.js";
 import {
   type ChunkInput,
   type ChunkRef,
   type ChunkResult,
-  chunkContentSchema,
   chunkHeadSchema,
   chunksOfShard,
   INPUT_POLL_MS,
