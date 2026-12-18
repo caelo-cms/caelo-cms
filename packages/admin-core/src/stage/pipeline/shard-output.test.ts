@@ -15,6 +15,7 @@ import { PipelineRunError } from "./errors.js";
 import {
   readShardFailureNote,
   readShardObject,
+  readSizedShardObject,
   SHARD_OBJECT_LIMITS,
   shardObjectThere,
   withShardNote,
@@ -110,6 +111,84 @@ describe("#1872 — reading a shard's object", () => {
       readShardObject({ store, startedAt: since(1000) }, KEY, "pack", "the pack of chunk 0"),
     ).rejects.toThrow("before this run's shards started");
     expect(store.read).toBe(0);
+  });
+});
+
+describe("perf/stage-cloud-bounds — reading a shard's object of a size its result names", () => {
+  it("reads the object, its metadata and bytes asked at once", async () => {
+    const store = await storeWith((p) => writeFile(p, "pack bytes"));
+    const bytes = await readSizedShardObject(
+      { store, startedAt: since(5000) },
+      KEY,
+      "pack",
+      "the pack",
+      10,
+    );
+    expect(Buffer.from(bytes as Uint8Array).toString()).toBe("pack bytes");
+    expect(store.read).toBe(10);
+  });
+
+  it("an object that is not there is null", async () => {
+    const store = await storeWith(async () => {});
+    expect(
+      await readSizedShardObject({ store, startedAt: since(0) }, KEY, "pack", "the pack", 10),
+    ).toBeNull();
+  });
+
+  it("refuses a size above the limit of its kind before asking the store anything", async () => {
+    const store = await storeWith((p) => writeFile(p, "pack bytes"));
+    const read = readSizedShardObject(
+      { store, startedAt: since(5000) },
+      KEY,
+      "pack",
+      "the pack of chunk 0",
+      SHARD_OBJECT_LIMITS.pack + 1,
+    );
+    await expect(read).rejects.toThrow("more than the 268435456 a shard's pack may hold");
+    expect(store.read).toBe(0);
+  });
+
+  it("refuses an object of another size, having read no more than the size named", async () => {
+    // Larger than named: the range read takes the named bytes, the metadata refuses them.
+    const larger = await storeWith((p) => writeFile(p, "a pack of other bytes"));
+    await expect(
+      readSizedShardObject(
+        { store: larger, startedAt: since(5000) },
+        KEY,
+        "pack",
+        "the pack of chunk 0",
+        10,
+      ),
+    ).rejects.toThrow("and the chunk's result names 10");
+    expect(larger.read).toBeLessThanOrEqual(10);
+    // Shorter than named: the range read fails, the metadata names why.
+    const shorter = await storeWith((p) => writeFile(p, "short"));
+    await expect(
+      readSizedShardObject(
+        { store: shorter, startedAt: since(5000) },
+        KEY,
+        "pack",
+        "the pack of chunk 0",
+        10,
+      ),
+    ).rejects.toThrow("is 5 bytes, and the chunk's result names 10");
+  });
+
+  it("refuses an object created before the run's shards started", async () => {
+    const store = await storeWith(async (p) => {
+      await writeFile(p, "planted!!!");
+      const before = new Date(Date.now() - 60_000);
+      await utimes(p, before, before);
+    });
+    await expect(
+      readSizedShardObject(
+        { store, startedAt: since(1000) },
+        KEY,
+        "pack",
+        "the pack of chunk 0",
+        10,
+      ),
+    ).rejects.toThrow("before this run's shards started");
   });
 });
 

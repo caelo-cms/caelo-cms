@@ -11,8 +11,11 @@
 #
 # The options carry the caps (`--cpus=1 --memory=2g`). BUN_OPTIONS passes
 # through when it is exported (a CPU profile: Bun reads it in the admin
-# and in every generator it spawns); unset, `-e` passes nothing. Run from
-# the repository root with the job's environment.
+# and in every generator it spawns); unset, `-e` passes nothing.
+# STAGE_TIME_ADMIN_BUILD names the admin's build directory under
+# apps/admin (default `build`; `build-base`: a baseline commit's admin,
+# stage-time.yml `baseline`). Run from the repository root with the job's
+# environment.
 
 set -eu
 name=$1
@@ -29,7 +32,7 @@ docker run -d --name "$name" --network host "$@" -e BUN_OPTIONS \
   -e CAELO_COLLECTIONS_LIVE_STORE=file:///workspace/stage-time/collections/live \
   -e CAELO_RELEASE_CHECK=off -e CAELO_UPDATE_SCHEDULER=off -e CAELO_SCHEDULER_CLOCK=off \
   -e CAELO_SEARCH_NOTIFY=off \
-  mirror.gcr.io/oven/bun:1.4.5 bun run build/index.js
+  mirror.gcr.io/oven/bun:1.4.5 bun run "${STAGE_TIME_ADMIN_BUILD:-build}/index.js"
 docker logs -f "$name" >> stage-time/admin.log 2>&1 &
 # Booting on the capped database takes longer: up to five minutes.
 i=0

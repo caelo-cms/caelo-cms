@@ -76,7 +76,12 @@ import {
 } from "./stage-client.ts";
 
 /** What a measured Stage changed first. */
-export type Scenario = "cold" | "update" | "header-menu" | "one-page";
+/**
+ * `rebuild`: the cold Stage's change, staged with "Build everything again"
+ * (every page read from Postgres, as a Stage without a record reads them):
+ * the cold Stage of a second pass on a database the first pass staged.
+ */
+export type Scenario = "cold" | "rebuild" | "update" | "header-menu" | "one-page";
 
 /** The epic's budget table's parts of a Stage (#1872), in milliseconds. */
 export const BREAKDOWN_PARTS = [
@@ -141,6 +146,8 @@ export interface DatabaseTime {
   readonly statements: readonly StatementCost[];
   /** The 10 SQL functions with the most own time. */
   readonly functions: readonly FunctionCost[];
+  /** What Postgres wrote over the window; absent in results written before it was recorded. */
+  readonly writes?: WriteCost;
 }
 
 /** CPU per page of the site (and per page the Stage rendered, when it rendered fewer). */
@@ -186,9 +193,10 @@ export interface AuditTiming {
 }
 
 /** One measured Stage. */
-/** A run's name in the tables: its scenario, and what built it when the result holds both builders. */
+/** A run's name in the tables: its scenario, what built it when the result holds both builders, and its pass's label. */
 function stageName(r: ScenarioRun): string {
-  return r.builder === "pipeline" ? `${r.scenario} (pipeline)` : r.scenario;
+  const name = r.builder === "pipeline" ? `${r.scenario} (pipeline)` : r.scenario;
+  return r.label ? `${name} [${r.label}]` : name;
 }
 
 export interface ScenarioRun {
@@ -199,6 +207,11 @@ export interface ScenarioRun {
    * Absent in results written before the field existed.
    */
   readonly builder?: "generator" | "pipeline";
+  /**
+   * The pass's name (`--label`): a measurement of two admins' pipelines
+   * (stage-time.yml `baseline`) tells its passes apart by it.
+   */
+  readonly label?: string;
   readonly runId: string;
   /** From the `stage_changes` call until its build order was done. */
   readonly wallMs: number;
@@ -321,7 +334,13 @@ async function allStatements(pgPostgres: SQL): Promise<StatementCost[]> {
   const rows = (await pgPostgres.unsafe(`
     SELECT d.datname AS database, s.calls::int AS calls,
            s.total_exec_time::float8 AS "totalMs",
-           round(s.shared_blk_read_time + s.local_blk_read_time + s.temp_blk_read_time)::int AS "readMs",
+           -- Postgres 17 split blk_read_time (16, Cloud SQL's) into shared and local.
+           round(COALESCE((to_jsonb(s) ->> 'shared_blk_read_time')::float8
+                            + (to_jsonb(s) ->> 'local_blk_read_time')::float8,
+                          (to_jsonb(s) ->> 'blk_read_time')::float8, 0)
+                 + s.temp_blk_read_time)::int AS "readMs",
+           (s.shared_blks_read + s.local_blks_read)::bigint::float8 AS "blocksRead",
+           s.wal_bytes::float8 AS "walBytes",
            s.rows::bigint::float8 AS rows,
            regexp_replace(s.query, '\\s+', ' ', 'g') AS query
       FROM pg_stat_statements s JOIN pg_database d ON d.oid = s.dbid
@@ -331,6 +350,8 @@ async function allStatements(pgPostgres: SQL): Promise<StatementCost[]> {
     calls: number;
     totalMs: number;
     readMs: number;
+    blocksRead: number;
+    walBytes: number;
     rows: number;
     query: string;
   }[];
@@ -340,6 +361,8 @@ async function allStatements(pgPostgres: SQL): Promise<StatementCost[]> {
     totalMs: Math.round(r.totalMs),
     meanMs: r.calls === 0 ? 0 : Math.round((r.totalMs / r.calls) * 100) / 100,
     readMs: r.readMs,
+    blocksRead: r.blocksRead,
+    walBytes: r.walBytes,
     rows: r.rows,
     family: familyOf(r.query),
     // Whole: the families can be derived again from the file.
@@ -352,7 +375,105 @@ async function topStatements(pgPostgres: SQL, limit: number): Promise<StatementC
   return (await allStatements(pgPostgres)).slice(0, limit);
 }
 
-type FunctionCounters = Map<string, { calls: number; selfMs: number; totalMs: number }>;
+/** The SQL functions' counters, and what Postgres wrote ({@link WriteCounters}). */
+type FunctionCounters = Map<string, { calls: number; selfMs: number; totalMs: number }> & {
+  writes?: WriteCounters;
+};
+
+/**
+ * perf/stage-cloud-bounds — what Postgres wrote, as counters: the WAL and
+ * the blocks each kind of process wrote (cluster-wide), and per table of
+ * cms_admin the rows inserted, updated (HOT or not) and deleted with its
+ * number of indexes.
+ */
+interface WriteCounters {
+  readonly walBytes: number;
+  readonly walFpi: number;
+  readonly blocksWritten: ReadonlyMap<string, number>;
+  readonly tables: ReadonlyMap<
+    string,
+    { ins: number; upd: number; hot: number; del: number; indexes: number }
+  >;
+}
+
+async function writeCounters(pg: SQL): Promise<WriteCounters> {
+  const [wal] = (await pg`
+    SELECT wal_bytes::float8 AS bytes, wal_fpi::float8 AS fpi FROM pg_stat_wal`) as {
+    bytes: number;
+    fpi: number;
+  }[];
+  const io = (await pg`
+    SELECT backend_type AS kind, sum(coalesce(writes, 0))::float8 AS writes
+      FROM pg_stat_io GROUP BY backend_type`) as { kind: string; writes: number }[];
+  const tables = (await pg`
+    SELECT s.relname AS name, s.n_tup_ins::float8 AS ins, s.n_tup_upd::float8 AS upd,
+           s.n_tup_hot_upd::float8 AS hot, s.n_tup_del::float8 AS del,
+           (SELECT count(*)::int FROM pg_index i WHERE i.indrelid = s.relid) AS indexes
+      FROM pg_stat_user_tables s`) as {
+    name: string;
+    ins: number;
+    upd: number;
+    hot: number;
+    del: number;
+    indexes: number;
+  }[];
+  return {
+    walBytes: wal?.bytes ?? 0,
+    walFpi: wal?.fpi ?? 0,
+    blocksWritten: new Map(io.map((r) => [r.kind, r.writes])),
+    tables: new Map(tables.map((t) => [t.name, t])),
+  };
+}
+
+/** What a Stage made Postgres write: its WAL, its blocks, its rows and index entries. */
+export interface WriteCost {
+  readonly walMb: number;
+  readonly walFullPageImages: number;
+  /** 8 KB blocks written to disk, by kind of process (`pg_stat_io`). */
+  readonly blocksWritten: Readonly<Record<string, number>>;
+  readonly rowsWritten: number;
+  /** The index entries the inserts and the updates that were not HOT wrote. */
+  readonly indexEntries: number;
+  /** The tables with the most rows written. */
+  readonly tables: readonly {
+    readonly table: string;
+    readonly inserted: number;
+    readonly updated: number;
+    readonly deleted: number;
+    readonly indexEntries: number;
+  }[];
+}
+
+function writesBetween(before: WriteCounters, after: WriteCounters): WriteCost {
+  const tables = [...after.tables.entries()]
+    .map(([table, a]) => {
+      const b = before.tables.get(table) ?? { ins: 0, upd: 0, hot: 0, del: 0, indexes: 0 };
+      const inserted = a.ins - b.ins;
+      const updated = a.upd - b.upd;
+      const cold = updated - (a.hot - b.hot);
+      return {
+        table,
+        inserted,
+        updated,
+        deleted: a.del - b.del,
+        indexEntries: (inserted + cold) * a.indexes,
+      };
+    })
+    .filter((t) => t.inserted + t.updated + t.deleted > 0)
+    .sort((x, y) => y.inserted + y.updated + y.deleted - (x.inserted + x.updated + x.deleted));
+  return {
+    walMb: Math.round(((after.walBytes - before.walBytes) / 2 ** 20) * 10) / 10,
+    walFullPageImages: after.walFpi - before.walFpi,
+    blocksWritten: Object.fromEntries(
+      [...after.blocksWritten.entries()]
+        .map(([kind, n]) => [kind, n - (before.blocksWritten.get(kind) ?? 0)] as const)
+        .filter(([, n]) => n > 0),
+    ),
+    rowsWritten: tables.reduce((n, t) => n + t.inserted + t.updated + t.deleted, 0),
+    indexEntries: tables.reduce((n, t) => n + t.indexEntries, 0),
+    tables: tables.slice(0, 8),
+  };
+}
 
 async function functionCounters(pg: SQL): Promise<FunctionCounters> {
   const rows = (await pg`
@@ -364,7 +485,11 @@ async function functionCounters(pg: SQL): Promise<FunctionCounters> {
     self: number;
     total: number;
   }[];
-  return new Map(rows.map((r) => [r.name, { calls: r.calls, selfMs: r.self, totalMs: r.total }]));
+  const counters: FunctionCounters = new Map(
+    rows.map((r) => [r.name, { calls: r.calls, selfMs: r.self, totalMs: r.total }]),
+  );
+  counters.writes = await writeCounters(pg);
+  return counters;
 }
 
 function functionsBetween(before: FunctionCounters, after: FunctionCounters): FunctionCost[] {
@@ -403,8 +528,12 @@ async function databaseTime(
   triggers: ReadonlySet<string>,
 ): Promise<DatabaseTime> {
   const statements = await allStatements(pgPostgres);
-  const functions = functionsBetween(functionsBefore, await functionCounters(pg));
+  const after = await functionCounters(pg);
+  const functions = functionsBetween(functionsBefore, after);
   return {
+    ...(functionsBefore.writes && after.writes
+      ? { writes: writesBetween(functionsBefore.writes, after.writes) }
+      : {}),
     statementMs: statements.reduce((sum, st) => sum + st.totalMs, 0),
     families: familiesOf(statements),
     triggerFunctionsMs: functions
@@ -818,6 +947,31 @@ export function perPageOf(
   };
 }
 
+/**
+ * perf/stage-cloud-bounds — the pipeline's shards' CPU per page they
+ * rendered, by step: composing, the quality facts, the CSP scan, and all
+ * of it (the shards' phases, without their start). Null for a Stage the
+ * generator built or that rendered no page.
+ */
+export function shardCpuPerPage(
+  phases: readonly RunPhase[],
+  rendered: number,
+): { compose: number; facts: number; csp: number; all: number } | null {
+  const shard = phases.filter(
+    (p) => /^(deploy\.)?generator\.shard\./.test(p.phase) && !/\.shard\.start\./.test(p.phase),
+  );
+  if (shard.length === 0 || rendered === 0) return null;
+  const cpu = (pattern: RegExp) =>
+    shard.filter((p) => pattern.test(p.phase)).reduce((sum, p) => sum + (p.cpuMs ?? 0), 0);
+  const per = (ms: number) => Math.round((ms / rendered) * 100) / 100;
+  return {
+    compose: per(cpu(/\.shard\.compose$/)),
+    facts: per(cpu(/\.shard\.consumer\.quality:facts$/)),
+    csp: per(cpu(/\.shard\.csp-scan$/)),
+    all: per(cpu(/./)),
+  };
+}
+
 /** The change a scenario makes before its Stage. */
 async function change(
   scenario: Scenario,
@@ -825,7 +979,7 @@ async function change(
   tool: ToolCall,
   ids: { articleModuleId: string; menuItemId: string; pages: readonly string[] },
 ): Promise<void> {
-  if (scenario === "cold") {
+  if (scenario === "cold" || scenario === "rebuild") {
     await tool("update_modules_many", {
       items: [
         {
@@ -881,8 +1035,8 @@ const statementCell = (query: string) =>
 /** One run's phase table: wall, CPU, throttled time and peak memory per phase. */
 export function formatPhaseUse(rows: readonly PhaseUse[]): string[] {
   const lines = [
-    "| phase | wall s | admin CPU s | of it: process / generator s | PG CPU s | PG throttled s | admin peak MB (anon) | PG peak MB (anon) | process peak RSS MB |",
-    "|---|---|---|---|---|---|---|---|---|",
+    "| phase | wall s | admin CPU s | of it: process / generator s | PG CPU s | PG throttled s | PG disk reads / writes per s | admin peak MB (anon) | PG peak MB (anon) | process peak RSS MB |",
+    "|---|---|---|---|---|---|---|---|---|---|",
   ];
   for (const r of rows) {
     const name = r.level === 1 ? `&nbsp;&nbsp;${r.phase}` : r.phase;
@@ -891,8 +1045,10 @@ export function formatPhaseUse(rows: readonly PhaseUse[]): string[] {
         ? "–"
         : `${cell(r.processCpuSeconds)} / ${cell(r.generatorCpuSeconds)}`;
     const peak = (m: number | null, a: number | null) => (m === null ? "–" : `${m} (${a ?? "–"})`);
+    const iops =
+      r.postgresReadIops === null ? "–" : `${r.postgresReadIops} / ${r.postgresWriteIops ?? "–"}`;
     lines.push(
-      `| ${name} | ${seconds(r.ms)} | ${cell(r.adminCpuSeconds)} | ${own} | ${cell(r.postgresCpuSeconds)} | ${cell(r.postgresThrottledSeconds)} | ${peak(r.adminPeakMemoryMb, r.adminPeakAnonMb)} | ${peak(r.postgresPeakMemoryMb, r.postgresPeakAnonMb)} | ${r.processPeakRssMb ?? "–"} |`,
+      `| ${name} | ${seconds(r.ms)} | ${cell(r.adminCpuSeconds)} | ${own} | ${cell(r.postgresCpuSeconds)} | ${cell(r.postgresThrottledSeconds)} | ${iops} | ${peak(r.adminPeakMemoryMb, r.adminPeakAnonMb)} | ${peak(r.postgresPeakMemoryMb, r.postgresPeakAnonMb)} | ${r.processPeakRssMb ?? "–"} |`,
     );
   }
   return lines;
@@ -907,25 +1063,42 @@ export function formatDatabaseTime(
   const pgLine = postgres
     ? ` Postgres CPU ${postgres.cpuSeconds} s, throttled ${postgres.throttledSeconds} s.`
     : "";
+  const w = db.writes;
+  const writesLine = w
+    ? [
+        `${label}: Postgres wrote ${w.walMb} MB of WAL (${w.walFullPageImages} full-page images), blocks to disk ${
+          Object.entries(w.blocksWritten)
+            .map(([kind, n]) => `${kind} ${n}`)
+            .join(", ") || "none"
+        }; ${w.rowsWritten} rows and ${w.indexEntries} index entries written: ${w.tables
+          .map(
+            (t) =>
+              `${t.table} ${t.inserted} in, ${t.updated} up, ${t.deleted} del (${t.indexEntries} index entries)`,
+          )
+          .join("; ")}.`,
+        "",
+      ]
+    : [];
   return [
     `${label}: statements ${seconds(db.statementMs)} s in all.${pgLine} Trigger functions ${seconds(db.triggerFunctionsMs)} s, inside the writes that fired them (not added below).`,
     "",
-    "| family | s | share | calls | rows | statements |",
-    "|---|---|---|---|---|---|",
+    ...writesLine,
+    "| family | s | share | calls | rows | WAL MB | statements |",
+    "|---|---|---|---|---|---|---|",
     ...db.families.map(
       (f) =>
-        `| ${f.family} | ${seconds(f.totalMs)} | ${f.share} % | ${f.calls} | ${f.rows} | ${f.statements} |`,
+        `| ${f.family} | ${seconds(f.totalMs)} | ${f.share} % | ${f.calls} | ${f.rows} | ${f.walMb ?? "–"} | ${f.statements} |`,
     ),
     "",
     `<details><summary>${label}: the ${Math.min(25, db.statements.length)} statements and ${db.functions.length} functions with the most time</summary>`,
     "",
-    "| ms | mean ms | read ms | calls | rows | family | database | statement |",
-    "|---|---|---|---|---|---|---|---|",
+    "| ms | mean ms | read ms | blocks read | calls | rows | family | database | statement |",
+    "|---|---|---|---|---|---|---|---|---|",
     ...db.statements
       .slice(0, 25)
       .map(
         (st) =>
-          `| ${st.totalMs} | ${st.meanMs} | ${st.readMs} | ${st.calls} | ${st.rows} | ${st.family} | ${st.database} | ${statementCell(st.query)} |`,
+          `| ${st.totalMs} | ${st.meanMs} | ${st.readMs} | ${st.blocksRead ?? "–"} | ${st.calls} | ${st.rows} | ${st.family} | ${st.database} | ${statementCell(st.query)} |`,
       ),
     "",
     "| own ms | total ms | calls | function |",
@@ -970,6 +1143,20 @@ export function formatScenarios(result: ScenarioResult): string {
       (r) =>
         `| ${stageName(r)} | ${r.perPage.pages} | ${r.perPage.rendered ?? "all"} | ${cell(r.perPage.postgresCpuMs, 2)} | ${cell(r.perPage.postgresThrottledMs, 2)} | ${cell(r.perPage.adminCpuMs, 2)} |`,
     ),
+    "",
+    "The pipeline's shards' CPU per page they rendered (the work a Stage that renders every page pays on its shards):",
+    "",
+    "| Stage | rendered | compose ms/page | quality facts ms/page | CSP scan ms/page | all shard steps ms/page |",
+    "|---|---|---|---|---|---|",
+    ...result.runs.flatMap((r) => {
+      const rendered = r.perPage.rendered ?? r.perPage.pages;
+      const cost = shardCpuPerPage(r.phases, rendered);
+      return cost === null
+        ? []
+        : [
+            `| ${stageName(r)} | ${rendered} | ${cost.compose} | ${cost.facts} | ${cost.csp} | ${cost.all} |`,
+          ];
+    }),
     "",
     `| Stage | ${BREAKDOWN_PARTS.join(" | ")} |`,
     `|---|${BREAKDOWN_PARTS.map(() => "---").join("|")}|`,
@@ -1019,7 +1206,7 @@ export function formatScenarios(result: ScenarioResult): string {
 
 /** The scenarios of `--sequence` (comma-separated), checked. */
 export function parseSequence(text: string): Scenario[] {
-  const known: readonly Scenario[] = ["cold", "update", "header-menu", "one-page"];
+  const known: readonly Scenario[] = ["cold", "rebuild", "update", "header-menu", "one-page"];
   return text.split(",").map((s) => {
     const scenario = s.trim() as Scenario;
     if (!known.includes(scenario)) {
@@ -1046,6 +1233,7 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
   const sequence: Scenario[] = sequenceArg ? parseSequence(sequenceArg) : ["cold"];
   if (!sequenceArg) for (let i = 0; i < repeat; i += 1) sequence.push("header-menu", "one-page");
   const settleOnly = argv.includes("--settle-only");
+  const label = arg(argv, "--label");
   const settleTimeoutMs = Number(arg(argv, "--settle-timeout-minutes") ?? "120") * 60_000;
   const auditTimeoutMs = Number(arg(argv, "--audit-timeout-minutes") ?? "60") * 60_000;
   const stageTimeoutMs = Number(arg(argv, "--stage-timeout-minutes") ?? "120") * 60_000;
@@ -1144,6 +1332,7 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
           pg,
           tool,
           fixture.pages,
+          scenario === "rebuild" ? { rebuildAll: "measurement: every page read again" } : {},
           async () => {
             read.database = await databaseTime(pg, pgPostgres, functionsBefore, triggers);
           },
@@ -1157,18 +1346,19 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
               const killed = timeline.oomKillsSince();
               if (killed.admin > 0 || killed.postgres > 0) {
                 throw new Error(
-                  `the kernel killed ${killed.admin} process(es) in the admin container and ${killed.postgres} in Postgres's for memory during the Stage (memory.events oom_kill); it would wait without a word`,
+                  `the kernel killed ${killed.admin} process(es) in the admin container and ${killed.postgres} in Postgres's for memory during the Stage (memory.events oom_kill); it would wait without a word. ${timeline.adminAnonCurve()}`,
                 );
               }
               // A container that stopped answers no read: the Stage it ran is over.
               const lost = timeline.snapshot().errors;
               if (lost.length > 0) {
                 throw new Error(
-                  `a container stopped during the Stage (admin: ${await containerState(containers.admin)}; postgres: ${await containerState(containers.postgres)}): ${lost.join("; ")}`,
+                  `a container stopped during the Stage (admin: ${await containerState(containers.admin)}; postgres: ${await containerState(containers.postgres)}): ${lost.join("; ")}. ${timeline.adminAnonCurve()}`,
                 );
               }
+              const anon = timeline.adminAnonMb();
               console.log(
-                `[scenarios] ${scenario} after ${probe.t} s: ${JSON.stringify(probe).slice(0, 4000)}`,
+                `[scenarios] ${scenario} after ${probe.t} s${anon ? ` (admin's own memory ${anon.now} MB, most ${anon.peak} MB)` : ""}: ${JSON.stringify(probe).slice(0, 4000)}`,
               );
             },
           },
@@ -1207,6 +1397,7 @@ export async function measureScenarios(argv: readonly string[]): Promise<Scenari
         const postgres = useBetween(samples.postgres, stage.stagedAt, stage.doneAt);
         return {
           scenario,
+          ...(label ? { label } : {}),
           // The pipeline's build reads the site as a phase of its own.
           builder: stage.phases.some((p) => p.phase.endsWith("generator.read-site"))
             ? "pipeline"

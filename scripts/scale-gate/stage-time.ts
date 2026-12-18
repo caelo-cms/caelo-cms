@@ -168,7 +168,7 @@ async function measure(argv: readonly string[]): Promise<StageTimeResult> {
         },
       ],
     });
-    const run = await stageUntilDone(pg, tool, fixture.pages);
+    const run = await stageUntilDone(pg, tool, fixture.pages, {});
     const n = run.pageCount;
     const phase = (name: string) => run.phases.find((p) => p.phase === name)?.ms ?? NaN;
     const times = {

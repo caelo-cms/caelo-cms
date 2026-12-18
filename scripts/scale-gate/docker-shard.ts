@@ -15,6 +15,13 @@
  * starts tasks of its render job, a self-hosted one child processes.
  *
  *   bun scripts/scale-gate/docker-shard.ts --manifest <file url> --shard <i>
+ *   bun scripts/scale-gate/docker-shard.ts --await-run
+ *
+ * `--await-run` is how the admin's launcher starts shard 0 ahead of its run
+ * (launcher.ts `warm`): the run comes as one line on stdin,
+ * `{"manifest":"<url>","shard":<i>}`, and a stdin that ends without one ends
+ * the script with 0 (the run went elsewhere). The container starts only
+ * then: its boot is not taken ahead here.
  *
  * Environment:
  *   CAELO_BENCH_HOST_WORKSPACE  the checkout's path on the Docker host; it is
@@ -33,8 +40,16 @@ function arg(name: string): string | undefined {
   return at === -1 ? undefined : process.argv[at + 1];
 }
 
+/**
+ * A call to the Docker API. `timeout: false` takes away Bun's idle timeout
+ * (5 minutes without a byte, `BUN_CONFIG_HTTP_IDLE_TIMEOUT`): the logs
+ * follow and the wait stay silent while a shard waits for its input, and a
+ * Stage as slow as the cloud's keeps a shard that long. With the timeout
+ * this script ended with "TimeoutError" while its shard still rendered
+ * (stage-time run 50273056587), a failure no render task has.
+ */
 async function docker(path: string, init: RequestInit = {}): Promise<Response> {
-  return fetch(`http://docker${path}`, { ...init, unix: SOCKET } as RequestInit);
+  return fetch(`http://docker${path}`, { ...init, unix: SOCKET, timeout: false } as RequestInit);
 }
 
 /** Pass the container's output on: stdout lines to stdout, stderr to stderr. */
@@ -56,9 +71,30 @@ async function relayLogs(id: string): Promise<void> {
   }
 }
 
+/** The run a shard started ahead of it is handed on stdin; null: none came. */
+async function awaitedRun(): Promise<{ manifest: string; shard: string } | null> {
+  let text = "";
+  for await (const chunk of process.stdin as AsyncIterable<Uint8Array>) {
+    text += Buffer.from(chunk).toString("utf8");
+    if (text.includes("\n") || text.length > 8192) break;
+  }
+  const line = text.split("\n")[0]?.trim() ?? "";
+  if (line === "") return null;
+  const run = JSON.parse(line) as { manifest?: unknown; shard?: unknown };
+  if (typeof run.manifest !== "string" || !Number.isInteger(run.shard)) {
+    throw new Error(`docker-shard: the run on stdin is not one: ${line.slice(0, 200)}`);
+  }
+  return { manifest: run.manifest, shard: String(run.shard) };
+}
+
 async function main(): Promise<number> {
-  const manifest = arg("manifest");
-  const shard = arg("shard");
+  let manifest = arg("manifest");
+  let shard = arg("shard");
+  if (process.argv.slice(2).join(" ") === "--await-run") {
+    const run = await awaitedRun();
+    if (run === null) return 0;
+    ({ manifest, shard } = run);
+  }
   const hostWorkspace = process.env.CAELO_BENCH_HOST_WORKSPACE;
   if (!manifest || shard === undefined || !hostWorkspace) {
     process.stderr.write(

@@ -23,6 +23,7 @@ import {
   familiesOf,
   familyOf,
   firstWriteTarget,
+  ioOf,
   oomKillsOf,
   RECORD_WRITE,
   runWindows,
@@ -37,6 +38,7 @@ import {
   partOf,
   perPageOf,
   type ScenarioRun,
+  shardCpuPerPage,
 } from "./scale-gate/stage-scenarios.ts";
 import {
   judge,
@@ -246,7 +248,7 @@ describe("the Stage scenarios at the smallest install's caps (#1872, decision 20
     expect(text).toContain("| header-menu | 0.0 | 0.0 | 0.0 | 0.0 | 120.0 |");
     // CPU per page of the site: 50 s of Postgres and 280 s of admin over 50,000 pages.
     expect(text).toContain("| header-menu | 50000 | 50000 | 1.00 | 0.80 | 5.60 |");
-    expect(text).toContain("| key rows | 60.0 | 66.7 % | 4 | 9 | 2 |");
+    expect(text).toContain("| key rows | 60.0 | 66.7 % | 4 | 9 | – | 2 |");
     expect(text).toContain("Trigger functions 1.5 s, inside the writes that fired them");
     // A backslash is escaped before the pipes, so it cannot unescape one.
     expect(text).toContain("| other | cms_admin | `SELECT 'a\\\\' \\|\\| b` |");
@@ -288,6 +290,8 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
   it("takes the page count and the caps as inputs; the nightly stays at 3,620 pages", () => {
     const inputs = workflow.on.workflow_dispatch?.inputs ?? {};
     expect(Object.keys(inputs).sort()).toEqual([
+      "baseline",
+      "cloud",
       "cpu_profile",
       "pages",
       "paired",
@@ -385,12 +389,60 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
     expect(step("Check the inputs")?.run).toContain('case "$STAGE_PLUGINS" in');
   });
 
+  it("as on Google Cloud: Postgres 16, its CPU share and disk capped and read back, the round trips emulated", () => {
+    expect(job?.env?.STAGE_CLOUD).toBe(
+      ["$", "{{ inputs.smallest_install && inputs.cloud && '1' || '' }}"].join(""),
+    );
+    expect(job?.env?.CLOUD_SQL_DISK_GB).toBe("20");
+    const pg = step("Start Postgres (db-f1-micro sized)")?.run ?? "";
+    expect(pg).toContain("postgres:16-alpine");
+    const capRun = step("Vacuum, cap Postgres, start the admin at the smallest install")?.run ?? "";
+    for (const needle of [
+      'expect stage-time-pg cpu.max "$(quota "$pg_cpus") 100000"',
+      'scripts/scale-gate/cap-postgres-disk.sh stage-time-pg "$CLOUD_SQL_DISK_GB"',
+      "scripts/scale-gate/fake-cloud.ts --port 4399",
+      "export CAELO_BENCH_CLOUD=http://127.0.0.1:4399",
+      'expect stage-time-admin cpu.max "$(quota "$node_cpus") 100000"',
+      "export STAGE_TIME_ADMIN_BUILD=build-base",
+    ]) {
+      expect(capRun).toContain(needle);
+    }
+    // A baseline: built in a worktree of its own, then this commit's pass
+    // after Postgres started again with its caches dropped.
+    expect(step("Build the baseline's admin")?.run).toContain(
+      'cp -R "$RUNNER_TEMP/baseline/apps/admin/build" apps/admin/build-base',
+    );
+    const head = step("The same Stages built by this commit (paired against the baseline)");
+    expect(head?.if).toBe("env.STAGE_SCENARIOS == '1' && env.STAGE_BASELINE != ''");
+    expect(head?.run).toContain("echo 3 | sudo tee /proc/sys/vm/drop_caches");
+    // The baseline's pass starts from the same cold state.
+    const first = capRun.indexOf("echo 3 | sudo tee /proc/sys/vm/drop_caches");
+    expect(first).toBeGreaterThan(capRun.indexOf("VACUUM (ANALYZE)"));
+    expect(first).toBeLessThan(capRun.indexOf("scripts/scale-gate/stage-time-admin.sh"));
+    expect(head?.run).toContain('--sequence "rebuild,$STAGE_SEQUENCE"');
+    expect(head?.run).toContain("--label head");
+    expect(parseSequence("rebuild,update")).toEqual(["rebuild", "update"]);
+    // The generator's pass of a paired measurement is not modelled.
+    expect(step("Check the inputs")?.run).toContain(
+      'if [ "$STAGE_CLOUD" = "1" ] && [ "$STAGE_PAIRED" = "1" ]; then',
+    );
+    // The model is the pipeline's: the generator would pay the caps alone.
+    expect(step("Check the inputs")?.run).toContain(
+      'if [ "$STAGE_CLOUD" = "1" ] && [ "$STAGE_PIPELINE" != "1" ]; then',
+    );
+    // This commit's pass has the first pass's caps, also without smallest_install.
+    expect(head?.run).toContain(
+      'if [ "$SMALLEST_INSTALL" = "1" ]; then limits="--cpus=1 --memory=2g --memory-swap=2g"; fi',
+    );
+  });
+
   it("starts the admin under test with what a measured Stage needs", () => {
     const script = readFileSync(join(import.meta.dir, "scale-gate/stage-time-admin.sh"), "utf8");
     for (const needle of [
       "SPDX-License-Identifier: MPL-2.0",
       'docker run -d --name "$name" --network host "$@" -e BUN_OPTIONS',
-      "oven/bun:1.4.5 bun run build/index.js",
+      // A shell expansion, not a template: `$` and `{` joined.
+      ['oven/bun:1.4.5 bun run "$', '{STAGE_TIME_ADMIN_BUILD:-build}/index.js"'].join(""),
       "-e CAELO_PROVIDER=self-hosted",
       "-e CAELO_COLLECTIONS_STAGING_STORE=",
       "-e CAELO_SCHEDULER_CLOCK=off",
@@ -455,6 +507,13 @@ describe("a Stage's resources phase by phase (stage-accounting.ts)", () => {
     memoryBytes: memMb * 2 ** 20,
     anonBytes: (memMb / 2) * 2 ** 20,
     oomKills: 0,
+    // Postgres reads 100 blocks of 8 KB a second and writes 20.
+    io: {
+      readBytes: t * 100 * 8.192,
+      writeBytes: t * 20 * 8.192,
+      readOps: t / 10,
+      writeOps: t / 50,
+    },
   });
   const admin = Array.from({ length: 11 }, (_, i) => sample(1000 + i * 1000, i, 0, 100 + i));
   const postgres = Array.from({ length: 11 }, (_, i) =>
@@ -473,6 +532,10 @@ describe("a Stage's resources phase by phase (stage-accounting.ts)", () => {
       throttledSeconds: 2.4,
       peakMemoryMb: 600,
       peakAnonMb: 300,
+      readIops: 100,
+      writeIops: 20,
+      readMb: 2.3,
+      writeMb: 0.5,
     });
     // Shorter than the interval: the sample nearest to it.
     expect(useBetween(admin, 3100, 3300)?.peakMemoryMb).toBe(102);
@@ -539,11 +602,35 @@ describe("a Stage's resources phase by phase (stage-accounting.ts)", () => {
     expect(compose?.processPeakRssMb).toBe(400);
   });
 
+  it("adds up io.stat over its devices; a cgroup without I/O has none", () => {
+    expect(
+      ioOf(
+        "8:0 rbytes=8192 wbytes=4096 rios=2 wios=1 dbytes=0 dios=0\n259:0 rbytes=8192 wbytes=0 rios=1 wios=0 dbytes=0 dios=0\n",
+      ),
+    ).toEqual({ readBytes: 16_384, writeBytes: 4096, readOps: 3, writeOps: 1 });
+    expect(ioOf("")).toEqual({ readBytes: 0, writeBytes: 0, readOps: 0, writeOps: 0 });
+  });
+
   it("reads anonymous memory from memory.stat and the kills for memory from memory.events", () => {
     expect(anonOf("anon 4096\nfile 8192\n")).toBe(4096);
     expect(() => anonOf("file 1\n")).toThrow("no anon line");
     expect(oomKillsOf("low 0\nhigh 0\nmax 12\noom 1\noom_kill 1\noom_group_kill 0\n")).toBe(1);
     expect(() => oomKillsOf("max 0\n")).toThrow("no oom_kill line");
+  });
+});
+
+describe("the pipeline's shards' CPU per page (perf/stage-cloud-bounds)", () => {
+  it("adds the shards' steps per page rendered, without their start; none for the generator", () => {
+    const phases = [
+      { phase: "generator.shard.compose", ms: 9000, cpuMs: 8000 },
+      { phase: "generator.shard.consumer.quality:facts", ms: 4000, cpuMs: 4000 },
+      { phase: "generator.shard.csp-scan", ms: 1000, cpuMs: 1000 },
+      { phase: "generator.shard.minify", ms: 1000, cpuMs: 1000 },
+      { phase: "generator.shard.start.boot", ms: 3000, cpuMs: 3000 },
+      { phase: "generator.chunks", ms: 20000, cpuMs: 500 },
+    ];
+    expect(shardCpuPerPage(phases, 1000)).toEqual({ compose: 8, facts: 4, csp: 1, all: 14 });
+    expect(shardCpuPerPage([{ phase: "generator.compose", ms: 1, cpuMs: 1 }], 10)).toBeNull();
   });
 });
 
@@ -555,6 +642,9 @@ describe("a Stage's statement families", () => {
         "key rows",
       ],
       ["INSERT INTO stage_page_dep_own_keys (target_id, page_id, key) SELECT $1", "key rows"],
+      // The pipeline's record (epic #1872): its page rows, changes, chunks and keys.
+      ["INSERT INTO stage_pipeline_pages (target_id, page_id) SELECT $1", "build record"],
+      ["UPDATE stage_pipeline_changes SET gen_to = $1 WHERE target_id = $2", "build record"],
       [
         "INSERT INTO stage_reference_pages AS x (target_id, page_id) SELECT $1",
         "reference records",
@@ -612,6 +702,8 @@ describe("a Stage's statement families", () => {
       totalMs,
       meanMs: totalMs / 2,
       readMs: 0,
+      // A MB of WAL for every 100 ms.
+      walBytes: (totalMs / 100) * 2 ** 20,
       rows: 3,
       family,
       query: "q",
@@ -619,8 +711,8 @@ describe("a Stage's statement families", () => {
     expect(
       familiesOf([st("other", 100), st("key rows", 250), st("other", 50), st("key rows", 100)]),
     ).toEqual([
-      { family: "key rows", totalMs: 350, share: 70, calls: 4, rows: 6, statements: 2 },
-      { family: "other", totalMs: 150, share: 30, calls: 4, rows: 6, statements: 2 },
+      { family: "key rows", totalMs: 350, share: 70, calls: 4, rows: 6, walMb: 3.5, statements: 2 },
+      { family: "other", totalMs: 150, share: 30, calls: 4, rows: 6, walMb: 1.5, statements: 2 },
     ]);
   });
 });
