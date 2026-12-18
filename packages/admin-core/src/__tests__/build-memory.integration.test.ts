@@ -552,14 +552,15 @@ describe("#1271 Stage memory is flat in the site's size", () => {
     "1k vs 10k pages with media: flat peak RSS, and no media byte in a Stage that needs none",
     async () => {
       // The warm-up: the first Stage puts the media on Hosting and into one
-      // staging slot, the second into the other one (Stages alternate).
+      // staging slot; epic #1872 — its levelling then copies them into the
+      // other one, server-side, so the second Stage writes none.
       await seedTo(WARM_UP_PAGES);
       const firstWarmUp = await stage();
       const secondWarmUp = await stage();
       expect(firstWarmUp.mediaUploaded).toBe((await mediaHashes()).length);
       expect(firstWarmUp.slotMediaWrites).toBeGreaterThan(0);
       expect(secondWarmUp.mediaUploaded).toBe(0);
-      expect(secondWarmUp.slotMediaWrites).toBe(firstWarmUp.slotMediaWrites);
+      expect(secondWarmUp.slotMediaWrites).toBe(0);
 
       const results = new Map<number, StageResult>();
       for (const n of SIZES) {
