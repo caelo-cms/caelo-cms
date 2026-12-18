@@ -73,6 +73,42 @@ describe("#2053 — the lines a run writes by segment, spilled chunk by chunk", 
     await expect(spill.put(0, [`${idIn("aa", 1)}\ttwo\nlines`])).rejects.toThrow("no page's line");
   });
 
+  // Codex on #2059: a failed run deletes its prefix, and a put still on its
+  // way when the bucket lists it would leave its object behind.
+  it("a run that ends waits for the puts on their way, failed or not, and takes no more", async () => {
+    const inner = await store();
+    const held: (() => void)[] = [];
+    let landed = 0;
+    const slow: PipelineStore = {
+      put: async (key, body) => {
+        await new Promise<void>((resolve) => held.push(resolve));
+        if (key.endsWith("/1.jsonl")) throw new Error("the bucket said no");
+        await inner.put(key, body);
+        landed += 1;
+      },
+      get: (key) => inner.get(key),
+      stat: (key) => inner.stat(key),
+      getRange: (key, start, length) => inner.getRange(key, start, length),
+      delete: (keys) => inner.delete(keys),
+      deletePrefix: (prefix) => inner.deletePrefix(prefix),
+      readUrl: (key) => inner.readUrl(key),
+      writeUrl: (key) => inner.writeUrl(key),
+    };
+    const spill = new LineSpill(slow, (part) => pipelineKeys.spill(RUN, "entries", part));
+    await spill.put(0, [lineOf(idIn("01", 1))]);
+    await spill.put(1, [lineOf(idIn("02", 1))]);
+    let closed = false;
+    const closing = spill.close().then(() => {
+      closed = true;
+    });
+    await Bun.sleep(5);
+    expect(closed).toBeFalse();
+    for (const release of held.splice(0)) release();
+    await closing;
+    expect(landed).toBe(1);
+    await expect(spill.put(2, [lineOf(idIn("03", 1))])).rejects.toThrow("the run has ended");
+  });
+
   it("ends the run with a put that failed, at the next put or the read", async () => {
     const inner = await store();
     let fail = false;

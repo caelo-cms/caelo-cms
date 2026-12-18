@@ -51,6 +51,7 @@ export class LineSpill {
   readonly #bytes = new Map<string, number>();
   readonly #inFlight = new Set<Promise<void>>();
   #failure: unknown = null;
+  #closed = false;
 
   /**
    * @param keyOf the key of the object of part `part` (a chunk, or a batch
@@ -67,6 +68,7 @@ export class LineSpill {
    * failed earlier put's error.
    */
   async put(part: number, lines: readonly string[]): Promise<void> {
+    if (this.#closed) throw new Error("line-spill: the run has ended, nothing more is spilled");
     this.#throwFailure();
     if (lines.length === 0) return;
     const bySegment = new Map<string, string[]>();
@@ -111,8 +113,23 @@ export class LineSpill {
 
   /** Wait for every object spilled so far; throws a failed put's error. */
   async flush(): Promise<void> {
-    while (this.#inFlight.size > 0) await Promise.race(this.#inFlight);
+    await this.#drain();
     this.#throwFailure();
+  }
+
+  /**
+   * A run that failed: take no more parts, and wait for every put on its
+   * way, failed or not. Its prefix is deleted after this; a put that ended
+   * after the deletion listed the prefix would leave its object behind.
+   */
+  async close(): Promise<void> {
+    this.#closed = true;
+    await this.#drain();
+  }
+
+  async #drain(): Promise<void> {
+    // A put records its own failure and settles: the race never rejects.
+    while (this.#inFlight.size > 0) await Promise.race(this.#inFlight);
   }
 
   /**

@@ -1260,6 +1260,8 @@ export async function runPipelineBuild(
   const onStop = (): void => abort.abort();
   args.signal?.addEventListener("abort", onStop, { once: true });
   let runStore: PipelineStore | null = null;
+  /** The run's spills (line-spill.ts): settled before a failed run's prefix goes. */
+  const spills: LineSpill[] = [];
   // The install's consumers and their host parts: the plan, the manifest
   // and the record are written with them.
   installStageConsumers();
@@ -1483,6 +1485,7 @@ export async function runPipelineBuild(
       session === null
         ? null
         : new LineSpill(store, (part) => pipelineKeys.spill(runId, "entries", part));
+    if (renderedLines !== null) spills.push(renderedLines);
     /** Paths the served build has that their pages no longer have (a build that started from it). */
     const dropped = new Set<string>();
     /**
@@ -1563,13 +1566,15 @@ export async function runPipelineBuild(
      * statement groups committed them, and the pages that left the record:
      * written to the record's segments once every chunk is in.
      */
-    const nextRecord =
+    const recordSpill =
       session === null
         ? null
-        : new NextRecord(
-            session.recorded,
-            new LineSpill(store, (part) => pipelineKeys.spill(runId, "record", part)),
-          );
+        : new LineSpill(store, (part) => pipelineKeys.spill(runId, "record", part));
+    if (recordSpill !== null) spills.push(recordSpill);
+    const nextRecord =
+      session === null || recordSpill === null
+        ? null
+        : new NextRecord(session.recorded, recordSpill);
     let shardPeakRssMb = 0;
     let shardCpuMs = 0;
     const verdicts = BuildVerdicts.over(inputs.verdicts, { install: false });
@@ -2841,7 +2846,10 @@ export async function runPipelineBuild(
   } catch (e) {
     abort.abort();
     // What the run wrote ends with it; its record rows are unseen and go
-    // when the next Stage opens its generation.
+    // when the next Stage opens its generation. Its spills' puts on their
+    // way end first: one that ended after the deletion listed the prefix
+    // would leave its object behind.
+    await Promise.all(spills.map((spill) => spill.close()));
     await runStore?.deletePrefix(pipelineKeys.runPrefix(runId)).catch(() => undefined);
     throw e;
   } finally {
