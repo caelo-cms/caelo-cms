@@ -82,11 +82,20 @@ describe("jobLines", () => {
           since: "2026-11-27T09:59:00.000Z",
         }),
         booking({ kind: "capture", role: "capture", cls: "immediate", vcpu: 2, tasks: 2 }),
+        booking({
+          kind: "stage_render",
+          role: "render",
+          cls: "immediate",
+          vcpu: 5,
+          tasks: 5,
+          since: "2026-11-27T10:00:30.000Z",
+        }),
       ]).map((l) => [l.label, l.state, l.vcpu, l.width, l.reason]),
     ).toEqual([
       ["Quality check", "running", 11, null, null],
       ["Search index", "running", 12, "6 of 32 tasks", null],
       ["Screenshots", "running", 2, "2 at once", null],
+      ["Stage render", "running", 5, "5 tasks", null],
       [
         "Plugin job",
         "waiting",

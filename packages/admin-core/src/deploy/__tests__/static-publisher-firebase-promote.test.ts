@@ -2,12 +2,11 @@
 
 /**
  * Regression: "Publish live" on gcp-firebase must not ship staging's
- * robots semantics. The live release is a copy of the staging Hosting
- * version, so everything env-level that lives in the version — the
- * robots.txt file and the version-config response headers — has to be
- * rewritten for the destination target, and staging has to stay
- * non-indexable through exactly those artefacts (its page HTML no
- * longer carries an env-level noindex meta).
+ * robots semantics. The live release is the staged build (its staging
+ * slot, epic #1872), so everything env-level — the robots.txt file and the
+ * version-config response headers — is made for the destination target,
+ * and staging has to stay non-indexable through exactly those artefacts
+ * (its page HTML no longer carries an env-level noindex meta).
  *
  * Runs the real publisher against an in-memory fake of the Firebase
  * Hosting REST surface it calls (versions, populateFiles, upload,
@@ -15,6 +14,7 @@
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -26,8 +26,9 @@ import {
   EMPTY_CSP_FACTS,
   parseSiteHeaderSet,
   SECURITY_HEADERS_BUILD_FILE,
+  stagedManifestKey,
 } from "@caelo-cms/shared";
-import type { DeployTarget } from "@caelo-cms/static-generator";
+import { type DeployTarget, gzipHostingBytes } from "@caelo-cms/static-generator";
 // Snapshot the real module so afterAll can undo the process-global
 // mock.module below (issue #305 — same pattern as the GCS test).
 import * as realGoogleAuth from "google-auth-library";
@@ -52,6 +53,7 @@ import {
 } from "../firebase-version-headers.js";
 import { setBucketWriteRateForTests, setWriteBackoffForTests } from "../provider-writes.js";
 import { setStagingBucketForTests } from "../staging-slots.js";
+import type { PublishSummary } from "../static-publisher.js";
 
 /** The build's page headers, as the generator writes them on every build (#1454). */
 const SITE_HEADERS_FILE = JSON.stringify(
@@ -96,6 +98,37 @@ const PRODUCTION: DeployTarget = {
 
 const PAGE_HTML = "<html><head><title>About</title></head><body>about</body></html>";
 
+/** Stage runs: a staging slot's manifest names its run by a UUID. */
+const RUN_1 = "0b7c0d6e-1111-4111-8111-111111111111";
+const RUN_2 = "0b7c0d6e-2222-4222-8222-222222222222";
+
+/** The arguments of a Publish live of `staged` (run `runId`) from its staging slot. */
+function promoteArgs(staged: PublishSummary, runId: string) {
+  return {
+    sourceLocation: staged.location,
+    sourceStagingLocation: staged.stagingLocation ?? null,
+    sourceRunId: runId,
+    sourceBuildDir: buildDir,
+    fromTarget: STAGING,
+    toTarget: PRODUCTION,
+    siteBaseUrl: SITE_BASE_URL,
+    robotsRules: [],
+  };
+}
+
+/** Stage `buildDir` as `runId` and Publish it live. */
+async function stageAndPublish(runId: string = RUN_1) {
+  const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
+  const staged = await firebaseHostingPublisher.publishStaging({
+    buildDir,
+    runId,
+    target: STAGING,
+    servedStagingLocation: null,
+  });
+  const promoted = await firebaseHostingPublisher.promoteToProduction(promoteArgs(staged, runId));
+  return { staged, promoted, publisher: firebaseHostingPublisher };
+}
+
 let fake: FakeFirebase;
 let buildDir: string;
 let slots: FakeStagingBucket;
@@ -121,7 +154,7 @@ beforeEach(async () => {
   fake = new FakeFirebase(SITE);
   // #1330 — a Stage mirrors its build into the private staging bucket.
   slots = fakeStagingBucket();
-  setStagingBucketForTests(slots.bucket);
+  setStagingBucketForTests(slots);
   globalThis.fetch = fake.fetch as typeof fetch;
   for (const k of ENV_KEYS) savedEnv[k] = process.env[k];
   process.env.CAELO_FIREBASE_SITE = SITE;
@@ -206,6 +239,7 @@ describe("firebaseHostingPublisher — env-level robots per target", () => {
     await expect(
       firebaseHostingPublisher.promoteToProduction({
         sourceLocation: fake.lastFinalized,
+        sourceStagingLocation: "_slots/a",
         sourceRunId: "run-to-dev",
         sourceBuildDir: buildDir,
         fromTarget: STAGING,
@@ -219,24 +253,9 @@ describe("firebaseHostingPublisher — env-level robots per target", () => {
   });
 
   it("Publish live drops the noindex header, keeps content, and serves production robots + sitemap", async () => {
-    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
-    await firebaseHostingPublisher.publishStaging({
-      buildDir,
-      runId: "run-1",
-      target: STAGING,
-      servedStagingLocation: null,
-    });
+    const { promoted: summary } = await stageAndPublish();
+    // The first Stage changed every file, so its version names them all.
     const staged = fake.versions.get("v1")!;
-
-    const summary = await firebaseHostingPublisher.promoteToProduction({
-      sourceLocation: fake.lastFinalized,
-      sourceRunId: "run-1",
-      sourceBuildDir: buildDir,
-      fromTarget: STAGING,
-      toTarget: PRODUCTION,
-      siteBaseUrl: SITE_BASE_URL,
-      robotsRules: [],
-    });
     const live = fake.liveVersion();
     expect(summary.location).toBe(fake.live[0]!);
     expect(live.status).toBe("FINALIZED");
@@ -277,22 +296,15 @@ describe("firebaseHostingPublisher — env-level robots per target", () => {
     expect(robotsHeaders(staged.config).length).toBe(1);
   });
 
-  it("refuses to promote a legacy staging version (env noindex baked into its HTML)", async () => {
-    // Pre-fix staging versions carried no robots header in their config
-    // — their pages carried `<meta name="robots" content="noindex">`.
-    fake.seedVersion("runid-legacy", { headers: [] }, { "/index.html": "abc" });
-    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
-    await expect(
-      firebaseHostingPublisher.promoteToProduction({
-        sourceLocation: fake.lastFinalized,
-        sourceRunId: "legacy",
-        sourceBuildDir: buildDir,
-        fromTarget: STAGING,
-        toTarget: PRODUCTION,
-        siteBaseUrl: SITE_BASE_URL,
-        robotsRules: [],
-      }),
-    ).rejects.toThrow("run Stage again");
+  it("refuses to promote a legacy staging build (env noindex baked into its HTML)", async () => {
+    // A build whose generator baked the staging noindex into every page
+    // says so in its routing manifest.
+    await writeFile(
+      join(buildDir, "routing-manifest.json"),
+      JSON.stringify({ env: "staging", envNoindexInHtml: true }),
+      "utf8",
+    );
+    await expect(stageAndPublish()).rejects.toThrow("run Stage again");
     expect(fake.live).toEqual([]);
   });
 
@@ -448,19 +460,20 @@ describe("firebaseHostingPublisher — staging behind the staging gateway (#1330
     ).rejects.toThrow("could not be deleted");
   });
 
-  it("promote without a recorded Hosting version fails loudly", async () => {
+  it("promote without a recorded staging slot fails loudly", async () => {
     const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
     await expect(
       firebaseHostingPublisher.promoteToProduction({
         sourceRunId: "run-x",
         sourceBuildDir: buildDir,
-        sourceLocation: null,
+        sourceLocation: fake.versionName("v9"),
+        sourceStagingLocation: null,
         fromTarget: STAGING,
         toTarget: PRODUCTION,
         siteBaseUrl: SITE_BASE_URL,
         robotsRules: [],
       }),
-    ).rejects.toThrow("recorded no Hosting version");
+    ).rejects.toThrow("recorded no staging slot");
     expect(fake.live).toEqual([]);
   });
 
@@ -498,34 +511,40 @@ describe("withTargetRobotsHeader", () => {
 });
 
 describe("firebaseHostingPublisher — security headers (#891)", () => {
-  it("Publish live of a version staged before #891 goes live with the SVG CSP + nosniff", async () => {
-    // A pre-#891 staging version: cache entries + staging robots, no
-    // security entries.
-    fake.seedVersion(
-      "runid-pre-891",
-      {
-        headers: [
-          { regex: "^/_assets/", headers: { "Cache-Control": "public, max-age=3600" } },
-          { glob: "**", headers: { "X-Robots-Tag": "noindex" } },
-        ],
-      },
-      { "/index.html": "abc" },
+  it("Publish live makes the live config from the staged build, whatever the Stage's version says", async () => {
+    // Epic #1872 — the config comes from the staged build's site files,
+    // made for the destination: an outdated Stage version (before #891, the
+    // v0.12.1 patterns, the gateway before #1328) cannot leak into it.
+    const { firebaseHostingPublisher, siteHeaderEntry } = await import(
+      "../static-publisher-firebase.js"
     );
-    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
-    await firebaseHostingPublisher.promoteToProduction({
-      sourceLocation: fake.lastFinalized,
-      sourceRunId: "pre-891",
-      sourceBuildDir: buildDir,
-      fromTarget: STAGING,
-      toTarget: PRODUCTION,
-      siteBaseUrl: SITE_BASE_URL,
-      robotsRules: [],
+    const staged = await firebaseHostingPublisher.publishStaging({
+      buildDir,
+      runId: RUN_1,
+      target: STAGING,
+      servedStagingLocation: null,
     });
-    expect(fake.liveVersion().config.headers).toEqual([
-      { regex: "^/_assets/", headers: { "Cache-Control": "public, max-age=3600" } },
-      VERSION_CONFIG_HEADERS[2],
-      ...SECURITY_HEADER_ENTRIES,
+    const version = fake.versions.get(staged.location.split("/").pop() ?? "");
+    if (!version) throw new Error("no staged version");
+    version.config = {
+      headers: [
+        { regex: "^/_assets/", headers: { "Cache-Control": "public, max-age=3600" } },
+        { regex: "^/$", headers: { "X-Content-Type-Options": "nosniff" } },
+      ],
+      rewrites: [{ glob: "/api/**", run: { serviceId: "old-gateway", region: "europe-west1" } }],
+    };
+    await firebaseHostingPublisher.promoteToProduction(promoteArgs(staged, RUN_1));
+    const live = fake.liveVersion().config;
+    expect(unordered(live.headers)).toEqual(
+      unordered([
+        ...VERSION_CONFIG_HEADERS,
+        siteHeaderEntry(parseSiteHeaderSet(SITE_HEADERS_FILE)),
+      ]),
+    );
+    expect(live.rewrites).toEqual([
+      { glob: "/api/**", run: { serviceId: "gateway", region: "europe-west1" } },
     ]);
+    expect(robotsHeaders(live)).toEqual([]);
   });
 
   // The fixed entries of a v0.12.1 version as Hosting stored them: the
@@ -539,28 +558,6 @@ describe("firebaseHostingPublisher — security headers (#891)", () => {
       headers: { "Content-Security-Policy": "default-src 'none'; sandbox" },
     },
   ];
-
-  it("Publish live of a version staged with the v0.12.1 patterns goes live with the whole-path ones", async () => {
-    fake.seedVersion(
-      "runid-v0121",
-      { headers: [...V0121_HEADERS, { glob: "**", headers: { "X-Robots-Tag": "noindex" } }] },
-      { "/index.html": "abc" },
-    );
-    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
-    await firebaseHostingPublisher.promoteToProduction({
-      sourceLocation: fake.lastFinalized,
-      sourceRunId: "v0121",
-      sourceBuildDir: buildDir,
-      fromTarget: STAGING,
-      toTarget: PRODUCTION,
-      siteBaseUrl: SITE_BASE_URL,
-      robotsRules: [],
-    });
-    expect(fake.liveVersion().config.headers).toEqual([
-      VERSION_CONFIG_HEADERS[2],
-      ...SECURITY_HEADER_ENTRIES,
-    ]);
-  });
 
   it("rollback to a version released with the v0.12.1 patterns goes live with the whole-path ones", async () => {
     fake.seedVersion("runid-v0121-live", { headers: V0121_HEADERS }, { "/index.html": "abc" });
@@ -581,22 +578,7 @@ describe("firebaseHostingPublisher — security headers (#891)", () => {
   });
 
   it("the plugin-data release of a v0.12.1 live version carries the whole-path ones", async () => {
-    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
-    await firebaseHostingPublisher.publishStaging({
-      buildDir,
-      runId: "run-1",
-      target: STAGING,
-      servedStagingLocation: null,
-    });
-    const promoted = await firebaseHostingPublisher.promoteToProduction({
-      sourceLocation: fake.lastFinalized,
-      sourceRunId: "run-1",
-      sourceBuildDir: buildDir,
-      fromTarget: STAGING,
-      toTarget: PRODUCTION,
-      siteBaseUrl: SITE_BASE_URL,
-      robotsRules: [],
-    });
+    const { promoted, publisher: firebaseHostingPublisher } = await stageAndPublish();
     // The live version as v0.12.1 left it.
     const before = fake.liveVersion();
     const current = before.config.headers ?? [];
@@ -609,7 +591,7 @@ describe("firebaseHostingPublisher — security headers (#891)", () => {
     };
     await firebaseHostingPublisher.publishPluginData({
       target: PRODUCTION,
-      live: { runId: "p1", buildId: "run-1", location: promoted.location, localBuildDir: "" },
+      live: { runId: "p1", buildId: RUN_1, location: promoted.location, localBuildDir: "" },
       runId: "pd-1",
       files: new Map([["about/index.html", Buffer.from("<html>baked</html>")]]),
     });
@@ -652,28 +634,6 @@ describe("firebaseHostingPublisher — clones name the current gateway (#1328)",
     run: { serviceId: "gateway", region: "europe-west1" },
   };
 
-  it("Publish live of a version staged before the move rewrites /api/** to the current gateway", async () => {
-    fake.seedVersion(
-      "runid-pre-1328",
-      {
-        headers: [{ glob: "**", headers: { "X-Robots-Tag": "noindex" } }],
-        rewrites: [OLD_REWRITE],
-      },
-      { "/index.html": "abc" },
-    );
-    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
-    await firebaseHostingPublisher.promoteToProduction({
-      sourceLocation: fake.lastFinalized,
-      sourceRunId: "pre-1328",
-      sourceBuildDir: buildDir,
-      fromTarget: STAGING,
-      toTarget: PRODUCTION,
-      siteBaseUrl: SITE_BASE_URL,
-      robotsRules: [],
-    });
-    expect(fake.liveVersion().config.rewrites).toEqual([CURRENT_REWRITE]);
-  });
-
   it("rollback to a version released before the move rewrites /api/** to the current gateway", async () => {
     fake.seedVersion(
       "runid-old",
@@ -694,28 +654,13 @@ describe("firebaseHostingPublisher — clones name the current gateway (#1328)",
   });
 
   it("the plugin-data release of a live version from before the move rewrites /api/** to the current gateway", async () => {
-    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
-    await firebaseHostingPublisher.publishStaging({
-      buildDir,
-      runId: "run-1",
-      target: STAGING,
-      servedStagingLocation: null,
-    });
-    const promoted = await firebaseHostingPublisher.promoteToProduction({
-      sourceLocation: fake.lastFinalized,
-      sourceRunId: "run-1",
-      sourceBuildDir: buildDir,
-      fromTarget: STAGING,
-      toTarget: PRODUCTION,
-      siteBaseUrl: SITE_BASE_URL,
-      robotsRules: [],
-    });
+    const { promoted, publisher: firebaseHostingPublisher } = await stageAndPublish();
     // The live version as an earlier gateway left it.
     const before = fake.liveVersion();
     before.config = { ...before.config, rewrites: [OLD_REWRITE] };
     await firebaseHostingPublisher.publishPluginData({
       target: PRODUCTION,
-      live: { runId: "p1", buildId: "run-1", location: promoted.location, localBuildDir: "" },
+      live: { runId: "p1", buildId: RUN_1, location: promoted.location, localBuildDir: "" },
       runId: "pd-1",
       files: new Map([["about/index.html", Buffer.from("<html>baked</html>")]]),
     });
@@ -750,24 +695,9 @@ describe("firebaseHostingPublisher — clones name the current gateway (#1328)",
 
 describe("firebaseHostingPublisher — plugin-data release (#1155)", () => {
   async function publishLive() {
-    const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
-    await firebaseHostingPublisher.publishStaging({
-      buildDir,
-      runId: "run-1",
-      target: STAGING,
-      servedStagingLocation: null,
-    });
-    const promoted = await firebaseHostingPublisher.promoteToProduction({
-      sourceLocation: fake.lastFinalized,
-      sourceRunId: "run-1",
-      sourceBuildDir: buildDir,
-      fromTarget: STAGING,
-      toTarget: PRODUCTION,
-      siteBaseUrl: SITE_BASE_URL,
-      robotsRules: [],
-    });
-    const live = { runId: "p1", buildId: "run-1", location: promoted.location, localBuildDir: "" };
-    return { publisher: firebaseHostingPublisher, live };
+    const { promoted, publisher } = await stageAndPublish();
+    const live = { runId: "p1", buildId: RUN_1, location: promoted.location, localBuildDir: "" };
+    return { publisher, live };
   }
 
   it("reads the live files and releases the live version with only the given files replaced", async () => {
@@ -1048,7 +978,7 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
         onSave: (_name, body) => {
           if (typeof body !== "string") handed.push(body);
         },
-      }).bucket,
+      }),
     );
     const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
     const upload = await firebaseHostingPublisher.openBuildUpload!({
@@ -1079,16 +1009,42 @@ describe("firebaseHostingPublisher — a build streamed into the version (#1271)
 });
 
 describe("firebaseHostingPublisher — Publish live and rollback in batches (#1884)", () => {
-  /** A staged version of `n` pages, as a Stage finalized it. */
-  function stagedVersion(channel: string, n: number, label: string): string {
-    const files: Record<string, string> = { "/robots.txt": "staging-robots" };
-    for (let i = 0; i < n; i += 1) files[`/p${i}/index.html`] = `${label}-${i}`;
-    fake.seedVersion(
-      channel,
-      { headers: [{ glob: "**", headers: { "X-Robots-Tag": "noindex" } }] },
-      files,
+  /** Hosting's hash of `body` (the SHA-256 of its gzip). */
+  const hostingHash = (body: string) =>
+    createHash("sha256")
+      .update(gzipHostingBytes(Buffer.from(body)))
+      .digest("hex");
+
+  /**
+   * A staged build of `n` pages in staging slot `slot`, as a Stage left it:
+   * the site files with their bytes, the pages by hashes Hosting holds (no
+   * bytes in the slot: Publish live must not need them).
+   */
+  function stagedSlot(slot: "a" | "b", runId: string, n: number, label: string) {
+    const siteFiles: Record<string, string> = {
+      _redirects: "# generated\n",
+      "_static-files.json": JSON.stringify({ version: 1, files: [] }),
+      [SECURITY_HEADERS_BUILD_FILE]: SITE_HEADERS_FILE,
+      "routing-manifest.json": JSON.stringify({ env: "staging", envNoindexInHtml: false }),
+      "robots.txt": "User-agent: *\nDisallow: /\n",
+    };
+    const files: Record<string, { type: string; hash: string }> = {};
+    for (const [rel, body] of Object.entries(siteFiles)) {
+      slots.objects.set(`_slots/${slot}/${rel}`, Buffer.from(body));
+      files[rel] = { type: "text/plain", hash: hostingHash(body) };
+    }
+    for (let i = 0; i < n; i += 1) {
+      const hash = `${label}-${i}`;
+      files[`p${i}/index.html`] = { type: "text/html; charset=utf-8", hash };
+      fake.blobs.set(hash, Buffer.from(""));
+    }
+    slots.objects.set(
+      stagedManifestKey(`_slots/${slot}`),
+      Buffer.from(
+        JSON.stringify({ version: 1, runId, pageUrlStyle: "directory", files, assets: [] }),
+      ),
     );
-    return fake.lastFinalized as string;
+    return { location: fake.versionName(`staged-${label}`), stagingLocation: `_slots/${slot}` };
   }
 
   it("no populateFiles request carries more than 1,000 entries; several run at once", async () => {
@@ -1096,45 +1052,36 @@ describe("firebaseHostingPublisher — Publish live and rollback in batches (#18
       "../static-publisher-firebase.js"
     );
     fake.latencyMs = 10;
-    const staged = stagedVersion("runid-big", 2_500, "a");
-    await firebaseHostingPublisher.promoteToProduction({
-      sourceLocation: staged,
-      sourceRunId: "run-big",
-      sourceBuildDir: buildDir,
-      fromTarget: STAGING,
-      toTarget: PRODUCTION,
-      siteBaseUrl: SITE_BASE_URL,
-      robotsRules: [],
-    });
+    const staged = stagedSlot("a", RUN_1, 2_500, "a");
+    await firebaseHostingPublisher.promoteToProduction(
+      promoteArgs(staged as PublishSummary, RUN_1),
+    );
+    // Nothing was live: the first version names every file.
     expect(fake.populateSizes).toHaveLength(3);
     expect(Math.max(...fake.populateSizes)).toBeLessThanOrEqual(POPULATE_BATCH);
     expect(fake.peakPopulates).toBeGreaterThan(1);
     expect(fake.peakPopulates).toBeLessThanOrEqual(PARALLEL_POPULATES);
     // Every page is in the live version, robots.txt replaced.
     const live = fake.liveVersion();
-    expect(Object.keys(live.files)).toHaveLength(2_501);
+    expect(Object.keys(live.files)).toHaveLength(2_505);
     expect(live.files["/p2499/index.html"]).toBe("a-2499");
-    expect(live.files["/robots.txt"]).not.toBe("staging-robots");
+    expect(live.files["/robots.txt"]).not.toBe(hostingHash("User-agent: *\nDisallow: /\n"));
   });
 
   it("a rollback after a later Publish live restores the earlier live files", async () => {
     const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
-    const promote = (sourceLocation: string, runId: string) =>
-      firebaseHostingPublisher.promoteToProduction({
-        sourceLocation,
-        sourceRunId: runId,
-        sourceBuildDir: buildDir,
-        fromTarget: STAGING,
-        toTarget: PRODUCTION,
-        siteBaseUrl: SITE_BASE_URL,
-        robotsRules: [],
-      });
-    const first = await promote(stagedVersion("runid-a", 1_200, "a"), "run-a");
+    const first = await firebaseHostingPublisher.promoteToProduction(
+      promoteArgs(stagedSlot("a", RUN_1, 1_200, "a") as PublishSummary, RUN_1),
+    );
     const firstFiles = { ...fake.liveVersion().files };
-    await promote(stagedVersion("runid-b", 1_200, "b"), "run-b");
+    await firebaseHostingPublisher.promoteToProduction(
+      promoteArgs(stagedSlot("b", RUN_2, 1_200, "b") as PublishSummary, RUN_2),
+    );
     expect(fake.liveVersion().files["/p0/index.html"]).toBe("b-0");
+    // The second Publish live copied the first and changed the 1,200 pages.
+    expect(fake.clones).toHaveLength(1);
     await firebaseHostingPublisher.rollback({
-      targetBuildId: "run-a",
+      targetBuildId: RUN_1,
       sourceBuildDir: buildDir,
       target: PRODUCTION,
       siteBaseUrl: SITE_BASE_URL,
@@ -1178,7 +1125,7 @@ describe("firebaseHostingPublisher — the streamed upload's bounds (#1877 revie
 
   it("abort waits for the staging slot's writes in flight", async () => {
     const slow = fakeStagingBucket({ latencyMs: 40 });
-    setStagingBucketForTests(slow.bucket);
+    setStagingBucketForTests(slow);
     const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
     const upload = await firebaseHostingPublisher.openBuildUpload!({
       runId: "run-abort-slot",
@@ -1188,9 +1135,10 @@ describe("firebaseHostingPublisher — the streamed upload's bounds (#1877 revie
     for (let i = 0; i < 10; i += 1) {
       await upload.put({ relPath: `p${i}/index.html`, body: Buffer.from(`<p>${i}</p>`) });
     }
-    // Each slot save is one request with the body's CRC32C for the server to check.
+    // Each slot save is one JSON API request with the body's CRC32C for the
+    // server to check (the fake endpoint refuses one that does not match).
+    expect(slow.writeOptions.length).toBeGreaterThanOrEqual(10);
     for (const o of slow.writeOptions) {
-      expect(o).toMatchObject({ resumable: false, validation: false });
       expect((o.metadata as { crc32c?: string } | undefined)?.crc32c).toMatch(
         /^[A-Za-z0-9+/]{6}==$/,
       );
@@ -1234,7 +1182,7 @@ describe("firebaseHostingPublisher — 429s and a given-up upload (#1877 review)
 
   it("abort resolves only after every slot write, those waiting for room included", async () => {
     const slow = fakeStagingBucket({ latencyMs: 30 });
-    setStagingBucketForTests(slow.bucket);
+    setStagingBucketForTests(slow);
     const { firebaseHostingPublisher } = await import("../static-publisher-firebase.js");
     const { SLOT_PARALLEL_WRITES } = await import("../staging-slots.js");
     const upload = await firebaseHostingPublisher.openBuildUpload!({

@@ -39,7 +39,10 @@ export { failureProvedUnbilled } from "./ai-unbilled.js";
 export { mediaOfPath, pixelDimension } from "./audit-facts/collectors.js";
 export {
   type AuditFactsPage,
+  auditPageFactsSink,
+  extractJsonLd,
   extractPageFacts,
+  jsonLdSink,
   pageSitemapAlternates,
   parseSitemapAlternates,
   type SitemapAlternates,
@@ -416,6 +419,7 @@ export * from "./page-data/index.js";
 export {
   type ComposedModuleRef,
   extractPageHtmlFacts,
+  PAGE_PARSE_OPTIONS,
   type PageHtmlFacts,
   type PageHtmlInput,
   type PageHtmlLink,

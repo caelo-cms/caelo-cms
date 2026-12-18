@@ -43,6 +43,68 @@ export interface PageWeight {
   readonly parts: ReadonlyMap<string, PartWeight>;
 }
 
+/** The options {@link measurePage} parses with: self-closing tags close their element. */
+export const WEIGHT_PARSE_OPTIONS = {
+  decodeEntities: true,
+  lowerCaseTags: true,
+  recognizeSelfClosing: true,
+} as const;
+
+/**
+ * The parser callbacks {@link measurePage} reads a page with, and what
+ * they read: for a parse that feeds several readers at once
+ * (page-parse.ts). Such a parse does not recognise a self-closing tag
+ * (`<div/>`) as closed outside SVG and MathML; it can feed this reader
+ * only a page with no such tag, and it tells which pages those are.
+ */
+export function weightReader(
+  pageId: string,
+  path: string,
+  html: string,
+): {
+  onopentag(name: string, attribs: Record<string, string>): void;
+  onclosetag(name: string): void;
+  result(): { weight: PageWeight; classes: Set<string> };
+} {
+  const parts = new Map<string, PartWeight>();
+  const classes = new Set<string>();
+  const hasBody = /<body[\s>]/i.test(html);
+  // One frame per open element: the part it belongs to and whether it is
+  // inside an svg / a template. A void element opens and closes at once.
+  const stack: { part: string; svg: boolean; template: boolean }[] = [];
+  let inBody = !hasBody;
+  return {
+    onopentag(name, attribs) {
+      const tag = name.toLowerCase();
+      const parent = stack[stack.length - 1];
+      if (tag === "body") inBody = true;
+      for (const c of (attribs.class ?? "").split(/\s+/)) if (c.length > 0) classes.add(c);
+      let part = parent?.part ?? LAYOUT_PART;
+      if (part === LAYOUT_PART) {
+        const moduleId = attribs["data-caelo-module-id"];
+        const plugin = attribs["data-caelo-plugin"];
+        if (moduleId) part = `module:${moduleId}`;
+        else if (plugin) part = `plugin:${plugin}`;
+      }
+      const template = (parent?.template ?? false) || tag === "template";
+      const svg = (parent?.svg ?? false) || tag === "svg";
+      const counted = inBody && tag !== "body" && !(parent?.template ?? false);
+      if (counted) {
+        const w = parts.get(part) ?? { elements: 0, svg: 0 };
+        w.elements++;
+        if (svg) w.svg++;
+        parts.set(part, w);
+      }
+      stack.push({ part, svg, template });
+    },
+    onclosetag(name) {
+      stack.pop();
+      if (name.toLowerCase() === "body") inBody = false;
+    },
+    result: () => ({ weight: { pageId, path, parts }, classes }),
+  };
+}
+
 /**
  * Measure one page's body (the whole document when it has no `<body>`).
  * `classes` is every class an element of the page carries, template
@@ -54,48 +116,11 @@ export function measurePage(
   path: string,
   html: string,
 ): { weight: PageWeight; classes: Set<string> } {
-  const parts = new Map<string, PartWeight>();
-  const classes = new Set<string>();
-  const hasBody = /<body[\s>]/i.test(html);
-  // One frame per open element: the part it belongs to and whether it is
-  // inside an svg / a template. A void element opens and closes at once.
-  const stack: { part: string; svg: boolean; template: boolean }[] = [];
-  let inBody = !hasBody;
-  const parser = new Parser(
-    {
-      onopentag(name, attribs) {
-        const tag = name.toLowerCase();
-        const parent = stack[stack.length - 1];
-        if (tag === "body") inBody = true;
-        for (const c of (attribs.class ?? "").split(/\s+/)) if (c.length > 0) classes.add(c);
-        let part = parent?.part ?? LAYOUT_PART;
-        if (part === LAYOUT_PART) {
-          const moduleId = attribs["data-caelo-module-id"];
-          const plugin = attribs["data-caelo-plugin"];
-          if (moduleId) part = `module:${moduleId}`;
-          else if (plugin) part = `plugin:${plugin}`;
-        }
-        const template = (parent?.template ?? false) || tag === "template";
-        const svg = (parent?.svg ?? false) || tag === "svg";
-        const counted = inBody && tag !== "body" && !(parent?.template ?? false);
-        if (counted) {
-          const w = parts.get(part) ?? { elements: 0, svg: 0 };
-          w.elements++;
-          if (svg) w.svg++;
-          parts.set(part, w);
-        }
-        stack.push({ part, svg, template });
-      },
-      onclosetag(name) {
-        stack.pop();
-        if (name.toLowerCase() === "body") inBody = false;
-      },
-    },
-    { decodeEntities: true, lowerCaseTags: true, recognizeSelfClosing: true },
-  );
+  const reader = weightReader(pageId, path, html);
+  const parser = new Parser(reader, WEIGHT_PARSE_OPTIONS);
   parser.write(html);
   parser.end();
-  return { weight: { pageId, path, parts }, classes };
+  return reader.result();
 }
 
 /** How often one list was rendered on one page. */

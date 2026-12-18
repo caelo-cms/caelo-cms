@@ -24,14 +24,35 @@
  * complete by construction.
  */
 
-import { copyFile, link, mkdir, stat } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import {
+  copyFile,
+  link,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 
 /** One file the build writes. */
 export interface BuildFileWrite {
   /** Build-relative, `/`-separated — the served path. */
   readonly relPath: string;
   readonly content: string | Uint8Array;
+  /**
+   * `content`'s Hosting gzip, when the writer holds it already (a pipeline
+   * Stage: the shard compressed it and the coordinator checked that it
+   * inflates to `content`, admin-core `pack-member.ts`). A publisher that
+   * keeps files gzipped uploads these bytes instead of compressing them
+   * again, and hashes them itself.
+   */
+  readonly gzip?: Uint8Array;
   /**
    * The Content-Type a provider must serve it with when its extension does
    * not say (a bare-slug page in the `no-extension` URL style) or a static
@@ -66,6 +87,52 @@ export interface BuildOutput {
   canKeepFrom?(runId: string): Promise<boolean>;
   /** Take `relPath` over, byte for byte, from the build of run `runId`. */
   keep?(relPath: string, runId: string): Promise<void>;
+  /**
+   * Epic #1872 — make this build the build of run `baseRunId`, except for
+   * what is written or removed after this call. Called once, before the
+   * first file, with the run staging serves. A Stage of few pages then
+   * hands over those pages' files and nothing about the others: no
+   * {@link keep} per kept file.
+   *
+   * False: the output has no such base; the caller hands over every file
+   * (or keeps them one by one). Undefined: it cannot start from a base.
+   */
+  startFrom?(baseRunId: string): Promise<boolean>;
+  /**
+   * How {@link startFrom} made this build the base's, for the run's
+   * timings: `repair` (an older build's directory taken over and repaired,
+   * no work per kept file) or `copy` (one pass over every file of the
+   * base). Absent or null: not started from a base, or the output does not
+   * tell.
+   */
+  readonly startedBy?: "repair" | "copy" | null;
+  /**
+   * Epic #1872 — with a base ({@link startFrom}): the bytes the base build
+   * has at `relPath`, null when it has none. A Stage that changes few
+   * pages patches the base's routing manifest instead of writing it from
+   * every page's entries. Every output with {@link startFrom} has it.
+   */
+  readBase?(relPath: string): Promise<Uint8Array | null>;
+  /**
+   * With a base ({@link startFrom}): `relPath` is not part of this build
+   * (a deleted page's file, a sitemap part that is gone). The output
+   * cannot tell a removal by itself: it no longer sees every file. A path
+   * is written or removed at most once.
+   */
+  remove?(relPath: string): Promise<void>;
+  /**
+   * With a base, in a local build directory: files the build linked into
+   * the directory or dropped from it itself (media and fonts, which are no
+   * files of the output's). The output's account of what this build
+   * changed against its base ({@link complete}) needs them.
+   */
+  noteChanged?(relPaths: readonly string[]): void;
+  /**
+   * The build is whole: every file is written, kept or removed. An output
+   * that later builds start from records here what this build changed
+   * against its base. Called once, after {@link flush}.
+   */
+  complete?(): Promise<void>;
   /**
    * #1883 — at a chunk's end: the files of the chunks before it are at
    * their destination and recorded there (a provider slot's checkpoint),
@@ -142,9 +209,37 @@ export class FilesInFlight {
   }
 }
 
+async function isDirectory(path: string): Promise<boolean> {
+  return (await lstat(path).catch(() => null))?.isDirectory() ?? false;
+}
+
+async function isFile(path: string): Promise<boolean> {
+  return (await lstat(path).catch(() => null))?.isFile() ?? false;
+}
+
 function byteLengthOf(content: string | Uint8Array): number {
   return typeof content === "string" ? Buffer.byteLength(content, "utf8") : content.byteLength;
 }
+
+/**
+ * What a build in a local directory changed against the build it started
+ * from, kept beside the directory (`builds/<runId>.base.json`). A later
+ * build reads the chain of these to take an older directory over: the
+ * paths changed in between are all it has to repair.
+ */
+interface BuildBase {
+  readonly v: 1;
+  /** The run this build started from; null: it started from nothing. */
+  readonly base: string | null;
+  /**
+   * Every path whose bytes or presence differ from the base's. Null: not
+   * known (a build that wrote or kept every file), so no directory older
+   * than this build can be repaired into a newer one.
+   */
+  readonly changed: readonly string[] | null;
+}
+
+const RUN_ID = /^[a-zA-Z0-9_-]+$/;
 
 /** Writes every file into the build directory, {@link DiskOutput.WINDOW} at a time. */
 export class DiskOutput implements BuildOutput {
@@ -156,6 +251,16 @@ export class DiskOutput implements BuildOutput {
   static readonly WINDOW = 32;
   readonly local = true;
   readonly #window = new FilesInFlight(DiskOutput.WINDOW, 64 * 1024 * 1024);
+  /** How far back the chain of builds is followed ({@link startFrom}). */
+  static readonly CHAIN_MAX = 16;
+  /** The directory's files are an earlier build's under a second name ({@link startFrom}). */
+  #linked = false;
+  /** The run this build started from. */
+  #base: string | null = null;
+  /** With a base: every path written, removed or noted since. */
+  readonly #changed = new Set<string>();
+  /** How {@link startFrom} made this build the base's ({@link BuildOutput.startedBy}). */
+  startedBy: "repair" | "copy" | null = null;
 
   constructor(readonly buildDir: string) {}
 
@@ -164,14 +269,261 @@ export class DiskOutput implements BuildOutput {
     if (!path.startsWith(`${this.buildDir}/`)) {
       throw new Error(`static-generator: output path "${file.relPath}" escapes build directory`);
     }
+    if (this.#linked) this.#changed.add(file.relPath);
     const size = byteLengthOf(file.content);
     await this.#window.enter(size);
     // Bun.write creates the parent directories: one call per file instead of
     // a mkdir and a write (#1877: 0.34 against 0.59 ms per 68 KB page).
-    Bun.write(path, file.content).then(
+    (this.#linked ? this.#replace(path, file.content) : Bun.write(path, file.content)).then(
       () => this.#window.leave(size, null),
       (e: unknown) => this.#window.leave(size, e instanceof Error ? e : new Error(String(e))),
     );
+  }
+
+  /**
+   * Write a file of a build that started from a base. A file taken over
+   * from the base is the base's own file under a second name: writing into
+   * it would change the base's build, so the name goes first and the new
+   * file is written then. Where the base has a directory at the path, or a
+   * file where the path needs a directory (a page that became a folder of
+   * pages, or the other way round), what is in the way is the base's and
+   * no part of this build: it goes too.
+   */
+  async #replace(path: string, content: string | Uint8Array): Promise<void> {
+    if (!(await this.#unlinkFile(path))) await rm(path, { recursive: true, force: true });
+    try {
+      await Bun.write(path, content);
+    } catch {
+      // A file where the path needs a directory. Another write of the
+      // window may have cleared it already, so the write is tried again
+      // either way: what it fails with then is the error.
+      await this.#dropFileAbove(path);
+      await Bun.write(path, content);
+    }
+  }
+
+  /** Remove the file at `path`; true when none is there afterwards, false when a directory is. */
+  async #unlinkFile(path: string): Promise<boolean> {
+    try {
+      await unlink(path);
+      return true;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      // Nothing there, or a parent of it is a file.
+      if (code === "ENOENT" || code === "ENOTDIR") return true;
+      // A directory: EISDIR on Linux, EPERM elsewhere.
+      if ((code === "EISDIR" || code === "EPERM") && (await isDirectory(path))) return false;
+      throw e;
+    }
+  }
+
+  /** Remove the file that sits where `path` needs a directory; false when there is none. */
+  async #dropFileAbove(path: string): Promise<boolean> {
+    for (let dir = dirname(path); dir.startsWith(`${this.buildDir}/`); dir = dirname(dir)) {
+      const found = await lstat(dir).catch(() => null);
+      if (found === null) continue;
+      if (found.isDirectory()) return false;
+      await unlink(dir);
+      // It was a file of the base's: this build has none there.
+      if (this.#linked) this.#changed.add(dir.slice(this.buildDir.length + 1));
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * The build directory becomes the base's tree, every file a hard link.
+   *
+   * Where it can, without touching the files that stay: the directory of
+   * an older build on the base's chain is renamed into this build's (one
+   * operation), and only the paths that changed between that build and the
+   * base are repaired from the base's directory. Every build records what
+   * it changed against its base ({@link complete}); the chain of those
+   * records is what tells the paths. A Stage of one page on a site of
+   * 50,000 then links a handful of files, where a copy of the tree made a
+   * directory and a link per page (0.13 ms a page, measured), and no
+   * directory is added, so the pruning has none to delete either. The
+   * build that owned the directory is gone, as it would be once pruned:
+   * staging serves the base, and an older build's audit is superseded.
+   *
+   * Otherwise (no older directory with a known, complete chain: the first
+   * small Stage after a build of every page) the tree is copied as links,
+   * `cp -al`: one pass over every directory and file.
+   *
+   * Neither way writes into a file the base holds ({@link write} replaces
+   * a name, {@link remove} drops one), so the base stays intact.
+   */
+  async startFrom(baseRunId: string): Promise<boolean> {
+    const base = this.#baseDir(baseRunId);
+    if (!(await this.canKeepFrom(baseRunId))) return false;
+    // An empty directory a caller made goes first: both ways make it.
+    await rmdir(this.buildDir).catch((e: NodeJS.ErrnoException) => {
+      if (e.code !== "ENOENT") throw e;
+    });
+    await mkdir(dirname(this.buildDir), { recursive: true });
+    this.#base = baseRunId;
+    const older = await this.#olderDirectory(baseRunId);
+    if (older !== null) {
+      const paths = [...older.differs].map((relPath) => {
+        const to = resolve(this.buildDir, relPath);
+        const from = resolve(base, relPath);
+        if (!to.startsWith(`${this.buildDir}/`) || !from.startsWith(`${base}/`)) {
+          throw new Error(
+            `static-generator: recorded path "${relPath}" escapes its build directory`,
+          );
+        }
+        return { from, to };
+      });
+      await rename(this.#baseDir(older.runId), this.buildDir);
+      // First every recorded path goes, with the directories that leaves
+      // empty: a path that is a file in one build and a directory in the
+      // other is then free whichever comes first. Then the base's files
+      // are linked.
+      for (const { to } of paths) {
+        if (await this.#unlinkFile(to)) await this.#dropEmptyParents(to);
+      }
+      for (const { from, to } of paths) {
+        if (!(await isFile(from))) continue;
+        // The base has a file here: a directory at the path, or a file
+        // where the path needs a directory, is the older build's.
+        if (await isDirectory(to)) await rm(to, { recursive: true, force: true });
+        try {
+          await mkdir(dirname(to), { recursive: true });
+        } catch (e) {
+          if (!(await this.#dropFileAbove(to))) throw e;
+          await mkdir(dirname(to), { recursive: true });
+        }
+        await link(from, to);
+      }
+      this.#linked = true;
+      this.startedBy = "repair";
+      return true;
+    }
+    const copy = Bun.spawn(["cp", "-al", base, this.buildDir], {
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [code, stderr] = await Promise.all([copy.exited, new Response(copy.stderr).text()]);
+    if (code !== 0) {
+      // Another file system than the base's cannot link: the caller hands
+      // over every file instead.
+      await rm(this.buildDir, { recursive: true, force: true });
+      if (/cross-device|Invalid cross-device link|EXDEV/i.test(stderr)) return false;
+      throw new Error(
+        `static-generator: the build of run ${baseRunId} could not be taken over into ${this.buildDir}: ${stderr.trim()}`,
+      );
+    }
+    this.#linked = true;
+    this.startedBy = "copy";
+    return true;
+  }
+
+  /**
+   * The newest directory on the chain behind `baseRunId` that can be
+   * repaired into the base's tree, with the paths it differs in: every
+   * build from it up to the base recorded what it changed. A build whose
+   * directory is gone (taken over earlier) still has its record, so the
+   * chain is followed through it. Null: none.
+   */
+  async #olderDirectory(
+    baseRunId: string,
+  ): Promise<{ readonly runId: string; readonly differs: ReadonlySet<string> } | null> {
+    const differs = new Set<string>();
+    let at = baseRunId;
+    for (let step = 0; step < DiskOutput.CHAIN_MAX; step += 1) {
+      const record = await this.#readBase(at);
+      if (record === null || record.changed === null || record.base === null) return null;
+      for (const path of record.changed) differs.add(path);
+      at = record.base;
+      // A directory with its own record is a whole build that was a base.
+      if ((await this.canKeepFrom(at)) && (await this.#readBase(at)) !== null) {
+        return { runId: at, differs };
+      }
+    }
+    return null;
+  }
+
+  /** A build's record of what it changed against its base; null when there is none to read. */
+  async #readBase(runId: string): Promise<BuildBase | null> {
+    if (!RUN_ID.test(runId)) return null;
+    let text: string;
+    try {
+      text = await readFile(`${this.#baseDir(runId)}.base.json`, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw e;
+    }
+    let value: Partial<BuildBase>;
+    try {
+      value = JSON.parse(text) as Partial<BuildBase>;
+    } catch {
+      // A record that cannot be read tells nothing: the chain ends here and
+      // the build copies the base's tree, which is the same build.
+      return null;
+    }
+    if (value === null || typeof value !== "object" || value.v !== 1) return null;
+    return {
+      v: 1,
+      base: typeof value.base === "string" ? value.base : null,
+      changed: Array.isArray(value.changed) ? value.changed.map(String) : null,
+    };
+  }
+
+  async remove(relPath: string): Promise<void> {
+    const path = resolve(this.buildDir, relPath);
+    if (!path.startsWith(`${this.buildDir}/`)) {
+      throw new Error(`static-generator: removed path "${relPath}" escapes build directory`);
+    }
+    if (this.#linked) this.#changed.add(relPath);
+    // A directory at the path is no file of the base's: nothing to remove.
+    if (await this.#unlinkFile(path)) await this.#dropEmptyParents(path);
+  }
+
+  /** The directories a removed file leaves empty go with it: a taken-over tree would collect them. */
+  async #dropEmptyParents(path: string): Promise<void> {
+    for (let dir = dirname(path); dir.startsWith(`${this.buildDir}/`); dir = dirname(dir)) {
+      try {
+        await rmdir(dir);
+      } catch {
+        // Not empty (or gone already): its parents stay too.
+        return;
+      }
+    }
+  }
+
+  /** Links the build made in the directory itself, or dropped from it ({@link BuildOutput.noteChanged}). */
+  noteChanged(relPaths: readonly string[]): void {
+    if (!this.#linked) return;
+    for (const relPath of relPaths) this.#changed.add(relPath);
+  }
+
+  /**
+   * Record beside the directory what this build changed against its base,
+   * for the builds that start after it, and drop the records no chain
+   * needs any more (of builds whose directory is gone and that no kept
+   * directory is reached through).
+   */
+  async complete(): Promise<void> {
+    const record: BuildBase = this.#linked
+      ? { v: 1, base: this.#base, changed: [...this.#changed].sort() }
+      : { v: 1, base: null, changed: null };
+    const path = `${this.buildDir}.base.json`;
+    await writeFile(`${path}.tmp`, JSON.stringify(record), "utf8");
+    await rename(`${path}.tmp`, path);
+    // The chain behind this build, as far as a later build would follow it.
+    const needed = new Set<string>();
+    let at: string | null = this.buildDir.slice(this.buildDir.lastIndexOf("/") + 1);
+    for (let step = 0; step <= DiskOutput.CHAIN_MAX && at !== null; step += 1) {
+      needed.add(at);
+      at = (await this.#readBase(at))?.base ?? null;
+    }
+    const buildsDir = dirname(this.buildDir);
+    for (const entry of await readdir(buildsDir)) {
+      if (!entry.endsWith(".base.json")) continue;
+      const runId = entry.slice(0, -".base.json".length);
+      if (needed.has(runId) || (await this.canKeepFrom(runId))) continue;
+      await rm(join(buildsDir, entry), { force: true });
+    }
   }
 
   flush(): Promise<void> {
@@ -183,6 +535,25 @@ export class DiskOutput implements BuildOutput {
     if (!/^[a-zA-Z0-9_-]+$/.test(runId))
       throw new Error(`static-generator: invalid run id "${runId}"`);
     return resolve(this.buildDir, "..", runId);
+  }
+
+  async readBase(relPath: string): Promise<Uint8Array | null> {
+    if (this.#base === null) {
+      throw new Error(
+        `static-generator: ${relPath} of the base was asked, but the build started from none`,
+      );
+    }
+    const base = this.#baseDir(this.#base);
+    const from = resolve(base, relPath);
+    if (!from.startsWith(`${base}/`)) {
+      throw new Error(`static-generator: base path "${relPath}" escapes its build directory`);
+    }
+    try {
+      return await readFile(from);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw e;
+    }
   }
 
   async canKeepFrom(runId: string): Promise<boolean> {

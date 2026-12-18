@@ -33,6 +33,7 @@
 import type { RedirectTableRow } from "@caelo-cms/shared";
 import type { DeployTarget } from "@caelo-cms/static-generator";
 import { hasCurrentGatewayRewrite, withCurrentGatewayRewrite } from "./firebase-gateway-rewrite.js";
+import { listVersionFileMap } from "./firebase-live-version.js";
 import { type FirebaseCall, populateVersionFiles } from "./firebase-populate.js";
 import { firebaseRedirectsFromPlan, sameFirebaseRedirects } from "./firebase-redirects.js";
 import {
@@ -42,6 +43,8 @@ import {
 } from "./firebase-version-headers.js";
 import { planRedirectSync } from "./redirect-sync-plan.js";
 import type { RedirectSyncResult } from "./static-publisher.js";
+
+export type { FirebaseCall };
 
 interface VersionConfig extends FirebaseVersionConfig {
   readonly redirects?: readonly unknown[];
@@ -63,19 +66,9 @@ async function versionFiles(
 ): Promise<ReadonlyMap<string, string>> {
   const cached = filesByVersion.get(versionName);
   if (cached) return cached;
-  const versionId = versionName.split("/").pop() ?? "";
-  const files = new Map<string, string>();
-  let pageToken: string | undefined;
-  do {
-    const page = await call<{
-      files?: { path: string; hash: string }[];
-      nextPageToken?: string;
-    }>(
-      `sites/${site}/versions/${versionId}/files${pageToken ? `?pageToken=${encodeURIComponent(pageToken)}` : ""}`,
-    );
-    for (const f of page.files ?? []) files.set(f.path, f.hash);
-    pageToken = page.nextPageToken;
-  } while (pageToken);
+  // Without Hosting's reserved `/__/` paths: they are Hosting's, never named
+  // in a version Caelo makes (firebase-populate.ts).
+  const files = await listVersionFileMap(call, site, versionName);
   if (files.size === 0) {
     throw new Error(
       `firebase redirect sync: the served version ${versionName} lists no files, so it cannot be re-released with new redirects. Run Stage and Publish live again.`,

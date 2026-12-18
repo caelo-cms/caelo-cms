@@ -138,8 +138,12 @@ describe("the reporting job catalog", () => {
     expect(names.filter((n) => pairs.includes(n))).toEqual(pairs);
 
     const moved = adminImageJobs("production").map((j) => j.name);
-    expect(moved.slice(0, 2)).toEqual(["caelo-production-audit", "caelo-production-capture"]);
-    expect(moved.slice(2)).toEqual(
+    expect(moved.slice(0, 3)).toEqual([
+      "caelo-production-audit",
+      "caelo-production-capture",
+      "caelo-production-render",
+    ]);
+    expect(moved.slice(3)).toEqual(
       REPORTING_JOB_CATALOG.flatMap((e) => [
         reportingJobName(e, "production"),
         ...(e.sizes ?? []).map((s) => reportingJobSizeName(e, s, "production")),

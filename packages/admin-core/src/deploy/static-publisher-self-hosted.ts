@@ -85,17 +85,18 @@ export const selfHostedStaticPublisher: StaticPublisher = {
    * bind-mount serves from `current/`. So publishing is a no-op —
    * we report what was synced and where for the Ops dashboard.
    */
-  async publishStaging({ buildDir, runId, target }) {
+  async publishStaging({ buildDir, runId, target, files }) {
     // #1330 — the staging gateway serves the build directory itself (its
     // container mounts the staging target's output directory read-only):
     // a run's directory is complete and never changes, so pointing staging
     // at it once it has its manifest is the whole publish.
     const staged =
-      target.env === "staging" ? await writeBuildManifest(buildDir, runId, target) : null;
+      target.env === "staging" ? await writeBuildManifest(buildDir, runId, target, files) : null;
     return {
       provider: "self-hosted",
-      // #1877 — the manifest's file count: one walk of the build, not two.
-      uploadedCount: staged?.fileCount ?? (await countFiles(buildDir)),
+      // #1877 — the manifest's file count: one walk of the build, not two
+      // (and none where the builder named its files).
+      uploadedCount: staged?.fileCount ?? files?.length ?? (await countFiles(buildDir)),
       skippedUnchangedCount: 0,
       location: `${target.outDir}/current/`,
       ...(staged ? { stagingLocation: staged.location } : {}),
@@ -176,7 +177,20 @@ export const selfHostedStaticPublisher: StaticPublisher = {
     try {
       // #1884 — the overlay names the staged build's files, it does not copy
       // them: a hard link each, then the two per-target files written anew.
-      await linkTreeExcept(sourceBuildDir, next, ["robots.txt", "routing-manifest.json"]);
+      await linkTreeExcept(sourceBuildDir, next, ["robots.txt", "routing-manifest.json"]).catch(
+        (e: NodeJS.ErrnoException) => {
+          // Epic #1872 — a Stage of few pages takes an older build's
+          // directory over (`DiskOutput.startFrom`), never the served
+          // one's. The build being published is older than the served one
+          // only when a Stage ended and the next one began meanwhile.
+          if (e.code === "ENOENT" && !existsSync(sourceBuildDir)) {
+            throw new Error(
+              `self-hosted publisher: the staged build ${basename(sourceBuildDir)} is no longer there: newer Stages replaced it while it was being published. Nothing went live. Publish live again: it ships the build staging serves now.`,
+            );
+          }
+          throw e;
+        },
+      );
       // The env-level staging noindex lives in robots.txt + the staging
       // vhost's X-Robots-Tag header (Caddyfile.staging) — the production
       // vhost sends no such header, so rewriting robots.txt for the
@@ -450,13 +464,18 @@ function basename(p: string): string {
  * build's internal files are left out, so the gateway never serves them;
  * manifests of builds the generator has pruned are deleted. Returns the
  * location and how many files it serves.
+ *
+ * `known`: the build's files as its builder named them (a pipeline Stage).
+ * Without them the directory is walked, a read per page's directory: at
+ * 7,240 pages that walk was 0.3 s of a Stage that changed one page.
  */
 async function writeBuildManifest(
   buildDir: string,
   runId: string,
   target: { readonly pageUrlStyle?: "directory" | "no-extension" | null },
+  known?: readonly string[],
 ): Promise<{ readonly location: string; readonly fileCount: number }> {
-  const files = await listFiles(buildDir);
+  const files = known ? new Set(known) : await listFiles(buildDir);
   for (const name of BUILD_INTERNAL_FILES) files.delete(name);
   const overrides: Record<string, string> = await readFile(
     join(buildDir, "_content-types.json"),

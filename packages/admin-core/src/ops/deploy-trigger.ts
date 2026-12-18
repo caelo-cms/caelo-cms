@@ -95,6 +95,7 @@ import {
   retainedBuildsFor,
 } from "../deploy/build-cleanup.js";
 import type { GracefulStopKind } from "../deploy/build-stop.js";
+import { DeferredBuildUpload } from "../deploy/deferred-upload.js";
 import {
   DEPLOY_RUN_HEARTBEAT_MS,
   DEPLOY_RUN_LEASE_TTL_MS,
@@ -126,12 +127,13 @@ import {
   renderReportSchema,
   stagedRenderReport,
 } from "../deploy/render-failures.js";
+import { startSlotTail } from "../deploy/slot-tail.js";
 import { liveSiteOrigin, readStagingHost, stagingGateSecret } from "../deploy/staging-domain.js";
 import {
   releaseStagingPublication,
   STAGING_PUBLICATION_WAIT_MS,
 } from "../deploy/staging-publication-lock.js";
-import { releaseStagingSlotPin } from "../deploy/staging-slot-pin.js";
+import { acquireStagingSlotPin, releaseStagingSlotPin } from "../deploy/staging-slot-pin.js";
 import {
   type BuildUpload,
   loadStaticPublisher,
@@ -167,6 +169,19 @@ import {
   buildRecordSummarySchema,
   hasBuildRecord,
 } from "../stage/build-record.js";
+import type { RecordedReads } from "../stage/later-changes.js";
+import { hasPipelineRecord } from "../stage/pipeline/record.js";
+import {
+  collectPipelineRecord,
+  commitPipelineRecord,
+  pipelineRecordSummarySchema,
+} from "../stage/pipeline/record-commit.js";
+import {
+  pipelineKeptStore,
+  runStagePipeline,
+  type StagePipelineOutcome,
+  stageBuildsOnPipeline,
+} from "../stage/pipeline/stage-build.js";
 import { stagePhasesOfThisBuild } from "../stage/stage-phases-of-build.js";
 import { deployRunStartedAt, stampFirstPublished } from "./content/first-published.js";
 import { buildReferenceGate } from "./content/link-integrity.js";
@@ -469,10 +484,14 @@ export const startTriggerOp = defineOperation({
     // previews, never served to visitors. #1882 — a Stage of a target with a
     // build record checks the pages it builds, in the generator once it
     // planned (its refusal below): a page it keeps had a description when a
-    // Stage last built it.
+    // Stage last built it. Epic #1872 — the pipeline's record counts as
+    // one: its plan checks by reach too, and without this every Stage of the
+    // pipeline read every page's SEO row here (0.2 s at 50,000 pages).
     if (
       target.env === "production" ||
-      (target.env === "staging" && !(await hasBuildRecord(tx, target.id)))
+      (target.env === "staging" &&
+        !(await hasBuildRecord(tx, target.id)) &&
+        !(await hasPipelineRecord(tx, target.id)))
     ) {
       const missingSeo = describeMissingMetaDescriptions(await pagesMissingMetaDescription(tx));
       if (missingSeo) {
@@ -666,6 +685,47 @@ export const startTriggerOp = defineOperation({
   },
 });
 
+/**
+ * Epic #1872 — how many earlier Stages' recorded locations a Stage hands
+ * the publisher to retire ({@link StaticPublisher.retireStagedBuilds}): the
+ * ones before the Stage staging serves, so a failure is tried again by the
+ * next Stages.
+ */
+export const RETIRED_STAGES_LOOKBACK = 5;
+
+export const supersededStagedLocationsOp = defineOperation({
+  name: "deploy.superseded_staged_locations",
+  readScope: "request",
+  // Why human-only: a step of deploy.trigger after a Stage is recorded,
+  // which runs it under the system actor; it reads a few run rows and
+  // decides nothing. The agent Stages through stage_changes.
+  actorScope: ["human", "system"],
+  database: "cms_admin",
+  input: z.object({ runId: z.string().uuid(), targetId: z.string().uuid() }).strict(),
+  output: z.object({
+    /** The newest succeeded Stage's location but `runId`'s: the one staging serves, kept. */
+    keep: z.string().nullable(),
+    /** The ones before it, newest first, at most {@link RETIRED_STAGES_LOOKBACK}. */
+    locations: z.array(z.string()),
+  }),
+  handler: async (_ctx, input, tx) => {
+    // deploy_runs_target_idx (target_id, started_at DESC): the few newest
+    // runs of the target, never the whole history.
+    const rows = (await tx.execute(sql`
+      SELECT publish_summary->>'location' AS location
+      FROM deploy_runs
+      WHERE target_id = ${input.targetId}::uuid
+        AND status = 'succeeded'
+        AND id <> ${input.runId}::uuid
+        AND publish_summary->>'location' IS NOT NULL
+      ORDER BY started_at DESC
+      LIMIT ${RETIRED_STAGES_LOOKBACK + 1}
+    `)) as unknown as { location: string }[];
+    const [keep, ...locations] = rows.map((r) => r.location);
+    return ok({ keep: keep ?? null, locations });
+  },
+});
+
 export const finishTriggerOp = defineOperation({
   name: "deploy.finish_trigger",
   // Why site-wide: recording a build records the whole site's build output.
@@ -730,6 +790,12 @@ export const finishTriggerOp = defineOperation({
        * every other build.
        */
       record: buildRecordSummarySchema.nullable().default(null),
+      /**
+       * Epic #1872 — a Stage the pipeline built: the generation of its own
+       * record the build wrote, committed with the Stage
+       * (docs/dev/stage-pipeline.md). Null for every other build.
+       */
+      pipelineRecord: pipelineRecordSummarySchema.nullable().default(null),
       pluginReads: z
         .record(
           z.string(),
@@ -740,9 +806,26 @@ export const finishTriggerOp = defineOperation({
           }),
         )
         .default({}),
+      /**
+       * Epic #1872 — the staging slot this Stage did NOT fill, which it
+       * brings level with its build once recorded (levelIdleSlot): its
+       * lease is taken in this transaction, as the publication lease goes,
+       * so no next Stage can start filling it in between. Null: no levelling
+       * (a publisher without slots, a build that is no Stage).
+       */
+      levelSlot: z
+        .object({ slot: z.enum(["a", "b"]), ttlMs: z.number().int().min(1_000).max(3_600_000) })
+        .nullable()
+        .default(null),
     })
     .strict(),
   output: z.object({
+    /**
+     * Epic #1872 — whether this run holds the lease of `levelSlot` now and
+     * levels it; false when a Publish live holds it (that slot then stays
+     * one Stage behind, and the next Stage copies what it needs).
+     */
+    levelling: z.boolean(),
     draftPages: draftPagesSummary,
     /** #1330 — `https://<staging host>/` for a Stage while a host is set; null otherwise. */
     stagingUrl: z.string().nullable(),
@@ -783,6 +866,7 @@ export const finishTriggerOp = defineOperation({
         `staging build ${input.runId} has no planned quality check (deploy_runs.planned_audit: ${planned.error.message}), so it is not recorded as staged. Stage again.`,
       );
     }
+    let levelling = false;
     if (input.env === "staging") {
       // Released first: this transaction keeps the row locked until it
       // commits, so the redirect sync below sees it free and no other
@@ -812,6 +896,17 @@ export const finishTriggerOp = defineOperation({
       // #1330 — the build staging serves from now on: the drain after this
       // commit points the staging gateway at its complete slot.
       await setStagingOrigin(tx, { servedLocation, runId: input.runId });
+      // Epic #1872 — the other slot's lease, for the levelling that follows
+      // this commit: taken before any next Stage can take the publication
+      // lease released above (this transaction holds its row until it commits).
+      if (input.levelSlot !== null) {
+        const pin = await acquireStagingSlotPin(tx, {
+          runId: input.runId,
+          ttlMs: input.levelSlot.ttlMs,
+          slot: input.levelSlot.slot,
+        });
+        levelling = pin.acquired;
+      }
     }
     // The publish-anyway decision is recorded only now that the build it
     // allowed is live; a failed build leaves the quality gate closed.
@@ -868,11 +963,15 @@ export const finishTriggerOp = defineOperation({
     // live record and queues its WebSub ping and IndexNow submission (sent
     // after this commit, deploy.trigger).
     if (input.env === "staging") {
-      await recordStagedChanges(tx, {
-        runId: input.runId,
-        targetId: input.targetId,
-        feed: input.searchFeed,
-      });
+      // A Stage the pipeline built keeps its changes by generation, with
+      // its record (below); the generator's Stage writes its set whole.
+      if (input.pipelineRecord === null) {
+        await recordStagedChanges(tx, {
+          runId: input.runId,
+          targetId: input.targetId,
+          feed: input.searchFeed,
+        });
+      }
       // #1878 — the record now describes what staging serves.
       if (input.record !== null) {
         await applyBuildRecord(tx, {
@@ -880,6 +979,11 @@ export const finishTriggerOp = defineOperation({
           summary: input.record,
           pluginReads: input.pluginReads,
         });
+      }
+      // Epic #1872 — the pipeline's record: the generation the build wrote
+      // is the record from this commit on.
+      if (input.pipelineRecord !== null) {
+        await commitPipelineRecord(tx, input.runId, input.pipelineRecord, input.searchFeed);
       }
     }
     if (input.env === "production") {
@@ -931,6 +1035,7 @@ export const finishTriggerOp = defineOperation({
     if (input.env === "production") await markRedirectsBehind(tx, [input.targetId]);
     const host = input.env === "staging" ? await readStagingHost(tx) : null;
     return ok({
+      levelling,
       draftPages: await mainDraftPages(tx),
       stagingUrl: host ? `https://${host}/` : null,
       redirectsApplied,
@@ -1001,12 +1106,14 @@ async function explainedByLaterChanges(
   targetId: string,
   mark: string | null,
   pageIds: readonly string[],
+  reads?: readonly RecordedReads[],
 ): Promise<ReadonlySet<string>> {
   if (mark === null) return new Set(pageIds);
   const r = await execute(steps.registry, steps.adapter, sys, "stage_build.later_changes_reach", {
     targetId,
     mark,
     pageIds: [...new Set(pageIds)],
+    ...(reads ? { reads } : {}),
   });
   if (!r.ok) return new Set(pageIds);
   const v = r.value as { known: boolean; reached: string[] };
@@ -1051,6 +1158,145 @@ async function drainForStage(
     force:
       "the record of what changed since the last Stage was still being read by another instance",
     mark: null,
+  };
+}
+
+/**
+ * Epic #1872 — hand the publisher the recorded locations of the Stages
+ * before the one staging serves on `runId`'s target to retire
+ * ({@link StaticPublisher.retireStagedBuilds}): Firebase deletes their
+ * Hosting versions. Run at the START of the next Stage, beside its build,
+ * not after a Stage is recorded: on the 0.12.38-rc.1 cloud test it took 3
+ * to 4.6 s at the end of every one-page Stage. The admin has CPU only while
+ * a request runs (CLAUDE.md §11.B Tier 5), so it runs inside a build's
+ * request either way; the next Stage's start already holds one, holds the
+ * staging publication lease (no two retire at once), and costs nothing
+ * while nobody stages, which a scheduler task would (a listing on every
+ * tick). An unreleased version is served nowhere, and Hosting keeps a
+ * deleted version's hashes reusable, so a version waiting one Stage longer
+ * costs nothing. Never fails the Stage: what is not retired now, the next
+ * Stages try again ({@link RETIRED_STAGES_LOOKBACK} of them look back).
+ */
+async function retireSupersededStages(
+  deps: Pick<OperationSteps, "adapter" | "registry">,
+  sys: ExecutionContext,
+  publisher: StaticPublisher,
+  args: { readonly runId: string; readonly targetId: string },
+): Promise<void> {
+  if (!publisher.retireStagedBuilds) return;
+  const listed = await execute(
+    deps.registry,
+    deps.adapter,
+    sys,
+    "deploy.superseded_staged_locations",
+    { runId: args.runId, targetId: args.targetId },
+  );
+  if (!listed.ok) {
+    console.error("[deploy] the earlier Stages to retire could not be read; the next Stage tries", {
+      runId: args.runId,
+      error: describeError(listed.error),
+    });
+    return;
+  }
+  const { keep, locations } = listed.value as { keep: string | null; locations: string[] };
+  // No Stage succeeded yet, or none before the one staging serves.
+  if (keep === null || locations.length === 0) return;
+  try {
+    const done = await publisher.retireStagedBuilds({ keepLocation: keep, locations });
+    if (done.failed.length > 0) {
+      console.error("[deploy] some earlier Stages were not retired; the next Stage tries again", {
+        runId: args.runId,
+        failed: done.failed,
+      });
+    }
+  } catch (e) {
+    console.error("[deploy] earlier Stages were not retired; the next Stage tries again", {
+      runId: args.runId,
+      error: e instanceof Error ? e.message : String(e),
+    });
+  }
+}
+
+/** The staging slot that is not `slot`. */
+function otherStagingSlot(slot: "a" | "b"): "a" | "b" {
+  return slot === "a" ? "b" : "a";
+}
+
+/**
+ * Epic #1872 — bring the staging slot this Stage did not fill level with
+ * the build it just recorded (StaticPublisher.levelStagingSlot), holding
+ * that slot's lease (taken by deploy.finish_trigger, renewed between
+ * copies, given up at the end). The slot used to stay one Stage behind, so
+ * the next Stage copied every file the Stage before it changed: 54.6 s for
+ * one page after a Stage that rebuilt every page (0.12.38-rc.1 cloud test).
+ * Now this Stage's tail does those copies once, and the next Stage finds
+ * its slot identical but for its own changes. A next Stage that starts
+ * meanwhile waits for the slot and says so in its status. Never fails the
+ * Stage, which is recorded already: a levelling cut off leaves the slot
+ * without a manifest, and the next Stage copies what it needs, as before.
+ */
+function levelIdleSlot(
+  deps: Pick<OperationSteps, "adapter" | "registry">,
+  sys: ExecutionContext,
+  publisher: StaticPublisher,
+  args: {
+    readonly runId: string;
+    readonly slot: "a" | "b";
+    readonly ttlMs: number;
+    readonly servedLocation: string;
+  },
+): () => Promise<void> {
+  return async () => {
+    const started = Date.now();
+    try {
+      const summary = await publisher.levelStagingSlot?.({
+        servedLocation: args.servedLocation,
+        // Review of #2054 — renewed only while still held unexpired: a
+        // lease that lapsed is never taken back (another run may have
+        // filled the slot meanwhile), and the levelling stops.
+        renew: async () => {
+          const r = await execute(deps.registry, deps.adapter, sys, "deploy.renew_staging_slot", {
+            runId: args.runId,
+            ttlMs: args.ttlMs,
+            slot: args.slot,
+          });
+          const state = r.ok ? (r.value as { state: string }).state : null;
+          if (state !== "renewed") {
+            throw new Error(
+              `the lease of staging slot ${args.slot} was not this levelling's any more (${r.ok ? state : describeError(r.error)})`,
+            );
+          }
+        },
+      });
+      console.info(
+        `[deploy] ${args.runId}: staging slot ${args.slot} is level with this Stage in ${Date.now() - started} ms`,
+        summary ?? {},
+      );
+    } catch (e) {
+      console.error(
+        `[deploy] ${args.runId}: staging slot ${args.slot} was not levelled; the next Stage copies what it needs`,
+        { error: e instanceof Error ? e.message : String(e), ms: Date.now() - started },
+      );
+    } finally {
+      const released = await execute(
+        deps.registry,
+        deps.adapter,
+        sys,
+        "deploy.release_staging_slot",
+        {
+          runId: args.runId,
+          slot: args.slot,
+        },
+      );
+      if (!released.ok) {
+        console.error(
+          `[deploy] ${args.runId}: staging slot ${args.slot}'s lease was not given up (it lapses)`,
+          {
+            error: describeError(released.error),
+          },
+        );
+      }
+    }
   };
 }
 
@@ -1142,6 +1388,13 @@ async function runTrigger(
   let upload: BuildUpload | null = null;
 
   /** Record the failure (releasing every lease) and answer with `reply`. */
+  /**
+   * Epic #1872 — the retirement of earlier Stages' provider leftovers,
+   * started beside this Stage's build (retireSupersededStages); awaited
+   * before the request answers, whatever the outcome.
+   */
+  let retiring: Promise<void> | null = null;
+
   const fail = async (
     stored: string,
     reply: string = stored,
@@ -1149,6 +1402,8 @@ async function runTrigger(
     /** Review of #1883 — a clean stop: its content-feed deliveries wait for the Stage that continues it. */
     opts: { readonly stopped?: boolean } = {},
   ): Promise<Result<TriggerOutput, QueryError>> => {
+    // Never fails (it logs): waited for so it does not outlive the request.
+    await retiring;
     // A given-up upload serves nothing (no-op once publishStaging finished
     // it). #1877 — given up BEFORE the run records its failure, which
     // releases the staging publication lease: abort waits for the slot
@@ -1189,6 +1444,11 @@ async function runTrigger(
     /** #1926 — a Stage's link check, after its drain (null: the start's, an Owner's production build). */
     let stageLinks: { readonly warnings: string[]; readonly notice: LinkNotice | null } | null =
       null;
+    /**
+     * Epic #1872 — this Stage builds on the pipeline (no plugin is active):
+     * its link check is made while it renders, not before it.
+     */
+    let onPipeline = false;
     if (plan.target.env === "staging") {
       const slot = await acquireLeaseStep<{
         acquired: boolean;
@@ -1212,6 +1472,9 @@ async function runTrigger(
       // up to now goes into the Stage's changed keys before the build plans.
       ({ force: recordForce, mark: keysThrough } = await drainForStage(steps, sys, plan.target.id));
       timer.lap("record-drain");
+      onPipeline = await stageBuildsOnPipeline(adapter, sys, plan.target);
+    }
+    if (plan.target.env === "staging" && !onPipeline) {
       // #1926 — the links of the main line the build renders, from the
       // records of the pages a change reached; Publish live refuses what the
       // run records under its policy.
@@ -1261,12 +1524,23 @@ async function runTrigger(
       timer.lap("prepare");
       return await fail(`publish failed: ${e instanceof Error ? e.message : String(e)}`);
     }
-    // #1877 — where a Publish live copies out of the staging slots (gcp),
+    // Epic #1872 — earlier Stages' leftovers go beside this build, under the
+    // staging publication lease it holds (retireSupersededStages says why).
+    if (plan.target.env === "staging" && publisher.retireStagedBuilds) {
+      retiring = retireSupersededStages({ adapter, registry }, sys, publisher, {
+        runId,
+        targetId: plan.target.id,
+      });
+    }
+    // #1877 — where a Publish live copies out of the staging slots (gcp) or
+    // reads from them (gcp-firebase, epic #1872),
     // the Stage pins the slot it fills: it waits only for a Publish live
     // copying that very slot, never for one copying the slot staging serves.
     if (publisher.promoteReadsStagingSlot && plan.target.env === "staging") {
       const fills = nextStagingSlot(servedStagingLocation);
       timer.lap("prepare");
+      /** Epic #1872 — why it waits, as its status said it (null: a Publish live, as before). */
+      let waitedFor: string | null = null;
       const pin = await acquireLeaseStep(steps, sys, {
         op: "deploy.acquire_staging_slot",
         runId,
@@ -1276,30 +1550,68 @@ async function runTrigger(
         waitMs: STAGING_PUBLICATION_WAIT_MS,
         what: `staging slot ${fills}`,
         busyMessage: (heldBy) =>
-          `${heldBy ? `a Publish live (run ${heldBy})` : "a Publish live"} kept copying the staged build out of staging slot ${fills}, which this Stage would refill, for ${Math.round(STAGING_PUBLICATION_WAIT_MS / 60_000)} minutes, so this build was not started. Stage again once it finished (Settings → Deployments shows it).`,
+          waitedFor !== null && heldBy !== null && waitedFor.includes(heldBy)
+            ? `${waitedFor.replace(/; this Stage starts.*$/, "")} for ${Math.round(STAGING_PUBLICATION_WAIT_MS / 60_000)} minutes, so this build was not started. Stage again (Settings → Deployments shows that Stage).`
+            : `${heldBy ? `a Publish live (run ${heldBy})` : "a Publish live"} kept copying the staged build out of staging slot ${fills}, which this Stage would refill, for ${Math.round(STAGING_PUBLICATION_WAIT_MS / 60_000)} minutes, so this build was not started. Stage again once it finished (Settings → Deployments shows it).`,
+        // Epic #1872 — the slot this Stage fills may be held by the Stage
+        // before, still levelling it (levelIdleSlot): the status says so.
+        onWait: async (heldBy) => {
+          const noted = await execute(registry, adapter, sys, "deploy.note_stage_wait", {
+            runId,
+            heldByRunId: heldBy,
+            slot: fills,
+          });
+          if (noted.ok)
+            waitedFor = (noted.value as { waitingFor: string | null }).waitingFor ?? waitedFor;
+        },
       });
       timer.lap("slot-wait");
       if (!pin.ok) return await fail(pin.message);
       heartbeat.expectSlotPin(true);
       slotPinned = true;
     }
-    try {
-      // #1271 — an uploading publisher takes the build file by file while it
-      // is written, so it never lands on this container's disk (memory on
-      // Cloud Run).
-      upload = publisher.openBuildUpload
-        ? await publisher.openBuildUpload({ runId, target, servedStagingLocation })
-        : null;
-    } catch (e) {
-      timer.lap("prepare");
-      return await fail(`publish failed: ${e instanceof Error ? e.message : String(e)}`);
+    // #1271 — an uploading publisher takes the build file by file while it
+    // is written, so it never lands on this container's disk (memory on
+    // Cloud Run). Epic #1872 — a pipeline Stage opens it beside the site's
+    // read and its plan (deferred-upload.ts): the plan is the first to need
+    // it. The open starts here, after the staging leases, as before.
+    if (publisher.openBuildUpload && onPipeline) {
+      upload = new DeferredBuildUpload(
+        publisher.openBuildUpload({ runId, target, servedStagingLocation }).catch((e: unknown) => {
+          throw new Error(`publish failed: ${e instanceof Error ? e.message : String(e)}`);
+        }),
+      );
+    } else {
+      try {
+        upload = publisher.openBuildUpload
+          ? await publisher.openBuildUpload({ runId, target, servedStagingLocation })
+          : null;
+      } catch (e) {
+        timer.lap("prepare");
+        return await fail(`publish failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
     }
     timer.lap("prepare");
 
     // #1878 — a Stage plans from its build record and writes it anew.
     let pluginReads = new PluginRenderReads();
     const builder = publisher;
-    const generate = (force: string | null) =>
+    const generate = (force: string | null): Promise<StagePipelineOutcome> =>
+      onPipeline
+        ? runStagePipeline(registry, adapter, ctx, {
+            runId,
+            target,
+            repoRoot,
+            publishAt: plan.publishAt,
+            syncCurrent: mirrorsIntoCurrent(builder, target),
+            retainBuilds: retainedBuildsFor(builder),
+            mediaDelivery: mediaDeliveryFor(builder),
+            ...(upload ? { upload } : {}),
+            signal: stop,
+            record: { targetId: plan.target.id, force, keysThrough },
+          })
+        : generateWithSubprocess(force);
+    const generateWithSubprocess = (force: string | null) =>
       runGenerator(registry, adapter, ctx, {
         cliPath: resolveGeneratorCli(),
         runId,
@@ -1352,6 +1664,8 @@ async function runTrigger(
           plan.target.id,
           keysThrough,
           mismatch.map((m) => m.pageId),
+          // The pipeline hands over what each sampled page read.
+          "sampleReads" in subprocess ? subprocess.sampleReads : undefined,
         );
         const missed = mismatch.filter((m) => !explained.has(m.pageId));
         if (missed.length > 0)
@@ -1440,6 +1754,10 @@ async function runTrigger(
       );
     }
     const built = subprocess.result;
+    // Epic #1872 — the pipeline checked the links while it rendered: its
+    // warnings are the Stage's, and its run holds the check for the audit.
+    if (onPipeline) stageLinks = { warnings: [...(subprocess.linkWarnings ?? [])], notice: null };
+    const pipelineRecord = subprocess.pipelineRecord ?? null;
     // #1240 — the build is the truth about its own files: Publish live
     // refuses what it rendered, and a link the check missed is a Caelo bug.
     // #1604 — a Stage's build reports the content it could not render
@@ -1472,12 +1790,14 @@ async function runTrigger(
     // uploads to the staging bucket / preview channel.
     let publishSummary: Record<string, unknown>;
     try {
+      const opened = upload instanceof DeferredBuildUpload ? await upload.opened() : upload;
       const { phases: publishPhases, ...summary } = await publisher.publishStaging({
         buildDir: built.buildDir,
         runId,
         target,
         servedStagingLocation,
-        ...(upload ? { upload } : {}),
+        ...(opened ? { upload: opened } : {}),
+        ...(subprocess.files ? { files: subprocess.files } : {}),
       });
       publishSummary = summary as Record<string, unknown>;
       timer.include("publish", publishPhases ?? []);
@@ -1574,10 +1894,18 @@ async function runTrigger(
     }
 
     timer.lap("finish");
+    // Epic #1872 — the slot this Stage did not fill is levelled with its
+    // build once it is recorded (levelIdleSlot), on a publisher whose
+    // Stages fill slots.
+    const levelSlot =
+      slotPinned && publisher.levelStagingSlot && plan.target.env === "staging"
+        ? { slot: otherStagingSlot(nextStagingSlot(servedStagingLocation)), ttlMs }
+        : null;
     const finished = await execute(registry, adapter, ctx, "deploy.finish_trigger", {
       runId,
       targetId: plan.target.id,
       env: plan.target.env,
+      levelSlot,
       pageCount: built.pageCount,
       fileCount: built.fileCount,
       publishSummary,
@@ -1597,9 +1925,63 @@ async function runTrigger(
       redirectLiveFingerprint: redirectFingerprint,
       searchFeed: built.searchFeed,
       record: built.record,
+      pipelineRecord,
       pluginReads: pluginReads.toJSON(),
     });
     if (!finished.ok) return await fail(describeError(finished.error));
+    // Epic #1872 — what the committed generation superseded is collected
+    // now, off the Stage's path; a collection cut short is finished by the
+    // next Stage before it writes.
+    if (pipelineRecord !== null) {
+      await collectPipelineRecord(
+        {
+          inTx: (holder, fn) => adapter.withAdminTransaction(sys, fn, { holder }),
+          store: pipelineKeptStore(repoRoot, target),
+        },
+        runId,
+        pipelineRecord,
+      ).catch((e: unknown) => {
+        console.error("[deploy] the pipeline's superseded record rows were not all collected", {
+          runId,
+          error: e instanceof Error ? e.message : String(e),
+        });
+      });
+    }
+    // Epic #1872 — what earlier Stages left with the provider that nothing
+    // reads any more (Firebase: their Hosting versions) was retired beside
+    // this build since its start; the request waits for that here, so it
+    // never runs on after the answer (no CPU then).
+    if (retiring !== null) {
+      await retiring;
+      timer.lap("retire-staged");
+    }
+    // Epic #1872 — the other staging slot is brought level with this build,
+    // so the next Stage carries nothing over (levelIdleSlot). In a build
+    // carrier's request it runs after the order's outcome is recorded (the
+    // person waiting is answered first); elsewhere this request waits.
+    if (
+      levelSlot !== null &&
+      (finished.value as { levelling: boolean }).levelling &&
+      typeof publishSummary.stagingLocation === "string"
+    ) {
+      // The run is recorded: its heartbeat has nothing left to keep, and a
+      // beat now would read the finished run as lost. The tail renews the
+      // one lease it holds itself.
+      await heartbeat.stop();
+      const inline = startSlotTail(
+        runId,
+        levelIdleSlot({ adapter, registry }, sys, publisher, {
+          runId,
+          slot: levelSlot.slot,
+          ttlMs,
+          servedLocation: publishSummary.stagingLocation,
+        }),
+      );
+      if (inline !== null) {
+        await inline;
+        timer.lap("level-slot");
+      }
+    }
     const heldBack = (finished.value as { redirectsHeldBack: string | null }).redirectsHeldBack;
     if (heldBack !== null) {
       redirectNote ??= `The Staged redirect changes stay Staged: ${heldBack}; the next Publish live plans them again.`;
@@ -1657,7 +2039,7 @@ async function runTrigger(
       renderReport,
       pluginProblems: plan.pluginProblems,
       ...(redirectNote !== null ? { redirectsNote: redirectNote } : {}),
-      buildPlan: built.record?.plan ?? null,
+      buildPlan: built.record?.plan ?? pipelineRecord?.plan ?? null,
     });
   } catch (e) {
     // A throw past the steps above is a bug; the run still ends failed and

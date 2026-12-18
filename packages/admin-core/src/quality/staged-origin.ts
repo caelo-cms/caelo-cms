@@ -68,6 +68,44 @@ export interface StagedFile {
  *  without leading slash (`index.html`, `about/index.html`, `_assets/x.css`). */
 export interface StagedFileSource {
   read(key: string): Promise<StagedFile | null>;
+  /**
+   * Whether the build holds `key`, without reading the file (a source that
+   * cannot tell reads it). The audit's link check asks this for every
+   * asset a page references: answered by reading, each such question
+   * downloaded the whole file.
+   */
+  has?(key: string): Promise<boolean>;
+}
+
+/**
+ * What the loopback origin answers a HEAD for `path`, taken from the
+ * source itself: whether the build serves the path, by the origin's own
+ * rules (a plugin call is answered, `stagedKeysFor` names the files a path
+ * may be), with no request and no file read. The findings checks probe the
+ * build through this ({@link import("./checks/check.js").StagedBuild.probe}).
+ *
+ * @param path - root-relative, as a link names it; normalised like a
+ *   request's URL before it is looked up.
+ * @throws when the path is none the origin answers (it would answer 400):
+ *   neither served nor missing, so the check fails loudly.
+ */
+export async function probeStagedSource(
+  source: StagedFileSource,
+  path: string,
+): Promise<{ readonly found: boolean; readonly status: number }> {
+  const url = new URL(path, "http://staged.invalid");
+  if (isPluginCallPath(url.pathname)) return { found: true, status: 200 };
+  const keys = stagedKeysFor(`${url.pathname}${url.search}`);
+  if (keys === null) {
+    throw new Error(
+      `staging answered 400 for ${path} — neither served nor missing; Stage again, and if it persists check the staging host`,
+    );
+  }
+  for (const key of keys) {
+    const held = source.has ? await source.has(key) : (await source.read(key)) !== null;
+    if (held) return { found: true, status: 200 };
+  }
+  return { found: false, status: 404 };
 }
 
 /** #1330 — moved to @caelo-cms/shared staged-site.ts (the staging gateway uses it too). */
@@ -132,6 +170,9 @@ export function localBuildSource(buildDir: string): StagedFileSource {
     throw e;
   };
   return {
+    async has(key) {
+      return (await fileInsideBuild(buildDir, key).catch(absent)) !== null;
+    },
     async read(key) {
       const file = await fileInsideBuild(buildDir, key).catch(absent);
       if (file === null) return null;
@@ -194,6 +235,12 @@ export function stagingSlotSource(location: string, runId: string): StagedFileSo
     return opened;
   };
   return {
+    // The manifest read at the start is this build's file list (it names
+    // the run): a later Stage that reuses the slot cannot change what this
+    // build holds, so no file and no generation is read for the answer.
+    async has(key) {
+      return (await open()).manifest.files[key] !== undefined;
+    },
     async read(key) {
       const { bucket, manifest, generation } = await open();
       const entry = manifest.files[key];

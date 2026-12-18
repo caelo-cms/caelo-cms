@@ -110,6 +110,11 @@ export interface HistoryShapeInput {
   readonly draftBranchId: string;
   /** The isolated branch that carries the pending plugin rows. */
   readonly isolatedBranchId: string;
+  /**
+   * The draft plugin rows' tables and their shares (adding up to 100).
+   * Empty for a site with no plugin active (epic #1872's core baseline):
+   * it has no plugin rows, so the history carries none.
+   */
   readonly pluginTables: readonly HistoryPluginTable[];
 }
 
@@ -210,8 +215,8 @@ export async function seedHistoryShape(input: HistoryShapeInput): Promise<Histor
     throw new Error("history shape: the fixture needs pages, content instances and modules first");
   }
   const shares = input.pluginTables.reduce((sum, t) => sum + t.share, 0);
-  if (input.pluginTables.length === 0 || shares !== 100) {
-    throw new Error("history shape: pluginTables must be given and their shares add up to 100");
+  if (input.pluginTables.length > 0 && shares !== 100) {
+    throw new Error("history shape: the pluginTables' shares must add up to 100");
   }
   let from = 0;
   const pluginValues = input.pluginTables
@@ -221,7 +226,7 @@ export async function seedHistoryShape(input: HistoryShapeInput): Promise<Histor
       return `('${t.pluginId}'::uuid, '${t.schema}', '${t.table}', ${Math.max(1, t.rows)}, ${lo}, ${from})`;
     })
     .join(",\n            ");
-  const firstPlugin = input.pluginTables[0] as HistoryPluginTable;
+  const firstPlugin = input.pluginTables[0];
 
   /** A header group: `count` headers spread over the history window. */
   const headers = async (
@@ -333,7 +338,7 @@ export async function seedHistoryShape(input: HistoryShapeInput): Promise<Histor
         FROM generate_series(1, ${rows}) j
         JOIN LATERAL (
           ${
-            distinctRows
+            distinctRows && firstPlugin
               ? `SELECT '${firstPlugin.pluginId}'::uuid AS plugin_id, '${firstPlugin.schema}' AS schema_name,
                         '${firstPlugin.table}' AS table_name, '${gen}-${group}-' || j AS row_no`
               : `SELECT v.plugin_id, v.schema_name, v.table_name, (j % v.row_count)::text AS row_no
@@ -372,7 +377,7 @@ export async function seedHistoryShape(input: HistoryShapeInput): Promise<Histor
     if (rows.layouts) await layoutRows(name, total, rows.layouts[0], rows.layouts[1]);
     if (rows.modules) await moduleRows(name, total, rows.modules[0], rows.modules[1]);
     if (rows.lists && lists > 0) await listRows(name, total, rows.lists[0], rows.lists[1]);
-    if (rows.pluginRows) {
+    if (rows.pluginRows && input.pluginTables.length > 0) {
       await pluginRows(name, total, rows.pluginRows, rows.distinctPluginRows);
       pluginRowSnapshots += rows.pluginRows;
     }

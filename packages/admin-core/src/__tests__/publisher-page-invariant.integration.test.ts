@@ -55,7 +55,7 @@ import { SQL } from "bun";
 import * as realGoogleAuth from "google-auth-library";
 import { mediaDeliveryFor, retainedBuildsFor } from "../deploy/build-cleanup.js";
 import { uploadOutput } from "../deploy/build-upload-intake.js";
-import { setStagingBucketForTests } from "../deploy/staging-slots.js";
+import { type StagingSlotStorage, setStagingBucketForTests } from "../deploy/staging-slots.js";
 import type { BuildUpload, StaticPublisher } from "../deploy/static-publisher.js";
 import { firebaseHostingPublisher } from "../deploy/static-publisher-firebase.js";
 import { createGcsStaticPublisher } from "../deploy/static-publisher-gcs.js";
@@ -65,6 +65,7 @@ import { registerAdminOps } from "../register.js";
 import { applyBuildRecord } from "../stage/build-record.js";
 import { FakeFirebase } from "./fixtures/fake-firebase-release.js";
 import { type MockBucket, makeBucket } from "./fixtures/fake-gcs-bucket.js";
+import { fakeSlotStorage } from "./fixtures/fake-slot-client.js";
 import { type FakeStagingBucket, fakeStagingBucket } from "./fixtures/fake-staging-bucket.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
@@ -302,6 +303,7 @@ async function stageAndPublish(
       sourceRunId: runId,
       sourceBuildDir: built.buildDir,
       sourceLocation: staged.location,
+      sourceStagingLocation: location,
       fromTarget: STAGING,
       toTarget: PRODUCTION,
       siteBaseUrl: SITE_BASE_URL,
@@ -428,8 +430,9 @@ function gcs(): Harness {
   return {
     name: "gcp",
     publisher,
-    // The staging slots live in the staging bucket the env names.
-    inEnv: (fn) => withEnv(env, () => withStagingBucket(null, fn)),
+    // The staging slots live in the staging bucket the env names; their
+    // per-file traffic takes the JSON API client, over a fake endpoint.
+    inEnv: (fn) => withEnv(env, () => withStagingBucket(fakeSlotStorage(stagingBucket), fn)),
     readStaged: async (location, path) => {
       const body = stagingBucket.files.get(stagedFileKey(location, path))?.body;
       if (!body) throw new Error(`gcp: ${path} is not in staging slot ${location}`);
@@ -496,12 +499,12 @@ async function withEnv<T>(vars: Record<string, string>, fn: () => Promise<T>): P
   }
 }
 
-/** Run `fn` with the staging-slot bucket seam set to `fake` (null: the env's bucket). */
+/** Run `fn` with the staging-slot seam set to `storage` (null: the env's bucket). */
 async function withStagingBucket<T>(
-  fake: FakeStagingBucket | null,
+  storage: StagingSlotStorage | null,
   fn: () => Promise<T>,
 ): Promise<T> {
-  setStagingBucketForTests(fake?.bucket ?? null);
+  setStagingBucketForTests(storage);
   try {
     return await fn();
   } finally {

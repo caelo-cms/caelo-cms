@@ -23,6 +23,8 @@ import { resolveGeneratorCli, runGenerator } from "../../deploy/generator-subpro
 import { LocalVolumeAdapter, setMediaStorage } from "../../media/storage.js";
 import { setDeployBridge } from "../../ops/deploy.js";
 import { registerAdminOps } from "../../register.js";
+import { type RecordRow, readRecordRows } from "../../stage/pipeline/record-segments.js";
+import { DirectoryStore } from "../../stage/pipeline/store.js";
 import { TEST_MEDIA_DIGEST } from "./media-digest.js";
 import { pinSiteBaseUrl } from "./site-base-url.js";
 import { pinSiteLanguage } from "./site-language.js";
@@ -41,7 +43,7 @@ export const ORACLE_SYS: ExecutionContext = {
 export const ORACLE_HUMAN: ExecutionContext = { ...ORACLE_SYS, actorKind: "human" };
 const HUMAN = ORACLE_HUMAN;
 const BASE = "https://www.example.com";
-const ORACLE_TARGET_ID = "00000000-0000-4000-8000-000000001881";
+export const ORACLE_TARGET_ID = "00000000-0000-4000-8000-000000001881";
 
 /** How a Stage was planned, as deploy.trigger answers it. */
 export type OracleStagePlan =
@@ -610,6 +612,39 @@ export class OracleSite {
     return rows.map((r) => r.id);
   }
 
+  /**
+   * Epic #1872 — the pipeline record's page rows as its committed Stage
+   * left them in the staging target's store (record-segments.ts).
+   */
+  async pipelineRecordRows(): Promise<Map<string, RecordRow>> {
+    const [state] = (await this.sql(
+      (tx) =>
+        tx`SELECT facts FROM stage_pipeline_state WHERE target_id = ${this.stagingTargetId}::uuid`,
+    )) as { facts: { segments?: { record?: Record<string, string> } } }[];
+    return readRecordRows(
+      new DirectoryStore(join(this.root, "output/staging/pipeline")),
+      state?.facts.segments?.record ?? {},
+    );
+  }
+
+  /**
+   * The pipeline record's built pages, by page id: the run and chunk each
+   * was last rendered in and the hash of its file, as the audit finds them.
+   */
+  async committedPipelinePages(): Promise<
+    { pageId: string; runId: string; chunk: number; outputHash: string | null }[]
+  > {
+    return [...(await this.pipelineRecordRows())]
+      .filter(([, r]) => r.built && r.chunk !== null)
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([pageId, r]) => ({
+        pageId,
+        runId: r.runId,
+        chunk: r.chunk as number,
+        outputHash: r.outputHash,
+      }));
+  }
+
   /** #1880 — the pages whose record holds `key`. */
   async recording(key: string): Promise<string[]> {
     const rows = (await this.sql(
@@ -724,7 +759,7 @@ export class OracleSite {
 }
 
 /** Every file under `dir`, relative, sorted. */
-async function filesOf(dir: string): Promise<string[]> {
+export async function filesOf(dir: string): Promise<string[]> {
   const out: string[] = [];
   const walk = async (d: string): Promise<void> => {
     for (const e of await readdir(d, { withFileTypes: true })) {
@@ -738,7 +773,7 @@ async function filesOf(dir: string): Promise<string[]> {
 }
 
 /** A file's bytes as compared: the routing manifest without what names the run. */
-async function comparable(dir: string, rel: string): Promise<string> {
+export async function comparable(dir: string, rel: string): Promise<string> {
   const text = await readFile(join(dir, rel), "utf8");
   if (rel !== "routing-manifest.json") return text;
   const { runId: _r, builtAt: _b, target: _t, ...rest } = JSON.parse(text) as Record<

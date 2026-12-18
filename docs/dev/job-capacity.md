@@ -14,7 +14,7 @@ Cloud Run has one CPU quota per project and region, shared by the services and e
 | Budget and the quotas an Owner asks for | `job-capacity/budget.ts` |
 | Booking, admission, helpers, the sweep | `job-capacity/ledger.ts`, ops in `ops/job_capacity.ts` |
 | Pieces of elastic work | `ops/job_pieces.ts` |
-| Tables (migration 0920) | `job_capacity_bookings`, `job_capacity_budget`, `job_pieces` |
+| Tables (migration 0920; 1243 adds the role `render`) | `job_capacity_bookings`, `job_capacity_budget`, `job_pieces` |
 | What a kind books | `ReportingJobKindDef.capacity` (`reporting-jobs/kind.ts`) |
 | The Owner's view | Settings → Deployments → Job capacity (`apps/admin/src/lib/components/CloudCapacityCard.svelte`) |
 
@@ -32,7 +32,7 @@ A start of a job that may wait reads the budget again (on Google Cloud through S
 
 | Class | Jobs | Rule |
 |---|---|---|
-| immediate | build carrier, quality check (runner and Lighthouse batches), site import crawl, capture | always starts; someone waits for it |
+| immediate | build carrier, a Stage's render tasks, quality check (runner and Lighthouse batches), site import crawl, capture | always starts; someone waits for it |
 | stage | search index | starts when its first task fits; Publish live waits for it |
 | background | plugin batches | starts after the stage class, leaving `HEADROOM_VCPU` (2) for immediate jobs |
 
@@ -44,6 +44,8 @@ A start of a job that may wait reads the budget again (on Google Cloud through S
 6. Nothing waits for good: a job that needs more than the whole budget (a tiny quota) starts once nothing else holds any of it. On a budget of 3 vCPU a batch without pieces would otherwise need 6.
 
 On a new project's 20 vCPU (14 for the jobs) a Stage runs the check (1 + 10 vCPU) and one index task (2); once the check ends, the index widens to 6 tasks (12, plus the headroom). The next Stage's check makes the helpers stop after their piece.
+
+A Stage that renders 1,500 pages or more books its render tasks before the check starts (epic #1872, [render-job.md](./render-job.md)): one booking per run, kind `stage_render`, role `render`, up to 5 tasks of 1 vCPU, as many as the budget holds beside the build's carrier (`renderShardsFor`). With the carrier that is 6 of the 14 vCPU. The booking has a lease of three minutes, which the launcher renews every minute while it waits for the tasks (`job_capacity.renew`), so tasks whose admin died give their vCPU back within minutes.
 
 ## Elastic work and pieces
 
@@ -58,7 +60,7 @@ Every task claims pieces from the admin (`job_pieces.claim`): the next open piec
 
 Admission runs inside requests, never on a timer of its own (CLAUDE.md §11.B Tier 5): after a report that ends a work (`done`), after one that changes what a work wants or holds (`readmit`: pieces registered, a helper stopped or left), and on the scheduler tick (the reporting-job backstop, which first sweeps). One transaction-scoped advisory lock serialises every decision across admin instances. A lead that may start goes through `startReportingJob`; a helper that does not launch gives its booking back and the next admission tries again.
 
-A work's bookings and pieces end with it (`reporting_jobs.finish`, also for work given up while it waited); a new attempt drops the helpers and batches of the attempt before. The sweep gives back helpers, batches and captures whose lease passed, and leads whose work no longer runs (15 minutes after their start). A stopped plugin batch that still waited leaves the queue at once (`job_capacity.cancel`).
+A work's bookings and pieces end with it (`reporting_jobs.finish`, also for work given up while it waited); a new attempt drops the helpers and batches of the attempt before. The sweep gives back helpers, batches, captures and renders whose lease passed, and leads whose work no longer runs (15 minutes after their start). A stopped plugin batch that still waited leaves the queue at once (`job_capacity.cancel`).
 
 ## What people and the AI see
 
@@ -69,4 +71,4 @@ A work's bookings and pieces end with it (`reporting_jobs.finish`, also for work
 
 ## Adding a kind
 
-A new reporting-job kind declares `capacity` in its definition: its class, the vCPU of one task (the same as its catalog entry; `scripts/reporting-job-catalog-parity.test.ts` checks it), whether it is elastic and how wide it may run. Any other execution Caelo starts books through the ledger too (`bookCapture` shows the pattern); none may bypass it.
+A new reporting-job kind declares `capacity` in its definition: its class, the vCPU of one task (the same as its catalog entry; `scripts/reporting-job-catalog-parity.test.ts` checks it), whether it is elastic and how wide it may run. Any other execution Caelo starts books through the ledger too (`bookCapture` and `bookRender` show the pattern); none may bypass it.

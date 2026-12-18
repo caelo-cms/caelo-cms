@@ -367,6 +367,7 @@ export async function dispatchToolCall(
             // issue #412 — only the SSE route sets this; screenshot_page
             // picks its backend (operator browser vs server render) from it.
             ...(options.operatorBrowserAttached ? { operatorBrowserAttached: true } : {}),
+            ...(options.holdUntilTurnEnds ? { holdUntilTurnEnds: options.holdUntilTurnEnds } : {}),
             ...(deps.turnTools ? { turnTools: deps.turnTools } : {}),
             // issue #664 — Stop reaches the work a tool starts (subagents).
             ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),

@@ -38,8 +38,10 @@ import {
   pageIndexFromWire,
   pluginCallDigest,
   type SiteAuditCallArgs,
+  STORED_FACTS_MAX_PACKS,
   type WireFactsPart,
   type WireKeptFacts,
+  type WireStoredFacts,
 } from "./audit-job-wire.js";
 import {
   type AuditReport,
@@ -68,6 +70,7 @@ import type { RenderSources } from "./checks/render.js";
 import type { StructureSources } from "./checks/structure.js";
 import type { LighthouseReserve } from "./gcp-audit-launcher.js";
 import { lighthouseRunnerFromEnv } from "./lighthouse-runner-select.js";
+import type { StoredFactsSource } from "./stage-facts/stored.js";
 
 /** What a test hands the audit instead of its defaults. */
 export interface AuditJobDeps {
@@ -82,6 +85,12 @@ export interface AuditJobDeps {
   readonly runJob?: LighthouseRunner;
   readonly fetchPage?: typeof fetch;
   readonly env?: OriginEnv;
+  /**
+   * Epic #1872 — read every page from staging and keep nothing, also for a
+   * pipeline Stage whose facts are kept: the oracle a test holds the
+   * audit from kept facts to.
+   */
+  readonly readEveryPage?: boolean;
 }
 
 /**
@@ -220,6 +229,29 @@ export function reportedFactsStore(reporter: JobReporter): FactsStore {
       await send();
     },
     bytesRead: () => bytes,
+  };
+}
+
+/**
+ * Epic #1872 — the facts a pipeline Stage took while it rendered, one kept
+ * object per chunk, asked from the admin as kept (`stored-facts`). Counts
+ * nothing itself: the reader counts the bytes it was answered.
+ */
+export function reportedStoredFacts(reporter: JobReporter): StoredFactsSource {
+  return {
+    async read(packs) {
+      const wire = await reporter.call<WireStoredFacts[]>("stored-facts", {
+        packs: packs.slice(0, STORED_FACTS_MAX_PACKS).map((p) => ({
+          runId: p.runId,
+          chunk: p.chunk,
+        })),
+      });
+      return wire.map((w) => ({
+        runId: w.runId,
+        chunk: w.chunk,
+        bytes: w.facts === null ? null : new Uint8Array(Buffer.from(w.facts, "base64")),
+      }));
+    },
   };
 }
 
@@ -524,7 +556,12 @@ export async function runQualityAuditJob(
     report = await auditClaimedRun(start.run, {
       checks,
       startedAt,
-      factsStore: reportedFactsStore(watched.reporter),
+      ...(deps.readEveryPage
+        ? {}
+        : {
+            factsStore: reportedFactsStore(watched.reporter),
+            storedFacts: reportedStoredFacts(watched.reporter),
+          }),
       // #1886 — names for the measured text findings; the structure check
       // read the same modules already, so this is answered from its memo.
       moduleNames: async () =>

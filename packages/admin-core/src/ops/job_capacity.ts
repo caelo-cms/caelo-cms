@@ -7,8 +7,10 @@
  *   job_capacity.book               a job's lead or a capture books its vCPU: starts or waits
  *   job_capacity.admit              start what fits now, add helpers to elastic work
  *   job_capacity.reserve_lighthouse a quality check's next Lighthouse batch books its width
+ *   job_capacity.book_render        a Stage's render tasks book their vCPU (epic #1872)
+ *   job_capacity.renew              a booking with a lease says that its work still runs
  *   job_capacity.record_execution   where a booking runs
- *   job_capacity.release            a helper, a Lighthouse batch or a capture gives its vCPU back
+ *   job_capacity.release            a helper, a Lighthouse batch, a capture or a render gives its vCPU back
  *   job_capacity.leave              one task of a helper ended
  *   job_capacity.cancel             work that waited for CPU is no longer wanted (a stopped batch)
  *   job_capacity.list               what runs and what waits (the Owner's card, the AI)
@@ -40,6 +42,8 @@ import {
   lighthouseGrant,
   type PlanBooking,
   planAdmission,
+  RENDER_KIND,
+  RENDER_TASK_VCPU,
 } from "../job-capacity/plan.js";
 import {
   hashJobToken,
@@ -413,6 +417,74 @@ export const reserveLighthouseOp = defineOperation({
   },
 });
 
+export const bookRenderOp = defineOperation({
+  name: "job_capacity.book_render",
+  readScope: "request",
+  // Why system-only: the launcher of a Stage's render tasks books them
+  // before it starts their execution (stage/pipeline/
+  // cloud-run-shard-launcher.ts). Unaudited: the Stage's own run is the
+  // record, and a booking per Stage says nothing it does not.
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z
+    .object({
+      /** The deploy run whose pages the tasks render. */
+      runId: uuid,
+      /** The run's shards: one task of {@link RENDER_TASK_VCPU} each. */
+      tasks: z.number().int().min(1).max(MAX_JOB_TASKS),
+      /** When the vCPU comes back by itself unless the launcher renews it. */
+      leaseSeconds: z.number().int().min(30).max(3600),
+    })
+    .strict(),
+  output: z.object({ bookingId: z.string() }),
+  handler: async (_ctx, input, tx) => {
+    // Rule 1: an immediate job always starts, so there is nothing to
+    // decide. The lock keeps the insert out of a running admission, which
+    // then counts it.
+    await tx.execute(LEDGER_LOCK);
+    const inserted = (await tx.execute(sql`
+      INSERT INTO job_capacity_bookings
+        (kind, subject_id, role, class, vcpu_per_task, tasks, state, started_at, lease_until)
+      VALUES (${RENDER_KIND}, ${input.runId}::uuid, 'render', 'immediate', ${RENDER_TASK_VCPU},
+              ${input.tasks}, 'running', now(), now() + make_interval(secs => ${input.leaseSeconds}))
+      RETURNING id::text AS id
+    `)) as unknown as { id: string }[];
+    const bookingId = inserted[0]?.id;
+    if (!bookingId) return internal("job_capacity.book_render", "the booking was not written");
+    return ok({ bookingId });
+  },
+});
+
+export const renewJobCapacityOp = defineOperation({
+  name: "job_capacity.renew",
+  readScope: "request",
+  // Why system-only: the launcher that waits for an execution keeps its
+  // booking while it waits. Unaudited: a heartbeat.
+  actorScope: ["system"],
+  database: "cms_admin",
+  // The work it belongs to: a launcher may keep only its own work's booking.
+  input: z
+    .object({
+      bookingId: uuid,
+      kind: kindName,
+      subjectId: uuid,
+      leaseSeconds: z.number().int().min(30).max(3600),
+    })
+    .strict(),
+  // False: the booking is gone (its lease passed and the sweep took it).
+  output: z.object({ renewed: z.boolean() }),
+  handler: async (_ctx, input, tx) => {
+    const rows = (await tx.execute(sql`
+      UPDATE job_capacity_bookings
+         SET lease_until = GREATEST(lease_until, now() + make_interval(secs => ${input.leaseSeconds}))
+       WHERE id = ${input.bookingId}::uuid AND kind = ${input.kind}
+         AND subject_id = ${input.subjectId}::uuid AND lease_until IS NOT NULL
+      RETURNING id
+    `)) as unknown as unknown[];
+    return ok({ renewed: rows.length > 0 });
+  },
+});
+
 export const recordJobCapacityExecutionOp = defineOperation({
   name: "job_capacity.record_execution",
   readScope: "request",
@@ -434,8 +506,8 @@ export const recordJobCapacityExecutionOp = defineOperation({
 export const releaseJobCapacityOp = defineOperation({
   name: "job_capacity.release",
   readScope: "request",
-  // Why system-only: a batch, a capture or a failed launch gives its vCPU
-  // back. Unaudited: one per capture.
+  // Why system-only: a batch, a capture, a Stage's render or a failed
+  // launch gives its vCPU back. Unaudited: one per capture.
   actorScope: ["system"],
   database: "cms_admin",
   // The work it belongs to: a job may give back only its own work's bookings.
@@ -583,7 +655,7 @@ export const listJobCapacityOp = defineOperation({
     // Helpers and Lighthouse batches count with their work: one line per work.
     const byWork = new Map<string, BookingRow[]>();
     for (const r of rows) {
-      if (r.role === "capture") continue;
+      if (r.role === "capture" || r.role === "render") continue;
       const key = `${r.kind}/${r.subject_id}`;
       byWork.set(key, [...(byWork.get(key) ?? []), r]);
     }
@@ -627,6 +699,22 @@ export const listJobCapacityOp = defineOperation({
         since: new Date(first).toISOString(),
       });
     }
+    // A Stage's render tasks: one line per run.
+    for (const r of rows.filter((x) => x.role === "render")) {
+      bookings.push({
+        kind: r.kind,
+        subjectId: r.subject_id,
+        role: "render",
+        cls: r.class,
+        state: r.state,
+        vcpu: r.tasks * r.vcpu_per_task,
+        tasks: r.tasks,
+        wantedTasks: null,
+        reserveVcpu: 0,
+        reason: null,
+        since: new Date(r.started_ms ?? r.created_ms).toISOString(),
+      });
+    }
     const budget = b[0];
     return ok({
       budget: budget
@@ -655,8 +743,9 @@ export const sweepJobCapacityOp = defineOperation({
   input: z.object({ limit: z.number().int().min(1).max(1000) }).strict(),
   output: z.object({ released: z.number().int() }),
   handler: async (ctx, input, tx) => {
-    // Helpers, batches and captures whose lease passed (their tasks stopped
-    // renewing it), and leads whose work no longer runs: the admin that
+    // Helpers, batches, captures and renders whose lease passed (their
+    // tasks, or the launcher that waited for them, stopped renewing it),
+    // and leads whose work no longer runs: the admin that
     // booked them died before the attempt began, or the row was swept.
     const rows = (await tx.execute(sql`
       DELETE FROM job_capacity_bookings WHERE id IN (

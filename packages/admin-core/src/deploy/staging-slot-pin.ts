@@ -6,7 +6,9 @@
  * deploy-lease.ts).
  *
  * On gcp a Publish live copies the staged build out of the slot it was
- * staged in (`promoteReadsStagingSlot`), while a Stage fills the slot
+ * staged in (`promoteReadsStagingSlot`), and on gcp-firebase it reads its
+ * files, config and any bytes Hosting lacks from there (epic #1872: a
+ * Stage's Hosting version names only what it changed), while a Stage fills the slot
  * staging does not serve. The two meet only when a Stage would refill the
  * slot a Publish live is copying: staging serves the other slot because a
  * later Stage finished meanwhile. So each holds the lease of its slot, and
@@ -104,4 +106,32 @@ export async function releaseStagingSlotPin(
     if (r !== null) held = (held ?? false) || r;
   }
   return held;
+}
+
+/**
+ * Epic #1872 — renew the lease of `slot` alone while `runId` still holds it
+ * unexpired: the renewal of a Stage's levelling of the other slot, which
+ * must never take back a lease that lapsed (another run may have filled
+ * the slot meanwhile; `claimLease` would accept the lapsed row).
+ */
+export function renewOneStagingSlotPin(
+  tx: TransactionRunner,
+  args: { readonly runId: string; readonly ttlMs: number; readonly slot: StagingSlot },
+): Promise<"renewed" | "lost" | "not-held"> {
+  return renewLease(tx, stagingSlotLease(args.slot), args);
+}
+
+/**
+ * Epic #1872 — give up the lease of `slot` alone, held by `runId`: the end
+ * of a Stage's levelling of the other slot (deploy-trigger.ts), which
+ * holds that slot's lease after its run was recorded.
+ *
+ * @returns whether `runId` held it; null when the row does not exist.
+ */
+export function releaseOneStagingSlotPin(
+  tx: TransactionRunner,
+  runId: string,
+  slot: StagingSlot,
+): Promise<boolean | null> {
+  return releaseLease(tx, stagingSlotLease(slot), runId);
 }

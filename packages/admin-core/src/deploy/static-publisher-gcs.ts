@@ -82,9 +82,11 @@ import { bucketWrite } from "./provider-writes.js";
 import { planRedirectSync } from "./redirect-sync-plan.js";
 import {
   GcsSlotSync,
+  levelIdleSlot,
   readStagedSlotManifest,
   SLOT_PARALLEL_WRITES,
   stagedSlotFiles,
+  stagingSlotObjects,
 } from "./staging-slots.js";
 import { contentTypeFor, gcsObjectMetadata } from "./static-file-policy.js";
 import type {
@@ -393,6 +395,14 @@ export function createGcsStaticPublisher(
       return stagedSlotFiles(location, runId);
     },
 
+    async levelStagingSlot({ servedLocation, renew }) {
+      // Epic #1872 — the other slot, a twin of the build just staged.
+      const h = await bucketHandles();
+      return levelIdleSlot(h.stagingBucket, servedLocation, stagingSlotObjects(h.stagingBucket), {
+        renew,
+      });
+    },
+
     async readServedFiles({ target }) {
       if (target.env !== "production") {
         throw new Error(
@@ -598,6 +608,11 @@ export const gcsStaticPublisher: StaticPublisher = createGcsStaticPublisher();
  * {@link finish} adds the referenced media and fonts the slot lacks (copied
  * from live when live has them, else streamed from their store) and the
  * redirect plan.
+ *
+ * Epic #1872 — a build can start from the one staging serves
+ * ({@link startFrom}): it then puts what changed and names what it removed,
+ * and the slot carries the rest over (staging-slots.ts), with no call per
+ * unchanged file.
  */
 class GcsBuildUpload implements BuildUpload {
   readonly #h: BucketHandles;
@@ -640,7 +655,11 @@ class GcsBuildUpload implements BuildUpload {
     }
     const h = await bucketHandles();
     const live = await readLiveManifest(h.staticBucket);
-    const slot = await GcsSlotSync.open(h.stagingBucket, servedStagingLocation);
+    const slot = await GcsSlotSync.open(
+      h.stagingBucket,
+      servedStagingLocation,
+      stagingSlotObjects(h.stagingBucket),
+    );
     return new GcsBuildUpload(h, live, slot, runId);
   }
 
@@ -675,6 +694,31 @@ class GcsBuildUpload implements BuildUpload {
     await this.#slot.checkpoint(opts);
   }
 
+  /** Epic #1872 — the build is the one staging serves, except what is put, kept or removed. */
+  async startFrom(baseRunId: string): Promise<boolean> {
+    if (this.#state !== "open") throw new Error(`gcs upload is ${this.#state}`);
+    return this.#slot.startFrom(baseRunId);
+  }
+  async readBase(relPath: string): Promise<Uint8Array | null> {
+    if (this.#state !== "open") throw new Error(`gcs upload is ${this.#state}`);
+    return this.#slot.readServed(relPath);
+  }
+
+  async remove(relPath: string): Promise<void> {
+    if (this.#state !== "open") throw new Error(`gcs upload is ${this.#state}`);
+    this.#slot.remove(relPath);
+  }
+
+  /**
+   * A site file the publish reads (`_redirects`, the security headers) that
+   * the build did not put: the served slot's, when the build took the file
+   * over unchanged from the build it started from; else null.
+   */
+  async #carriedSiteFile(relPath: string): Promise<string | null> {
+    if (this.#paths.has(relPath) || !this.#slot.has(relPath)) return null;
+    return (await this.#slot.servedBytes(relPath)).toString("utf8");
+  }
+
   async put(file: BuildUploadFile): Promise<void> {
     if (this.#state !== "open") throw new Error(`gcs upload is ${this.#state}`);
     if (this.#paths.has(file.relPath)) {
@@ -692,16 +736,11 @@ class GcsBuildUpload implements BuildUpload {
     // copies a file whose type alone changed, #1461).
     const type = file.contentType ?? contentTypeFor(file.relPath);
     const crc32c = crc32cBase64(body);
-    await this.#slot.take(
+    await this.#slot.takeBytes(
       file.relPath,
       { type, hash: crc32c },
-      (destination) =>
-        destination.save(body, {
-          contentType: type,
-          resumable: false,
-          validation: false,
-          metadata: { cacheControl: "no-store", crc32c },
-        }),
+      body,
+      { contentType: type, cacheControl: "no-store", crc32c },
       this.#runId,
     );
   }
@@ -729,7 +768,7 @@ class GcsBuildUpload implements BuildUpload {
     // its store.
     await runBatched(assets, SLOT_PARALLEL_WRITES, async (asset) => {
       const type = contentTypeFor(asset.path);
-      await this.#slot.take(
+      await this.#slot.takeAsset(
         asset.path,
         { type, hash: `${ASSET_HASH_PREFIX}${asset.path}` },
         async (destination) => {
@@ -769,26 +808,35 @@ class GcsBuildUpload implements BuildUpload {
         },
       );
     });
-    const served = new Set([...this.#paths, ...assets.map((a) => a.path)]);
+    // Epic #1872 — a build that started from the served one: what it neither
+    // put nor removed is carried over, after its last file and last asset.
+    await this.#slot.carryBaseOver();
+    // Every path of the build: what it put or kept, its assets, what it carried over.
+    const served = new Set(this.#slot.paths());
     // #587 — the redirects go live with Confirm-publish, as URL-map rules.
     // The plan needs this build's file list (the live page wins), which
     // promote no longer has, so it is computed and checked against the
     // URL-map quota here: an over-quota set fails Stage, not Publish live.
-    if (this.#redirectsFile === null) {
+    const redirectsFile = this.#redirectsFile ?? (await this.#carriedSiteFile("_redirects"));
+    if (redirectsFile === null) {
       throw new Error(
         "static-publisher-gcs: the build has no _redirects file. The static generator writes it on every build; re-run the build instead of deploying a partial one.",
       );
     }
-    if (this.#siteHeaders === null) {
+    const carriedHeaders =
+      this.#siteHeaders === null ? await this.#carriedSiteFile(SECURITY_HEADERS_BUILD_FILE) : null;
+    const siteHeaders =
+      this.#siteHeaders ?? (carriedHeaders === null ? null : parseSiteHeaderSet(carriedHeaders));
+    if (siteHeaders === null) {
       throw new Error(
         `static-publisher-gcs: the build has no ${SECURITY_HEADERS_BUILD_FILE}. The static generator writes it on every build; re-run the build instead of deploying a partial one.`,
       );
     }
-    const plan = redirectPlanOf(this.#redirectsFile, args.pageUrlStyle, served);
+    const plan = redirectPlanOf(redirectsFile, args.pageUrlStyle, served);
     const slot = await this.#slot.finish({
       runId: this.#runId,
       pageUrlStyle: args.pageUrlStyle,
-      siteHeaders: this.#siteHeaders,
+      siteHeaders,
     });
     await uploadBytes(
       h.stagingBucket,

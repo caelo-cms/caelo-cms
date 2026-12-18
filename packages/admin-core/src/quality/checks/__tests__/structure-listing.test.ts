@@ -386,6 +386,31 @@ describe("structure/manual-page-listing (#1256)", () => {
     expect(f[0]?.message).toContain("links all 8 published pages");
   });
 
+  it("a hub of the listed type measures its half over the other pages of the type", () => {
+    // Nine guides: the hub and eight others. Four of the eight is half;
+    // counted with the hub itself (nine) it would fall below and pass.
+    const [first, ...rest] = GUIDES as [SitePage, ...SitePage[]];
+    const pages = [
+      page(
+        first,
+        linkList(rest.slice(0, 4), (n) => local("links", n)),
+      ),
+      ...SITE.filter((p) => p !== first).map((p) => page(p)),
+    ];
+    const f = listing(pages);
+    expect(f.map((x) => x.severity)).toEqual(["error"]);
+    expect(f[0]?.message).toContain("4 of 8");
+    // One fewer is below half of the others: no listing.
+    const fewer = [
+      page(
+        first,
+        linkList(rest.slice(0, 3), (n) => local("links", n)),
+      ),
+      ...SITE.filter((p) => p !== first).map((p) => page(p)),
+    ];
+    expect(listing(fewer)).toEqual([]);
+  });
+
   it("the same chrome listing on every page is one finding without a page", () => {
     const footer = linkList(GUIDES, (n) => local("links", n));
     const pages = SITE.map((p) => page(p, footer));

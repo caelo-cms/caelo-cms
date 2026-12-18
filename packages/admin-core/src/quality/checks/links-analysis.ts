@@ -117,14 +117,28 @@ interface Scope {
   readonly listItem: string | null;
 }
 
+/** The parser options {@link extractLinks} reads a page with. */
+const LINK_PARSE_OPTIONS = {
+  decodeEntities: true,
+  lowerCaseTags: true,
+  lowerCaseAttributeNames: true,
+} as const;
+
 /**
- * Every URL-carrying attribute of `html`, in document order.
+ * The parser callbacks {@link extractLinks} reads links with, and what they
+ * read: for a parse that feeds several readers at once (page-parse.ts).
  *
- * @example
- *   extractLinks('<p>/shop/xyz</p><a href="/about">x</a>').links
- *   // → [{ raw: "/about", where: "a[href]", kind: "page", … }] — the text is no link
+ * @param cursor - where the parser stands (`startIndex`: the current tag's
+ *   first character), for the page-data region a link sits in.
  */
-export function extractLinks(html: string): ExtractedPage {
+export function linkReader(
+  html: string,
+  cursor: () => { readonly startIndex: number },
+): {
+  onopentag(name: string, attrs: Record<string, string>): void;
+  onclosetag(): void;
+  result(): ExtractedPage;
+} {
   const links: ExtractedLink[] = [];
   const stack: Scope[] = [];
   let baseHref: string | null = null;
@@ -150,56 +164,67 @@ export function extractLinks(html: string): ExtractedPage {
       listItem: scope.listItem,
     });
   };
-  const parser: Parser = new Parser(
-    {
-      onopentag(name, attrs) {
-        const parent = top();
-        const moduleId = attrs["data-caelo-module-id"];
-        const r = regionAt(parser.startIndex);
-        region = r === null ? null : { slug: r.slug, source: r.source };
-        // Scopes push BEFORE the element's own attributes are read: a
-        // module root's own href belongs to that module.
-        stack.push({
-          moduleId: moduleId ?? parent.moduleId,
-          listItem:
-            attrs["data-caelo-list-item"] ?? (moduleId === undefined ? parent.listItem : null),
-        });
-        if (name === "base") {
-          if (baseHref === null && attrs.href !== undefined) baseHref = attrs.href;
-          return;
-        }
-        if (name === "a" || name === "area") {
-          add(attrs.href, `${name}[href]`, "page", true);
-          return;
-        }
-        if (name === "link") {
-          const rels = (attrs.rel ?? "").toLowerCase().split(/\s+/).filter(Boolean);
-          if (rels.some((r) => ORIGIN_RELS.has(r))) return;
-          const kind: LinkKind = rels.some((r) => PAGE_RELS.has(r)) ? "page" : "asset";
-          add(attrs.href, `link[rel=${rels.join(" ") || "?"}]`, kind, false);
-          return;
-        }
-        if (name === "meta") {
-          const prop = (attrs.property ?? attrs.name ?? "").toLowerCase();
-          if (IMAGE_META.has(prop)) add(attrs.content, `meta[${prop}]`, "asset", false);
-          return;
-        }
-        for (const attr of ASSET_ATTRS[name] ?? []) {
-          add(attrs[attr], `${name}[${attr}]`, "asset", false);
-        }
-        if (SRCSET_TAGS.has(name) && attrs.srcset !== undefined) {
-          for (const url of srcsetUrls(attrs.srcset)) add(url, `${name}[srcset]`, "asset", false);
-        }
-      },
-      onclosetag() {
-        stack.pop();
-      },
+  return {
+    onopentag(name, attrs) {
+      const parent = top();
+      const moduleId = attrs["data-caelo-module-id"];
+      const r = regionAt(cursor().startIndex);
+      region = r === null ? null : { slug: r.slug, source: r.source };
+      // Scopes push BEFORE the element's own attributes are read: a
+      // module root's own href belongs to that module.
+      stack.push({
+        moduleId: moduleId ?? parent.moduleId,
+        listItem:
+          attrs["data-caelo-list-item"] ?? (moduleId === undefined ? parent.listItem : null),
+      });
+      if (name === "base") {
+        if (baseHref === null && attrs.href !== undefined) baseHref = attrs.href;
+        return;
+      }
+      if (name === "a" || name === "area") {
+        add(attrs.href, `${name}[href]`, "page", true);
+        return;
+      }
+      if (name === "link") {
+        const rels = (attrs.rel ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+        if (rels.some((r) => ORIGIN_RELS.has(r))) return;
+        const kind: LinkKind = rels.some((r) => PAGE_RELS.has(r)) ? "page" : "asset";
+        add(attrs.href, `link[rel=${rels.join(" ") || "?"}]`, kind, false);
+        return;
+      }
+      if (name === "meta") {
+        const prop = (attrs.property ?? attrs.name ?? "").toLowerCase();
+        if (IMAGE_META.has(prop)) add(attrs.content, `meta[${prop}]`, "asset", false);
+        return;
+      }
+      for (const attr of ASSET_ATTRS[name] ?? []) {
+        add(attrs[attr], `${name}[${attr}]`, "asset", false);
+      }
+      if (SRCSET_TAGS.has(name) && attrs.srcset !== undefined) {
+        for (const url of srcsetUrls(attrs.srcset)) add(url, `${name}[srcset]`, "asset", false);
+      }
     },
-    { decodeEntities: true, lowerCaseTags: true, lowerCaseAttributeNames: true },
-  );
+    onclosetag() {
+      stack.pop();
+    },
+    result: () => ({ links, baseHref, truncated }),
+  };
+}
+
+/**
+ * Every URL-carrying attribute of `html`, in document order.
+ *
+ * @example
+ *   extractLinks('<p>/shop/xyz</p><a href="/about">x</a>').links
+ *   // → [{ raw: "/about", where: "a[href]", kind: "page", … }] — the text is no link
+ */
+export function extractLinks(html: string): ExtractedPage {
+  let parser: Parser | null = null;
+  const reader = linkReader(html, () => parser as Parser);
+  parser = new Parser(reader, LINK_PARSE_OPTIONS);
   parser.write(html);
   parser.end();
-  return { links, baseHref, truncated };
+  return reader.result();
 }
 
 /**

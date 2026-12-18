@@ -347,6 +347,22 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
     "derived state of the Stage's reference check (#2001): each shared set's reference read keys as rows, derived from stage_reference_key_groups in the same transaction; rebuilt from stage_reference_pages by stage_build.rebuild_read_keys",
   stage_reference_own_keys:
     "derived state of the Stage's reference check (#2001): each page's reference read keys outside its shared set as rows, derived from stage_reference_pages in the same transaction; rebuilt from it by stage_build.rebuild_read_keys",
+  stage_pipeline_state:
+    "derived record of a Stage built by the pipeline (#1872): the committed generation and what it was built under; rebuilt by a build of every page (stage_pipeline.rebuild)",
+  stage_pipeline_key_groups:
+    "derived record of a Stage built by the pipeline (#1872): the sets of read keys many built pages share, stored once; rebuilt by a build of every page",
+  stage_pipeline_group_keys:
+    "derived record of a Stage built by the pipeline (#1872): each shared set's read keys as rows, written with stage_pipeline_key_groups; rebuilt by a build of every page",
+  stage_pipeline_keys:
+    "derived record of a Stage built by the pipeline (#1872): each built page's read keys outside its shared set, per generation; rebuilt by a build of every page",
+  stage_pipeline_findings:
+    "derived record of a Stage built by the pipeline (#1872): what its internal checks found per page, per generation; rebuilt by a build of every page",
+  stage_pipeline_run_chunks:
+    "build state of a Stage built by the pipeline (#1872): the pages each chunk of a run wrote, by which a failed run's rows are removed and superseded rows collected",
+  stage_pipeline_changes:
+    "derived record of a Stage built by the pipeline (#1872): each page that differs from what is live, per generation, for the Publish live that ships the Stage; rebuilt by a build of every page",
+  stage_pipeline_gens:
+    "derived record of a Stage built by the pipeline (#1872): each Stage's generation and the live record's head its changes are against; written with the Stage's commit",
   stage_reference_state:
     "derived state of the Stage's reference check (#1926): which Stage brought the per-page records up to date",
   stage_run_plugin_reads:

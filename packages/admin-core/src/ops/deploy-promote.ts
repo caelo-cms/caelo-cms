@@ -219,6 +219,11 @@ const promotePlan = z.object({
    * (`publish_summary.location`; Firebase: its Hosting version).
    */
   stagedLocation: z.string().nullable(),
+  /**
+   * Epic #1872 — the staged run's staging slot (`publish_summary.stagingLocation`):
+   * the full staged build, which Publish live pins and (Firebase) reads.
+   */
+  stagedSlotLocation: z.string().nullable(),
   /** The Caelo version that rendered the staged build (#834), null before 0287. */
   stagedCaeloVersion: z.string().nullable(),
   stagedPageCount: z.number().int().nullable(),
@@ -307,7 +312,9 @@ export const startPromoteOp = defineOperation({
     const fromRunRows = (await tx.execute(sql`
       SELECT id::text AS id, build_id, site_url, plugin_problems,
              security_headers IS NOT NULL AS has_security_headers, robots_rules,
-             publish_summary->>'location' AS location, caelo_version, page_count, file_count
+             publish_summary->>'location' AS location,
+             publish_summary->>'stagingLocation' AS staging_location,
+             caelo_version, page_count, file_count
       FROM deploy_runs
       WHERE target_id = ${from.id}::uuid AND status = 'succeeded' AND build_id IS NOT NULL
       ORDER BY started_at DESC LIMIT 1
@@ -317,6 +324,7 @@ export const startPromoteOp = defineOperation({
       site_url: string | null;
       plugin_problems: unknown;
       location: string | null;
+      staging_location: string | null;
       has_security_headers: boolean;
       robots_rules: unknown;
       caelo_version: string | null;
@@ -439,6 +447,7 @@ export const startPromoteOp = defineOperation({
       fromRunId: fromRow.id,
       buildId: fromRow.build_id,
       stagedLocation: fromRow.location,
+      stagedSlotLocation: fromRow.staging_location,
       stagedHasSecurityHeaders: fromRow.has_security_headers,
       stagedCaeloVersion: fromRow.caelo_version,
       stagedPageCount: num(fromRow.page_count),
@@ -788,14 +797,14 @@ async function runPromote(
       return await fail(`promotion failed: ${e instanceof Error ? e.message : String(e)}`);
     }
     // #1877 — a publisher that copies the staged build out of its staging
-    // slot (GCS) pins that slot while it does, taken after the live-release
+    // slot (GCS; Firebase reads it, epic #1872) pins that slot while it does, taken after the live-release
     // lease (staging-slot-pin.ts): a Stage into the other slot goes ahead,
     // one that would refill this slot waits. Taken without waiting: a Stage
     // that holds it is replacing this build, which can no longer go live.
     if (publisher.promoteReadsStagingSlot && plan.from.env === "staging") {
-      const copied = slotOfStagedLocation(plan.stagedLocation);
+      const copied = slotOfStagedLocation(plan.stagedSlotLocation ?? plan.stagedLocation);
       if (copied === null) {
-        const message = `staged build ${plan.fromRunId} recorded no staging slot (${JSON.stringify(plan.stagedLocation)}) — it was staged by an older Caelo release. Nothing was published; Stage again, then Publish live.`;
+        const message = `staged build ${plan.fromRunId} recorded no staging slot (${JSON.stringify(plan.stagedSlotLocation ?? plan.stagedLocation)}) — it was staged by an older Caelo release. Nothing was published; Stage again, then Publish live.`;
         return await fail(message, message, true);
       }
       const pin = await acquireLeaseStep(steps, sys, {
@@ -860,6 +869,7 @@ async function runPromote(
         sourceRunId: plan.buildId,
         sourceBuildDir: resolve(repoRoot, plan.from.outDir, "builds", plan.buildId),
         sourceLocation: plan.stagedLocation,
+        sourceStagingLocation: plan.stagedSlotLocation,
         fromTarget: plan.from,
         toTarget: plan.to,
         siteBaseUrl: plan.siteBaseUrl,

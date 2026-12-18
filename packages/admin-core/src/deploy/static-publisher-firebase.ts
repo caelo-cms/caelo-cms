@@ -19,10 +19,17 @@
  *     the generator writes it (only files that differ from the slot).
  *     There are no preview channels any more (#1331); those an older
  *     release left are deleted ({@link retireLegacyPreviewChannels}).
- *   - Publish live: a copy — the staged version released on the live
- *     channel with the live robots, security headers and gateway rewrite
- *     (promoteToProduction, #1003: nothing is rebuilt). Rollback
- *     re-releases the Hosting version a run recorded.
+ *   - Epic #1872 — a Stage's version names only the files that Stage
+ *     changed against the build staging served: it parks their bytes in
+ *     Hosting, nothing else (the staging slot is the full build). Once a
+ *     later Stage is recorded, it is deleted (retireStagedBuilds); Hosting
+ *     keeps a deleted version's hashes reusable.
+ *   - Publish live: the full version, made from the one the live channel
+ *     serves — cloned, the delta to the staged build populated, checked and
+ *     finalized with the live robots, security headers and gateway rewrite
+ *     (firebase-live-version.ts, #1003: nothing is rebuilt). Its files and
+ *     config come from the staged build's slot. Rollback re-releases the
+ *     Hosting version a production run recorded.
  *
  * Auth: ADC via the Cloud Run service identity. The runSa needs
  * roles/firebasehosting.admin on the Firebase project — provisioned
@@ -50,27 +57,32 @@ import {
   SITE_DOCUMENT_PATH_PATTERN,
   type SiteHeaderSet,
   STATIC_FILES_MANIFEST_FILE,
+  type StagedManifest,
   type StaticFileManifestEntry,
+  stagedFileKey,
 } from "@caelo-cms/shared";
 import {
   type AssetReference,
   type AssetReferences,
   assetSourcePath,
   chunkedFileStream,
+  chunkedStream,
   type DeployTarget,
   digestProfile,
   gzipHostingBytes,
   hostingGzipOf,
 } from "@caelo-cms/static-generator";
 import { bytesOfUpload, CPU_PARALLELISM, readBuildFiles, uniqueAssets } from "./build-files.js";
-import { crc32cBase64 } from "./crc32c.js";
 import { readFirebaseBuiltFile } from "./firebase-channel-file.js";
 import {
   currentGatewayRewrite,
   hasCurrentGatewayRewrite,
   withCurrentGatewayRewrite,
 } from "./firebase-gateway-rewrite.js";
+import { buildFullVersion, listVersionFileMap } from "./firebase-live-version.js";
 import {
+  assertNotHostingReserved,
+  type FirebaseCall,
   PARALLEL_POPULATES,
   POPULATE_BATCH,
   type PopulateFilesResponse,
@@ -86,7 +98,15 @@ import {
   withCurrentFixedHeaders,
 } from "./firebase-version-headers.js";
 import { retryingWrite } from "./provider-writes.js";
-import { GcsSlotSync, stagedSlotFiles, stagingBucket } from "./staging-slots.js";
+import {
+  type CarriedFile,
+  GcsSlotSync,
+  levelIdleSlot,
+  readStagedSlotManifest,
+  stagedSlotFiles,
+  stagingBucket,
+  stagingSlotObjects,
+} from "./staging-slots.js";
 import { contentTypeFor } from "./static-file-policy.js";
 import type {
   BuildUpload,
@@ -217,24 +237,16 @@ export function siteHeaderEntry(set: SiteHeaderSet): FirebaseHeaderEntry {
 }
 
 /**
- * True when a version config carries the env-level robots header.
- * Staging versions published before the generator stopped baking the
- * env's `noindex` into page HTML lack it (they relied on that meta), so
- * promote uses its absence to refuse such a legacy staging version.
- */
-function hasRobotsHeader(config: FirebaseVersionConfig): boolean {
-  return (config.headers ?? []).some(isRobotsHeaderEntry);
-}
-
-/**
  * Gzip in-memory bytes the way Hosting stores them and hash the result:
  * Hosting keys every file by the sha256 of its gzipped body. Every file of a
  * build passes here (#1271), and `releaseAsTarget` patches robots.txt with
  * it. #1875 — one call at the hosting level (`gzipHostingBytes`), whose one
  * result is both hashed and uploaded.
  */
-function gzipAndHashBytes(input: Buffer): { body: Buffer; sha256: string } {
-  const gz = gzipHostingBytes(input);
+function gzipAndHashBytes(input: Buffer, gzipped?: Uint8Array): { body: Buffer; sha256: string } {
+  // A file whose gzip the build holds already (a pipeline Stage's, checked
+  // to inflate to `input`) is not compressed again; its hash is taken here.
+  const gz = gzipped ?? gzipHostingBytes(input);
   const body = Buffer.from(gz.buffer, gz.byteOffset, gz.byteLength);
   const sha256 = createHash("sha256").update(body).digest("hex");
   return { body, sha256 };
@@ -320,6 +332,12 @@ async function uploadGzippedFile(
   });
 }
 
+/**
+ * Epic #1872 — the files of a build the version config is made from: every
+ * Stage's version names them, whether the Stage changed them or not.
+ */
+const SITE_FILES = ["_redirects", STATIC_FILES_MANIFEST_FILE, SECURITY_HEADERS_BUILD_FILE] as const;
+
 /** Every channel an older Stage created is named `runid-<runId>`; nothing else is. */
 const RUN_CHANNEL_PREFIX = "runid-";
 
@@ -351,25 +369,25 @@ export async function firebaseLiveChannelUrl(): Promise<string> {
 interface VersionFileEntry {
   readonly path: string;
   readonly hash: string;
-  readonly status: string;
 }
 
-/** A version's full file manifest. Firebase paginates — walk until exhausted. */
+/**
+ * A version's files as Caelo named them: {@link listVersionFileMap}, the one
+ * listing every comparison and copy reads, which leaves Hosting's reserved
+ * `/__/` paths out (a rollback or a plugin-data release that named them
+ * again would be refused, firebase-populate.ts).
+ */
 async function listVersionFiles(
   site: string,
   versionId: string,
   token: AccessToken,
 ): Promise<VersionFileEntry[]> {
-  type ListFilesResponse = { files?: VersionFileEntry[]; nextPageToken?: string };
-  const allFiles: VersionFileEntry[] = [];
-  let pageToken: string | undefined;
-  do {
-    const url = `sites/${site}/versions/${versionId}/files${pageToken ? `?pageToken=${encodeURIComponent(pageToken)}` : ""}`;
-    const page = await firebaseFetch<ListFilesResponse>(url, { token: await token() });
-    for (const f of page.files ?? []) allFiles.push(f);
-    pageToken = page.nextPageToken;
-  } while (pageToken);
-  return allFiles;
+  const files = await listVersionFileMap(
+    async (path, init) => firebaseFetch(path, { ...init, token: await token() }),
+    site,
+    `sites/${site}/versions/${versionId}`,
+  );
+  return [...files].map(([path, hash]) => ({ path, hash }));
 }
 
 /** The version the live channel's latest release points at, or null. */
@@ -573,9 +591,14 @@ const POPULATE_BATCH_BYTES = 16 * 1024 * 1024;
 
 /**
  * #1884 — tell Hosting every file of a new version that copies files it
- * already stores (Publish live, rollback, a plugin-data release), in
- * batches (see {@link populateVersionFiles}, which the redirect sync uses
- * too). Returns the upload URL and every hash Hosting still needs.
+ * already stores (rollback, a plugin-data release), in batches (see
+ * {@link populateVersionFiles}, which the redirect sync uses too). Returns
+ * the upload URL and every hash Hosting still needs.
+ *
+ * Still one entry per file: a one-page change at 50,000 pages is 50 calls.
+ * Publish live makes its version by clone and delta instead
+ * (firebase-live-version.ts); a rollback and a plugin-data release are rare
+ * enough to keep this.
  */
 async function populateAll(
   site: string,
@@ -637,6 +660,18 @@ interface PendingFile {
  * {@link HELD_BYTES} of gzipped files, plus the staging slot's writes in
  * flight, whatever the site's size. The first failure fails the next `put`
  * and {@link finish}.
+ *
+ * Epic #1872 — a Stage's build can start from the one staging serves
+ * ({@link startFrom}): it then puts what changed and names what it removed.
+ * The staging slot carries the rest over without a call per file
+ * (staging-slots.ts). A Stage's version names only what the Stage changed
+ * against the build staging serves: what it put, what it kept from a
+ * stopped Stage, the media and fonts that build did not have, and the three
+ * site files the config is made from ({@link #nameSiteFiles}). A file kept
+ * or carried from the served build is not named: the version only parks
+ * new bytes in Hosting, and Publish live makes the full version from the
+ * live one and the staging slot (firebase-live-version.ts). Any other
+ * target's version (a dev build) names every file it was given.
  */
 class FirebaseBuildUpload implements BuildUpload {
   readonly #site: string;
@@ -645,6 +680,8 @@ class FirebaseBuildUpload implements BuildUpload {
   readonly #versionName: string;
   readonly #versionId: string;
   readonly #paths = new Set<string>();
+  /** Epic #1872 — the paths this version names (a Stage's: only what it changed). */
+  readonly #named = new Set<string>();
   /** #1883 — files kept from a stopped Stage: their bytes are in the slot being filled. */
   readonly #keptHere = new Set<string>();
   /** Hashes this version uploads, uploaded, or Hosting said it has. */
@@ -699,10 +736,10 @@ class FirebaseBuildUpload implements BuildUpload {
   }): Promise<FirebaseBuildUpload> {
     const site = siteName();
     const token = await googleAccessToken();
-    const slot =
-      args.target.env === "staging"
-        ? await GcsSlotSync.open(await stagingBucket(), args.servedStagingLocation)
-        : null;
+    const bucket = args.target.env === "staging" ? await stagingBucket() : null;
+    const slot = bucket
+      ? await GcsSlotSync.open(bucket, args.servedStagingLocation, stagingSlotObjects(bucket))
+      : null;
     const created = await firebaseFetch<CreateVersionResponse>(`sites/${site}/versions`, {
       method: "POST",
       body: JSON.stringify({}),
@@ -739,6 +776,86 @@ class FirebaseBuildUpload implements BuildUpload {
     await this.#slot?.checkpoint(opts);
   }
 
+  /**
+   * Epic #1872 — the build is the one staging serves, except what is put,
+   * kept or removed. Only a Stage has such a build: the staging slots hold
+   * its file list and its bytes.
+   */
+  async startFrom(baseRunId: string): Promise<boolean> {
+    if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
+    if (this.#failure) throw this.#failure;
+    return this.#slot?.startFrom(baseRunId) ?? false;
+  }
+
+  async readBase(relPath: string): Promise<Uint8Array | null> {
+    if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
+    const slot = this.#slot;
+    if (!slot) {
+      throw new Error("static-publisher-firebase: only a Stage starts from a build and reads it");
+    }
+    return slot.readServed(relPath);
+  }
+
+  async remove(relPath: string): Promise<void> {
+    if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
+    if (this.#failure) throw this.#failure;
+    const slot = this.#slot;
+    if (!slot) {
+      throw new Error(
+        "static-publisher-firebase: only a Stage starts from a build and removes files from it",
+      );
+    }
+    slot.remove(relPath);
+  }
+
+  /**
+   * Epic #1872 — name the site files the version config is made from
+   * (`_redirects`, the static files' manifest, the security headers) when
+   * the build took them over unchanged: the version then says which files
+   * its config came from, and is never a version of no file. Each by the
+   * hash the served manifest holds; Hosting has their bytes, and one it
+   * lost is read from the served slot. Three entries at most, whatever the
+   * site's size.
+   */
+  async #nameSiteFiles(carried: readonly CarriedFile[]): Promise<void> {
+    const slot = this.#slot;
+    if (!slot) return;
+    const carriedHash = new Map(carried.map(([path, entry]) => [path, entry.hash]));
+    for (const path of SITE_FILES) {
+      if (this.#named.has(path) || !slot.has(path)) continue;
+      const hash = carriedHash.get(path) ?? slot.servedEntry(path).hash;
+      this.#name({ path, sha256: hash, gzipped: null });
+    }
+    await this.#drain();
+  }
+
+  /** Put `file` into the batch being filled, as a file this version names. */
+  #name(file: PendingFile): void {
+    this.#named.add(file.path);
+    this.#batch.push(file);
+    this.#batchBytes += file.gzipped?.byteLength ?? 0;
+    if (this.#batch.length >= POPULATE_BATCH || this.#batchBytes >= POPULATE_BATCH_BYTES) {
+      this.#launch();
+    }
+  }
+
+  /**
+   * A site file the version config is made from (`_redirects`, the static
+   * files' manifest, the security headers): what the build put, or, when it
+   * took the file over unchanged from the build it started from, the served
+   * slot's copy; null when the build has no such file.
+   */
+  async #siteFile<T>(
+    put: T | null,
+    relPath: string,
+    parse: (text: string) => T,
+  ): Promise<T | null> {
+    if (put !== null) return put;
+    const slot = this.#slot;
+    if (!slot || this.#paths.has(relPath) || !slot.has(relPath)) return null;
+    return parse((await slot.servedBytes(relPath)).toString("utf8"));
+  }
+
   async keep(relPath: string, runId?: string): Promise<void> {
     if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
     if (this.#failure) throw this.#failure;
@@ -755,10 +872,10 @@ class FirebaseBuildUpload implements BuildUpload {
       fromStopped && runId !== undefined
         ? await slot.keepTaken(relPath, runId)
         : await slot.keep(relPath);
-    this.#batch.push({ path: relPath, sha256: entry.hash, gzipped: null });
-    if (this.#batch.length >= POPULATE_BATCH || this.#batchBytes >= POPULATE_BATCH_BYTES) {
-      this.#launch();
-    }
+    // Epic #1872 — a file of the served build is not a change: the version
+    // does not name it. A stopped Stage's file is one (its bytes may be new
+    // to Hosting).
+    if (fromStopped) this.#name({ path: relPath, sha256: entry.hash, gzipped: null });
   }
 
   async put(file: BuildUploadFile): Promise<void> {
@@ -777,30 +894,21 @@ class FirebaseBuildUpload implements BuildUpload {
     if (file.relPath === SECURITY_HEADERS_BUILD_FILE) {
       this.#siteHeaders = parseSiteHeaderSet(raw.toString("utf8"));
     }
-    const { body, sha256 } = gzipAndHashBytes(raw);
+    const { body, sha256 } = gzipAndHashBytes(raw, file.gzip);
     // #1330 — the slot keeps the plain bytes; the gzip hash names them.
     // #1877 — saved in one request with their CRC32C, which Cloud Storage
     // checks; the storage library does not hash them a second time.
     const type = file.contentType ?? contentTypeFor(file.relPath);
-    await this.#slot?.take(
+    await this.#slot?.takeBytes(
       file.relPath,
       { type, hash: sha256 },
-      (destination) =>
-        destination.save(raw, {
-          contentType: type,
-          resumable: false,
-          validation: false,
-          metadata: { crc32c: crc32cBase64(raw) },
-        }),
+      raw,
+      { contentType: type },
       this.#runId,
     );
     await this.#room(body.byteLength);
     this.#heldBytes += body.byteLength;
-    this.#batch.push({ path: file.relPath, sha256, gzipped: body });
-    this.#batchBytes += body.byteLength;
-    if (this.#batch.length >= POPULATE_BATCH || this.#batchBytes >= POPULATE_BATCH_BYTES) {
-      this.#launch();
-    }
+    this.#name({ path: file.relPath, sha256, gzipped: body });
   }
 
   /**
@@ -911,8 +1019,13 @@ class FirebaseBuildUpload implements BuildUpload {
       );
     }
     const filesMap: Record<string, string> = {};
-    // Firebase expects paths to start with `/` (e.g. "/about").
-    for (const [path, sha] of files) filesMap[`/${path}`] = sha;
+    // Firebase expects paths to start with `/` (e.g. "/about"). Never one of
+    // Hosting's own `/__/` paths: the listing Publish live compares leaves
+    // them out (firebase-populate.ts).
+    for (const [path, sha] of files) {
+      assertNotHostingReserved(`/${path}`);
+      filesMap[`/${path}`] = sha;
+    }
     // #1877 — retried like an upload: Hosting answers 429 under load.
     const populate = await retryingWrite(async () =>
       firebaseFetch<PopulateFilesResponse>(
@@ -979,9 +1092,15 @@ class FirebaseBuildUpload implements BuildUpload {
       }
     }
     let assetUploads = 0;
+    // Epic #1872 — a Stage names the media and fonts the served build did
+    // not have with these bytes; the rest Hosting holds already.
+    const newAssets = this.#slot
+      ? assets.filter((a) => this.#slot?.servedHash(a.path) !== a.gzipSha256)
+      : assets;
+    for (const a of newAssets) this.#named.add(a.path);
     const batches: AssetReference[][] = [];
-    for (let at = 0; at < assets.length; at += POPULATE_BATCH) {
-      batches.push(assets.slice(at, at + POPULATE_BATCH));
+    for (let at = 0; at < newAssets.length; at += POPULATE_BATCH) {
+      batches.push(newAssets.slice(at, at + POPULATE_BATCH));
     }
     await Promise.all(
       batches.map(async (batch) => {
@@ -1018,7 +1137,7 @@ class FirebaseBuildUpload implements BuildUpload {
       const slot = this.#slot;
       for (const asset of assets) {
         const type = contentTypeFor(asset.path);
-        await slot.take(asset.path, { type, hash: asset.gzipSha256 }, (destination) =>
+        await slot.takeAsset(asset.path, { type, hash: asset.gzipSha256 }, (destination) =>
           pipeline(
             createReadStream(assetSourcePath(references, asset)),
             // Streamed from the store: the library checks its CRC32C.
@@ -1028,30 +1147,52 @@ class FirebaseBuildUpload implements BuildUpload {
       }
     }
 
+    // Epic #1872 — a build that started from the served one: what it neither
+    // put nor removed is carried over in the slot, after its last file and
+    // last asset. The version names none of it but the site files.
+    const carried = (await this.#slot?.carryBaseOver()) ?? [];
+    await this.#nameSiteFiles(carried);
+    if (carried.length > 0) timer.lap("base-files");
+
     // The redirects table rides the version config — Hosting ignores the
     // `_redirects` file the generator writes. Every build carries that
     // file; a build without it is not one the generator produced.
-    if (this.#redirectsFile === null) {
+    const redirectsFile = await this.#siteFile(this.#redirectsFile, "_redirects", (text) => text);
+    const staticFiles = await this.#siteFile(
+      this.#staticFiles,
+      STATIC_FILES_MANIFEST_FILE,
+      parseStaticFilesManifest,
+    );
+    const siteHeaders = await this.#siteFile(
+      this.#siteHeaders,
+      SECURITY_HEADERS_BUILD_FILE,
+      parseSiteHeaderSet,
+    );
+    if (redirectsFile === null) {
       throw new Error(
         "static-publisher-firebase: the build has no _redirects file. The static generator writes it on every build; re-run the build instead of deploying a partial one.",
       );
     }
-    if (this.#staticFiles === null) {
+    if (staticFiles === null) {
       throw new Error(
         `static-publisher-firebase: the build has no ${STATIC_FILES_MANIFEST_FILE}. The static generator writes it on every build; re-run the build instead of deploying a partial one.`,
       );
     }
-    if (this.#siteHeaders === null) {
+    if (siteHeaders === null) {
       throw new Error(
         `static-publisher-firebase: the build has no ${SECURITY_HEADERS_BUILD_FILE}. The static generator writes it on every build; re-run the build instead of deploying a partial one.`,
       );
     }
-    const served = new Set([...this.#paths, ...assets.map((a) => a.path)]);
+    const served = new Set([
+      ...this.#paths,
+      ...assets.map((a) => a.path),
+      ...carried.map(([path]) => path),
+    ]);
     const config = siteConfig(
       target,
-      firebaseRedirectsFromFile(this.#redirectsFile, target.pageUrlStyle ?? "directory", served),
-      this.#staticFiles,
-      this.#siteHeaders,
+      firebaseRedirectsFromFile(redirectsFile, target.pageUrlStyle ?? "directory", served),
+      staticFiles,
+      siteHeaders,
     );
     // Config and status in one update, as firebase-tools finalizes.
     await firebaseFetch(
@@ -1067,7 +1208,7 @@ class FirebaseBuildUpload implements BuildUpload {
       ? await this.#slot.finish({
           runId: args.runId,
           pageUrlStyle: target.pageUrlStyle ?? "directory",
-          siteHeaders: this.#siteHeaders,
+          siteHeaders,
         })
       : null;
     if (slot) timer.lap("staging-slot");
@@ -1270,6 +1411,83 @@ function changedOutsideCaelo(asset: AssetReference): Error {
   );
 }
 
+/** `text` as JSON, or null when it is none (or absent). */
+function parseJsonOrNull(text: string | null): unknown {
+  if (text === null) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/** Epic #1872 — the staged build a Publish live ships, as its staging slot holds it. */
+interface StagedBuild {
+  /** Every file and medium of the build, with its type and Hosting's hash. */
+  readonly manifest: StagedManifest;
+  /** A file of the build as text; throws when the build has none. */
+  text(rel: string): Promise<string>;
+  /** A file of the build as text, or null when the build has none. */
+  optionalText(rel: string): Promise<string | null>;
+  /** A file's gzipped bytes as Hosting keys them, checked against the manifest's hash. */
+  gzipped(rel: string): Promise<Buffer>;
+}
+
+/**
+ * Epic #1872 — the staged build of run `runId` in its slot `location` of the
+ * private staging bucket: the full build, which the Stage's own Hosting
+ * version is not. Publish live pins the slot while it reads (the staging
+ * slot pin, `promoteReadsStagingSlot`), so no Stage refills it meanwhile.
+ * Throws, with "Stage again", when the slot holds another run.
+ */
+async function stagedBuild(location: string, runId: string): Promise<StagedBuild> {
+  const bucket = await stagingBucket();
+  const manifest = await readStagedSlotManifest(bucket, location, runId);
+  const assets = new Set(manifest.assets ?? []);
+  const bytes = async (rel: string): Promise<Buffer> =>
+    (await bucket.file(stagedFileKey(location, rel)).download())[0];
+  const has = (rel: string) => Object.hasOwn(manifest.files, rel);
+  return {
+    manifest,
+    async text(rel) {
+      if (!has(rel)) {
+        throw new Error(
+          `firebase publisher promote: staged build ${runId} has no ${rel}. The static generator writes it on every build; Stage again, then Publish live.`,
+        );
+      }
+      return (await bytes(rel)).toString("utf8");
+    },
+    async optionalText(rel) {
+      return has(rel) ? (await bytes(rel)).toString("utf8") : null;
+    },
+    async gzipped(rel) {
+      const entry = manifest.files[rel];
+      if (!has(rel) || entry === undefined) {
+        throw new Error(
+          `firebase publisher promote: Hosting asked for ${rel}, which staged build ${runId} does not list. Stage again, then Publish live.`,
+        );
+      }
+      const plain = await bytes(rel);
+      // A medium or font was gzipped as a stream, in the chunks its stored
+      // digest was made from (#1875); a file of the build in one call.
+      let body: Buffer;
+      if (assets.has(rel)) {
+        const parts: Buffer[] = [];
+        for await (const part of hostingGzipOf(chunkedStream(plain))) parts.push(part as Buffer);
+        body = Buffer.concat(parts);
+      } else {
+        body = gzipAndHashBytes(plain).body;
+      }
+      if (createHash("sha256").update(body).digest("hex") !== entry.hash) {
+        throw new Error(
+          `firebase publisher promote: the staged copy of ${rel} no longer hashes to what its manifest says, so it cannot be put live. Nothing was released; Stage again, then Publish live.`,
+        );
+      }
+      return body;
+    },
+  };
+}
+
 /** Every `runid-*` preview channel an older release's Stage created on the site. */
 async function listRunPreviewChannels(site: string, token: AccessToken): Promise<string[]> {
   type ListChannelsResponse = { channels?: { name: string }[]; nextPageToken?: string };
@@ -1322,6 +1540,8 @@ export async function retireLegacyPreviewChannels(): Promise<
 
 export const firebaseHostingPublisher: StaticPublisher = {
   servesCurrentDir: false,
+  // Epic #1872 — Publish live reads the staged build from its slot.
+  promoteReadsStagingSlot: true,
   openBuildUpload: ({ runId, target, servedStagingLocation }) =>
     FirebaseBuildUpload.open({ runId, target, servedStagingLocation }),
 
@@ -1330,14 +1550,19 @@ export const firebaseHostingPublisher: StaticPublisher = {
     try {
       const filled = await uploadOf(upload, buildDir, { runId, target, servedStagingLocation });
       timer.lap("upload-files");
+      // #1331 — no preview channel of an older release stays reachable.
+      // Epic #1872 — deleted beside the version's finish (its last files,
+      // the assets, the config, the staging slot), not after it.
+      const previews = target.env === "staging" ? retireLegacyPreviewChannels() : null;
+      // Told below, where it is awaited; never as an unhandled rejection.
+      previews?.catch(() => undefined);
       // Finalized, never released: an unreleased version is served nowhere.
       // Publish live releases exactly this version (promoteToProduction).
       const version = await filled.finish({ target, timer, runId });
-      // #1331 — no preview channel of an older release stays reachable.
       // A channel left behind is a public, ungated path to staged pages, so
       // the Stage does not succeed while one is still there.
-      if (target.env === "staging") {
-        const left = await retireLegacyPreviewChannels();
+      if (previews !== null) {
+        const left = await previews;
         timer.lap("retire-previews");
         if (left.length > 0) {
           throw new Error(
@@ -1361,7 +1586,7 @@ export const firebaseHostingPublisher: StaticPublisher = {
 
   async promoteToProduction({
     sourceRunId,
-    sourceLocation,
+    sourceStagingLocation,
     fromTarget,
     toTarget,
     siteBaseUrl,
@@ -1376,41 +1601,150 @@ export const firebaseHostingPublisher: StaticPublisher = {
         `firebase publisher promote: ${toTarget.name} is a ${toTarget.env} target, and a release goes to the live site. Publish live from staging to production instead.`,
       );
     }
-    const site = siteName();
-    const token = await googleAccessToken();
-    // The Hosting version the Stage finalized — a copy of it goes live.
-    if (!sourceLocation || !/^sites\/[^/]+\/versions\/[^/]+$/.test(sourceLocation)) {
+    // Epic #1872 — the staged build is its staging slot: the Stage's own
+    // Hosting version names only what that Stage changed.
+    if (!sourceStagingLocation) {
       throw new Error(
-        `firebase publisher promote: staged run ${sourceRunId} recorded no Hosting version (publish_summary.location = ${JSON.stringify(sourceLocation)}), so there is nothing to put live. Stage again, then Publish live.`,
+        `firebase publisher promote: staged run ${sourceRunId} recorded no staging slot (publish_summary.stagingLocation), so there is no full build to put live; it was staged by an older Caelo release. Stage again, then Publish live.`,
       );
     }
-    const sourceConfig = await versionConfig(site, sourceLocation, token);
-    if (
-      fromTarget.robotsDefault === "noindex" &&
-      toTarget.robotsDefault === "index" &&
-      !hasRobotsHeader(sourceConfig)
-    ) {
-      const { envNoindexBuildError } = await import("@caelo-cms/static-generator");
-      throw envNoindexBuildError(sourceRunId);
+    const timer = PhaseTimer.withMemory();
+    try {
+      const site = siteName();
+      const token = await googleAccessToken();
+      const staged = await stagedBuild(sourceStagingLocation, sourceRunId);
+      timer.lap("read-staged");
+      const {
+        buildRobotsTxtWithSitemap,
+        envNoindexBuildError,
+        extraSitemapFiles,
+        manifestBakesEnvNoindex,
+      } = await import("@caelo-cms/static-generator");
+      if (
+        fromTarget.robotsDefault === "noindex" &&
+        toTarget.robotsDefault === "index" &&
+        manifestBakesEnvNoindex(parseJsonOrNull(await staged.optionalText("routing-manifest.json")))
+      ) {
+        throw envNoindexBuildError(sourceRunId);
+      }
+      const paths = Object.keys(staged.manifest.files);
+      const has = (rel: string) => Object.hasOwn(staged.manifest.files, rel);
+      const robots = gzipAndHashBytes(
+        Buffer.from(
+          buildRobotsTxtWithSitemap(
+            toTarget.robotsDefault,
+            siteBaseUrl,
+            {
+              sitemap: has("sitemap.xml"),
+              feed: has(FEED_FILE),
+              extraSitemaps: extraSitemapFiles(has),
+            },
+            robotsRules,
+          ),
+          "utf-8",
+        ),
+      );
+      const files = new Map<string, string>();
+      for (const [rel, entry] of Object.entries(staged.manifest.files)) {
+        files.set(`/${rel}`, entry.hash);
+      }
+      files.set("/robots.txt", robots.sha256);
+      // The live config, made from the staged build's site files as the
+      // Stage made staging's, for the destination target. In the shape every
+      // later release of the live version keeps (the fixed entries last), so
+      // a plugin-data release or a redirect sync changes nothing else of it.
+      const config = withCurrentGatewayRewrite(
+        withCurrentFixedHeaders(
+          siteConfig(
+            toTarget,
+            firebaseRedirectsFromFile(
+              await staged.text("_redirects"),
+              fromTarget.pageUrlStyle ?? "directory",
+              new Set(paths),
+            ),
+            parseStaticFilesManifest(await staged.text(STATIC_FILES_MANIFEST_FILE)),
+            parseSiteHeaderSet(await staged.text(SECURITY_HEADERS_BUILD_FILE)),
+          ),
+        ),
+      );
+      timer.lap("prepare");
+      const call: FirebaseCall = async (path, init) =>
+        firebaseFetch(path, { ...init, token: await token() });
+      const built = await buildFullVersion(
+        {
+          call,
+          upload: (uploadUrl, sha256, gzipped) =>
+            uploadGzippedFile(uploadUrl, sha256, gzipped, token),
+          sleep: (ms) => new Promise<void>((r) => setTimeout(r, ms)),
+          now: Date.now,
+          lap: (phase) => timer.lap(phase),
+        },
+        {
+          site,
+          liveVersion: await liveChannelVersion(site, token),
+          files,
+          config,
+          gzippedBytes: async (path) =>
+            path === "/robots.txt" ? robots.body : staged.gzipped(path.slice(1)),
+        },
+      );
+      await beforeRelease?.();
+      await firebaseFetch(`sites/${site}/releases?versionName=${built.versionName}`, {
+        method: "POST",
+        body: JSON.stringify({}),
+        token: await token(),
+      });
+      timer.lap("release");
+      const summary: PromoteSummary = {
+        provider: "gcp-firebase",
+        uploadedCount: built.uploaded,
+        skippedUnchangedCount: files.size - built.uploaded,
+        location: built.versionName,
+        destinationBuildId: sourceRunId,
+        phases: timer.phases(),
+      };
+      return summary;
+    } finally {
+      timer.close();
     }
-    const released = await releaseAsTarget({
-      site,
-      token,
-      sourceVersionName: sourceLocation,
-      sourceConfig,
-      target: toTarget,
-      siteBaseUrl,
-      robotsRules,
-      ...(beforeRelease ? { beforeRelease } : {}),
-    });
-    const summary: PromoteSummary = {
-      provider: "gcp-firebase",
-      uploadedCount: released.uploadedCount,
-      skippedUnchangedCount: released.skippedUnchangedCount,
-      location: released.versionName,
-      destinationBuildId: sourceRunId,
-    };
-    return summary;
+  },
+
+  async levelStagingSlot({ servedLocation, renew }) {
+    const bucket = await stagingBucket();
+    return levelIdleSlot(bucket, servedLocation, stagingSlotObjects(bucket), { renew });
+  },
+
+  async retireStagedBuilds({ keepLocation, locations }) {
+    const site = siteName();
+    const token = await googleAccessToken();
+    const live = await liveChannelVersion(site, token);
+    const retired: string[] = [];
+    const failed: { location: string; error: string }[] = [];
+    for (const location of new Set(locations)) {
+      // Only a Stage's version, never the one kept, never the live one.
+      if (location === keepLocation || location === live) continue;
+      if (!/^sites\/[^/]+\/versions\/[^/]+$/.test(location)) continue;
+      try {
+        const versionId = location.split("/").pop() ?? "";
+        const version = await firebaseFetch<{ status?: string }>(
+          `sites/${site}/versions/${versionId}`,
+          { token: await token() },
+        ).catch((e: unknown) => {
+          if (e instanceof FirebaseHostingHttpError && e.status === 404)
+            return { status: "DELETED" };
+          throw e;
+        });
+        if (version.status === "DELETED") continue;
+        await firebaseFetch(`sites/${site}/versions/${versionId}`, {
+          method: "DELETE",
+          token: await token(),
+        });
+        retired.push(location);
+      } catch (e) {
+        failed.push({ location, error: messageOf(e) });
+      }
+    }
+    return { retired, failed };
   },
 
   async readStagedBuildFiles({ runId, location }) {
@@ -1505,6 +1839,15 @@ export const firebaseHostingPublisher: StaticPublisher = {
     robotsRules,
     sourceLocation,
   }): Promise<PublishSummary> {
+    // The release goes to the live channel: only production's builds are
+    // full versions to go back to. A Stage's version names only what that
+    // Stage changed (epic #1872), and a staging target is served from its
+    // slot, not from Hosting.
+    if (target.env !== "production") {
+      throw new Error(
+        `firebase publisher rollback: ${target.name} is a ${target.env} target, and a rollback releases on the live site. Roll back production to a build that was live, or Stage the change again.`,
+      );
+    }
     const site = siteName();
     const token = await googleAccessToken();
     // The Hosting version the run released, as its publish summary recorded

@@ -117,6 +117,23 @@ export const laterChangesReachOp = defineOperation({
       /** The drain mark the Stage planned with. */
       mark: z.string().regex(/^\d+$/),
       pageIds: z.array(z.string().uuid()).min(1).max(1000),
+      /**
+       * The pages' reads, from a caller that holds them (the Stage pipeline:
+       * what each sampled page read when it was built again). Without them
+       * they are read from the generator's build record.
+       */
+      reads: z
+        .array(
+          z
+            .object({
+              pageId: z.string().uuid(),
+              deps: z.array(z.string()).max(100_000),
+              pageSets: z.boolean(),
+            })
+            .strict(),
+        )
+        .max(1000)
+        .optional(),
     })
     .strict(),
   output: z.object({
@@ -131,7 +148,7 @@ export const laterChangesReachOp = defineOperation({
       SELECT key FROM stage_changed_keys
        WHERE target_id = ${input.targetId}::uuid AND last_seq > ${input.mark}::bigint
     `)) as unknown as { key: string }[];
-    const pages = await recordedReads(tx, input.targetId, input.pageIds);
+    const pages = input.reads ?? (await recordedReads(tx, input.targetId, input.pageIds));
     return ok({
       known: true,
       reached: [

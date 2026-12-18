@@ -9,7 +9,7 @@
  */
 
 import type { BuildPluginServices, PageDataCut } from "@caelo-cms/plugin-host";
-import type { TransactionRunner } from "@caelo-cms/query-api";
+import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import {
   type ComposeField,
   type NestedRefValue,
@@ -103,20 +103,41 @@ function jsonb(value: unknown): ReturnType<typeof sql> {
  * substitution semantics. Returns undefined on null / malformed /
  * non-object so compose falls back to field defaults.
  */
-function parseContentValues(raw: string | null): Record<string, unknown> | undefined {
+export function parseContentValues(raw: string | null): Record<string, unknown> | undefined {
   if (!raw) return undefined;
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    const obj = parsed as Record<string, unknown>;
-    return Object.keys(obj).length > 0 ? obj : undefined;
+    return contentValuesOf(JSON.parse(raw) as unknown);
   } catch {
     return undefined;
   }
 }
 
+/**
+ * Parsed `content_instances.values` as the composer takes them: the object
+ * when it has a key, else undefined (see {@link parseContentValues}).
+ */
+export function contentValuesOf(parsed: unknown): Record<string, unknown> | undefined {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const obj = parsed as Record<string, unknown>;
+  return Object.keys(obj).length > 0 ? obj : undefined;
+}
+
 /** Placements grouped into composer blocks. */
 export function groupModulesByBlock(rows: readonly ModuleRow[]): ComposeBlock[] {
+  return composeBlocksOf(rows.map((r) => ({ ...r, values: parseContentValues(r.content_values) })));
+}
+
+/**
+ * Placements with their values parsed, grouped into composer blocks: the
+ * Stage pipeline's shards (epic #1872) get the values parsed with their
+ * chunk.
+ */
+export function composeBlocksOf(
+  rows: readonly (Pick<
+    ModuleRow,
+    "block_name" | "module_id" | "module" | "content_instance_id" | "nosnippet" | "variant"
+  > & { readonly values: Record<string, unknown> | undefined })[],
+): ComposeBlock[] {
   const grouped = new Map<string, ComposeBlock["modules"]>();
   for (const r of rows) {
     const arr = grouped.get(r.block_name) ?? [];
@@ -128,7 +149,7 @@ export function groupModulesByBlock(rows: readonly ModuleRow[]): ComposeBlock[] 
       css: r.module.css,
       js: r.module.js,
       fields: r.module.fields,
-      contentValues: parseContentValues(r.content_values),
+      contentValues: r.values,
       ...(r.variant
         ? { sourceInstanceId: r.content_instance_id }
         : { contentInstanceId: r.content_instance_id }),
@@ -222,12 +243,18 @@ const PLACEMENT_READS = 3;
  * the values are those of the code that renders them. The join keeps the
  * filters: a placement of a deleted or chat-branch module renders nothing.
  */
-async function readPlacements(
+export async function readPlacements(
   tx: TransactionRunner,
   pageIds: readonly string[],
   modules: ModuleDefinitions,
 ): Promise<ModuleRow[]> {
   for (let attempt = 1; ; attempt += 1) {
+    // The placements are found by their pages (the primary key's index)
+    // and put in order while a row is still narrow; the joins keep that
+    // order, so the content values are never sorted. Asking for the pages
+    // through a set-returning subquery made the planner scan every
+    // placement of the site once per batch, and the order was taken over
+    // rows that carried the values: together 60 % of the statement.
     const placed = (await tx.execute(sql`
       SELECT pm.page_id::text AS page_id, pm.block_name, pm.position,
              pm.module_id::text AS module_id,
@@ -235,29 +262,39 @@ async function readPlacements(
              ci.values::text AS content_values,
              ci.updated_at AS content_updated_at,
              pm.content_instance_id::text AS content_instance_id,
-             pm.sync_mode,
-             -- #1752 — decided on the stored content, before content variants.
-             EXISTS (
-               SELECT 1 FROM pages_seo s
-                WHERE s.page_id = pm.page_id
-                  AND s.nosnippet_content ? pm.content_instance_id::text
-             ) AS nosnippet
-      FROM page_modules pm
+             pm.sync_mode
+      FROM (
+        SELECT pm.page_id, pm.block_name, pm.position, pm.module_id, pm.content_instance_id,
+               pm.sync_mode
+        FROM page_modules pm
+        WHERE pm.page_id = ANY(${uuidArray(pageIds)})
+        ORDER BY pm.page_id, pm.block_name ASC, pm.position ASC
+        OFFSET 0
+      ) pm
         JOIN modules m            ON m.id  = pm.module_id
         -- PR #61 follow-up — every placement carries a
         -- content_instance_id (page_modules schema, v0.12.0); join
         -- is INNER because the column is NOT NULL. ci.values fills
         -- the module's curly-brace placeholders.
         JOIN content_instances ci ON ci.id = pm.content_instance_id
-      WHERE pm.page_id IN (SELECT jsonb_array_elements_text(${jsonb(pageIds)})::uuid)
-        AND m.deleted_at IS NULL
+      WHERE m.deleted_at IS NULL
         -- v0.9.0 — main-only.
         AND m.chat_branch_id IS NULL
       ORDER BY pm.page_id, pm.block_name ASC, pm.position ASC
-    `)) as unknown as (Omit<ModuleRow, "module"> & {
-      module_version: string;
-      nosnippet: boolean;
-    })[];
+    `)) as unknown as (Omit<ModuleRow, "module" | "nosnippet"> & { module_version: string })[];
+    // #1752 — the contents a page keeps out of snippets, decided on the
+    // stored content, before content variants: few pages name any, so they
+    // are read per page, not looked up per placement.
+    const withheld = new Map(
+      (
+        (await tx.execute(sql`
+          SELECT s.page_id::text AS page_id, s.nosnippet_content::text AS contents
+          FROM pages_seo s
+          WHERE s.page_id = ANY(${uuidArray(pageIds)})
+            AND s.nosnippet_content <> '[]'::jsonb
+        `)) as unknown as { page_id: string; contents: string }[]
+      ).map((r) => [r.page_id, new Set(JSON.parse(r.contents) as unknown[])]),
+    );
     const { definitions, moved } = await modules.atVersions(
       tx,
       new Map(placed.map((r) => [r.module_id, r.module_version])),
@@ -270,7 +307,11 @@ async function readPlacements(
             `static-generator: the definition of placed module ${r.module_id} was not taken (a Caelo bug)`,
           );
         }
-        return { ...r, module };
+        return {
+          ...r,
+          nosnippet: withheld.get(r.page_id)?.has(r.content_instance_id) === true,
+          module,
+        };
       });
     }
     if (attempt === PLACEMENT_READS) {

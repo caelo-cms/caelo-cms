@@ -450,7 +450,7 @@ async function groupsFor(
  * The keys a write's groups are looked up by: those at least two of its
  * pages read (the candidates' keys), or every key of a write of one page.
  */
-function probeKeys(now: ReadonlyMap<string, readonly string[] | null>): string[] {
+export function probeKeys(now: ReadonlyMap<string, readonly string[] | null>): string[] {
   const counts = new Map<string, number>();
   let pages = 0;
   for (const keys of now.values()) {
