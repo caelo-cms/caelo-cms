@@ -834,25 +834,28 @@ export class GcsSlotSync {
     if (this.#files.size > 0 || this.#startedFrom !== null) {
       throw new Error("staging slot: a slot is levelled with the served build, not built into");
     }
-    const now = opts.now ?? Date.now;
-    const every = opts.renewEveryMs ?? 30_000;
-    let renewed = now();
+    // Review of #2054 — the slot's lease is renewed through the whole
+    // levelling: the copies, the deletes and the manifest, which is written
+    // only after a renewal confirmed the slot is still this levelling's.
+    const lease = slotLease(opts.renew, opts.renewEveryMs ?? 30_000, opts.now ?? Date.now);
     for (const [path, entry] of Object.entries(served.manifest.files)) {
       await this.#takeWith(path, entry, (key) =>
         this.#objects.copy(stagedFileKey(served.location, path), key),
       );
-      if (opts.renew && now() - renewed >= every) {
-        renewed = now();
-        await opts.renew();
-      }
+      await lease.beat();
       if (this.#failure) break;
     }
     for (const asset of served.manifest.assets ?? []) this.#assets.add(asset);
-    return this.#complete(served.manifest);
+    return this.#complete(served.manifest, lease);
   }
 
-  /** Wait for every write, delete what `manifest` does not list, write `manifest`: the slot is complete. */
-  async #complete(manifest: StagedManifest): Promise<SlotSyncSummary> {
+  /**
+   * Wait for every write, delete what `manifest` does not list, write
+   * `manifest`: the slot is complete. `lease` (a levelling's): renewed
+   * between the steps and before every delete, and confirmed right before
+   * the manifest; a lease that is gone stops it there, without a manifest.
+   */
+  async #complete(manifest: StagedManifest, lease: SlotLease = NO_LEASE): Promise<SlotSyncSummary> {
     this.#state = "finished";
     this.#wakeAllWaiters();
     await Promise.all(this.#inflight.keys());
@@ -862,14 +865,17 @@ export class GcsSlotSync {
         `the staging slot ${this.#location} could not be written (${this.#failure.message}); staging keeps serving the previous build. Stage again.`,
       );
     }
+    await lease.beat();
     const stale = await this.#stale();
     await runBatched(stale, PARALLEL_DELETES, async (o) => {
+      await lease.beat();
       await bucketWrite(this.#bucket.name, () => o.delete({ ignoreNotFound: true }));
     });
     // #1883 — the slot is complete: its checkpoints (a stopped sync's, or
     // this one's) go before the manifest says so, so a slot with a manifest
     // never has checkpoints a later sync would trust.
-    if (this.#hasCheckpoints) await deleteCheckpoints(this.#bucket, this.#location);
+    if (this.#hasCheckpoints) await deleteCheckpoints(this.#bucket, this.#location, lease);
+    await lease.confirm();
     await bucketWrite(this.#bucket.name, () =>
       this.#bucket.file(stagedManifestKey(this.#location)).save(JSON.stringify(manifest), {
         contentType: "application/json",
@@ -995,11 +1001,63 @@ async function readCheckpoints(bucket: Bucket, location: string): Promise<Folded
 }
 
 /** Delete a slot's checkpoint objects. */
-async function deleteCheckpoints(bucket: Bucket, location: string): Promise<void> {
+async function deleteCheckpoints(
+  bucket: Bucket,
+  location: string,
+  lease: SlotLease = NO_LEASE,
+): Promise<void> {
   const [objects] = await bucket.getFiles({ prefix: checkpointPrefix(location) });
   await runBatched(objects, PARALLEL_DELETES, async (o) => {
+    await lease.beat();
     await bucketWrite(bucket.name, () => o.delete({ ignoreNotFound: true }));
   });
+}
+
+/**
+ * A levelling's hold on its slot's lease ({@link GcsSlotSync.level}):
+ * `beat` renews it once `every` ms passed since the last renewal (callers
+ * at once share one renewal), `confirm` renews it now. A renewal that
+ * failed fails every later call: once the lease is gone, nothing more is
+ * deleted or written.
+ */
+interface SlotLease {
+  beat(): Promise<void>;
+  confirm(): Promise<void>;
+}
+
+/** A sync that holds no lease of its own (a Stage's: its run holds the slot). */
+const NO_LEASE: SlotLease = { beat: async () => undefined, confirm: async () => undefined };
+
+function slotLease(
+  renew: (() => Promise<void>) | undefined,
+  every: number,
+  now: () => number,
+): SlotLease {
+  if (!renew) return NO_LEASE;
+  let renewed = now();
+  let running: Promise<void> | null = null;
+  let lost: unknown = null;
+  const renewNow = (): Promise<void> => {
+    if (lost !== null) return Promise.reject(lost);
+    running ??= renew()
+      .then(
+        () => {
+          renewed = now();
+        },
+        (e: unknown) => {
+          lost = e;
+          throw e;
+        },
+      )
+      .finally(() => {
+        running = null;
+      });
+    return running;
+  };
+  return {
+    beat: () => (lost !== null || now() - renewed >= every ? renewNow() : Promise.resolve()),
+    confirm: renewNow,
+  };
 }
 
 /** A slot's manifest, or undefined when it has none (or one this release cannot read). */

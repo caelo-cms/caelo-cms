@@ -434,6 +434,56 @@ describe("epic #1872 — a Stage levels the other slot with its build once recor
     expect(b.copies).toEqual([]);
   });
 
+  it("renews the slot's lease through its deletes and right before its manifest, and stops without a manifest once the lease is gone (review of #2054)", async () => {
+    // Slot a holds 130 pages, slot b (served) 10 of them: levelling a
+    // deletes 120 files (more than run at once), then writes the manifest.
+    const setUp = async () => {
+      const b = fakeStagingBucket();
+      await stageAll(b, null, RUN_A, pages(130));
+      await stageAll(b, "_slots/a", RUN_B, pages(10));
+      return b;
+    };
+    const slotADeletes = (b: FakeStagingBucket) =>
+      b.deletes.filter((d) => d.startsWith("_slots/a/")).length;
+
+    // Renewed at every step (renewEveryMs 0): during the deletes, and after the last of them.
+    const b = await setUp();
+    const deletesAtRenewal: number[] = [];
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjectsOf(b));
+    await sync.level({
+      renew: async () => {
+        deletesAtRenewal.push(slotADeletes(b));
+      },
+      renewEveryMs: 0,
+    });
+    expect(slotADeletes(b)).toBe(120);
+    expect(deletesAtRenewal.some((n) => n > 0 && n < 120)).toBe(true);
+    // The last renewal confirmed the lease after every delete, before the manifest.
+    expect(deletesAtRenewal.at(-1)).toBe(120);
+    expect(manifest(b, "a")).toEqual(manifest(b, "b"));
+
+    // The lease is gone mid-deletes: nothing more is deleted, no manifest is written.
+    const lost = await setUp();
+    let renewals = 0;
+    const cut = await GcsSlotSync.open(lost.bucket, "_slots/b", slotObjectsOf(lost));
+    await expect(
+      cut.level({
+        renew: async () => {
+          renewals += 1;
+          if (slotADeletes(lost) > 0) throw new Error("another run holds staging slot a");
+        },
+        renewEveryMs: 0,
+      }),
+    ).rejects.toThrow("another run holds staging slot a");
+    // Deletes already past their renewal may finish; none starts after it failed.
+    const atFailure = slotADeletes(lost);
+    expect(atFailure).toBeLessThan(120);
+    expect(lost.objects.has(stagedManifestKey("_slots/a"))).toBe(false);
+    await cut.abort();
+    expect(slotADeletes(lost)).toBe(atFailure);
+    expect(renewals).toBeGreaterThan(0);
+  });
+
   it("leaves a slot it could not finish without a manifest, and the next Stage copies what it needs", async () => {
     const b = fakeStagingBucket();
     await stageAll(b, null, RUN_A, pages(10));

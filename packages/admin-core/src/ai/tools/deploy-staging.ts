@@ -21,6 +21,7 @@ import { randomUUID } from "node:crypto";
 import { execute, type QueryError } from "@caelo-cms/query-api";
 import { z } from "zod";
 import { carryBuild, operatorStopOf } from "../../build-carrier/carry.js";
+import { collectedByTurn } from "../../deploy/slot-tail.js";
 import { describeError, toolError } from "./_describe-error.js";
 import type { ToolDefinitionWithHandler } from "./dispatch.js";
 import { stageToolWaitMs } from "./draft-tools.js";
@@ -107,7 +108,12 @@ export const deployStagingTool: ToolDefinitionWithHandler<DeployStagingInput> = 
     const deps = { registry: toolCtx.registry, adapter: toolCtx.adapter };
     let r: Awaited<ReturnType<typeof execute>>;
     if (toolCtx.operatorBrowserAttached === true) {
-      r = await execute(toolCtx.registry, toolCtx.adapter, ctx, "deploy.trigger", { targetName });
+      // Epic #1872 — the build's levelling of the other staging slot runs
+      // beside the rest of the turn, which waits for it at its end.
+      const runId = randomUUID();
+      r = await collectedByTurn(runId, toolCtx.holdUntilTurnEnds, () =>
+        execute(toolCtx.registry, toolCtx.adapter, ctx, "deploy.trigger", { targetName, runId }),
+      );
     } else {
       const runId = randomUUID();
       const carried = await carryBuild(

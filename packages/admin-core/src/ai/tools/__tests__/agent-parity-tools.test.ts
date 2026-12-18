@@ -113,8 +113,11 @@ describe("deploy_staging", () => {
     const h = harness({ "deploy.list_targets": () => TARGETS, "deploy.trigger": () => TRIGGERED });
     const r = await run(deployStagingTool, {}, { ...h.toolCtx, operatorBrowserAttached: true });
     expect(r.ok).toBe(true);
+    // Epic #1872 — the tool names the run, so its turn can collect the
+    // build's levelling of the other staging slot.
     expect(h.calls.find((c) => c.op === "deploy.trigger")?.input).toEqual({
       targetName: "staging",
+      runId: expect.any(String),
     });
     expect(r.content).toContain("Only published content is included");
   });

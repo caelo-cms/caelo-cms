@@ -9,7 +9,8 @@
 
 import { describe, expect, it } from "bun:test";
 import { describeStageRun, type StageStatusRun } from "@caelo-cms/shared";
-import { awaitSlotTail, collectSlotTail, startSlotTail } from "../slot-tail.js";
+import { TurnHeldWork } from "../../ai/chat-runner/turn-held-work.js";
+import { awaitSlotTail, collectedByTurn, collectSlotTail, startSlotTail } from "../slot-tail.js";
 
 describe("a Stage's tail", () => {
   it("is waited for by the Stage's own request when no carrier collects it", async () => {
@@ -21,6 +22,57 @@ describe("a Stage's tail", () => {
     expect(inline).not.toBeNull();
     await inline;
     expect(done).toBe(true);
+  });
+
+  it("is collected by the Live Edit turn: the Stage answers at once, the turn waits for the tail at its end", async () => {
+    let released!: () => void;
+    const tail = new Promise<void>((resolve) => {
+      released = resolve;
+    });
+    let levelled = false;
+    const turn = new TurnHeldWork();
+    // What deploy.trigger does once the Stage is recorded: start the tail.
+    const answer = await collectedByTurn("run-turn", turn.hold, async () => {
+      const inline = startSlotTail("run-turn", async () => {
+        await tail;
+        levelled = true;
+      });
+      expect(inline).toBeNull();
+      return "staged";
+    });
+    // The AI has the Stage's result while the tail still runs.
+    expect(answer).toBe("staged");
+    expect(levelled).toBe(false);
+    let turnEnded = false;
+    const ending = turn.settled().then(() => {
+      turnEnded = true;
+    });
+    await Bun.sleep(5);
+    expect(turnEnded).toBe(false);
+    released();
+    await ending;
+    expect(levelled).toBe(true);
+  });
+
+  it("is waited for by the Stage itself outside a turn, and a failed Stage leaves nothing collected", async () => {
+    let levelled = false;
+    await collectedByTurn("run-no-turn", undefined, async () => {
+      const inline = startSlotTail("run-no-turn", async () => {
+        await Bun.sleep(5);
+        levelled = true;
+      });
+      await inline;
+    });
+    expect(levelled).toBe(true);
+    const turn = new TurnHeldWork();
+    await expect(
+      collectedByTurn("run-failed", turn.hold, async () => {
+        throw new Error("the build failed");
+      }),
+    ).rejects.toThrow("the build failed");
+    await turn.settled();
+    // Not collected any more: a later Stage with that id is waited for inline.
+    expect(startSlotTail("run-failed", async () => undefined)).not.toBeNull();
   });
 
   it("is waited for by the carrier, after it recorded the outcome", async () => {

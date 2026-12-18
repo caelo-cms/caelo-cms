@@ -1323,13 +1323,17 @@ deploy-trigger.ts `levelIdleSlot`): `deploy.finish_trigger` takes that
 slot's lease in the transaction that records the run, the tail copies
 exactly the files whose hash differs, deletes what the build lacks and
 writes the served manifest there (the same run: a twin), then gives the
-lease up. The next Stage finds its slot identical but for its own changes.
+lease up. It renews that lease through the copies and the deletes, and
+renews it once more right before the manifest; a renewal that fails (the
+lease lapsed and another run holds the slot) stops it there: nothing more
+is deleted and no manifest is written. The next Stage finds its slot
+identical but for its own changes.
 
 | | Before | Levelled (now) |
 |---|---|---|
 | One-page Stage after one that rebuilt 50,000 pages | 50,000 copies on its path, >= 50 s | none |
 | A Stage's own tail | none | the copies of what it changed: a handful for one page; 50,000 copies, 50.0 s at the pace (measured against the pacing code with a test clock, `staging-slot-base.test.ts`), after a Stage that changed every page |
-| Who waits for the tail | | a carried Stage: nobody, its carrier's request keeps the CPU after the order's outcome is recorded (`deploy/slot-tail.ts`); a Stage in its caller's request: that request, for a few copies |
+| Who waits for the tail | | a carried Stage: nobody, its carrier's request keeps the CPU after the order's outcome is recorded (`deploy/slot-tail.ts`); the Live Edit chat's Stage (`stage_changes`, `deploy_staging`): the AI gets the result at once and works on beside the tail, and the turn waits for whatever of it still runs before it ends (`chat-runner/turn-held-work.ts`; not after its `done`: the editor reads a turn's stream until it closes, and a stream held open past `done` would overlap the operator's next message); a Stage in its caller's request: that request, before it answers (a few copies after a small Stage) |
 | A Stage that starts while the tail runs | | waits for the slot's lease, its status saying "the previous Stage is still bringing the other staging slot up to date" (`deploy.note_stage_wait`, `deploy.stage_status` `waitingFor`); its time counts from its own start |
 | A tail cut off (its request ended) | | the slot keeps no manifest (the sync deletes it first), so the next Stage reads it as not levelled and copies what it needs, as before |
 
