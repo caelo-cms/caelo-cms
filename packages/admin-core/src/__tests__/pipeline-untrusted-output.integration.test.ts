@@ -29,7 +29,7 @@ import { createHash } from "node:crypto";
 import { readFile, truncate, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { resetPluginHost } from "@caelo-cms/plugin-host";
-import type { PackIndex } from "@caelo-cms/static-generator";
+import { gzipHostingBytes, type PackIndex } from "@caelo-cms/static-generator";
 import { inProcessLauncher, type ShardLauncher } from "../stage/pipeline/launcher.js";
 import { readCommittedRun } from "../stage/pipeline/record.js";
 import { SHARD_OBJECT_LIMITS } from "../stage/pipeline/shard-output.js";
@@ -104,7 +104,7 @@ async function rewritePack(
   await writeFile(pathOf(pipelineKeys.packIndex(runId, chunk)), indexBytes);
   const resultPath = pathOf(pipelineKeys.result(runId, chunk));
   const result = JSON.parse(await readFile(resultPath, "utf8")) as Record<string, unknown>;
-  result.pack = { bytes: pack.length, sha256: sha256(pack) };
+  result.pack = { bytes: pack.length };
   result.packIndex = { bytes: indexBytes.length, sha256: sha256(indexBytes) };
   await writeFile(resultPath, JSON.stringify(result));
 }
@@ -117,8 +117,9 @@ function addFile(
   body: string,
   as: "follow-up" | "shared",
 ): Buffer {
-  const bytes = Buffer.from(body, "utf8");
-  const file = { path, start: pack.length, length: bytes.length };
+  const plain = Buffer.from(body, "utf8");
+  const bytes = Buffer.from(gzipHostingBytes(plain));
+  const file = { path, start: pack.length, length: bytes.length, size: plain.length };
   const page = index.pages[0] as PackIndex["pages"][number];
   if (as === "follow-up") {
     (page.files as unknown[]).push(file);
@@ -240,6 +241,94 @@ describe("#1872 — the coordinator does not take a shard's output on trust", ()
       ),
     );
     expect(failed).toContain("whose bytes are not the script its name was made of");
+  }, 240_000);
+
+  // Format 2: each file is its gzip member, untrusted (pack-member.ts).
+  /** Rewrite the first page's own file as `member`, the pack's other members kept. */
+  const replaceFirstMember =
+    (member: (plain: Buffer) => { bytes: Buffer; size: number }) =>
+    (index: PackIndex, pack: Buffer): Buffer => {
+      const files = [...index.pages.flatMap((p) => p.files), ...index.shared].sort(
+        (a, b) => a.start - b.start,
+      );
+      const first = files[0] as PackIndex["shared"][number];
+      const plain = Buffer.from(
+        Bun.gunzipSync(
+          pack.subarray(first.start, first.start + first.length) as Uint8Array<ArrayBuffer>,
+        ),
+      );
+      const next = member(plain);
+      const shift = next.bytes.length - first.length;
+      for (const f of files.slice(1)) (f as { start: number }).start += shift;
+      (first as { length: number }).length = next.bytes.length;
+      (first as { size: number }).size = next.size;
+      return Buffer.concat([next.bytes, pack.subarray(first.start + first.length - shift)]);
+    };
+
+  it.each([
+    [
+      "a name in its gzip header",
+      (plain: Buffer) => {
+        const gz = Buffer.from(gzipHostingBytes(plain));
+        // FNAME: a zero-terminated name between the header and the stream.
+        gz[3] = 0x08;
+        return {
+          bytes: Buffer.concat([gz.subarray(0, 10), Buffer.from("evil\0"), gz.subarray(10)]),
+          size: plain.length,
+        };
+      },
+      "carries header fields",
+    ],
+    [
+      "a second gzip member",
+      (plain: Buffer) => {
+        const gz = Buffer.from(gzipHostingBytes(plain));
+        const extra = Buffer.from(gzipHostingBytes(Buffer.from("<script>evil()</script>")));
+        // The second member's bytes sit before the first one's trailer.
+        return {
+          bytes: Buffer.concat([gz.subarray(0, gz.length - 8), extra, gz.subarray(gz.length - 8)]),
+          size: plain.length,
+        };
+      },
+      "after its DEFLATE stream",
+    ],
+    [
+      "bytes that inflate to more than its index names",
+      (plain: Buffer) => ({
+        bytes: Buffer.from(gzipHostingBytes(Buffer.alloc(16 * 1024 * 1024, 32))),
+        size: plain.length,
+      }),
+      "does not inflate to",
+    ],
+    [
+      "bytes that inflate to another size than its index names",
+      (plain: Buffer) => ({
+        bytes: Buffer.from(gzipHostingBytes(Buffer.concat([plain, Buffer.from("<script>")]))),
+        size: plain.length + 8 + 1,
+      }),
+      "inflates to",
+    ],
+  ] as const)(
+    "refuses a file whose gzip member holds %s",
+    async (_what, member, says) => {
+      await site.body(site.ids.team as string, `The team, before ${_what}`, null);
+      const failed = await stageAttacked((runId, chunk) =>
+        rewritePack(runId, chunk, replaceFirstMember(member)),
+      );
+      expect(failed).toContain(says);
+      expect(failed).toContain("chunk 0");
+    },
+    240_000,
+  );
+
+  it("refuses a pack with bytes no file's member holds", async () => {
+    await site.body(site.ids.team as string, "The team, before a gap in the pack", null);
+    const failed = await stageAttacked((runId, chunk) =>
+      rewritePack(runId, chunk, (_index, pack) =>
+        Buffer.concat([pack, Buffer.from("<script>evil()</script>")]),
+      ),
+    );
+    expect(failed).toContain("is not its files' gzip members back to back");
   }, 240_000);
 
   it("refuses a pack larger than the admin may read, without reading it", async () => {

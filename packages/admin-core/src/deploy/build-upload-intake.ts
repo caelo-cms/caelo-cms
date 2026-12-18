@@ -53,6 +53,7 @@ export function uploadOutput(
         takeBuildFile(upload, {
           relPath: f.relPath,
           body: typeof f.content === "string" ? Buffer.from(f.content) : f.content,
+          ...(f.gzip ? { gzip: f.gzip } : {}),
           ...(f.contentType ? { contentType: f.contentType } : {}),
           ...(f.alwaysUpload ? { alwaysUpload: true } : {}),
         }),

@@ -46,6 +46,14 @@ export interface BuildFileWrite {
   readonly relPath: string;
   readonly content: string | Uint8Array;
   /**
+   * `content`'s Hosting gzip, when the writer holds it already (a pipeline
+   * Stage: the shard compressed it and the coordinator checked that it
+   * inflates to `content`, admin-core `pack-member.ts`). A publisher that
+   * keeps files gzipped uploads these bytes instead of compressing them
+   * again, and hashes them itself.
+   */
+  readonly gzip?: Uint8Array;
+  /**
    * The Content-Type a provider must serve it with when its extension does
    * not say (a bare-slug page in the `no-extension` URL style) or a static
    * file declares it (#1461).

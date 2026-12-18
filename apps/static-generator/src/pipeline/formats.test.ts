@@ -5,6 +5,7 @@ import {
   type ChunkRef,
   chunkResultSchema,
   chunksOfShard,
+  PIPELINE_FORMAT,
   packFileSchema,
   type RunManifest,
   runManifestSchema,
@@ -29,7 +30,7 @@ function chunk(index: number): ChunkRef {
 
 function manifest(shards: number, chunks: number): RunManifest {
   return {
-    v: 1,
+    v: PIPELINE_FORMAT,
     runId: RUN,
     shards,
     bundle: SEGMENT_NAMES.map((name) => ({
@@ -79,7 +80,8 @@ describe("the run manifest", () => {
 
 describe("what a shard writes", () => {
   it("names served files by build-relative paths only", () => {
-    const file = (path: string) => packFileSchema.safeParse({ path, start: 0, length: 1 }).success;
+    const file = (path: string) =>
+      packFileSchema.safeParse({ path, start: 0, length: 1, size: 1 }).success;
     expect(file("about/index.html")).toBeTrue();
     for (const bad of ["/etc/passwd", "../x", "a/../b", "a//b", "a\\b", ""]) {
       expect(file(bad)).toBeFalse();
@@ -88,18 +90,22 @@ describe("what a shard writes", () => {
 
   it("is refused with a field the coordinator does not know", () => {
     const ok = {
-      v: 1,
+      v: PIPELINE_FORMAT,
       runId: RUN,
       chunk: 0,
       shard: 0,
       ok: true,
       pages: 1,
       files: 1,
-      pack: { bytes: 1, sha256: SHA },
+      pack: { bytes: 1 },
       packIndex: { bytes: 1, sha256: SHA },
       phases: [],
     };
     expect(chunkResultSchema.safeParse(ok).success).toBeTrue();
+    // Format 2: the pack is named by its size; its members are what is checked.
+    expect(
+      chunkResultSchema.safeParse({ ...ok, pack: { bytes: 1, sha256: SHA } }).success,
+    ).toBeFalse();
     expect(chunkResultSchema.safeParse({ ...ok, extra: 1 }).success).toBeFalse();
   });
 });

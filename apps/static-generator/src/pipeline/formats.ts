@@ -18,8 +18,12 @@ import { phaseTimingSchema } from "@caelo-cms/shared";
 import { z } from "zod";
 import { pageEntriesSchema } from "../build-record/entries.js";
 
-/** The format version every object of a run carries. */
-export const PIPELINE_FORMAT = 1;
+/**
+ * The format version every object of a run carries. 2: a pack holds each
+ * file as its Hosting gzip (section 7), and a result names the pack's size
+ * alone.
+ */
+export const PIPELINE_FORMAT = 2;
 
 /** Pages one chunk holds at most. */
 export const CHUNK_PAGES = 200;
@@ -303,12 +307,18 @@ const servedPath = z
 export const packFileSchema = z
   .object({
     path: servedPath,
+    /** The file's gzip member in the pack object: where it starts, and its bytes. */
     start: z.number().int().nonnegative(),
     length: z.number().int().nonnegative(),
+    /** The file's own bytes, inflated. */
+    size: z.number().int().nonnegative(),
     contentType: z.string().max(200).optional(),
   })
   .strict();
-/** One file of a pack: its served path and its bytes in the pack object. */
+/**
+ * One file of a pack: its served path, its gzip member in the pack object
+ * (gzipped as Hosting keeps it, `gzipHostingBytes`) and its own size.
+ */
 export type PackFile = z.infer<typeof packFileSchema>;
 
 export const findingSchema = z
@@ -382,6 +392,13 @@ const objectDigest = z
   .object({ bytes: z.number().int().nonnegative(), sha256: sha256Hex })
   .strict();
 
+/**
+ * The pack's size alone: every byte of it belongs to one file's gzip
+ * member, which the coordinator inflates and checks (CRC, size) and hashes
+ * as it publishes it, so a digest of the whole pack would hash it twice.
+ */
+const packObject = z.object({ bytes: z.number().int().nonnegative() }).strict();
+
 export const chunkResultSchema = z.discriminatedUnion("ok", [
   z
     .object({
@@ -392,7 +409,7 @@ export const chunkResultSchema = z.discriminatedUnion("ok", [
       ok: z.literal(true),
       pages: z.number().int().nonnegative(),
       files: z.number().int().nonnegative(),
-      pack: objectDigest,
+      pack: packObject,
       packIndex: objectDigest,
       /** The attachments the chunk's consumers wrote, each with its digest. */
       attachments: z
