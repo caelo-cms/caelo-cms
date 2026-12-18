@@ -66,6 +66,9 @@ function hookedStore(inner: PipelineStore): PipelineStore {
   };
 }
 
+/** The site's pipeline store on disk. */
+const storeRoot = (): string => join(site.root, "output/staging/pipeline");
+
 beforeAll(async () => {
   resetPluginHost();
   for (const [name, value] of [
@@ -81,7 +84,7 @@ beforeAll(async () => {
   setInstallPipelineBackendForTests({
     kind: "job",
     backend: {
-      store: hookedStore(new DirectoryStore(join(site.root, "output/staging/pipeline"))),
+      store: hookedStore(new DirectoryStore(storeRoot())),
       launcher: inProcessLauncher,
     },
   });
@@ -178,5 +181,33 @@ describe("perf/stage-cloud-bounds — the pipeline's overlapping intake", () => 
       setIntakeBytesForTests(null);
     }
     expect(results).toBeGreaterThan(6);
+  }, 240_000);
+
+  // Codex on #2059: a Stage that renders only sampled pages wrote their
+  // entries to the spill and never read it back, so nothing waited for those
+  // puts: one that ended after the run's prefix was deleted stayed behind.
+  it("leaves nothing of its run behind when its spill's puts end late", async () => {
+    await site.stage();
+    const before = process.env.CAELO_STAGE_SAMPLE_PAGES;
+    process.env.CAELO_STAGE_SAMPLE_PAGES = "3";
+    let spilled = 0;
+    hooks = {
+      onPut: async (key) => {
+        if (!key.includes("/own/entries/")) return;
+        spilled += 1;
+        // Longer than the rest of the Stage after its chunks.
+        await new Promise((r) => setTimeout(r, 3000));
+      },
+    };
+    try {
+      // Nothing changed: the Stage renders its sampled pages alone.
+      await site.stage();
+    } finally {
+      hooks = null;
+      process.env.CAELO_STAGE_SAMPLE_PAGES = before;
+    }
+    await new Promise((r) => setTimeout(r, 3500));
+    const left = [...new Bun.Glob("runs/*/own/**").scanSync({ cwd: storeRoot() })];
+    expect(left).toEqual([]);
   }, 240_000);
 });

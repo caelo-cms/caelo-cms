@@ -2118,12 +2118,17 @@ export async function runPipelineBuild(
           }
           // What the next Stage needs of a page it keeps: its entries for
           // the site files, and its files' paths.
+          // Only the pages of segments the end step writes: a sampled page
+          // of a segment it keeps is rendered to check it, and its line is
+          // the kept one.
           await (renderedLines as LineSpill).put(
             index,
-            packIndex.pages.map((page) => {
-              const entry: KeptEntry = { e: page.entries, f: page.files.map((f) => f.path) };
-              return `${page.pageId}\t${JSON.stringify(entry)}`;
-            }),
+            packIndex.pages
+              .filter((page) => bySegment === null || touchedSegments.has(segmentOf(page.pageId)))
+              .map((page) => {
+                const entry: KeptEntry = { e: page.entries, f: page.files.map((f) => f.path) };
+                return `${page.pageId}\t${JSON.stringify(entry)}`;
+              }),
           );
         }
 
@@ -2752,6 +2757,9 @@ export async function runPipelineBuild(
       verdicts.finish(plan?.kind !== "incremental"),
     );
     timer.lap("verdicts");
+    // Every spilled object is in, and none failed, before the run's prefix
+    // goes: a segment the end step did not write leaves its spill unread.
+    for (const spill of spills) await spill.flush();
     await store.deletePrefix(pipelineKeys.runPrefix(runId));
 
     return {
