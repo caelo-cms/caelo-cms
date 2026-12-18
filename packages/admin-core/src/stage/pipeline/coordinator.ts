@@ -1887,22 +1887,24 @@ export async function runPipelineBuild(
         const packIndex: PackIndex = checked.data;
         // Every byte of the pack is one file's gzip member, each once: the
         // members are what is checked and hashed (format 2), so the pack
-        // itself is hashed by nobody.
+        // itself is hashed by nobody. Every file must start where the one
+        // before it ended: two files on one member (an overlap) would each
+        // be inflated and written while the size cap below counted one.
         const members = [...packIndex.pages.flatMap((p) => p.files), ...packIndex.shared].sort(
           (a, b) => a.start - b.start,
         );
+        const notTiled = (): PipelineRunError =>
+          new PipelineRunError(
+            `the pack of chunk ${index} is not its files' gzip members back to back, each once, and is refused. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
+          );
         let tiled = 0;
         let plainBytes = 0;
         for (const file of members) {
-          if (file.start !== tiled) break;
+          if (file.start !== tiled) throw notTiled();
           tiled += file.length;
           plainBytes += file.size;
         }
-        if (tiled !== pack.length) {
-          throw new PipelineRunError(
-            `the pack of chunk ${index} is not its files' gzip members back to back, each once, and is refused. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
-          );
-        }
+        if (tiled !== pack.length) throw notTiled();
         if (plainBytes > SHARD_OBJECT_LIMITS.packPlain) {
           throw new PipelineRunError(
             `the files of chunk ${index} would inflate to ${plainBytes} bytes, more than the ${SHARD_OBJECT_LIMITS.packPlain} a chunk's files may hold, and are refused unread. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,

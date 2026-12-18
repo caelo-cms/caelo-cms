@@ -331,6 +331,31 @@ describe("#1872 — the coordinator does not take a shard's output on trust", ()
     expect(failed).toContain("is not its files' gzip members back to back");
   }, 240_000);
 
+  // Codex on #2058: a second file on the pack's last member left the tiling
+  // whole and the size cap counting one of them, while both were inflated
+  // and written; 200 such files on one member would inflate 200 times.
+  it("refuses a pack in which two files share one member", async () => {
+    await site.body(site.ids.team as string, "The team, before two files on one member", null);
+    const failed = await stageAttacked((runId, chunk) =>
+      rewritePack(runId, chunk, (index, pack) => {
+        const files = [...index.pages.flatMap((p) => p.files), ...index.shared].sort(
+          (a, b) => a.start - b.start,
+        );
+        const last = files[files.length - 1] as PackIndex["pages"][number]["files"][number];
+        const page = index.pages[0] as PackIndex["pages"][number];
+        // A follow-up page the plan gives the page, so only the tiling
+        // can tell: its path and its entry are what the plan expects.
+        const own = (page.files[0] as { path: string }).path;
+        const path = own.replace(/index\.html$/, "page/2/index.html");
+        (page.files as unknown[]).push({ ...last, path });
+        const entries = page.entries as { followUps?: string[] };
+        entries.followUps = [...(entries.followUps ?? []), path];
+        return pack;
+      }),
+    );
+    expect(failed).toContain("is not its files' gzip members back to back");
+  }, 240_000);
+
   it("refuses a pack larger than the admin may read, without reading it", async () => {
     const failed = await stageAttacked(async (runId, chunk) => {
       const packPath = pathOf(pipelineKeys.pack(runId, chunk));
