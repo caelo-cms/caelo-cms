@@ -1941,20 +1941,23 @@ export async function runPipelineBuild(
           streamMs += Date.now() - at;
         };
         try {
-          for (; written < chunks.length; written += 1) {
+          inputs: for (; written < chunks.length; written += 1) {
             while (written - pickedUp >= window) {
-              if (abort.signal.aborted) return;
+              if (abort.signal.aborted) break inputs;
               await moved.next();
             }
-            if (abort.signal.aborted) return;
+            if (abort.signal.aborted) break;
             const at = Date.now();
             const write = await readInput(written);
             while (writes.size >= STREAM_WRITES) await Promise.race([...writes]);
-            const [failure] = failed;
-            if (failure !== undefined) throw failure.error;
+            if (failed.length > 0) break;
             const job: Promise<void> = write()
               .catch((error: unknown) => {
+                // A chunk without its input holds its shard up until the
+                // input wait runs out: the run ends now, with this failure.
                 failed.push({ error });
+                abort.abort();
+                moved.pass();
               })
               .finally(() => {
                 writes.delete(job);
@@ -2026,7 +2029,12 @@ export async function runPipelineBuild(
               busySince ??= Date.now();
               const fetched = await next;
               readMs += fetched.readMs;
-              afterLast(await takeIn(fetched));
+              const commit = await takeIn(fetched);
+              // The group of the chunk before ends first: one group runs
+              // beside the intake at most, so the chunks held for theirs
+              // stay bounded however slow the database is.
+              await commits.last;
+              afterLast(commit);
               continue;
             }
             // No result yet. A shard that ended without its chunks has failed them.

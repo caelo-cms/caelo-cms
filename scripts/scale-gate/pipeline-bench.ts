@@ -15,9 +15,16 @@
  * every chunk's content read, serialised and thrown away, with no shard
  * and no file.
  *
+ * `--cloud <origin>` puts each store call and each file through the cloud
+ * emulation (packages/admin-core/src/stage/pipeline/cloud-emulation.ts)
+ * against scripts/scale-gate/fake-cloud.ts at `<origin>`, as stage-time.yml's
+ * `cloud` input does: the coordinator's work as on gcp-firebase, to profile
+ * (`BUN_OPTIONS=--cpu-prof-md`).
+ *
  * Usage:
  *   bun scripts/scale-gate/pipeline-bench.ts --out <dir> [--shards N]
- *     [--in-process] [--stream-only] [--pg-container <name>] [--label <text>]
+ *     [--in-process] [--stream-only] [--cloud <origin>] [--pg-container <name>]
+ *     [--label <text>]
  *
  * Needs ADMIN_DATABASE_URL and PUBLIC_ADMIN_DATABASE_URL of a throwaway
  * database seeded by scripts/scale-gate/fixture.ts (plugins: none), and
@@ -40,6 +47,12 @@ import {
   readSiteInputs,
 } from "@caelo-cms/static-generator";
 import { SQL } from "bun";
+import {
+  cloudEmulationOf,
+  emulatedCloudOutput,
+  emulatedCloudStore,
+  pollingLauncher,
+} from "../../packages/admin-core/src/stage/pipeline/cloud-emulation.ts";
 import { runPipelineBuild } from "../../packages/admin-core/src/stage/pipeline/coordinator.ts";
 import {
   childProcessLauncher,
@@ -171,15 +184,20 @@ async function main(): Promise<void> {
     };
   } else {
     const buildDir = join(out, "output/staging/builds", runId);
+    const cloud = arg("cloud")
+      ? cloudEmulationOf({ CAELO_BENCH_CLOUD: arg("cloud"), CAELO_SCALE_GATE_THROWAWAY_DB: "1" })
+      : null;
+    const store = new DirectoryStore(join(out, "output/staging/pipeline"));
+    const launcher = process.argv.includes("--in-process")
+      ? inProcessLauncher
+      : childProcessLauncher();
     const done = await runPipelineBuild(
       {
         inTx,
-        backend: {
-          store: new DirectoryStore(join(out, "output/staging/pipeline")),
-          launcher: process.argv.includes("--in-process")
-            ? inProcessLauncher
-            : childProcessLauncher(),
-        },
+        backend:
+          cloud === null
+            ? { store, launcher }
+            : { store: emulatedCloudStore(store, cloud), launcher: pollingLauncher(launcher) },
         plugins: localBuildPluginServicesFor(runId),
       },
       {
@@ -187,7 +205,10 @@ async function main(): Promise<void> {
         target,
         root: out,
         publishAt,
-        output: new DiskOutput(buildDir),
+        output:
+          cloud === null
+            ? new DiskOutput(buildDir)
+            : emulatedCloudOutput(new DiskOutput(buildDir), cloud),
         mediaDelivery: "link",
         syncCurrent: false,
         retainBuilds: 0,

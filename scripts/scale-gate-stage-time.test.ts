@@ -417,6 +417,10 @@ describe("stage-time.yml's measurement by hand (#1872)", () => {
     expect(head?.run).toContain('--sequence "rebuild,$STAGE_SEQUENCE"');
     expect(head?.run).toContain("--label head");
     expect(parseSequence("rebuild,update")).toEqual(["rebuild", "update"]);
+    // The generator's pass of a paired measurement is not modelled.
+    expect(step("Check the inputs")?.run).toContain(
+      'if [ "$STAGE_CLOUD" = "1" ] && [ "$STAGE_PAIRED" = "1" ]; then',
+    );
   });
 
   it("starts the admin under test with what a measured Stage needs", () => {

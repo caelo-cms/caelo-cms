@@ -186,6 +186,11 @@ jobs:
           if [ "$STAGE_SCENARIOS" != "1" ] && [ "$STAGE_PLUGINS" != "all" ]; then
             echo "the nightly run (3620 pages, no caps) runs with every plugin; plugins needs smallest_install or another page count"; exit 1
           fi
+          # The cloud model applies to the pipeline (its store and output);
+          # a paired measurement's generator pass would run without it.
+          if [ "$STAGE_CLOUD" = "1" ] && [ "$STAGE_PAIRED" = "1" ]; then
+            echo "cloud measures the pipeline as Google Cloud runs it; paired compares the generator with the pipeline and is not modelled: compare two commits with baseline instead"; exit 1
+          fi
           case "$STAGE_BASELINE" in
             '') ;;
             *[!a-zA-Z0-9._/-]*) echo "baseline must be a commit or a branch name, got '$STAGE_BASELINE'"; exit 1 ;;
