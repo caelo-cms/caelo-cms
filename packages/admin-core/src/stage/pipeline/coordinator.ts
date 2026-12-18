@@ -1509,6 +1509,11 @@ export async function runPipelineBuild(
     let intakeMs = 0;
     let readMs = 0;
     let recordMs = 0;
+    /** Where the intake's own time goes: the pack's checks, hashing, the output, the site files' entries. */
+    let checkMs = 0;
+    let hashMs = 0;
+    let outputMs = 0;
+    let entriesMs = 0;
     let pageFiles = 0;
     let same = 0;
     /**
@@ -1861,6 +1866,7 @@ export async function runPipelineBuild(
        */
       const takeIn = async (fetched: ChunkObjects): Promise<() => Promise<void>> => {
         const { index, result, indexBytes, pack } = fetched;
+        const checkAt = performance.now();
         if (
           sha256Hex(indexBytes) !== result.packIndex.sha256 ||
           sha256Hex(pack) !== result.pack.sha256
@@ -1957,6 +1963,7 @@ export async function runPipelineBuild(
           }
           attachments.set(att.consumer, bytes);
         }
+        checkMs += performance.now() - checkAt;
         // Each file's hash is taken from the bytes that are published.
         const hashes = new Map<string, string>();
         const shared = new Set(packIndex.shared.map((f) => f.path));
@@ -1967,7 +1974,9 @@ export async function runPipelineBuild(
               `the pack of chunk ${index} carries ${file.path}, whose bytes are not the script its name was made of, and is refused. Nothing of this Stage was kept; Stage again, and if it happens again report it with bug_report.`,
             );
           }
+          const hashAt = performance.now();
           const hash = fileHash(bytes);
+          hashMs += performance.now() - hashAt;
           // A path goes to the output once: a page script several chunks'
           // packs carry is the same file, byte for byte.
           const before = handedOver.get(file.path);
@@ -1979,14 +1988,17 @@ export async function runPipelineBuild(
           if (session !== null) hashes.set(file.path, hash);
           if (before !== undefined) continue;
           handedOver.set(file.path, hash);
+          const outputAt = performance.now();
           await args.output.write({
             relPath: file.path,
             content: bytes,
             ...(file.contentType ? { contentType: file.contentType } : {}),
           });
+          outputMs += performance.now() - outputAt;
           assembly.wrote(file.path);
           pageFiles += 1;
         }
+        const entriesAt = performance.now();
         for (const page of packIndex.pages) {
           // A sampled page of a segment taken by its summary: its files are
           // written, and the summary says what it gives the site files.
@@ -2061,6 +2073,8 @@ export async function runPipelineBuild(
             renderedLines.set(page.pageId, `${page.pageId}\t${JSON.stringify(entry)}`);
           }
         }
+
+        entriesMs += performance.now() - entriesAt;
 
         // The chunk's statement group, and its objects let go: run by the
         // intake in the order the chunks were taken in.
@@ -2292,6 +2306,10 @@ export async function runPipelineBuild(
         { phase: "chunks.content-stream", ms: streamMs },
         { phase: "chunks.intake", ms: intakeMs },
         { phase: "chunks.intake.read", ms: readMs },
+        { phase: "chunks.intake.check", ms: Math.round(checkMs) },
+        { phase: "chunks.intake.hash", ms: Math.round(hashMs) },
+        { phase: "chunks.intake.output", ms: Math.round(outputMs) },
+        { phase: "chunks.intake.entries", ms: Math.round(entriesMs) },
         { phase: "chunks.record", ms: recordMs },
         ...[...shardPhases].map(([phase, sum]) => ({
           phase: `shard.${phase}`,
