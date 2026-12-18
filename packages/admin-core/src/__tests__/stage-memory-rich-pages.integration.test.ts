@@ -166,7 +166,7 @@ beforeAll(async () => {
   globalThis.fetch = hosting.fetch as typeof fetch;
   // #1330 — a Stage mirrors its build into the private staging bucket; the
   // fake keeps no page bytes, so it adds nothing to the measured heap.
-  setStagingBucketForTests(fakeStagingBucket({ keepBodies: false }).bucket);
+  setStagingBucketForTests(fakeStagingBucket({ keepBodies: false }));
   restore.push(async () => setStagingBucketForTests(null));
   restore.push(await pinSiteBaseUrl(ADMIN_URL!, "https://example.com"));
   restore.push(await pinSiteLanguage(ADMIN_URL!, "en"));

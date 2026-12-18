@@ -73,15 +73,15 @@ import {
   hostingGzipOf,
 } from "@caelo-cms/static-generator";
 import { bytesOfUpload, CPU_PARALLELISM, readBuildFiles, uniqueAssets } from "./build-files.js";
-import { crc32cBase64 } from "./crc32c.js";
 import { readFirebaseBuiltFile } from "./firebase-channel-file.js";
 import {
   currentGatewayRewrite,
   hasCurrentGatewayRewrite,
   withCurrentGatewayRewrite,
 } from "./firebase-gateway-rewrite.js";
-import { buildFullVersion, LIST_PAGE_SIZE } from "./firebase-live-version.js";
+import { buildFullVersion, listVersionFileMap } from "./firebase-live-version.js";
 import {
+  assertNotHostingReserved,
   type FirebaseCall,
   PARALLEL_POPULATES,
   POPULATE_BATCH,
@@ -104,6 +104,7 @@ import {
   readStagedSlotManifest,
   stagedSlotFiles,
   stagingBucket,
+  stagingSlotObjects,
 } from "./staging-slots.js";
 import { contentTypeFor } from "./static-file-policy.js";
 import type {
@@ -365,29 +366,25 @@ export async function firebaseLiveChannelUrl(): Promise<string> {
 interface VersionFileEntry {
   readonly path: string;
   readonly hash: string;
-  readonly status: string;
 }
 
 /**
- * A version's full file manifest. Firebase paginates — walk until
- * exhausted, in pages of {@link LIST_PAGE_SIZE} (50,000 files: 3 to 5.5 s,
- * against 18 to 23 s at the default page size).
+ * A version's files as Caelo named them: {@link listVersionFileMap}, the one
+ * listing every comparison and copy reads, which leaves Hosting's reserved
+ * `/__/` paths out (a rollback or a plugin-data release that named them
+ * again would be refused, firebase-populate.ts).
  */
 async function listVersionFiles(
   site: string,
   versionId: string,
   token: AccessToken,
 ): Promise<VersionFileEntry[]> {
-  type ListFilesResponse = { files?: VersionFileEntry[]; nextPageToken?: string };
-  const allFiles: VersionFileEntry[] = [];
-  let pageToken: string | undefined;
-  do {
-    const url = `sites/${site}/versions/${versionId}/files?pageSize=${LIST_PAGE_SIZE}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}`;
-    const page = await firebaseFetch<ListFilesResponse>(url, { token: await token() });
-    for (const f of page.files ?? []) allFiles.push(f);
-    pageToken = page.nextPageToken;
-  } while (pageToken);
-  return allFiles;
+  const files = await listVersionFileMap(
+    async (path, init) => firebaseFetch(path, { ...init, token: await token() }),
+    site,
+    `sites/${site}/versions/${versionId}`,
+  );
+  return [...files].map(([path, hash]) => ({ path, hash }));
 }
 
 /** The version the live channel's latest release points at, or null. */
@@ -736,10 +733,10 @@ class FirebaseBuildUpload implements BuildUpload {
   }): Promise<FirebaseBuildUpload> {
     const site = siteName();
     const token = await googleAccessToken();
-    const slot =
-      args.target.env === "staging"
-        ? await GcsSlotSync.open(await stagingBucket(), args.servedStagingLocation)
-        : null;
+    const bucket = args.target.env === "staging" ? await stagingBucket() : null;
+    const slot = bucket
+      ? await GcsSlotSync.open(bucket, args.servedStagingLocation, stagingSlotObjects(bucket))
+      : null;
     const created = await firebaseFetch<CreateVersionResponse>(`sites/${site}/versions`, {
       method: "POST",
       body: JSON.stringify({}),
@@ -899,16 +896,11 @@ class FirebaseBuildUpload implements BuildUpload {
     // #1877 — saved in one request with their CRC32C, which Cloud Storage
     // checks; the storage library does not hash them a second time.
     const type = file.contentType ?? contentTypeFor(file.relPath);
-    await this.#slot?.take(
+    await this.#slot?.takeBytes(
       file.relPath,
       { type, hash: sha256 },
-      (destination) =>
-        destination.save(raw, {
-          contentType: type,
-          resumable: false,
-          validation: false,
-          metadata: { crc32c: crc32cBase64(raw) },
-        }),
+      raw,
+      { contentType: type },
       this.#runId,
     );
     await this.#room(body.byteLength);
@@ -1024,8 +1016,13 @@ class FirebaseBuildUpload implements BuildUpload {
       );
     }
     const filesMap: Record<string, string> = {};
-    // Firebase expects paths to start with `/` (e.g. "/about").
-    for (const [path, sha] of files) filesMap[`/${path}`] = sha;
+    // Firebase expects paths to start with `/` (e.g. "/about"). Never one of
+    // Hosting's own `/__/` paths: the listing Publish live compares leaves
+    // them out (firebase-populate.ts).
+    for (const [path, sha] of files) {
+      assertNotHostingReserved(`/${path}`);
+      filesMap[`/${path}`] = sha;
+    }
     // #1877 — retried like an upload: Hosting answers 429 under load.
     const populate = await retryingWrite(async () =>
       firebaseFetch<PopulateFilesResponse>(
@@ -1550,14 +1547,19 @@ export const firebaseHostingPublisher: StaticPublisher = {
     try {
       const filled = await uploadOf(upload, buildDir, { runId, target, servedStagingLocation });
       timer.lap("upload-files");
+      // #1331 — no preview channel of an older release stays reachable.
+      // Epic #1872 — deleted beside the version's finish (its last files,
+      // the assets, the config, the staging slot), not after it.
+      const previews = target.env === "staging" ? retireLegacyPreviewChannels() : null;
+      // Told below, where it is awaited; never as an unhandled rejection.
+      previews?.catch(() => undefined);
       // Finalized, never released: an unreleased version is served nowhere.
       // Publish live releases exactly this version (promoteToProduction).
       const version = await filled.finish({ target, timer, runId });
-      // #1331 — no preview channel of an older release stays reachable.
       // A channel left behind is a public, ungated path to staged pages, so
       // the Stage does not succeed while one is still there.
-      if (target.env === "staging") {
-        const left = await retireLegacyPreviewChannels();
+      if (previews !== null) {
+        const left = await previews;
         timer.lap("retire-previews");
         if (left.length > 0) {
           throw new Error(

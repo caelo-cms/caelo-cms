@@ -24,6 +24,17 @@
  * The Live Edit chat's own Stage is not carried: it waits inside its turn,
  * and the operator's Stop or a closed tab stops it with the turn (#1204).
  * The tick's plugin-data build runs inside the tick.
+ *
+ * Epic #1872 (maintainer decision 2026-12-17) — a Stage the admin's own
+ * child renders runs in the caller's request, on a cloud install too: a
+ * carrier job took 11 to 30 s to start, longer than such a Stage builds.
+ * Before it orders anything the request asks where the Stage renders
+ * (stage-route.ts, well under a second), and only a Stage that needs the
+ * render job goes through the carrier. The in-request build keeps the
+ * order, the claim, the limits and the record (run-order.ts
+ * `runOrderInRequest`): one build at a time by the same leases, a Stop
+ * through the order from anywhere, and a request that ends first stops it
+ * with the reason.
  */
 
 import { randomUUID } from "node:crypto";
@@ -42,11 +53,20 @@ import {
   startReportingJob,
 } from "../reporting-jobs/launcher.js";
 import { ADMIN_REQUEST_LIMIT_SECONDS } from "../reporting-jobs/protocol.js";
+import { stageBuildsOnPipeline } from "../stage/pipeline/stage-build.js";
 import type { StagedChats, StageFailure } from "../stage/stage-chats.js";
+import { carryingHere, waitForCarriedEnd } from "./carried-here.js";
 import { BUILD_CARRIER_JOB_ENV_VAR, buildCarrierJobKind } from "./kind.js";
-import { actorOf, type BuildOpName, type BuildOrder, type BuildOutcome } from "./order.js";
+import {
+  actorOf,
+  type BuildOpName,
+  type BuildOrder,
+  type BuildOutcome,
+  stageOrderInputSchema,
+} from "./order.js";
 import { preflightBuild } from "./preflight.js";
-import { executeBuildOrder } from "./run-order.js";
+import { executeBuildOrder, runOrderInRequest } from "./run-order.js";
+import type { StageRoute } from "./stage-route.js";
 
 /**
  * How long before the admin's request limit a carried build stops (so its
@@ -54,9 +74,17 @@ import { executeBuildOrder } from "./run-order.js";
  */
 const LIMIT_MARGIN_SECONDS = 2 * 60;
 
-/** The waiting request's look at its order: from this pause, doubling, up to the next. */
+/**
+ * The waiting request's look at its order: from this pause, doubling, up to
+ * the next. Epic #1872 — at most a second (5 s before): one primary-key
+ * read, and the cloud test measured 2 to 6 s between a carried build's end
+ * and its caller's answer. While this process carries the order, its end
+ * wakes the request at once (carried-here.ts), and the looks stay 5 s
+ * apart, for what else can end it.
+ */
 const FIRST_LOOK_MS = 250;
-const LONGEST_LOOK_MS = 5_000;
+const LONGEST_LOOK_MS = 1_000;
+const LONGEST_LOOK_CARRIED_HERE_MS = 5_000;
 
 /** A signal that never aborts (a wait nobody can stop). */
 const NEVER = new AbortController().signal;
@@ -82,6 +110,19 @@ export interface CarryOptions {
   readonly launcher?: JobLauncher;
   /** Treat this install as one without a carrier, for this reason (tests). */
   readonly unavailable?: string;
+  /**
+   * Epic #1872 — the caller's own request: a Stage built in it (see the file
+   * comment) stops, with the reason, when it ends. Any abort counts here,
+   * not only the operator's Stop.
+   */
+  readonly requestSignal?: AbortSignal;
+  /**
+   * Epic #1872 — decide whether a Stage runs in this request (stage-route.ts).
+   * Default: on the installs whose carrier is a job or missing (Google
+   * Cloud, AWS, Azure); a self-hosted admin's carrier starts at once in its
+   * own process.
+   */
+  readonly routeStage?: boolean;
 }
 
 /**
@@ -152,6 +193,11 @@ export async function carryBuild(
   const until = opts.waitMs === undefined ? Number.POSITIVE_INFINITY : Date.now() + opts.waitMs;
   const refused = await preflightBuild(deps, ctx, order);
   if (refused) return { state: "done", outcome: refused };
+  if (order.kind === "stage" && (opts.routeStage ?? routesStages())) {
+    const route = await routeOf(deps, ctx, order);
+    if (!route.ok) return failed(order.kind, route.message);
+    if (route.value.inRequest) return inCallersRequest(deps, ctx, order, opts, route.value.why);
+  }
   if (opts.unavailable !== undefined) {
     return withoutCarrier(deps, ctx, order, opts, opts.unavailable);
   }
@@ -188,6 +234,76 @@ export async function carryBuild(
     return { state: "running", id };
   }
   return waitForOrder(deps, sys, id, order.kind, until, opts.stopSignal);
+}
+
+/**
+ * Whether this install decides per Stage where it builds: where the carrier
+ * is a job that takes seconds to start (Google Cloud) or there is none
+ * (AWS, Azure). A self-hosted admin's carrier starts at once in-process.
+ */
+function routesStages(env: Record<string, string | undefined> = process.env): boolean {
+  const provider = env.CAELO_PROVIDER ?? "";
+  return ["gcp", "gcp-firebase", "aws", "azure"].includes(provider);
+}
+
+/** Where `order` (a Stage) builds: stage-route.ts, from `deploy.stage_route`. */
+async function routeOf(
+  deps: AdminJobDeps,
+  ctx: ExecutionContext,
+  order: BuildOrder,
+): Promise<{ ok: true; value: StageRoute } | { ok: false; message: string }> {
+  const input = stageOrderInputSchema.parse(order.input);
+  const sys = systemCtx(ctx);
+  const onPipeline = await stageBuildsOnPipeline(deps.adapter, sys, { env: "staging" });
+  const r = await execute(deps.registry, deps.adapter, sys, "deploy.stage_route", {
+    chatSessionIds: [...input.chatSessionIds],
+    rebuildAll: input.rebuildAll !== undefined,
+    onPipeline,
+  });
+  if (!r.ok) {
+    return {
+      ok: false,
+      message: `Nothing was staged: where the Stage builds could not be decided (${describeError(r.error)}). Stage again.`,
+    };
+  }
+  return { ok: true, value: r.value as StageRoute };
+}
+
+/**
+ * Epic #1872 — build `order` in this request, the caller's (see the file
+ * comment): ordered and claimed as a carried build is, then run here.
+ */
+async function inCallersRequest(
+  deps: AdminJobDeps,
+  ctx: ExecutionContext,
+  order: BuildOrder,
+  opts: CarryOptions,
+  why: string,
+): Promise<Carried> {
+  const id = opts.id ?? randomUUID();
+  const created = await execute(
+    deps.registry,
+    deps.adapter,
+    systemCtx(ctx),
+    "build_orders.create",
+    {
+      id,
+      kind: order.kind,
+      input: order.input,
+      actor: actorOf(ctx),
+      maxRunSeconds:
+        opts.maxRunSeconds !== undefined ? opts.maxRunSeconds : carriedBuildLimitSeconds(),
+    },
+  );
+  if (!created.ok) {
+    return failed(order.kind, `the build could not be ordered: ${describeError(created.error)}`);
+  }
+  console.info(`[build-carrier] ${id}: the ${order.kind} builds in its caller's request: ${why}`);
+  const outcome = await runOrderInRequest(deps, id, {
+    ...(opts.requestSignal ? { request: opts.requestSignal } : {}),
+    ...(opts.stopSignal ? { stop: opts.stopSignal } : {}),
+  });
+  return { state: "done", outcome };
 }
 
 /** Start order `id`'s carrier; a launch that fails gives the order up at once. */
@@ -326,8 +442,12 @@ async function waitForOrder(
     }
     const left = until - Date.now();
     if (left <= 0) return { state: "running", id };
-    await abortableSleep(Math.min(pause, left), stopPassedOn ? NEVER : (stopSignal ?? NEVER));
-    pause = Math.min(pause * 2, LONGEST_LOOK_MS);
+    await waitForCarriedEnd(
+      id,
+      Math.min(pause, left),
+      stopPassedOn ? NEVER : (stopSignal ?? NEVER),
+    );
+    pause = Math.min(pause * 2, carryingHere(id) ? LONGEST_LOOK_CARRIED_HERE_MS : LONGEST_LOOK_MS);
   }
 }
 

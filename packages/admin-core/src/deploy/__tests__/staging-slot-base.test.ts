@@ -15,6 +15,7 @@ import { type StagedManifest, stagedManifestKey } from "@caelo-cms/shared";
 import {
   type FakeStagingBucket,
   fakeStagingBucket,
+  slotObjectsOf,
 } from "../../__tests__/fixtures/fake-staging-bucket.js";
 import { GcsSlotSync } from "../staging-slots.js";
 
@@ -46,7 +47,7 @@ async function stageAll(
   files: Record<string, string>,
   assets: Record<string, string> = {},
 ): Promise<void> {
-  const sync = await GcsSlotSync.open(b.bucket, served);
+  const sync = await GcsSlotSync.open(b.bucket, served, slotObjectsOf(b));
   for (const [path, body] of Object.entries(files)) await put(sync, path, body);
   for (const [path, body] of Object.entries(assets)) await asset(sync, path, body);
   await finish(sync, runId);
@@ -109,7 +110,7 @@ describe("epic #1872 — a staging slot filled from the served build", () => {
     const b = fakeStagingBucket();
     await twoStages(b, pages(40));
     const counted = requestCounter(b);
-    const sync = await GcsSlotSync.open(b.bucket, "_slots/b");
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjectsOf(b));
     expect(sync.startFrom(RUN_B)).toBe(true);
     await put(sync, "p7.html", "seven, edited");
     const summary = await finish(sync, RUN_C);
@@ -134,7 +135,7 @@ describe("epic #1872 — a staging slot filled from the served build", () => {
     await twoStages(b, pages(20), { "p3.html": "three, edited", "new.html": "new" });
     b.copies.length = 0;
     b.writes.length = 0;
-    const sync = await GcsSlotSync.open(b.bucket, "_slots/b");
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjectsOf(b));
     expect(sync.startFrom(RUN_B)).toBe(true);
     await put(sync, "p5.html", "five, edited");
     const summary = await finish(sync, RUN_C);
@@ -153,7 +154,7 @@ describe("epic #1872 — a staging slot filled from the served build", () => {
       const b = fakeStagingBucket();
       await twoStages(b, pages(n), { "p1.html": "one, edited" });
       const counted = requestCounter(b);
-      const sync = await GcsSlotSync.open(b.bucket, "_slots/b");
+      const sync = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjectsOf(b));
       sync.startFrom(RUN_B);
       await put(sync, "p2.html", "two, edited");
       await finish(sync, RUN_C);
@@ -168,7 +169,7 @@ describe("epic #1872 — a staging slot filled from the served build", () => {
   it("drops what the build removed, from the list and from the slot", async () => {
     const b = fakeStagingBucket();
     await twoStages(b, { ...pages(5), "old.html": "old" });
-    const sync = await GcsSlotSync.open(b.bucket, "_slots/b");
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjectsOf(b));
     sync.startFrom(RUN_B);
     sync.remove("old.html");
     const summary = await finish(sync, RUN_C);
@@ -185,7 +186,7 @@ describe("epic #1872 — a staging slot filled from the served build", () => {
     const b = fakeStagingBucket();
     await stageAll(b, null, RUN_A, { ...pages(5), "gone.html": "gone" });
     await stageAll(b, "_slots/a", RUN_B, pages(5));
-    const sync = await GcsSlotSync.open(b.bucket, "_slots/b");
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjectsOf(b));
     sync.startFrom(RUN_B);
     await finish(sync, RUN_C);
 
@@ -197,7 +198,7 @@ describe("epic #1872 — a staging slot filled from the served build", () => {
     const b = fakeStagingBucket();
     await stageAll(b, null, RUN_A, pages(12));
     b.writes.length = 0;
-    const sync = await GcsSlotSync.open(b.bucket, "_slots/a");
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/a", slotObjectsOf(b));
     expect(sync.startFrom(RUN_A)).toBe(true);
     await put(sync, "p0.html", "zero, edited");
     const summary = await finish(sync, RUN_B);
@@ -212,12 +213,12 @@ describe("epic #1872 — a staging slot filled from the served build", () => {
     const b = fakeStagingBucket();
     await twoStages(b, pages(6));
     // A sync of slot a that died: its manifest is gone, one file half-written.
-    const broken = await GcsSlotSync.open(b.bucket, "_slots/b");
+    const broken = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjectsOf(b));
     await broken.take("p1.html", html("half"), async (d) => void (await d.save("half")));
     await broken.abort();
     b.copies.length = 0;
 
-    const sync = await GcsSlotSync.open(b.bucket, "_slots/b");
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjectsOf(b));
     expect(sync.startFrom(RUN_B)).toBe(true);
     await put(sync, "p0.html", "zero, edited");
     await finish(sync, RUN_C);
@@ -241,7 +242,7 @@ describe("epic #1872 — media and fonts of a build that starts from the served 
     const media = { "media/kept.png": "kept", "media/dropped.png": "dropped" };
     await twoStages(b, pages(4), {}, media);
     b.writes.length = 0;
-    const sync = await GcsSlotSync.open(b.bucket, "_slots/b");
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/b", slotObjectsOf(b));
     expect(sync.startFrom(RUN_B)).toBe(true);
     // The build references one of the two; the slot holds its bytes already.
     await asset(sync, "media/kept.png", "kept");
@@ -259,7 +260,7 @@ describe("epic #1872 — media and fonts of a build that starts from the served 
   it("an asset takes the path of a file the build removed, never of one it took over", async () => {
     const b = fakeStagingBucket();
     await stageAll(b, null, RUN_A, { ...pages(2), "logo.png": "as a file" });
-    const sync = await GcsSlotSync.open(b.bucket, "_slots/a");
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/a", slotObjectsOf(b));
     sync.startFrom(RUN_A);
     // The served build's own file is still part of this build: no asset may shadow it.
     await expect(asset(sync, "logo.png", "as media")).rejects.toThrow(
@@ -278,7 +279,7 @@ describe("epic #1872 — media and fonts of a build that starts from the served 
     const b = fakeStagingBucket();
     // A no-extension page can be named like a property every object inherits.
     await stageAll(b, null, RUN_A, { constructor: "a page", "p0.html": "0" });
-    const sync = await GcsSlotSync.open(b.bucket, "_slots/a");
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/a", slotObjectsOf(b));
     sync.startFrom(RUN_A);
     expect(() => sync.remove("toString")).toThrow(/does not list it/);
     sync.remove("constructor");
@@ -293,7 +294,7 @@ describe("epic #1872 — media and fonts of a build that starts from the served 
     const { assets: _assets, ...older } = manifest(b, "a");
     b.objects.set(stagedManifestKey("_slots/a"), Buffer.from(JSON.stringify(older)));
 
-    const sync = await GcsSlotSync.open(b.bucket, "_slots/a");
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/a", slotObjectsOf(b));
     expect(sync.startFrom(RUN_A)).toBe(false);
     // The caller hands over every file instead, as before.
     for (const [path, body] of Object.entries(pages(3))) await put(sync, path, body);
@@ -306,12 +307,12 @@ describe("epic #1872 — media and fonts of a build that starts from the served 
 describe("epic #1872 — what a slot sync refuses of a build that starts from the served one", () => {
   it("has no base without a served build, or for another run than the served one", async () => {
     const b = fakeStagingBucket();
-    const first = await GcsSlotSync.open(b.bucket, null);
+    const first = await GcsSlotSync.open(b.bucket, null, slotObjectsOf(b));
     expect(first.startFrom(RUN_A)).toBe(false);
     await put(first, "p0.html", "0");
     await finish(first, RUN_A);
 
-    const second = await GcsSlotSync.open(b.bucket, "_slots/a");
+    const second = await GcsSlotSync.open(b.bucket, "_slots/a", slotObjectsOf(b));
     expect(second.startFrom(RUN_C)).toBe(false);
     expect(() => second.remove("p0.html")).toThrow(/names no base/);
     // Nothing is carried: a build without a base lists what it handed over.
@@ -324,12 +325,12 @@ describe("epic #1872 — what a slot sync refuses of a build that starts from th
   it("takes the base once, before the first file", async () => {
     const b = fakeStagingBucket();
     await stageAll(b, null, RUN_A, pages(2));
-    const late = await GcsSlotSync.open(b.bucket, "_slots/a");
+    const late = await GcsSlotSync.open(b.bucket, "_slots/a", slotObjectsOf(b));
     await put(late, "p0.html", "0");
     expect(() => late.startFrom(RUN_A)).toThrow(/once, before its first file/);
     await late.abort();
 
-    const twice = await GcsSlotSync.open(b.bucket, "_slots/a");
+    const twice = await GcsSlotSync.open(b.bucket, "_slots/a", slotObjectsOf(b));
     expect(twice.startFrom(RUN_A)).toBe(true);
     expect(() => twice.startFrom(RUN_A)).toThrow(/once, before its first file/);
   });
@@ -337,7 +338,7 @@ describe("epic #1872 — what a slot sync refuses of a build that starts from th
   it("refuses a removal the served build cannot honour, and a path both written and removed", async () => {
     const b = fakeStagingBucket();
     await stageAll(b, null, RUN_A, pages(3), { "media/x.png": "x" });
-    const sync = await GcsSlotSync.open(b.bucket, "_slots/a");
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/a", slotObjectsOf(b));
     sync.startFrom(RUN_A);
 
     expect(() => sync.remove("never.html")).toThrow(/does not list it.*Build everything again/);
@@ -351,7 +352,7 @@ describe("epic #1872 — what a slot sync refuses of a build that starts from th
   it("a path written after its removal is part of the build again, with the new bytes", async () => {
     const b = fakeStagingBucket();
     await stageAll(b, null, RUN_A, pages(3));
-    const sync = await GcsSlotSync.open(b.bucket, "_slots/a");
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/a", slotObjectsOf(b));
     sync.startFrom(RUN_A);
     // A deleted page's path that a site file of this build takes.
     sync.remove("p0.html");
@@ -366,7 +367,7 @@ describe("epic #1872 — what a slot sync refuses of a build that starts from th
   it("takes no file and no removal once the served build's files were carried over", async () => {
     const b = fakeStagingBucket();
     await stageAll(b, null, RUN_A, pages(3));
-    const sync = await GcsSlotSync.open(b.bucket, "_slots/a");
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/a", slotObjectsOf(b));
     sync.startFrom(RUN_A);
     await put(sync, "p0.html", "zero, edited");
     const carried = await sync.carryBaseOver();
@@ -389,7 +390,7 @@ describe("epic #1872 — what a slot sync refuses of a build that starts from th
     await stageAll(b, null, RUN_A, pages(3));
     // The served slot lost a file its manifest names.
     b.objects.delete("_slots/a/p2.html");
-    const sync = await GcsSlotSync.open(b.bucket, "_slots/a");
+    const sync = await GcsSlotSync.open(b.bucket, "_slots/a", slotObjectsOf(b));
     sync.startFrom(RUN_A);
     await expect(finish(sync, RUN_B)).rejects.toThrow(/could not be written/);
     expect(b.objects.has(stagedManifestKey("_slots/b"))).toBe(false);

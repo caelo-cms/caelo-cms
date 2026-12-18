@@ -49,10 +49,15 @@ import {
   makeFile,
   writesInFlight,
 } from "../../__tests__/fixtures/fake-gcs-bucket.js";
+import { fakeSlotClient } from "../../__tests__/fixtures/fake-slot-client.js";
 import { crc32cBase64 } from "../crc32c.js";
 import type { GcpUrlMap } from "../gcp-url-map-redirects.js";
 import { setBucketWriteRateForTests, setWriteBackoffForTests } from "../provider-writes.js";
-import { SLOT_PARALLEL_WRITES } from "../staging-slots.js";
+import {
+  SLOT_PARALLEL_WRITES,
+  type StagingSlotStorage,
+  setStagingBucketForTests,
+} from "../staging-slots.js";
 import type { BuildUpload, PublishSummary, StaticPublisher } from "../static-publisher.js";
 import { CACHE_POLICY_VERSION } from "../static-publisher-gcs.js";
 
@@ -65,6 +70,25 @@ const realGcsStorageExports = { ...realGcsStorage };
 
 let staticBucket: MockBucket;
 let stagingBucket: MockBucket;
+
+/**
+ * Epic #1872 — the staging slots' bucket and JSON API client (over a fake
+ * endpoint), on whichever fake staging bucket the test holds now: the
+ * slot's per-file writes and copies take the client an install runs.
+ */
+const stagingSlots: StagingSlotStorage = {
+  get bucket() {
+    return stagingBucket as unknown as realGcsStorage.Bucket;
+  },
+  slotClient: {
+    write: (...args) => fakeSlotClient(stagingSlots.bucket, slotWrites).write(...args),
+    copy: (...args) => fakeSlotClient(stagingSlots.bucket).copy(...args),
+  },
+};
+
+/** The bytes each slot write was handed, by object, before its request was built. */
+const handedToSlot = new Map<string, Uint8Array>();
+const slotWrites = { onWrite: (name: string, bytes: Uint8Array) => handedToSlot.set(name, bytes) };
 
 mock.module("@google-cloud/storage", () => ({
   Storage: class {
@@ -132,6 +156,8 @@ beforeEach(async () => {
   setWriteBackoffForTests(1);
   staticBucket = makeBucket("test-static");
   stagingBucket = makeBucket("test-staging");
+  setStagingBucketForTests(stagingSlots);
+  handedToSlot.clear();
   process.env.CAELO_STATIC_BUCKET = "test-static";
   process.env.CAELO_STAGING_BUCKET = "test-staging";
   process.env.CAELO_SITE_URL = "https://example.com";
@@ -153,6 +179,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  setStagingBucketForTests(null);
   setBucketWriteRateForTests(null);
   setWriteBackoffForTests(null);
   await rm(buildDir, { recursive: true, force: true });
@@ -269,18 +296,14 @@ describe("gcsStaticPublisher.publishStaging — into the staging slot (#1877)", 
     expect([...stagingBucket.files.keys()].some((k) => k.startsWith(`${run("run-1")}/`))).toBe(
       false,
     );
-    // One request per file: `resumable: false`, the CRC32C rides along so
-    // Cloud Storage checks the bytes, and the library does not hash them
-    // again (`validation: false`).
+    // One request per file (a JSON API multipart upload, epic #1872), typed,
+    // with the CRC32C Cloud Storage checks the bytes against.
     expect(stagingBucket.requests.upload).toBe(5 + 2); // + the redirect plan and the manifest
     const fileUploads = stagingBucket.uploadOptions.filter(
       (o) => o.metadata?.crc32c && o.metadata.cacheControl === "no-store",
     );
     expect(fileUploads).toHaveLength(5);
-    for (const o of fileUploads) {
-      expect(o.resumable).toBe(false);
-      expect(o.validation).toBe(false);
-    }
+    for (const o of fileUploads) expect(typeof o.contentType).toBe("string");
     expect(stagingBucket.files.get("_slots/a/en/about/index.html")?.metadata?.crc32c).toBe(
       crc32cBase64(Buffer.from("<html>about</html>")),
     );
@@ -1038,7 +1061,7 @@ describe("gcsStaticPublisher — a build streamed into the slot (#1271, #1877)",
     expect(existsSync(dir)).toBe(false);
   });
 
-  it("saves the bytes it was given, not a copy of them", async () => {
+  it("hands the slot's write the bytes it was given, not a copy of them", async () => {
     // A copy held every streamed file twice while it was taken, and a few
     // build files grow with the site (the routing manifest, the sitemap).
     const gcs = await publisher();
@@ -1055,10 +1078,12 @@ describe("gcsStaticPublisher — a build streamed into the slot (#1271, #1877)",
     for (let i = 0; i < 100 && !stagingBucket.files.has("_slots/a/routing-manifest.json"); i++) {
       await Bun.sleep(5);
     }
-    const saved = stagingBucket.files.get("_slots/a/routing-manifest.json")?.body;
-    // The same memory (a copy would be equal bytes elsewhere).
-    expect(saved?.buffer === bytes.buffer).toBe(true);
-    expect(saved?.byteOffset).toBe(bytes.byteOffset);
+    expect(stagingBucket.files.get("_slots/a/routing-manifest.json")?.body).toEqual(bytes);
+    // The same memory reached the client's write (a copy would be equal
+    // bytes elsewhere); its request is the only copy, built per try.
+    const handed = handedToSlot.get("_slots/a/routing-manifest.json");
+    expect(handed?.buffer === bytes.buffer).toBe(true);
+    expect(handed?.byteOffset).toBe(bytes.byteOffset);
   });
 });
 

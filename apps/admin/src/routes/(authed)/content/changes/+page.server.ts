@@ -14,6 +14,7 @@
 
 import { carryStage, describeError } from "@caelo-cms/admin-core";
 import { execute } from "@caelo-cms/query-api";
+import { withoutSiteDataMarkers } from "@caelo-cms/shared";
 import { fail } from "@sveltejs/kit";
 import type { DraftChat } from "#lib/components/edit/draft-chats.js";
 import { assertCsrfToken } from "#lib/server/csrf.js";
@@ -60,8 +61,14 @@ export const actions: Actions = {
     if (!selection.ok) return fail(selection.status, { error: selection.error });
 
     // #1574 — inside the request a carrier job holds open (a closed tab does not stop it).
-    const staged = await carryStage({ adapter, registry }, locals.ctx, selection.chatSessionIds);
-    if (!staged.ok) return fail(500, { error: staged.error.message });
+    // Epic #1872 — a Stage the admin's own child renders builds in this
+    // request, and stops with the reason when it ends (a closed tab).
+    const staged = await carryStage({ adapter, registry }, locals.ctx, selection.chatSessionIds, {
+      requestSignal: request.signal,
+    });
+    // A failed render task's own words reach the AI marked as site data; a
+    // person reads them without the markers.
+    if (!staged.ok) return fail(500, { error: withoutSiteDataMarkers(staged.error.message) });
     const described = await describeStagedBuild(locals.ctx, staged.value, null);
     return {
       staged: stagedActionResult(staged.value, described, {

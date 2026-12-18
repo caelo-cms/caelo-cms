@@ -70,8 +70,11 @@
  * manifest and the number of tasks), cancel and read its executions
  * (`roles/run.jobsExecutorWithOverrides`, `roles/run.viewer`) and use the
  * pipeline bucket (`roles/storage.objectUser`: write inputs, read outputs,
- * delete a run). {@link RENDER_FORBIDDEN_ROLES} names the job's line; the
- * tests assert no grant crosses it.
+ * delete a run). It may also list an execution's tasks, to say which shard
+ * failed, where and why ({@link RENDER_TASKS_LIST_ROLE}, on the project:
+ * Cloud Run does not take the job's own policy for that).
+ * {@link RENDER_FORBIDDEN_ROLES} names the job's line; the tests assert no
+ * grant crosses it.
  */
 
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -88,6 +91,7 @@ import {
   runServiceAccountEmail,
 } from "./gcp-names.js";
 import { readAdminConfig } from "./migration-runner.js";
+import { type CustomRoleSpec, customRoleName, ensureCustomRole } from "./operator-access.js";
 import { ensureRenderEgress } from "./render-job-egress.js";
 import type { GcpProvider } from "./stack-contract.js";
 
@@ -122,6 +126,39 @@ const MAX_RETRIES = 0;
  * beyond a run has another prefix.
  */
 export const PIPELINE_RUNS_PREFIX = "runs/";
+
+/**
+ * The admin's right to list a render execution's tasks (`run.tasks.list`,
+ * nothing else), bound on the PROJECT.
+ *
+ * Why the project: on the 0.12.38-rc.1 install the admin held
+ * `roles/run.viewer` on the render job, which includes `run.tasks.list`, and
+ * read the job's executions with it, yet `GET v2/<execution>/tasks` was
+ * refused: "Permission 'run.tasks.list' denied on resource
+ * '…/jobs/caelo-production-render/executions/…/tasks'". So Cloud Run does
+ * not check that permission against the job's own policy (its v2 list also
+ * takes `-` for the job and the execution: a list across the location), and
+ * Cloud Run has no IAM level between a job and the project. So every failed shard was told as
+ * "the tasks could not be read" instead of its task, log and exit code.
+ *
+ * Why a custom role: every predefined role with `run.tasks.list`
+ * (`run.viewer`, `run.developer`, `run.admin`) brings reads of every Cloud
+ * Run service and job of the project, their configuration included. This
+ * one lists tasks and nothing else. A task's listing shows its container as
+ * it ran, environment included, for every job of the project; no job here
+ * carries a secret in its environment (secrets are mounted from Secret
+ * Manager, CLAUDE.md §11.B), and the per-attempt tokens of the reporting
+ * jobs are the admin's own. Cloud Run takes no IAM condition on a resource
+ * name (it is not among the services IAM Conditions' resource attributes
+ * list), so the binding cannot be narrowed to the render job.
+ */
+export const RENDER_TASKS_LIST_ROLE: CustomRoleSpec = {
+  roleId: "caeloRenderTasksList",
+  title: "Caelo admin: list render tasks",
+  description:
+    "Lets the Caelo admin list the tasks of a Stage's render execution, to say which shard failed, where and why. Listing only; on the project because Cloud Run checks it there, not on the job.",
+  permissions: ["run.tasks.list"],
+};
 
 /**
  * Roles the render job's identity must never hold anywhere. Prefix matches
@@ -523,5 +560,26 @@ export async function ensureRenderJob(
     if (!r.ok) return fail(`grant the admin ${role} on ${job}`, r);
     done.push(`admin: ${role} on ${job}`);
   }
+
+  // 8. ... and list the tasks of an execution, which Cloud Run checks on the
+  //    project ({@link RENDER_TASKS_LIST_ROLE}).
+  const roleError = await ensureCustomRole(run, projectId, RENDER_TASKS_LIST_ROLE);
+  if (roleError !== null) return { ok: false, done, error: roleError };
+  done.push(`custom role ${RENDER_TASKS_LIST_ROLE.roleId}`);
+  const tasksRole = customRoleName(projectId, RENDER_TASKS_LIST_ROLE.roleId);
+  const tasks = await retry([
+    "projects",
+    "add-iam-policy-binding",
+    projectId,
+    `--member=${runSaMember}`,
+    `--role=${tasksRole}`,
+    "--condition=None",
+    "--quiet",
+    "--format=none",
+  ]);
+  if (!tasks.ok) return fail(`grant the admin ${tasksRole} on the project`, tasks);
+  done.push(
+    `admin: ${RENDER_TASKS_LIST_ROLE.roleId} on the project (list a render execution's tasks)`,
+  );
   return { ok: true, done };
 }

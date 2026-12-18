@@ -23,6 +23,12 @@
  * `exclude` drops files silently above about 10,000 of them, and the
  * publisher must never send one. `cloneDropsFiles` makes the next clones
  * incomplete, for the publisher's check of a clone.
+ *
+ * Like the real one (the 0.12.38-rc.1 cloud test), every version's file
+ * listing also names Hosting's reserved `/__/firebase/init.js` and
+ * `init.json`, which no version named ({@link HOSTING_RESERVED_LISTING});
+ * a `populateFiles` naming a `/__/` path is refused, so a publisher that
+ * counted or copied them fails here as it failed there.
  */
 
 import { gunzipSync } from "node:zlib";
@@ -50,6 +56,16 @@ export interface FakeVersion {
   created: number;
 }
 
+/**
+ * What Hosting lists in every version besides the files it was given: its
+ * reserved namespace (measured: `/__/firebase/init.js` and `init.json`, also
+ * on a project without a web app).
+ */
+export const HOSTING_RESERVED_LISTING: Readonly<Record<string, string>> = {
+  "/__/firebase/init.js": "f".repeat(64),
+  "/__/firebase/init.json": "e".repeat(64),
+};
+
 /** In-memory Firebase Hosting: just enough of the REST API. */
 export class FakeFirebase {
   versions = new Map<string, FakeVersion>();
@@ -59,6 +75,8 @@ export class FakeFirebase {
   readonly clones: { sourceVersion: string; finalize: boolean }[] = [];
   /** Files the next clone leaves out (a clone Hosting cut short), then back to 0. */
   cloneDropsFiles = 0;
+  /** Whether every listing names Hosting's reserved files, as the real one does. */
+  listsHostingReservedFiles = true;
   /** Polls of a clone operation before it is done. */
   clonePolls = 1;
   /** File listings: the `pageSize` each page was asked with (null: none). */
@@ -266,6 +284,13 @@ export class FakeFirebase {
       // #2034 — more than 1,000 files in one request: refused, as Hosting does.
       const refused = populateRefusalResponse(parsed.files);
       if (refused) return refused;
+      const reserved = Object.keys(parsed.files ?? {}).filter((p) => p.startsWith("/__/"));
+      if (reserved.length > 0) {
+        return new Response(
+          JSON.stringify({ error: `reserved path named: ${reserved.join(", ")}` }),
+          { status: 400 },
+        );
+      }
       this.populateCalls += 1;
       this.populateSizes.push(Object.keys(parsed.files ?? {}).length);
       this.#populatesInFlight += 1;
@@ -298,7 +323,11 @@ export class FakeFirebase {
       this.listPageSizes.push(asked === null ? null : Number(asked));
       const size = Math.min(asked === null ? 1000 : Number(asked), 10_000);
       const from = Number(params.get("pageToken") ?? "0");
-      const all = Object.entries(v.files);
+      // Sorted by path, as Hosting lists them, Hosting's own reserved files among them.
+      const all = Object.entries({
+        ...v.files,
+        ...(this.listsHostingReservedFiles ? HOSTING_RESERVED_LISTING : {}),
+      }).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
       const page = all.slice(from, from + size);
       return json({
         files: page.map(([p, hash]) => ({ path: p, hash, status: "ACTIVE" })),

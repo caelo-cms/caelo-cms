@@ -87,6 +87,18 @@ const transports = new Map<string, ObjectTransport>([
   ["https", httpsTransport],
 ]);
 
+/**
+ * Thrown by a transport for an object its process may not read or write:
+ * a missing grant (Cloud Storage's 401 or 403), or an object outside the
+ * place the process works in. No wait or retry repairs it, so a shard ends
+ * with exit 2 on it, the code of "could not start": the grant is set up by
+ * `cms-provision upgrade`, not by staging again. Its message names the
+ * object and the grant.
+ */
+export class ObjectAccessRefusedError extends Error {
+  override readonly name = "ObjectAccessRefusedError";
+}
+
 /** Thrown for a URL whose scheme no transport takes: a shard ends with exit 2 on it. */
 export class UnknownTransportError extends Error {
   override readonly name = "UnknownTransportError";

@@ -61,11 +61,11 @@ import { inProcessJobLauncher } from "../reporting-jobs/in-process.js";
 import { JOB_MAINS } from "../reporting-jobs/job-mains.js";
 import { createJobReporter, type ReportTransport } from "../reporting-jobs/job-reporter.js";
 import type { AdminJobDeps } from "../reporting-jobs/kind.js";
-import type { JobLauncher } from "../reporting-jobs/launcher.js";
+import { type JobLauncher, startReportingJob } from "../reporting-jobs/launcher.js";
 import { runJobAttempt } from "../reporting-jobs/run-job.js";
 import { carryBuild, executeBuild, operatorStopOf } from "./carry.js";
 import { stageOrderInputSchema } from "./order.js";
-import { executeBuildOrder } from "./run-order.js";
+import { executeBuildOrder, runOrderInRequest } from "./run-order.js";
 
 const SITE_HEADERS = composeSiteHeaders(DEFAULT_SITE_SECURITY_POLICY, EMPTY_CSP_FACTS);
 
@@ -778,6 +778,13 @@ describe("a build inside the request its carrier holds open (#1574)", () => {
     const id = crypto.randomUUID();
     const created = await createOrder(id, "deploy.trigger", { targetName: "staging" });
     if (!created.ok) throw new Error(describeError(created.error));
+    // A carried order: its carrier job is started (and never reports here).
+    // Epic #1872 — an order without one is built in its caller's request,
+    // which the give-up leaves alone (the tests of that below).
+    const started = await startReportingJob(deps(), "build", id, {
+      launcher: watchingLauncher().launcher,
+    });
+    expect(started.outcome).toBe("started");
     const claimed = await execute(registry, adapter, SYSTEM, "build_orders.claim", { id });
     if (!claimed.ok) throw new Error(describeError(claimed.error));
     const targets = (await withSql(
@@ -1035,6 +1042,143 @@ describe("a build inside the request its carrier holds open (#1574)", () => {
     ]);
     for (const id of [production, stagingBuild]) {
       await execute(registry, adapter, SYSTEM, "build_orders.give_up", { id, message: "test." });
+    }
+  });
+});
+
+describe("epic #1872 — a Stage the admin's own child renders builds in its caller's request", () => {
+  /** An order of the build, written as the caller's request writes it. */
+  async function ordered(): Promise<string> {
+    const id = crypto.randomUUID();
+    const created = await createOrder(id, "deploy.trigger", staging());
+    if (!created.ok) throw new Error(describeError(created.error));
+    return id;
+  }
+
+  it("runs the build in the caller's request: the order is claimed and recorded, no carrier is started", async () => {
+    setEnv({ CAELO_TEST_STUB_GENERATOR: undefined });
+    const id = await ordered();
+    const outcome = await runOrderInRequest(deps(), id, {
+      request: new AbortController().signal,
+    });
+    expect(outcome.ok).toBe(true);
+    expect((await runRow(id))?.status).toBe("succeeded");
+    const order = await orderRow(id);
+    expect(order?.state).toBe("done");
+    expect(order?.outcome.ok).toBe(true);
+    // No carrier job: nothing was launched for it.
+    expect(await jobRow(id)).toBeUndefined();
+  });
+
+  it("stops with the reason when the caller's request ends first, and the backstop leaves it alone meanwhile", async () => {
+    setEnv({ CAELO_TEST_STUB_GENERATOR: "hang", CAELO_TEST_STUB_HANG_MS: "20000" });
+    const id = await ordered();
+    const request = new AbortController();
+    const pending = runOrderInRequest(deps(), id, { request: request.signal });
+    await until(async () => (await runRow(id))?.status === "running", "the build in the request");
+    // The backstop sees an order no carrier works on; its request builds it.
+    const given = await execute(registry, adapter, SYSTEM, "build_orders.give_up", {
+      id,
+      message: "no carrier works on it.",
+    });
+    if (!given.ok) throw new Error(describeError(given.error));
+    expect(given.value).toEqual({ result: "in-request" });
+    expect((await orderRow(id))?.stop_requested).toBe(false);
+    // The tab closes.
+    request.abort(new Error("the client went away"));
+    const outcome = await pending;
+    expect(outcome.ok).toBe(false);
+    const message = JSON.stringify(outcome);
+    expect(message).toContain("the request that asked for it ended before the build did");
+    const run = await runRow(id);
+    expect(run?.status).toBe("failed");
+    expect(run?.error_message).toContain("the request that asked for it ended");
+    expect(run?.lease).toBeNull();
+    expect((await orderRow(id))?.state).toBe("done");
+  });
+
+  it("passes the operator's Stop on to the build in the request at once", async () => {
+    setEnv({ CAELO_TEST_STUB_GENERATOR: "hang", CAELO_TEST_STUB_HANG_MS: "20000" });
+    const id = await ordered();
+    const stop = new AbortController();
+    const pending = runOrderInRequest(deps(), id, {
+      request: new AbortController().signal,
+      stop: stop.signal,
+    });
+    await until(async () => (await runRow(id))?.status === "running", "the build in the request");
+    stop.abort(new OperatorStoppedError());
+    const outcome = await pending;
+    expect(outcome.ok).toBe(false);
+    expect((await runRow(id))?.status).toBe("failed");
+    expect((await orderRow(id))?.state).toBe("done");
+  });
+
+  it("keeps an operator's Stop graceful when the same signal also ends the caller's request (an agent's call)", async () => {
+    // Codex review of #2052: an agent's tool call has one signal for both.
+    setEnv({ CAELO_TEST_STUB_GENERATOR: "hang", CAELO_TEST_STUB_HANG_MS: "20000" });
+    const id = await ordered();
+    const call = new AbortController();
+    const pending = runOrderInRequest(deps(), id, {
+      request: call.signal,
+      stop: operatorStopOf(call.signal),
+    });
+    await until(async () => (await runRow(id))?.status === "running", "the build in the request");
+    call.abort(new OperatorStoppedError());
+    const outcome = await pending;
+    expect(outcome.ok).toBe(false);
+    // The Stop's own end (the chunk finished), not the request's kill.
+    const message = JSON.stringify(outcome);
+    expect(message).not.toContain("the request that asked for it ended");
+    expect((await runRow(id))?.error_message ?? "").not.toContain(
+      "the request that asked for it ended",
+    );
+  });
+
+  it("decides where a Stage builds from the last Stage and the record, before anything is merged", async () => {
+    const target = (
+      (await withSql(
+        (tx) => tx`SELECT id::text AS id FROM deploy_targets WHERE env = 'staging'`,
+      )) as { id: string }[]
+    )[0]?.id;
+    if (!target) throw new Error("the test site has no staging target");
+    const route = async (onPipeline: boolean) => {
+      const r = await execute(registry, adapter, SYSTEM, "deploy.stage_route", {
+        chatSessionIds: [crypto.randomUUID()],
+        rebuildAll: false,
+        onPipeline,
+      });
+      if (!r.ok) throw new Error(describeError(r.error));
+      return r.value as { inRequest: boolean; why: string };
+    };
+    const runId = crypto.randomUUID();
+    const stagedRun = async (pages: number) =>
+      withSql(
+        (tx) => tx`INSERT INTO deploy_runs (id, target_id, actor_id, status, page_count, build_id,
+                                            started_at, finished_at)
+                   VALUES (${runId}::uuid, ${target}::uuid, ${HUMAN.actorId}::uuid, 'succeeded',
+                           ${pages}, ${runId}, now() + interval '1 hour', now() + interval '1 hour')
+                   ON CONFLICT (id) DO UPDATE SET page_count = ${pages}`,
+      );
+    try {
+      // A small site: whatever changed, its child renders it.
+      await stagedRun(40);
+      expect(await route(true)).toMatchObject({ inRequest: true });
+      // Codex review of #2052: "Stage all" may select more than 50 chats.
+      const many = await execute(registry, adapter, SYSTEM, "deploy.stage_route", {
+        chatSessionIds: Array.from({ length: 120 }, () => crypto.randomUUID()),
+        rebuildAll: false,
+        onPipeline: true,
+      });
+      if (!many.ok) throw new Error(describeError(many.error));
+      expect(many.value).toMatchObject({ inRequest: true });
+      // A large one without a record to plan from builds every page: the carrier.
+      await stagedRun(50_000);
+      const large = await route(true);
+      expect(large.inRequest).toBe(false);
+      expect(large.why).toContain("no Stage has a record");
+      expect((await route(false)).inRequest).toBe(false);
+    } finally {
+      await withSql((tx) => tx`DELETE FROM deploy_runs WHERE id = ${runId}::uuid`);
     }
   });
 });

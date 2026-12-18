@@ -127,9 +127,15 @@ import {
   recordReferenceCheck,
   standingReferences,
 } from "./references.js";
-import { readShardObject, type ShardOutputSource, shardObjectThere } from "./shard-output.js";
+import {
+  readShardFailureNote,
+  readShardObject,
+  type ShardOutputSource,
+  shardObjectThere,
+  withShardNote,
+} from "./shard-output.js";
 import { installStageConsumers } from "./stage-consumers.js";
-import { type PipelineStore, pipelineKeys, SEGMENTS, segmentOf } from "./store.js";
+import { failureNotesUrl, type PipelineStore, pipelineKeys, SEGMENTS, segmentOf } from "./store.js";
 
 /** A store with the launcher whose shards reach it. */
 export interface PipelineBackend {
@@ -609,6 +615,13 @@ async function planRun(
   }
   parts.lap("own-changes");
 
+  // Whether the build's output can keep the served build's files: asked
+  // here, outside the plan's transaction, because an upload may still be
+  // opening beside this plan (deploy.trigger, deferred-upload.ts), and a
+  // transaction is not held open while it waits.
+  const keepsBase =
+    base === null ? false : await (args.output.canKeepFrom?.(base.runId) ?? Promise.resolve(false));
+
   return deps.inTx("stage_pipeline.plan", async (tx) => {
     const recorded = await loadRecordedPages(tx, targetId);
     parts.lap("record-rows");
@@ -627,7 +640,7 @@ async function planRun(
           "the pipeline's record keeps no entries by segment (a record of an earlier version)";
       } else if (served?.id !== base.runId) {
         force = `the pipeline's record describes build ${base.runId}, and staging serves ${served?.id ?? "none"}`;
-      } else if (!(await (args.output.canKeepFrom?.(base.runId) ?? Promise.resolve(false)))) {
+      } else if (!keepsBase) {
         force = `the files of the last Stage (build ${base.runId}) are no longer where this build could keep them from`;
       }
     }
@@ -980,6 +993,12 @@ export async function runPipelineBuild(
   installStageConsumers();
   installConsumerHosts();
   const attaching = stageConsumers().filter((c) => c.attaches === true);
+  // Epic #1872 — the admin's own child loads its code beside the read and
+  // the plan below (launcher.ts `warm`): a Stage the plan renders there
+  // starts rendering at once. A run that renders elsewhere, or not at all,
+  // ends the waiting process (`release`, finally).
+  const localLauncher = (deps.local ?? deps.backend).launcher;
+  localLauncher.warm?.();
   try {
     // 1. The site, once: the bundle and what the coordinator keeps beside it.
     const inputs: SiteInputs = await deps.inTx("stage_pipeline.read_site", (tx) =>
@@ -1337,6 +1356,7 @@ export async function runPipelineBuild(
         runId,
         manifestUrl: await store.readUrl(pipelineKeys.manifest(runId)),
         shards,
+        failureNotesUrl: await failureNotesUrl(store, runId),
         signal: abort.signal,
       });
       let ended: readonly ShardEnd[] | null = null;
@@ -1345,6 +1365,20 @@ export async function runPipelineBuild(
       });
       /** What the shards wrote is read as untrusted (shard-output.ts). */
       const shardOutput: ShardOutputSource = { store, startedAt: run.startedAt };
+      /**
+       * Why a shard failed, as the run's error: the launcher's words, and
+       * what the shard itself said where it could leave a note and the
+       * launcher saw none of it (a render task's log is out of reach).
+       */
+      const shardFailure = async (failed: ShardEnd): Promise<PipelineRunError> => {
+        const base = failed.message ?? `shard ${failed.shard} failed`;
+        const note = await readShardFailureNote(
+          shardOutput,
+          pipelineKeys.failureNote(runId, failed.shard),
+          failed.shard,
+        );
+        return new PipelineRunError(withShardNote(base, note));
+      };
       /** The files a pack may write (pack-check.ts in the generator). */
       let sitePageFiles: Set<string> | null = null;
       const pathRules: PackPathRules = {
@@ -1783,9 +1817,9 @@ export async function runPipelineBuild(
               continue;
             }
             const failed = done.find((s) => !s.ok);
+            if (failed) throw await shardFailure(failed);
             throw new PipelineRunError(
-              failed?.message ??
-                `the shards ended with ${chunks.length - takenIn} of ${chunks.length} chunks not rendered`,
+              `the shards ended with ${chunks.length - takenIn} of ${chunks.length} chunks not rendered`,
             );
           }
           await sleep(run.onChunk ? 20 : RESULT_POLL_MS);
@@ -1808,7 +1842,7 @@ export async function runPipelineBuild(
       if (failedPart?.status === "rejected") throw failedPart.reason;
       const ends = await run.ended;
       const failed = ends.find((s) => !s.ok);
-      if (failed) throw new PipelineRunError(failed.message ?? `shard ${failed.shard} failed`);
+      if (failed) throw await shardFailure(failed);
       // What ran inside the chunk loop, and what the shards did meanwhile.
       timer.lap("chunks");
       timer.record([
@@ -2213,6 +2247,7 @@ export async function runPipelineBuild(
     await runStore?.deletePrefix(pipelineKeys.runPrefix(runId)).catch(() => undefined);
     throw e;
   } finally {
+    localLauncher.release?.();
     args.signal?.removeEventListener("abort", onStop);
     timer.close();
   }

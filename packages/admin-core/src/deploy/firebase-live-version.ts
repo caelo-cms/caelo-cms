@@ -33,7 +33,11 @@
  * completeness Caelo cannot see otherwise.
  */
 
-import { type FirebaseCall, populateVersionFiles } from "./firebase-populate.js";
+import {
+  type FirebaseCall,
+  isHostingReservedPath,
+  populateVersionFiles,
+} from "./firebase-populate.js";
 import type { FirebaseVersionConfig } from "./firebase-version-headers.js";
 import { UploadLanes } from "./upload-lanes.js";
 
@@ -96,7 +100,14 @@ export interface FullVersion {
 }
 
 /**
- * Every file of a version, `/path` → hash, in pages of {@link LIST_PAGE_SIZE}.
+ * Every file of a version, `/path` → hash, in pages of {@link LIST_PAGE_SIZE}:
+ * the files Caelo named. Hosting's reserved namespace (`/__/`,
+ * firebase-populate.ts) is left out: Hosting lists `/__/firebase/init.js`
+ * and `init.json` in every version, and a comparison or copy that counted
+ * them would never match a build (every Publish live of 0.12.38-rc.1 on
+ * gcp-firebase failed so). The one listing every comparison and copy of a
+ * version reads (Publish live, a rollback, a plugin-data release, the
+ * redirect sync).
  */
 export async function listVersionFileMap(
   call: FirebaseCall,
@@ -112,7 +123,9 @@ export async function listVersionFileMap(
     const page = await call<{ files?: { path: string; hash: string }[]; nextPageToken?: string }>(
       `sites/${site}/versions/${versionId}/files?${query.toString()}`,
     );
-    for (const f of page.files ?? []) files.set(f.path, f.hash);
+    for (const f of page.files ?? []) {
+      if (!isHostingReservedPath(f.path)) files.set(f.path, f.hash);
+    }
     pageToken = page.nextPageToken || undefined;
   } while (pageToken);
   return files;

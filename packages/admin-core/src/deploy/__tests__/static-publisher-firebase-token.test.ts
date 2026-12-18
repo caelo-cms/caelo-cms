@@ -248,7 +248,7 @@ describe("Firebase build upload — #1632 token lifetime", () => {
   it("Publish live releases with a fresh token after a long wait at the lease fence", async () => {
     // The staged build in its staging slot: the site files and one page.
     const slots = fakeStagingBucket();
-    setStagingBucketForTests(slots.bucket);
+    setStagingBucketForTests(slots);
     const runId = "0b7c0d6e-1111-4111-8111-111111111111";
     const built: Record<string, string> = {
       _redirects: "# generated\n",

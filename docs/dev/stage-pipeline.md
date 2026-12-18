@@ -103,6 +103,9 @@ runs/<run>/out/chunks/<index>.index.json
 runs/<run>/out/chunks/<index>.result.json
 runs/<run>/out/chunks/<index>.att.<owner>.<check>   a consumer's attachment (section 10)
 runs/<run>/out/shards/<shard>.json
+runs/<run>/out/failed/<shard>.txt      what a render task that failed said (gcp/render-task.ts):
+                                       the one object a shard writes outside the manifest, under
+                                       the prefix its launcher names (CAELO_SHARD_FAILURE_NOTES)
 entries/<run>/<segment>.jsonl          the entries of one segment's built pages for the site
                                        files and their files' paths, a line per page; kept
                                        while the record names it
@@ -475,8 +478,9 @@ bun run packages/admin-core/src/stage/pipeline/shard-cli.ts --manifest <url> --s
 
 An entry point of its own (a cloud install's render task) has the same
 shape: register a transport if it needs one (`registerTransport`), call
-`installStageConsumers()`, then `shardMain()` from
-`@caelo-cms/static-generator/shard`, and exit with what it answers.
+`installStageConsumers()`, then `shardMain()` (or `runShardCommand()`, which
+also answers the failure's message) from `@caelo-cms/static-generator/shard`,
+and exit with what it answers.
 
 - `--manifest` or `CAELO_SHARD_MANIFEST`: the manifest's URL.
 - `--shard` or `CLOUD_RUN_TASK_INDEX`: its number, `0 ≤ i < manifest.shards`.
@@ -496,7 +500,7 @@ summary. It prints one JSON line per chunk on stdout
 |---|---|
 | 0 | every chunk of this shard has an `ok: true` result, and the summary is written |
 | 1 | a chunk failed; its result says why, when it could be written |
-| 2 | bad invocation, unreadable manifest, a URL scheme without a transport, a bundle segment that does not match its digest, other consumers than the manifest names |
+| 2 | bad invocation, unreadable manifest, a URL scheme without a transport, a bundle segment that does not match its digest, other consumers than the manifest names, a read or write of the run's objects its process may not make (a transport's `ObjectAccessRefusedError`: a missing grant, which no retry repairs, at any point of the run) |
 
 A shard runs once per run. The coordinator deletes a chunk's input, pack,
 index and result as soon as it has taken the chunk in, so a shard started
@@ -539,10 +543,16 @@ interface PipelineStore {
 interface ShardLauncher {
   /** How many shards this install may run for a Stage of `pages` pages (0: render in the coordinator's own child). */
   shardsFor(pages: number): Promise<number>;
+  /** Optional: start shard 0's process now, before the run is planned; `start` hands it the run. */
+  warm?(): void;
+  /** Optional: end a process `warm` started that no run took. */
+  release?(): void;
   start(args: {
     readonly runId: string;
     readonly manifestUrl: string;
     readonly shards: number;
+    /** Where a shard that fails leaves its message, for a launcher that cannot see its output. */
+    readonly failureNotesUrl?: string;
     /** Aborted when the run fails or is stopped: every shard ends. */
     readonly signal: AbortSignal;
   }): Promise<ShardRun>;
@@ -568,11 +578,17 @@ shard and poll, for that shard's next result.
 
 Self-hosted has both in this repo: a directory store with `file://` URLs and
 a launcher that spawns the shard CLI (as many shards as the machine has
-cores, at most 5). A Google Cloud install supplies a bucket store whose URLs
+cores, at most 5). It starts shard 0's process when the coordinator begins
+(`warm`, `shard-cli.ts --await-run`): the process loads its code (1.2 to
+2.1 s on the 0.12.38-rc.1 cloud test, `shard.start.boot`) beside the site's
+read and the plan, then reads its run as one line on stdin. A run that
+renders elsewhere ends it (`release`). The same launcher is a cloud
+install's local pair, which renders a Stage below the render job's
+threshold. A Google Cloud install supplies a bucket store whose URLs
 name the bucket's own scheme (`gs://`), read and written by the render job's
 own identity with no signature per object, and a launcher that starts one
-execution of its render job with `N` tasks and the manifest URL as its only
-override; it books the execution in the job capacity ledger (class
+execution of its render job with `N` tasks and two overrides, the manifest
+URL and where a failed task leaves its message; it books the execution in the job capacity ledger (class
 `immediate`). A shard's writes there are create-only. The job, its bucket
 and why its tasks sign no URL: [render-job.md](./render-job.md).
 

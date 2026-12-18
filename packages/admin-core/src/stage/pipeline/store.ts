@@ -147,6 +147,26 @@ export class DirectoryStore implements PipelineStore {
 }
 
 /**
+ * Where a run's failed shards leave their messages, as the URL prefix a
+ * shard appends `<shard>.txt` to (`pipelineKeys.failureNotesPrefix`). A
+ * store hands out URLs for whole keys only, a cloud one only for a run's
+ * outputs, so the prefix is taken from the write URL of shard 0's note.
+ *
+ * @throws when the store names that note at a URL that does not end with
+ *   its key (a store that maps keys otherwise has no prefix to give).
+ */
+export async function failureNotesUrl(store: PipelineStore, runId: string): Promise<string> {
+  const key = pipelineKeys.failureNote(runId, 0);
+  const url = await store.writeUrl(key);
+  if (!url.endsWith(key)) {
+    throw new Error(
+      `pipeline store: it names ${key} at ${url}, which does not end with the key, so the run's failure notes have no prefix`,
+    );
+  }
+  return `${url.slice(0, url.length - key.length)}${pipelineKeys.failureNotesPrefix(runId)}`;
+}
+
+/**
  * The keys of the pipeline's objects. A key's first segments say who
  * writes it and how long it lives ({@link keyClass}); a shard does not
  * depend on the names, the manifest hands it URLs.
@@ -190,6 +210,13 @@ export const pipelineKeys = {
   attachment: (runId: string, chunk: number, consumer: string): string =>
     `runs/${runId}/out/chunks/${chunk}.att.${consumer.replace(":", ".")}`,
   summary: (runId: string, shard: number): string => `runs/${runId}/out/shards/${shard}.json`,
+  /**
+   * Where a render task that failed leaves its message for the admin
+   * (`<prefix><task index>.txt`, render-task.ts): a task's log is out of
+   * the admin's reach, and Cloud Run reports only its exit code.
+   */
+  failureNotesPrefix: (runId: string): string => `runs/${runId}/out/failed/`,
+  failureNote: (runId: string, shard: number): string => `runs/${runId}/out/failed/${shard}.txt`,
   /** What the consumers' host parts kept of one run's chunks. */
   keptPrefix: (runId: string): string => `packs/${runId}`,
   /**
@@ -258,7 +285,7 @@ export function keyClass(key: string): "run-in" | "run-out" | "kept" | "kept-in"
   )
     return "run-in";
   if (
-    /^runs\/[0-9a-f-]{36}\/out\/(chunks\/\d+\.(pack|index\.json|result\.json|att\.[a-z0-9-]+\.[a-z0-9-]+)|shards\/\d+\.json)$/.test(
+    /^runs\/[0-9a-f-]{36}\/out\/(chunks\/\d+\.(pack|index\.json|result\.json|att\.[a-z0-9-]+\.[a-z0-9-]+)|shards\/\d+\.json|failed\/\d+\.txt)$/.test(
       key,
     )
   )

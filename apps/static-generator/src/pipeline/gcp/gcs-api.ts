@@ -15,6 +15,7 @@ export {
   type GcsDeps,
   GcsError,
   type GcsObjects,
+  type GcsWriteMetadata,
   gcsObjects,
   gsUrl,
   metadataAccessToken,
