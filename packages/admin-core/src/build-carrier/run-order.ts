@@ -29,6 +29,7 @@
 
 import { execute, type QueryError } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
+import { stoppedByOperator } from "../ai/chat-runner/agent-runs.js";
 import { describeError } from "../ai/tools/_describe-error.js";
 import { GracefulBuildStop } from "../deploy/build-stop.js";
 import {
@@ -248,6 +249,10 @@ async function withLimits(
   const requestSignal = signals.request;
   const stop = new AbortController();
   const carrierGone = (): void => {
+    // A caller whose one signal carries both its Stop and its request's end
+    // (an agent's tool call): an operator's Stop is the graceful stop below,
+    // never the request ending, which would kill the chunk it lets finish.
+    if (signals.stop !== undefined && stoppedByOperator(requestSignal)) return;
     // Review of #1883 — a build already ending its chunk ends at once.
     if (stop.signal.reason instanceof GracefulBuildStop) {
       stop.signal.reason.kill();

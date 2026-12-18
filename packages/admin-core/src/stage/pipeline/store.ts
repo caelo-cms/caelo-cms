@@ -147,6 +147,26 @@ export class DirectoryStore implements PipelineStore {
 }
 
 /**
+ * Where a run's failed shards leave their messages, as the URL prefix a
+ * shard appends `<shard>.txt` to (`pipelineKeys.failureNotesPrefix`). A
+ * store hands out URLs for whole keys only, a cloud one only for a run's
+ * outputs, so the prefix is taken from the write URL of shard 0's note.
+ *
+ * @throws when the store names that note at a URL that does not end with
+ *   its key (a store that maps keys otherwise has no prefix to give).
+ */
+export async function failureNotesUrl(store: PipelineStore, runId: string): Promise<string> {
+  const key = pipelineKeys.failureNote(runId, 0);
+  const url = await store.writeUrl(key);
+  if (!url.endsWith(key)) {
+    throw new Error(
+      `pipeline store: it names ${key} at ${url}, which does not end with the key, so the run's failure notes have no prefix`,
+    );
+  }
+  return `${url.slice(0, url.length - key.length)}${pipelineKeys.failureNotesPrefix(runId)}`;
+}
+
+/**
  * The keys of the pipeline's objects. A key's first segments say who
  * writes it and how long it lives ({@link keyClass}); a shard does not
  * depend on the names, the manifest hands it URLs.

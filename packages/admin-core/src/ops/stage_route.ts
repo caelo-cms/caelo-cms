@@ -122,7 +122,9 @@ export const stageRouteOp = defineOperation({
   database: "cms_admin",
   input: z
     .object({
-      chatSessionIds: z.array(z.string().uuid()).min(1).max(50),
+      // As many as a Stage takes (stageOrderInputSchema has no upper bound:
+      // "Stage all" may select every open chat).
+      chatSessionIds: z.array(z.string().uuid()).min(1),
       rebuildAll: z.boolean(),
       onPipeline: z.boolean(),
     })

@@ -1106,6 +1106,27 @@ describe("epic #1872 — a Stage the admin's own child renders builds in its cal
     expect((await orderRow(id))?.state).toBe("done");
   });
 
+  it("keeps an operator's Stop graceful when the same signal also ends the caller's request (an agent's call)", async () => {
+    // Codex review of #2052: an agent's tool call has one signal for both.
+    setEnv({ CAELO_TEST_STUB_GENERATOR: "hang", CAELO_TEST_STUB_HANG_MS: "20000" });
+    const id = await ordered();
+    const call = new AbortController();
+    const pending = runOrderInRequest(deps(), id, {
+      request: call.signal,
+      stop: operatorStopOf(call.signal),
+    });
+    await until(async () => (await runRow(id))?.status === "running", "the build in the request");
+    call.abort(new OperatorStoppedError());
+    const outcome = await pending;
+    expect(outcome.ok).toBe(false);
+    // The Stop's own end (the chunk finished), not the request's kill.
+    const message = JSON.stringify(outcome);
+    expect(message).not.toContain("the request that asked for it ended");
+    expect((await runRow(id))?.error_message ?? "").not.toContain(
+      "the request that asked for it ended",
+    );
+  });
+
   it("decides where a Stage builds from the last Stage and the record, before anything is merged", async () => {
     const target = (
       (await withSql(
@@ -1135,6 +1156,14 @@ describe("epic #1872 — a Stage the admin's own child renders builds in its cal
       // A small site: whatever changed, its child renders it.
       await stagedRun(40);
       expect(await route(true)).toMatchObject({ inRequest: true });
+      // Codex review of #2052: "Stage all" may select more than 50 chats.
+      const many = await execute(registry, adapter, SYSTEM, "deploy.stage_route", {
+        chatSessionIds: Array.from({ length: 120 }, () => crypto.randomUUID()),
+        rebuildAll: false,
+        onPipeline: true,
+      });
+      if (!many.ok) throw new Error(describeError(many.error));
+      expect(many.value).toMatchObject({ inRequest: true });
       // A large one without a record to plan from builds every page: the carrier.
       await stagedRun(50_000);
       const large = await route(true);

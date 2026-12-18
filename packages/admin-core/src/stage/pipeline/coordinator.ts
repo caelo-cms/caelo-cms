@@ -135,7 +135,7 @@ import {
   withShardNote,
 } from "./shard-output.js";
 import { installStageConsumers } from "./stage-consumers.js";
-import { type PipelineStore, pipelineKeys, SEGMENTS, segmentOf } from "./store.js";
+import { failureNotesUrl, type PipelineStore, pipelineKeys, SEGMENTS, segmentOf } from "./store.js";
 
 /** A store with the launcher whose shards reach it. */
 export interface PipelineBackend {
@@ -1356,7 +1356,7 @@ export async function runPipelineBuild(
         runId,
         manifestUrl: await store.readUrl(pipelineKeys.manifest(runId)),
         shards,
-        failureNotesUrl: await store.readUrl(pipelineKeys.failureNotesPrefix(runId)),
+        failureNotesUrl: await failureNotesUrl(store, runId),
         signal: abort.signal,
       });
       let ended: readonly ShardEnd[] | null = null;
