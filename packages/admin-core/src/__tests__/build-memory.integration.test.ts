@@ -515,23 +515,31 @@ async function stage(): Promise<StageResult> {
       ...staged.phases.filter((p) => p.phase.startsWith(prefix)).map((p) => p.peakRssMb ?? 0),
     );
   // #2023 — in the measuring mode every lap of the generator reads its live
-  // heap, and the collection after each chunk its own (`gc`).
-  const live = staged.phases.filter(
-    (p) => p.phase.startsWith("generator.") && p.liveHeapMb !== undefined,
+  // heap, and the collection after each chunk its own (`gc`). A pipeline
+  // Stage has no generator process: its coordinator runs in the admin, whose
+  // live memory is `adminLive`, and its shards apart.
+  const singleBuild = process.env.CAELO_STAGE_PIPELINE !== "1";
+  const live = singleBuild
+    ? staged.phases.filter((p) => p.phase.startsWith("generator.") && p.liveHeapMb !== undefined)
+    : [];
+  if (singleBuild) {
+    expect(live.map((p) => p.phase)).toEqual(
+      expect.arrayContaining([
+        "generator.load-content",
+        "generator.gc",
+        "generator.batches",
+        "generator.manifests",
+      ]),
+    );
+  }
+  const livePeak = live.reduce<PhaseTiming | null>(
+    (a, b) => (a === null || (b.liveHeapMb ?? 0) > (a.liveHeapMb ?? 0) ? b : a),
+    null,
   );
-  expect(live.map((p) => p.phase)).toEqual(
-    expect.arrayContaining([
-      "generator.load-content",
-      "generator.gc",
-      "generator.batches",
-      "generator.manifests",
-    ]),
-  );
-  const livePeak = live.reduce((a, b) => ((b.liveHeapMb ?? 0) > (a.liveHeapMb ?? 0) ? b : a));
   return {
     generatorPeakMb: peak("generator."),
-    generatorLiveMb: livePeak.liveHeapMb ?? 0,
-    generatorLivePeakIn: livePeak.phase,
+    generatorLiveMb: livePeak?.liveHeapMb ?? 0,
+    generatorLivePeakIn: livePeak?.phase ?? "no generator process (a pipeline Stage)",
     generatorLiveByPhase: Object.fromEntries(
       live.map((p) => [p.phase.slice("generator.".length), p.liveHeapMb ?? 0]),
     ),
