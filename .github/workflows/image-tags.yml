@@ -70,7 +70,7 @@ jobs:
 
       - name: Install oras
         if: steps.decide.outputs.tags != ''
-        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
 
       - name: Authenticate to GCP via Workload Identity Federation
         if: steps.decide.outputs.tags != '' && startsWith(github.ref, 'refs/tags/v') && vars.GCP_PUBLIC_REGISTRY_WIF_PROVIDER != ''
