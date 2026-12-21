@@ -22,6 +22,13 @@
  *   - the CPU time the process spent in it (`cpuMs`, user + system, every
  *     thread of the process — zlib and the other runtime workers included).
  *     `cpuMs / ms` is the number of cores the step kept busy.
+ *
+ * #2023 — a step can also carry what the process kept alive (`liveHeapMb`):
+ * the engine's heap after a full collection, which garbage and the pages an
+ * allocator keeps do not inflate. A full collection stops the process for
+ * tens of milliseconds on a large heap, so it is read at every lap only by a
+ * timer given a `liveHeap` reading (a measuring mode), and after a collection
+ * the caller runs anyway ({@link PhaseTimer.collect}).
  */
 
 import { z } from "zod";
@@ -34,6 +41,12 @@ export const phaseTimingSchema = z.object({
   peakRssMb: z.number().int().nonnegative().optional(),
   /** #1271 — CPU time (user + system, all threads) the process spent in the step, in ms. */
   cpuMs: z.number().int().nonnegative().optional(),
+  /**
+   * #2023 — what the process kept alive at the step's end: the engine's heap
+   * after a full collection, in MiB to one decimal. For a step measured in
+   * parts, the most any of its collections left.
+   */
+  liveHeapMb: z.number().nonnegative().optional(),
 });
 export type PhaseTiming = z.infer<typeof phaseTimingSchema>;
 
@@ -75,7 +88,7 @@ function maxRssNow(): number {
     : 0;
 }
 
-/** Where a memory timer reads the process's memory; injectable for tests. */
+/** Where a memory timer reads the process's memory; injectable (tests, a spawned process). */
 export interface MemoryReadings {
   /** The resident set now, in bytes. */
   readonly rss: () => number;
@@ -83,7 +96,18 @@ export interface MemoryReadings {
   readonly maxRss: () => number;
 }
 
-const PROCESS_MEMORY: MemoryReadings = { rss: rssNow, maxRss: maxRssNow };
+/**
+ * This process's readings. `maxRss` is `getrusage`'s high-water mark, which
+ * Linux keeps across `exec`: a process another one spawned reads the larger
+ * of its parent's mark and its own, and passes readings of its own instead
+ * (the static generator, #2023).
+ */
+export const PROCESS_MEMORY: MemoryReadings = { rss: rssNow, maxRss: maxRssNow };
+
+/** Bytes as MiB to one decimal ({@link PhaseTiming.liveHeapMb}). */
+function liveMb(bytes: number): number {
+  return Math.round((bytes / MIB) * 10) / 10;
+}
 
 /**
  * The one sampler of this process: its timer runs while at least one memory
@@ -119,6 +143,8 @@ export interface PartTiming {
   ms: number;
   peakRssMb?: number;
   cpuMs?: number;
+  /** The most a {@link PhaseTimer.collect} of the step left alive, in MiB. */
+  liveHeapMb?: number;
 }
 
 export class PhaseTimer {
@@ -130,6 +156,8 @@ export class PhaseTimer {
   /** The sampler's listener of a sampled memory timer, else null. */
   readonly #listener: ((rss: number) => void) | null;
   readonly #memory: MemoryReadings;
+  /** #2023 — a full collection, then the live heap in bytes, run at every lap; else null. */
+  readonly #liveHeap: (() => number) | null;
   #last: number;
   #peak = 0;
   /** The process's high-water mark when the current step began. */
@@ -143,16 +171,24 @@ export class PhaseTimer {
    *   the timer must then be {@link close}d; `"boundaries"` reads it only
    *   at each lap (and the high-water mark), for a few short steps in a
    *   long-lived process, and needs no close.
-   * @param opts.readings where the memory is read (tests); the process by default.
+   * @param opts.readings where the memory is read; the process by default.
+   * @param opts.liveHeap #2023 — runs a full collection and returns the
+   *   engine's heap size in bytes: given, every lap records the step's
+   *   `liveHeapMb`. The collection's own time and CPU belong to no step.
    */
   constructor(
     now: () => number = () => performance.now(),
-    opts: { memory?: boolean | "boundaries"; readings?: MemoryReadings } = {},
+    opts: {
+      memory?: boolean | "boundaries";
+      readings?: MemoryReadings;
+      liveHeap?: () => number;
+    } = {},
   ) {
     this.#now = now;
     this.#start = now();
     this.#last = this.#start;
     this.#memory = opts.readings ?? PROCESS_MEMORY;
+    this.#liveHeap = opts.liveHeap ?? null;
     this.#measures = opts.memory !== undefined && opts.memory !== false;
     if (this.#measures) {
       this.#peak = this.#memory.rss();
@@ -169,9 +205,12 @@ export class PhaseTimer {
     }
   }
 
-  /** A timer that records peak RSS per step (`new PhaseTimer(undefined, { memory: true })`). */
-  static withMemory(): PhaseTimer {
-    return new PhaseTimer(undefined, { memory: true });
+  /**
+   * A timer that records peak RSS per step (`new PhaseTimer(undefined, {
+   * memory: true, ... })`), with the other options of the constructor.
+   */
+  static withMemory(opts: { readings?: MemoryReadings; liveHeap?: () => number } = {}): PhaseTimer {
+    return new PhaseTimer(undefined, { memory: true, ...opts });
   }
 
   /** Close the step that ran since the previous lap (or construction) as `phase`. */
@@ -182,8 +221,9 @@ export class PhaseTimer {
       ms: Math.round(t - this.#last),
       ...this.#takePeak(),
       ...this.#takeCpu(0),
+      ...this.#takeLive(),
     });
-    this.#last = t;
+    this.#last = this.#liveHeap === null ? t : this.#now();
   }
 
   /**
@@ -204,6 +244,7 @@ export class PhaseTimer {
         ms: Math.round(p.ms),
         ...(p.peakRssMb !== undefined ? { peakRssMb: p.peakRssMb } : {}),
         ...(p.cpuMs !== undefined ? { cpuMs: Math.round(p.cpuMs) } : {}),
+        ...(p.liveHeapMb !== undefined ? { liveHeapMb: p.liveHeapMb } : {}),
       });
     }
     this.#phases.push({
@@ -211,8 +252,9 @@ export class PhaseTimer {
       ms: Math.max(0, Math.round(elapsed - covered)),
       ...this.#takePeak(),
       ...this.#takeCpu(coveredCpu),
+      ...this.#takeLive(),
     });
-    this.#last = t;
+    this.#last = this.#liveHeap === null ? t : this.#now();
   }
 
   /**
@@ -238,15 +280,35 @@ export class PhaseTimer {
       if (this.#measures) {
         const peak = this.#peakSince(max0, this.#peak);
         into.set(phase, {
+          ...prev,
           ms,
           peakRssMb: Math.max(prev.peakRssMb ?? 0, Math.round(peak / MIB)),
           cpuMs: (prev.cpuMs ?? 0) + (cpuNow() - cpu0),
         });
         this.#peak = Math.max(peakBefore, peak);
       } else {
-        into.set(phase, { ms });
+        into.set(phase, { ...prev, ms });
       }
     }
+  }
+
+  /**
+   * #2023 — run a full collection as a measured step ({@link measure}) and
+   * keep the most the process held alive right after one in
+   * `into[phase].liveHeapMb`. Once the collection ran, the engine's heap
+   * size is what stays alive, so the reading costs nothing more.
+   *
+   * @param collect runs a full collection and returns the engine's heap
+   *   size, in bytes (`Bun.gc(true)`, then `heapSize()` of `bun:jsc`).
+   */
+  async collect(
+    into: Map<string, PartTiming>,
+    phase: string,
+    collect: () => number,
+  ): Promise<void> {
+    const live = await this.measure(into, phase, collect);
+    const part = into.get(phase) as PartTiming;
+    into.set(phase, { ...part, liveHeapMb: Math.max(part.liveHeapMb ?? 0, liveMb(live)) });
   }
 
   /**
@@ -290,6 +352,17 @@ export class PhaseTimer {
     const spent = now - this.#lastCpu - covered;
     this.#lastCpu = now;
     return { cpuMs: Math.max(0, Math.round(spent)) };
+  }
+
+  /**
+   * #2023 — what the step left alive, read after a full collection; its time
+   * and CPU are taken off the next step (the caller restarts the clock).
+   */
+  #takeLive(): { liveHeapMb?: number } {
+    if (this.#liveHeap === null) return {};
+    const live = liveMb(this.#liveHeap());
+    if (this.#measures) this.#lastCpu = cpuNow();
+    return { liveHeapMb: live };
   }
 
   /** The peak since the previous lap, then restart it from now. */
