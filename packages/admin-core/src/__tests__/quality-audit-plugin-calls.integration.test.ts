@@ -157,7 +157,11 @@ const ADMIN = () => ({ adapter, registry });
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** The admin's handles with some ops slowed and every op's start and end recorded. */
-function observed(slow: Readonly<Record<string, number>>) {
+/**
+ * The adapter, with each op's start and end recorded and some ops held
+ * first: for a fixed time, or until a condition of the test holds.
+ */
+function observed(slow: Readonly<Record<string, number | (() => Promise<void>)>>) {
   const ran: { name: string; start: number; end: number }[] = [];
   const proxied = new Proxy(adapter, {
     get(target, prop) {
@@ -165,7 +169,8 @@ function observed(slow: Readonly<Record<string, number>>) {
         return async (...a: Parameters<DatabaseAdapter["runOperation"]>) => {
           const entry = { name: a[0].name, start: Date.now(), end: 0 };
           ran.push(entry);
-          await sleep(slow[entry.name] ?? 0);
+          const hold = slow[entry.name];
+          await (typeof hold === "function" ? hold() : sleep(hold ?? 0));
           try {
             return await target.runOperation(...a);
           } finally {
@@ -629,10 +634,29 @@ describe("a running call's claim and the plugin's release (#1839)", () => {
   it("renews the claim until the answer is recorded, and skips a beat while a renewal runs (F1, F2)", async () => {
     const run = await startRunningAudit(ADMIN_URL as string, ADMIN(), `${PFX}renew`);
     try {
-      // Renewals take 60 ms, a beat comes every 10 ms; the record takes 150 ms.
+      // Renewals take 60 ms, a beat comes every 10 ms. The plugin answers
+      // once two renewals are done, and the record waits for a renewal that
+      // starts while it is written: what the test holds are those events,
+      // not how many fit into a fixed time on a busy runner (two runs of
+      // the program branch's CI saw one renewal in 400 ms).
+      const RENEW = "quality_audits.renew_plugin_call";
+      const until = async (holds: () => boolean, what: string) => {
+        const deadline = Date.now() + 10_000;
+        while (!holds()) {
+          if (Date.now() > deadline) throw new Error(`no ${what} within 10 s`);
+          await sleep(5);
+        }
+      };
+      let recordStarted = 0;
       const { deps, ran } = observed({
-        "quality_audits.renew_plugin_call": 60,
-        "quality_audits.finish_plugin_call": 150,
+        [RENEW]: 60,
+        "quality_audits.finish_plugin_call": async () => {
+          recordStarted = Date.now();
+          await until(
+            () => ran.some((r) => r.name === RENEW && r.start >= recordStarted),
+            "renewal while the answer was recorded",
+          );
+        },
       });
       let firstLease: Date | undefined;
       let answeredAt = 0;
@@ -647,14 +671,17 @@ describe("a running call's claim and the plugin's release (#1839)", () => {
         },
         async () => {
           firstLease = await leaseOf(run.auditRunId);
-          await sleep(250);
+          await until(
+            () => ran.filter((r) => r.name === RENEW && r.end > 0).length >= 2,
+            "two renewals while the plugin ran",
+          );
           answeredAt = Date.now();
           return { findings: [] };
         },
         { renewMs: 10 },
       );
       expect(answer).toEqual({ findings: [] });
-      const renewals = ran.filter((r) => r.name === "quality_audits.renew_plugin_call");
+      const renewals = ran.filter((r) => r.name === RENEW);
       const finish = ran.find((r) => r.name === "quality_audits.finish_plugin_call");
       expect(renewals.length).toBeGreaterThanOrEqual(2);
       // Never two renewals at once (F1).
