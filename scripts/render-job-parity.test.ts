@@ -71,6 +71,8 @@ const KEY_ARGUMENTS: readonly (readonly unknown[])[] = [
   ["3f"],
   ["site", "a".repeat(64)],
   [3, "core:references"],
+  // The coordinator's spill (line-spill.ts): its kind and part.
+  ["entries", 3],
 ];
 
 /** Every key the pipeline makes for one run, and the prefixes it deletes whole. */
@@ -78,8 +80,16 @@ function pipelineNames(): { keys: string[]; prefixes: string[] } {
   const keys: string[] = [];
   const prefixes: string[] = [];
   for (const [name, build] of Object.entries(pipelineKeys)) {
-    const candidates = KEY_ARGUMENTS.filter((args) => args.length === build.length - 1).map(
-      (args) => (build as (...a: unknown[]) => string)(RUN, ...args),
+    // A shape that does not fit may not even make a string (a number where
+    // a digest goes): it is no candidate.
+    const candidates = KEY_ARGUMENTS.filter((args) => args.length === build.length - 1).flatMap(
+      (args) => {
+        try {
+          return [(build as (...a: unknown[]) => string)(RUN, ...args)];
+        } catch {
+          return [];
+        }
+      },
     );
     if (name.endsWith("Prefix")) {
       prefixes.push(...candidates);
@@ -145,7 +155,20 @@ describe("the pipeline's keys and the bucket's grants", () => {
       `record/${RUN}`,
     ]);
     for (const key of keys) {
-      expect(["run-in", "run-out", "kept", "kept-in"]).toContain(keyClass(key));
+      expect(["run-in", "run-out", "run-own", "kept", "kept-in"]).toContain(keyClass(key));
+    }
+  });
+
+  // #2053 — what the coordinator spills of a run is its own: no shard
+  // may write it (the render job's grant does not reach it), and it ends
+  // with the run like the rest of `runs/<run>/`.
+  it("keeps the coordinator's spill out of every shard's reach", () => {
+    for (const kind of ["entries", "record"] as const) {
+      const key = pipelineKeys.spill(RUN, kind, 3);
+      expect(key).toBe(`runs/${RUN}/own/${kind}/3.jsonl`);
+      expect(keyClass(key)).toBe("run-own");
+      expect(jobMayCreate(key)).toBe(false);
+      expect(key.startsWith(`${pipelineKeys.runPrefix(RUN)}/`)).toBe(true);
     }
   });
 
@@ -155,11 +178,12 @@ describe("the pipeline's keys and the bucket's grants", () => {
     }
   });
 
-  it("deletes by age exactly what ends with a run: every run-in and run-out key, nothing that is kept", () => {
+  it("deletes by age exactly what ends with a run: every run-in, run-out and run-own key, nothing that is kept", () => {
     const aged = PIPELINE_BUCKET_LIFECYCLE.rule.flatMap((r) => r.condition.matchesPrefix);
     expect(aged).toEqual([PIPELINE_RUNS_PREFIX]);
     for (const key of keys) {
-      const endsWithItsRun = keyClass(key) === "run-in" || keyClass(key) === "run-out";
+      const endsWithItsRun =
+        keyClass(key) === "run-in" || keyClass(key) === "run-out" || keyClass(key) === "run-own";
       expect([key, aged.some((p) => key.startsWith(p))]).toEqual([key, endsWithItsRun]);
     }
     // And the admin's own delete of a run is inside that prefix too.

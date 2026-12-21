@@ -175,6 +175,9 @@ export async function failureNotesUrl(store: PipelineStore, runId: string): Prom
  *   needed until the run ends.
  * - `runs/<run>/out/…`: written by the shards, read by the coordinator,
  *   needed until the run ends. Untrusted.
+ * - `runs/<run>/own/…`: written and read by the coordinator alone, needed
+ *   until the run ends: the lines it writes by segment at the end, spilled
+ *   chunk by chunk (line-spill.ts).
  * - `entries/<run>/<segment>.jsonl`: the entries of the built pages of one
  *   segment for the site files and their files' paths, as the run's Stage
  *   had them (a Stage that folds the segment again reads them there), kept
@@ -214,6 +217,14 @@ export const pipelineKeys = {
   attachment: (runId: string, chunk: number, consumer: string): string =>
     `runs/${runId}/out/chunks/${chunk}.att.${consumer.replace(":", ".")}`,
   summary: (runId: string, shard: number): string => `runs/${runId}/out/shards/${shard}.json`,
+  /**
+   * Issue #2053 — part `part` of the lines of one kind the coordinator
+   * writes by segment at the run's end (line-spill.ts): `entries`, each
+   * built page's entries for the next Stage; `record`, the record's page
+   * rows. A part is a chunk, or a batch of rows written after the chunks.
+   */
+  spill: (runId: string, kind: "entries" | "record", part: number): string =>
+    `runs/${runId}/own/${kind}/${part}.jsonl`,
   /**
    * Where a render task that failed leaves its message for the admin
    * (`<prefix><task index>.txt`, render-task.ts): a task's log is out of
@@ -279,6 +290,7 @@ export const pipelineKeys = {
  * Who writes a key and how long it lives:
  * - `run-in`: the coordinator writes it, shards read it, it ends with its run;
  * - `run-out`: a shard writes it, it ends with its run;
+ * - `run-own`: the coordinator writes and reads it, it ends with its run;
  * - `kept`: the coordinator writes it, and it outlives its run;
  * - `kept-in`: the coordinator writes it, shards read it, and it outlives
  *   its run (a content object).
@@ -289,7 +301,7 @@ export const pipelineKeys = {
  *
  * @throws for a key no builder of {@link pipelineKeys} makes.
  */
-export function keyClass(key: string): "run-in" | "run-out" | "kept" | "kept-in" {
+export function keyClass(key: string): "run-in" | "run-out" | "run-own" | "kept" | "kept-in" {
   if (
     /^runs\/[0-9a-f-]{36}\/in\/(manifest\.json|bundle\/[a-z]+\.[0-9a-f]{16}|(chunks|content)\/\d+\.json)$/.test(
       key,
@@ -302,6 +314,7 @@ export function keyClass(key: string): "run-in" | "run-out" | "kept" | "kept-in"
     )
   )
     return "run-out";
+  if (/^runs\/[0-9a-f-]{36}\/own\/(entries|record)\/\d+\.jsonl$/.test(key)) return "run-own";
   if (/^packs\/[0-9a-f-]{36}\/\d+\.[a-z0-9-]+\.[a-z0-9-]+$/.test(key)) return "kept";
   if (/^entries\/[0-9a-f-]{36}\.jsonl$/.test(key)) return "kept";
   if (/^entries\/[0-9a-f-]{36}\/([0-9a-f]{2}\.jsonl|summary\.json)$/.test(key)) return "kept";

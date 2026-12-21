@@ -11,6 +11,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LineSpill } from "./line-spill.js";
 import {
   bySegment,
   NextRecord,
@@ -124,7 +125,7 @@ describe("the record's rows by segment", () => {
     expect([...pagesByGroup(rows)]).toEqual([["g1", [a, b]]]);
   });
 
-  it("writes a segment from the rows the run kept and the ones it wrote, and counts the groups", () => {
+  it("writes a segment from the rows the run kept and the ones it wrote (spilled), and counts the groups", async () => {
     const a = pageIn("a7", 1);
     const b = pageIn("a7", 2);
     const c = pageIn("c3", 1);
@@ -133,21 +134,32 @@ describe("the record's rows by segment", () => {
       [b, row({ keyGroup: "g1", runId: OTHER_RUN })],
       [c, row({ keyGroup: "g2", runId: OTHER_RUN })],
     ]);
-    const next = new NextRecord(before);
-    next.put(b, row({ keyGroup: "g2" }));
+    const dir = await mkdtemp(join(tmpdir(), "next-record-"));
+    dirs.push(dir);
+    const spill = new LineSpill(new DirectoryStore(dir), (part) =>
+      pipelineKeys.spill(RUN, "record", part),
+    );
+    const next = new NextRecord(before, spill);
+    await next.put([[b, row({ keyGroup: "g2" })]]);
     next.drop(c);
     expect([...next.segments()].sort()).toEqual(["a7", "c3"]);
+    const written = await next.read(["a7", "c3"]);
+    const of = (segment: string) => written.get(segment) ?? new Map<string, string>();
     // a7: a as it was (pointer cleared when asked), b as the run wrote it.
-    const kept = parseRecordSegment(next.segmentText("a7", [a, b], false), "a7", RUN);
+    const kept = parseRecordSegment(next.segmentText("a7", [a, b], false, of("a7")), "a7", RUN);
     expect(kept.get(a)).toEqual(before.get(a));
     expect(kept.get(b)?.keyGroup).toBe("g2");
-    const cleared = parseRecordSegment(next.segmentText("a7", [a, b], true), "a7", RUN);
+    const cleared = parseRecordSegment(next.segmentText("a7", [a, b], true, of("a7")), "a7", RUN);
     expect(cleared.get(a)?.contentRun).toBeNull();
     expect(cleared.get(b)?.contentRun).toBe(RUN);
     // c3 holds no page now.
-    expect(next.segmentText("c3", [c], false)).toBe("");
+    expect(next.segmentText("c3", [c], false, of("c3"))).toBe("");
+    // A row the spill does not hold is a bug, not a page that left.
+    expect(() => next.segmentText("a7", [a, b], false, new Map())).toThrow(
+      "no row in the run's spill",
+    );
     // g1: a; g2: b (c left); no group of zero.
     expect(next.groupPages()).toEqual({ g1: 1, g2: 1 });
-    expect(() => next.put(b, row())).toThrow("written twice");
+    await expect(next.put([[b, row()]])).rejects.toThrow("written twice");
   });
 });

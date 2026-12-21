@@ -47,10 +47,20 @@ export interface FaceDigests {
   readonly face: PageFace;
 }
 
-/** Every live main-line page's face (published or not): what other pages read of it. */
-export function facesOf(inputs: SiteInputs): Map<string, FaceDigests> {
+/**
+ * Every live main-line page's face (published or not): what other pages
+ * read of it.
+ *
+ * @param only the pages to take, by id (all when absent): a coordinator
+ *   keeps the digests and makes the faces again where it writes them.
+ */
+export function facesOf(
+  inputs: SiteInputs,
+  only?: (pageId: string) => boolean,
+): Map<string, FaceDigests> {
   const out = new Map<string, FaceDigests>();
   for (const p of inputs.pages) {
+    if (only !== undefined && !only(p.id)) continue;
     const listed = inputs.host.listData.pages.get(p.id);
     if (!listed) {
       throw new Error(`page ${p.id} is in the bundle's targets but not in its list data`);

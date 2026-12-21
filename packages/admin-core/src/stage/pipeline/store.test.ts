@@ -24,6 +24,7 @@ describe("the pipeline's keys", () => {
       result: pipelineKeys.result(RUN, 12),
       attachment: pipelineKeys.attachment(RUN, 12, "quality:facts"),
       summary: pipelineKeys.summary(RUN, 3),
+      spill: pipelineKeys.spill(RUN, "entries", 12),
       entries: pipelineKeys.entries(RUN),
       entriesSegment: pipelineKeys.entriesSegment(RUN, "a7"),
       entriesSummary: pipelineKeys.entriesSummary(RUN),
@@ -46,6 +47,8 @@ describe("the pipeline's keys", () => {
       result: "run-out",
       attachment: "run-out",
       summary: "run-out",
+      // The coordinator's own working objects of a run: no shard reads or writes them.
+      spill: "run-own",
       entries: "kept",
       entriesSegment: "kept",
       entriesSummary: "kept",
