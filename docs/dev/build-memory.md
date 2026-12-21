@@ -82,13 +82,20 @@ Only referenced files reach a provider. Staging and live therefore never serve a
 
 Every Stage phase in `deploy_runs.phase_timings` carries two measurements next to its wall time `ms`:
 
-- `peakRssMb`: the process's peak resident memory during the phase. When the phase raised the process's high-water mark (`resourceUsage().maxRSS`), that mark is the phase's peak, exactly; otherwise it is the highest of a reading at each phase boundary and a sample once a second (`memoryUsage.rss()`, which reads the resident set alone). Sampling `memoryUsage()` every 25 ms cost 5 % of a build (#1873).
+- `peakRssMb`: the process's peak resident memory during the phase. When the phase raised the process's high-water mark, that mark is the phase's peak, exactly; otherwise it is the highest of a reading at each phase boundary and a sample once a second (`memoryUsage.rss()`, which reads the resident set alone). Sampling `memoryUsage()` every 25 ms cost 5 % of a build (#1873).
 - `cpuMs`: the process's CPU time during the phase, user plus system, counting every thread (zlib and the other runtime workers). `cpuMs / ms` is how many cores the phase kept busy.
+
+`generator.gc`, the full collection after every chunk, also carries `liveHeapMb` (#2023): the most the build kept alive after one, the engine's heap size once the collection ran, so it costs nothing to read.
 
 The admin's phases are measured in the admin, and the generator's phases (`generator.*`) in the generator subprocess (`PhaseTimer.withMemory()`, `packages/shared/src/phase-timer.ts`). The generator also reports its whole-run peak (`peakRssMb` in its done event). Composition stays single-threaded: it measures about 0.075 ms per page.
 
+**The generator's peak is its own** (#2023, `apps/static-generator/src/process-memory.ts`). The high-water mark `getrusage` reports (`resourceUsage().maxRSS`) is kept across `exec` on Linux, and a spawned process starts as a copy of its parent, so the generator read the admin's peak as its own: 915 MB in CI's test shard, the test runner's, for builds that never passed 340 MB, and the admin's on Cloud Run. Its done event reported that number, and since no build raised the mark, every phase's peak was a sample. On Linux the generator reads the mark of its own process image from `/proc/self/status` (`VmHWM`), which starts again at `exec`; macOS keeps `ru_maxrss` per process.
+
+**The measuring mode** (`CAELO_GENERATOR_LIVE_HEAP=1`, the build-memory test). Every lap of the generator's timer also runs a full collection and records the phase's `liveHeapMb`: what stayed alive at its end. The collection's own time and CPU belong to no phase. A full collection stops the build for 20 to 80 ms at 10k pages, so an install never sets it.
+
 - `packages/admin-core/src/__tests__/build-memory.integration.test.ts` stages 1k and 10k pages with media through the real generator, which streams into the Firebase publisher. It asserts:
-  - both RSS peaks stay flat;
+  - the generator keeps less than 7 KB alive per added page (#2023), read in its measuring mode after every phase and every chunk. Measured: 6,082 to 6,128 B per page in 18 CI runs, 52.2 to 52.6 MB from 1k to 10k pages; a build that holds every page's HTML read 11,476 to 11,488 B. Its own peak resident set grows by less than 160 MB: 87 to 106 MB measured in that mode, and 141 to 156 MB for the build that holds every page's HTML, which only the live check fails. Until #2023 the test held the generator's peak to 128 MB of growth, and the growth read 110 to 130 MB on unchanged code: 52 MB of it is the live heap, the rest garbage awaiting a collection and the pages the allocators keep after one, which follow the collector's timing, and the peak was a sample a second (above). The test prints each generator phase's live heap at both sizes;
+  - the upload's peak in the admin stays flat against where its Stage started;
   - the admin keeps less than 4 KB alive per added page. The admin is the test runner, so its resident set carries the runner's own history and garbage (53–128 MB of growth on unchanged code, #1441). The test collects fully every 40 ms and reads the engine's heap size, which already counts the buffers and string contents outside the heap: adding `extraMemorySize` to it, as the test once did, counted every buffer and string twice. Two warm-up Stages put the media on Hosting and into both staging slots first, so the 1k and 10k Stages do the same work; before, only the 1k Stage uploaded the media, which read as up to 14 MB while it ran, and a sample that hit it took that much off the growth. Measured: 10–15 MB of growth from 1k to 10k pages, also with collections as slow as in CI's plan-log job (~280 ms), where an upload that keeps every page's bytes reads 70 MB. #1971: from #1882's chunked link check (2026-12-03) the reading swung between 15 and 45 MB in CI, and from #1942 (2026-12-09) between 24 and 37 MB on main, against the 35.2 MB the test allows; it failed on main once (45.5 MB, fb37557ff) and on a pull request once (35.2 MB, f854dba1b). Two causes, both fixed: the fixture's cloned pages held their images as `/_caelo/media/<slug>` paths where the write ops store `caelo:media/<id>`, so every page carried two literal-link findings, and the Stage's link check keeps the findings of the whole site while it sums them up (about 3.7 KB a page); and the staging slot's write window waited with `Promise.race` over its 200 writes in flight, which leaves a reaction on each write per race until it settles (379,306 reactions, 13 MB, sampled once in a 1k Stage). Now it reads 8–12 MB, the link check's chunk of 4,000 pages (`REFERENCE_CHUNK_PAGES`) at 10k, and the test prints the peak of each part of the Stage at both sizes. The test prints where in the Stage each peak was read (the checks before the build, the build streaming into the upload, or the publish);
   - neither measured Stage sends a media byte, to Hosting or into the staging slot;
   - the build writes no byte to disk (tmpfs on Cloud Run): not a page, not its description (#1877).
@@ -100,6 +107,18 @@ The admin's phases are measured in the admin, and the generator's phases (`gener
 
 ## What still grows with the site
 
-These are small records per page: the list render data (the page index that page queries read), the link index, SEO rows and public URLs, output paths and parity digests. At 10k pages they came to about 30 MB of live heap, the render deps that builds recorded until #1812 included. On disk, the parity digests take a few hundred bytes per page.
+These are small records per page: the page rows, the list render data (the page index that page queries read), the link index, SEO rows and public URLs, the build plan's faces, the content states, output paths, the site files' entries (each page's sitemap lines, routing entry and CSP facts) and the check verdicts' keys. At 10k pages the generator keeps 6.1 KB per page alive, 52 MB more than at 1k (#2023, measured in CI on the build-memory fixture): about 91 objects per page, 44 of them strings. By the phase that adds them, read as the live heap at each phase's end:
+
+| Phase | Live at 1k pages | Live at 10k pages | Added per page |
+|---|---|---|---|
+| `load-pages`: page rows and paths, the list render data | 27.8 MB | 36.2 MB | 980 B |
+| `load-content`: link index, content states, build plan, SEO rows and URLs | 31.6 MB | 62.1 MB | 2,570 B |
+| `batches`: site files' entries, output and served paths, the check verdicts' keys | 42.6 MB | 89.7 MB | 1,930 B |
+| `kept-pages`: the verdict keys sorted for storing, next to the ones collected | 44.9 MB | 96.7 MB | 550 B |
+| `manifests`: the end of the build | 43.9 MB | 97.3 MB | 190 B |
+
+During the batches, the most a chunk's collection leaves (`generator.gc`) is 44.1 MB at 1k pages and 93.4 MB at 10k: the records so far plus the batch read ahead and the files in flight.
+
+On disk, the parity digests take a few hundred bytes per page.
 
 When a consent plugin withholds modules, the deferral check loads the content values of one module at a time, so the largest module's content is in memory at once. Without such a plugin, nothing is loaded for the check.

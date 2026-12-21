@@ -110,12 +110,12 @@ const WARM_UP_PAGES = 100;
  * grows with the site"): the page rows, list and link data, SEO rows and
  * URLs, the build plan's faces, the site files' entries (sitemap lines,
  * routing, CSP facts) and the check verdicts' keys. Measured from 1k to 10k
- * pages: 6,093–6,117 B per page in six CI runs (52.3–52.5 MB), read in the
+ * pages: 6,082–6,128 B per page in 18 CI runs (52.2–52.6 MB), read in the
  * generator's measuring mode, after a full collection at the end of every
  * phase and after every chunk. The bar leaves about 1 KB a page (9 MB at
  * 10k) for a record a change adds; more is a decision to take with the
- * numbers. A build that holds every page's HTML read 11,488 B per page when
- * tried on purpose.
+ * numbers. A build that holds every page's HTML read 11,476–11,488 B per
+ * page when tried on purpose.
  */
 const MAX_GENERATOR_LIVE_BYTES_PER_PAGE = 7 * 1024;
 /**
@@ -124,10 +124,11 @@ const MAX_GENERATOR_LIVE_BYTES_PER_PAGE = 7 * 1024;
  * outside the engine's accounting). Of the growth, the live heap is 52 MB;
  * the rest is garbage awaiting a collection and the pages the allocators
  * keep after one. With the measuring mode's collections at the phase ends
- * the growth read 91–103 MB in six CI runs, the generator's own peak
+ * the growth read 87–106 MB in 18 CI runs, the generator's own peak
  * (process-memory.ts); without them, and with the peak a sample a second,
- * it read 110–130 MB. The bar leaves 57 MB above the highest reading, 30
- * above the highest without the collections.
+ * it read 110–130 MB. The bar leaves 54 MB above the highest reading, 30
+ * above the highest without the collections. It is not what catches a
+ * record per page: the build that holds every page's HTML grew 141–156 MB.
  */
 const MAX_GENERATOR_RSS_GROWTH_MB = 160;
 /**
