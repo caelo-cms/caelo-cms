@@ -508,8 +508,14 @@ export class DiskOutput implements BuildOutput {
       ? { v: 1, base: this.#base, changed: [...this.#changed].sort() }
       : { v: 1, base: null, changed: null };
     const path = `${this.buildDir}.base.json`;
-    await writeFile(`${path}.tmp`, JSON.stringify(record), "utf8");
-    await rename(`${path}.tmp`, path);
+    const pending = `${path}.tmp`;
+    // The name is predictable and, on Cloud Run, lies under /tmp: a file or
+    // link left there by a build that was cut off (or planted) is removed
+    // first, and the record is created exclusively, readable by this user
+    // only, so the write never follows a link to another file.
+    await rm(pending, { force: true });
+    await writeFile(pending, JSON.stringify(record), { encoding: "utf8", mode: 0o600, flag: "wx" });
+    await rename(pending, path);
     // The chain behind this build, as far as a later build would follow it.
     const needed = new Set<string>();
     let at: string | null = this.buildDir.slice(this.buildDir.lastIndexOf("/") + 1);

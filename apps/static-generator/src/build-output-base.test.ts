@@ -8,7 +8,7 @@
  */
 
 import { afterAll, describe, expect, it } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { DiskOutput } from "./build-output.js";
@@ -305,5 +305,26 @@ describe("a disk build that takes an older build's directory over", () => {
     expect(fifth.startedBy).toBe("repair");
     expect(await tree(join(root, "run-5"))).toEqual(back);
     expect(await tree(join(root, "run-4"))).toEqual(back);
+  });
+});
+
+describe("the record a disk build leaves beside its directory", () => {
+  it("never writes through a link left at its pending name, and keeps it to its own user", async () => {
+    const root = await mkdtemp(join(tmpdir(), "caelo-record-"));
+    dirs.push(root);
+    const victim = join(root, "victim.txt");
+    await writeFile(victim, "not the build's");
+    await symlink(victim, join(root, "run-linked.base.json.tmp"));
+
+    const output = new DiskOutput(join(root, "run-linked"));
+    await output.write({ relPath: "index.html", content: "home" });
+    await output.flush();
+    await output.complete();
+
+    expect(await readFile(victim, "utf8")).toBe("not the build's");
+    const record = join(root, "run-linked.base.json");
+    expect(JSON.parse(await readFile(record, "utf8"))).toEqual({ v: 1, base: null, changed: null });
+    expect((await stat(record)).mode & 0o077).toBe(0);
+    expect(await stat(join(root, "run-linked.base.json.tmp")).catch(() => null)).toBeNull();
   });
 });
