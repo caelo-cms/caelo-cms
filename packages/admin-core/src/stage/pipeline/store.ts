@@ -12,7 +12,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, rm, stat as statFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat as statFile, writeFile } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -88,8 +88,11 @@ export class DirectoryStore implements PipelineStore {
     const path = this.#path(key);
     await mkdir(dirname(path), { recursive: true });
     // A reader (a shard polling for a chunk input) never sees a part of it.
+    // The store may lie under /tmp (a cloud target's out dir): the part is
+    // created exclusively and readable by this user only, so no file or
+    // link left at its name is written through.
     const tmp = `${path}.tmp-${randomUUID()}`;
-    await writeFile(tmp, body);
+    await writeFile(tmp, body, { mode: 0o600, flag: "wx" });
     await rename(tmp, path);
   }
 
@@ -114,19 +117,15 @@ export class DirectoryStore implements PipelineStore {
   }
 
   async getRange(key: string, start: number, length: number): Promise<Uint8Array> {
-    const file = await open(this.#path(key), "r");
-    try {
-      const out = Buffer.alloc(length);
-      const { bytesRead } = await file.read(out, 0, length, start);
-      if (bytesRead !== length) {
-        throw new Error(
-          `pipeline store: "${key}" holds ${bytesRead} of the ${length} bytes asked from ${start}`,
-        );
-      }
-      return out;
-    } finally {
-      await file.close();
+    const out = await Bun.file(this.#path(key))
+      .slice(start, start + length)
+      .bytes();
+    if (out.byteLength !== length) {
+      throw new Error(
+        `pipeline store: "${key}" holds ${out.byteLength} of the ${length} bytes asked from ${start}`,
+      );
     }
+    return out;
   }
 
   async delete(keys: readonly string[]): Promise<void> {
