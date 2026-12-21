@@ -16,6 +16,7 @@
 import { useVerdictStore } from "@caelo-cms/shared";
 import { BuildRefusal } from "../build-refusal.js";
 import { BuildVerdicts } from "../check-verdicts.js";
+import { peakRssBytes } from "../process-memory.js";
 import { decodeBundle, sha256Hex } from "./bundle.js";
 import { consumerVersions, renderedPageOf, runConsumers, stageConsumers } from "./consumers.js";
 import { chunkInputOf, heldInstancesOf, type PageTypeSeo } from "./content.js";
@@ -273,7 +274,7 @@ export async function runShard(args: {
         runId: manifest.runId,
         shard: args.shard,
         chunks: done,
-        peakRssMb: Math.round(process.resourceUsage().maxRSS / 1024),
+        peakRssMb: Math.round(peakRssBytes() / (1024 * 1024)),
         cpuMs: Math.round((cpu.user + cpu.system) / 1000),
         // What a shard does before its first chunk: each part is paid by
         // every shard of every run, and the last two grow with the site.

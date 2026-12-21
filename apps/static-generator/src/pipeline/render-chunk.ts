@@ -85,6 +85,7 @@ import {
   type TruncatedListReport,
 } from "../pagination-pass.js";
 import { rewritePreviewFontUrls } from "../preview-font-urls.js";
+import { GENERATOR_MEMORY } from "../process-memory.js";
 import { prepareSeoPass, type SeoBundleRow } from "../seo-pass.js";
 import type { ChunkInput, ChunkPage } from "./formats.js";
 import { instancesOf, NO_DATABASE, type SiteContext } from "./site-context.js";
@@ -271,7 +272,7 @@ export class ChunkRenderer {
   async render(input: ChunkInput): Promise<RenderedChunk> {
     const ctx = this.#ctx;
     const { site } = ctx;
-    const timer = PhaseTimer.withMemory();
+    const timer = PhaseTimer.withMemory({ readings: GENERATOR_MEMORY });
     const parts = new Map<string, PartTiming>();
     try {
       const rendered: RenderedChunkPage[] = [];
