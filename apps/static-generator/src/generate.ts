@@ -221,6 +221,12 @@ import {
   type TruncatedListReport,
 } from "./pagination-pass.js";
 import { rewritePreviewFontUrls } from "./preview-font-urls.js";
+import {
+  GENERATOR_MEMORY,
+  liveHeapBytes,
+  measuresLiveHeap,
+  peakRssBytes,
+} from "./process-memory.js";
 import { ReadAhead } from "./read-ahead.js";
 import { redirectFiles } from "./redirects-pass.js";
 import { CspScanner } from "./security-headers-pass.js";
@@ -820,7 +826,12 @@ export async function generateSite(args: {
   };
 }): Promise<GenerateResult> {
   const start = Date.now();
-  const timer = PhaseTimer.withMemory();
+  // #2023 — the generator's own peak (not the admin's it was spawned from),
+  // and, in the build-memory test's measuring mode, the live heap at every lap.
+  const timer = PhaseTimer.withMemory({
+    readings: GENERATOR_MEMORY,
+    ...(measuresLiveHeap(process.env) ? { liveHeap: liveHeapBytes } : {}),
+  });
   try {
     return await buildSite(args, start, timer);
   } finally {
@@ -2217,8 +2228,10 @@ async function buildSite(
     // garbage now, but the engine grows its heap with the allocation rate,
     // so without this the resident peak grew with the site although the
     // live heap did not (1k → 10k pages: 189 → 381 MB; with it 129 → 170 MB).
-    // It costs ~10 ms a chunk, run on every core by the collector.
-    await timer.measure(parts, "gc", () => Bun.gc(true));
+    // It costs ~10 ms a chunk, run on every core by the collector. #2023 —
+    // what it leaves is what the build keeps alive, recorded as the part's
+    // `liveHeapMb` (the most after any chunk).
+    await timer.collect(parts, "gc", liveHeapBytes);
   };
 
   /**
@@ -2806,8 +2819,8 @@ async function buildSite(
     durationMs: Date.now() - start,
     phases: timer.phases(),
     buildDir,
-    // maxRSS is in KiB on Linux and macOS alike under Bun.
-    peakRssMb: Math.round(process.resourceUsage().maxRSS / 1024),
+    // #2023 — the generator's own peak (process-memory.ts).
+    peakRssMb: Math.round(peakRssBytes() / 1048576),
     unpublishedLinkTargets: reports.unpublishedLinkTargets,
     crossVariantLinks: reports.crossVariantLinks,
     truncatedLists: reports.truncatedLists,
