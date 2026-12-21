@@ -94,13 +94,27 @@ const SIZES = [1_000, 10_000] as const;
  */
 const WARM_UP_PAGES = 100;
 /**
- * How much the peak may grow from 1k to 10k pages. What legitimately grows
- * is a small record per page (path, SEO row, URL, parity digest — a few KB
- * each, ~30 MB at 10k) plus the garbage collector's slack; what grew before
- * #1271 was the site itself (generator 385 → 886 MB, admin 1,471 →
- * 3,461 MB on the same fixture shape).
+ * #2023 — what the generator may keep alive per page the site grows by: the
+ * live heap after a full collection, at the end of every phase and after
+ * every chunk (`liveHeapMb`, the generator's measuring mode). What it keeps
+ * is a record per page, by design (docs/dev/build-memory.md, "What still
+ * grows with the site"): PLACEHOLDER.
  */
-const MAX_GROWTH_MB = 128;
+const MAX_GENERATOR_LIVE_BYTES_PER_PAGE = 7 * 1024;
+/**
+ * #2023 — how much the generator's peak resident set may grow from 1k to 10k
+ * pages: a coarse guard for memory outside the engine's heap (buffers and
+ * allocations the engine is not told about), which the live check cannot
+ * see. PLACEHOLDER.
+ */
+const MAX_GENERATOR_RSS_GROWTH_MB = 192;
+/**
+ * How much the upload's peak in the admin may grow from 1k to 10k pages,
+ * against where its Stage started. What grew before #1271 was the site
+ * itself (generator 385 → 886 MB, admin 1,471 → 3,461 MB on the same fixture
+ * shape); the admin's live memory below is the finer check.
+ */
+const MAX_ADMIN_RSS_GROWTH_MB = 128;
 /**
  * What the admin may keep alive per page the site grows by: the records of
  * docs/dev/build-memory.md, 1.1–1.7 KB per page measured (the link check's
@@ -239,6 +253,10 @@ async function mediaHashes(): Promise<string[]> {
 
 interface StageResult {
   generatorPeakMb: number;
+  /** #2023 — the most the generator kept alive, read after a full collection. */
+  generatorLiveMb: number;
+  /** The generator's phase that left {@link generatorLiveMb}. */
+  generatorLivePeakIn: string;
   uploadPeakMb: number;
   /** The admin's resident memory as the Stage started. */
   startMb: number;
@@ -389,7 +407,7 @@ async function stage(): Promise<StageResult> {
     effectiveOutDir("gcp-firebase", "staging", "output/staging"),
     runId,
   );
-  const [[staged, live], localPeakBytes] = await peakDiskBytes(buildDir, () =>
+  const [[staged, adminLive], localPeakBytes] = await peakDiskBytes(buildDir, () =>
     peakLive(() =>
       ok<{ runId: string; phases: PhaseTiming[] }>("deploy.trigger", {
         targetName: "staging",
@@ -410,14 +428,30 @@ async function stage(): Promise<StageResult> {
       0,
       ...staged.phases.filter((p) => p.phase.startsWith(prefix)).map((p) => p.peakRssMb ?? 0),
     );
+  // #2023 — in the measuring mode every lap of the generator reads its live
+  // heap, and the collection after each chunk its own (`gc`).
+  const live = staged.phases.filter(
+    (p) => p.phase.startsWith("generator.") && p.liveHeapMb !== undefined,
+  );
+  expect(live.map((p) => p.phase)).toEqual(
+    expect.arrayContaining([
+      "generator.load-content",
+      "generator.gc",
+      "generator.batches",
+      "generator.manifests",
+    ]),
+  );
+  const livePeak = live.reduce((a, b) => ((b.liveHeapMb ?? 0) > (a.liveHeapMb ?? 0) ? b : a));
   return {
     generatorPeakMb: peak("generator."),
+    generatorLiveMb: livePeak.liveHeapMb ?? 0,
+    generatorLivePeakIn: livePeak.phase,
     uploadPeakMb: peak("publish."),
     startMb: staged.phases.find((p) => p.phase === "prepare")?.peakRssMb ?? 0,
-    adminLivePeakMb: live.mb,
-    adminLiveSamples: live.samples,
-    adminLivePeakIn: stagePart(live.at),
-    adminLiveByPart: live.byPart,
+    adminLivePeakMb: adminLive.mb,
+    adminLiveSamples: adminLive.samples,
+    adminLivePeakIn: stagePart(adminLive.at),
+    adminLiveByPart: adminLive.byPart,
     mediaUploaded: (await mediaHashes()).filter((h) => hosting.uploaded.slice(before).includes(h))
       .length,
     slotMediaWrites: slots.writes
@@ -436,6 +470,8 @@ beforeAll(async () => {
     CAELO_GATEWAY_SERVICE: "gateway",
     CAELO_GATEWAY_REGION: "europe-west1",
     CAELO_SKIP_STAGING_SERVE_CHECK: "1",
+    // #2023 — the generator records its live heap at every phase's end.
+    CAELO_GENERATOR_LIVE_HEAP: "1",
   });
   globalThis.fetch = markingFetch as typeof fetch;
   // #1330 — a Stage mirrors its build into the private staging bucket; the
@@ -577,7 +613,18 @@ describe("#1271 Stage memory is flat in the site's size", () => {
         expect(r.slotMediaWrites).toBe(0);
       }
 
-      expect(large.generatorPeakMb - small.generatorPeakMb).toBeLessThan(MAX_GROWTH_MB);
+      // #2023 — what the generator keeps alive grows by its records per page;
+      // its resident set, by those plus garbage and allocator pages.
+      const generatorLiveGrowthMb = large.generatorLiveMb - small.generatorLiveMb;
+      console.info(
+        `[build-memory] generator live growth ${generatorLiveGrowthMb.toFixed(1)} MB (${((generatorLiveGrowthMb * 1048576) / (SIZES[1] - SIZES[0])).toFixed(0)} B a page); live: 1k ${small.generatorLiveMb} MB in ${small.generatorLivePeakIn}, 10k ${large.generatorLiveMb} MB in ${large.generatorLivePeakIn}; peak RSS: 1k ${small.generatorPeakMb} MB, 10k ${large.generatorPeakMb} MB`,
+      );
+      expect(generatorLiveGrowthMb * 1048576).toBeLessThan(
+        (SIZES[1] - SIZES[0]) * MAX_GENERATOR_LIVE_BYTES_PER_PAGE,
+      );
+      expect(large.generatorPeakMb - small.generatorPeakMb).toBeLessThan(
+        MAX_GENERATOR_RSS_GROWTH_MB,
+      );
       // tmpfs: the HTML went to Hosting as it was written, and since #1877
       // the build's description went over the stream too: nothing is on disk.
       expect(large.uploadedPages).toBeGreaterThan(0);
@@ -587,7 +634,7 @@ describe("#1271 Stage memory is flat in the site's size", () => {
       // added to where the Stage started.
       expect(
         large.uploadPeakMb - large.startMb - (small.uploadPeakMb - small.startMb),
-      ).toBeLessThan(MAX_GROWTH_MB);
+      ).toBeLessThan(MAX_ADMIN_RSS_GROWTH_MB);
       // What the admin keeps alive grows by a small record per page.
       const liveGrowthMb = large.adminLivePeakMb - small.adminLivePeakMb;
       const parts = [

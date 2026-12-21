@@ -138,6 +138,42 @@ describe("PhaseTimer", () => {
     expect(full).toBe(0);
   });
 
+  it("a timer given a live heap reading records what each step left alive; the collection's time is no step's (#2023)", async () => {
+    const MiB = 1024 * 1024;
+    let live = 40 * MiB;
+    let collections = 0;
+    // The clock: start 0, lap "load" at 10, after its collection 30, lap "render" at 35, after 60.
+    const t = new PhaseTimer(clock(0, 10, 30, 35, 60), {
+      liveHeap: () => {
+        collections += 1;
+        return live;
+      },
+    });
+    live = 52.34 * MiB;
+    t.lap("load");
+    live = 61 * MiB;
+    t.lap("render");
+    expect(collections).toBe(2);
+    expect(t.phases()).toEqual([
+      { phase: "load", ms: 10, liveHeapMb: 52.3 },
+      { phase: "render", ms: 5, liveHeapMb: 61 },
+    ]);
+    for (const p of t.phases()) expect(phaseTimingSchema.parse(p)).toEqual(p);
+  });
+
+  it("collect keeps the most a repeated collection left alive, in a timer without the live mode too (#2023)", async () => {
+    const MiB = 1024 * 1024;
+    const t = new PhaseTimer(clock(0, 1, 2, 3, 4, 5, 6, 10));
+    const parts = new Map<string, { ms: number; liveHeapMb?: number }>();
+    for (const mb of [30, 45.06, 41]) await t.collect(parts, "gc", () => mb * MiB);
+    expect(parts.get("gc")).toEqual({ ms: 3, liveHeapMb: 45.1 });
+    t.lapParts(parts, "batches");
+    expect(t.phases()).toEqual([
+      { phase: "gc", ms: 3, liveHeapMb: 45.1 },
+      { phase: "batches", ms: 7 },
+    ]);
+  });
+
   it("a boundaries timer records CPU and peaks without the sampler, and record() keeps earlier steps as they are (#1873)", () => {
     const MiB = 1024 * 1024;
     const readings: MemoryReadings = { rss: () => 50 * MiB, maxRss: () => 80 * MiB };
