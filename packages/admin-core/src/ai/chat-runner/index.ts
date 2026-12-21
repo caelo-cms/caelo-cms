@@ -60,6 +60,7 @@ import {
 } from "./persistence.js";
 import type { UsageAccumulator } from "./streaming.js";
 import { buildToolCatalogue, resolveExcludedToolNames } from "./tool-catalogue.js";
+import { TurnHeldWork } from "./turn-held-work.js";
 import { defaultChatTurnSerializer, queryApiChatTurnLeaseStore } from "./turn-serializer.js";
 import { chatTurnSpender, TurnSpend } from "./turn-spend.js";
 import type { ChatRunnerOptions, ClientEvent } from "./types.js";
@@ -123,6 +124,9 @@ export async function* runChatTurn(
     }
     run = started.handle;
   }
+  // Epic #1872 — work the turn's tools hand on (a Stage's levelling) runs
+  // beside the rest of the turn; the turn waits for it before its `done`.
+  const held = new TurnHeldWork();
   try {
     const stopSignals = [options.abortSignal, run?.signal].filter(
       (s): s is AbortSignal => s !== undefined,
@@ -184,15 +188,24 @@ export async function* runChatTurn(
       const abortSignal = outerSignal ? AbortSignal.any([outerSignal, hold.lost]) : hold.lost;
       // The stop persists the usual interrupted marker, so the operator sees
       // where the answer ended; turn-serializer.ts logs the lease loss.
-      yield* runSerializedChatTurn(
-        { ...options, abortSignal, ...(run ? { agentRunId: run.runId } : {}) },
-        input,
+      yield* held.beforeDone(
+        runSerializedChatTurn(
+          {
+            ...options,
+            abortSignal,
+            holdUntilTurnEnds: held.hold,
+            ...(run ? { agentRunId: run.runId } : {}),
+          },
+          input,
+        ),
       );
     } finally {
       await hold.release();
     }
   } finally {
     await run?.finish();
+    // A turn that ended without its `done` (aborted, failed) still waits.
+    await held.settled();
   }
 }
 

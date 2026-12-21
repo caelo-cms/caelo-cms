@@ -18,6 +18,8 @@
  *                    of the file each was taken from
  *   facts-parts-read the parts those facts name (each once per site)
  *   facts-write      facts the job took of pages it read, to keep
+ *   stored-facts     the facts a pipeline Stage took while it rendered
+ *                    (epic #1872): one kept object per chunk, as kept
  *   result           the audit's outcome, recorded by
  *                    `quality_audits.record_result`
  */
@@ -235,3 +237,34 @@ export const auditFactsWriteSchema = z
     parts: z.array(wireFactsPartSchema).max(FACTS_WRITE_MAX_PARTS),
   })
   .strict();
+
+/** Epic #1872 — the most kept facts objects one `stored-facts` report asks for. */
+export const STORED_FACTS_MAX_PACKS = 64;
+
+/**
+ * Epic #1872 — the most characters (base64) one `stored-facts` answer
+ * carries: the admin answers the first of the objects asked for up to
+ * this, at least one, and the job asks for the rest again.
+ */
+export const STORED_FACTS_ANSWER_CHARS = 8 * 1024 * 1024;
+
+/** Epic #1872 — what `stored-facts` carries: the chunks whose kept facts the job asks for. */
+export const auditStoredFactsSchema = z
+  .object({
+    packs: z
+      .array(
+        z
+          .object({ runId: z.string().uuid(), chunk: z.number().int().min(0).max(1_000_000) })
+          .strict(),
+      )
+      .min(1)
+      .max(STORED_FACTS_MAX_PACKS),
+  })
+  .strict();
+
+/** One kept facts object on the wire: its bytes as base64, null when the store holds none. */
+export interface WireStoredFacts {
+  readonly runId: string;
+  readonly chunk: number;
+  readonly facts: string | null;
+}

@@ -283,11 +283,19 @@ import {
   acquireStagingPublicationOp,
   acquireStagingSlotOp,
   failDeployRunOp,
+  noteStageWaitOp,
+  releaseStagingSlotOp,
   renewDeployRunLeaseOp,
+  renewStagingSlotOp,
 } from "./ops/deploy-run-lifecycle.js";
 import { getDeployRunOriginOp } from "./ops/deploy-run-origin.js";
 import { stageStatusOp } from "./ops/deploy-stage-status.js";
-import { finishTriggerOp, startTriggerOp, triggerDeployOp } from "./ops/deploy-trigger.js";
+import {
+  finishTriggerOp,
+  startTriggerOp,
+  supersededStagedLocationsOp,
+  triggerDeployOp,
+} from "./ops/deploy-trigger.js";
 import { databaseActivityOp } from "./ops/diagnostics.js";
 import { hostingStatusOp, reconnectHostingDomainOp } from "./ops/domain_hosting.js";
 import {
@@ -390,11 +398,13 @@ import {
 import {
   admitJobCapacityOp,
   bookJobCapacityOp,
+  bookRenderOp,
   cancelJobCapacityOp,
   leaveJobCapacityOp,
   listJobCapacityOp,
   recordJobCapacityExecutionOp,
   releaseJobCapacityOp,
+  renewJobCapacityOp,
   reserveLighthouseOp,
   setJobCapacityBudgetOp,
   sweepJobCapacityOp,
@@ -592,6 +602,7 @@ import {
 import { getAuditOp, listAcceptancesOp, listAuditsOp } from "./ops/quality/read.js";
 import { recordAuditResultOp } from "./ops/quality/record-result.js";
 import { auditReferenceCheckOp } from "./ops/quality/reference-check.js";
+import { storedFactsTargetOp } from "./ops/quality/stored-facts.js";
 import { redirectSyncStatusOp, syncRedirectsProviderOp } from "./ops/redirect_sync.js";
 import {
   createRedirectOp,
@@ -768,6 +779,7 @@ import { revertPageOp } from "./ops/snapshots/revert_page.js";
 import { revertSiteOp } from "./ops/snapshots/revert_site.js";
 import { revertTemplateOp } from "./ops/snapshots/revert_template.js";
 import { stageReadinessOp } from "./ops/stage_readiness.js";
+import { stageRouteOp } from "./ops/stage_route.js";
 import {
   getStagingAccessOp,
   issueStagingOpenLinkOp,
@@ -880,6 +892,7 @@ import {
   rebuildReadKeyRowsOp,
 } from "./stage/build-record.js";
 import { laterChangesReachOp } from "./stage/later-changes.js";
+import { rebuildPipelineRecordOp } from "./stage/pipeline/record-commit.js";
 
 export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(importFontOp);
@@ -1071,6 +1084,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(readPageFactsOp);
   registry.register(writePageFactsOp);
   registry.register(rebuildPageFactsOp);
+  registry.register(storedFactsTargetOp);
   registry.register(readFactPartsOp);
   registry.register(findUnusedFactPartsOp);
   registry.register(deleteUnusedFactPartsOp);
@@ -1291,6 +1305,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // #1211 — deploy.trigger's steps: it holds no transaction while it builds.
   registry.register(startTriggerOp);
   registry.register(finishTriggerOp);
+  registry.register(supersededStagedLocationsOp);
   registry.register(renewDeployRunLeaseOp);
   registry.register(acquireStagingPublicationOp);
   registry.register(failDeployRunOp);
@@ -1310,6 +1325,10 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // #1877 — the lease of one staging slot (a Stage fills it, a gcp Publish
   // live copies it).
   registry.register(acquireStagingSlotOp);
+  // Epic #1872 — a Stage levels the other staging slot after it is recorded.
+  registry.register(releaseStagingSlotOp);
+  registry.register(renewStagingSlotOp);
+  registry.register(noteStageWaitOp);
   registry.register(rollbackDeployOp);
   registry.register(startRollbackOp);
   registry.register(finishRollbackOp);
@@ -1667,6 +1686,8 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(bookJobCapacityOp);
   registry.register(admitJobCapacityOp);
   registry.register(reserveLighthouseOp);
+  registry.register(bookRenderOp);
+  registry.register(renewJobCapacityOp);
   registry.register(recordJobCapacityExecutionOp);
   registry.register(releaseJobCapacityOp);
   registry.register(leaveJobCapacityOp);
@@ -1686,6 +1707,8 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(giveUpBuildOrderOp);
   registry.register(listUnstartedBuildOrdersOp);
   registry.register(sweepBuildOrdersOp);
+  // Epic #1872 — whether a Stage runs in its caller's request or a carrier.
+  registry.register(stageRouteOp);
   // #1337 — the Owner's caps on the mails the admin sends.
   registry.register(getMailCapsOp);
   registry.register(setMailCapsOp);
@@ -1716,6 +1739,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(drainAllStageChangesOp);
   registry.register(discardStageRunRecordOp);
   registry.register(rebuildReadKeyRowsOp);
+  registry.register(rebuildPipelineRecordOp);
   registry.register(noteRunPluginReadsOp);
   registry.register(listBranchEditedModulesOp);
   registry.register(countBranchChangesOp);

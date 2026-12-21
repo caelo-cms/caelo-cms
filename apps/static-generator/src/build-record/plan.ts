@@ -223,6 +223,7 @@ const SITE_KEY_PART_NAMES: Readonly<Record<string, string>> = {
   plugins:
     "a plugin was activated, updated or newly approved, or its files, data lists or build data changed",
   media: "the media settings changed",
+  pipeline: "the checks a Stage runs behind every page, or the form of its record, changed",
 };
 
 /**

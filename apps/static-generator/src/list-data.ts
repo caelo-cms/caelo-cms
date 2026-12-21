@@ -277,6 +277,23 @@ export async function loadBuildListRenderData(
     readonly publishAt: string;
   },
 ): Promise<LoadedListRenderData> {
+  const src = await readBuildListSources(tx, opts);
+  return assembleListRenderData(tx, src);
+}
+
+/**
+ * Epic #1872 (the Stage pipeline) — the rows {@link loadBuildListRenderData}
+ * assembles from, read and not yet assembled: the coordinator ships them to
+ * the shards, which assemble them with {@link assembleListRenderDataFrom}.
+ */
+export async function readBuildListSources(
+  tx: TransactionRunner,
+  opts: {
+    readonly env: "dev" | "staging" | "production";
+    readonly plugins: BuildPluginServices;
+    readonly publishAt: string;
+  },
+): Promise<ListRenderSources> {
   const live = sql`chat_branch_id IS NULL AND deleted_at IS NULL`;
   const listTypes = (await tx.execute(sql`
     SELECT id::text AS id, definition FROM list_types
@@ -328,7 +345,7 @@ export async function loadBuildListRenderData(
     pages.length > 0 && (await opts.plugins.hasLinkResolveContributors())
       ? await opts.plugins.resolveLinkVariants(pages.map((p) => p.id))
       : undefined;
-  return assembleListRenderData(tx, {
+  return {
     listTypes: listTypes.map((t) => ({ id: t.id, def: t.definition as ListTypeDef })),
     lists: lists.map((l) => ({
       id: l.id,
@@ -357,5 +374,5 @@ export async function loadBuildListRenderData(
     })),
     ...(pageVariants ? { pageVariants } : {}),
     languageUnset: "refuse",
-  });
+  };
 }

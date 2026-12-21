@@ -64,47 +64,64 @@ export const NEAR_MATCH_THRESHOLD = 0.8;
 /** Elements whose inside is not markup structure (icons, raw text). */
 const LEAF_TAGS = new Set(["svg", "math", "script", "style", "noscript", "iframe"]);
 
-/** Parse markup into a forest of element nodes. */
-export function parseMarkup(html: string): MarkupNode[] {
+/** The parser options {@link parseMarkup} reads markup with. */
+const MARKUP_PARSE_OPTIONS = { decodeEntities: true, lowerCaseTags: true } as const;
+
+/**
+ * The parser callbacks {@link parseMarkup} builds its forest with, and the
+ * forest they build: for a parse that feeds several readers at once (the
+ * quality audit reads a page's markup, links and structured data in one
+ * pass). The parser must decode entities and lower-case tag and attribute
+ * names, as {@link parseMarkup}'s does.
+ */
+export function markupReader(): {
+  onopentag(name: string, attribs: Record<string, string>): void;
+  onclosetag(): void;
+  readonly roots: MarkupNode[];
+} {
   const roots: MarkupNode[] = [];
   const stack: (MarkupNode | null)[] = [];
   let count = 0;
   let leafDepth = 0;
-  const parser = new Parser(
-    {
-      onopentag(name, attribs) {
-        if (leafDepth > 0 || count >= MAX_NODES) {
-          stack.push(null);
-          if (leafDepth > 0) leafDepth++;
-          return;
-        }
-        const tag = name.toLowerCase();
-        const parent = findOpen(stack);
-        const node: MarkupNode = {
-          tag,
-          classes: splitClasses(attribs.class),
-          moduleId: attribs["data-caelo-module-id"] ?? null,
-          href: attribs.href ?? null,
-          listItem: attribs["data-caelo-list-item"] ?? null,
-          children: [],
-          parent,
-        };
-        count++;
-        if (parent) parent.children.push(node);
-        else roots.push(node);
-        stack.push(node);
-        if (LEAF_TAGS.has(tag)) leafDepth = 1;
-      },
-      onclosetag() {
-        stack.pop();
-        if (leafDepth > 0) leafDepth--;
-      },
+  return {
+    roots,
+    onopentag(name, attribs) {
+      if (leafDepth > 0 || count >= MAX_NODES) {
+        stack.push(null);
+        if (leafDepth > 0) leafDepth++;
+        return;
+      }
+      const tag = name.toLowerCase();
+      const parent = findOpen(stack);
+      const node: MarkupNode = {
+        tag,
+        classes: splitClasses(attribs.class),
+        moduleId: attribs["data-caelo-module-id"] ?? null,
+        href: attribs.href ?? null,
+        listItem: attribs["data-caelo-list-item"] ?? null,
+        children: [],
+        parent,
+      };
+      count++;
+      if (parent) parent.children.push(node);
+      else roots.push(node);
+      stack.push(node);
+      if (LEAF_TAGS.has(tag)) leafDepth = 1;
     },
-    { decodeEntities: true, lowerCaseTags: true },
-  );
+    onclosetag() {
+      stack.pop();
+      if (leafDepth > 0) leafDepth--;
+    },
+  };
+}
+
+/** Parse markup into a forest of element nodes. */
+export function parseMarkup(html: string): MarkupNode[] {
+  const reader = markupReader();
+  const parser = new Parser(reader, MARKUP_PARSE_OPTIONS);
   parser.write(html);
   parser.end();
-  return roots;
+  return reader.roots;
 }
 
 function findOpen(stack: readonly (MarkupNode | null)[]): MarkupNode | null {

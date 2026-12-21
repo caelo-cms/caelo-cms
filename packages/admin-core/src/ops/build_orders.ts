@@ -309,6 +309,14 @@ export const requestBuildOrderStopOp = defineOperation({
   },
 });
 
+/** Whether a carrier job was ever started for order `orderId` (its reporting job). */
+async function hasCarrierJob(tx: TransactionRunner, orderId: string): Promise<boolean> {
+  const rows = (await tx.execute(sql`
+    SELECT 1 AS one FROM reporting_jobs WHERE kind = 'build' AND subject_id = ${orderId}::uuid LIMIT 1
+  `)) as unknown as unknown[];
+  return rows.length > 0;
+}
+
 /** The order's run (its id is the order's), as give_up judges it. */
 async function runOfOrder(
   tx: TransactionRunner,
@@ -342,8 +350,12 @@ export const giveUpBuildOrderOp = defineOperation({
   database: "cms_admin",
   input: z.object({ id, message: z.string().min(1).max(2000) }).strict(),
   output: z.object({
-    /** `ended`: the order has its outcome now; `stopping`: its run still builds, asked to stop. */
-    result: z.enum(["ended", "stopping", "already-ended"]),
+    /**
+     * `ended`: the order has its outcome now; `stopping`: its run still
+     * builds, asked to stop; `in-request`: its run builds in the request
+     * that asked for it (no carrier), which ends the order itself.
+     */
+    result: z.enum(["ended", "stopping", "already-ended", "in-request"]),
   }),
   handler: async (ctx, input, tx) => {
     // First, before any read: a run that is starting for this order holds
@@ -356,6 +368,18 @@ export const giveUpBuildOrderOp = defineOperation({
     if (!row) return ok({ result: "already-ended" as const });
     const message = `${input.message} ${nextStepAfterLostBuild(row.kind)}`.slice(0, 4000);
     let run = await runOfOrder(tx, input.id);
+    // Epic #1872 — a Stage built in its caller's request has no carrier (no
+    // reporting job: a carried build's run starts only from its carrier's
+    // report). While its run holds its lease that request builds it, and
+    // records the outcome; asking it to stop because no carrier works on
+    // it would stop a build that is going well.
+    if (
+      run?.status === "running" &&
+      !(await deployRunIsOrphaned(tx, input.id)) &&
+      !(await hasCarrierJob(tx, input.id))
+    ) {
+      return ok({ result: "in-request" as const });
+    }
     if (run?.status === "running" && !(await deployRunIsOrphaned(tx, input.id))) {
       // A build still runs it somewhere: it stops at its next look at the
       // order and records its own outcome — a success past the publish

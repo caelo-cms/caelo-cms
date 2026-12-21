@@ -43,10 +43,20 @@ async function ask(url: string, method: "HEAD" | "GET", fetcher: typeof fetch): 
  * @param fetcher - injectable for tests; the global `fetch` otherwise.
  */
 export function stagedBuildAt(
-  origin: { readonly baseUrl: string; readonly displayBaseUrl?: string },
+  origin: {
+    readonly baseUrl: string;
+    readonly displayBaseUrl?: string;
+    /**
+     * The origin's own answer for a path, without a request: an origin
+     * that serves a build's files as they are knows its file list (the
+     * audit's loopback origin). Absent: every probe is a HEAD request.
+     */
+    readonly probe?: (path: string) => Promise<StagedProbe>;
+  },
   fetcher: typeof fetch = fetch,
 ): StagedBuild {
   const base = trimTrailingSlashes(origin.baseUrl);
+  const direct = origin.probe;
   return {
     baseUrl: origin.baseUrl,
     ...(origin.displayBaseUrl ? { displayBaseUrl: origin.displayBaseUrl } : {}),
@@ -54,6 +64,7 @@ export function stagedBuildAt(
       if (!path.startsWith("/") || path.startsWith("//")) {
         throw new Error(`probe path must be root-relative, got ${JSON.stringify(path)}`);
       }
+      if (direct) return direct(path);
       const url = `${base}${path}`;
       let status: number;
       try {

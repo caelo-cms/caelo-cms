@@ -22,7 +22,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { deriveStagingCredential, type ExecutionContext } from "@caelo-cms/shared";
+import {
+  deriveStagingCredential,
+  type ExecutionContext,
+  stagedManifestKey,
+} from "@caelo-cms/shared";
 import { SQL } from "bun";
 import * as realGoogleAuth from "google-auth-library";
 import { DEPLOY_RUN_LOCK_PREFIX } from "../deploy/deploy-run-lock.js";
@@ -86,7 +90,12 @@ const SLUGS = [PAGE_SLUG, "home", DRAFT_SLUG];
 const OWNER_ID = "00000000-0000-0000-0000-0000000678a1";
 const EDITOR_ID = "00000000-0000-0000-0000-0000000678a2";
 
-/** Just enough Firebase Hosting for Stage, Publish live and pruning. */
+/**
+ * Just enough Firebase Hosting for Stage, Publish live and pruning. Epic
+ * #1872 — Publish live copies the live version (`versions:clone`, an
+ * operation done at once here), populates the delta (an empty hash takes a
+ * path out) and lists the result; a Stage's earlier versions are deleted.
+ */
 class FakeFirebase {
   versions = new Map<string, { config: unknown; files: Record<string, string> }>();
   channels = new Map<string, string>(); // channelId → url
@@ -126,6 +135,23 @@ class FakeFirebase {
       this.versions.set(id, { config: parsed.config, files: {} });
       return json({ name: `sites/${SITE}/versions/${id}` });
     }
+    if (method === "POST" && route === `sites/${SITE}/versions:clone`) {
+      if (parsed.include !== undefined || parsed.exclude !== undefined) {
+        throw new Error("versions:clone with a filter: never sent (it drops files silently)");
+      }
+      const source = this.versions.get(String(parsed.sourceVersion).split("/").pop() ?? "");
+      if (!source) return new Response("{}", { status: 404 });
+      const id = `v${++this.seq}`;
+      this.versions.set(id, { config: source.config, files: { ...source.files } });
+      return json({
+        name: `sites/${SITE}/versions/${id}/operations/op`,
+        done: true,
+        response: { name: `sites/${SITE}/versions/${id}` },
+      });
+    }
+    if (method === "GET" && route === `sites/${SITE}/channels/live/releases`) {
+      return json({ releases: this.live.map((name) => ({ version: { name } })) });
+    }
     const populate = route.match(/versions\/([^/:]+):populateFiles$/);
     if (populate) {
       // #2034 — more than 1,000 files in one request: refused, as Hosting does.
@@ -134,10 +160,13 @@ class FakeFirebase {
       await this.onPopulate?.();
       const v = this.versions.get(populate[1] ?? "");
       if (!v) throw new Error("populate on unknown version");
-      v.files = { ...v.files, ...parsed.files };
+      for (const [path, hash] of Object.entries(parsed.files as Record<string, string>)) {
+        if (hash === "") delete v.files[path];
+        else v.files[path] = hash;
+      }
       return json({
         uploadRequiredHashes: Object.values(parsed.files as Record<string, string>).filter(
-          (h) => !this.blobs.has(h),
+          (h) => h !== "" && !this.blobs.has(h),
         ),
         uploadUrl: `${UPLOAD}${populate[1]}`,
       });
@@ -153,6 +182,10 @@ class FakeFirebase {
       const v = this.versions.get(versionRoute[1] ?? "");
       if (!v) return new Response("{}", { status: 404 });
       return json({ name: `sites/${SITE}/versions/${versionRoute[1]}`, config: v.config });
+    }
+    if (method === "DELETE" && versionRoute) {
+      this.versions.delete(versionRoute[1] ?? "");
+      return json({});
     }
     const filesRoute = route.match(/^sites\/[^/]+\/versions\/([^/:]+)\/files$/);
     if (method === "GET" && filesRoute) {
@@ -213,6 +246,13 @@ let adapter: DatabaseAdapter;
 let stagingAdapter: DatabaseAdapter;
 let registry: OperationRegistry;
 let slots: FakeStagingBucket;
+
+/** The manifest of staging slot `location` in the fake bucket, parsed. */
+function manifestOf(location: string): unknown {
+  const body = slots.objects.get(stagedManifestKey(location));
+  if (!body) throw new Error(`staging slot ${location} has no manifest`);
+  return JSON.parse(body.toString("utf8"));
+}
 let testRoot: string;
 let moduleId = "";
 const ENV = {
@@ -298,7 +338,7 @@ beforeAll(async () => {
   }
   globalThis.fetch = fake.fetch as typeof fetch;
   slots = fakeStagingBucket();
-  setStagingBucketForTests(slots.bucket);
+  setStagingBucketForTests(slots);
   await wipe();
   restoreSiteBaseUrl = await pinSiteBaseUrl(ADMIN_URL!, LIVE);
   restoreSiteLanguage = await pinSiteLanguage(ADMIN_URL!, "en");
@@ -423,13 +463,19 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
     ]);
     expect(await stagingSite(PUBLIC_URL!)).toEqual([]);
 
-    // The next Stage fills the other slot and leaves the served one alone.
+    // The next Stage fills the other slot and leaves the served one alone
+    // while it builds. Once it is recorded and staging serves slot b, slot a
+    // is brought level with it (epic #1872): server-side copies, then its
+    // manifest, the one object written there.
     slots.writes.length = 0;
     const second = await ok<{ runId: string }>("deploy.trigger", {
       targetName: "staging",
       repoRoot: testRoot,
     });
-    expect(slots.writes.every((w) => w.startsWith("_slots/b"))).toBe(true);
+    expect(slots.writes.filter((w) => !w.startsWith("_slots/b"))).toEqual([
+      stagedManifestKey("_slots/a"),
+    ]);
+    expect(manifestOf("_slots/a")).toEqual(manifestOf("_slots/b"));
     expect((await stagingRow())[0]).toMatchObject({
       origin_run_id: second.runId,
       served_location: "_slots/b",
@@ -466,6 +512,59 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
     expect(run?.status).toBe("succeeded");
     expect(run?.phase_timings.map((p) => p.phase)).not.toContain("generator");
     expect(await stagingRow()).toEqual(servedBefore);
+  });
+
+  it("an earlier Stage's Hosting version goes with the next Stage but one; Publish live and rollback still find theirs (#2013)", async () => {
+    const id = (location: string) => location.split("/").pop() ?? "";
+    const locationOf = async (runId: string): Promise<string> => {
+      const [row] = (await withSql(
+        (tx) => tx`SELECT publish_summary->>'location' AS location FROM deploy_runs
+                   WHERE id = ${runId}::uuid`,
+      )) as { location: string }[];
+      return row?.location ?? "";
+    };
+    const stageOnce = async () => {
+      const staged = await ok<{ runId: string }>("deploy.trigger", {
+        targetName: "staging",
+        repoRoot: testRoot,
+      });
+      await markAudited(staged.runId);
+      return { runId: staged.runId, location: await locationOf(staged.runId) };
+    };
+    const first = await stageOnce();
+    const second = await stageOnce();
+    // Epic #1872 — a Stage retires the versions before the one staging
+    // serves at its start, beside its build: the second keeps the first.
+    expect(fake.versions.has(id(first.location))).toBe(true);
+    expect(fake.versions.has(id(second.location))).toBe(true);
+    const published = await publish<{ toRunId: string }>({
+      fromTarget: "staging",
+      toTarget: "production",
+      repoRoot: testRoot,
+    });
+    const liveOfSecond = fake.live[0] ?? "";
+    const liveFiles = { ...fake.versions.get(id(liveOfSecond))?.files };
+    await stageOnce();
+    // The third Stage retired the first's version (the one before what
+    // staging served at its start); the recorded second stays, and what
+    // went live is another version and stays.
+    expect(fake.versions.has(id(first.location))).toBe(false);
+    expect(fake.versions.has(id(second.location))).toBe(true);
+    expect(fake.versions.has(id(liveOfSecond))).toBe(true);
+    await stageOnce();
+    // The next one retires the second's too.
+    expect(fake.versions.has(id(second.location))).toBe(false);
+    expect(fake.versions.has(id(liveOfSecond))).toBe(true);
+    await publish({ fromTarget: "staging", toTarget: "production", repoRoot: testRoot });
+    expect(fake.live[0]).not.toBe(liveOfSecond);
+    // A rollback to the second's Publish live releases its files again.
+    const rolled = await execute(registry, adapter, PUBLISHER, "deploy.rollback", {
+      targetName: "production",
+      runId: published.toRunId,
+      repoRoot: testRoot,
+    });
+    expect(rolled.ok).toBe(true);
+    expect(fake.versions.get(id(fake.live[0] ?? ""))?.files).toEqual(liveFiles);
   });
 
   it("Publish live refuses a build an older release staged for the staging host (Stage again)", async () => {
@@ -527,9 +626,18 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
       // #1926 — and checks the references its changes reach.
       "references",
       "prepare",
+      // Epic #1872 — Publish live reads the staged build from its slot, so
+      // a Stage holds the slot it fills (#1877, as on gcp).
+      "slot-wait",
+      "prepare",
       "generator",
       "publish",
       "finish",
+      // Epic #1872 — the earlier Stages' Hosting versions go once this one is recorded.
+      "retire-staged",
+      // Epic #1872 — the other slot is brought level with this build (here
+      // inside the trigger; a carried Stage's runs after its order is answered).
+      "level-slot",
     ]);
     expect(staged.phases.map((p) => p.phase)).toEqual(
       expect.arrayContaining([
@@ -555,6 +663,8 @@ describe("Stage → Publish live behind the staging gateway (gcp-firebase, #1330
     expect(liveRun!.phase_timings.map((p) => p.phase).filter((p) => !p.includes("."))).toEqual([
       "prepare",
       "lock-wait",
+      // Epic #1872 — the staged build's slot, pinned while Publish live reads it.
+      "slot-wait",
       // #1648 — the plugins' search indexes go live with the build.
       "collections",
       "publish",

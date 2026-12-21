@@ -211,6 +211,8 @@ export const SCENARIOS: readonly ScenarioCoverage[] = [
       // the request a build carrier holds open (in-process on the CI install).
       `${A}/build-carrier/**`,
       `${A}/ops/build_orders.ts`,
+      // Epic #1872 — where a Stage builds (its caller's request or a carrier).
+      `${A}/ops/stage_route.ts`,
       // Epic #1644 — every Stage plans the plugins' search indexes and their
       // content feed (#1843), starts their Stage batches, and Publish live
       // promotes the releases; each step runs on every Stage, a plugin using

@@ -53,6 +53,7 @@ export function uploadOutput(
         takeBuildFile(upload, {
           relPath: f.relPath,
           body: typeof f.content === "string" ? Buffer.from(f.content) : f.content,
+          ...(f.gzip ? { gzip: f.gzip } : {}),
           ...(f.contentType ? { contentType: f.contentType } : {}),
           ...(f.alwaysUpload ? { alwaysUpload: true } : {}),
         }),
@@ -61,10 +62,15 @@ export function uploadOutput(
     // uploads themselves (publishStaging).
     flush: async () => undefined,
     // #1881 — a file of the build staging serves, taken over unread.
-    canKeepFrom: async (runId) =>
-      upload.keep !== undefined && keepsFromRunsOf(upload).includes(runId),
+    // Epic #1872 — an upload still being opened (deferred-upload.ts) knows
+    // the served build only once it is open.
+    canKeepFrom: async (runId) => {
+      await upload.ready?.();
+      return upload.keep !== undefined && keepsFromRunsOf(upload).includes(runId);
+    },
     keep: (relPath, runId) =>
       around(async () => {
+        await upload.ready?.();
         if (!upload.keep || !keepsFromRunsOf(upload).includes(runId)) {
           throw new Error(`the upload cannot keep ${relPath} from build ${runId}`);
         }
@@ -74,5 +80,21 @@ export function uploadOutput(
     checkpoint: async (final) => {
       await upload.checkpoint?.({ final });
     },
+    // Epic #1872 — the build as the served one except what it writes and removes.
+    startFrom: (runId) => around(async () => (await upload.startFrom?.(runId)) ?? false),
+    readBase: (relPath) =>
+      around(async () => {
+        if (!upload.readBase) {
+          throw new Error(`the upload cannot read ${relPath} of its base: it takes no base build`);
+        }
+        return upload.readBase(relPath);
+      }),
+    remove: (relPath) =>
+      around(async () => {
+        if (!upload.remove) {
+          throw new Error(`the upload cannot remove ${relPath}: it takes no base build`);
+        }
+        await upload.remove(relPath);
+      }),
   };
 }

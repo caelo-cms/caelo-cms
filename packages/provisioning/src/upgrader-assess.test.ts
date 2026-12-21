@@ -7,7 +7,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import type { StoredUpdatePolicy } from "@caelo-cms/shared";
+import { ROLL_CONFIG_VERSION, type StoredUpdatePolicy } from "@caelo-cms/shared";
 import type { ReleaseManifest, ReleaseManifestResult } from "./release-manifest.js";
 import {
   type AssessmentInput,
@@ -730,7 +730,9 @@ describe("assessUpgradePath — stepping stones (#1993)", () => {
     },
     {
       name: "N4 of round 4: no stone across a step that loosens the budget, keep-config or not",
-      target: { ...TARGET, rollConfigVersion: 5 },
+      // A step this code's table does not hold is taken to loosen it
+      // (budgetLoosenedBetween); none of the known steps does.
+      target: { ...TARGET, rollConfigVersion: ROLL_CONFIG_VERSION + 1 },
       route: "converge",
       expect: "needs_cloud_shell/stepping-stone",
       reasonContains: "more connections than v0.12.28's own code was measured for",

@@ -43,6 +43,7 @@ import { withInstallRules } from "../../quality/classify.js";
 import { decideGate } from "../../quality/gate.js";
 import { BROWSER_MEASURED_RULE_IDS } from "../../quality/rendered-text.js";
 import { jsonbParam } from "../../sql-helpers.js";
+import { readCommittedSegments } from "../../stage/pipeline/record.js";
 import { iso, stageClassificationSchema } from "./_shared.js";
 import { loadAcceptances, loadGateAuditById } from "./gate-loader.js";
 import { deletePluginCallsOf } from "./plugin-calls.js";
@@ -548,7 +549,32 @@ const claimedRunSchema = z.object({
    *  audited Stage wrote for it, from its build record (null when the
    *  record describes another Stage): a page whose kept facts were taken
    *  from that file is not read again. */
-  checkPages: z.array(claimedAuditPage.extend({ outputHash: z.string().nullable() })),
+  checkPages: z.array(
+    claimedAuditPage.extend({
+      outputHash: z.string().nullable(),
+      /**
+       * Epic #1872 — with `factsPacks`: which of them holds the facts the
+       * Stage took of the page (the chunk it was last rendered in); null
+       * when the Stage's record holds no such page.
+       */
+      pack: z.number().int().nonnegative().nullable().optional(),
+    }),
+  ),
+  /**
+   * Epic #1872 — set when the audited Stage is the one the pipeline's
+   * record describes: the chunks whose kept facts objects the audit judges
+   * from (quality/stage-facts/). The audit then reads no page.
+   */
+  factsPacks: z.array(z.object({ runId: z.string(), chunk: z.number().int() })).optional(),
+  /**
+   * Epic #1872 — set by the claim when the audited Stage is the one the
+   * pipeline's record describes: per segment, the run whose object holds
+   * the record's page rows (stage/pipeline/record-segments.ts). The
+   * admin's `start` reads them outside the claim's transaction and turns
+   * them into `factsPacks` and each check page's `outputHash` and `pack`
+   * (quality/audit-job-kind.ts); the job never sees this field.
+   */
+  recordSegments: z.record(z.string(), z.string()).optional(),
   /** #1604 — the content the run's build could not render (the first of them). */
   renderFailures: z.array(renderFailureSchema),
   /** How many render failures the run recorded in all. */
@@ -661,6 +687,16 @@ async function loadClaimedRun(
     WHERE p.status = 'published' AND p.deleted_at IS NULL AND p.chat_branch_id IS NULL
     ORDER BY (p.current_path = '/') DESC, p.current_path
   `)) as unknown as (AuditPageRow & { output_hash: string | null })[];
+  // Epic #1872 — a Stage the pipeline built: its record names, per built
+  // page, the chunk it was last rendered in, where the facts the Stage
+  // took of it are kept, and the hash of its file. Only when the record's
+  // committed Stage is the audited one (a newer Stage supersedes this
+  // audit; after `stage_pipeline.rebuild` there is no record, and the
+  // pages are read). Its rows are in the store: the claim names their
+  // segments, and the admin reads them after this transaction.
+  const committed = await readCommittedSegments(tx, info.target_id);
+  const recordSegments =
+    committed !== null && committed.runId === row.deploy_run_id ? committed.segments : null;
   return ok({
     auditRunId: row.id,
     deployRunId: row.deploy_run_id,
@@ -676,6 +712,7 @@ async function loadClaimedRun(
       // An empty hash is a file the record could not name.
       outputHash: r.output_hash === "" ? null : r.output_hash,
     })),
+    ...(recordSegments !== null ? { recordSegments } : {}),
     ...renderOfRun(info.render_report),
   });
 }

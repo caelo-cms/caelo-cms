@@ -22,7 +22,7 @@
  * whose app-roll references infrastructure an install does not have yet fails
  * at roll time, after migrations ran.
  */
-export const INFRA_CONTRACT_VERSION = 33;
+export const INFRA_CONTRACT_VERSION = 35;
 
 // History (why each bump happened — an install below a number needs the
 // converge that introduced it):
@@ -310,6 +310,31 @@ export const INFRA_CONTRACT_VERSION = 33;
 //       them before the secrets exist (Cloud Run refuses a revision whose
 //       secret volume has no version). AWS and Azure have no store until
 //       #749 / #750.
+//  34 — epic #1872: the render job (`caelo-<env>-render`,
+//       render-job-setup.ts) whose tasks render a Stage's pages, its service
+//       account, the pipeline bucket (`<project>-caelo-<env>-pipeline`:
+//       private, in the install's region, objects under `runs/` deleted
+//       after a day) and their grants (job: object viewer on the bucket and
+//       object creator under `runs/<run>/out/` only; admin: object user on
+//       the bucket, run-with-overrides and viewer on the job), the
+//       upgrader's actAs on the job's account, the job's egress (all of it
+//       through the admin's subnet, where it reaches Google's APIs only: a
+//       check of Private Google Access and of no Cloud NAT, and the VPC
+//       firewall rule `caelo-<env>-render-deny-private`, render-job-egress.ts),
+//       plus CAELO_RENDER_JOB / CAELO_PIPELINE_BUCKET on the admin. The new admin keeps a Stage's
+//       run objects in that bucket and renders large Stages in the job, and
+//       the app-roll moves the job's image, so both must exist before an
+//       in-cloud upgrader rolls onto it. AWS and Azure have no render task
+//       until #749 / #750: their admin renders a Stage itself.
+//  35 — epic #1872 (the 0.12.38-rc.1 cloud test): the custom role
+//       `caeloRenderTasksList` (`run.tasks.list` only) on the project for the
+//       admin's run SA (render-job-setup.ts RENDER_TASKS_LIST_ROLE). Cloud
+//       Run refused the list of a render execution's tasks to the job-level
+//       `roles/run.viewer` of contract 34, so every failed shard was told as
+//       "the tasks could not be read". A bump, not a change of 34: rc.1
+//       shipped 34, and an install converged to it lacks the grant. The new
+//       admin works without it (the old message), so an app-roll onto it is
+//       safe; the converge adds the grant.
 //
 // #1029 is deliberately NOT a bump. The upgrader job's stage 1 moves the job
 // onto the target's ops image with rights it has held on itself since
@@ -357,6 +382,8 @@ export const INFRA_CONTRACT_STEPS: Readonly<Record<number, string>> = {
   31: "the admin's read of the project's Cloud Run CPU quota, which sizes the quality check and search index jobs, and those jobs without a fixed width (#1764)",
   32: "two larger machines for plugin batch jobs (2 vCPU and 4 vCPU), which a plugin's batch may name, under the same account and grants as the plugin batch job (#1776)",
   33: "the gateway mail keys: one secret per environment, readable only by that environment's gateway; the admin can only add versions (#1896)",
+  34: "the render job whose tasks render a large Stage's pages outside the admin, its service account, the private pipeline bucket they exchange a Stage's objects through, their grants, and a firewall rule that keeps the job's traffic to Google's APIs (#1872)",
+  35: "the admin's permission to list the tasks of a Stage's render job, so a failed Stage names the task, its log and its exit code (#1872)",
 };
 
 /**

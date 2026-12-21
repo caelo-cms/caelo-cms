@@ -59,6 +59,7 @@ import {
   orgDomainNotReadNote,
   resolveRemoteMcpIdentity,
 } from "../remote-mcp.js";
+import { ensureRenderJob, resolveRenderJobTarget } from "../render-job-setup.js";
 import {
   REPORTING_JOB_CATALOG,
   type ReportingJobKindEntry,
@@ -78,7 +79,9 @@ import {
   DATABASE_URL_VARS,
   MCP_ENV_VAR,
   OPERATOR_ACCESS_JOB_ENV_VAR,
+  PIPELINE_BUCKET_ENV_VAR,
   parseSchedulerIntervalMinutes,
+  RENDER_JOB_ENV_VAR,
   remoteMcpIdentityEnv,
   SCHEDULER_SERVICE_ACCOUNT_ENV_VAR,
   UPGRADER_JOB_ENV_VAR,
@@ -527,6 +530,40 @@ export function startConverge(
     );
     incomplete = true;
     leaveUntouched.push(CAPTURE_JOB_ENV_VAR, CAPTURE_BUCKET_ENV_VAR);
+  }
+
+  async function renderJob(): Promise<void> {
+    // Epic #1872 — the job whose tasks render a Stage's pages, and the
+    // pipeline bucket. Deployed with the admin's CURRENT image (the app-roll
+    // then moves both together). A failure warns and the admin keeps its
+    // current env: without the two names it refuses to stage on the
+    // pipeline and says to run upgrade, instead of starting a job that is
+    // not there. Its traffic goes through the admin's subnet, read from the
+    // admin service with its image.
+    const s = r.step("Ensuring the render job (a Stage's pages render outside the admin)...");
+    const resolved = await resolveRenderJobTarget(
+      {
+        provider: install.provider,
+        projectId: install.projectId,
+        region: install.region,
+        env: install.env,
+      },
+      { run },
+    );
+    const rj = resolved.ok
+      ? await ensureRenderJob(resolved.target, runDeps)
+      : { ok: false as const, done: [], error: resolved.error };
+    for (const step of rj.done) r.info(`  ${step}`);
+    if (rj.ok) {
+      s.done("Render job ready (large Stages render in its tasks)");
+      return;
+    }
+    s.warned(`Render job not set up: ${rj.error}`);
+    r.warn(
+      "The upgrade continues; Stages on the pipeline fail with the missing job until this succeeds. Re-run upgrade once the cause is fixed.",
+    );
+    incomplete = true;
+    leaveUntouched.push(RENDER_JOB_ENV_VAR, PIPELINE_BUCKET_ENV_VAR);
   }
 
   async function remoteMcpEdge(): Promise<void> {
@@ -1007,6 +1044,7 @@ export function startConverge(
       await collectionStores();
       await reportingJobs();
       await captureJob();
+      await renderJob();
       await remoteMcpEdge();
       await gatewayArmor();
       await stagingEdge();

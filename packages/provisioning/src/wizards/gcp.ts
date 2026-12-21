@@ -134,6 +134,7 @@ import {
   type RemoteMcpTarget,
   resolveStackRemoteMcpIdentity,
 } from "../remote-mcp.js";
+import { ensureRenderJob, resolveRenderJobTarget } from "../render-job-setup.js";
 import {
   REPORTING_JOB_CATALOG,
   type ReportingJobKindEntry,
@@ -648,6 +649,10 @@ export async function runGcpConverge(opts: GcpConvergeOpts): Promise<void> {
   // === 11.35. The capture job: server-side screenshots outside the admin (#1217) ===
   // Before the upgrader as well, which gets actAs on its service account.
   await stepCaptureJob(projectId, region, provider);
+
+  // === 11.37. The render job: a Stage's pages render in its tasks (epic #1872) ===
+  // Before the upgrader for the same reason.
+  await stepRenderJob(projectId, region, provider);
 
   // === 11.4. The upgrader job: Settings → Updates → Install update (#696) ===
   // Before operator access, which keeps the upgrader's caelo-mcp grant.
@@ -1641,6 +1646,39 @@ async function stepCaptureJob(
     process.exit(1);
   }
   s.stop(green(`Capture job ready (${r.done.length} steps)`));
+}
+
+/**
+ * Set up the render job and the pipeline bucket (render-job-setup.ts) on
+ * the deployed admin's image, its traffic through the admin's subnet to
+ * Google's APIs only (render-job-egress.ts). A failure stops the wizard: without them the
+ * admin refuses to stage on the pipeline. Idempotent, so it runs on every
+ * wizard pass.
+ */
+async function stepRenderJob(
+  projectId: string,
+  region: string,
+  provider: "gcp" | "gcp-firebase",
+): Promise<void> {
+  const s = spinner();
+  s.start("Setting up the render job (a Stage's pages render outside the admin)...");
+  // The admin's image, and its VPC and subnet, which the job's traffic goes through.
+  const resolved = await resolveRenderJobTarget({
+    provider,
+    projectId,
+    region,
+    env: GCP_STACK_ENV,
+  });
+  const r = resolved.ok
+    ? await ensureRenderJob(resolved.target)
+    : { ok: false as const, done: [], error: resolved.error };
+  if (!r.ok) {
+    s.stop(red(`Failed: ${r.error}`));
+    log.error("Re-run the wizard once the cause is fixed (this step is idempotent).");
+    cancel("Aborted.");
+    process.exit(1);
+  }
+  s.stop(green(`Render job ready (${r.done.length} steps)`));
 }
 
 /**

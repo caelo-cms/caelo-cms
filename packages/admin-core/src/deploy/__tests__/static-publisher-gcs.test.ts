@@ -49,11 +49,16 @@ import {
   makeFile,
   writesInFlight,
 } from "../../__tests__/fixtures/fake-gcs-bucket.js";
+import { fakeSlotClient } from "../../__tests__/fixtures/fake-slot-client.js";
 import { crc32cBase64 } from "../crc32c.js";
 import type { GcpUrlMap } from "../gcp-url-map-redirects.js";
 import { setBucketWriteRateForTests, setWriteBackoffForTests } from "../provider-writes.js";
-import { SLOT_PARALLEL_WRITES } from "../staging-slots.js";
-import type { PublishSummary, StaticPublisher } from "../static-publisher.js";
+import {
+  SLOT_PARALLEL_WRITES,
+  type StagingSlotStorage,
+  setStagingBucketForTests,
+} from "../staging-slots.js";
+import type { BuildUpload, PublishSummary, StaticPublisher } from "../static-publisher.js";
 import { CACHE_POLICY_VERSION } from "../static-publisher-gcs.js";
 
 /** The build's page headers, as the generator writes them on every build (#1454). */
@@ -65,6 +70,25 @@ const realGcsStorageExports = { ...realGcsStorage };
 
 let staticBucket: MockBucket;
 let stagingBucket: MockBucket;
+
+/**
+ * Epic #1872 — the staging slots' bucket and JSON API client (over a fake
+ * endpoint), on whichever fake staging bucket the test holds now: the
+ * slot's per-file writes and copies take the client an install runs.
+ */
+const stagingSlots: StagingSlotStorage = {
+  get bucket() {
+    return stagingBucket as unknown as realGcsStorage.Bucket;
+  },
+  slotClient: {
+    write: (...args) => fakeSlotClient(stagingSlots.bucket, slotWrites).write(...args),
+    copy: (...args) => fakeSlotClient(stagingSlots.bucket).copy(...args),
+  },
+};
+
+/** The bytes each slot write was handed, by object, before its request was built. */
+const handedToSlot = new Map<string, Uint8Array>();
+const slotWrites = { onWrite: (name: string, bytes: Uint8Array) => handedToSlot.set(name, bytes) };
 
 mock.module("@google-cloud/storage", () => ({
   Storage: class {
@@ -132,6 +156,8 @@ beforeEach(async () => {
   setWriteBackoffForTests(1);
   staticBucket = makeBucket("test-static");
   stagingBucket = makeBucket("test-staging");
+  setStagingBucketForTests(stagingSlots);
+  handedToSlot.clear();
   process.env.CAELO_STATIC_BUCKET = "test-static";
   process.env.CAELO_STAGING_BUCKET = "test-staging";
   process.env.CAELO_SITE_URL = "https://example.com";
@@ -153,6 +179,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  setStagingBucketForTests(null);
   setBucketWriteRateForTests(null);
   setWriteBackoffForTests(null);
   await rm(buildDir, { recursive: true, force: true });
@@ -269,18 +296,14 @@ describe("gcsStaticPublisher.publishStaging — into the staging slot (#1877)", 
     expect([...stagingBucket.files.keys()].some((k) => k.startsWith(`${run("run-1")}/`))).toBe(
       false,
     );
-    // One request per file: `resumable: false`, the CRC32C rides along so
-    // Cloud Storage checks the bytes, and the library does not hash them
-    // again (`validation: false`).
+    // One request per file (a JSON API multipart upload, epic #1872), typed,
+    // with the CRC32C Cloud Storage checks the bytes against.
     expect(stagingBucket.requests.upload).toBe(5 + 2); // + the redirect plan and the manifest
     const fileUploads = stagingBucket.uploadOptions.filter(
       (o) => o.metadata?.crc32c && o.metadata.cacheControl === "no-store",
     );
     expect(fileUploads).toHaveLength(5);
-    for (const o of fileUploads) {
-      expect(o.resumable).toBe(false);
-      expect(o.validation).toBe(false);
-    }
+    for (const o of fileUploads) expect(typeof o.contentType).toBe("string");
     expect(stagingBucket.files.get("_slots/a/en/about/index.html")?.metadata?.crc32c).toBe(
       crc32cBase64(Buffer.from("<html>about</html>")),
     );
@@ -1038,7 +1061,7 @@ describe("gcsStaticPublisher — a build streamed into the slot (#1271, #1877)",
     expect(existsSync(dir)).toBe(false);
   });
 
-  it("saves the bytes it was given, not a copy of them", async () => {
+  it("hands the slot's write the bytes it was given, not a copy of them", async () => {
     // A copy held every streamed file twice while it was taken, and a few
     // build files grow with the site (the routing manifest, the sitemap).
     const gcs = await publisher();
@@ -1055,10 +1078,199 @@ describe("gcsStaticPublisher — a build streamed into the slot (#1271, #1877)",
     for (let i = 0; i < 100 && !stagingBucket.files.has("_slots/a/routing-manifest.json"); i++) {
       await Bun.sleep(5);
     }
-    const saved = stagingBucket.files.get("_slots/a/routing-manifest.json")?.body;
-    // The same memory (a copy would be equal bytes elsewhere).
-    expect(saved?.buffer === bytes.buffer).toBe(true);
-    expect(saved?.byteOffset).toBe(bytes.byteOffset);
+    expect(stagingBucket.files.get("_slots/a/routing-manifest.json")?.body).toEqual(bytes);
+    // The same memory reached the client's write (a copy would be equal
+    // bytes elsewhere); its request is the only copy, built per try.
+    const handed = handedToSlot.get("_slots/a/routing-manifest.json");
+    expect(handed?.buffer === bytes.buffer).toBe(true);
+    expect(handed?.byteOffset).toBe(bytes.byteOffset);
+  });
+});
+
+describe("gcsStaticPublisher — a build that starts from the one staging serves (epic #1872)", () => {
+  const LOGO_PATH = "_assets/logo.0123456789abcdef.png";
+  const EVERY_FILE = [
+    "_app/immutable/chunks/abc.js",
+    "_redirects",
+    SECURITY_HEADERS_BUILD_FILE,
+    "en/about/index.html",
+    "robots.txt",
+  ].sort();
+
+  /** Two Stages of the build directory, every file handed over: slot a, then slot b. */
+  async function twoStages(gcs: StaticPublisher): Promise<string> {
+    const first = await stage(gcs, "base-1");
+    const second = await stage(gcs, "base-2", first.stagingLocation ?? null);
+    if (second.stagingLocation !== "_slots/b") throw new Error("the second Stage fills slot b");
+    return second.stagingLocation;
+  }
+
+  /** The third Stage's upload: it fills slot a again, one Stage behind. */
+  async function thirdUpload(gcs: StaticPublisher, served: string) {
+    const upload = await gcs.openBuildUpload!({
+      runId: run("base-3"),
+      target: TARGET,
+      servedStagingLocation: served,
+    });
+    return upload;
+  }
+
+  const publishThird = (gcs: StaticPublisher, upload: BuildUpload, served: string) =>
+    gcs.publishStaging({
+      buildDir,
+      runId: run("base-3"),
+      target: TARGET,
+      upload,
+      servedStagingLocation: served,
+    });
+
+  it("takes the changed page and names every other file of the served build without a request for it", async () => {
+    const gcs = await publisher();
+    const served = await twoStages(gcs);
+    const before = { ...stagingBucket.requests };
+    const upload = await thirdUpload(gcs, served);
+    expect(await upload.startFrom?.(run("base-2"))).toBe(true);
+    upload.describe(assetReferences(buildDir));
+    await upload.put({
+      relPath: "en/about/index.html",
+      body: Buffer.from("<html>about, edited</html>"),
+    });
+    const summary = await publishThird(gcs, upload, served);
+
+    expect(summary.stagingLocation).toBe("_slots/a");
+    expect(summary.uploadedCount).toBe(1);
+    expect(summary.skippedUnchangedCount).toBe(4);
+    expect(Object.keys(slotManifest("_slots/a").files).sort()).toEqual(EVERY_FILE);
+    expect(slotManifest("_slots/a").runId).toBe(run("base-3"));
+    expect(stagingBucket.files.get("_slots/a/en/about/index.html")?.body?.toString()).toBe(
+      "<html>about, edited</html>",
+    );
+    expect(stagingBucket.files.get("_slots/a/robots.txt")?.body?.toString()).toBe("default robots");
+    const after = stagingBucket.requests;
+    // The page, the slot's manifest and the redirect plan.
+    expect(after.upload - before.upload).toBe(3);
+    // The two manifests, and the two site files the redirect plan and the
+    // manifest's headers are made from, read from the served slot.
+    expect(after.download - before.download).toBe(4);
+    expect(after.copy - before.copy).toBe(0);
+    expect(after.list - before.list).toBe(0);
+    // The served build is untouched.
+    expect(stagingBucket.files.get("_slots/b/en/about/index.html")?.body?.toString()).toBe(
+      "<html>about</html>",
+    );
+  });
+
+  it("makes the redirect plan and the page headers from the served build's files when the build left them alone", async () => {
+    await writeFile(
+      join(buildDir, "_redirects"),
+      "/old /en/about 301\n/robots.txt /x 301\n",
+      "utf8",
+    );
+    const gcs = await publisher();
+    const served = await twoStages(gcs);
+    const upload = await thirdUpload(gcs, served);
+    await upload.startFrom?.(run("base-2"));
+    upload.describe(assetReferences(buildDir));
+    await publishThird(gcs, upload, served);
+
+    const plan = JSON.parse(
+      stagingBucket.files.get(`_redirect-plans/${run("base-3")}.json`)?.body?.toString("utf8") ??
+        "{}",
+    ) as { redirects: { fromPath: string; location: string }[]; shadowedByBuild: string[] };
+    expect(plan.redirects.map((r) => [r.fromPath, r.location])).toEqual([["/old", "/en/about/"]]);
+    // A file the build took over unchanged still wins over a redirect from its path.
+    expect(plan.shadowedByBuild).toEqual(["/robots.txt"]);
+    expect(slotManifest("_slots/a").securityHeaders).toEqual(
+      slotManifest("_slots/b").securityHeaders,
+    );
+    expect(slotManifest("_slots/a").securityHeaders).not.toBeUndefined();
+  });
+
+  it("drops a removed file from the slot and from what Publish live ships", async () => {
+    await writePromotableManifest();
+    const gcs = await publisher();
+    const served = await twoStages(gcs);
+    const upload = await thirdUpload(gcs, served);
+    await upload.startFrom?.(run("base-2"));
+    upload.describe(assetReferences(buildDir));
+    await upload.remove?.("_app/immutable/chunks/abc.js");
+    const staged = await publishThird(gcs, upload, served);
+
+    // The promotable build also has its routing manifest.
+    expect(Object.keys(slotManifest("_slots/a").files).sort()).toEqual(
+      [...EVERY_FILE, "routing-manifest.json"]
+        .filter((f) => f !== "_app/immutable/chunks/abc.js")
+        .sort(),
+    );
+    expect(stagingBucket.files.has("_slots/a/_app/immutable/chunks/abc.js")).toBe(false);
+    // The slot is a whole build: Publish live ships every carried file.
+    await promote(gcs, "base-3", staged);
+    expect(staticBucket.files.get("en/about/index.html")?.body?.toString()).toBe(
+      "<html>about</html>",
+    );
+    expect(staticBucket.files.has("_app/immutable/chunks/abc.js")).toBe(false);
+  });
+
+  it("carries no media over: a file the build no longer references is gone from the slot", async () => {
+    const mediaRoot = await mkdtemp(join(tmpdir(), "caelo-gcs-media-"));
+    const ref = await storedMediaReference({
+      mediaRoot,
+      storageKey: "abc/orig.png",
+      path: LOGO_PATH,
+      bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 7]),
+    });
+    await writeAssetReferences(buildDir, { mediaRoot, assets: [ref] });
+    const gcs = await publisher();
+    const served = await twoStages(gcs);
+    expect(slotManifest("_slots/b").assets).toEqual([LOGO_PATH]);
+    expect(stagingBucket.files.has(`_slots/a/${LOGO_PATH}`)).toBe(true);
+
+    // The third build references it still: nothing is written for it.
+    const uploadsBefore = stagingBucket.requests.upload;
+    const keeps = await thirdUpload(gcs, served);
+    await keeps.startFrom?.(run("base-2"));
+    keeps.describe(assetReferences(buildDir, { mediaRoot, assets: [ref] }));
+    const third = await publishThird(gcs, keeps, served);
+    expect(slotManifest("_slots/a").assets).toEqual([LOGO_PATH]);
+    expect(stagingBucket.requests.upload - uploadsBefore).toBe(2); // manifest, redirect plan
+
+    // The fourth references no media: the file goes without a removal.
+    const drops = await gcs.openBuildUpload!({
+      runId: run("base-4"),
+      target: TARGET,
+      servedStagingLocation: third.stagingLocation ?? null,
+    });
+    expect(await drops.startFrom?.(run("base-3"))).toBe(true);
+    drops.describe(assetReferences(buildDir));
+    await gcs.publishStaging({
+      buildDir,
+      runId: run("base-4"),
+      target: TARGET,
+      upload: drops,
+      servedStagingLocation: third.stagingLocation ?? null,
+    });
+    expect(slotManifest("_slots/b").assets).toEqual([]);
+    expect(Object.keys(slotManifest("_slots/b").files).sort()).toEqual(EVERY_FILE);
+    expect(stagingBucket.files.has(`_slots/b/${LOGO_PATH}`)).toBe(false);
+  });
+
+  it("has no base for another run than the one staging serves: the build hands over every file", async () => {
+    const gcs = await publisher();
+    const served = await twoStages(gcs);
+    const upload = await thirdUpload(gcs, served);
+    expect(await upload.startFrom?.(run("base-1"))).toBe(false);
+    await expect(upload.remove?.("robots.txt")).rejects.toThrow(/names no base/);
+    upload.describe(assetReferences(buildDir));
+    await upload.put({ relPath: "_redirects", body: Buffer.from("# generated\n") });
+    await upload.put({
+      relPath: SECURITY_HEADERS_BUILD_FILE,
+      body: Buffer.from(SITE_HEADERS_FILE),
+    });
+    await upload.put({ relPath: "only/index.html", body: Buffer.from("<html>only</html>") });
+    await publishThird(gcs, upload, served);
+    expect(Object.keys(slotManifest("_slots/a").files).sort()).toEqual(
+      ["_redirects", SECURITY_HEADERS_BUILD_FILE, "only/index.html"].sort(),
+    );
   });
 });
 

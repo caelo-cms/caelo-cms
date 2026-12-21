@@ -24,7 +24,7 @@ Per staging target (migration 1130):
 | `stage_reference_keys` | migration 1192 (#1964): one row per key and page; written by v0.12.33 only, dropped by a later contract migration |
 | `stage_run_plugin_reads` | migration 1150 (#1883): per run, what its plugins' per-page calls read so far, for the Stage that continues it |
 | `stage_changed_keys` | the read keys the journal reports changed since the record's build, numbered; a Stage plans from them and clears what it read |
-| `stage_run_pages` | per run, each page's change (added, changed, moved, same, removed) for the Publish live review |
+| `stage_run_pages` | per run, each page's change (added, changed, moved, same, removed): what a continued build folds into the last run's (`foldLineagePageChanges`) and which pages a run built (`loadRunBuilds`). No view shows it: the Publish live review reads the snapshots and the render fingerprints (`deploy-publish-preview.ts`). A Stage of the pipeline writes none (docs/dev/stage-pipeline.md §12) |
 
 `entries` (`apps/static-generator/src/build-record/entries.ts`) is what a page
 gives the site-wide files: its sitemap entries, news and video entries, its
@@ -628,6 +628,14 @@ two), so a part holds about 2,000 URLs at most. A part whose bytes the last
 Stage shipped is kept too, so a one-page change writes its part and the index;
 a Stage that crosses a size writes every part anew under its new name. Every reader of the sitemap follows the index
 (`readWholeSitemap`, `sitemapPartOf`).
+
+An output can also take a build as the build staging serves except for what
+is written and removed after that (`BuildOutput.startFrom` / `remove`, epic
+#1872), with no call per kept file; the pipeline builds that way when a
+Stage keeps more pages than it renders ([stage-pipeline.md](./stage-pipeline.md),
+section 12). Self-hosted makes the build directory a hard-linked copy of the
+served one; for the two cloud publishers see
+[the staging slots](./gateway-hardening.md#staging-storage-and-the-ab-slots).
 
 ## Checks that keep it honest
 

@@ -10,6 +10,8 @@ import {
   lighthouseRunsFor,
   type PlanBooking,
   planAdmission,
+  RENDER_KIND,
+  RENDER_TASK_VCPU,
   SERVICE_RESERVE_VCPU,
 } from "./plan.js";
 
@@ -54,6 +56,59 @@ const helper = (lead: PlanBooking, tasks: number) =>
     vcpuPerTask: lead.vcpuPerTask,
     tasks,
   });
+
+describe("a Stage's render tasks (epic #1872)", () => {
+  const render = (tasks: number) =>
+    booking({
+      kind: RENDER_KIND,
+      cls: "immediate",
+      role: "render",
+      vcpuPerTask: RENDER_TASK_VCPU,
+      tasks,
+    });
+
+  it("count every task against the budget", () => {
+    // 14 vCPU: five render tasks and the build's carrier leave 8.
+    const build = booking({ kind: "build", cls: "immediate" });
+    const waiting = booking({
+      kind: "plugin_batch",
+      cls: "background",
+      state: "waiting",
+      vcpuPerTask: 4,
+    });
+    const plan = planAdmission(B20, [render(5), build, waiting]);
+    // 4 for the job, 2 of headroom and a check's minimum of 3 make 9: it waits for one more.
+    expect(plan.start).toEqual([]);
+    expect(plan.waiting.get(waiting.id)).toMatchObject({
+      needVcpu: 4 + HEADROOM_VCPU + CHECK_MINIMUM_VCPU,
+      freeVcpu: 8,
+      holders: { [RENDER_KIND]: 5, build: 1 },
+    });
+    expect(describeWait(plan.waiting.get(waiting.id) as never)).toContain("a Stage's render 5");
+  });
+
+  it("make a search index give helpers back when they take the budget over", () => {
+    // The index runs its lead and 5 helpers (12 vCPU of 14); a Stage's five
+    // render tasks and its carrier start anyway (immediate) and put the
+    // budget 4 over: two helpers stop after their piece.
+    const lead = index();
+    const plan = planAdmission(B20, [
+      lead,
+      helper(lead, 5),
+      render(5),
+      booking({ kind: "build", cls: "immediate" }),
+    ]);
+    expect(plan.grants.get(lead.id)).toBe(4);
+    expect(plan.widen.size).toBe(0);
+  });
+
+  it("and a quality check's share together fill the budget: a search index waits for both", () => {
+    const check = audit();
+    const plan = planAdmission(B20, [check, render(3), index({ state: "waiting" })]);
+    // 14 - (1 + its share of 10) - 3 = 0 free.
+    expect(plan.start).toEqual([]);
+  });
+});
 
 describe("the quality check's share", () => {
   it("keeps 5 Lighthouse runs free on a new project and all 15 on a large quota", () => {

@@ -19,6 +19,12 @@
  * forcing operators to learn a separate provisioning DSL. The
  * cms-provision CLI stays as the dev-iteration path; Pulumi owns the
  * production install.
+ *
+ * Epic #1872 — no render job and no pipeline bucket here: a Stage's shards
+ * are child processes of the admin container, and a run's objects live in
+ * a directory beside the builds (admin-core stage/pipeline/launcher.ts,
+ * store.ts). The cloud stacks' render job has nothing to provision on one
+ * machine.
  */
 
 import { resolve } from "node:path";

@@ -34,7 +34,7 @@ export interface CapacityJobLine {
   readonly state: "running" | "waiting";
   /** vCPU it holds or keeps free (a quality check's Lighthouse share counts). */
   readonly vcpu: number;
-  /** "6 of 32 tasks" for elastic work, "2 at once" for screenshots, null for one task. */
+  /** "6 of 32 tasks" for elastic work, "2 at once" for screenshots, "5 tasks" for a Stage's render, null for one task. */
   readonly width: string | null;
   /** Why it waits, in operator words. */
   readonly reason: string | null;
@@ -72,6 +72,7 @@ const LABELS: Readonly<Record<string, string>> = {
   site_import: "Site import",
   build: "Build",
   capture: "Screenshots",
+  stage_render: "Stage render",
 };
 
 /** The "Now" list of the ledger's bookings, running first. Pure; exported for tests. */
@@ -88,9 +89,11 @@ export function jobLines(bookings: readonly CapacityBooking[]): CapacityJobLine[
       width:
         b.kind === "capture"
           ? `${b.tasks} at once`
-          : b.wantedTasks !== null
-            ? `${b.tasks} of ${b.wantedTasks} task${b.wantedTasks === 1 ? "" : "s"}`
-            : null,
+          : b.role === "render"
+            ? `${b.tasks} task${b.tasks === 1 ? "" : "s"}`
+            : b.wantedTasks !== null
+              ? `${b.tasks} of ${b.wantedTasks} task${b.wantedTasks === 1 ? "" : "s"}`
+              : null,
       reason: b.reason,
       since: b.since,
     }));

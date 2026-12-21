@@ -35,6 +35,7 @@ import {
 import type { DeployTarget } from "@caelo-cms/static-generator";
 import { FakeFirebaseHosting } from "./fixtures/fake-firebase-hosting.js";
 import { makeBucket } from "./fixtures/fake-gcs-bucket.js";
+import { fakeSlotStorage } from "./fixtures/fake-slot-client.js";
 import { fakeStagingBucket } from "./fixtures/fake-staging-bucket.js";
 
 const PAGES = Number(process.env.BENCH_PAGES ?? 3620);
@@ -175,11 +176,14 @@ it(`#1877 upload of ${PAGES} pages, ${PROVIDER}`, async () => {
   let publisher: import("../deploy/static-publisher.js").StaticPublisher;
   if (PROVIDER === "firebase") {
     globalThis.fetch = hosting.fetch as typeof fetch;
-    setStagingBucketForTests(slots.bucket);
+    setStagingBucketForTests(slots);
     publisher = (await import("../deploy/static-publisher-firebase.js")).firebaseHostingPublisher;
   } else {
     buckets.set("bench-static", makeBucket("bench-static", { latencyMs: LATENCY_MS / 2 }));
-    buckets.set("bench-staging", makeBucket("bench-staging", { latencyMs: LATENCY_MS / 2 }));
+    const benchStaging = makeBucket("bench-staging", { latencyMs: LATENCY_MS / 2 });
+    buckets.set("bench-staging", benchStaging);
+    // The slots' per-file traffic takes the JSON API client, over a fake endpoint.
+    setStagingBucketForTests(fakeSlotStorage(benchStaging));
     publisher = (await import("../deploy/static-publisher-gcs.js")).createGcsStaticPublisher({
       computeApi: async () => {
         throw new Error("the bench publishes nothing live");

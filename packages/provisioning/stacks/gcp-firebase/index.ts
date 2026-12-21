@@ -1300,6 +1300,20 @@ new gcp.iap.WebCloudRunServiceIamMember(
 // the audit job above.
 
 // =========================================================================
+// Render job and pipeline bucket — deliberately NOT here
+// =========================================================================
+//
+// Epic #1872 — a Stage that renders enough pages runs them in the tasks of
+// one execution of a Cloud Run job (3 to 5 tasks of 1 vCPU / 2 GiB), so the
+// admin's one vCPU does not render a large site. The admin stays the only
+// process with a database: it writes a run's inputs to the private pipeline
+// bucket, the tasks read them and create their outputs there, as the job's
+// own account, which holds nothing else. The CLI owns the job, its account,
+// the bucket, its lifecycle and the grants
+// (packages/provisioning/src/render-job-setup.ts), for the same reason as
+// the audit job above.
+
+// =========================================================================
 // Scheduler tick — deliberately NOT here
 // =========================================================================
 //

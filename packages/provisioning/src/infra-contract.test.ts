@@ -20,8 +20,10 @@ describe("infrastructure contract steps", () => {
     );
   });
 
-  it("is at 33: public_role revoke (3), URL-map redirects role (4), no gateway cms_admin login (5), ops-bucket list (6), gateway proxy hops (7), quality-audit job (8), converge job (9), remote MCP (10), Google sign-in (11), project-level sign-in client (12), edge security headers (13), capture job (14), database verify-full TLS (15), MCP-Auth-Proxy (16), staging database (17), scheduler tick (18), scheduler tick as JSON (19), staging gateway (20), gateway budget and plain-gcp repairs (21), per-path Cloud Armor rules (22), site security headers on the backend bucket (23), the static bucket read for those headers (24), the quality-audit runner (25), the site-import crawler (26), the build carrier (27), the upgrader's actAs on the staging gateway (28), plugin collections (29), the visitor AI's keys (30), the CPU quota read and jobs without a fixed width (31), the plugin batch job's larger machines (32), the gateway mail keys (33)", () => {
-    expect(INFRA_CONTRACT_VERSION).toBe(33);
+  it("is at 34: public_role revoke (3), URL-map redirects role (4), no gateway cms_admin login (5), ops-bucket list (6), gateway proxy hops (7), quality-audit job (8), converge job (9), remote MCP (10), Google sign-in (11), project-level sign-in client (12), edge security headers (13), capture job (14), database verify-full TLS (15), MCP-Auth-Proxy (16), staging database (17), scheduler tick (18), scheduler tick as JSON (19), staging gateway (20), gateway budget and plain-gcp repairs (21), per-path Cloud Armor rules (22), site security headers on the backend bucket (23), the static bucket read for those headers (24), the quality-audit runner (25), the site-import crawler (26), the build carrier (27), the upgrader's actAs on the staging gateway (28), plugin collections (29), the visitor AI's keys (30), the CPU quota read and jobs without a fixed width (31), the plugin batch job's larger machines (32), the gateway mail keys (33), the render job and the pipeline bucket (34), the admin's list of the render tasks (35)", () => {
+    expect(INFRA_CONTRACT_VERSION).toBe(35);
+    expect(INFRA_CONTRACT_STEPS[35]).toContain("render job");
+    expect(INFRA_CONTRACT_STEPS[34]).toContain("#1872");
     expect(INFRA_CONTRACT_STEPS[33]).toContain("#1896");
     expect(INFRA_CONTRACT_STEPS[32]).toContain("#1776");
     expect(INFRA_CONTRACT_STEPS[31]).toContain("#1764");
@@ -63,6 +65,10 @@ describe("infrastructure contract steps", () => {
   });
 
   it("names a version a newer release added by number", () => {
-    expect(infraStepsText(33, 34)).toBe("infrastructure step 34 (see that release's notes)");
+    // One past this release's own: a step this release cannot describe.
+    const newer = INFRA_CONTRACT_VERSION + 1;
+    expect(infraStepsText(INFRA_CONTRACT_VERSION, newer)).toBe(
+      `infrastructure step ${newer} (see that release's notes)`,
+    );
   });
 });

@@ -19,7 +19,7 @@ import { describeError } from "../ai/tools/_describe-error.js";
 import { type AdminJobDeps, type KindCapacity, REPORTING_JOB_CTX } from "../reporting-jobs/kind.js";
 import type { JobOrder, ReportingJobKind } from "../reporting-jobs/protocol.js";
 import type { CapacityReading } from "./budget.js";
-import { CAPTURE_VCPU } from "./plan.js";
+import { CAPTURE_VCPU, RENDER_KIND } from "./plan.js";
 
 async function op<T>(deps: AdminJobDeps, name: string, input: unknown): Promise<T> {
   const r = await execute(deps.registry, deps.adapter, REPORTING_JOB_CTX, name, input);
@@ -171,6 +171,71 @@ export async function bookCapture(
       kind: "capture",
       subjectId: captureId,
     });
+  };
+}
+
+/** A Stage's render tasks in the ledger, while their launcher waits for them. */
+export interface RenderBooking {
+  /** Where the tasks run (the execution's name), for the Owner's card and the logs. */
+  recordExecution(execution: string): Promise<void>;
+  /**
+   * Say that the tasks still run: the booking's lease moves on. A booking
+   * the sweep took meanwhile (the admin stood still longer than its lease)
+   * is booked again.
+   */
+  renew(): Promise<void>;
+  /** Give the vCPU back. */
+  release(): Promise<void>;
+}
+
+/**
+ * Epic #1872 — book the render tasks of one Stage (an immediate job: it
+ * always starts). The launcher renews the booking while it waits for the
+ * tasks and releases it when they have ended; one whose admin died gives
+ * its vCPU back when `leaseSeconds` pass (the tick's sweep).
+ *
+ * @param runId - the deploy run whose pages the tasks render.
+ * @param tasks - the run's shards.
+ */
+export async function bookRender(
+  deps: AdminJobDeps,
+  runId: string,
+  tasks: number,
+  leaseSeconds: number,
+): Promise<RenderBooking> {
+  const book = async () =>
+    (
+      await op<{ bookingId: string }>(deps, "job_capacity.book_render", {
+        runId,
+        tasks,
+        leaseSeconds,
+      })
+    ).bookingId;
+  let bookingId = await book();
+  let execution: string | null = null;
+  const record = async () => {
+    if (execution === null) return;
+    await op(deps, "job_capacity.record_execution", { bookingId, execution });
+  };
+  return {
+    async recordExecution(name) {
+      execution = name.slice(0, 400);
+      await record();
+    },
+    async renew() {
+      const r = await op<{ renewed: boolean }>(deps, "job_capacity.renew", {
+        bookingId,
+        kind: RENDER_KIND,
+        subjectId: runId,
+        leaseSeconds,
+      });
+      if (r.renewed) return;
+      bookingId = await book();
+      await record();
+    },
+    async release() {
+      await op(deps, "job_capacity.release", { bookingId, kind: RENDER_KIND, subjectId: runId });
+    },
   };
 }
 

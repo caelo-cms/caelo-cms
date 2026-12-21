@@ -153,6 +153,13 @@ export interface StaticPublisher {
      * description. Omitted: the publisher reads the files from `buildDir`.
      */
     upload?: BuildUpload;
+    /**
+     * Epic #1872 — every file of `buildDir` by path, when the builder
+     * knows them (a pipeline Stage, `AssembledSite.files`). A publisher
+     * that serves the directory takes the list and does not walk a
+     * directory of every page. Omitted: the publisher walks.
+     */
+    files?: readonly string[];
   }): Promise<PublishSummary>;
 
   /**
@@ -177,10 +184,18 @@ export interface StaticPublisher {
     sourceBuildDir: string;
     /**
      * The staged run's `publish_summary.location` — where its artefact
-     * lives on publishers that keep it remotely (Firebase: the Hosting
-     * version, finalized and never released before). Null when it recorded none.
+     * lives on publishers that keep it remotely (GCS: its staging slot;
+     * Firebase: the Stage's Hosting version, which names only what that
+     * Stage changed). Null when it recorded none.
      */
     sourceLocation: string | null;
+    /**
+     * Epic #1872 — the staged run's staging slot (`publish_summary.stagingLocation`,
+     * `_slots/a`): the full staged build, which Firebase's Publish live
+     * reads its files and config from. Null when it recorded none (a run
+     * staged before slots existed).
+     */
+    sourceStagingLocation?: string | null;
     fromTarget: DeployTarget;
     toTarget: DeployTarget;
     /** site_defaults.site_base_url — the absolute base of the
@@ -200,6 +215,33 @@ export interface StaticPublisher {
      */
     beforeRelease?: () => Promise<void>;
   }): Promise<PromoteSummary>;
+
+  /**
+   * Epic #1872 — bring the staging slot `servedLocation` does not name level
+   * with the build at `servedLocation` (staging-slots.ts `levelIdleSlot`),
+   * right after a Stage recorded that build: the next Stage then carries
+   * nothing over. `renew` keeps the slot's lease while it runs. Present on
+   * the publishers whose Stages fill staging slots (GCS, Firebase).
+   */
+  levelStagingSlot?(args: {
+    readonly servedLocation: string;
+    readonly renew: () => Promise<void>;
+  }): Promise<{ readonly written: number; readonly unchanged: number; readonly deleted: number }>;
+
+  /**
+   * Epic #1872 — called once a Stage is recorded: delete what the provider
+   * keeps of the staged builds in `locations` (earlier Stages' recorded
+   * `publish_summary.location`s) that nothing reads any more. Never
+   * `keepLocation` (the recorded Stage: Publish live ships it), never what
+   * is live. A location already gone counts as done; one that fails is
+   * reported, and the next Stage tries it again. Present where a Stage
+   * leaves something behind that is not overwritten (Firebase: a Hosting
+   * version per Stage).
+   */
+  retireStagedBuilds?(args: { keepLocation: string; locations: readonly string[] }): Promise<{
+    readonly retired: readonly string[];
+    readonly failed: readonly { readonly location: string; readonly error: string }[];
+  }>;
 
   /**
    * Sync a prior succeeded build's artifact into the destination's
@@ -346,6 +388,11 @@ export interface BuildUploadFile {
   /** Build-relative, `/`-separated — the served path. */
   readonly relPath: string;
   readonly body: Uint8Array;
+  /**
+   * `body`'s Hosting gzip, checked to inflate to `body` (`BuildFileWrite.gzip`):
+   * a publisher that keeps files gzipped takes it and hashes it itself.
+   */
+  readonly gzip?: Uint8Array;
   /** Set when the extension does not say (a bare-slug page) or a static file declares it. */
   readonly contentType?: string;
   /**
@@ -379,6 +426,12 @@ export interface BuildUpload {
   /** Give the upload up (the build failed); nothing it took is served. */
   abort(): Promise<void>;
   /**
+   * Epic #1872 — resolves once the upload is open, for an upload still
+   * being opened (deferred-upload.ts): {@link keepsFrom} and
+   * {@link keepsFromRuns} are read after it. Absent: it is open.
+   */
+  ready?(): Promise<void>;
+  /**
    * Epic #1872 (#1881) — the run whose files this upload can take over
    * unread ({@link keep}): the build staging serves now, which an
    * incremental Stage plans from. Null or absent: none (a Stage then builds
@@ -406,6 +459,22 @@ export interface BuildUpload {
    * next one keeps what was recorded.
    */
   checkpoint?(opts: { readonly final: boolean }): Promise<void>;
+  /**
+   * Epic #1872 — make this build the build of run `baseRunId` (the one
+   * staging serves), except for what is put, kept from another run or
+   * removed after this call: the build hands over only what changed, not a
+   * call per file of the site. Before the first file. False: the upload has
+   * no such base, and the build hands over every file.
+   */
+  startFrom?(baseRunId: string): Promise<boolean>;
+  /**
+   * With a base ({@link startFrom}): the bytes the served build has at
+   * `relPath`, null when it has none (the Stage patches its routing
+   * manifest). Every upload with {@link startFrom} has it.
+   */
+  readBase?(relPath: string): Promise<Uint8Array | null>;
+  /** With a base ({@link startFrom}): `relPath` is not part of this build. */
+  remove?(relPath: string): Promise<void>;
 }
 
 /** Input of {@link StaticPublisher.syncRedirects}. */

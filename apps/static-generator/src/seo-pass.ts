@@ -102,7 +102,9 @@ import {
 import type { ContentStates, RecordedState } from "./content-states.js";
 import type { MediaPass, OgImageOutcome } from "./media-pass.js";
 import type { RenderFailure } from "./nested-modules-pass.js";
-import { sitemapImageLines, sitemapImagesOf } from "./sitemap-images.js";
+import { type HeadFieldRow, readSeoBundleRows, type SeoBundleRow } from "./seo-rows.js";
+import { type SitemapUrlEntry, sitemapUrlBlock } from "./sitemap-entry.js";
+import { sitemapImagesOf } from "./sitemap-images.js";
 import { sitemapPartNames } from "./sitemap-index.js";
 import {
   ExtraSitemaps,
@@ -246,30 +248,6 @@ export interface SeoPageEntries {
   readonly readKeys?: readonly string[];
 }
 
-/** A JSON value bound as one jsonb parameter. */
-function jsonb(value: unknown): ReturnType<typeof sql> {
-  return sql`(${JSON.stringify(value)}::text)::jsonb`;
-}
-
-/** The `pages_seo` head columns of a bundle row (#1752). */
-interface HeadFieldRow {
-  seo_title: string;
-  meta_description: string;
-  og_title: string;
-  og_description: string;
-  noindex: boolean;
-  nofollow: boolean;
-  noarchive: boolean;
-  nosnippet: boolean;
-  noimageindex: boolean;
-  max_snippet: number | string | null;
-  max_image_preview: string;
-  max_video_preview: number | string | null;
-  value_origins: unknown;
-  autofilled_at: Date | string | null;
-  optimized_at: Date | string | null;
-}
-
 /**
  * A row's head fields. Every write checks them, so a value that fails here
  * was written past the ops: the build refuses it instead of guessing.
@@ -338,6 +316,12 @@ export async function prepareSeoPass(args: {
   media: MediaPass;
   /** Every page this build renders (page 1 of each paginated overview). */
   pageIds: readonly string[];
+  /**
+   * Epic #1872 (the Stage pipeline) — the pages' SEO rows, read already
+   * ({@link readSeoBundleRows}): a shard gets them with its chunk. Absent:
+   * the pass reads them.
+   */
+  rows?: readonly SeoBundleRow[];
   settings: SiteSeoSettings;
   /** The target's page emission style (v0.2.85). Every URL of the pass
    *  — canonical, sitemap `<loc>`, plugin hreflang — follows it (#590). */
@@ -374,57 +358,16 @@ export async function prepareSeoPass(args: {
   const urlArgs = { siteBaseUrl: settings.siteBaseUrl, pageUrlStyle };
 
   // Every page's sidecar SEO row — by id: slugs repeat across parents
-  // once pages nest (epic #690). One statement, the ids bound as jsonb.
+  // once pages nest (epic #690).
   const seoBundles: PageSeoBundle[] = [];
   const BUNDLE_BATCH = 1000;
   for (let at = 0; at < args.pageIds.length; at += BUNDLE_BATCH) {
     const ids = args.pageIds.slice(at, at + BUNDLE_BATCH);
-    // A page without a row reads as the column defaults (migrations 0027,
-    // 0894): the coalesces below spell those defaults where the LEFT JOIN
-    // finds no row.
-    const rows = (await tx.execute(sql`
-      SELECT
-        p.id::text AS page_id, p.slug, p.current_path, p.title, p.short_title,
-        coalesce(s.seo_title, '') AS seo_title,
-        coalesce(s.meta_description, '') AS meta_description,
-        coalesce(s.og_title, '') AS og_title,
-        coalesce(s.og_description, '') AS og_description,
-        coalesce(s.noindex, false) AS noindex,
-        coalesce(s.nofollow, false) AS nofollow,
-        coalesce(s.noarchive, false) AS noarchive,
-        coalesce(s.nosnippet, false) AS nosnippet,
-        coalesce(s.noimageindex, false) AS noimageindex,
-        s.max_snippet, coalesce(s.max_image_preview, 'large') AS max_image_preview,
-        s.max_video_preview, coalesce(s.value_origins, '{}'::jsonb) AS value_origins,
-        s.autofilled_at, s.optimized_at,
-        coalesce(s.changefreq, 'weekly') AS changefreq,
-        coalesce(s.priority, 0.5) AS priority,
-        s.canonical_url AS canonical_override,
-        s.og_image_asset_id::text AS og_image_asset_id,
-        pt.definition->'seo' AS type_seo, pt.id::text AS page_type_id,
-        p.updated_at, p.first_published_at,
-        GREATEST(p.updated_at, s.updated_at, pt.updated_at) AS own_rows_at
-      FROM pages p
-      JOIN page_types pt ON pt.id = p.page_type_id
-      LEFT JOIN pages_seo s ON s.page_id = p.id
-      WHERE p.id IN (SELECT jsonb_array_elements_text(${jsonb(ids)})::uuid)
-        AND p.deleted_at IS NULL
-    `)) as unknown as (HeadFieldRow & {
-      page_id: string;
-      slug: string;
-      current_path: string;
-      title: string;
-      short_title: string;
-      type_seo: unknown;
-      page_type_id: string;
-      changefreq: string;
-      priority: number | string;
-      canonical_override: string | null;
-      og_image_asset_id: string | null;
-      updated_at: Date | string;
-      first_published_at: Date | string | null;
-      own_rows_at: Date | string;
-    })[];
+    const wanted = args.rows === undefined ? null : new Set(ids);
+    const rows =
+      wanted === null
+        ? await readSeoBundleRows(tx, ids)
+        : (args.rows ?? []).filter((r) => wanted.has(r.page_id));
     const iso = (v: Date | string): string => (v instanceof Date ? v.toISOString() : String(v));
     for (const r of rows) {
       seoBundles.push({
@@ -979,28 +922,23 @@ export async function prepareSeoPass(args: {
         const lastmod = contentStates.changedAt(b.pageId);
         const urlEntry = (
           loc: string,
-          alternates: readonly string[],
+          alternates: SitemapUrlEntry["alternates"],
           images: readonly string[] = [],
         ): string =>
-          [
-            "  <url>",
-            `    <loc>${enc(loc)}</loc>`,
-            ...alternates,
-            ...sitemapImageLines(images),
-            `    <lastmod>${lastmod}</lastmod>`,
-            `    <changefreq>${b.changefreq}</changefreq>`,
-            `    <priority>${b.priority.toFixed(1)}</priority>`,
-            "  </url>",
-          ].join("\n");
+          sitemapUrlBlock({
+            loc,
+            alternates,
+            images,
+            lastmod,
+            changefreq: b.changefreq,
+            priority: b.priority,
+          });
         // #391 — contributed xhtml alternates (hreflang) inside the
         // page's <url> entry, sorted for deterministic output. Follow-up
         // pages carry none: the alternates are page 1's twins.
         const alternates = [...(contributions.sitemap.get(b.pageId)?.alternates ?? [])]
           .sort((x, y) => x.hreflang.localeCompare(y.hreflang))
-          .map(
-            (a) =>
-              `    <xhtml:link rel="alternate" hreflang="${enc(a.hreflang)}" href="${enc(a.href)}" />`,
-          );
+          .map((a) => ({ hreflang: a.hreflang, href: a.href }));
         const images = imagesOf.get(b.pageId) ?? [];
         const canonical = absolute(url);
         const ownUrl = own.get(b.pageId);
@@ -1134,14 +1072,6 @@ export function isSitemapEntry(
   notFoundPageId: string | null,
 ): boolean {
   return !page.noindex && page.pageId !== notFoundPageId;
-}
-
-function enc(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 /**
@@ -1308,3 +1238,5 @@ export async function readRobotsRules(tx: TransactionRunner): Promise<RobotsRule
   }
   return parsed.data;
 }
+
+export { readSeoBundleRows, type SeoBundleRow };

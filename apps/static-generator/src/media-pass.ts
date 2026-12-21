@@ -96,6 +96,15 @@ const FS_PARALLELISM = 32;
 export type MediaDelivery = "reference" | "link";
 
 /**
+ * Epic #1872 (the Stage pipeline) — how a pass treats the stored files:
+ * a {@link MediaDelivery}, or `listed` in a shard, which has no media store
+ * to look at: it names each file by its stored digest and the coordinator,
+ * which resolves the same references over the same rows, checks that the
+ * files exist when it takes the pages in.
+ */
+export type MediaPresence = MediaDelivery | "listed";
+
+/**
  * What a reference no asset or variant answers does to the build:
  * `refuse` stops it ({@link BuildRefusal}); `report` (a full staging
  * build, #1604) ships it as written and returns it from
@@ -130,7 +139,22 @@ export type OgImageOutcome =
   | { readonly kind: "missing" }
   | { readonly kind: "reference" };
 
-interface VariantRow {
+/**
+ * Epic #1872 (the Stage pipeline) — where a pass reads an asset's variants:
+ * the database (a build that reads it itself), or the media table a shard
+ * was handed with its bundle.
+ */
+export interface MediaVariantSource {
+  /** Every variant of the live assets with these slugs; each row's `ref` is its slug. */
+  bySlugs(slugs: readonly string[]): Promise<MediaVariantRow[]>;
+  /** Every variant of the live assets with these ids; each row's `ref` is its asset id. */
+  byIds(ids: readonly string[]): Promise<MediaVariantRow[]>;
+  /** The variant a share image is published as (see {@link MediaPass.publishOgImage}); `ref` is the slug. */
+  ogImage(assetId: string): Promise<MediaVariantRow | undefined>;
+}
+
+/** One variant of an asset, as the pass reads it. */
+export interface MediaVariantRow {
   asset_id: string;
   /** The asset's library identity, for the missing-file error. */
   slug: string;
@@ -156,7 +180,7 @@ interface VariantRow {
 interface ResolvedRef {
   ref: string;
   isSlug: boolean;
-  variants: Map<string, VariantRow>;
+  variants: Map<string, MediaVariantRow>;
   /** A reference image (#531): resolved, never published. */
   reference: boolean;
 }
@@ -187,16 +211,83 @@ const VARIANT_COLUMNS = sql`
   ma.usage_count, ma.visibility,
   mv.content_sha256, mv.gzip_sha256, mv.gzip_size, mv.digest_profile`;
 
+/** {@link MediaVariantSource} over the database: two batched reads and the share image's pick. */
+export function databaseMediaSource(tx: TransactionRunner): MediaVariantSource {
+  return {
+    // One statement each, the refs bound as one jsonb array (Bun SQL does
+    // not splat a JS array into a Postgres array).
+    bySlugs: async (slugs) =>
+      (await tx.execute(sql`
+        SELECT ${VARIANT_COLUMNS}, ma.slug AS ref
+        FROM media_assets ma
+        JOIN media_variants mv ON mv.asset_id = ma.id
+        WHERE ma.slug IN (SELECT jsonb_array_elements_text(${jsonb(slugs)}))
+          AND ma.deleted_at IS NULL
+      `)) as unknown as MediaVariantRow[],
+    byIds: async (ids) =>
+      (await tx.execute(sql`
+        SELECT ${VARIANT_COLUMNS}, mv.asset_id::text AS ref
+        FROM media_variants mv
+        JOIN media_assets ma ON ma.id = mv.asset_id
+        WHERE mv.asset_id IN (SELECT jsonb_array_elements_text(${jsonb(ids)})::uuid)
+          AND ma.deleted_at IS NULL
+      `)) as unknown as MediaVariantRow[],
+    ogImage: async (assetId) => {
+      const rows = (await tx.execute(sql`
+        SELECT ${VARIANT_COLUMNS}, ma.slug AS ref
+        FROM media_variants mv
+        JOIN media_assets ma ON ma.id = mv.asset_id
+        WHERE mv.asset_id = ${assetId}::uuid
+          AND ma.deleted_at IS NULL
+        ORDER BY
+          CASE
+            WHEN mv.variant = 'orig' AND mv.format = ANY(${textArray([...SHARE_IMAGE_ORIG_FORMATS])})
+              AND mv.size_bytes <= ${SHARE_IMAGE_ORIG_MAX_BYTES} THEN 0
+            WHEN mv.variant = 'webp-1200' THEN 1
+            WHEN mv.variant = 'webp-1600' THEN 2
+            WHEN mv.variant = 'webp-800'  THEN 3
+            WHEN mv.variant = 'orig'      THEN 4
+            ELSE 5
+          END
+        LIMIT 1
+      `)) as unknown as MediaVariantRow[];
+      return rows[0];
+    },
+  };
+}
+
+/**
+ * The rank of a variant as a share image: the order {@link databaseMediaSource}
+ * picks by, for a source that picks over rows it holds.
+ */
+export function shareImageRank(v: {
+  readonly variant: string;
+  readonly format: string;
+  readonly size_bytes: number | string;
+}): number {
+  if (
+    v.variant === "orig" &&
+    (SHARE_IMAGE_ORIG_FORMATS as readonly string[]).includes(v.format) &&
+    Number(v.size_bytes) <= SHARE_IMAGE_ORIG_MAX_BYTES
+  )
+    return 0;
+  if (v.variant === "webp-1200") return 1;
+  if (v.variant === "webp-1600") return 2;
+  if (v.variant === "webp-800") return 3;
+  if (v.variant === "orig") return 4;
+  return 5;
+}
+
 /**
  * The media of one build: resolves refs batch by batch, rewrites the
  * pages' media URLs, and collects the files the build references.
  */
 export class MediaPass {
-  readonly #tx: TransactionRunner;
+  readonly #source: MediaVariantSource;
   readonly #buildDir: string;
   readonly #mediaRoot: string;
   readonly #settings: MediaSettings;
-  readonly #delivery: MediaDelivery;
+  readonly #delivery: MediaPresence;
   readonly #unresolved: UnresolvedMediaPolicy;
   readonly #resolved = new Map<string, ResolvedRef>();
   /** `${ref}|${variant}` → published build-relative path. */
@@ -206,16 +297,17 @@ export class MediaPass {
   readonly #variantsByRef = new Map<string, ImageVariantInfo[]>();
   readonly #cdnManifest = new Map<string, ManifestEntry>();
 
-  constructor(args: {
-    tx: TransactionRunner;
-    buildDir: string;
-    /** Absolute filesystem path to the storage root (`MEDIA_ROOT_DIR`). */
-    mediaRoot: string;
-    settings: MediaSettings;
-    delivery: MediaDelivery;
-    unresolved: UnresolvedMediaPolicy;
-  }) {
-    this.#tx = args.tx;
+  constructor(
+    args: {
+      buildDir: string;
+      /** Absolute filesystem path to the storage root (`MEDIA_ROOT_DIR`). */
+      mediaRoot: string;
+      settings: MediaSettings;
+      delivery: MediaPresence;
+      unresolved: UnresolvedMediaPolicy;
+    } & ({ tx: TransactionRunner } | { source: MediaVariantSource }),
+  ) {
+    this.#source = "source" in args ? args.source : databaseMediaSource(args.tx);
     this.#buildDir = args.buildDir;
     this.#mediaRoot = resolve(args.mediaRoot);
     this.#settings = args.settings;
@@ -417,25 +509,7 @@ export class MediaPass {
    * from the media store stops every build.
    */
   async publishOgImage(assetId: string): Promise<OgImageOutcome> {
-    const rows = (await this.#tx.execute(sql`
-      SELECT ${VARIANT_COLUMNS}, ma.slug AS ref
-      FROM media_variants mv
-      JOIN media_assets ma ON ma.id = mv.asset_id
-      WHERE mv.asset_id = ${assetId}::uuid
-        AND ma.deleted_at IS NULL
-      ORDER BY
-        CASE
-          WHEN mv.variant = 'orig' AND mv.format = ANY(${textArray([...SHARE_IMAGE_ORIG_FORMATS])})
-            AND mv.size_bytes <= ${SHARE_IMAGE_ORIG_MAX_BYTES} THEN 0
-          WHEN mv.variant = 'webp-1200' THEN 1
-          WHEN mv.variant = 'webp-1600' THEN 2
-          WHEN mv.variant = 'webp-800'  THEN 3
-          WHEN mv.variant = 'orig'      THEN 4
-          ELSE 5
-        END
-      LIMIT 1
-    `)) as unknown as VariantRow[];
-    const v = rows[0];
+    const v = await this.#source.ogImage(assetId);
     if (!v) {
       if (this.#unresolved === "report") return { kind: "missing" };
       throw new BuildRefusal(
@@ -498,33 +572,14 @@ export class MediaPass {
     if (entries.length === 0) return;
     const slugs = entries.filter(([, e]) => e.isSlug).map(([r]) => r);
     const ids = entries.filter(([, e]) => !e.isSlug).map(([r]) => r);
-    const rows: VariantRow[] = [];
     // Slug refs resolve via `media_assets.slug` (unique among live rows);
-    // legacy id refs by asset id. One statement each, the refs bound as one
-    // jsonb array (Bun SQL does not splat a JS array into a Postgres array).
-    if (slugs.length > 0) {
-      rows.push(
-        ...((await this.#tx.execute(sql`
-          SELECT ${VARIANT_COLUMNS}, ma.slug AS ref
-          FROM media_assets ma
-          JOIN media_variants mv ON mv.asset_id = ma.id
-          WHERE ma.slug IN (SELECT jsonb_array_elements_text(${jsonb(slugs)}))
-            AND ma.deleted_at IS NULL
-        `)) as unknown as VariantRow[]),
-      );
-    }
-    if (ids.length > 0) {
-      rows.push(
-        ...((await this.#tx.execute(sql`
-          SELECT ${VARIANT_COLUMNS}, mv.asset_id::text AS ref
-          FROM media_variants mv
-          JOIN media_assets ma ON ma.id = mv.asset_id
-          WHERE mv.asset_id IN (
-              SELECT jsonb_array_elements_text(${jsonb(ids.filter((id) => MEDIA_UUID_RE.test(id)))})::uuid)
-            AND ma.deleted_at IS NULL
-        `)) as unknown as VariantRow[]),
-      );
-    }
+    // legacy id refs by asset id.
+    const rows: MediaVariantRow[] = [
+      ...(slugs.length > 0 ? await this.#source.bySlugs(slugs) : []),
+      ...(ids.length > 0
+        ? await this.#source.byIds(ids.filter((id) => MEDIA_UUID_RE.test(id)))
+        : []),
+    ];
     const fresh: ResolvedRef[] = entries.map(([ref, e]) => ({
       ref,
       isSlug: e.isSlug,
@@ -584,10 +639,10 @@ export class MediaPass {
    * Stage names all of them.
    */
   async #publishVariants(
-    items: readonly { ref: string; isSlug: boolean; row: VariantRow }[],
-  ): Promise<{ missingFiles: { row: VariantRow; variants: string[] }[] }> {
-    const missing = new Map<string, { row: VariantRow; variants: string[] }>();
-    const noteMissing = (row: VariantRow): void => {
+    items: readonly { ref: string; isSlug: boolean; row: MediaVariantRow }[],
+  ): Promise<{ missingFiles: { row: MediaVariantRow; variants: string[] }[] }> {
+    const missing = new Map<string, { row: MediaVariantRow; variants: string[] }>();
+    const noteMissing = (row: MediaVariantRow): void => {
       const entry = missing.get(row.asset_id) ?? { row, variants: [] };
       entry.variants.push(row.variant);
       missing.set(row.asset_id, entry);
@@ -600,7 +655,9 @@ export class MediaPass {
       items.filter((i) => i.row.content_sha256 === null),
       FS_PARALLELISM,
       async (item) => {
-        if (await isFile(this.#sourcePath(item.row.storage_key))) undigested.push(item);
+        // A shard cannot look: the row has no digest either way.
+        if (this.#delivery === "listed" || (await isFile(this.#sourcePath(item.row.storage_key))))
+          undigested.push(item);
         else noteMissing(item.row);
       },
     );
@@ -669,6 +726,8 @@ export class MediaPass {
    * the kernel copies it). False when the stored file is gone.
    */
   async #deliver(source: string, relPath: string): Promise<boolean> {
+    // A shard has no media store: the coordinator checks the files.
+    if (this.#delivery === "listed") return true;
     if (this.#delivery === "reference") return isFile(source);
     const target = join(this.#buildDir, relPath);
     await mkdir(dirname(target), { recursive: true });
@@ -712,7 +771,7 @@ async function isFile(path: string): Promise<boolean> {
  * way the operator and the AI know it, and the way back (CLAUDE.md §11).
  */
 function missingMediaFilesError(
-  missing: readonly { row: VariantRow; variants: readonly string[] }[],
+  missing: readonly { row: MediaVariantRow; variants: readonly string[] }[],
   mediaRoot: string,
 ): string {
   const assets = missing.map(({ row, variants }) => {

@@ -23,7 +23,7 @@
  * history and ≈0.4·N pending ones spread over 20 open chats on the shared
  * draft; an owner and five editors with sessions; twenty Power-MCP tokens.
  *
- * #1390 — every shipped plugin is active, with the site data its
+ * #1390 — every shipped plugin is active (`--plugins` picks fewer, #1872), with the site data its
  * background work and render hooks need: a video module embedding a
  * third-party player on every 20th page (the consent-manager's scans and
  * change consumer judge it), the placeholders of every plugin component
@@ -43,7 +43,9 @@ import {
   seedHistoryShape,
 } from "../../packages/admin-core/src/__tests__/rows-read/history-shape.ts";
 import { registerAdminOps } from "../../packages/admin-core/src/register.ts";
-import { COMPONENT_PLUGIN_SLUGS, SHIPPED_PLUGINS } from "./plugins.ts";
+import { articleBodySql, moduleCss } from "./page-weight.ts";
+import { COMPONENT_PLUGIN_SLUGS, draftPluginTables, selectPlugins } from "./plugins.ts";
+import { HEADER_MENU_LIST } from "./stage-client.ts";
 
 /** What the runner needs to drive the seeded site. */
 export interface ScaleGateFixture {
@@ -101,6 +103,147 @@ function argValue(flag: string, fallback: string): string {
   return i >= 0 && process.argv[i + 1] ? (process.argv[i + 1] as string) : fallback;
 }
 
+/** Runs one Query API operation; throws with its error. */
+type RunOp = <T>(ctx: ExecutionContext, name: string, input: unknown) => Promise<T>;
+
+const HEADER_MENU_ENTRIES = 8;
+/** Second-level entries under each header menu entry (searchVIU's header is a mega menu). */
+const HEADER_MENU_CHILDREN = 7;
+const FOOTER_LINKS = 24;
+
+/**
+ * `--header-menu`: the chrome of searchVIU's pages on the site-default
+ * layout every template of the fixture binds. Header: a module showing the
+ * shared menu (a mega menu, entries with children), then
+ * international-site's language switcher with its German label (as
+ * `translate_chrome` writes it). Footer: a module showing a shared list of
+ * links. Each with its own stylesheet. Through the real operations, like
+ * the rest of the structure. Without international-site, no switcher.
+ */
+async function seedChrome(
+  op: RunOp,
+  ownerCtx: ExecutionContext,
+  pages: ReadonlyArray<{ readonly id: string }>,
+  languageSwitcher: boolean,
+): Promise<void> {
+  const linkTo = (i: number) => {
+    const page = pages[i];
+    if (!page) throw new Error(`--header-menu needs at least ${i + 1} pages to link`);
+    return { href: `caelo:page/${page.id}` };
+  };
+  const children = HEADER_MENU_ENTRIES * HEADER_MENU_CHILDREN;
+  const { lists } = await op<{ lists: { id: string; slug: string }[] }>(SYS, "lists.upsert_many", {
+    lists: [
+      {
+        slug: HEADER_MENU_LIST,
+        name: "Main menu",
+        purpose: "Main navigation in the site header",
+        type: "menu",
+        items: Array.from({ length: HEADER_MENU_ENTRIES }, (_, i) => ({
+          node: "entry",
+          values: { label: `Topic ${i + 1}`, link: linkTo(10 + i) },
+          children: Array.from({ length: HEADER_MENU_CHILDREN }, (_, j) => ({
+            node: "entry",
+            values: {
+              label: `Topic ${i + 1}, subject ${j + 1}`,
+              link: linkTo(10 + HEADER_MENU_ENTRIES + i * HEADER_MENU_CHILDREN + j),
+            },
+          })),
+        })),
+      },
+      {
+        slug: "sg-footer-links",
+        name: "Footer links",
+        purpose: "Links in the site footer",
+        type: "links",
+        items: Array.from({ length: FOOTER_LINKS }, (_, i) => ({
+          node: "link",
+          values: { label: `Link ${i + 1}`, link: linkTo(10 + HEADER_MENU_ENTRIES + children + i) },
+        })),
+      },
+    ],
+  });
+  const listRef = (slug: string) => {
+    const id = lists.find((l) => l.slug === slug)?.id;
+    if (!id) throw new Error(`lists.upsert_many did not return ${slug}`);
+    return `caelo:list/${id}`;
+  };
+  const nav = await op<{ moduleId: string }>(SYS, "modules.create", {
+    slug: "sg-main-nav",
+    displayName: "Main navigation",
+    description: "The site header's navigation: the main menu.",
+    kind: "chrome",
+    html:
+      '<nav class="main-menu"><a class="main-menu-logo" href="/">Scale gate</a><ul>{{#menu}}<li class="main-menu-entry"><a href="{{link}}">{{label}}</a>' +
+      '<ul class="main-menu-panel">{{#children}}<li><a href="{{link}}">{{label}}</a></li>{{/children}}</ul></li>{{/menu}}</ul>' +
+      '<a class="main-menu-cta" href="/news-1/">Book a demo</a></nav>',
+    css: moduleCss("main-menu", 12),
+    fields: [
+      {
+        name: "menu",
+        kind: "list",
+        label: "Menu",
+        listType: "menu",
+        bind: "shared",
+        list: listRef(HEADER_MENU_LIST),
+      },
+    ],
+  });
+  const footer = await op<{ moduleId: string }>(SYS, "modules.create", {
+    slug: "sg-footer",
+    displayName: "Footer",
+    description: "The site footer: links and the copyright line.",
+    kind: "chrome",
+    html: '<nav class="footer-links">{{#links}}<a href="{{link}}">{{label}}</a>{{/links}}</nav><p>All rights reserved</p>',
+    css: moduleCss("footer-links", 4),
+    fields: [
+      {
+        name: "links",
+        kind: "list",
+        label: "Links",
+        listType: "links",
+        bind: "shared",
+        list: listRef("sg-footer-links"),
+      },
+    ],
+  });
+  const { defaults } = await op<{ defaults: { defaultLayoutId: string } | null }>(
+    SYS,
+    "site_defaults.get",
+    {},
+  );
+  if (!defaults) throw new Error("site_defaults has no row: migrate the database first");
+  const layoutId = defaults.defaultLayoutId;
+  await op(SYS, "layout_modules.set", { layoutId, blockName: "header", moduleIds: [nav.moduleId] });
+  await op(SYS, "layout_modules.set", {
+    layoutId,
+    blockName: "footer",
+    moduleIds: [footer.moduleId],
+  });
+  if (!languageSwitcher) return;
+  await op(ownerCtx, "modules.insert_from_plugin_template", {
+    plugin: "international-site",
+    template: "language-switcher",
+    displayName: "Language switcher",
+    place: { target: { kind: "layout", layoutId }, blockName: "header", position: "bottom" },
+  });
+  const variants = await runPluginOperation({
+    invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+    pluginSlug: "international-site",
+    operationName: "set_chrome_variants",
+    args: {
+      variants: [
+        {
+          targetKey: `layout:${layoutId}:header:1`,
+          localeCode: "de",
+          values: { nav_label: "Sprache" },
+        },
+      ],
+    },
+  });
+  if (!variants.ok) throw new Error(`set_chrome_variants: ${variants.error.message}`);
+}
+
 async function main(): Promise<void> {
   if (process.env.CAELO_SCALE_GATE_THROWAWAY_DB !== "1") {
     throw new Error(
@@ -130,6 +273,20 @@ async function main(): Promise<void> {
   const historyFactor = Number.parseFloat(argValue("--history-factor", "1"));
   if (!Number.isFinite(historyFactor) || historyFactor <= 0)
     throw new Error("--history-factor must be a positive number");
+  const headerMenu = process.argv.includes("--header-menu");
+  // Epic #1872 — the plugins the site runs with: all (the gate's shape),
+  // none (the core alone) or a comma list. What a plugin's site data needs
+  // (locales, language versions, placeholders, template copies, ratings,
+  // draft plugin rows) is seeded only for an active plugin.
+  const plugins = selectPlugins(argValue("--plugins", "all"));
+  const active = new Set(plugins.map((p) => p.slug));
+  // Epic #1872 — the article's text per page, in KB (default: 0.6 KB of
+  // lorem ipsum, what the flow budget's sites are recorded with).
+  const articleKbArg = argValue("--article-kb", "");
+  const articleKb = articleKbArg === "" ? null : Number.parseFloat(articleKbArg);
+  if (articleKb !== null && (!Number.isFinite(articleKb) || articleKb <= 0 || articleKb > 200)) {
+    throw new Error("--article-kb must be a number of KB between 0 and 200");
+  }
   const sources = Math.round(n * 0.7);
   const variants = n - sources;
   const started = Date.now();
@@ -202,34 +359,39 @@ async function main(): Promise<void> {
     });
     step("people + AI provider");
 
-    // --- Every shipped plugin, active (#1390). Newsletter sends mail, so
-    // its activation needs a configured transport first (#1332). Nothing
-    // listens on the port: the load subscribes nobody, so nothing is sent.
-    await op(SYS, "email_config.set", {
-      transport: "smtp",
-      fromAddress: "news@scale-gate.example",
-      config: { host: "127.0.0.1", port: 2525, secure: false },
-    });
+    // --- The chosen plugins, active (every shipped one by default, #1390).
+    // Newsletter sends mail, so its activation needs a configured transport
+    // first (#1332). Nothing listens on the port: the load subscribes
+    // nobody, so nothing is sent.
+    if (active.has("newsletter")) {
+      await op(SYS, "email_config.set", {
+        transport: "smtp",
+        fromAddress: "news@scale-gate.example",
+        config: { host: "127.0.0.1", port: 2525, secure: false },
+      });
+    }
     const report = await bootstrap({
       infra: { adapter, registry },
       pluginsRoot: "/dev/null/unused",
       systemActorId: SYSTEM_ACTOR_ID,
-      testPlugins: SHIPPED_PLUGINS.map((definition) => ({ definition })),
+      testPlugins: plugins.map((definition) => ({ definition })),
     });
-    if (report.failed.length > 0 || report.loaded.length !== SHIPPED_PLUGINS.length)
+    if (report.failed.length > 0 || report.loaded.length !== plugins.length)
       throw new Error(`plugin bootstrap: ${JSON.stringify(report)}`);
-    const locales = await runPluginOperation({
-      invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
-      pluginSlug: "international-site",
-      operationName: "set_locales",
-      args: {
-        locales: [
-          { code: "en", displayName: "English", urlStrategy: "none", isDefault: true },
-          { code: "de", displayName: "Deutsch", urlStrategy: "subdirectory", isDefault: false },
-        ],
-      },
-    });
-    if (!locales.ok) throw new Error(`set_locales: ${locales.error.message}`);
+    if (active.has("international-site")) {
+      const locales = await runPluginOperation({
+        invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+        pluginSlug: "international-site",
+        operationName: "set_locales",
+        args: {
+          locales: [
+            { code: "en", displayName: "English", urlStrategy: "none", isDefault: true },
+            { code: "de", displayName: "Deutsch", urlStrategy: "subdirectory", isDefault: false },
+          ],
+        },
+      });
+      if (!locales.ok) throw new Error(`set_locales: ${locales.error.message}`);
+    }
     // #1829 — a form is a module; save_forms registers the fields it sends.
     const formModule = await op<{ moduleId: string }>(SYS, "modules.create", {
       slug: "sg-contact-form",
@@ -240,14 +402,16 @@ async function main(): Promise<void> {
         '<button type="submit"></button><p data-form-status><span data-form-sent hidden></span>' +
         "<span data-form-error hidden></span></p></form>",
     });
-    const form = await runPluginOperation({
-      invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
-      pluginSlug: "forms",
-      operationName: "save_forms",
-      args: { moduleIds: [formModule.moduleId] },
-    });
-    if (!form.ok) throw new Error(`save_forms: ${form.error.message}`);
-    step(`plugins (${report.loaded.map((p) => p.slug).join(", ")}) + locales + form`);
+    if (active.has("forms")) {
+      const form = await runPluginOperation({
+        invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+        pluginSlug: "forms",
+        operationName: "save_forms",
+        args: { moduleIds: [formModule.moduleId] },
+      });
+      if (!form.ok) throw new Error(`save_forms: ${form.error.message}`);
+    }
+    step(`plugins (${report.loaded.map((p) => p.slug).join(", ") || "none"}) + locales + form`);
 
     // --- Structure: categories, a news page type, modules, a mega menu.
     const vocab = await op<{ lists: { id: string }[] }>(SYS, "lists.upsert_many", {
@@ -288,6 +452,7 @@ async function main(): Promise<void> {
       displayName: "Article",
       description: "The body of a news article: heading and text.",
       html: '<article><h1>{{heading}}</h1><div class="body">{{body}}</div></article>',
+      ...(headerMenu ? { css: moduleCss("article", 10) } : {}),
       fields: [
         { name: "heading", kind: "text", label: "Heading", default: "Heading" },
         { name: "body", kind: "richtext", label: "Body", default: "<p>Body</p>" },
@@ -380,7 +545,9 @@ async function main(): Promise<void> {
       (tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = 'international-site'`,
     )) as unknown as { id: string }[];
     const pluginId = pluginRows[0]?.id ?? "";
-    if (!pageTypeId || !pluginId) throw new Error("page type or plugin row missing");
+    if (!pageTypeId) throw new Error("page type missing");
+    if (active.has("international-site") && !pluginId)
+      throw new Error("international-site row missing");
 
     await asSystem(async (tx) => {
       await tx.unsafe(`
@@ -397,6 +564,14 @@ async function main(): Promise<void> {
                '/de/nachricht-' || i, 'published',
                now() - (i || ' minutes')::interval, now() - (i || ' minutes')::interval, now()
         FROM generate_series(1, ${variants}) i`);
+      // The pages the articles link (`--article-kb`), read once: a lookup
+      // per paragraph and page would read the pages table 2.9 million
+      // times at 50,000 pages.
+      const linked = (
+        (await tx.unsafe(`SELECT id::text AS id FROM pages
+                  WHERE slug IN (${Array.from({ length: 50 }, (_, i) => `'news-${i + 1}'`).join(", ")})
+                  ORDER BY substring(slug from 6)::int`)) as unknown as { id: string }[]
+      ).map((r) => r.id);
       // One article placement per page, each with its own content instance.
       await tx.unsafe(`
         WITH p AS MATERIALIZED (
@@ -405,7 +580,7 @@ async function main(): Promise<void> {
                INSERT INTO content_instances (id, module_id, "values")
                SELECT p.ci_id, '${article.moduleId}',
                       jsonb_build_object('heading', p.title,
-                                         'body', '<p>' || repeat('Lorem ipsum dolor sit amet. ', 20) || '</p>')
+                                         'body', ${articleBodySql(articleKb, linked)})
                FROM p RETURNING id)
         INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
         SELECT p.id, 'content', 0, '${article.moduleId}', p.ci_id, 'unsynced'
@@ -444,6 +619,9 @@ async function main(): Promise<void> {
         INSERT INTO pages_seo (page_id, meta_description)
         SELECT id, 'About ' || title FROM pages
         ON CONFLICT (page_id) DO UPDATE SET meta_description = EXCLUDED.meta_description`);
+      // The language versions are international-site's: without it the
+      // German pages are pages of their own.
+      if (!active.has("international-site")) return;
       await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${pluginId}', true)`);
       await tx.unsafe(`
         WITH pairs AS (
@@ -468,6 +646,8 @@ async function main(): Promise<void> {
     )) as unknown as { id: string; path: string }[];
     const placeholders: { pageId: string; moduleId: string }[] = [];
     for (const [k, slug] of COMPONENT_PLUGIN_SLUGS.entries()) {
+      // A placeholder of an inactive plugin would name a component nothing serves.
+      if (!active.has(slug)) continue;
       for (let j = 0; j < COMPONENT_PAGES_PER_PLUGIN; j += 1) {
         // Editors walk the pages in steps of 7 (run.ts): these come early.
         const page = editorPages[((k * COMPONENT_PAGES_PER_PLUGIN + j) * 7) % editorPages.length];
@@ -483,6 +663,7 @@ async function main(): Promise<void> {
       }
     }
     await asSystem(async (tx) => {
+      if (placeholders.length === 0) return;
       await tx.unsafe(`
         WITH p AS MATERIALIZED (
                SELECT x."pageId" AS page_id, x."moduleId" AS module_id, gen_random_uuid() AS ci_id
@@ -503,6 +684,7 @@ async function main(): Promise<void> {
       ["ratings", "page-rating"],
     ];
     for (const [k, [plugin, template]] of templateCopies.entries()) {
+      if (!active.has(plugin)) continue;
       const pageIds = [
         ...new Set(
           Array.from({ length: COMPONENT_PAGES_PER_PLUGIN }, (_, j) => {
@@ -524,22 +706,25 @@ async function main(): Promise<void> {
       (tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = 'ratings'`,
     )) as unknown as { id: string }[];
     const ratingsId = ratingsRows[0]?.id ?? "";
-    if (!ratingsId) throw new Error("ratings plugin row missing");
-    const rated = (await asSystem(
-      (tx) => tx`SELECT id::text AS id, slug FROM pages
-                 WHERE slug ~ '^news-[0-9]+$' AND substring(slug from 6)::int % 10 = 3`,
-    )) as unknown as { id: string; slug: string }[];
-    await rawPublic.begin(async (tx) => {
-      await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${ratingsId}', true)`);
-      await tx.unsafe(`
+    if (active.has("ratings") && !ratingsId) throw new Error("ratings plugin row missing");
+    const rated = active.has("ratings")
+      ? ((await asSystem(
+          (tx) => tx`SELECT id::text AS id, slug FROM pages
+                     WHERE slug ~ '^news-[0-9]+$' AND substring(slug from 6)::int % 10 = 3`,
+        )) as unknown as { id: string; slug: string }[])
+      : [];
+    if (rated.length > 0)
+      await rawPublic.begin(async (tx) => {
+        await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${ratingsId}', true)`);
+        await tx.unsafe(`
         INSERT INTO plugin_ratings.ratings (page_id, visitor_id, score, created_at)
         SELECT p.id::uuid, 'sg-visitor-' || v, 1 + (abs(hashtext(p.slug || v::text)) % 5), now()
         FROM unnest(ARRAY['${rated.map((p) => p.id).join("','")}']::text[],
                     ARRAY['${rated.map((p) => p.slug).join("','")}']::text[]) AS p(id, slug),
              generate_series(1, 3) v`);
-    });
+      });
     step(
-      `plugin data: ${placeholders.length} component placements, ${templateCopies.length} template copies, ${rated.length * 3} ratings`,
+      `plugin data: ${placeholders.length} component placements, ${templateCopies.filter(([p]) => active.has(p)).length} template copies, ${rated.length * 3} ratings`,
     );
 
     // --- Chats: twenty open chats on the shared draft, one per editor.
@@ -644,22 +829,27 @@ async function main(): Promise<void> {
           // they had there (23 : 12). Site-search's module report, two
           // thirds of it then, has no draft since manifest format 2 (epic
           // #1893): a Stage rewrites it without row snapshots.
-          pluginTables: [
-            {
-              pluginId: pluginIdOf("consent-manager"),
-              schema: "plugin_consent_manager",
-              table: "value_hosts",
-              rows: Math.max(50, Math.round(13.9 * n)),
-              share: 66,
-            },
-            {
-              pluginId: pluginIdOf("international-site"),
-              schema: "plugin_international_site",
-              table: "page_prop_translations",
-              rows: Math.max(20, Math.round(1.3 * n)),
-              share: 34,
-            },
-          ],
+          // With only some plugins active (#1872's per-plugin deltas), the
+          // active ones keep their ratio; with neither, there are none.
+          pluginTables: draftPluginTables(
+            [
+              {
+                slug: "consent-manager",
+                schema: "plugin_consent_manager",
+                table: "value_hosts",
+                rows: Math.max(50, Math.round(13.9 * n)),
+                share: 66,
+              },
+              {
+                slug: "international-site",
+                schema: "plugin_international_site",
+                table: "page_prop_translations",
+                rows: Math.max(20, Math.round(1.3 * n)),
+                share: 34,
+              },
+            ].filter((t) => active.has(t.slug)),
+            pluginIdOf,
+          ),
         });
         for (const t of SHAPE_HISTORY_TABLES) {
           await tx.unsafe(`ALTER TABLE ${t} ENABLE TRIGGER caelo_journal_insert`);
@@ -725,6 +915,18 @@ async function main(): Promise<void> {
         }
       });
       step(`history: ${staged} staged + ${pending} pending snapshots`);
+    }
+
+    if (headerMenu) {
+      // Epic #1872 — searchVIU's chrome on every page: the site-default
+      // layout's header shows a shared menu and the language switcher, its
+      // footer a shared list of links. Each list entry links a page, so
+      // every page marks its own entry and every page's header differs. A
+      // changed menu entry then reaches every page (stage-time.ts
+      // `--scenarios`). Off by default: the flow budget's sites have no
+      // chrome, and their recorded numbers stay comparable.
+      await seedChrome(op, ownerCtx, editorPages, active.has("international-site"));
+      step("header menu, language switcher, footer links");
     }
 
     // --- MCP tokens for the agents (scope `power`: Power-MCP tool calls).

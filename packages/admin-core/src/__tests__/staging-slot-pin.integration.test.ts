@@ -25,10 +25,12 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import * as realGcsStorage from "@google-cloud/storage";
 import { SQL } from "bun";
 import * as realGoogleAuth from "google-auth-library";
+import { setStagingBucketForTests } from "../deploy/staging-slots.js";
 import * as realGcsPublisher from "../deploy/static-publisher-gcs.js";
 import { setDeployBridge } from "../ops/deploy.js";
 import { registerAdminOps } from "../register.js";
 import { type MockBucket, makeBucket } from "./fixtures/fake-gcs-bucket.js";
+import { fakeSlotStorage } from "./fixtures/fake-slot-client.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
 
@@ -210,6 +212,8 @@ beforeAll(async () => {
     savedEnv[k] = process.env[k];
     process.env[k] = v;
   }
+  // The slots' per-file traffic takes the JSON API client, over a fake endpoint.
+  setStagingBucketForTests(fakeSlotStorage(stagingBucket));
   restore.push(await pinSiteBaseUrl(ADMIN_URL, SITE_BASE_URL));
   restore.push(await pinSiteLanguage(ADMIN_URL, "en"));
   adapter = new DatabaseAdapter({ adminDatabaseUrl: ADMIN_URL, publicDatabaseUrl: PUBLIC_URL });
@@ -254,6 +258,7 @@ beforeAll(async () => {
 }, 120_000);
 
 afterAll(async () => {
+  setStagingBucketForTests(null);
   staticBucket.beforeWrite = null;
   mock.module("@google-cloud/storage", () => realGcsStorageExports);
   mock.module("google-auth-library", () => realGoogleAuthExports);
