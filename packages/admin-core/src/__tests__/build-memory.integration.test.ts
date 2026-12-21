@@ -43,6 +43,17 @@
  * reactions alive for a moment of the build (deploy/staging-slots.ts). With
  * both gone the growth reads 8–12 MB, the link check's chunk of 4,000 pages
  * at 10k; the log line gives the peak of each part of both Stages.
+ *
+ * #2023 — the generator was held to its peak resident set, which grew by
+ * 110–130 MB from 1k to 10k pages on unchanged code against the 128 MB
+ * allowed. Measured: 52 MB of it is what the generator keeps alive, a record
+ * of about 6.1 KB per page; the rest is garbage awaiting a collection and the
+ * pages the allocators keep after one, which follow the collector's timing.
+ * And the peak itself was a sample a second: the generator read the
+ * high-water mark it inherited from the admin (process-memory.ts). The
+ * generator is now held to what it keeps alive per page, read after full
+ * collections in its measuring mode (`CAELO_GENERATOR_LIVE_HEAP`), and its
+ * own peak to a coarse bar; the log line gives its live heap per phase.
  */
 
 import { heapStats } from "bun:jsc";
@@ -94,20 +105,31 @@ const SIZES = [1_000, 10_000] as const;
  */
 const WARM_UP_PAGES = 100;
 /**
- * #2023 — what the generator may keep alive per page the site grows by: the
- * live heap after a full collection, at the end of every phase and after
- * every chunk (`liveHeapMb`, the generator's measuring mode). What it keeps
- * is a record per page, by design (docs/dev/build-memory.md, "What still
- * grows with the site"): PLACEHOLDER.
+ * #2023 — what the generator may keep alive per page the site grows by. It
+ * keeps a record per page by design (docs/dev/build-memory.md, "What still
+ * grows with the site"): the page rows, list and link data, SEO rows and
+ * URLs, the build plan's faces, the site files' entries (sitemap lines,
+ * routing, CSP facts) and the check verdicts' keys. Measured from 1k to 10k
+ * pages: 6,093–6,117 B per page in six CI runs (52.3–52.5 MB), read in the
+ * generator's measuring mode, after a full collection at the end of every
+ * phase and after every chunk. The bar leaves about 1 KB a page (9 MB at
+ * 10k) for a record a change adds; more is a decision to take with the
+ * numbers. A build that holds every page's HTML read 11,488 B per page when
+ * tried on purpose.
  */
 const MAX_GENERATOR_LIVE_BYTES_PER_PAGE = 7 * 1024;
 /**
  * #2023 — how much the generator's peak resident set may grow from 1k to 10k
- * pages: a coarse guard for memory outside the engine's heap (buffers and
- * allocations the engine is not told about), which the live check cannot
- * see. PLACEHOLDER.
+ * pages: a coarse guard for memory the live check cannot see (allocations
+ * outside the engine's accounting). Of the growth, the live heap is 52 MB;
+ * the rest is garbage awaiting a collection and the pages the allocators
+ * keep after one. With the measuring mode's collections at the phase ends
+ * the growth read 91–103 MB in six CI runs, the generator's own peak
+ * (process-memory.ts); without them, and with the peak a sample a second,
+ * it read 110–130 MB. The bar leaves 57 MB above the highest reading, 30
+ * above the highest without the collections.
  */
-const MAX_GENERATOR_RSS_GROWTH_MB = 192;
+const MAX_GENERATOR_RSS_GROWTH_MB = 160;
 /**
  * How much the upload's peak in the admin may grow from 1k to 10k pages,
  * against where its Stage started. What grew before #1271 was the site
@@ -257,6 +279,8 @@ interface StageResult {
   generatorLiveMb: number;
   /** The generator's phase that left {@link generatorLiveMb}. */
   generatorLivePeakIn: string;
+  /** What each generator phase left alive, in MiB (`generator.gc`: the most after a chunk). */
+  generatorLiveByPhase: Readonly<Record<string, number>>;
   uploadPeakMb: number;
   /** The admin's resident memory as the Stage started. */
   startMb: number;
@@ -420,7 +444,10 @@ async function stage(): Promise<StageResult> {
   console.info(
     "[build-memory] phases",
     staged.phases
-      .map((p) => `${p.phase}:${p.ms}ms/${p.cpuMs ?? "-"}cpu/${p.peakRssMb ?? "-"}MB`)
+      .map(
+        (p) =>
+          `${p.phase}:${p.ms}ms/${p.cpuMs ?? "-"}cpu/${p.peakRssMb ?? "-"}MB${p.liveHeapMb === undefined ? "" : `/${p.liveHeapMb}MB-live`}`,
+      )
       .join(" "),
   );
   const peak = (prefix: string) =>
@@ -446,6 +473,9 @@ async function stage(): Promise<StageResult> {
     generatorPeakMb: peak("generator."),
     generatorLiveMb: livePeak.liveHeapMb ?? 0,
     generatorLivePeakIn: livePeak.phase,
+    generatorLiveByPhase: Object.fromEntries(
+      live.map((p) => [p.phase.slice("generator.".length), p.liveHeapMb ?? 0]),
+    ),
     uploadPeakMb: peak("publish."),
     startMb: staged.phases.find((p) => p.phase === "prepare")?.peakRssMb ?? 0,
     adminLivePeakMb: adminLive.mb,
@@ -585,7 +615,7 @@ afterAll(async () => {
 
 describe("#1271 Stage memory is flat in the site's size", () => {
   it(
-    "1k vs 10k pages with media: flat peak RSS, and no media byte in a Stage that needs none",
+    "1k vs 10k pages with media: flat live memory and peak RSS, and no media byte in a Stage that needs none",
     async () => {
       // The warm-up: the first Stage puts the media on Hosting and into one
       // staging slot, the second into the other one (Stages alternate).
@@ -616,8 +646,14 @@ describe("#1271 Stage memory is flat in the site's size", () => {
       // #2023 — what the generator keeps alive grows by its records per page;
       // its resident set, by those plus garbage and allocator pages.
       const generatorLiveGrowthMb = large.generatorLiveMb - small.generatorLiveMb;
+      const livePhases = Object.keys(large.generatorLiveByPhase)
+        .map(
+          (phase) =>
+            `${phase} ${small.generatorLiveByPhase[phase] ?? "-"} / ${large.generatorLiveByPhase[phase]}`,
+        )
+        .join("; ");
       console.info(
-        `[build-memory] generator live growth ${generatorLiveGrowthMb.toFixed(1)} MB (${((generatorLiveGrowthMb * 1048576) / (SIZES[1] - SIZES[0])).toFixed(0)} B a page); live: 1k ${small.generatorLiveMb} MB in ${small.generatorLivePeakIn}, 10k ${large.generatorLiveMb} MB in ${large.generatorLivePeakIn}; peak RSS: 1k ${small.generatorPeakMb} MB, 10k ${large.generatorPeakMb} MB`,
+        `[build-memory] generator live growth ${generatorLiveGrowthMb.toFixed(1)} MB, ${((generatorLiveGrowthMb * 1048576) / (SIZES[1] - SIZES[0])).toFixed(0)} B a page; peaks: 1k ${small.generatorLiveMb} MB in ${small.generatorLivePeakIn}, 10k ${large.generatorLiveMb} MB in ${large.generatorLivePeakIn}; peak RSS: 1k ${small.generatorPeakMb} MB, 10k ${large.generatorPeakMb} MB; live by phase, 1k / 10k MB: ${livePhases}`,
       );
       expect(generatorLiveGrowthMb * 1048576).toBeLessThan(
         (SIZES[1] - SIZES[0]) * MAX_GENERATOR_LIVE_BYTES_PER_PAGE,
