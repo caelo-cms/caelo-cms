@@ -307,7 +307,9 @@ it("revoking a pending update preserves the active version and cancels its prepa
   });
   const next = (await call("plugins.stage_installation", {
     manifest: { ...manifest, slug: "installation-update", version: "1.0.1" },
-    source: `${source.replaceAll(manifest.slug, "installation-update")}\n// update`,
+    // The code names the version its manifest names, or the package could
+    // never start (the definition check refuses it at submission).
+    source: `${source.replaceAll(manifest.slug, "installation-update").replace('version:"1.0.0"', 'version:"1.0.1"')}\n// update`,
   })) as Awaited<ReturnType<typeof stage>>;
   const nextApproval = (await call(
     "plugins.approve_installation",
@@ -334,6 +336,17 @@ it("revoking a pending update preserves the active version and cancels its prepa
     plugin: { status: string; version: string };
   };
   expect(current.plugin).toMatchObject({ status: "active", version: "1.0.0" });
+  // #2047 — the page tells the installed version from the others, and
+  // orders versions by submission time to the microsecond.
+  const listed = (await call("plugins.list_installations", {})) as {
+    installations: { id: string; installed: boolean; submittedAt: string }[];
+  };
+  const installedRow = listed.installations.find((r) => r.id === item.installationId);
+  const nextRow = listed.installations.find((r) => r.id === next.installationId);
+  expect(installedRow?.installed).toBe(true);
+  expect(nextRow?.installed).toBe(false);
+  expect(nextRow?.submittedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
+  expect((nextRow?.submittedAt ?? "") > (installedRow?.submittedAt ?? "")).toBe(true);
 });
 
 it("stages AI-authored capability packages through the author tool without activating them", async () => {

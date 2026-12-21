@@ -92,6 +92,8 @@ interface InstallationRow {
   status: string;
   origin: string;
   currentStatus: string;
+  manifest: unknown;
+  submittedAt: string;
 }
 
 export const listPluginInstallationsTool = makeListReadTool<Record<string, never>, InstallationRow>(
@@ -109,10 +111,20 @@ export const listPluginInstallationsTool = makeListReadTool<Record<string, never
     rows: (value) => (value as { installations: InstallationRow[] }).installations,
     columns: [
       { key: "slug", value: (r) => r.slug },
+      // #2047 — which version waits and which runs, when the AI improved a
+      // plugin more than once.
+      {
+        key: "version",
+        value: (r) => {
+          const version = (r.manifest as { version?: unknown } | null)?.version;
+          return typeof version === "string" ? version : "?";
+        },
+      },
       { key: "status", value: (r) => r.status },
       { key: "origin", value: (r) => r.origin },
       { key: "pluginStatus", value: (r) => r.currentStatus },
       { key: "digest", value: (r) => r.artifactDigest.slice(0, 12) },
+      { key: "submittedAt", value: (r) => r.submittedAt },
       { key: "installationId", value: (r) => r.id },
     ],
     emptyMessage: "No runtime-installed plugin packages.",

@@ -222,6 +222,9 @@ export type {
 } from "./ops/platform-update-scheduler.js";
 // #696 — installed vs newest release; Settings → Updates reads it.
 export { type PlatformUpdateStatus, UPDATES_PATH } from "./ops/platform-updates.js";
+// #2047 — what an update declares differently from the running version, for
+// Settings → Plugins → Installations (the #1420 dialog's words).
+export { describeManifestChanges, type ManifestChange } from "./ops/plugins/manifest-changes.js";
 export {
   configurePluginUninstallFinalizer,
   type PluginUninstallFinalizer,
@@ -288,6 +291,9 @@ export {
   checkReleasesNow,
   RELEASE_CHECK_COOLDOWN_MS,
   type ReleaseFetch,
+  type ReleaseListReader,
+  type ReleaseListSource,
+  registryReleaseListReader,
 } from "./platform-updates/release-check.js";
 export {
   type ManifestReader,

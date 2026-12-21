@@ -3,7 +3,8 @@
 /**
  * Where Settings → Updates' "Check now" asks for the newest release.
  *
- * Production: GitHub (admin-core's default fetch). Test-only stand-in,
+ * Production: GitHub (admin-core's default fetch), and the release list in
+ * the public registry when GitHub does not answer (#2021). Test-only stand-in,
  * honoured outside production only (same gate as CAELO_E2E_FAKE_UPGRADER):
  * `CAELO_E2E_FAKE_RELEASE_CHECK=1` answers with a fixed release, so the
  * Playwright suite can press the button without GitHub deciding what it
@@ -16,7 +17,9 @@
 import {
   type ManifestReader,
   type ReleaseFetch,
+  type ReleaseListReader,
   registryManifestReader,
+  registryReleaseListReader,
 } from "@caelo-cms/admin-core";
 
 /** The release the stand-in reports (the e2e suite seeds the same version). */
@@ -86,4 +89,23 @@ export function releaseManifestReader(): ManifestReader {
     fetch: withFetchTimeout((url, init) => fetch(url, init), REGISTRY_FETCH_TIMEOUT_MS),
   });
   return registryReader;
+}
+
+// The stand-in's GitHub always answers, so its list is never asked; a suite
+// that makes GitHub fail must not reach the real registry either.
+const fakeReleaseList: ReleaseListReader = async () => ({
+  ok: false,
+  message: "the e2e release-check stand-in has no release list",
+});
+
+/**
+ * The reader of the registry's release list, which the release check and
+ * "Check now" fall back to when GitHub does not answer (#2021). Not cached:
+ * the list changes with every release.
+ */
+export function releaseListReader(): ReleaseListReader {
+  if (isFake()) return fakeReleaseList;
+  return registryReleaseListReader({
+    fetch: withFetchTimeout((url, init) => fetch(url, init), REGISTRY_FETCH_TIMEOUT_MS),
+  });
 }

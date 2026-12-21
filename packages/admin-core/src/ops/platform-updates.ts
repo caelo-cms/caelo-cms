@@ -12,9 +12,10 @@
  * human-only.
  *
  * The newest release comes from `release_check_cache`, which the
- * release-check worker fills from GitHub once an hour — no network inside
- * this op's transaction (see release-check-worker.ts for why). "Check now"
- * on the page asks GitHub first, outside any transaction, and records the
+ * release-check worker fills once an hour, from GitHub or, when GitHub does
+ * not answer, from the release list in the registry (#2021) — no network
+ * inside this op's transaction (see release-check-worker.ts for why). "Check
+ * now" on the page asks first, outside any transaction, and records the
  * answer with `platform_updates.check_now` (platform-updates/release-check.ts).
  */
 
@@ -230,12 +231,25 @@ export const platformUpdatesCheckNowOp = defineOperation({
   actorScope: ["human"],
   database: "cms_admin",
   input: z.object({ outcome: releaseCheckOutcomeSchema }).strict(),
-  output: z.object({ recorded: z.literal(true), latestVersion: z.string().nullable() }),
+  output: z.object({
+    recorded: z.literal(true),
+    /** The newest release the check stored; null when it stored a failure. */
+    latestVersion: z.string().nullable(),
+    /** Why the check counts as failed, as stored; null when it got an answer. */
+    failureMessage: z.string().nullable(),
+  }),
   handler: async (ctx, input, tx) => {
     const op = "platform_updates.check_now";
     const { outcome } = input;
+    // `source` (#2021): GitHub, or the registry's list because GitHub did
+    // not answer.
+    const fromList = outcome.reached && outcome.githubFailure !== null;
     const auditInput = outcome.reached
-      ? { reached: true, latestVersion: outcome.latestVersion }
+      ? {
+          reached: true,
+          latestVersion: outcome.latestVersion,
+          source: fromList ? "registry" : "github",
+        }
       : { reached: false, problem: outcome.problem };
     // Whoever may open Settings → Updates may refresh what it shows: the
     // check changes nothing but the cache (the page guards the same).
@@ -251,8 +265,8 @@ export const platformUpdatesCheckNowOp = defineOperation({
       });
       return err({ kind: "HandlerError" as const, operation: op, message });
     }
-    const wrote = await writeReleaseCheck(tx, outcome, RELEASE_CHECK_COOLDOWN_MS);
-    if (!wrote) {
+    const write = await writeReleaseCheck(tx, outcome, RELEASE_CHECK_COOLDOWN_MS);
+    if (!write.wrote) {
       // Another check (a second click, another Owner, the hourly worker)
       // landed inside the cooldown since the caller looked.
       const rows = (await tx.execute(sql`
@@ -282,13 +296,19 @@ export const platformUpdatesCheckNowOp = defineOperation({
       operation: op,
       input: auditInput,
       succeeded: true,
-      resultSummary: outcome.reached
-        ? `newest release v${outcome.latestVersion}`
-        : `check failed (${outcome.problem}): ${outcome.message}`.slice(0, 200),
+      // A failure is the check's own, or the registry's list being older
+      // than the release the cache holds (#2021).
+      resultSummary:
+        write.failure !== null
+          ? `check failed (${write.failure.problem}): ${write.failure.message}`.slice(0, 200)
+          : fromList
+            ? `newest release v${write.latestVersion} (from the registry's release list; GitHub did not answer)`
+            : `newest release v${write.latestVersion}`,
     });
     return ok({
       recorded: true as const,
-      latestVersion: outcome.reached ? outcome.latestVersion : null,
+      latestVersion: write.latestVersion,
+      failureMessage: write.failure?.message ?? null,
     });
   },
 });

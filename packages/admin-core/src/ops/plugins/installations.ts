@@ -6,6 +6,7 @@ import {
   costMeasurement,
   describeCost,
   inactiveRequiredPlugins,
+  inspectPluginDefinition,
   measureSubmittedFeedCost,
   requirementsMessage,
   storedManifestOf,
@@ -60,7 +61,30 @@ function storedCost(raw: unknown): CostMeasurement | null {
 }
 
 /**
- * #1845 — submit a package for the Owner's installation review: validate
+ * Load a submitted package in the sandbox and compare its definition with
+ * its manifest (plugin-host definition-inspect.ts), after the static
+ * validator and before anything is staged. Activation runs the same check
+ * on the approved artifact; run here too, a mismatch reaches whoever
+ * submitted the package, not the Owner after approving it.
+ *
+ * @returns null when the package passes or the static validator refuses it
+ *   (staging then reports the validator's findings); otherwise why it fails
+ */
+async function definitionMismatch(manifest: unknown, source: string): Promise<string | null> {
+  const validation = validatePlugin({ manifest, source, allowExternalCapabilities: true });
+  if (!validation.ok || !validation.manifest || validation.manifest.tier !== 2) return null;
+  try {
+    await inspectPluginDefinition(validation.manifest, source);
+    return null;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return `The plugin's code does not declare what its manifest says (${message}). Every operation in manifest.operations must be a function in operations, hasOnActivate must match onActivate, and the definition must name an operation (listSourcesOperation, contributionsOperation, …) for exactly the composition points the manifest announces: listSources entries with \`node\`, contributes, and the has… flags. List sources with \`from\` need no operation. Fix the source or the manifest and submit again; nothing was staged.`;
+  }
+}
+
+/**
+ * #1845 — submit a package for the Owner's installation review: compare its
+ * definition with its manifest in the sandbox (`definitionMismatch`), validate
  * and stage it (`plugins.stage_installation_version`, one transaction),
  * then measure its content-feed handlers in the sandbox, outside any
  * transaction (cost-measure, decision 5), and store the result with the
@@ -85,6 +109,14 @@ export const stagePluginInstallationOp = defineStepwiseOperation({
     unfinished: z.string().nullable(),
   }),
   stepwise: async (ctx, input, steps) => {
+    const mismatch = await definitionMismatch(input.manifest, input.source);
+    if (mismatch !== null) {
+      return err({
+        kind: "HandlerError" as const,
+        operation: "plugins.stage_installation",
+        message: mismatch,
+      });
+    }
     const staged = await execute(
       steps.registry,
       steps.adapter,
@@ -304,16 +336,45 @@ export const listPluginInstallationsOp = defineOperation({
         currentStateDigest: z.string(),
         /** #1845 — the measurement before activation in the Owner's words; null: not measured. */
         feedCost: z.array(z.string()).nullable(),
+        /**
+         * #2047 — this version is the plugin's installed artifact (the
+         * `plugins` row's manifest and source). True for the running
+         * version, and for the version a revoke retired and switched off,
+         * which the Owner approves again to start it.
+         */
+        installed: z.boolean(),
+        /** #2047 — when the package was submitted, and by whom (the actor's display name). */
+        submittedAt: z.string(),
+        submittedBy: z.string().nullable(),
+        /** #2047 — when and by whom it was approved; null while it was not. */
+        approvedAt: z.string().nullable(),
+        approvedBy: z.string().nullable(),
       }),
     ),
   }),
   handler: async (_ctx, _input, tx) => {
+    // The installed artifact's digest, once per plugin (the revoke op tells
+    // the installed version the same way).
+    const digests = new Map<string, string | null>();
+    const installedDigest = (pluginId: string, manifest: unknown, source: string | null) => {
+      if (!digests.has(pluginId))
+        digests.set(pluginId, source === null ? null : externalArtifactDigest(manifest, source));
+      return digests.get(pluginId);
+    };
     const rows = await tx.execute(sql`
       SELECT v.id::text AS id, v.plugin_id::text AS "pluginId", p.slug,
         v.artifact_digest AS "artifactDigest", v.status, v.origin,
         v.manifest_json AS manifest, v.source_code AS source, v.feed_cost AS "feedCost",
-        p.manifest_json AS "currentManifest", p.source_code AS "currentSource", p.status AS "currentStatus", p.updated_at::text AS "currentUpdatedAt"
+        p.manifest_json AS "currentManifest", p.source_code AS "currentSource", p.status AS "currentStatus", p.updated_at::text AS "currentUpdatedAt",
+        -- Microseconds: the page orders versions by this, and two
+        -- submissions can fall within one second (Codex, #2048).
+        to_char(v.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "submittedAt",
+        submitter.display_name AS "submittedBy",
+        to_char(v.approved_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "approvedAt",
+        approver.display_name AS "approvedBy"
       FROM plugin_installation_versions v JOIN plugins p ON p.id = v.plugin_id
+      LEFT JOIN actors submitter ON submitter.id = v.submitted_by
+      LEFT JOIN actors approver ON approver.id = v.approved_by
       -- Running and approved versions always appear (their revoke and
       -- retry controls live here); a flood of newer staged versions must
       -- not push them off the page.
@@ -341,9 +402,16 @@ export const listPluginInstallationsOp = defineOperation({
           currentStatus: string;
           currentUpdatedAt: Date;
           feedCost: unknown;
+          submittedAt: string;
+          submittedBy: string | null;
+          approvedAt: string | null;
+          approvedBy: string | null;
         }[]
       ).map(({ currentUpdatedAt, feedCost, ...row }) => ({
         ...row,
+        installed:
+          installedDigest(row.pluginId, row.currentManifest, row.currentSource) ===
+          row.artifactDigest,
         feedCost: ((cost) => (cost ? describeCost(cost) : null))(storedCost(feedCost)),
         currentStateDigest: currentStateDigest(
           row.currentManifest,

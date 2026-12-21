@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { describeManifestChanges } from "@caelo-cms/admin-core";
 import { activateApprovedExternalPlugin, storedManifestOf } from "@caelo-cms/plugin-host";
 import {
   adminPanelOperations,
@@ -14,6 +15,8 @@ import {
   pluginOperationAllowlistRefusal,
 } from "@caelo-cms/query-api";
 import { fail } from "@sveltejs/kit";
+import { diffLines } from "#lib/line-diff.js";
+import { groupInstallations, versionOf } from "#lib/plugin-installations.js";
 import { assertCsrfToken } from "#lib/server/csrf.js";
 import { requirePermission } from "#lib/server/guards.js";
 import { readPluginPackage } from "#lib/server/plugin-package.js";
@@ -29,6 +32,7 @@ export const load: PageServerLoad = async ({ locals }) => {
     result.value as {
       installations: {
         id: string;
+        pluginId: string;
         slug: string;
         artifactDigest: string;
         currentStateDigest: string;
@@ -39,96 +43,123 @@ export const load: PageServerLoad = async ({ locals }) => {
         currentManifest: unknown;
         currentStatus: string;
         feedCost: string[] | null;
+        installed: boolean;
+        submittedAt: string;
+        submittedBy: string | null;
+        approvedAt: string | null;
+        approvedBy: string | null;
       }[];
     }
   ).installations;
-  return {
-    installations: rows.map((row) => {
-      // Epic #1893 — an artifact staged before this release may be of
-      // manifest format 1: shown as refused with the rebuild, so one old
-      // package does not take the whole page down.
-      const stored = storedManifestOf(row.manifest);
-      if (!stored.ok)
-        return {
-          kind: "refused" as const,
-          id: row.id,
-          slug: row.slug,
-          status: row.status,
-          currentStatus: row.currentStatus,
-          artifactDigest: row.artifactDigest,
-          refusal: stored.refusal,
-        };
-      const manifest = stored.manifest;
+  const items = rows.map((row) => {
+    // Epic #1893 — an artifact staged before this release may be of
+    // manifest format 1: shown as refused with the rebuild, so one old
+    // package does not take the whole page down.
+    const stored = storedManifestOf(row.manifest);
+    if (!stored.ok)
       return {
-        kind: "reviewable" as const,
-        ...row,
-        manifest,
-        // #1729 — requested access no runtime-installed plugin can be granted
-        // yet: approval would be refused, so the page says why instead of
-        // offering it.
-        unavailable: [
-          ...(manifest.requestedCapabilities ?? []).map((capability) =>
-            externalCapabilityRefusal(capability),
-          ),
-          // #1737 — a declaration no runtime-installed plugin can make yet.
-          ...externalDeclarationRefusals(manifest),
-          // A URL slot no runtime-installed plugin can claim (Q7 A).
-          ...(manifest.urlContributions ?? []).map((claim) =>
-            externalUrlSlotRefusal(claim.slot, manifest.urlTables !== undefined),
-          ),
-          // An allowlist naming an operation no plugin can call is refused
-          // at approval too; a package staged before that check says so here.
-          (manifest.requestedCapabilities ?? []).includes("cms_admin")
-            ? pluginOperationAllowlistRefusal(
-                registry,
-                manifest.capabilityConstraints?.cms_admin?.operations ?? [],
-              )
-            : null,
-        ].filter((refusal): refusal is string => refusal !== null),
-        // #1729 — the core operations a cms_admin grant lets the plugin
-        // call, by domain and by read or write (decision Q9), from the
-        // markers of the operations this admin runs.
-        cmsOperations: (manifest.requestedCapabilities ?? []).includes("cms_admin")
-          ? describePluginOperations(
+        kind: "refused" as const,
+        id: row.id,
+        pluginId: row.pluginId,
+        slug: row.slug,
+        version: versionOf(row.manifest),
+        installed: row.installed,
+        status: row.status,
+        currentStatus: row.currentStatus,
+        artifactDigest: row.artifactDigest,
+        submittedAt: row.submittedAt,
+        submittedBy: row.submittedBy,
+        approvedAt: row.approvedAt,
+        approvedBy: row.approvedBy,
+        refusal: stored.refusal,
+      };
+    const manifest = stored.manifest;
+    return {
+      kind: "reviewable" as const,
+      ...row,
+      version: manifest.version,
+      manifest,
+      // #1729 — requested access no runtime-installed plugin can be granted
+      // yet: approval would be refused, so the page says why instead of
+      // offering it.
+      unavailable: [
+        ...(manifest.requestedCapabilities ?? []).map((capability) =>
+          externalCapabilityRefusal(capability),
+        ),
+        // #1737 — a declaration no runtime-installed plugin can make yet.
+        ...externalDeclarationRefusals(manifest),
+        // A URL slot no runtime-installed plugin can claim (Q7 A).
+        ...(manifest.urlContributions ?? []).map((claim) =>
+          externalUrlSlotRefusal(claim.slot, manifest.urlTables !== undefined),
+        ),
+        // An allowlist naming an operation no plugin can call is refused
+        // at approval too; a package staged before that check says so here.
+        (manifest.requestedCapabilities ?? []).includes("cms_admin")
+          ? pluginOperationAllowlistRefusal(
               registry,
               manifest.capabilityConstraints?.cms_admin?.operations ?? [],
             )
           : null,
-        // The admin pages the Owner approves with this package: who may
-        // open each one and which of the plugin's operations it can run.
-        panels: (manifest.adminPanels ?? []).map((panel) => ({
-          slug: panel.slug,
-          title: panel.title,
-          description: panel.description,
-          permission: panel.permission,
-          operations: [...new Set(adminPanelOperations(panel).map((o) => o.operation))],
-        })),
-        // #1729 (Q8 A) — the daily AI spending the Owner approves with this
-        // exact package, in dollars; the ledger holds the plugin to it.
-        aiDailyCapUsd: dollars(manifest.capabilityConstraints?.ai_provider?.maxDailyCostMicrocents),
-        // #1735 — every mail the plugin can send, as its recipient reads it,
-        // with who gets it.
-        mails: Object.entries(manifest.mails ?? {}).map(([name, m]) => ({
-          name,
-          to: mailRecipientLabel(m.to),
-          subject: m.template.subject,
-          body: m.template.text,
-          linkLabel: typeof m.link === "object" ? m.link.label : null,
-        })),
-        // #1735 — how many declared mails it may send in any 24 hours.
-        mailDailyCap: manifest.capabilityConstraints?.email?.maxDailySends ?? null,
-        // The editor toolbar items, with the text their "ask the AI"
-        // buttons put into the chat composer.
-        toolbarItems: (manifest.editorToolbar ?? []).map((item) => ({
-          id: item.id,
-          title: item.title,
-          permission: item.permission,
-          operation: item.operation,
-          prompts: (item.prompts ?? []).map((p) => ({ label: p.label, text: p.text })),
-        })),
-      };
-    }),
-  };
+      ].filter((refusal): refusal is string => refusal !== null),
+      // #1729 — the core operations a cms_admin grant lets the plugin
+      // call, by domain and by read or write (decision Q9), from the
+      // markers of the operations this admin runs.
+      cmsOperations: (manifest.requestedCapabilities ?? []).includes("cms_admin")
+        ? describePluginOperations(
+            registry,
+            manifest.capabilityConstraints?.cms_admin?.operations ?? [],
+          )
+        : null,
+      // The admin pages the Owner approves with this package: who may
+      // open each one and which of the plugin's operations it can run.
+      panels: (manifest.adminPanels ?? []).map((panel) => ({
+        slug: panel.slug,
+        title: panel.title,
+        description: panel.description,
+        permission: panel.permission,
+        operations: [...new Set(adminPanelOperations(panel).map((o) => o.operation))],
+      })),
+      // #1729 (Q8 A) — the daily AI spending the Owner approves with this
+      // exact package, in dollars; the ledger holds the plugin to it.
+      aiDailyCapUsd: dollars(manifest.capabilityConstraints?.ai_provider?.maxDailyCostMicrocents),
+      // #1735 — every mail the plugin can send, as its recipient reads it,
+      // with who gets it.
+      mails: Object.entries(manifest.mails ?? {}).map(([name, m]) => ({
+        name,
+        to: mailRecipientLabel(m.to),
+        subject: m.template.subject,
+        body: m.template.text,
+        linkLabel: typeof m.link === "object" ? m.link.label : null,
+      })),
+      // #1735 — how many declared mails it may send in any 24 hours.
+      mailDailyCap: manifest.capabilityConstraints?.email?.maxDailySends ?? null,
+      // The editor toolbar items, with the text their "ask the AI"
+      // buttons put into the chat composer.
+      toolbarItems: (manifest.editorToolbar ?? []).map((item) => ({
+        id: item.id,
+        title: item.title,
+        permission: item.permission,
+        operation: item.operation,
+        prompts: (item.prompts ?? []).map((p) => ({ label: p.label, text: p.text })),
+      })),
+    };
+  });
+  // #2047 — one entry per plugin. An update waiting for review shows what it
+  // declares differently from the running version (the #1420 dialog's
+  // words) and what changed in its code.
+  const plugins = groupInstallations(items).map((entry) => {
+    const { current, waiting } = entry;
+    const update =
+      current?.kind === "reviewable" && waiting?.kind === "reviewable"
+        ? {
+            fromVersion: current.version,
+            changes: describeManifestChanges(current.manifest, waiting.manifest),
+            code: diffLines(current.source, waiting.source),
+          }
+        : null;
+    return { ...entry, update };
+  });
+  return { plugins };
 };
 /** Who a declared mail goes to, in the Owner's words. */
 function mailRecipientLabel(to: PluginMailDecl["to"]): string {
