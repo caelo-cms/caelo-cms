@@ -33,6 +33,8 @@ import {
 import { checkRecord } from "./dns/manual.js";
 import { checkGcloudAuth, gcloud } from "./gcloud.js";
 import type { GcloudRunner } from "./gcloud-retry.js";
+import { ownerSignInStep } from "./google-sign-in.js";
+import { stagingProblemLines } from "./install-hosts.js";
 import {
   INSTALL_SETUP_LINK_SECRET,
   isGcpProjectId,
@@ -84,6 +86,8 @@ export type OwnerSetup =
       readonly link: string;
       readonly expiresAt: string;
       readonly unverified: string | null;
+      /** What keeps the Owner from signing in with it, and the command for it. */
+      readonly signIn: readonly string[];
     }
   /** A link exists, but stdout is not a terminal. */
   | { readonly kind: "withheld"; readonly expiresAt: string }
@@ -120,6 +124,8 @@ export interface ProjectStatusDeps {
   readonly ownerSetupState: (
     target: GoogleAdminTarget,
   ) => Promise<AdminInternalResult<"open" | "done">>;
+  /** What keeps the Owner from signing in, with the command for it; empty when nothing does (#1827). */
+  readonly signInLines: (target: GoogleAdminTarget, ownerEmail: string) => Promise<string[]>;
   /** Whether stdout is a terminal: the only place the setup link may go. */
   readonly isTerminal: boolean;
   /** The current time in ms. */
@@ -154,7 +160,16 @@ export async function dnsRecordsToSet(
     ...new Map(records.map((r) => [`${r.type}:${r.hostname}:${r.value}`, r])).values(),
   ];
   const answered = await Promise.all(unique.map(resolves));
-  const open = unique.filter((_, i) => !answered[i]);
+  const missing = unique.filter((_, i) => !answered[i]);
+  // A catch-all (`*`) answers a host only while it has no record of its own:
+  // setting staging's TXT record alone takes away the address the catch-all
+  // gave it. So a host with one record missing keeps all of its records in
+  // the list. The main domain is never answered by a catch-all.
+  const apex = domain.toLowerCase();
+  const incomplete = new Set(
+    missing.map((r) => r.hostname.toLowerCase()).filter((host) => host !== apex),
+  );
+  const open = unique.filter((r, i) => !answered[i] || incomplete.has(r.hostname.toLowerCase()));
   return { ...groupDnsRecords(open, domain), total: unique.length };
 }
 
@@ -163,6 +178,33 @@ function adminTarget(install: InstallRecord): GoogleAdminTarget | null {
   const { provider, projectId, domain, region } = install;
   if (provider === "gcp") return { provider, projectId, domain };
   return region ? { provider, projectId, region } : null;
+}
+
+/**
+ * The admin of the install in `projectId` and its Owner email, read from the
+ * project's install.json alone: for commands run from any terminal signed in
+ * to gcloud, without this machine's `~/.caelo-<id>/` (#1827).
+ *
+ * `readProjectInstall` refuses a record that names another project, so the
+ * target is always in the project that was asked for.
+ *
+ * @throws when install.json cannot be read, with what to do about it
+ */
+export function readProjectAdmin(
+  projectId: string,
+  syncRun: SyncGcloud = realSyncGcloud,
+): { readonly target: GoogleAdminTarget; readonly ownerEmail: string } {
+  const record = readProjectInstall(projectId, syncRun);
+  if (!record.ok) throw new Error(record.error);
+  const parsed = InstallRecordSchema.safeParse(JSON.parse(record.text));
+  if (!parsed.success) {
+    throw new Error(
+      `install.json of ${projectId} is not a Google Cloud install this CLI understands (${parsed.error.message}). Run this command with the CLI of the release the install runs.`,
+    );
+  }
+  const target = adminTarget(parsed.data);
+  if (!target) throw new Error(`install.json of ${projectId} records no region.`);
+  return { target, ownerEmail: parsed.data.ownerEmail };
 }
 
 async function readOwnerSetup(
@@ -210,6 +252,7 @@ async function readOwnerSetup(
     link,
     expiresAt: token.expiresAt,
     unverified: state.ok ? null : state.error,
+    signIn: target ? await deps.signInLines(target, args.install.ownerEmail) : [],
   };
 }
 
@@ -265,7 +308,13 @@ function dnsLines(s: ProjectStatus): string[] {
         ];
   // The staging host's records reach the status document only through the
   // job; a terminal install or an older job recorded none there.
-  if (!s.job?.status.dnsRecords) {
+  if (s.job?.status.stagingProblem) {
+    lines.push(
+      ...stagingProblemLines(s.job.status.stagingProblem).map((l, i) =>
+        i === 0 ? yellow(`  ${l}`) : `  ${l}`,
+      ),
+    );
+  } else if (!s.job?.status.dnsRecords) {
     lines.push(dim("  The staging host's records are under Settings → Updates in the admin."));
   }
   return lines;
@@ -298,6 +347,7 @@ function ownerLines(s: ProjectStatus): string[] {
       return [
         `Owner setup: open this link in your browser, signed in as ${install.ownerEmail}. Do not share it. It works until ${owner.expiresAt}, then: ${newLink}`,
         `  ${bold(cyan(owner.link))}`,
+        ...owner.signIn.map((l) => `  ${yellow(l)}`),
         ...(owner.unverified === null
           ? []
           : [
@@ -337,6 +387,7 @@ function realProjectStatusDeps(): ProjectStatusDeps {
     syncRun: realSyncGcloud,
     resolves: checkRecord,
     ownerSetupState: (target) => readOwnerSetupState(target),
+    signInLines: (target, ownerEmail) => ownerSignInStep({ target, ownerEmail, prompts: null }),
     isTerminal: process.stdout.isTTY === true,
     now: Date.now,
   };

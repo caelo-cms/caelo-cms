@@ -703,6 +703,7 @@ import {
   clearOperatorOAuthClientOp,
   getOperatorOAuthClientOp,
   operatorOAuthClientForSyncOp,
+  operatorOAuthRemovalAppliedOp,
   setOperatorOAuthClientOp,
 } from "./ops/security/operator_oauth.js";
 import { getTelemetryOp, setTelemetryOp, testSendTelemetryOp } from "./ops/security/telemetry.js";
@@ -1244,6 +1245,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(setOperatorOAuthClientOp);
   registry.register(clearOperatorOAuthClientOp);
   registry.register(operatorOAuthClientForSyncOp);
+  registry.register(operatorOAuthRemovalAppliedOp);
   // The organisation domain a verified IAP sign-in proved (migration 1191):
   // the identity gate's source when the provisioner recorded none.
   registry.register(getGoogleOrganisationOp);

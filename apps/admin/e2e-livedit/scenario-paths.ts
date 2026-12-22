@@ -640,6 +640,7 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${SHARED}/release-manifest.ts`,
   `${SHARED}/release-list.ts`,
   `${SHARED}/google-oauth.ts`,
+  `${SHARED}/email-domains.ts`,
   `${SHARED}/auth-forms.ts`,
   `${SHARED}/bug-intake.ts`,
   `${SHARED}/mcp-access.ts`,

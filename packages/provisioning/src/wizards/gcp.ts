@@ -85,7 +85,15 @@ import {
   schedulerServiceAccountEmail,
   upgraderServiceAccountEmail,
 } from "../gcp-names.js";
+import { ownerSignInStep } from "../google-sign-in.js";
+import { onTerminal, terminalSignInPrompts } from "../google-sign-in-prompts.js";
 import { INFRA_CONTRACT_VERSION } from "../infra-contract.js";
+import {
+  adminHostLines,
+  catchAllLines,
+  type StagingHostResult,
+  stagingHostLines,
+} from "../install-hosts.js";
 import { INSTALL_JOB_NAME, INSTALL_JOB_ROLES } from "../install-job.js";
 import {
   adoptStateBackend,
@@ -388,8 +396,8 @@ export interface GcpConvergeOpts {
   readonly setupLink: "print" | "secret";
   /** Called as each step starts — the install job records it in the bucket. */
   readonly onPhase?: (phase: string, detail?: string) => void;
-  /** Called with DNS records the stack's outputs don't carry (the staging host's, #822). */
-  readonly onDnsRecords?: (records: InstallDnsRecord[]) => void;
+  /** Called with the staging host's DNS records (#822) or why it was not set up: the stack's outputs carry neither. */
+  readonly onStagingHost?: (staging: StagingHostResult) => void;
 }
 
 /**
@@ -617,15 +625,16 @@ export async function runGcpConverge(opts: GcpConvergeOpts): Promise<void> {
   // === 11.2. The staging gateway and its edge (#1330) ===
   // Before the audit job, which reads the staging bucket this step creates
   // on gcp-firebase.
-  const stagingReady = await stepStagingGateway(
+  const staging = await stepStagingGateway(
     projectId,
     region,
     provider,
     domain,
     installStagingHost(meta),
     imageDigests,
-    opts.onDnsRecords ?? (() => {}),
   );
+  opts.onStagingHost?.(staging);
+  const stagingReady = staging.problem === null;
 
   // === 11.3. The quality-audit job: parallel Lighthouse runs (#875) ===
   // Before the upgrader, which gets actAs on the job's service account.
@@ -745,7 +754,7 @@ export async function runGcpConverge(opts: GcpConvergeOpts): Promise<void> {
   // === 12. DNS records + bootstrap URL ===
   // IAP is enabled directly on the LB BackendService (Pulumi-managed);
   // no post-up gcloud step needed.
-  await stepFinalize(installId, opts.setupLink);
+  await stepFinalize(installId, opts.setupLink, !opts.nonInteractive && onTerminal(), staging);
 }
 
 /**
@@ -1882,7 +1891,7 @@ async function stepRemoteMcp(
  * it (staging-gateway-setup.ts). The site works without it, so a failure
  * warns and `upgrade` retries. Prints the DNS records the staging host needs.
  *
- * @returns whether both parts are in place
+ * @returns the host with its records, or what kept it from being set up
  */
 async function stepStagingGateway(
   projectId: string,
@@ -1891,8 +1900,7 @@ async function stepStagingGateway(
   domain: string,
   stagingHost: string,
   imageDigests: ImageDigests,
-  onDnsRecords: (records: InstallDnsRecord[]) => void,
-): Promise<boolean> {
+): Promise<StagingHostResult> {
   const s = spinner();
   s.start(`Setting up the staging gateway behind the staging gate (${stagingHost})...`);
   const failed = (error: string) => {
@@ -1900,7 +1908,7 @@ async function stepStagingGateway(
     log.warn(
       `The site works; ${stagingHost} answers nothing until ${bold(selfCommand("upgrade"))} sets it up.`,
     );
-    return false;
+    return { host: stagingHost, records: [], problem: error };
   };
   const target = { provider, projectId, region, env: GCP_STACK_ENV, domain, stagingHost };
   const service = await ensureStagingGatewayFromLiveGateway({
@@ -1916,16 +1924,17 @@ async function stepStagingGateway(
   if (edge.dnsRecords.length > 0) {
     log.info(`  DNS for ${stagingHost} (Settings → Updates shows the same):`);
     for (const d of edge.dnsRecords) log.info(`    ${d.name}  ${d.type}  ${d.value}`);
-    onDnsRecords(
-      edge.dnsRecords.map((d) => ({
-        hostname: d.name,
-        type: d.type,
-        value: d.value,
-        purpose: `Protected staging site (${stagingHost})`,
-      })),
-    );
   }
-  return true;
+  return {
+    host: stagingHost,
+    records: edge.dnsRecords.map((d) => ({
+      hostname: d.name,
+      type: d.type,
+      value: d.value,
+      purpose: `Protected staging site (${stagingHost})`,
+    })),
+    problem: null,
+  };
 }
 
 /**
@@ -2820,7 +2829,16 @@ async function stepGcpDnsRecords(
   }
 }
 
-async function stepFinalize(installId: string, setupLink: "print" | "secret"): Promise<void> {
+/**
+ * @param interactive - whether this run may ask the operator (the Owner
+ *   sign-in setup, #1827); never in the install job, whose output is a log
+ */
+async function stepFinalize(
+  installId: string,
+  setupLink: "print" | "secret",
+  interactive: boolean,
+  staging: StagingHostResult,
+): Promise<void> {
   const meta = readMetadata(installId);
   if (!meta?.projectId) return;
   const outputs = await recordedStackOutputs(installId, meta.projectId);
@@ -2856,6 +2874,22 @@ async function stepFinalize(installId: string, setupLink: "print" | "secret"): P
       ? `     ${cyan(issued.link)}  ${dim(`(valid until ${issued.expiresAt})`)}`
       : `     ${dim(`(shown in your Cloud Shell terminal; or, from any terminal: ${selfCommand("status", "--project", meta.projectId)})`)}`;
 
+  // #1827 — an Owner outside the project's Google organisation cannot pass
+  // IAP's built-in sign-in, so the link above would lead to "You don't have
+  // access". In the operator's terminal the sign-in client is set up now; in
+  // the install job the launcher does it (gcp-install-job.ts showResult).
+  const signInLines =
+    setupLink === "print"
+      ? await ownerSignInStep({
+          target:
+            provider === "gcp-firebase"
+              ? { provider: "gcp-firebase", projectId: meta.projectId, region: meta.region }
+              : { provider: "gcp", projectId: meta.projectId, domain: meta.domain },
+          ownerEmail: meta.ownerEmail,
+          prompts: interactive ? terminalSignInPrompts() : null,
+        })
+      : [];
+
   // Both providers report their records in `dnsRecordsRequiredOut`; the
   // summary lists them in two groups so the main-domain records that take a
   // live site offline are not set during the install (dns/groups.ts). On gcp
@@ -2875,38 +2909,26 @@ async function stepFinalize(installId: string, setupLink: "print" | "secret"): P
     }
   }
 
-  const adminNote: string[] =
-    provider === "gcp-firebase"
-      ? [
-          "",
-          bold("Admin custom domain (admin.<domain>):"),
-          `  Not configured — using the Cloud Run URL above.`,
-          `  To bind ${cyan(`admin.${meta.domain}`)}, run`,
-          `  ${dim(selfCommand("admin-domain", "enable"))}`,
-          `  (it walks you through the one-time Search Console verification, prints the DNS record and waits for the certificate).`,
-        ]
-      : [];
-  // #1330 — staging is served by its own gateway on every GCP install; the
-  // records it needs were printed by the staging gateway step above.
-  adminNote.push(
+  const hostLines = [
     "",
-    bold("Protected staging site:"),
-    `  ${cyan(installStagingHost(meta))} is served by the staging gateway behind the staging gate,`,
-    "  once the staging gateway step above reported ready and the DNS record it printed",
-    "  (also under Settings → Updates) points at it.",
-    `  To turn on password protection and print the staging login once, run`,
-    `  ${dim(selfCommand("staging-domain", "enable"))}`,
-    "  The host serves pages after the first Stage.",
-  );
+    ...stagingHostLines(staging, meta.projectId),
+    `  To turn on password protection and print the staging login once: ${selfCommand("staging-domain", "enable")}`,
+    "",
+    ...adminHostLines({ provider, domain: meta.domain, adminUrl: adminBase }),
+    "",
+    ...catchAllLines(meta.domain),
+  ];
 
   note(
     [
       green(`✓ ${meta.domain} provisioned.`),
       ...dnsLines,
+      ...hostLines,
       "",
       bold("Next steps:"),
       `  1. Owner setup — open in your browser (sign in with ${meta.ownerEmail}):`,
       setupLinkLine,
+      ...signInLines.map((l) => `     ${yellow(l)}`),
       `  2. AI provider — visit ${cyan(`${adminBase}/settings/ai`)} and paste your Anthropic API key`,
       `     (encrypted under the project KEK and stored in the database, no env vars).`,
       `  3. Optional: connect Claude Code or another MCP client — at ${cyan(`${adminBase}/settings/mcp`)}`,
@@ -2914,7 +2936,6 @@ async function stepFinalize(installId: string, setupLink: "print" | "secret"): P
       "     copy the bearer (shown once) and run the `claude mcp add` command the page shows.",
       "     The admin is behind Google IAP, so run `gcloud auth application-default login` once on that machine.",
       `     Details: ${cyan("https://caelo-cms.com/docs/mcp/")}`,
-      ...adminNote,
       "",
       bold("Lifecycle commands:"),
       `  ${dim(selfCommand("status"))}   — health check, and the exact upgrade command once a new release is out`,

@@ -135,6 +135,8 @@ export const InstallJobStatusSchema = z.object({
    * machine. Not secret: anyone can read them from public DNS once set.
    */
   dnsRecords: z.array(DnsRecordSchema).optional(),
+  /** Why the staging gateway was not set up; absent when it was (or on an older job). */
+  stagingProblem: z.string().optional(),
   /** Caelo release the job's image belongs to. */
   caeloVersion: z.string(),
   startedAt: z.string(),

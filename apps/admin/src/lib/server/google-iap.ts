@@ -111,6 +111,17 @@ export const E2E_GOOGLE_OAUTH = { fetch: recordedGoogleOAuthFetch(E2E_CLIENTS) }
 /** The self-check in the E2E stand-in: recorded Google, the (unreachable) fake admin URL as before. */
 export const E2E_SELF_CHECK = { fetch: recordedGoogleOAuthFetch(E2E_CLIENTS, fetch) };
 
+/**
+ * The seams Settings → Google sign-in and its terminal counterpart
+ * (/api/internal/google-sign-in) hand to admin-core: the E2E stand-ins under
+ * CAELO_E2E_GOOGLE_IAP, none otherwise.
+ */
+export function googleSignInConfigureDeps(env: NodeJS.ProcessEnv = process.env) {
+  return googleIapE2e(env)
+    ? { google: E2E_NO_GOOGLE, preflight: E2E_GOOGLE_OAUTH, check: E2E_SELF_CHECK }
+    : {};
+}
+
 /** Users the E2E stand-in's Google has no account for: the local part starts with this. */
 export const E2E_NO_GOOGLE_ACCOUNT_PREFIX = "no-google-";
 
@@ -158,6 +169,7 @@ function e2eOperatorAccessTrigger(): OperatorAccessTrigger {
           refusedMembers: refused,
           errorCount: 0,
           signInClientProblem: null,
+          unmanagedSignInClientId: null,
         },
       );
       if (!recorded.ok) throw new Error(JSON.stringify(recorded.error));

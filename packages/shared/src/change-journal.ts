@@ -215,6 +215,8 @@ export const JOURNAL_EXEMPT_TABLES: Readonly<Record<string, string>> = {
   mcp_transport_sessions: SECURITY,
   mcp_unbound_work_sessions: SECURITY,
   operator_oauth_client: SECURITY,
+  operator_oauth_removed_client:
+    "the Google sign-in client the Owner removed; the operator-access sync job reads it each run",
   google_organisation_record: SECURITY,
   credential_handoffs:
     "one-time credentials an approval left; delivered as the `credentials` topic",

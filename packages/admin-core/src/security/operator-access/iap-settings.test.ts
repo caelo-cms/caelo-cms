@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * #914 — the operator-access sync job keeps the PROJECT's IAP
- * `oauthSettings` (browser client + secret + programmatic clients) at
- * exactly the install's Google sign-in client, or clears all three, and
- * keeps the admin's IAP resource free of a client of its own.
+ * #914 — with a Google sign-in client configured, the operator-access sync
+ * job keeps the PROJECT's IAP `oauthSettings` (browser client + secret +
+ * programmatic clients) at exactly that client and keeps the admin's IAP
+ * resource free of a client of its own. With none configured it takes out
+ * only the client the Owner removed in Caelo; a client set in Google
+ * directly stays and is reported.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -17,6 +19,7 @@ import {
   type LiveOAuthSettings,
   OAUTH_SETTINGS_MASK,
   reconcileOAuthSettings,
+  removeOAuthClient,
   sameClients,
   secretHashMatches,
 } from "./iap-settings.js";
@@ -173,6 +176,23 @@ const configured = (secret = SECRET): LiveOAuthSettings => ({
   programmaticClients: [CLIENT],
 });
 
+/** A client somebody set in Google directly; Caelo never heard of it. */
+const byHand = (): LiveOAuthSettings => ({
+  clientId: OTHER,
+  clientSecretSha256: sha(OLD_SECRET),
+  programmaticClients: [OTHER],
+});
+
+/** What `operator_oauth.client_for_sync` answers. */
+const REMOVAL = { clientId: CLIENT, removedAt: "2026-11-30 10:17:04.123456+00" };
+const CONFIGURED = async () => ({ clientId: CLIENT, removed: null });
+const NO_CLIENT = async () => ({ clientId: null, removed: null });
+const REMOVED = async () => ({ clientId: null, removed: REMOVAL });
+/** With no removal on record there is none to report as applied. */
+const NO_REMOVAL = async () => {
+  throw new Error("no removal was on record");
+};
+
 describe("oauthSettings comparison", () => {
   it("compares client lists as sets", () => {
     expect(sameClients([CLIENT, OTHER], [OTHER, CLIENT])).toBe(true);
@@ -306,6 +326,64 @@ describe("reconcileOAuthSettings", () => {
   });
 });
 
+describe("removeOAuthClient", () => {
+  it("takes the removed client out of all three fields and keeps loginHint", async () => {
+    const { deps, calls, current } = fakeIap({ ...configured(), loginHint: "example.com" });
+    const r = await removeOAuthClient(deps, PROJECT, CLIENT);
+    expect(r).toEqual({
+      before: { clientId: CLIENT, programmaticClients: [CLIENT] },
+      after: { clientId: null, programmaticClients: [] },
+      changed: true,
+    });
+    expect(current()).toEqual({ loginHint: "example.com" });
+    const patch = calls.find((c) => c.method === "PATCH");
+    expect(patch?.url).toBe(
+      `${PROJECT}:iapSettings?updateMask=${encodeURIComponent(OAUTH_SETTINGS_MASK)}`,
+    );
+    expect(patch?.body).toEqual({ name: "projects/123", accessSettings: { oauthSettings: {} } });
+  });
+
+  it("leaves a client it was not told to remove, secret included", async () => {
+    const { deps, calls, current } = fakeIap(byHand());
+    const r = await removeOAuthClient(deps, PROJECT, CLIENT);
+    expect(r.changed).toBe(false);
+    expect(r.after).toEqual({ clientId: OTHER, programmaticClients: [OTHER] });
+    expect(current()).toEqual(byHand());
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+  });
+
+  it("only reads when nothing was removed in Caelo", async () => {
+    const { deps, calls, current } = fakeIap(configured());
+    const r = await removeOAuthClient(deps, PROJECT, null);
+    expect(r.changed).toBe(false);
+    expect(current()).toEqual(configured());
+    expect(calls.map((c) => c.method)).toEqual(["GET"]);
+  });
+
+  it("drops the removed client from the programmatic clients beside another browser client", async () => {
+    const { deps, calls, current } = fakeIap({ ...byHand(), programmaticClients: [OTHER, CLIENT] });
+    const r = await removeOAuthClient(deps, PROJECT, CLIENT);
+    expect(r.after).toEqual({ clientId: OTHER, programmaticClients: [OTHER] });
+    // The other browser client keeps its secret: its leaves are not in the mask.
+    expect(current()).toEqual(byHand());
+    const patch = calls.find((c) => c.method === "PATCH");
+    expect(patch?.url).toBe(
+      `${PROJECT}:iapSettings?updateMask=${encodeURIComponent("iapSettings.accessSettings.oauthSettings.programmaticClients")}`,
+    );
+    expect(patch?.body).toEqual({
+      name: "projects/123",
+      accessSettings: { oauthSettings: { programmaticClients: [OTHER] } },
+    });
+  });
+
+  it("removes the browser client and keeps another programmatic client", async () => {
+    const { deps, current } = fakeIap({ ...configured(), programmaticClients: [CLIENT, OTHER] });
+    const r = await removeOAuthClient(deps, PROJECT, CLIENT);
+    expect(r.after).toEqual({ clientId: null, programmaticClients: [OTHER] });
+    expect(current()).toEqual({ programmaticClients: [OTHER] });
+  });
+});
+
 describe("runSync — oauthSettings step", () => {
   const config: SyncJobConfig = {
     iapWebPath: "cloud_run-europe-west1/services/adm",
@@ -325,7 +403,8 @@ describe("runSync — oauthSettings step", () => {
       google: deps,
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
-      readOAuthClientId: async () => CLIENT,
+      readOAuthClient: CONFIGURED,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: (e) => logs.push(e),
     });
@@ -345,25 +424,27 @@ describe("runSync — oauthSettings step", () => {
 
   it("clears a client set on the admin's resource itself, which would override the project's", async () => {
     const { deps, current, currentService } = fakeIap(undefined, {
-      service: { ...configured(), loginHint: "example.com" },
+      service: { ...byHand(), loginHint: "example.com" },
     });
     const logs: LogEntry[] = [];
     const r = await runSync(config, {
       google: deps,
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
-      readOAuthClientId: async () => null,
+      readOAuthClient: CONFIGURED,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: (e) => logs.push(e),
     });
     expect(r.ok).toBe(true);
-    expect(current()).toBeUndefined();
+    expect(current()).toEqual(configured());
     expect(currentService()).toEqual({ loginHint: "example.com" });
-    expect(r.resourceOAuthOverride?.before.clientId).toBe(CLIENT);
+    expect(r.resourceOAuthOverride?.before.clientId).toBe(OTHER);
+    expect(r.unmanagedSignInClientId).toBeNull();
     expect(logs).toContainEqual(
       expect.objectContaining({
         severity: "WARNING",
-        clientId: CLIENT,
+        clientId: OTHER,
         message: expect.stringContaining("would override it"),
       }),
     );
@@ -376,7 +457,8 @@ describe("runSync — oauthSettings step", () => {
       google: deps,
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
-      readOAuthClientId: async () => CLIENT,
+      readOAuthClient: CONFIGURED,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: (e) => logs.push(e),
     });
@@ -388,23 +470,187 @@ describe("runSync — oauthSettings step", () => {
     expect(JSON.stringify(logs)).not.toContain(SECRET);
   });
 
-  it("clears the settings when no client is configured, without reading the secret", async () => {
-    const { deps, current } = fakeIap(configured());
+  it("takes out the client removed in Caelo, on the project and the resource, without reading the secret", async () => {
+    const { deps, current, currentService } = fakeIap(configured(), { service: configured() });
     let fileReads = 0;
+    const logs: LogEntry[] = [];
+    const applied: unknown[] = [];
     const r = await runSync(config, {
       google: deps,
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
-      readOAuthClientId: async () => null,
+      readOAuthClient: REMOVED,
+      removalApplied: async (removed) => {
+        // Only once IAP is free of the client on both levels.
+        expect(current()).toEqual({});
+        expect(currentService()).toEqual({});
+        applied.push(removed);
+      },
       readOAuthClientFile: async () => {
         fileReads += 1;
         return {};
       },
-      log: () => {},
+      log: (e) => logs.push(e),
     });
     expect(r.ok).toBe(true);
     expect(current()).toEqual({});
+    expect(currentService()).toEqual({});
     expect(fileReads).toBe(0);
+    expect(r.unmanagedSignInClientId).toBeNull();
+    // The record of this removal goes, so the same client set in Google
+    // later is one Caelo does not know.
+    expect(applied).toEqual([REMOVAL]);
+    expect(logs).toContainEqual(
+      expect.objectContaining({
+        severity: "WARNING",
+        clientId: CLIENT,
+        message: expect.stringContaining("removed under Settings → Google sign-in"),
+      }),
+    );
+  });
+
+  it("leaves a client set in Google directly alone when none is configured, and reports it", async () => {
+    // The lockout this guards against: an Owner outside the organisation set
+    // the client by hand to get in at all, and the hourly run cleared it.
+    const { deps, calls, current } = fakeIap(byHand());
+    const logs: LogEntry[] = [];
+    const r = await runSync(config, {
+      google: deps,
+      oauthProbe: OAUTH_OK,
+      readEmails: async () => [],
+      readOAuthClient: NO_CLIENT,
+      removalApplied: NO_REMOVAL,
+      readOAuthClientFile: file,
+      log: (e) => logs.push(e),
+    });
+    expect(current()).toEqual(byHand());
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    expect(r.outcome).toBe("succeeded");
+    expect(r.unmanagedSignInClientId).toBe(OTHER);
+    expect(logs.filter((l) => l.severity === "ERROR")).toEqual([]);
+    expect(logs).toContainEqual(
+      expect.objectContaining({
+        severity: "WARNING",
+        clientId: OTHER,
+        message: expect.stringContaining("Settings → Google sign-in"),
+      }),
+    );
+  });
+
+  it("leaves it alone too when another client was removed in Caelo, whose removal is done", async () => {
+    const { deps, calls, current } = fakeIap(byHand());
+    const applied: unknown[] = [];
+    const r = await runSync(config, {
+      google: deps,
+      oauthProbe: OAUTH_OK,
+      readEmails: async () => [],
+      readOAuthClient: REMOVED,
+      removalApplied: async (removed) => {
+        applied.push(removed);
+      },
+      readOAuthClientFile: file,
+      log: () => {},
+    });
+    expect(current()).toEqual(byHand());
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    expect(r.unmanagedSignInClientId).toBe(OTHER);
+    expect(applied).toEqual([REMOVAL]);
+  });
+
+  it("keeps the record of a removal while IAP could not be updated, and fails the run", async () => {
+    const { deps, current } = fakeIap(configured(), { failPatch: true });
+    const applied: unknown[] = [];
+    const r = await runSync(config, {
+      google: deps,
+      oauthProbe: OAUTH_OK,
+      readEmails: async () => [],
+      readOAuthClient: REMOVED,
+      removalApplied: async (removed) => {
+        applied.push(removed);
+      },
+      readOAuthClientFile: file,
+      log: () => {},
+    });
+    expect(r.ok).toBe(false);
+    expect(current()).toEqual(configured());
+    expect(applied).toEqual([]);
+  });
+
+  it("fails the run when the applied removal cannot be recorded, after IAP was updated", async () => {
+    const { deps, current } = fakeIap(configured());
+    const logs: LogEntry[] = [];
+    const r = await runSync(config, {
+      google: deps,
+      oauthProbe: OAUTH_OK,
+      readEmails: async () => [],
+      readOAuthClient: REMOVED,
+      removalApplied: async () => {
+        throw new Error("permission denied for table operator_oauth_removed_client");
+      },
+      readOAuthClientFile: file,
+      log: (e) => logs.push(e),
+    });
+    expect(current()).toEqual({});
+    expect(r.ok).toBe(false);
+    expect(
+      logs.some((l) => l.severity === "ERROR" && l.message.includes("record of its removal")),
+    ).toBe(true);
+  });
+
+  it("names a client left among the programmatic clients, which it used to remove", async () => {
+    const { deps, calls } = fakeIap({ programmaticClients: [OTHER] });
+    const logs: LogEntry[] = [];
+    const r = await runSync(config, {
+      google: deps,
+      oauthProbe: OAUTH_OK,
+      readEmails: async () => [],
+      readOAuthClient: NO_CLIENT,
+      removalApplied: NO_REMOVAL,
+      readOAuthClientFile: file,
+      log: (e) => logs.push(e),
+    });
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    // Nobody signs in with it, so it is not the page's "set in Google directly" client.
+    expect(r.unmanagedSignInClientId).toBeNull();
+    expect(logs).toContainEqual(
+      expect.objectContaining({
+        severity: "WARNING",
+        clientId: OTHER,
+        message: expect.stringContaining("programmatic access"),
+      }),
+    );
+  });
+
+  it("reports the client on the admin's resource when both levels hold one: IAP uses that one", async () => {
+    const { deps, calls, currentService } = fakeIap(byHand(), { service: configured() });
+    const r = await runSync(config, {
+      google: deps,
+      oauthProbe: OAUTH_OK,
+      readEmails: async () => [],
+      readOAuthClient: NO_CLIENT,
+      removalApplied: NO_REMOVAL,
+      readOAuthClientFile: file,
+      log: () => {},
+    });
+    expect(currentService()).toEqual(configured());
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    expect(r.unmanagedSignInClientId).toBe(CLIENT);
+  });
+
+  it("reports nothing unmanaged on an install without any client", async () => {
+    const { deps, calls } = fakeIap(undefined);
+    const r = await runSync(config, {
+      google: deps,
+      oauthProbe: OAUTH_OK,
+      readEmails: async () => [],
+      readOAuthClient: NO_CLIENT,
+      removalApplied: NO_REMOVAL,
+      readOAuthClientFile: file,
+      log: () => {},
+    });
+    expect(r.outcome).toBe("succeeded");
+    expect(r.unmanagedSignInClientId).toBeNull();
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
   });
 
   it("leaves the settings alone and fails when the configured client cannot be read", async () => {
@@ -414,9 +660,10 @@ describe("runSync — oauthSettings step", () => {
       google: deps,
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
-      readOAuthClientId: async () => {
+      readOAuthClient: async () => {
         throw new Error("permission denied for table operator_oauth_client");
       },
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: (e) => logs.push(e),
     });
@@ -435,7 +682,8 @@ describe("runSync — oauthSettings step", () => {
       google: deps,
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
-      readOAuthClientId: async () => CLIENT,
+      readOAuthClient: CONFIGURED,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: async () => ({}),
       log: (e) => logs.push(e),
     });
@@ -457,7 +705,8 @@ describe("runSync — oauthSettings step", () => {
         }),
       },
       readEmails: async () => [],
-      readOAuthClientId: async () => CLIENT,
+      readOAuthClient: CONFIGURED,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: (e) => logs.push(e),
     });
@@ -477,7 +726,8 @@ describe("runSync — oauthSettings step", () => {
       google: deps,
       oauthProbe: OAUTH_OK,
       readEmails: async () => [],
-      readOAuthClientId: async () => CLIENT,
+      readOAuthClient: CONFIGURED,
+      removalApplied: NO_REMOVAL,
       readOAuthClientFile: file,
       log: () => {},
     });

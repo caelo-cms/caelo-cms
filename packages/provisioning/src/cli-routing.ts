@@ -156,6 +156,12 @@ export const CLI_COMMANDS: readonly CliCommandDoc[] = [
       "Print a working Owner setup link for an install that has no Owner yet, from any terminal signed in to gcloud. A link lasts 24 hours; this replaces an expired one.",
   },
   {
+    name: "google-sign-in",
+    args: "[--install <id|domain> | --project <gcp-project-id>]",
+    summary:
+      "Google Cloud: set up the install's Google sign-in client from a terminal, for an Owner whose Google account is outside the project's organisation and cannot open the admin yet. Asks for the client ID and secret, checks them against Google, then switches sign-in.",
+  },
+  {
     name: "state migrate",
     args: "[--install <id|domain>] [--to remote|local] [--dry-run] [--yes]",
     summary: "Move the install's Pulumi state into (or out of) the install's own cloud project.",

@@ -109,7 +109,7 @@ function digestOf(value: unknown): string {
  * this is the computed value.
  */
 export const REFERENCE_CHECK_CODE =
-  "e0004bfe4e4667e3c56224bd48a427720267bf2e7656766e0d9e663b403d9a2c";
+  "2bc3a4c93c0171162d9749535939d61e8bb0a76da57d065f2718ab673391e775";
 
 /**
  * What wrote a check's records: Caelo's release, the check's code and the

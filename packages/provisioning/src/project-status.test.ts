@@ -26,6 +26,7 @@ import {
   type ProjectStatusDeps,
   projectStatusFailure,
   projectStatusLines,
+  readProjectAdmin,
   readProjectStatus,
   setupLinkLines,
   setupLinkRefusal,
@@ -99,6 +100,7 @@ interface World {
   execution?: "running" | "gone";
   ownerSetup?: "open" | "done" | "unknown";
   isTerminal?: boolean;
+  signInLines?: string[];
   resolving?: readonly string[];
 }
 
@@ -152,6 +154,7 @@ function project(world: World): { deps: ProjectStatusDeps; calls: string[][]; pr
         if (world.ownerSetup === "unknown") return { ok: false, error: "the admin is asleep" };
         return { ok: true, value: world.ownerSetup ?? "open" };
       },
+      signInLines: async () => world.signInLines ?? [],
       isTerminal: world.isTerminal ?? true,
       now: () => NOW,
     },
@@ -245,6 +248,39 @@ describe("status --project: DNS", () => {
   });
 });
 
+describe("status --project: staging behind a catch-all record", () => {
+  const host = "staging.acme.test";
+  const records = [
+    { hostname: host, type: "A", value: "203.0.113.7" },
+    { hostname: host, type: "TXT", value: "hosting-site=caelo-stg" },
+  ];
+
+  it("keeps the A record the catch-all answers while the TXT record is missing", async () => {
+    // `*.acme.test` answers staging's A record today; the TXT record gives
+    // the host a record of its own and ends that.
+    const s = await dnsRecordsToSet(records, "acme.test", async (r) => r.type === "A");
+    expect(s.setNow.map((r) => r.type)).toEqual(["A", "TXT"]);
+  });
+
+  it("does not list the main domain's records again: no catch-all answers it", async () => {
+    const apex = records.map((r) => ({ ...r, hostname: "acme.test" }));
+    const s = await dnsRecordsToSet(apex, "acme.test", async (r) => r.type === "A");
+    expect(s.setNow.map((r) => r.type)).toEqual(["TXT"]);
+    expect(s.atGoLive).toEqual([]);
+  });
+
+  it("says why staging has no records when it could not be set up", async () => {
+    const out = await text({
+      objects: {
+        [`${BUCKET}/install.json`]: INSTALL,
+        [`${BUCKET}/progress.json`]: PROGRESS,
+        [`${BUCKET}/install-job.json`]: job({ stagingProblem: "HTTP 403" }),
+      },
+    });
+    expect(out).toContain("staging could not be set up: HTTP 403");
+  });
+});
+
 describe("status --project: admin URL", () => {
   it("is admin.<domain> on gcp and the Cloud Run URL on gcp-firebase, as the setup link", () => {
     const outputs = PROGRESS.steps[`pulumi-up-${PROJECT}`]?.outputs ?? {};
@@ -268,6 +304,12 @@ describe("status --project: Owner setup link", () => {
     const out = await text(finished);
     expect(out).toContain(LINK);
     expect(out).toContain("owner@acme.test");
+  });
+
+  it("says what keeps the Owner from signing in, beside the link", async () => {
+    const out = await text({ ...finished, signInLines: ["run google-sign-in first"] });
+    expect(out).toContain(LINK);
+    expect(out).toContain("run google-sign-in first");
   });
 
   it("says setup is done instead of printing a used link", async () => {
@@ -567,5 +609,33 @@ describe("readOwnerSetupState", () => {
     );
     expect(r.ok).toBe(false);
     expect(r.ok ? "" : r.error).toContain("Google IAP refused");
+  });
+});
+
+describe("readProjectAdmin (#1827)", () => {
+  const reads = (install: unknown): SyncGcloud =>
+    project({ objects: { [`${BUCKET}/install.json`]: install } }).deps.syncRun;
+
+  it("names the admin and the Owner of the install in the project", () => {
+    expect(readProjectAdmin(PROJECT, reads(INSTALL))).toEqual({
+      target: { provider: "gcp", projectId: PROJECT, domain: "acme.test" },
+      ownerEmail: "owner@acme.test",
+    });
+    expect(
+      readProjectAdmin(PROJECT, reads({ ...INSTALL, provider: "gcp-firebase" })).target,
+    ).toEqual({ provider: "gcp-firebase", projectId: PROJECT, region: "europe-west1" });
+  });
+
+  it("refuses a record that names another project: secrets go to what the target names", () => {
+    expect(() => readProjectAdmin(PROJECT, reads({ ...INSTALL, projectId: "other-site" }))).toThrow(
+      "does not describe an install in project acme-site",
+    );
+  });
+
+  it("refuses a gcp-firebase record without a region, and a missing record", () => {
+    expect(() =>
+      readProjectAdmin(PROJECT, reads({ ...INSTALL, provider: "gcp-firebase", region: null })),
+    ).toThrow("records no region");
+    expect(() => readProjectAdmin(PROJECT, project({ objects: {} }).deps.syncRun)).toThrow();
   });
 });

@@ -12,6 +12,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
+import { POST as googleSignIn } from "../../routes/api/internal/google-sign-in/+server.js";
 import { POST as ownerReset } from "../../routes/api/internal/owner-reset/+server.js";
 import { POST as outputsSync } from "../../routes/api/internal/provisioning-outputs/sync/+server.js";
 import { POST as schedulerTick } from "../../routes/api/internal/scheduler/tick/+server.js";
@@ -21,6 +22,7 @@ import { INTERNAL_TOKEN_HEADER, signInternalToken } from "./internal-jwt.js";
 type Handler = (event: { request: Request }) => Response | Promise<Response>;
 
 const ENDPOINTS: ReadonlyArray<readonly [string, Handler]> = [
+  ["google-sign-in", googleSignIn as unknown as Handler],
   ["owner-reset", ownerReset as unknown as Handler],
   ["provisioning-outputs/sync", outputsSync as unknown as Handler],
   ["scheduler/tick", schedulerTick as unknown as Handler],
