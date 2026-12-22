@@ -14,13 +14,19 @@ describe("process-memory (#2023)", () => {
   });
 
   it("the live heap leaves out what a collection frees", () => {
+    // 32 flat strings of 1 MiB each, the engine counts them exactly. Template
+    // strings would be ropes, counted as far as the engine flattened them
+    // (8.1 to 11 MB for 10 MB of text), and the test sits in one process
+    // with every other test file in the release gate: the margins are wide.
     const before = liveHeapBytes();
-    let held: string[] | null = Array.from({ length: 20_000 }, (_, i) => `${"x".repeat(500)}${i}`);
+    let held: string[] | null = Array.from({ length: 32 }, (_, i) =>
+      Buffer.alloc(MiB, 65 + i).toString("latin1"),
+    );
     const holding = liveHeapBytes();
-    expect(holding - before).toBeGreaterThan(8 * MiB);
-    expect(held.length).toBe(20_000);
+    expect(holding - before).toBeGreaterThan(28 * MiB);
+    expect(held.length).toBe(32);
     held = null;
-    expect(liveHeapBytes() - before).toBeLessThan(2 * MiB);
+    expect(liveHeapBytes() - before).toBeLessThan(4 * MiB);
   });
 
   it("the measuring mode is on only when the test asks for it", () => {
