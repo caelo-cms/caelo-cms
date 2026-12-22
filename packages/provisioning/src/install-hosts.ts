@@ -22,16 +22,25 @@ export interface StagingHostResult {
   readonly problem: string | null;
 }
 
+/**
+ * Why staging was not set up, as the install recorded it. Nothing updates that
+ * record later (`upgrade` repairs staging without it), so the lines say when
+ * it was true and where the current state is.
+ */
+export function stagingProblemLines(problem: string): string[] {
+  return [
+    `When the install ran, staging could not be set up: ${problem}`,
+    `The website works without it. To set it up: ${selfCommand("upgrade")}`,
+    `If you did that since, its DNS records are under Settings → Updates, and ${selfCommand("staging-domain", "enable")} prints them.`,
+  ];
+}
+
 /** The staging host's block: its address, its DNS records or why there are none. */
 export function stagingHostLines(staging: StagingHostResult, projectId: string): string[] {
   const { host, records, problem } = staging;
   const lines = [`Staging: https://${host} (protected; serves pages after the first Stage)`];
   if (problem !== null) {
-    return [
-      ...lines,
-      `  Not set up yet: ${problem}`,
-      `  The website works without it. To set it up: ${selfCommand("upgrade")}`,
-    ];
+    return [...lines, ...stagingProblemLines(problem).map((l) => `  ${l}`)];
   }
   if (records.length === 0) {
     return [

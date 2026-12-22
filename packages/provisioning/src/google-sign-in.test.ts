@@ -153,6 +153,10 @@ describe("builtInSignIn", () => {
     expect(builtInSignIn("owner@example.com", undefined)).toBe("unknown");
     expect(builtInSignIn("owner@example.com", "")).toBe("unknown");
   });
+
+  it("knows a public mail address is refused also when the organisation could not be read", () => {
+    expect(builtInSignIn("owner@gmail.com", undefined)).toBe("refused");
+  });
 });
 
 describe("googleSignInTarget", () => {
@@ -569,7 +573,7 @@ describe("ownerSignInStep", () => {
   it("does not guess when the organisation or the admin cannot be read", async () => {
     const { doFetch } = fakeAdmin({});
     const unknown = await ownerSignInStep(
-      { target, ownerEmail: "owner@gmail.com", prompts: null },
+      { target, ownerEmail: "owner@example.com", prompts: null },
       {
         run: fakeGcloud(),
         fetch: doFetch,
@@ -592,6 +596,34 @@ describe("ownerSignInStep", () => {
     );
     expect(unreachable.join("\n")).toContain("PERMISSION_DENIED");
     expect(unreachable.join("\n")).toContain("google-sign-in --project proj-123");
+  });
+
+  const denied = async () => ({ ok: false as const, error: "needs the Organization Viewer role" });
+
+  it("stays quiet with an unreadable organisation once a client is set up", async () => {
+    const { doFetch } = fakeAdmin({
+      describe: {
+        ok: true,
+        availability: AVAILABLE,
+        client: { clientId: CLIENT, configuredAt: "2026-11-01T09:00:00.000Z" },
+        unmanagedClient: null,
+      },
+    });
+    const lines = await ownerSignInStep(
+      { target, ownerEmail: "owner@example.com", prompts: null },
+      { run: fakeGcloud(), fetch: doFetch, readOrgDomain: denied },
+    );
+    expect(lines).toEqual([]);
+  });
+
+  it("helps a public mail Owner although the organisation is unreadable", async () => {
+    const { doFetch } = fakeAdmin({});
+    const lines = await ownerSignInStep(
+      { target, ownerEmail: "owner@gmail.com", prompts: null },
+      { run: fakeGcloud(), fetch: doFetch, readOrgDomain: denied },
+    );
+    expect(lines[0]).toContain("belongs to a public mail service");
+    expect(lines.join("\n")).toContain("Before you open the setup link");
   });
 
   it("never throws: a network error ends in lines, so the installer still shows its summary", async () => {

@@ -25,8 +25,10 @@ describe("stagingHostLines", () => {
 
   it("says why staging is not set up and what sets it up", () => {
     const out = stagingHostLines({ host, records: [], problem: "HTTP 403" }, "p").join("\n");
-    expect(out).toContain("Not set up yet: HTTP 403");
+    expect(out).toContain("When the install ran, staging could not be set up: HTTP 403");
     expect(out).toContain("upgrade");
+    // The record outlives the repair, so the lines point at the live state too.
+    expect(out).toContain("Settings → Updates");
   });
 
   it("names the command that prints the records when none were reported", () => {

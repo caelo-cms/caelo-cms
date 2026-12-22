@@ -717,7 +717,7 @@ async function ensureFirebaseStagingSite(
   }
   if (!hostActive && dnsRecords.length === 0) {
     return fail(
-      `Firebase Hosting has not said which DNS records ${t.stagingHost} needs after ${(FIREBASE_DNS_POLLS * FIREBASE_DNS_POLL_MS) / 1000} s. Nothing is wrong with what was set up; re-run the installer to print them.`,
+      `Firebase Hosting has not said which DNS records ${t.stagingHost} needs after ${(FIREBASE_DNS_POLLS * FIREBASE_DNS_POLL_MS) / 1000} s. Nothing is wrong with what was set up; \`cms-provision staging-domain enable\` prints them.`,
     );
   }
 

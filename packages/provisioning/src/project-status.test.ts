@@ -277,7 +277,7 @@ describe("status --project: staging behind a catch-all record", () => {
         [`${BUCKET}/install-job.json`]: job({ stagingProblem: "HTTP 403" }),
       },
     });
-    expect(out).toContain("Staging is not set up yet: HTTP 403");
+    expect(out).toContain("staging could not be set up: HTTP 403");
   });
 });
 

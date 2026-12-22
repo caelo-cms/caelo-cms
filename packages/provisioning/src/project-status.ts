@@ -34,6 +34,7 @@ import { checkRecord } from "./dns/manual.js";
 import { checkGcloudAuth, gcloud } from "./gcloud.js";
 import type { GcloudRunner } from "./gcloud-retry.js";
 import { ownerSignInStep } from "./google-sign-in.js";
+import { stagingProblemLines } from "./install-hosts.js";
 import {
   INSTALL_SETUP_LINK_SECRET,
   isGcpProjectId,
@@ -309,8 +310,9 @@ function dnsLines(s: ProjectStatus): string[] {
   // job; a terminal install or an older job recorded none there.
   if (s.job?.status.stagingProblem) {
     lines.push(
-      yellow(`  Staging is not set up yet: ${s.job.status.stagingProblem}`),
-      `  To set it up: ${selfCommand("upgrade")}`,
+      ...stagingProblemLines(s.job.status.stagingProblem).map((l, i) =>
+        i === 0 ? yellow(`  ${l}`) : `  ${l}`,
+      ),
     );
   } else if (!s.job?.status.dnsRecords) {
     lines.push(dim("  The staging host's records are under Settings → Updates in the admin."));

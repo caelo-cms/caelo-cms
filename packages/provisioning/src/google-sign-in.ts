@@ -24,6 +24,7 @@
  *   cms-provision google-sign-in --project my-caelo-project
  */
 
+import { isNonOrganisationEmailDomain } from "@caelo-cms/shared";
 import {
   type AdminInternalDeps,
   type AdminInternalResult,
@@ -62,6 +63,13 @@ export type BuiltInSignIn = "passes" | "refused" | "unknown";
  *   organisation, undefined when they could not be read
  */
 export function builtInSignIn(email: string, orgDomain: string | undefined): BuiltInSignIn {
+  const domain = email
+    .slice(email.lastIndexOf("@") + 1)
+    .trim()
+    .toLowerCase();
+  // A public mail service's domain is no organisation's, so its addresses are
+  // refused also where the organisation could not be read.
+  if (isNonOrganisationEmailDomain(domain)) return "refused";
   const value = (orgDomain ?? "").trim().toLowerCase();
   if (value === "") return "unknown";
   if (value === NO_ORGANISATION) return "refused";
@@ -69,10 +77,6 @@ export function builtInSignIn(email: string, orgDomain: string | undefined): Bui
     .split(",")
     .map((d) => d.trim())
     .filter(Boolean);
-  const domain = email
-    .slice(email.lastIndexOf("@") + 1)
-    .trim()
-    .toLowerCase();
   return domains.includes(domain) ? "passes" : "refused";
 }
 
@@ -542,14 +546,18 @@ async function ownerSignIn(
   const verdict = builtInSignIn(ownerEmail, org.ok ? org.domain : undefined);
   if (verdict === "passes") return [];
   const command = selfCommand("google-sign-in", "--project", target.projectId);
-  if (!org.ok || verdict === "unknown") {
+  if (verdict === "unknown") {
+    // A client that is set up answers the question whatever the organisation.
+    const known = await describeGoogleSignIn(target, deps);
+    if (known.ok && known.value.client) return [];
     return [
       `Could not read this project's Google organisation${org.ok ? "" : ` (${org.error})`}, so it is not known whether ${ownerEmail} can sign in.`,
       `If Google answers "You don't have access", run: ${command}`,
     ];
   }
-  const why =
-    org.domain === NO_ORGANISATION
+  const why = !org.ok
+    ? `${ownerEmail} belongs to a public mail service, and Google's built-in sign-in lets in only accounts of this project's own Google organisation.`
+    : org.domain === NO_ORGANISATION
       ? `This Google Cloud project belongs to no organisation, so Google's built-in sign-in lets nobody into the admin, ${ownerEmail} included.`
       : `${ownerEmail} is outside this project's Google organisation (${org.domain}), and Google's built-in sign-in lets in only that organisation's accounts.`;
   const later = [

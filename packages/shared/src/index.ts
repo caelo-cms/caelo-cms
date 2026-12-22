@@ -32,6 +32,7 @@ export * from "./database-url.js";
 export * from "./design-draft-shell.js";
 export * from "./document-language.js";
 export * from "./edit-markers.js";
+export * from "./email-domains.js";
 export * from "./embedding-models.js";
 export * from "./escaped-line-breaks.js";
 export * from "./feed-wait.js";
