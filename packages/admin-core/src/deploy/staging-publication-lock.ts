@@ -15,7 +15,9 @@
  * staging (the staging gateway serves the staging view itself), so it takes
  * no part; the previous release's sync may still claim it during the roll
  * (`holder_sync_id`), which a Stage waits out like any holder. Publish live
- * does not touch staging (it copies the build live) and takes no part.
+ * does not change what staging serves and takes no part either: #1877 — on
+ * gcp it copies the staged build out of its staging slot and pins only that
+ * slot (staging-slot-pin.ts), which a Stage takes too, after this lease.
  *
  * A later Stage waits for the earlier one and then supersedes it, which is
  * the order operators expect. Lock order against live-release-lock.ts is
@@ -59,7 +61,7 @@ export const STAGING_PUBLICATION_LEASE = "staging-publication";
  */
 export const LEGACY_STAGING_PUBLICATION_LOCK_KEY = "caelo:staging-publication";
 
-/** How long a Stage or Publish live waits for another one that is publishing staging. */
+/** How long a Stage waits for another one that is publishing staging (and, on gcp, for a Publish live copying the slot it would refill). */
 export const STAGING_PUBLICATION_WAIT_MS = 10 * 60_000;
 
 /**

@@ -16,7 +16,7 @@ type Row = Record<string, unknown>;
 function ctxFor(tables: { locales: Row[]; settings: Row[] }, chatBranchId?: string) {
   return {
     invocation: { origin: chatBranchId ? "chat" : "system", actorId: "a", chatBranchId },
-    adminQuery: indexCheckedQuery(plugin, "adminSchema", {
+    adminQuery: indexCheckedQuery(plugin, "tables", {
       list: async (table: string) => {
         if (table === "locales") return tables.locales;
         if (table === "settings") return tables.settings;

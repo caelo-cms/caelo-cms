@@ -15,6 +15,7 @@
   import { Input } from "#lib/components/ui/input/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
   import { Textarea } from "#lib/components/ui/textarea/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
   const module = data.module as {
@@ -149,7 +150,7 @@
       <CardContent>
         <form method="post" action="?/delete" use:confirmSubmit={{ title: `Delete module ${module.slug}?`, description: "It disappears from every page that uses it.", confirmLabel: "Delete module" }}>
           <input type="hidden" name="_csrf" value={data.csrfToken} />
-          <Button type="submit" variant="destructive">Soft-delete this module</Button>
+          <Button type="submit" disabled={untilHydrated()} variant="destructive">Soft-delete this module</Button>
         </form>
       </CardContent>
     </Card>

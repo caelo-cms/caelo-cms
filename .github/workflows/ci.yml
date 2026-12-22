@@ -6,6 +6,18 @@ on:
   pull_request:
     branches: [main]
 
+# A new commit on a pull request cancels the CI run of its older commit:
+# nothing else did, so every push queued a whole run (16 jobs), and on
+# 2026-12-14 five runs of one branch and four of another sat in the queue
+# with a release run behind them. Grouped by the pull request's number.
+# A push to main is never cancelled nor made to wait: its group is the run
+# itself, so every merge commit gets its own run (a group by ref, as the
+# admin image job below has, would cancel a pending main run when the next
+# merge queues behind it).
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # Opt every JavaScript-based action into Node 24 ahead of GitHub's
   # June-2026 cutover. Action authors haven't yet bumped action.yml
@@ -54,6 +66,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The roll-configuration gate compares a PR with the merge commit's
+          # first parent (main as the PR lands on it).
+          fetch-depth: 2
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -89,6 +105,18 @@ jobs:
         # docs/dev/madge.md.
         run: bun run circular
 
+      - name: Roll configuration raised with its golden (#1993)
+        # A change to what app-roll applies (the roll golden) raises
+        # ROLL_CONFIG_VERSION itself, against the main it lands on: an
+        # earlier PR's raise covers nothing this one changes. A PR compares
+        # with the merge commit's first parent; a push to main with the main
+        # it replaced (github.event.before, fetched by the script; a rebase
+        # merge pushes several commits). The release cut repeats it.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: bun scripts/roll-config-check.ts --event "$EVENT_NAME" --before "$PUSH_BEFORE"
+
       - name: Lockstep version check
         # P20 — every workspace package.json + version.ts must agree.
         # Catches PRs that hand-edit a single package's version field
@@ -96,6 +124,12 @@ jobs:
         run: bun scripts/release.ts --check
 
       - name: Typecheck
+        # `tsc -b` checks every project in one process and keeps what it
+        # loaded: at the content feed (#1845) and the incremental Stage
+        # (#1927) its heap passed node's default of about 4 GB (a forced
+        # root build peaks at 4.3 GB RSS). The runner has 16 GB.
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
         run: bun run typecheck
 
       - name: License check (MPL-2.0 compatibility)
@@ -103,7 +137,7 @@ jobs:
 
 
   test:
-    name: Test shard ${{ matrix.shard }}/4
+    name: Test shard ${{ matrix.shard }}/5
     needs: lockfile
     # Least-privilege GITHUB_TOKEN: read the repo + upload an artifact.
     permissions:
@@ -111,14 +145,18 @@ jobs:
     runs-on: ubuntu-latest
     # The suite runs file by file against one database (the per-file reset
     # of scripts/test-preload.ts), so one job cannot run it in parallel: it
-    # had grown to 23 min. Four jobs, each with its own Postgres, run a
-    # quarter of the files each (`coverage:check --shard`, split by file
-    # size); `check` unites their coverage and gates it.
+    # had grown to 23 min. Five jobs, each with its own Postgres, run a
+    # fifth of the files each (`coverage:check --shard`, split by the
+    # files' measured run time, scripts/test-timings.json); `check` unites
+    # their coverage and gates it. Five, not four: four balanced shards
+    # ran 829-868 s of tests on Azure runners on 2026-12-09 (17 min a job,
+    # runners differ by up to 1.2x from the mean), too close to the bound
+    # for a suite that keeps growing.
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
 
     env:
       POSTGRES_USER: caelo
@@ -145,7 +183,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:17-alpine
+        image: mirror.gcr.io/library/postgres:17-alpine
         env:
           POSTGRES_USER: caelo
           POSTGRES_PASSWORD: caelo_ci
@@ -229,11 +267,13 @@ jobs:
         # The tests load built package outputs — every shipped plugin's
         # `dist/` (shipped-plugins-validate, public-surface) among them —
         # which `bun run typecheck` built when it ran in this job; it runs
-        # in `lint` now, on another runner.
+        # in `lint` now, on another runner. The heap as in `lint` (Typecheck).
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
         run: bunx tsc -b
 
       - name: Test (this shard's files; raw coverage, no gate)
-        run: bun run coverage:check --shard ${{ matrix.shard }}/4
+        run: bun run coverage:check --shard ${{ matrix.shard }}/5
 
       - name: Upload this shard's coverage data
         # `if: always()`: a failing shard's data still lands for inspection;
@@ -251,9 +291,13 @@ jobs:
     # coverage meets its floors.
     name: Lint, Typecheck, Migrate, Test, License
     needs: [lint, test]
-    # Always runs: a job skipped because a job it needs failed would report
-    # "skipped", which a required status check accepts as passing.
-    if: always()
+    # Runs when a job it needs failed: a job skipped for that would report
+    # "skipped", which a required status check accepts as passing. Not
+    # `always()`: a run that a newer commit cancelled (the concurrency group
+    # above) would still queue this job for a runner, and the newer run waits
+    # until it ends. Cancelled, it ends "cancelled" without a runner, which a
+    # required check does not accept either.
+    if: ${{ !cancelled() }}
     # Least-privilege GITHUB_TOKEN: read the repo + download / upload artifacts.
     permissions:
       contents: read
@@ -347,7 +391,7 @@ jobs:
         run: |
           docker run -d --name rows-read-pg --network host \
             -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_DB \
-            postgres:17-alpine \
+            mirror.gcr.io/library/postgres:17-alpine \
             -c shared_preload_libraries=pg_stat_statements \
             -c pg_stat_statements.track=top \
             -c autovacuum=off
@@ -386,23 +430,196 @@ jobs:
           CAELO_ROWS_READ: "1"
         run: bun run test ./packages/admin-core/src/__tests__/rows-read.integration.test.ts --timeout 1500000
 
-  query-index-gate:
-    name: Query index gate (unindexed filters)
+  flow-budget:
+    name: Database work per flow (two site sizes)
     needs: lockfile
     # Least-privilege GITHUB_TOKEN: read the repo + upload an artifact.
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 52
+    timeout-minutes: 60
+    # Issue #1853 (docs/dev/scale-gate.md, "The per-flow budget") — the
+    # database work of each flow (an editor's page load, a preview, an
+    # agent's edit turn, a translation step, the scheduler tick, three
+    # Stages) is measured against the admin's production build on a site
+    # with a real install's history shape, at 362 and at 3,620 pages. It
+    # fails when a flow costs more than its recorded budget, or grows with
+    # the site where it must not (scripts/scale-gate/flow-budgets.json).
+    # Its own database, like rows-read: pg_stat_statements preloaded,
+    # nothing else running against it, autovacuum off.
+    env:
+      POSTGRES_USER: caelo
+      POSTGRES_PASSWORD: caelo_ci
+      POSTGRES_DB: postgres
+      POSTGRES_PORT: 5432
+      PGHOST: localhost
+      PGPORT: 5432
+      PGPASSWORD: caelo_ci
+      ADMIN_ROLE_PASSWORD: caelo_admin_ci
+      PUBLIC_ROLE_PASSWORD: caelo_public_ci
+      PUBLIC_STAGING_ROLE_PASSWORD: caelo_public_staging_ci
+      ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_admin
+      PUBLIC_ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_public
+      PUBLIC_DATABASE_URL: postgres://public_role:caelo_public_ci@localhost:5432/cms_public
+      PUBLIC_STAGING_ADMIN_DATABASE_URL: postgres://admin_role:caelo_admin_ci@localhost:5432/cms_public_staging
+      PUBLIC_STAGING_DATABASE_URL: postgres://public_staging_role:caelo_public_staging_ci@localhost:5432/cms_public_staging
+      PG_SUPERUSER_URL: postgres://caelo:caelo_ci@localhost:5432/cms_admin
+      # Test-only key material for the throwaway database of this job.
+      CAELO_SECRET_KEK: "0000000000000000000000000000000000000000000000000000000000000001"
+      CAELO_INTERNAL_SECRET: flow-budget-internal-secret-000000000000001
+      ORIGIN: http://localhost:4391
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Start Postgres with pg_stat_statements
+        run: |
+          docker run -d --name flow-budget-pg --network host \
+            -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_DB \
+            mirror.gcr.io/library/postgres:17-alpine \
+            -c shared_preload_libraries=pg_stat_statements \
+            -c pg_stat_statements.track=all \
+            -c pg_stat_statements.max=10000 \
+            -c autovacuum=off
+          # Over TCP: the image's init phase answers on its socket only, then
+          # restarts; a socket check would pass before the server is up.
+          for i in $(seq 1 90); do
+            docker exec flow-budget-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" && break
+            sleep 1
+          done
+          docker exec flow-budget-pg pg_isready -h 127.0.0.1 -U "$POSTGRES_USER"
+
+      - name: Build the admin
+        run: |
+          bun run --filter '@caelo-cms/shared' build
+          bun run --filter '@caelo-cms/mcp-server' build
+          cd apps/admin
+          bun run plugins:build
+          bun run build
+
+      # One size after the other on a fresh set of databases: seed the
+      # site, start the admin, run every flow alone, stop the admin.
+      - name: Profile the flows at 362 and at 3,620 pages
+        env:
+          CAELO_SCALE_GATE_THROWAWAY_DB: "1"
+        run: |
+          chmod +x packages/migrations/src/bootstrap.sh
+          mkdir -p flow-budget/site
+          # Both sizes hold the same pending changes (--pending-pages): the
+          # larger site has ten times the pages and the closed history, not
+          # ten times the open work.
+          for pages in 362 3620; do
+            for db in cms_admin cms_public cms_public_staging; do
+              docker exec flow-budget-pg psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres \
+                -c "DROP DATABASE IF EXISTS $db WITH (FORCE)"
+            done
+            packages/migrations/src/bootstrap.sh
+            bun run db:migrate
+            SCALE_GATE_PAGES=$pages bun scripts/scale-gate/fixture.ts \
+              --out flow-budget/fixture-$pages.json --history searchviu --history-factor 1 \
+              --pending-pages 362
+            # The admin in the background, with its own PID on file: a
+            # simple command, so `$!` is the server and not a shell around
+            # it (a killed shell would leave the server running, and the
+            # next size would be measured against the first size's admin).
+            (
+              cd apps/admin
+              # #1881 — plugin collections have their store, as on an install:
+              # without it site-search's page-output observer fails every
+              # Stage, and a Stage builds every page again for it.
+              # #1971 — pooled connections live as long as the admin here:
+              # a lifetime ends at a time, not at a flow, and a fresh
+              # connection plans differently for its first runs, which
+              # moved a flow's buffers by a tenth (docs/dev/scale-gate.md,
+              # "Determinism").
+              PORT=4391 NODE_ENV=development CAELO_DB_POOL_MAX_LIFETIME_SECONDS=0 \
+                CAELO_OUTPUT_ROOT="$GITHUB_WORKSPACE/flow-budget/site" CAELO_SKIP_STAGING_SERVE_CHECK=1 \
+                CAELO_COLLECTIONS_STAGING_STORE="file://$GITHUB_WORKSPACE/flow-budget/collections-staging-$pages" \
+                CAELO_COLLECTIONS_LIVE_STORE="file://$GITHUB_WORKSPACE/flow-budget/collections-live-$pages" \
+                CAELO_RELEASE_CHECK=off CAELO_UPDATE_SCHEDULER=off CAELO_SCHEDULER_CLOCK=off \
+                CAELO_SEARCH_NOTIFY=off \
+                CAELO_UNDECLARED_READS_FILE="$GITHUB_WORKSPACE/flow-budget/undeclared-reads.txt" \
+                bun run build/index.js > "$GITHUB_WORKSPACE/flow-budget/admin-$pages.log" 2>&1 &
+              echo $! > "$GITHUB_WORKSPACE/flow-budget/admin.pid"
+            )
+            for i in $(seq 1 120); do
+              curl -sf -o /dev/null "$ORIGIN/login" && break
+              sleep 1
+            done
+            curl -sf -o /dev/null "$ORIGIN/login"
+            # The process that answers is the one just started.
+            kill -0 "$(cat flow-budget/admin.pid)"
+            bun scripts/scale-gate/profile-flows.ts --fixture flow-budget/fixture-$pages.json \
+              --base-url "$ORIGIN" --out flow-budget/flows-$pages.json \
+              --undeclared-reads flow-budget/undeclared-reads.txt
+            kill "$(cat flow-budget/admin.pid)"
+            for i in $(seq 1 60); do
+              kill -0 "$(cat flow-budget/admin.pid)" 2>/dev/null || break
+              sleep 1
+            done
+            if kill -0 "$(cat flow-budget/admin.pid)" 2>/dev/null; then
+              echo "::error::the admin did not stop within 60 s of SIGTERM"
+              exit 1
+            fi
+          done
+
+      - name: Hold every flow to its budget
+        run: |
+          set -o pipefail
+          status=0
+          bun scripts/scale-gate/flow-budget.ts \
+            --small flow-budget/flows-362.json --large flow-budget/flows-3620.json \
+            2>&1 | tee flow-budget/verdict.txt || status=$?
+          {
+            echo '### Database work per flow'
+            echo '```'
+            cat flow-budget/verdict.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Upload the profiles
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flow-budget-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            flow-budget/flows-*.json
+            flow-budget/verdict.txt
+            flow-budget/admin-*.log
+          retention-days: 14
+
+  query-index-gate-shard:
+    name: Query index gate shard ${{ matrix.shard }}/4
+    needs: lockfile
+    # Least-privilege GITHUB_TOKEN: read the repo + upload an artifact.
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
     # Issue #1293 (docs/dev/query-index-gate.md) — the integration tier runs
     # against a Postgres with `enable_seqscan=off` and auto_explain logging
-    # every plan; the job fails on a filtered full scan from a Query API
-    # transaction that scripts/query-index-gate/allowlist.ts does not
-    # explain, and on a stale list entry. Its own database: auto_explain
-    # must be preloaded (a services container cannot take server flags),
-    # and its plan log stays out of the main check's timings. The server's
-    # log goes through a FIFO into the stream filter — the raw log of a run
-    # is about a gigabyte and never touches disk or `docker logs`.
+    # every plan; `query-index-gate` below judges the plans of all shards
+    # together. Four shards, because one job running the whole tier file by
+    # file passed its 40-minute bound on 2026-12-04: the tier takes about
+    # 31 min serially even without the plan log (the test job's shards,
+    # summed), the plan log adds about 13 %, and GitHub's runners differ by
+    # up to 1.5x in speed (one unchanged tier took 26 min, then 38.5 min,
+    # on 2026-12-04). Each shard runs the files `shard-files.ts` gives it
+    # (the test job's split by measured run time) on its own database. The server's
+    # log goes through a FIFO into the stream filter — the raw log of a
+    # shard is about a gigabyte and never touches disk or `docker logs`.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     env:
       POSTGRES_USER: caelo
       POSTGRES_PASSWORD: caelo_ci
@@ -452,7 +669,7 @@ jobs:
             -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_DB \
             -v "$GATE_DIR:/out" \
             -v "$GITHUB_WORKSPACE/scripts/query-index-gate:/gate:ro" \
-            postgres:17-alpine \
+            mirror.gcr.io/library/postgres:17-alpine \
             -c logging_collector=on -c log_directory=/out -c log_filename=pg.fifo \
             -c log_rotation_age=0 -c log_rotation_size=0 \
             -c shared_preload_libraries=auto_explain \
@@ -483,19 +700,31 @@ jobs:
       - name: Fetch the embedding models (semantic search tests, #1650)
         uses: ./.github/actions/embedding-models
 
-      - name: Integration tier under the plan log
+      - name: Install Playwright chromium
+        # The layout check's integration test renders the staged homepage in
+        # the bundled Chromium (#1906); the gate checks the audit's reads.
+        # Every shard: the split by measured run time may move that file.
+        uses: ./.github/actions/playwright-chromium
+
+      - name: This shard's integration files
+        run: |
+          git ls-files '*.integration.test.ts' \
+            | bun scripts/query-index-gate/shard-files.ts "${{ matrix.shard }}/4" > "$GATE_DIR/files.txt"
+          wc -l < "$GATE_DIR/files.txt"
+
+      - name: Integration tier under the plan log (this shard's files)
         # Bounded so a stalled run still reaches the steps below, which print
-        # what stalled it. The bound sits well above a healthy run: the tier
-        # took 16–18 min early in November and 26–27 min on 2026-11-23 after
-        # epic #1644's tests, so 28 min cut runs that were still passing.
-        timeout-minutes: 40
+        # what stalled it. A shard took 8–12 min on 2026-12-04's runs (the
+        # slowest runner, the whole tier then 40 min in one job), so 25 min
+        # sits well above a healthy shard.
+        timeout-minutes: 25
         run: |
           # Every 20 s, the server's sessions busy for more than 5 s and what
           # they wait on (activity.sql), printed below when the run fails.
           nohup sh -c 'while sleep 20; do
             docker exec gate-pg psql -U "$POSTGRES_USER" -d postgres -At -f /gate/activity.sql
           done' > "$GATE_DIR/activity.log" 2>&1 &
-          bun run test $(git ls-files '*.integration.test.ts')
+          bun run test $(cat "$GATE_DIR/files.txt")
 
       - name: Sessions busy for more than 5 s during the run
         if: failure()
@@ -522,21 +751,89 @@ jobs:
             wc -l "$GATE_DIR/$dump.tsv"
           done
 
-      - name: Analyze plans
+      - name: Upload this shard's plan log and catalog dumps
+        # `if: always()`: a failed shard's plans still reach the analysis,
+        # which prints them; `query-index-gate` fails on the shard anyway.
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: query-index-gate-shard-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/query-index-gate/files.txt
+            ${{ runner.temp }}/query-index-gate/seq.log
+            ${{ runner.temp }}/query-index-gate/filter-stats.txt
+            ${{ runner.temp }}/query-index-gate/policies.tsv
+            ${{ runner.temp }}/query-index-gate/indexes.tsv
+          if-no-files-found: error
+
+  query-index-gate:
+    name: Query index gate (unindexed filters)
+    needs: query-index-gate-shard
+    # Runs when a shard failed, so its plans are still judged and printed;
+    # it fails unless every shard passed. The verdict is one run's: a finding
+    # must be allowlisted whichever shard logged it, and an entry is stale
+    # only when no shard's plans matched it. `!cancelled()`, not `always()`:
+    # see the `check` job.
+    if: ${{ !cancelled() }}
+    # Least-privilege GITHUB_TOKEN: read the repo + download / upload artifacts.
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Download the shards' plan logs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: query-index-gate-shard-*
+          path: ${{ runner.temp }}/query-index-gate
+
+      - name: Every integration file ran in exactly one shard
+        run: |
+          # A shard missing from the download, a file in no shard or in two:
+          # the analysis below would not have seen the whole tier once.
+          git ls-files '*.integration.test.ts' | sort > "$RUNNER_TEMP/tier.txt"
+          cat "$RUNNER_TEMP"/query-index-gate/query-index-gate-shard-*/files.txt | sort > "$RUNNER_TEMP/ran.txt"
+          if ! diff "$RUNNER_TEMP/tier.txt" "$RUNNER_TEMP/ran.txt"; then
+            echo "::error::The shards' file lists are not the integration tier with each file once (< in no shard, > extra or repeated)."
+            exit 1
+          fi
+          wc -l < "$RUNNER_TEMP/ran.txt"
+
+      - name: Analyze plans (all shards as one run)
         if: always()
         run: |
-          bun scripts/query-index-gate/analyze.ts "$GATE_DIR/seq.log" \
-            --policies "$GATE_DIR/policies.tsv" --indexes "$GATE_DIR/indexes.tsv" \
-            --stats "$GATE_DIR/filter-stats.txt" --json "$GATE_DIR/findings.json"
+          args=()
+          for shard in "$RUNNER_TEMP"/query-index-gate/query-index-gate-shard-*; do
+            args+=("$shard/seq.log" --stats "$shard/filter-stats.txt"
+              --policies "$shard/policies.tsv" --indexes "$shard/indexes.tsv")
+          done
+          bun scripts/query-index-gate/analyze.ts "${args[@]}" \
+            --json "$RUNNER_TEMP/query-index-gate/findings.json"
 
-      - name: Upload plan log + findings
+      - name: Every shard passed
+        if: always()
+        env:
+          SHARDS: ${{ needs.query-index-gate-shard.result }}
+        run: |
+          echo "shards: $SHARDS"
+          if [ "$SHARDS" != success ]; then
+            echo "::error::A shard failed or timed out. Its tests failed, or it ran only part of its files, so a stale entry in the analysis above may be one its unrun files would have matched."
+            exit 1
+          fi
+
+      - name: Upload findings
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: query-index-gate
-          path: |
-            ${{ runner.temp }}/query-index-gate/seq.log
-            ${{ runner.temp }}/query-index-gate/findings.json
+          path: ${{ runner.temp }}/query-index-gate/findings.json
           if-no-files-found: warn
 
   e2e:
@@ -575,7 +872,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:17-alpine
+        image: mirror.gcr.io/library/postgres:17-alpine
         env:
           POSTGRES_USER: caelo
           POSTGRES_PASSWORD: caelo_ci
@@ -695,6 +992,14 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        # BuildKit and the Dockerfiles' Docker Hub bases come through Google's
+        # mirror: Docker Hub refuses the runners' anonymous pulls
+        # (scripts/docker-hub-mirror.test.ts).
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Build admin image (no push)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -795,6 +1100,16 @@ jobs:
           # a chunk (apps/admin/vite.config.ts ssr.external).
           if ! docker exec smoke bun /app/packages/models/scripts/bundle-self-check.ts /app/apps/admin/build/server/chunks; then
             echo "::error::The embedding runtimes cannot load from the admin's built server"
+            docker rm -f smoke || true
+            exit 1
+          fi
+          # #1885 — every audit's key holds the digest of the facts code,
+          # walked from where the process loaded it; a walk that throws in
+          # the image would fail every audit of an install. Taken both ways
+          # the image audits: from source (the reporting job's entry) and
+          # from the built server's chunks (self-hosted, in the admin).
+          if ! docker exec smoke bun --bun /app/packages/admin-core/scripts/facts-code-smoke.ts /app/apps/admin/build/server/chunks; then
+            echo "::error::The digest of the facts code cannot be taken in the admin image"
             docker rm -f smoke || true
             exit 1
           fi

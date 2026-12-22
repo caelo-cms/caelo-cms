@@ -171,7 +171,7 @@
                   <input
                     type="checkbox"
                     name={`feature-${feature}`}
-                    checked={state.policy.allowedFeatures.includes(feature)}
+                    defaultChecked={state.policy.allowedFeatures.includes(feature)}
                   />
                   {feature}
                 </label>
@@ -203,11 +203,11 @@
             />
           </div>
           <label class="flex items-center gap-2 text-sm">
-            <input type="checkbox" name="hstsSubdomains" checked={state.policy.hsts.includeSubdomains} />
+            <input type="checkbox" name="hstsSubdomains" defaultChecked={state.policy.hsts.includeSubdomains} />
             Include every subdomain
           </label>
           <label class="flex items-center gap-2 text-sm">
-            <input type="checkbox" name="hstsPreload" checked={state.policy.hsts.preload} />
+            <input type="checkbox" name="hstsPreload" defaultChecked={state.policy.hsts.preload} />
             Ask browsers to preload it
           </label>
         </CardContent>

@@ -46,7 +46,13 @@
  * HTML for this pass; the sitemap is written from the records at the end.
  */
 
-import { type BuildPluginServices, composeHeadBlock } from "@caelo-cms/plugin-host";
+import {
+  type BuildPluginServices,
+  composeHeadBlock,
+  resolveLink,
+  type SiteHosts,
+  type SitemapAlternates,
+} from "@caelo-cms/plugin-host";
 import { SITEMAP_KIND_FILES } from "@caelo-cms/plugin-sdk";
 import type { TransactionRunner } from "@caelo-cms/query-api";
 import {
@@ -58,6 +64,7 @@ import {
   completeSeoOrigins,
   injectSeoIntoHead,
   MAX_IMAGE_PREVIEW_VALUES,
+  notLiveDate,
   type OgImageFailure,
   ogImageFailureMarker,
   type PageSeoHeadFields,
@@ -70,6 +77,7 @@ import {
   pluginValueRefusedMarker,
   type ResolvedPageSeoHead,
   type RobotsRules,
+  readKey,
   renderSeoHead,
   resolveDocumentLanguage,
   resolvePageSeoHead,
@@ -79,20 +87,30 @@ import {
   seoOriginsSchema,
   seoTitleVariableMarker,
   setArticleModifiedTime,
+  setPageUpdatedDates,
   type TitleTemplateVariable,
 } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { BuildRefusal } from "./build-refusal.js";
-import { pageContentFingerprint, pluginRegionsDigest } from "./content-fingerprint.js";
-import type { ContentStates } from "./content-states.js";
+import {
+  type BodyDigests,
+  pageContentFingerprint,
+  pageContentFingerprintV1,
+  pluginRegionsDigest,
+} from "./content-fingerprint.js";
+import type { ContentStates, RecordedState } from "./content-states.js";
 import type { MediaPass, OgImageOutcome } from "./media-pass.js";
 import type { RenderFailure } from "./nested-modules-pass.js";
-import { SITEMAP_IMAGE_NS, sitemapImageLines, sitemapImagesOf } from "./sitemap-images.js";
+import { sitemapImageLines, sitemapImagesOf } from "./sitemap-images.js";
+import { sitemapPartNames } from "./sitemap-index.js";
 import {
   ExtraSitemaps,
+  mediaIn,
+  type NewsEntryFacts,
   prepareStructuredDataPass,
   structuredDataRenderFailure,
+  type VideoEntryFacts,
 } from "./structured-data-pass.js";
 
 interface PageSeoBundle {
@@ -108,11 +126,20 @@ interface PageSeoBundle {
   seo: PageSeoHeadFields;
   /** #1752 — its page type's SEO (absent = the type adds nothing). */
   pageTypeSeo: PageTypeSeo | undefined;
+  /** Review of #1927 — its page type, whose SEO defaults its head reads. */
+  pageTypeId: string;
   changefreq: string;
   priority: number;
   canonicalOverride: string | null;
   ogImageAssetId: string | null;
   updatedAt: string;
+  /**
+   * Review of #1972 — the latest `updated_at` of the rows of its own this
+   * pass reads: the page, its SEO row (an SEO title or description edit
+   * moves only that one) and its page type, whose SEO defaults its head
+   * shows. Where its content time starts (content-times.ts).
+   */
+  ownRowsAt: string;
   firstPublishedAt: string | null;
 }
 
@@ -122,11 +149,11 @@ export interface SeoPagesContext {
   pageTitle: string;
   html: string;
   /**
-   * The digest of what the page's own body shows (`bodyContentDigest` of
+   * The digests of what the page's own body shows (`bodyContentDigests` of
    * the composed `contentHtml`); null on a follow-up page, which shares
    * page 1's state.
    */
-  bodyDigest: string | null;
+  bodyDigests: BodyDigests | null;
   /** #1142 — the trail the page's breadcrumbs rendered (`ListPageContext.breadcrumbTrail`). */
   breadcrumbTrail?: readonly string[] | null;
   /** #1759 — the pages its page queries showed (`ListPageContext.listedPages`). */
@@ -136,6 +163,11 @@ export interface SeoPagesContext {
    * 1): self-canonical, `noindex` and out of the sitemap unless indexable.
    */
   followUp?: { readonly page: number; readonly indexable: boolean };
+  /**
+   * Epic #1893 — false when the build knows the page carries no page-data
+   * region: its plugin fingerprint is null without reading the page.
+   */
+  hasSourceRegions?: boolean;
 }
 
 /** The SEO pass of one build, prepared once and applied page batch by page batch. */
@@ -148,32 +180,35 @@ export interface SeoPass {
    */
   apply(pages: SeoPagesContext[]): Promise<RenderFailure[]>;
   /**
-   * #1761 — write the news and video sitemaps (when the sitemap is on and
-   * plugins listed pages for them) from what every batch collected; call
-   * once after the last batch. Returns the files written, for robots.txt.
-   */
-  writeExtraSitemaps(write: (relPath: string, content: string) => Promise<void>): Promise<string[]>;
-  /**
    * Record one batch's indexable pages in the live comparison, once their
    * HTML is final (after the plugin pass): page 1 of every indexable page,
    * which is what the feed, the sitemap date and IndexNow speak for.
+   *
+   * @param contentTimeOf a page's content time, given the latest
+   *   `updated_at` of its own rows (content-times.ts: the latest of it and
+   *   of what the page's render read).
    */
-  recordStates(pages: readonly SeoPagesContext[]): void;
+  recordStates(
+    pages: readonly SeoPagesContext[],
+    contentTimeOf: (pageId: string, ownRowsAt: string) => string,
+  ): void;
   /**
-   * Write sitemap.xml (when enabled) from what every batch recorded; call
-   * once after the last batch. Returns whether it was written. Each
-   * `<lastmod>` is the date what the page shows last changed live
-   * ({@link ContentStates}).
+   * Epic #1872 (#1879) — what each page 1 of the batch contributes to the
+   * site files (sitemap entries, news and video entries, llms.txt, its live
+   * state, its URL and share image), once {@link recordStates} dated it.
+   * The build record keeps it; the site files are assembled from it
+   * (`build-record/site-files.ts`).
    */
-  writeSitemap(write: (relPath: string, content: string) => Promise<void>): Promise<boolean>;
+  entriesOf(pages: readonly SeoPagesContext[]): Promise<Map<string, SeoPageEntries>>;
   /** The public URL this build gave a page: what its canonical carries. */
   publicUrl(pageId: string): string;
   /**
-   * #1763 — the pages of the build's indexing state: indexable (the sitemap's
-   * pages) and canonical to themselves, in build order, with the URL, title
-   * and meta description they ship. What `/llms.txt` lists.
+   * #1843 — the `<xhtml:link>` alternates sitemap.xml gives each page, keyed
+   * by the path key of its `<loc>` as the audit's sitemap parse keys them
+   * (`parseSitemapAlternates`), or "no-sitemap" when the build ships none:
+   * the content feed's audit facts read them before the sitemap is written.
    */
-  indexedPages(): Promise<IndexedPage[]>;
+  sitemapAlternates(hosts: SiteHosts): SitemapAlternates;
   /**
    * #1719 — on a Stage, every page whose share image the build could not
    * publish (it ships without `og:image`); always empty on other builds,
@@ -182,13 +217,33 @@ export interface SeoPass {
   readonly renderFailures: readonly RenderFailure[];
 }
 
-/** One page of the build's indexing state ({@link SeoPass.indexedPages}). */
-export interface IndexedPage {
-  readonly pageId: string;
-  /** Its absolute public URL. */
+/** What one page contributes to the site files ({@link SeoPass.entriesOf}). */
+export interface SeoPageEntries {
   readonly url: string;
-  readonly title: string;
-  readonly metaDescription: string;
+  readonly state?: RecordedState;
+  readonly sitemap?: readonly string[];
+  readonly sitemapImages?: boolean;
+  readonly news?: NewsEntryFacts;
+  readonly video?: VideoEntryFacts;
+  readonly llms?: {
+    readonly url: string;
+    readonly title: string;
+    readonly metaDescription: string;
+  };
+  readonly ogImage?: string;
+  /**
+   * #1881 — library images its structured data and video entries name that
+   * were published with it: a Stage that keeps the page publishes them again.
+   */
+  readonly assets?: readonly string[];
+  /**
+   * #1881, review of #1927 — what its head, structured data and sitemap
+   * entries read beyond the page's own rows, as read keys: every library
+   * image they name, published or not (a repaired share image builds the
+   * page again), its page type's SEO defaults, and the pages and page
+   * types its structured data was handed.
+   */
+  readonly readKeys?: readonly string[];
 }
 
 /** A JSON value bound as one jsonb parameter. */
@@ -277,6 +332,8 @@ export async function prepareSeoPass(args: {
   tx: TransactionRunner;
   /** #605 — the plugin host answering head contributions and URLs. */
   plugins: BuildPluginServices;
+  /** #1880 — the address keys of pages another page's structured data names (generate.ts). */
+  addressKeysOf: (ids: Iterable<string>) => Promise<ReadonlyMap<string, readonly string[]>>;
   /** The build's media pass: og:images are published through it (#667, #1271). */
   media: MediaPass;
   /** Every page this build renders (page 1 of each paginated overview). */
@@ -295,8 +352,23 @@ export async function prepareSeoPass(args: {
   siteShareImageAssetId: string | null;
   /** The live record every indexable page is compared with (docs/dev/search-engine-feed.md). */
   contentStates: ContentStates;
+  /**
+   * #1900 — what `{{page.updated_at}}` needs besides the record: a page's
+   * first publication as the build's list data has it (this build's date
+   * for a page it ships first), and the render's date format.
+   */
+  pageDates: {
+    readonly firstPublishedAt: (pageId: string) => string | null;
+    readonly formatDate: (iso: string) => string;
+  };
   /** The feed every page links, or null when the site has none. */
   feed: { readonly url: string; readonly title: string } | null;
+  /**
+   * Epic #1872 (#1881) — the breadcrumb entries of built pages this build
+   * does not render (a Stage keeps their files): their short title and the
+   * public URL the build record holds. Absent: every built page renders.
+   */
+  keptCrumbs?: (pageIds: readonly string[]) => Promise<ReadonlyMap<string, BreadcrumbJsonLdItem>>;
 }): Promise<SeoPass> {
   const { tx, plugins, settings, pageUrlStyle, notFoundPageId, contentStates } = args;
   const urlArgs = { siteBaseUrl: settings.siteBaseUrl, pageUrlStyle };
@@ -329,8 +401,9 @@ export async function prepareSeoPass(args: {
         coalesce(s.priority, 0.5) AS priority,
         s.canonical_url AS canonical_override,
         s.og_image_asset_id::text AS og_image_asset_id,
-        pt.definition->'seo' AS type_seo,
-        p.updated_at, p.first_published_at
+        pt.definition->'seo' AS type_seo, pt.id::text AS page_type_id,
+        p.updated_at, p.first_published_at,
+        GREATEST(p.updated_at, s.updated_at, pt.updated_at) AS own_rows_at
       FROM pages p
       JOIN page_types pt ON pt.id = p.page_type_id
       LEFT JOIN pages_seo s ON s.page_id = p.id
@@ -343,12 +416,14 @@ export async function prepareSeoPass(args: {
       title: string;
       short_title: string;
       type_seo: unknown;
+      page_type_id: string;
       changefreq: string;
       priority: number | string;
       canonical_override: string | null;
       og_image_asset_id: string | null;
       updated_at: Date | string;
       first_published_at: Date | string | null;
+      own_rows_at: Date | string;
     })[];
     const iso = (v: Date | string): string => (v instanceof Date ? v.toISOString() : String(v));
     for (const r of rows) {
@@ -362,11 +437,13 @@ export async function prepareSeoPass(args: {
         noindex: r.noindex,
         seo: headFieldsOf(r),
         pageTypeSeo: pageTypeSeoOf(r.page_id, r.type_seo),
+        pageTypeId: r.page_type_id,
         changefreq: r.changefreq,
         priority: Number(r.priority),
         canonicalOverride: r.canonical_override,
         ogImageAssetId: r.og_image_asset_id,
         updatedAt: iso(r.updated_at),
+        ownRowsAt: iso(r.own_rows_at),
         firstPublishedAt: r.first_published_at === null ? null : iso(r.first_published_at),
       });
     }
@@ -494,24 +571,35 @@ export async function prepareSeoPass(args: {
     if (url === undefined) throw new Error(`seo-pass: no public URL resolved for page ${b.pageId}`);
     return pagedUrl(url, n, pageUrlStyle);
   };
-  // #1142 — breadcrumb pages: every built page, plus trail pages this pass
-  // has no bundle for (an incremental build), loaded as batches name them.
-  const crumbById = new Map<string, CrumbPage>(seoBundles.map((b) => [b.pageId, b]));
-  const crumbTried = new Set<string>();
+  // #1142 — breadcrumb pages: every built page. A build renders every page
+  // (#1812), and the `breadcrumbs` source leaves a page outside the build
+  // out of the trail (#1598), so every crumb has its bundle.
+  const keptCrumbs = new Map<string, BreadcrumbJsonLdItem>();
   const crumbOf = (pageId: string): BreadcrumbJsonLdItem | null => {
-    const c = crumbById.get(pageId);
+    const c = bundleById.get(pageId);
     const url = c ? publicUrls.get(pageId) : undefined;
-    return c && url !== undefined ? { name: c.shortTitle, url } : null;
+    if (c && url !== undefined) return { name: c.shortTitle, url };
+    // #1881 — a built page this Stage keeps: as the build that rendered it named it.
+    return keptCrumbs.get(pageId) ?? null;
   };
   // #1257 — indexable follow-up pages of each overview, for the sitemap.
   const followUpsOf = new Map<string, number[]>();
   // #1762 — page 1's library images, for its sitemap entry.
   const imagesOf = new Map<string, string[]>();
+  // #1761 — what each page adds to the news and video sitemaps.
+  const extraOf = new Map<string, { news?: NewsEntryFacts; video?: VideoEntryFacts }>();
+  // #1881 — per page, the library images its structured data and video
+  // entries name, and which of them were published with it.
+  const structuredMediaOf = new Map<
+    string,
+    { named: Set<string>; published: Set<string>; reads: readonly string[] }
+  >();
   // #1753, #1761 — what plugins add to the graphs and the news and video
   // sitemaps; null when no plugin contributes (nothing is loaded then).
   const structured = await prepareStructuredDataPass({
     tx,
     plugins,
+    addressKeysOf: args.addressKeysOf,
     media: args.media,
     siteBaseUrl: settings.siteBaseUrl,
     pageUrlStyle,
@@ -523,10 +611,33 @@ export async function prepareSeoPass(args: {
   const languageOf = (pageId: string): string =>
     contributions.lang.get(pageId) ?? settings.siteLanguage;
 
+  /**
+   * #1900 — the date `{{page.updated_at}}` shows for `pageId` on the page
+   * `rendering` (lists/page-updated.ts): the rendering page's own date as
+   * this build records it; any other page's as the record held it when the
+   * build started — never as another page of the same build dated it, which
+   * would depend on the order pages render in; a page outside the record
+   * (noindex, the not-found page, one that goes live with this build) its
+   * first publication.
+   */
+  const updatedDateOf = (rendering: string, pageId: string): string => {
+    const own = pageId === rendering ? contentStates.recordedAt(pageId) : undefined;
+    if (own !== undefined) return own;
+    const live = contentStates.liveChangedAt(pageId);
+    if (live !== null) return live;
+    const first = args.pageDates.firstPublishedAt(pageId);
+    if (first === null) {
+      throw new Error(
+        `seo-pass: page ${rendering} shows the updated date of page ${pageId}, which has never been live and is not in this build`,
+      );
+    }
+    return first;
+  };
+
   return {
     renderFailures,
 
-    recordStates(pages) {
+    recordStates(pages, contentTimeOf) {
       for (const p of pages) {
         const bundle = bundleById.get(p.pageId);
         if (!bundle || p.followUp || !isIndexable(bundle)) {
@@ -537,29 +648,35 @@ export async function prepareSeoPass(args: {
           }
           continue;
         }
-        if (p.bodyDigest === null) {
+        if (p.bodyDigests === null) {
           throw new Error(`seo-pass: page ${bundle.pageId} was composed without a body digest`);
         }
+        // #1752 — the `<title>` search results show; #1900 — it, not the
+        // page title, is what the page shows of its title: the feed entry
+        // carries it and the fingerprint takes it.
+        const headTitle = headOf(bundle, false).title.value;
+        const shown = {
+          headTitle,
+          metaDescription: bundle.metaDescription,
+          bodyDigests: p.bodyDigests,
+        };
         contentStates.record({
           pageId: bundle.pageId,
           // The feed and IndexNow need an absolute address; a canonical
           // override may be written relative to the site.
           url: new URL(publicUrlOf(bundle), settings.siteBaseUrl).href,
-          // #1752 — the `<title>` search results show is part of what the
-          // page shows, next to its title (the feed and JSON-LD name).
-          fingerprint: pageContentFingerprint({
-            title: bundle.title,
-            headTitle: headOf(bundle, false).title.value,
-            metaDescription: bundle.metaDescription,
-            bodyDigest: p.bodyDigest,
-          }),
+          fingerprint: pageContentFingerprint(shown),
+          // A live row of the older formula is compared under it (#1900).
+          legacyFingerprints: { 1: pageContentFingerprintV1({ ...shown, title: bundle.title }) },
           // What the plugins baked into it (comments): the same digest the
           // plugin-data build takes from the live file it re-bakes.
-          pluginFingerprint: pluginRegionsDigest(p.html),
-          title: bundle.title,
+          pluginFingerprint: p.hasSourceRegions === false ? null : pluginRegionsDigest(p.html),
+          title: headTitle,
           summary: bundle.metaDescription,
           firstPublishedAt: bundle.firstPublishedAt,
           updatedAt: bundle.updatedAt,
+          // Review of #1972 — when its content last changed.
+          contentUpdatedAt: contentTimeOf(bundle.pageId, bundle.ownRowsAt),
         });
         // #1762 — the library images the page shows, as it ships.
         imagesOf.set(bundle.pageId, sitemapImagesOf(p.html, settings.siteBaseUrl));
@@ -573,6 +690,15 @@ export async function prepareSeoPass(args: {
           );
         }
       }
+      // #1900 — `{{page.updated_at}}`, now that the chunk's pages are dated
+      // (a follow-up page shares its page 1's date, recorded above).
+      for (const p of pages) {
+        p.html = setPageUpdatedDates(
+          p.html,
+          (pageId) => updatedDateOf(p.pageId, pageId),
+          args.pageDates.formatDate,
+        );
+      }
     },
 
     publicUrl(pageId) {
@@ -581,57 +707,7 @@ export async function prepareSeoPass(args: {
       return url;
     },
 
-    async indexedPages() {
-      const indexable = seoBundles.filter(isIndexable);
-      // A canonical override points elsewhere unless it names the page's own
-      // URL: resolve those pages' own URLs once, without the override.
-      const overridden = indexable.filter((b) => b.canonicalOverride !== null);
-      const own = new Map(
-        overridden.length === 0
-          ? []
-          : await plugins.resolvePublicPageUrls(
-              overridden.map((b) => ({
-                id: b.pageId,
-                slug: b.slug,
-                currentPath: b.currentPath,
-                canonicalOverride: null,
-              })),
-              urlArgs,
-            ),
-      );
-      const absolute = (url: string) => new URL(url, settings.siteBaseUrl).href;
-      return indexable.flatMap((b): IndexedPage[] => {
-        const canonical = absolute(publicUrlOf(b));
-        const ownUrl = own.get(b.pageId);
-        if (ownUrl !== undefined && absolute(ownUrl) !== canonical) return [];
-        return [
-          { pageId: b.pageId, url: canonical, title: b.title, metaDescription: b.metaDescription },
-        ];
-      });
-    },
-
     async apply(pages) {
-      const wantCrumbs = new Set<string>();
-      for (const p of pages) {
-        for (const id of p.breadcrumbTrail ?? []) {
-          if (!crumbById.has(id) && !crumbTried.has(id)) wantCrumbs.add(id);
-        }
-      }
-      if (wantCrumbs.size > 0) {
-        for (const id of wantCrumbs) crumbTried.add(id);
-        const crumbs = await loadCrumbPages(tx, [...wantCrumbs]);
-        for (const c of crumbs) crumbById.set(c.pageId, c);
-        const urls = await plugins.resolvePublicPageUrls(
-          crumbs.map((c) => ({
-            id: c.pageId,
-            slug: c.slug,
-            currentPath: c.currentPath,
-            canonicalOverride: c.canonicalOverride,
-          })),
-          urlArgs,
-        );
-        for (const [id, url] of urls) publicUrls.set(id, url);
-      }
       const paged = [
         ...new Set(pages.filter((p) => p.followUp && !ownUrls.has(p.pageId)).map((p) => p.pageId)),
       ]
@@ -648,6 +724,20 @@ export async function prepareSeoPass(args: {
           urlArgs,
         );
         for (const [id, url] of urls) ownUrls.set(id, url);
+      }
+
+      // #1881 — crumbs of built pages this Stage keeps, from the record.
+      if (args.keptCrumbs) {
+        const missing = [
+          ...new Set(
+            pages.flatMap((p) =>
+              (p.breadcrumbTrail ?? []).filter((id) => !bundleById.has(id) && !keptCrumbs.has(id)),
+            ),
+          ),
+        ];
+        if (missing.length > 0) {
+          for (const [id, crumb] of await args.keptCrumbs(missing)) keptCrumbs.set(id, crumb);
+        }
       }
 
       // #1753 — the plugins' structured data of this batch's pages (page 1
@@ -695,7 +785,8 @@ export async function prepareSeoPass(args: {
         const article =
           head.ogType.value === "article" && !p.followUp && isIndexable(bundle)
             ? {
-                publishedTime: bundle.firstPublishedAt ?? contentStates.publishAt,
+                publishedTime:
+                  bundle.firstPublishedAt ?? notLiveDate(bundle.updatedAt, contentStates.publishAt),
                 modifiedTime: ARTICLE_MODIFIED_TIME_PENDING,
               }
             : null;
@@ -725,7 +816,9 @@ export async function prepareSeoPass(args: {
               notFound !== null ? [] : breadcrumbJsonLdItems(p.breadcrumbTrail ?? null, crumbOf),
             liveDates: recorded
               ? {
-                  published: bundle.firstPublishedAt ?? contentStates.publishAt,
+                  published:
+                    bundle.firstPublishedAt ??
+                    notLiveDate(bundle.updatedAt, contentStates.publishAt),
                   modified: ARTICLE_MODIFIED_TIME_PENDING,
                 }
               : null,
@@ -733,6 +826,17 @@ export async function prepareSeoPass(args: {
           p.followUp || isNotFoundPage ? [] : (sd?.parts.get(bundle.pageId) ?? []),
           sd?.mediaUrl ?? (() => null),
         );
+        if (!p.followUp) {
+          const named = new Set<string>();
+          if (!isNotFoundPage) mediaIn(sd?.parts.get(bundle.pageId) ?? [], named);
+          if (recorded && sd?.sitemap)
+            for (const v of sd.sitemap.videos.get(bundle.pageId) ?? []) named.add(v.thumbnail);
+          structuredMediaOf.set(bundle.pageId, {
+            named,
+            published: new Set([...named].filter((id) => sd?.mediaUrl(id) != null)),
+            reads: sd?.readsOf.get(bundle.pageId) ?? [],
+          });
+        }
         for (const r of built.refusals) {
           batchFailures.push(
             structuredDataRenderFailure(
@@ -743,14 +847,18 @@ export async function prepareSeoPass(args: {
         }
         // #1761 — the news and video sitemaps list pages of the live record.
         if (recorded && sd?.sitemap) {
-          extraSitemaps.add(bundle, {
-            loc: publicUrlOf(bundle),
-            language: lang,
-            publishedAt: bundle.firstPublishedAt ?? contentStates.publishAt,
-            news: sd.sitemap.news.get(bundle.pageId),
-            videos: sd.sitemap.videos.get(bundle.pageId),
-            mediaUrl: sd.mediaUrl,
-          });
+          extraOf.set(
+            bundle.pageId,
+            extraSitemaps.entriesOf(bundle, {
+              loc: publicUrlOf(bundle),
+              language: lang,
+              publishedAt:
+                bundle.firstPublishedAt ?? notLiveDate(bundle.updatedAt, contentStates.publishAt),
+              news: sd.sitemap.news.get(bundle.pageId),
+              videos: sd.sitemap.videos.get(bundle.pageId),
+              mediaUrl: sd.mediaUrl,
+            }),
+          );
         }
         const headBlock = renderSeoHead({
           head,
@@ -788,22 +896,84 @@ export async function prepareSeoPass(args: {
       return batchFailures;
     },
 
-    async writeExtraSitemaps(write) {
-      // Gated with sitemap.xml: robots.txt lists them next to it.
-      if (!settings.sitemapEnabled || settings.siteBaseUrl.length === 0) return [];
-      return extraSitemaps.write(write);
-    },
-
-    async writeSitemap(write) {
-      // sitemap.xml — written for every env (see the file header): staging
-      // never references it (its robots.txt has no `Sitemap:` line and the
-      // host answers `X-Robots-Tag: noindex`), and promote ships it as-is.
-      // #567 — the Owner's toggle gates it; robots.txt follows
-      // `sitemapEmitted`, so turning it off also drops the `Sitemap:` line.
+    sitemapAlternates(hosts) {
       const sitemapEnabled =
         seoBundles.length > 0 && settings.sitemapEnabled && settings.siteBaseUrl.length > 0;
-      if (!sitemapEnabled) return false;
-      const entries = seoBundles.filter(isIndexable).flatMap((b) => {
+      if (!sitemapEnabled) return "no-sitemap";
+      const out = new Map<string, { hreflang: string; href: string; path: string | null }[]>();
+      for (const b of seoBundles.filter(isIndexable)) {
+        const loc = publicUrlOf(b);
+        const at = resolveLink(loc, loc, hosts);
+        if (at.kind !== "same-site") continue;
+        out.set(
+          at.key,
+          [...(contributions.sitemap.get(b.pageId)?.alternates ?? [])]
+            .sort((x, y) => x.hreflang.localeCompare(y.hreflang))
+            .map((a) => {
+              const r = resolveLink(a.href, a.href, hosts);
+              return {
+                hreflang: a.hreflang,
+                href: a.href,
+                path: r.kind === "same-site" ? r.key : null,
+              };
+            }),
+        );
+      }
+      return out;
+    },
+
+    async entriesOf(pages) {
+      const firsts = pages.filter((p) => !p.followUp && bundleById.has(p.pageId));
+      const bundles = firsts.map((p) => bundleById.get(p.pageId) as PageSeoBundle);
+      // #1763 — llms.txt lists an indexable page whose canonical is its own
+      // URL: resolve the own URL of the pages whose canonical is overridden.
+      const overridden = bundles.filter((b) => isIndexable(b) && b.canonicalOverride !== null);
+      const own = new Map(
+        overridden.length === 0
+          ? []
+          : await plugins.resolvePublicPageUrls(
+              overridden.map((b) => ({
+                id: b.pageId,
+                slug: b.slug,
+                currentPath: b.currentPath,
+                canonicalOverride: null,
+              })),
+              urlArgs,
+            ),
+      );
+      const absolute = (url: string) => new URL(url, settings.siteBaseUrl).href;
+      const out = new Map<string, SeoPageEntries>();
+      for (const b of bundles) {
+        const url = publicUrlOf(b);
+        const shareImage = shareImageOf.get(b.pageId) ?? null;
+        const structuredMedia = structuredMediaOf.get(b.pageId);
+        // Review of #1972 — a language's share image core refused (a
+        // reference image, one gone, not an image) is read too: making it a
+        // library image builds the page with it.
+        const refusedShareImage = languageImages.refused.get(b.pageId)?.assetId ?? null;
+        const readKeys = [
+          ...new Set([
+            readKey.pageType(b.pageTypeId),
+            ...[
+              ...(shareImage !== null ? [shareImage] : []),
+              ...(refusedShareImage !== null ? [refusedShareImage] : []),
+              ...(structuredMedia?.named ?? []),
+            ].map((id) => readKey.media(id)),
+            ...(structuredMedia?.reads ?? []),
+          ]),
+        ].sort();
+        const published = [...(structuredMedia?.published ?? [])].sort();
+        const og = {
+          ...(shareImage !== null && ogImageUrlByAsset.has(shareImage)
+            ? { ogImage: shareImage }
+            : {}),
+          ...(published.length > 0 ? { assets: published } : {}),
+          readKeys,
+        };
+        if (!isIndexable(b)) {
+          out.set(b.pageId, { url, ...og });
+          continue;
+        }
         // What the page shows last changed live — not the last draft edit
         // of its row (docs/dev/search-engine-feed.md).
         const lastmod = contentStates.changedAt(b.pageId);
@@ -831,23 +1001,30 @@ export async function prepareSeoPass(args: {
             (a) =>
               `    <xhtml:link rel="alternate" hreflang="${enc(a.hreflang)}" href="${enc(a.href)}" />`,
           );
-        return [
-          urlEntry(publicUrlOf(b), alternates, imagesOf.get(b.pageId)),
-          ...(followUpsOf.get(b.pageId) ?? [])
-            .sort((x, y) => x - y)
-            .map((n) => urlEntry(followUpUrlOf(b, n), [])),
-        ];
-      });
-      const xml = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        // #1762 — the image namespace only where an entry lists an image.
-        `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml"${[...imagesOf.values()].some((i) => i.length > 0) ? ` xmlns:image="${SITEMAP_IMAGE_NS}"` : ""}>`,
-        ...entries,
-        "</urlset>",
-        "",
-      ].join("\n");
-      await write("sitemap.xml", xml);
-      return true;
+        const images = imagesOf.get(b.pageId) ?? [];
+        const canonical = absolute(url);
+        const ownUrl = own.get(b.pageId);
+        const state = contentStates.stateOf(b.pageId);
+        const extra = extraOf.get(b.pageId);
+        out.set(b.pageId, {
+          url,
+          ...og,
+          ...(state ? { state } : {}),
+          sitemap: [
+            urlEntry(url, alternates, images),
+            ...(followUpsOf.get(b.pageId) ?? [])
+              .sort((x, y) => x - y)
+              .map((n) => urlEntry(followUpUrlOf(b, n), [])),
+          ],
+          sitemapImages: images.length > 0,
+          ...(extra?.news ? { news: extra.news } : {}),
+          ...(extra?.video ? { video: extra.video } : {}),
+          ...(ownUrl === undefined || absolute(ownUrl) === canonical
+            ? { llms: { url: canonical, title: b.title, metaDescription: b.metaDescription } }
+            : {}),
+        });
+      }
+      return out;
     },
   };
 }
@@ -1104,9 +1281,14 @@ export function buildRobotsTxtWithSitemap(
   return emitted.sitemap || emitted.feed ? `${body}${lines}\n` : `${body}\n${lines}\n`;
 }
 
-/** The news and video sitemaps a build's files carry, for robots.txt. */
+/**
+ * The news and video sitemaps a build's files carry, for robots.txt: each
+ * whole or in its parts by page-id bucket (`sitemapPartNames`).
+ */
 export function extraSitemapFiles(hasFile: (relPath: string) => boolean): string[] {
-  return Object.values(SITEMAP_KIND_FILES).filter((file) => hasFile(file));
+  return Object.values(SITEMAP_KIND_FILES).flatMap((file) =>
+    sitemapPartNames(file.replace(/\.xml$/, "")).filter((name) => hasFile(name)),
+  );
 }
 
 /**
@@ -1125,43 +1307,4 @@ export async function readRobotsRules(tx: TransactionRunner): Promise<RobotsRule
     );
   }
   return parsed.data;
-}
-
-/** What a crumb needs: its label and the inputs of the public URL builder. */
-type CrumbPage = Pick<
-  PageSeoBundle,
-  "pageId" | "slug" | "currentPath" | "shortTitle" | "canonicalOverride"
->;
-
-/**
- * The trail pages (#1142) this pass has no bundle for — an incremental
- * build re-renders a page without its unchanged ancestors. Only pages
- * published on the main line count: a draft has no public URL. The
- * `breadcrumbs` source already leaves pages outside the build out of the
- * trail (#1598), so this filter only keeps the JSON-LD honest.
- */
-async function loadCrumbPages(tx: TransactionRunner, ids: readonly string[]): Promise<CrumbPage[]> {
-  if (ids.length === 0) return [];
-  const rows = (await tx.execute(sql`
-    SELECT p.id::text AS page_id, p.slug, p.current_path, p.short_title,
-           s.canonical_url AS canonical_override
-    FROM pages p
-    LEFT JOIN pages_seo s ON s.page_id = p.id
-    WHERE p.id IN (SELECT jsonb_array_elements_text(${jsonb(ids)})::uuid)
-      AND p.deleted_at IS NULL AND p.chat_branch_id IS NULL
-      AND p.status = 'published'
-  `)) as unknown as {
-    page_id: string;
-    slug: string;
-    current_path: string;
-    short_title: string;
-    canonical_override: string | null;
-  }[];
-  return rows.map((r) => ({
-    pageId: r.page_id,
-    slug: r.slug,
-    currentPath: r.current_path,
-    shortTitle: r.short_title,
-    canonicalOverride: r.canonical_override,
-  }));
 }

@@ -44,6 +44,7 @@ export const PAGE_KEY_TYPES: Readonly<Record<string, string>> = {
   short_title: "text",
   link: "link",
   published_at: "date",
+  // #1900 — when what the page shows last changed live (page-updated.ts).
   updated_at: "date",
   summary: "text",
   image: "media",

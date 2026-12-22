@@ -20,8 +20,7 @@
  *
  * Only the preview's own operations count. The plugin host keeps running
  * while a preview renders: international-site's `locale-cache-refresh`
- * worker ticks at every full minute (two store reads) and its
- * `source-hash-backfill` worker at second 30. A counter that took every
+ * worker ticks at every full minute (two store reads). A counter that took every
  * operation in a time window charged a tick to whichever preview it
  * overlapped (CI run 41608208651: 16 calls instead of 14). The count
  * follows the preview's async context instead, so background work is
@@ -34,6 +33,7 @@ import {
   bootstrap,
   clearLinkResolveCache,
   collectContributions,
+  collectUrlAnnotations,
   MAIN_RENDER,
   type RenderScope,
   renderInvocation,
@@ -157,10 +157,10 @@ async function seedGroups(tag: string, groups: number): Promise<{ en: string; de
     await tx.unsafe(
       `WITH pairs(en, de, g) AS (VALUES ${values})
        INSERT INTO plugin_international_site.page_variants
-         (group_id, page_id, locale_code, translation_status, created_at)
-       SELECT g, en::uuid, 'en', 'source', now() - interval '1 second' FROM pairs
+         (group_id, page_id, locale_code, translation_status, label, created_at)
+       SELECT g, en::uuid, 'en', 'source', 'English', now() - interval '1 second' FROM pairs
        UNION ALL
-       SELECT g, de::uuid, 'de', 'up_to_date', now() FROM pairs`,
+       SELECT g, de::uuid, 'de', 'up_to_date', 'Deutsch', now() FROM pairs`,
     );
     return pairs;
   });
@@ -225,14 +225,11 @@ async function preview(
   previewsRunning += 1;
   return previewCalls
     .run(calls, async () => {
-      const annotated = await runPluginOperation({
-        invocation: renderInvocation(scope),
-        pluginSlug: "international-site",
-        operationName: "url_annotations",
-        args: { pageIds: [pageId] },
-      });
-      if (!annotated.ok) throw new Error(annotated.error.message);
-      const sources = await resolveListSources([pageId], scope, "directory");
+      // The preview composes its page's address through the URL
+      // annotations point, as compose-paths.ts does (#1880: a declared call).
+      await collectUrlAnnotations([pageId], scope);
+      // The editor preview reads the declared switcher source (epic #1893).
+      const sources = await resolveListSources([pageId], scope, "directory", "read");
       await resolveContentVariants([{ pageId, placements: [] }], scope);
       await resolveLinkVariants([pageId, ...referenced], scope, { keep: true });
       const contributed = await collectContributions([pageId], {
@@ -262,7 +259,10 @@ beforeAll(async () => {
     const name = `${ctx.actorKind}:${op.name}`;
     previewCalls.getStore()?.push(name);
     tickCalls.getStore()?.push({ name, duringPreview: previewsRunning > 0 });
-    if (op.name === "plugin_storage.list") storeReads.getStore()?.push(JSON.stringify(input));
+    // #1880 — a declared render point's rows are read by the host for the
+    // plugin (`plugin_storage.read_by_keys`), with the pages it is asked about.
+    if (op.name === "plugin_storage.list" || op.name === "plugin_storage.read_by_keys")
+      storeReads.getStore()?.push(JSON.stringify(input));
     return runOperation(op, ctx, input);
   }) as typeof adapter.runOperation;
   registry = new OperationRegistry();
@@ -338,9 +338,14 @@ describe("#1213 — international-site render hooks at scale", () => {
     // builds the URLs of the pages hreflang names: its lookup of them
     // (`pages.public_url_pages`) and their URL annotations in the pass (the
     // switcher's URLs are read inside the plugin's own core call, under an
-    // id of their own): 19. A warm pass asks the plugin nothing. A new read
-    // in a render hook shows up here.
-    expect(smallPreview.calls.length).toBeLessThanOrEqual(19);
+    // id of their own): 19. #1880 — every point declares what it reads: the
+    // host reads a point's rows once per pass (the versions by page and
+    // group, the locales, the prefix setting; counted with every storage
+    // read, not only lists) and a declared call's site-wide core read once
+    // per pass, and the page's own address is composed through the same
+    // declared point (compose-paths.ts): 15. A warm pass asks the plugin
+    // nothing. A new read in a render hook shows up here.
+    expect(smallPreview.calls.length).toBeLessThanOrEqual(15);
     expect(smallPreview.calls).toContain("system:pages.public_url_pages");
     expect(smallPreview.calls).toContain("system:plugin_changes.check_mark");
     expect(smallPreview.calls).not.toContain("plugin:pages.list");
@@ -407,7 +412,9 @@ describe("#1213 — international-site render hooks at scale", () => {
     try {
       const after = await preview(target.de, []);
       expect(after.hreflang).toEqual([]);
-      expect(after.switcher).toEqual([]);
+      // The preview shows the draft, so its switcher still links the
+      // unpublished version; a build drops it (international-site-switcher).
+      expect(after.switcher).toEqual(["en", "de"]);
     } finally {
       await sysOp("pages.set_status", { pageId: target.en, status: "published" });
     }
@@ -435,7 +442,9 @@ describe("#1213 — international-site render hooks at scale", () => {
       expect(contributed.sitemap.get(id)?.alternates?.length).toBe(3);
     }
 
-    const sources = await resolveListSources(ids, MAIN_RENDER, "directory");
+    // The switcher is a declared source (epic #1893): read by its group
+    // key, every page's group complete past 1000 rows.
+    const sources = await resolveListSources(ids, MAIN_RENDER, "directory", "read");
     for (const id of ids) {
       expect(
         (sources.get(id)?.language_links ?? []).map(
@@ -482,7 +491,6 @@ describe("#1213 — international-site render hooks at scale", () => {
         statuses: { [first.en]: "published", [second.en]: "published", [second.de]: "published" },
         noindex: [],
       });
-      expect((await preview(second.de, [], session.chatBranchId)).switcher).toEqual([]);
       expect((await preview(first.de, [], session.chatBranchId)).switcher).toEqual(["en", "de"]);
       expect((await preview(second.de, [])).switcher).toEqual(["en", "de"]);
 
@@ -681,8 +689,8 @@ describe("#1213 — international-site render hooks at scale", () => {
     await sqlSystem(async (tx) => {
       await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${pluginId}', true)`);
       await tx.unsafe(
-        `INSERT INTO plugin_international_site.page_variants (group_id, page_id, locale_code, translation_status)
-         SELECT group_id, '${z.id}', 'de', 'up_to_date' FROM plugin_international_site.page_variants
+        `INSERT INTO plugin_international_site.page_variants (group_id, page_id, locale_code, translation_status, label)
+         SELECT group_id, '${z.id}', 'de', 'up_to_date', 'Deutsch' FROM plugin_international_site.page_variants
           WHERE page_id = '${b.en}'`,
       );
     });

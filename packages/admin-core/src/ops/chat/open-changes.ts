@@ -104,6 +104,7 @@ function iso(v: string | Date | null): string | null {
 
 export const listOpenChangesOp = defineOperation({
   name: "chat.list_open_changes",
+  readOnly: true,
   readScope: "request",
   // CLAUDE.md §11: read surface open to the AI — it answers "what is still
   // unstaged across my chats?" without a round-trip to the operator.

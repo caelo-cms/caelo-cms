@@ -85,6 +85,8 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 import { describeError } from "../ai/tools/_describe-error.js";
 import { collectionGateProblem, copyRunCollectionsToLive } from "../collections/promote.js";
+import { importsUnbuiltIn, type UnbuiltImport } from "../data-imports/release.js";
+import { cloudPromoteRefusal } from "../deploy/build-cleanup.js";
 import {
   DEPLOY_RUN_HEARTBEAT_MS,
   DEPLOY_RUN_LEASE_TTL_MS,
@@ -101,6 +103,11 @@ import {
   stagedWithoutPlugins,
 } from "../deploy/plugin-problems.js";
 import { markRedirectsBehind } from "../deploy/redirect-sync.js";
+import {
+  releaseStagingSlotPin,
+  SLOT_PIN_PROMOTE_WAIT_MS,
+  slotOfStagedLocation,
+} from "../deploy/staging-slot-pin.js";
 import { loadStaticPublisher, type StaticPublisher } from "../deploy/static-publisher.js";
 import { rewindBakesToRun } from "../plugin-data/stale-pages.js";
 import {
@@ -239,6 +246,31 @@ function refused(message: string): Result<never, QueryError> {
   return err({ kind: "HandlerError", operation: "deploy.promote", message, refusal: true });
 }
 
+/**
+ * Review of #1972 — why Publish live refuses a staged build that shows data
+ * imports it did not build (data-imports/release.ts `importsUnbuiltIn`):
+ * which Stage or build holds them instead, and the next step.
+ */
+function describeUnbuiltImports(unbuilt: readonly UnbuiltImport[]): string {
+  const named = unbuilt
+    .slice(0, 3)
+    .map((i) => `${i.undo ? "the undo of " : ""}${i.kind} from ${i.sourceLabel}`)
+    .join("; ");
+  const more = unbuilt.length > 3 ? `; and ${unbuilt.length - 3} more` : "";
+  const what = unbuilt.length === 1 ? "a data import" : `${unbuilt.length} data imports`;
+  const held = new Set(unbuilt.map((i) => i.heldBy));
+  const why = [
+    held.has("failed-stage") ? "the Stage that was to build them failed" : null,
+    held.has("later-stage")
+      ? "another Stage builds them, which was still running or ended after this build"
+      : null,
+    held.has("production-build")
+      ? "a production build put them live before this update, and no Stage built them since"
+      : null,
+  ].filter((w): w is string => w !== null);
+  return `Nothing was published: the staged build counts ${what} as staged but did not build the pages that show ${unbuilt.length === 1 ? "it" : "them"} (${named}${more}): ${why.join("; ")}. Stage again once no other Stage is running; that Stage builds those pages. Then Publish live.`;
+}
+
 /** A Publish live that broke: the hosting, the publisher or the recording failed. */
 function failed(message: string): Result<never, QueryError> {
   return err({ kind: "HandlerError", operation: "deploy.promote", message });
@@ -269,6 +301,9 @@ export const startPromoteOp = defineOperation({
     const from = rows.find((r) => r.name === input.fromTarget);
     const to = rows.find((r) => r.name === input.toTarget);
     if (!from || !to) return refused("fromTarget or toTarget not found");
+    // #1877 review — on a cloud install every promote writes the live site.
+    const cloudRefusal = cloudPromoteRefusal(process.env.CAELO_PROVIDER, to);
+    if (cloudRefusal !== null) return refused(cloudRefusal);
     const fromRunRows = (await tx.execute(sql`
       SELECT id::text AS id, build_id, site_url, plugin_problems,
              security_headers IS NOT NULL AS has_security_headers, robots_rules,
@@ -333,6 +368,13 @@ export const startPromoteOp = defineOperation({
       // #1648 — the Stage's search indexes go live with it, so they must be ready.
       const collections = await collectionGateProblem(tx, fromRow.id);
       if (collections) return refused(collections);
+      // Review of #1972 — a Stage keeps pages from the builds before it, so
+      // it carries an import only when it, or one of them, built the
+      // import's pages. Other builds build every page.
+      if (from.env === "staging") {
+        const unbuilt = await importsUnbuiltIn(tx, fromRow.id);
+        if (unbuilt.length > 0) return refused(describeUnbuiltImports(unbuilt));
+      }
     }
 
     // #553 — the quality gate. Every Publish-live path runs this step (the
@@ -379,8 +421,14 @@ export const startPromoteOp = defineOperation({
     });
     // docs/dev/search-engine-feed.md — the Stage this run ships keeps what
     // its build changes until the run ends, however many Stages finish since.
+    // Epic #1893 — the copy's page-data regions are the Stage's: their
+    // stored templates stay with the Stage's run.
     await tx.execute(sql`
-      UPDATE deploy_runs SET promoted_from_run_id = ${fromRow.id}::uuid WHERE id = ${input.runId}::uuid
+      UPDATE deploy_runs
+         SET promoted_from_run_id = ${fromRow.id}::uuid,
+             source_template_run_id = (SELECT f.source_template_run_id FROM deploy_runs f
+                                        WHERE f.id = ${fromRow.id}::uuid)
+       WHERE id = ${input.runId}::uuid
     `);
     const num = (v: number | string | null): number | null =>
       v === null ? null : typeof v === "string" ? Number.parseInt(v, 10) : v;
@@ -511,8 +559,11 @@ export const finishPromoteOp = defineOperation({
       }
     }
     // Released first: this transaction keeps the row locked until it
-    // commits, so nobody else publishes in between.
+    // commits, so nobody else publishes in between. #1877 — and the lease
+    // of the staging slot a gcp Publish live copied from (no-op when it
+    // held none).
     await releaseLiveRelease(tx, input.runId);
+    await releaseStagingSlotPin(tx, input.runId);
     let redirectsApplied = 0;
     let redirectsHeldBack: string | null = null;
     if (input.env === "production") {
@@ -534,13 +585,13 @@ export const finishPromoteOp = defineOperation({
         else redirectsHeldBack = released.reason;
       }
       // Epic #1107 — the pages of the build it ships get their
-      // first_published_at — the staged run's start, which the build rendered.
+      // first_published_at — the date the staged build showed (#1954).
       // #1517 — those pages take their URLs over from redirect rules there.
       await takeOverRedirectsOnFirstPublishedPages(
         ctx,
         tx,
         input.runId,
-        await stampFirstPublished(tx, input.fromRunId),
+        await stampFirstPublished(tx, input.fromRunId, { from: "staged" }),
       );
       // docs/dev/search-engine-feed.md — what the staged build changes per
       // page becomes the live record; its WebSub ping and IndexNow
@@ -670,12 +721,14 @@ async function runPromote(
     logRunTimings("publish-live", runId, timer, { status: "failed" }, { message: stored, refusal });
     return refusal ? refused(reply) : failed(reply);
   };
+  /** #1877 — the promote copies from its run's staging slot: no Stage may refill it meanwhile. */
+  let holdsSlotPin = false;
   /** Proof, right before an irreversible provider step, that every lease is still this run's. */
   const fence = () =>
     fenceRunLeases(steps, sys, {
       runId,
       ttlMs,
-      need: { publication: false, liveRelease: true },
+      need: { publication: false, liveRelease: true, slotPin: holdsSlotPin },
       lostMessage: (renewError) =>
         renewError !== null
           ? `Publish live ${runId} could not confirm it still holds its place in the publish order (${renewError}), so nothing was released. Publish live again.`
@@ -734,6 +787,35 @@ async function runPromote(
     } catch (e) {
       return await fail(`promotion failed: ${e instanceof Error ? e.message : String(e)}`);
     }
+    // #1877 — a publisher that copies the staged build out of its staging
+    // slot (GCS) pins that slot while it does, taken after the live-release
+    // lease (staging-slot-pin.ts): a Stage into the other slot goes ahead,
+    // one that would refill this slot waits. Taken without waiting: a Stage
+    // that holds it is replacing this build, which can no longer go live.
+    if (publisher.promoteReadsStagingSlot && plan.from.env === "staging") {
+      const copied = slotOfStagedLocation(plan.stagedLocation);
+      if (copied === null) {
+        const message = `staged build ${plan.fromRunId} recorded no staging slot (${JSON.stringify(plan.stagedLocation)}) — it was staged by an older Caelo release. Nothing was published; Stage again, then Publish live.`;
+        return await fail(message, message, true);
+      }
+      const pin = await acquireLeaseStep(steps, sys, {
+        op: "deploy.acquire_staging_slot",
+        runId,
+        ttlMs,
+        stop,
+        slot: copied,
+        // Seconds, not minutes: only a Stage's claim of this very slot
+        // contends with it, and that Stage replaces the build.
+        waitMs: SLOT_PIN_PROMOTE_WAIT_MS,
+        what: `staging slot ${copied}`,
+        busyMessage: (heldBy) =>
+          `${heldBy ? `a later Stage (build ${heldBy})` : "a later Stage"} is replacing staged build ${plan.fromRunId} in staging slot ${copied}, so that build can no longer go live. Nothing was published; Publish live again once that Stage finished, to publish it instead.`,
+      });
+      if (!pin.ok) return await fail(pin.message, pin.message, true);
+      heartbeat.expectSlotPin(true);
+      holdsSlotPin = true;
+      timer.lap("slot-wait");
+    }
 
     // The last point a stop is honoured is the fence the publisher runs
     // right before the new version goes live (`beforeRelease`): an upload
@@ -772,8 +854,8 @@ async function runPromote(
     let summary: PublishResult;
     try {
       // v0.2.78 — delegate to the per-provider StaticPublisher. Self-hosted
-      // does the copyTreeExcept + syncContents overlay; cloud does
-      // cross-bucket server-side object copies or a version release.
+      // links an overlay and mirrors it; GCS copies what differs from live
+      // out of the staging slot; Firebase releases a version.
       summary = await publisher.promoteToProduction({
         sourceRunId: plan.buildId,
         sourceBuildDir: resolve(repoRoot, plan.from.outDir, "builds", plan.buildId),

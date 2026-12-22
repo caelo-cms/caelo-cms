@@ -23,8 +23,10 @@
  *
  * Only the texts the scan can draw anything from are kept
  * (`fontUsageRelevant`: they contain `font` or `--`); the scan of those is
- * the scan of all, so a site's thousands of plain content values cost
- * nothing past the read that drops them.
+ * the scan of all. The content instances' relevant texts are kept by the
+ * database in `content_font_texts` (#1882, migration 1110), so a whole read
+ * reads those instead of every instance of the site: the build runs in a
+ * fresh process and read the site's whole copy at every Stage.
  *
  * Carried forward, not re-read (issue #1270). The first scan of a process
  * reads every row once; it records the journal mark it read at (#1267,
@@ -89,6 +91,10 @@ interface ScannedTable {
   readonly label: SQL;
   readonly text: SQL;
   readonly where: SQL;
+  /** Where the rows are read; the table itself unless a derived table holds its texts. */
+  readonly from?: SQL;
+  /** The row id column of `from`. */
+  readonly id?: SQL;
 }
 
 const SCANNED_TABLES: Readonly<Record<string, ScannedTable>> = {
@@ -107,10 +113,15 @@ const SCANNED_TABLES: Readonly<Record<string, ScannedTable>> = {
     text: sql`html || E'\n' || css`,
     where: sql`deleted_at IS NULL`,
   },
+  // #1882 — the one source that grows with the site's pages: its texts that
+  // can name a font are kept in `content_font_texts` (migration 1110) with
+  // this table's label and text, so a whole read is a read of the few.
   content_instances: {
-    label: sql`'content:' || COALESCE(slug, id::text)`,
-    text: sql`"values"::text`,
-    where: sql`deleted_at IS NULL`,
+    label: sql`label`,
+    text: sql`text`,
+    where: sql`true`,
+    from: sql`content_font_texts`,
+    id: sql`content_instance_id`,
   },
   page_module_content: {
     label: sql`'placement:' || id::text`,
@@ -167,14 +178,15 @@ async function readRows(
     if (!ids.has(table)) continue;
     const t = SCANNED_TABLES[table] as ScannedTable;
     const rowIds = ids.get(table) ?? null;
-    const only = rowIds === null ? sql`` : sql` AND id = ANY(${uuidArray(rowIds)})`;
+    const id = t.id ?? sql`id`;
+    const only = rowIds === null ? sql`` : sql` AND ${id} = ANY(${uuidArray(rowIds)})`;
     // No text filter here: the whole read runs once per process, and a
     // filter on the text would make it a filtered full scan the index gate
     // rejects (docs/dev/query-index-gate.md). The caller keeps the relevant
     // texts (`relevantOf`).
     parts.push(sql`
-      SELECT ${table}::text || ':' || id::text AS key, ${t.label} AS label, ${t.text} AS text
-        FROM ${sql.identifier(table)}
+      SELECT ${table}::text || ':' || ${id}::text AS key, ${t.label} AS label, ${t.text} AS text
+        FROM ${t.from ?? sql.identifier(table)}
        WHERE ${t.where}${only}`);
   }
   if (parts.length === 0) return [];

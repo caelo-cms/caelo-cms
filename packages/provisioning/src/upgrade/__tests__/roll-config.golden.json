@@ -1,0 +1,954 @@
+{
+  "rollConfigVersion": 4,
+  "installs": {
+    "gcp-firebase on db-f1-micro": {
+      "admin": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-admin-aaa",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/admin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "--service-account=caelo-production-run-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_ENV=production,MEDIA_STORAGE_URL=gs://acme-caelo-production-media,PUBLIC_STAGING_ADMIN_DATABASE_URL=postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem,CAELO_SITE_URL=https://acme.com,CAELO_GENERATOR_CLI=/app/apps/static-generator/src/cli.ts,MEDIA_ROOT_DIR=/app/apps/admin/data/media,CAELO_MCP_IAP_SERVICE_ACCOUNT=caelo-mcp@acme.iam.gserviceaccount.com,CAELO_OPERATOR_ACCESS_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-operator-access-sync,CAELO_UPGRADER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-upgrader,CAELO_CONVERGE_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-converge,CAELO_AUDIT_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-audit,CAELO_AUDIT_RESULTS_BUCKET=acme-caelo-production-audit-results,CAELO_CAPTURE_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-capture,CAELO_CAPTURE_BUCKET=acme-caelo-production-capture,CAELO_MEDIA_BUCKET=acme-caelo-production-media,CAELO_AUDIT_RUNNER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-audit-run,CAELO_AUDIT_RUNNER_SERVICE_ACCOUNT=caelo-production-audit-run@acme.iam.gserviceaccount.com,CAELO_IMPORT_CRAWL_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-import,CAELO_IMPORT_CRAWL_SERVICE_ACCOUNT=caelo-production-import@acme.iam.gserviceaccount.com,CAELO_BUILD_CARRIER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-build,CAELO_BUILD_CARRIER_SERVICE_ACCOUNT=caelo-production-build@acme.iam.gserviceaccount.com,CAELO_COLLECTION_INDEX_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-index,CAELO_COLLECTION_INDEX_SERVICE_ACCOUNT=caelo-production-index@acme.iam.gserviceaccount.com,CAELO_PLUGIN_BATCH_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch,CAELO_PLUGIN_BATCH_JOB_M=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-m,CAELO_PLUGIN_BATCH_JOB_L=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-l,CAELO_PLUGIN_BATCH_SERVICE_ACCOUNT=caelo-production-plugin-batch@acme.iam.gserviceaccount.com,CAELO_COLLECTIONS_STAGING_STORE=gs://acme-caelo-production-coll-staging,CAELO_COLLECTIONS_LIVE_STORE=gs://acme-caelo-production-coll-live,CAELO_SCHEDULER_SERVICE_ACCOUNT=caelo-production-scheduler@acme.iam.gserviceaccount.com,CAELO_OPERATOR_OAUTH_CLIENT_STORE=projects/acme/secrets/caelo-production-operator-oauth-client,CAELO_VISITOR_AI_KEY_STORE=projects/acme/secrets/caelo-production-visitor-ai-key,CAELO_VISITOR_AI_STAGING_KEY_STORE=projects/acme/secrets/caelo-production-visitor-ai-staging-key,CAELO_GATEWAY_MAIL_KEY_STORE=projects/acme/secrets/caelo-production-gateway-mail-key,CAELO_GATEWAY_MAIL_STAGING_KEY_STORE=projects/acme/secrets/caelo-production-gateway-mail-staging-key,CAELO_STAGING_BUCKET=acme-caelo-production-staging,CAELO_FIREBASE_STAGING_SITE=caelo-production-stg-6eace1,CAELO_GATEWAY_SERVICE=caelo-production-data-gateway,CAELO_GATEWAY_REGION=europe-west1,CAELO_STAGING_HOST=staging.acme.com,CAELO_DB_POOL_MAX=4,CAELO_DB_PUBLIC_POOL_MAX=4",
+        "--update-secrets=PUBLIC_STAGING_ADMIN_DATABASE_PASSWORD=caelo-production-postgres-password:latest,CAELO_SECRET_KEK=caelo-production-secret-kek:latest,CAELO_INTERNAL_SECRET=caelo-production-internal-secret:latest,CAELO_TOOL_APPROVAL_SECRET=caelo-production-tool-approval-secret:latest,CAELO_STAGING_GATE_SECRET=caelo-production-staging-gate-secret:latest",
+        "--memory=2Gi",
+        "--cpu-throttling",
+        "--max-instances=1",
+        "--update-labels=caelo-budget-max-instances=1,caelo-budget-pool=4,caelo-budget-public-pool=4",
+        "--execution-environment=gen2",
+        "--add-volume=name=media,type=cloud-storage,bucket=acme-caelo-production-media",
+        "--add-volume-mount=volume=media,mount-path=/app/apps/admin/data/media",
+        "--quiet"
+      ],
+      "gateway": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-data-gateway",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "--service-account=caelo-production-gateway-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_ENV=production,MEDIA_STORAGE_URL=gs://acme-caelo-production-media,CAELO_GATEWAY_ENVIRONMENT=live,CAELO_TRUSTED_PROXY_HOPS=1,CAELO_COLLECTIONS_LIVE_STORE=gs://acme-caelo-production-coll-live,CAELO_GATEWAY_REFRESH_ACCOUNT=caelo-production-run-sa@acme.iam.gserviceaccount.com,CAELO_VISITOR_AI_KEY_FILE=/secrets/visitor-ai/key.json,CAELO_GATEWAY_MAIL_KEY_FILE=/secrets/gateway-mail/key.json,CAELO_DB_PUBLIC_POOL_MAX=2",
+        "--memory=1Gi",
+        "--cpu-throttling",
+        "--max-instances=6",
+        "--update-labels=caelo-budget-max-instances=6",
+        "--update-secrets=/secrets/visitor-ai/key.json=caelo-production-visitor-ai-key:latest",
+        "--update-secrets=/secrets/gateway-mail/key.json=caelo-production-gateway-mail-key:latest",
+        "--quiet"
+      ],
+      "staging-gateway": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-staging-gateway",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "--service-account=caelo-production-stg-gw-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_ENV=production,CAELO_GATEWAY_ENVIRONMENT=staging,CAELO_TRUSTED_PROXY_HOPS=1,CAELO_STAGING_STORAGE=gs://acme-caelo-production-staging,CAELO_COLLECTIONS_STAGING_STORE=gs://acme-caelo-production-coll-staging,CAELO_GATEWAY_REFRESH_ACCOUNT=caelo-production-run-sa@acme.iam.gserviceaccount.com,CAELO_VISITOR_AI_KEY_FILE=/secrets/visitor-ai/key.json,CAELO_GATEWAY_MAIL_KEY_FILE=/secrets/gateway-mail/key.json,CAELO_DB_PUBLIC_POOL_MAX=2",
+        "--memory=1Gi",
+        "--cpu-throttling",
+        "--max-instances=1",
+        "--update-secrets=/secrets/visitor-ai/key.json=caelo-production-visitor-ai-staging-key:latest",
+        "--update-secrets=/secrets/gateway-mail/key.json=caelo-production-gateway-mail-staging-key:latest",
+        "--quiet"
+      ],
+      "mcp-auth-proxy": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-gateway-bbb",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/mcp-auth-proxy@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "--service-account=caelo-production-mcp-proxy-sa@acme.iam.gserviceaccount.com",
+        "--remove-env-vars=PUBLIC_DATABASE_URL",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_REMOTE_MCP=available,CAELO_TRUSTED_PROXY_HOPS=1",
+        "--remove-secrets=PUBLIC_DATABASE_PASSWORD,CAELO_STAGING_GATE_SECRET",
+        "--timeout=3600",
+        "--cpu-throttling",
+        "--clear-network",
+        "--update-secrets=/secrets/operator-oauth-client/client.json=caelo-production-operator-oauth-client:latest",
+        "--quiet"
+      ],
+      "jobs moved onto the admin's image": [
+        "caelo-production-audit",
+        "caelo-production-capture",
+        "caelo-production-audit-run",
+        "caelo-production-import",
+        "caelo-production-build",
+        "caelo-production-index",
+        "caelo-production-plugin-batch",
+        "caelo-production-plugin-batch-m",
+        "caelo-production-plugin-batch-l"
+      ]
+    },
+    "gcp-firebase on db-custom-1-3840": {
+      "admin": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-admin-aaa",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/admin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "--service-account=caelo-production-run-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_ENV=production,MEDIA_STORAGE_URL=gs://acme-caelo-production-media,PUBLIC_STAGING_ADMIN_DATABASE_URL=postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem,CAELO_SITE_URL=https://acme.com,CAELO_GENERATOR_CLI=/app/apps/static-generator/src/cli.ts,MEDIA_ROOT_DIR=/app/apps/admin/data/media,CAELO_MCP_IAP_SERVICE_ACCOUNT=caelo-mcp@acme.iam.gserviceaccount.com,CAELO_OPERATOR_ACCESS_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-operator-access-sync,CAELO_UPGRADER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-upgrader,CAELO_CONVERGE_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-converge,CAELO_AUDIT_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-audit,CAELO_AUDIT_RESULTS_BUCKET=acme-caelo-production-audit-results,CAELO_CAPTURE_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-capture,CAELO_CAPTURE_BUCKET=acme-caelo-production-capture,CAELO_MEDIA_BUCKET=acme-caelo-production-media,CAELO_AUDIT_RUNNER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-audit-run,CAELO_AUDIT_RUNNER_SERVICE_ACCOUNT=caelo-production-audit-run@acme.iam.gserviceaccount.com,CAELO_IMPORT_CRAWL_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-import,CAELO_IMPORT_CRAWL_SERVICE_ACCOUNT=caelo-production-import@acme.iam.gserviceaccount.com,CAELO_BUILD_CARRIER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-build,CAELO_BUILD_CARRIER_SERVICE_ACCOUNT=caelo-production-build@acme.iam.gserviceaccount.com,CAELO_COLLECTION_INDEX_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-index,CAELO_COLLECTION_INDEX_SERVICE_ACCOUNT=caelo-production-index@acme.iam.gserviceaccount.com,CAELO_PLUGIN_BATCH_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch,CAELO_PLUGIN_BATCH_JOB_M=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-m,CAELO_PLUGIN_BATCH_JOB_L=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-l,CAELO_PLUGIN_BATCH_SERVICE_ACCOUNT=caelo-production-plugin-batch@acme.iam.gserviceaccount.com,CAELO_COLLECTIONS_STAGING_STORE=gs://acme-caelo-production-coll-staging,CAELO_COLLECTIONS_LIVE_STORE=gs://acme-caelo-production-coll-live,CAELO_SCHEDULER_SERVICE_ACCOUNT=caelo-production-scheduler@acme.iam.gserviceaccount.com,CAELO_OPERATOR_OAUTH_CLIENT_STORE=projects/acme/secrets/caelo-production-operator-oauth-client,CAELO_VISITOR_AI_KEY_STORE=projects/acme/secrets/caelo-production-visitor-ai-key,CAELO_VISITOR_AI_STAGING_KEY_STORE=projects/acme/secrets/caelo-production-visitor-ai-staging-key,CAELO_GATEWAY_MAIL_KEY_STORE=projects/acme/secrets/caelo-production-gateway-mail-key,CAELO_GATEWAY_MAIL_STAGING_KEY_STORE=projects/acme/secrets/caelo-production-gateway-mail-staging-key,CAELO_STAGING_BUCKET=acme-caelo-production-staging,CAELO_FIREBASE_STAGING_SITE=caelo-production-stg-6eace1,CAELO_GATEWAY_SERVICE=caelo-production-data-gateway,CAELO_GATEWAY_REGION=europe-west1,CAELO_STAGING_HOST=staging.acme.com,CAELO_DB_POOL_MAX=5,CAELO_DB_PUBLIC_POOL_MAX=4",
+        "--update-secrets=PUBLIC_STAGING_ADMIN_DATABASE_PASSWORD=caelo-production-postgres-password:latest,CAELO_SECRET_KEK=caelo-production-secret-kek:latest,CAELO_INTERNAL_SECRET=caelo-production-internal-secret:latest,CAELO_TOOL_APPROVAL_SECRET=caelo-production-tool-approval-secret:latest,CAELO_STAGING_GATE_SECRET=caelo-production-staging-gate-secret:latest",
+        "--memory=2Gi",
+        "--cpu-throttling",
+        "--max-instances=4",
+        "--update-labels=caelo-budget-max-instances=4,caelo-budget-pool=5,caelo-budget-public-pool=4",
+        "--execution-environment=gen2",
+        "--add-volume=name=media,type=cloud-storage,bucket=acme-caelo-production-media",
+        "--add-volume-mount=volume=media,mount-path=/app/apps/admin/data/media",
+        "--quiet"
+      ],
+      "gateway": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-data-gateway",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "--service-account=caelo-production-gateway-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_ENV=production,MEDIA_STORAGE_URL=gs://acme-caelo-production-media,CAELO_GATEWAY_ENVIRONMENT=live,CAELO_TRUSTED_PROXY_HOPS=1,CAELO_COLLECTIONS_LIVE_STORE=gs://acme-caelo-production-coll-live,CAELO_GATEWAY_REFRESH_ACCOUNT=caelo-production-run-sa@acme.iam.gserviceaccount.com,CAELO_VISITOR_AI_KEY_FILE=/secrets/visitor-ai/key.json,CAELO_GATEWAY_MAIL_KEY_FILE=/secrets/gateway-mail/key.json,CAELO_DB_PUBLIC_POOL_MAX=2",
+        "--memory=1Gi",
+        "--cpu-throttling",
+        "--max-instances=10",
+        "--update-labels=caelo-budget-max-instances=10",
+        "--update-secrets=/secrets/visitor-ai/key.json=caelo-production-visitor-ai-key:latest",
+        "--update-secrets=/secrets/gateway-mail/key.json=caelo-production-gateway-mail-key:latest",
+        "--quiet"
+      ],
+      "staging-gateway": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-staging-gateway",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "--service-account=caelo-production-stg-gw-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_ENV=production,CAELO_GATEWAY_ENVIRONMENT=staging,CAELO_TRUSTED_PROXY_HOPS=1,CAELO_STAGING_STORAGE=gs://acme-caelo-production-staging,CAELO_COLLECTIONS_STAGING_STORE=gs://acme-caelo-production-coll-staging,CAELO_GATEWAY_REFRESH_ACCOUNT=caelo-production-run-sa@acme.iam.gserviceaccount.com,CAELO_VISITOR_AI_KEY_FILE=/secrets/visitor-ai/key.json,CAELO_GATEWAY_MAIL_KEY_FILE=/secrets/gateway-mail/key.json,CAELO_DB_PUBLIC_POOL_MAX=2",
+        "--memory=1Gi",
+        "--cpu-throttling",
+        "--max-instances=1",
+        "--update-secrets=/secrets/visitor-ai/key.json=caelo-production-visitor-ai-staging-key:latest",
+        "--update-secrets=/secrets/gateway-mail/key.json=caelo-production-gateway-mail-staging-key:latest",
+        "--quiet"
+      ],
+      "mcp-auth-proxy": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-gateway-bbb",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/mcp-auth-proxy@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "--service-account=caelo-production-mcp-proxy-sa@acme.iam.gserviceaccount.com",
+        "--remove-env-vars=PUBLIC_DATABASE_URL",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_REMOTE_MCP=available,CAELO_TRUSTED_PROXY_HOPS=1",
+        "--remove-secrets=PUBLIC_DATABASE_PASSWORD,CAELO_STAGING_GATE_SECRET",
+        "--timeout=3600",
+        "--cpu-throttling",
+        "--clear-network",
+        "--update-secrets=/secrets/operator-oauth-client/client.json=caelo-production-operator-oauth-client:latest",
+        "--quiet"
+      ],
+      "jobs moved onto the admin's image": [
+        "caelo-production-audit",
+        "caelo-production-capture",
+        "caelo-production-audit-run",
+        "caelo-production-import",
+        "caelo-production-build",
+        "caelo-production-index",
+        "caelo-production-plugin-batch",
+        "caelo-production-plugin-batch-m",
+        "caelo-production-plugin-batch-l"
+      ]
+    },
+    "gcp-firebase on db-custom-2-7680": {
+      "admin": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-admin-aaa",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/admin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "--service-account=caelo-production-run-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_ENV=production,MEDIA_STORAGE_URL=gs://acme-caelo-production-media,PUBLIC_STAGING_ADMIN_DATABASE_URL=postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem,CAELO_SITE_URL=https://acme.com,CAELO_GENERATOR_CLI=/app/apps/static-generator/src/cli.ts,MEDIA_ROOT_DIR=/app/apps/admin/data/media,CAELO_MCP_IAP_SERVICE_ACCOUNT=caelo-mcp@acme.iam.gserviceaccount.com,CAELO_OPERATOR_ACCESS_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-operator-access-sync,CAELO_UPGRADER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-upgrader,CAELO_CONVERGE_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-converge,CAELO_AUDIT_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-audit,CAELO_AUDIT_RESULTS_BUCKET=acme-caelo-production-audit-results,CAELO_CAPTURE_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-capture,CAELO_CAPTURE_BUCKET=acme-caelo-production-capture,CAELO_MEDIA_BUCKET=acme-caelo-production-media,CAELO_AUDIT_RUNNER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-audit-run,CAELO_AUDIT_RUNNER_SERVICE_ACCOUNT=caelo-production-audit-run@acme.iam.gserviceaccount.com,CAELO_IMPORT_CRAWL_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-import,CAELO_IMPORT_CRAWL_SERVICE_ACCOUNT=caelo-production-import@acme.iam.gserviceaccount.com,CAELO_BUILD_CARRIER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-build,CAELO_BUILD_CARRIER_SERVICE_ACCOUNT=caelo-production-build@acme.iam.gserviceaccount.com,CAELO_COLLECTION_INDEX_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-index,CAELO_COLLECTION_INDEX_SERVICE_ACCOUNT=caelo-production-index@acme.iam.gserviceaccount.com,CAELO_PLUGIN_BATCH_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch,CAELO_PLUGIN_BATCH_JOB_M=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-m,CAELO_PLUGIN_BATCH_JOB_L=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-l,CAELO_PLUGIN_BATCH_SERVICE_ACCOUNT=caelo-production-plugin-batch@acme.iam.gserviceaccount.com,CAELO_COLLECTIONS_STAGING_STORE=gs://acme-caelo-production-coll-staging,CAELO_COLLECTIONS_LIVE_STORE=gs://acme-caelo-production-coll-live,CAELO_SCHEDULER_SERVICE_ACCOUNT=caelo-production-scheduler@acme.iam.gserviceaccount.com,CAELO_OPERATOR_OAUTH_CLIENT_STORE=projects/acme/secrets/caelo-production-operator-oauth-client,CAELO_VISITOR_AI_KEY_STORE=projects/acme/secrets/caelo-production-visitor-ai-key,CAELO_VISITOR_AI_STAGING_KEY_STORE=projects/acme/secrets/caelo-production-visitor-ai-staging-key,CAELO_GATEWAY_MAIL_KEY_STORE=projects/acme/secrets/caelo-production-gateway-mail-key,CAELO_GATEWAY_MAIL_STAGING_KEY_STORE=projects/acme/secrets/caelo-production-gateway-mail-staging-key,CAELO_STAGING_BUCKET=acme-caelo-production-staging,CAELO_FIREBASE_STAGING_SITE=caelo-production-stg-6eace1,CAELO_GATEWAY_SERVICE=caelo-production-data-gateway,CAELO_GATEWAY_REGION=europe-west1,CAELO_STAGING_HOST=staging.acme.com,CAELO_DB_POOL_MAX=5,CAELO_DB_PUBLIC_POOL_MAX=4",
+        "--update-secrets=PUBLIC_STAGING_ADMIN_DATABASE_PASSWORD=caelo-production-postgres-password:latest,CAELO_SECRET_KEK=caelo-production-secret-kek:latest,CAELO_INTERNAL_SECRET=caelo-production-internal-secret:latest,CAELO_TOOL_APPROVAL_SECRET=caelo-production-tool-approval-secret:latest,CAELO_STAGING_GATE_SECRET=caelo-production-staging-gate-secret:latest",
+        "--memory=2Gi",
+        "--cpu-throttling",
+        "--max-instances=4",
+        "--update-labels=caelo-budget-max-instances=4,caelo-budget-pool=5,caelo-budget-public-pool=4",
+        "--execution-environment=gen2",
+        "--add-volume=name=media,type=cloud-storage,bucket=acme-caelo-production-media",
+        "--add-volume-mount=volume=media,mount-path=/app/apps/admin/data/media",
+        "--quiet"
+      ],
+      "gateway": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-data-gateway",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "--service-account=caelo-production-gateway-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_ENV=production,MEDIA_STORAGE_URL=gs://acme-caelo-production-media,CAELO_GATEWAY_ENVIRONMENT=live,CAELO_TRUSTED_PROXY_HOPS=1,CAELO_COLLECTIONS_LIVE_STORE=gs://acme-caelo-production-coll-live,CAELO_GATEWAY_REFRESH_ACCOUNT=caelo-production-run-sa@acme.iam.gserviceaccount.com,CAELO_VISITOR_AI_KEY_FILE=/secrets/visitor-ai/key.json,CAELO_GATEWAY_MAIL_KEY_FILE=/secrets/gateway-mail/key.json,CAELO_DB_PUBLIC_POOL_MAX=2",
+        "--memory=1Gi",
+        "--cpu-throttling",
+        "--max-instances=10",
+        "--update-labels=caelo-budget-max-instances=10",
+        "--update-secrets=/secrets/visitor-ai/key.json=caelo-production-visitor-ai-key:latest",
+        "--update-secrets=/secrets/gateway-mail/key.json=caelo-production-gateway-mail-key:latest",
+        "--quiet"
+      ],
+      "staging-gateway": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-staging-gateway",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "--service-account=caelo-production-stg-gw-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_ENV=production,CAELO_GATEWAY_ENVIRONMENT=staging,CAELO_TRUSTED_PROXY_HOPS=1,CAELO_STAGING_STORAGE=gs://acme-caelo-production-staging,CAELO_COLLECTIONS_STAGING_STORE=gs://acme-caelo-production-coll-staging,CAELO_GATEWAY_REFRESH_ACCOUNT=caelo-production-run-sa@acme.iam.gserviceaccount.com,CAELO_VISITOR_AI_KEY_FILE=/secrets/visitor-ai/key.json,CAELO_GATEWAY_MAIL_KEY_FILE=/secrets/gateway-mail/key.json,CAELO_DB_PUBLIC_POOL_MAX=2",
+        "--memory=1Gi",
+        "--cpu-throttling",
+        "--max-instances=1",
+        "--update-secrets=/secrets/visitor-ai/key.json=caelo-production-visitor-ai-staging-key:latest",
+        "--update-secrets=/secrets/gateway-mail/key.json=caelo-production-gateway-mail-staging-key:latest",
+        "--quiet"
+      ],
+      "mcp-auth-proxy": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-gateway-bbb",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/mcp-auth-proxy@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "--service-account=caelo-production-mcp-proxy-sa@acme.iam.gserviceaccount.com",
+        "--remove-env-vars=PUBLIC_DATABASE_URL",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_REMOTE_MCP=available,CAELO_TRUSTED_PROXY_HOPS=1",
+        "--remove-secrets=PUBLIC_DATABASE_PASSWORD,CAELO_STAGING_GATE_SECRET",
+        "--timeout=3600",
+        "--cpu-throttling",
+        "--clear-network",
+        "--update-secrets=/secrets/operator-oauth-client/client.json=caelo-production-operator-oauth-client:latest",
+        "--quiet"
+      ],
+      "jobs moved onto the admin's image": [
+        "caelo-production-audit",
+        "caelo-production-capture",
+        "caelo-production-audit-run",
+        "caelo-production-import",
+        "caelo-production-build",
+        "caelo-production-index",
+        "caelo-production-plugin-batch",
+        "caelo-production-plugin-batch-m",
+        "caelo-production-plugin-batch-l"
+      ]
+    },
+    "gcp on db-f1-micro": {
+      "admin": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-admin-aaa",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/admin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "--service-account=caelo-production-run-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp,CAELO_ENV=production,MEDIA_STORAGE_URL=gs://acme-caelo-production-media,PUBLIC_STAGING_ADMIN_DATABASE_URL=postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem,CAELO_SITE_URL=https://acme.com,CAELO_GENERATOR_CLI=/app/apps/static-generator/src/cli.ts,MEDIA_ROOT_DIR=/app/apps/admin/data/media,CAELO_MCP_IAP_SERVICE_ACCOUNT=caelo-mcp@acme.iam.gserviceaccount.com,CAELO_OPERATOR_ACCESS_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-operator-access-sync,CAELO_UPGRADER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-upgrader,CAELO_CONVERGE_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-converge,CAELO_AUDIT_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-audit,CAELO_AUDIT_RESULTS_BUCKET=acme-caelo-production-audit-results,CAELO_CAPTURE_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-capture,CAELO_CAPTURE_BUCKET=acme-caelo-production-capture,CAELO_MEDIA_BUCKET=acme-caelo-production-media,CAELO_AUDIT_RUNNER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-audit-run,CAELO_AUDIT_RUNNER_SERVICE_ACCOUNT=caelo-production-audit-run@acme.iam.gserviceaccount.com,CAELO_IMPORT_CRAWL_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-import,CAELO_IMPORT_CRAWL_SERVICE_ACCOUNT=caelo-production-import@acme.iam.gserviceaccount.com,CAELO_BUILD_CARRIER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-build,CAELO_BUILD_CARRIER_SERVICE_ACCOUNT=caelo-production-build@acme.iam.gserviceaccount.com,CAELO_COLLECTION_INDEX_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-index,CAELO_COLLECTION_INDEX_SERVICE_ACCOUNT=caelo-production-index@acme.iam.gserviceaccount.com,CAELO_PLUGIN_BATCH_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch,CAELO_PLUGIN_BATCH_JOB_M=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-m,CAELO_PLUGIN_BATCH_JOB_L=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-l,CAELO_PLUGIN_BATCH_SERVICE_ACCOUNT=caelo-production-plugin-batch@acme.iam.gserviceaccount.com,CAELO_COLLECTIONS_STAGING_STORE=gs://acme-caelo-production-coll-staging,CAELO_COLLECTIONS_LIVE_STORE=gs://acme-caelo-production-coll-live,CAELO_SCHEDULER_SERVICE_ACCOUNT=caelo-production-scheduler@acme.iam.gserviceaccount.com,CAELO_OPERATOR_OAUTH_CLIENT_STORE=projects/acme/secrets/caelo-production-operator-oauth-client,CAELO_VISITOR_AI_KEY_STORE=projects/acme/secrets/caelo-production-visitor-ai-key,CAELO_VISITOR_AI_STAGING_KEY_STORE=projects/acme/secrets/caelo-production-visitor-ai-staging-key,CAELO_GATEWAY_MAIL_KEY_STORE=projects/acme/secrets/caelo-production-gateway-mail-key,CAELO_GATEWAY_MAIL_STAGING_KEY_STORE=projects/acme/secrets/caelo-production-gateway-mail-staging-key,CAELO_STAGING_BUCKET=acme-caelo-production-staging,CAELO_STATIC_BUCKET=acme-caelo-production-static,CAELO_STAGING_HOST=staging.acme.com,CAELO_DB_POOL_MAX=4,CAELO_DB_PUBLIC_POOL_MAX=4",
+        "--update-secrets=PUBLIC_STAGING_ADMIN_DATABASE_PASSWORD=caelo-production-postgres-password:latest,CAELO_SECRET_KEK=caelo-production-secret-kek:latest,CAELO_INTERNAL_SECRET=caelo-production-internal-secret:latest,CAELO_TOOL_APPROVAL_SECRET=caelo-production-tool-approval-secret:latest,CAELO_STAGING_GATE_SECRET=caelo-production-staging-gate-secret:latest",
+        "--memory=2Gi",
+        "--cpu-throttling",
+        "--max-instances=1",
+        "--update-labels=caelo-budget-max-instances=1,caelo-budget-pool=4,caelo-budget-public-pool=4",
+        "--execution-environment=gen2",
+        "--add-volume=name=media,type=cloud-storage,bucket=acme-caelo-production-media",
+        "--add-volume-mount=volume=media,mount-path=/app/apps/admin/data/media",
+        "--quiet"
+      ],
+      "gateway": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-gateway-bbb",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "--service-account=caelo-production-gateway-sa@acme.iam.gserviceaccount.com",
+        "--remove-env-vars=CAELO_OPERATOR_OAUTH_CLIENT_FILE",
+        "--update-env-vars=CAELO_PROVIDER=gcp,CAELO_ENV=production,MEDIA_STORAGE_URL=gs://acme-caelo-production-media,CAELO_GATEWAY_ENVIRONMENT=live,CAELO_TRUSTED_PROXY_HOPS=2,CAELO_COLLECTIONS_LIVE_STORE=gs://acme-caelo-production-coll-live,CAELO_GATEWAY_REFRESH_ACCOUNT=caelo-production-run-sa@acme.iam.gserviceaccount.com,CAELO_VISITOR_AI_KEY_FILE=/secrets/visitor-ai/key.json,CAELO_GATEWAY_MAIL_KEY_FILE=/secrets/gateway-mail/key.json,CAELO_DB_PUBLIC_POOL_MAX=2",
+        "--remove-secrets=CAELO_MCP_OAUTH_SEAL_KEY,CAELO_STAGING_GATE_SECRET",
+        "--memory=1Gi",
+        "--cpu-throttling",
+        "--max-instances=6",
+        "--update-labels=caelo-budget-max-instances=6",
+        "--update-secrets=/secrets/visitor-ai/key.json=caelo-production-visitor-ai-key:latest",
+        "--update-secrets=/secrets/gateway-mail/key.json=caelo-production-gateway-mail-key:latest",
+        "--quiet"
+      ],
+      "staging-gateway": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-staging-gateway",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "--service-account=caelo-production-stg-gw-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp,CAELO_ENV=production,CAELO_GATEWAY_ENVIRONMENT=staging,CAELO_TRUSTED_PROXY_HOPS=2,CAELO_STAGING_STORAGE=gs://acme-caelo-production-staging,CAELO_COLLECTIONS_STAGING_STORE=gs://acme-caelo-production-coll-staging,CAELO_GATEWAY_REFRESH_ACCOUNT=caelo-production-run-sa@acme.iam.gserviceaccount.com,CAELO_VISITOR_AI_KEY_FILE=/secrets/visitor-ai/key.json,CAELO_GATEWAY_MAIL_KEY_FILE=/secrets/gateway-mail/key.json,CAELO_DB_PUBLIC_POOL_MAX=2",
+        "--memory=1Gi",
+        "--cpu-throttling",
+        "--max-instances=1",
+        "--update-secrets=/secrets/visitor-ai/key.json=caelo-production-visitor-ai-staging-key:latest",
+        "--update-secrets=/secrets/gateway-mail/key.json=caelo-production-gateway-mail-staging-key:latest",
+        "--quiet"
+      ],
+      "mcp-auth-proxy": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-mcp-auth-proxy",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/mcp-auth-proxy@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "--service-account=caelo-production-mcp-proxy-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp,CAELO_REMOTE_MCP=available,CAELO_TRUSTED_PROXY_HOPS=2,CAELO_OPERATOR_OAUTH_CLIENT_FILE=/secrets/operator-oauth-client/client.json",
+        "--update-secrets=CAELO_MCP_OAUTH_SEAL_KEY=caelo-production-mcp-oauth-seal-key:latest",
+        "--timeout=3600",
+        "--cpu-throttling",
+        "--update-secrets=/secrets/operator-oauth-client/client.json=caelo-production-operator-oauth-client:latest",
+        "--quiet"
+      ],
+      "jobs moved onto the admin's image": [
+        "caelo-production-audit",
+        "caelo-production-capture",
+        "caelo-production-audit-run",
+        "caelo-production-import",
+        "caelo-production-build",
+        "caelo-production-index",
+        "caelo-production-plugin-batch",
+        "caelo-production-plugin-batch-m",
+        "caelo-production-plugin-batch-l"
+      ]
+    },
+    "gcp-firebase on db-f1-micro, converged on the current release": {
+      "admin": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-admin-aaa",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/admin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "--service-account=caelo-production-run-sa@acme.iam.gserviceaccount.com",
+        "--max-instances=1",
+        "--quiet"
+      ],
+      "gateway": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-data-gateway",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "--service-account=caelo-production-gateway-sa@acme.iam.gserviceaccount.com",
+        "--remove-secrets=/secrets/operator-oauth-client/client.json",
+        "--remove-volume-mount=/secrets/operator-oauth-client",
+        "--remove-volume=operator-oauth-client",
+        "--quiet"
+      ],
+      "staging-gateway": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-staging-gateway",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "--service-account=caelo-production-stg-gw-sa@acme.iam.gserviceaccount.com",
+        "--quiet"
+      ],
+      "mcp-auth-proxy": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-gateway-bbb",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/mcp-auth-proxy@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "--service-account=caelo-production-mcp-proxy-sa@acme.iam.gserviceaccount.com",
+        "--quiet"
+      ],
+      "jobs moved onto the admin's image": [
+        "caelo-production-audit",
+        "caelo-production-capture",
+        "caelo-production-audit-run",
+        "caelo-production-import",
+        "caelo-production-build",
+        "caelo-production-index",
+        "caelo-production-plugin-batch",
+        "caelo-production-plugin-batch-m",
+        "caelo-production-plugin-batch-l"
+      ]
+    },
+    "gcp-firebase on db-f1-micro, converge route, services on the private IP": {
+      "admin": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-admin-aaa",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/admin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "--service-account=caelo-production-run-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_ENV=production,MEDIA_STORAGE_URL=gs://acme-caelo-production-media,ADMIN_DATABASE_URL=postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_admin?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem,PUBLIC_ADMIN_DATABASE_URL=postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem,PUBLIC_STAGING_ADMIN_DATABASE_URL=postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem,CAELO_SITE_URL=https://acme.com,CAELO_GENERATOR_CLI=/app/apps/static-generator/src/cli.ts,MEDIA_ROOT_DIR=/app/apps/admin/data/media,CAELO_MCP_IAP_SERVICE_ACCOUNT=caelo-mcp@acme.iam.gserviceaccount.com,CAELO_OPERATOR_ACCESS_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-operator-access-sync,CAELO_UPGRADER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-upgrader,CAELO_CONVERGE_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-converge,CAELO_AUDIT_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-audit,CAELO_AUDIT_RESULTS_BUCKET=acme-caelo-production-audit-results,CAELO_CAPTURE_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-capture,CAELO_CAPTURE_BUCKET=acme-caelo-production-capture,CAELO_MEDIA_BUCKET=acme-caelo-production-media,CAELO_AUDIT_RUNNER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-audit-run,CAELO_AUDIT_RUNNER_SERVICE_ACCOUNT=caelo-production-audit-run@acme.iam.gserviceaccount.com,CAELO_IMPORT_CRAWL_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-import,CAELO_IMPORT_CRAWL_SERVICE_ACCOUNT=caelo-production-import@acme.iam.gserviceaccount.com,CAELO_BUILD_CARRIER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-build,CAELO_BUILD_CARRIER_SERVICE_ACCOUNT=caelo-production-build@acme.iam.gserviceaccount.com,CAELO_COLLECTION_INDEX_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-index,CAELO_COLLECTION_INDEX_SERVICE_ACCOUNT=caelo-production-index@acme.iam.gserviceaccount.com,CAELO_PLUGIN_BATCH_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch,CAELO_PLUGIN_BATCH_JOB_M=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-m,CAELO_PLUGIN_BATCH_JOB_L=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-l,CAELO_PLUGIN_BATCH_SERVICE_ACCOUNT=caelo-production-plugin-batch@acme.iam.gserviceaccount.com,CAELO_COLLECTIONS_STAGING_STORE=gs://acme-caelo-production-coll-staging,CAELO_COLLECTIONS_LIVE_STORE=gs://acme-caelo-production-coll-live,CAELO_SCHEDULER_SERVICE_ACCOUNT=caelo-production-scheduler@acme.iam.gserviceaccount.com,CAELO_OPERATOR_OAUTH_CLIENT_STORE=projects/acme/secrets/caelo-production-operator-oauth-client,CAELO_VISITOR_AI_KEY_STORE=projects/acme/secrets/caelo-production-visitor-ai-key,CAELO_VISITOR_AI_STAGING_KEY_STORE=projects/acme/secrets/caelo-production-visitor-ai-staging-key,CAELO_GATEWAY_MAIL_KEY_STORE=projects/acme/secrets/caelo-production-gateway-mail-key,CAELO_GATEWAY_MAIL_STAGING_KEY_STORE=projects/acme/secrets/caelo-production-gateway-mail-staging-key,CAELO_STAGING_BUCKET=acme-caelo-production-staging,CAELO_FIREBASE_STAGING_SITE=caelo-production-stg-6eace1,CAELO_GATEWAY_SERVICE=caelo-production-data-gateway,CAELO_GATEWAY_REGION=europe-west1,CAELO_STAGING_HOST=staging.acme.com,CAELO_IAP_AUDIENCE=/projects/42/locations/europe-west1/services/caelo-production-admin-aaa,CAELO_MCP_PUBLIC_URL=https://caelo-production-gateway-bbb-xyz.a.run.app,CAELO_ADMIN_URL=https://caelo-production-admin-aaa-xyz.a.run.app,CAELO_DB_POOL_MAX=4,CAELO_DB_PUBLIC_POOL_MAX=4",
+        "--update-secrets=PUBLIC_STAGING_ADMIN_DATABASE_PASSWORD=caelo-production-postgres-password:latest,CAELO_SECRET_KEK=caelo-production-secret-kek:latest,CAELO_INTERNAL_SECRET=caelo-production-internal-secret:latest,CAELO_TOOL_APPROVAL_SECRET=caelo-production-tool-approval-secret:latest,CAELO_STAGING_GATE_SECRET=caelo-production-staging-gate-secret:latest",
+        "--memory=2Gi",
+        "--cpu-throttling",
+        "--max-instances=1",
+        "--update-labels=caelo-budget-max-instances=1,caelo-budget-pool=4,caelo-budget-public-pool=4",
+        "--execution-environment=gen2",
+        "--add-volume=name=media,type=cloud-storage,bucket=acme-caelo-production-media",
+        "--add-volume-mount=volume=media,mount-path=/app/apps/admin/data/media",
+        "--quiet"
+      ],
+      "gateway": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-data-gateway",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "--service-account=caelo-production-gateway-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_ENV=production,MEDIA_STORAGE_URL=gs://acme-caelo-production-media,CAELO_GATEWAY_ENVIRONMENT=live,CAELO_TRUSTED_PROXY_HOPS=1,PUBLIC_DATABASE_URL=postgresql://public_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem,CAELO_COLLECTIONS_LIVE_STORE=gs://acme-caelo-production-coll-live,CAELO_GATEWAY_REFRESH_ACCOUNT=caelo-production-run-sa@acme.iam.gserviceaccount.com,CAELO_VISITOR_AI_KEY_FILE=/secrets/visitor-ai/key.json,CAELO_GATEWAY_MAIL_KEY_FILE=/secrets/gateway-mail/key.json,CAELO_DB_PUBLIC_POOL_MAX=2",
+        "--memory=1Gi",
+        "--cpu-throttling",
+        "--max-instances=6",
+        "--update-labels=caelo-budget-max-instances=6",
+        "--update-secrets=/secrets/visitor-ai/key.json=caelo-production-visitor-ai-key:latest",
+        "--update-secrets=/secrets/gateway-mail/key.json=caelo-production-gateway-mail-key:latest",
+        "--quiet"
+      ],
+      "staging-gateway": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-staging-gateway",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "--service-account=caelo-production-stg-gw-sa@acme.iam.gserviceaccount.com",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_ENV=production,CAELO_GATEWAY_ENVIRONMENT=staging,CAELO_TRUSTED_PROXY_HOPS=1,PUBLIC_DATABASE_URL=postgresql://public_staging_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem,CAELO_STAGING_STORAGE=gs://acme-caelo-production-staging,CAELO_COLLECTIONS_STAGING_STORE=gs://acme-caelo-production-coll-staging,CAELO_GATEWAY_REFRESH_ACCOUNT=caelo-production-run-sa@acme.iam.gserviceaccount.com,CAELO_VISITOR_AI_KEY_FILE=/secrets/visitor-ai/key.json,CAELO_GATEWAY_MAIL_KEY_FILE=/secrets/gateway-mail/key.json,CAELO_DB_PUBLIC_POOL_MAX=2",
+        "--memory=1Gi",
+        "--cpu-throttling",
+        "--max-instances=1",
+        "--update-secrets=/secrets/visitor-ai/key.json=caelo-production-visitor-ai-staging-key:latest",
+        "--update-secrets=/secrets/gateway-mail/key.json=caelo-production-gateway-mail-staging-key:latest",
+        "--quiet"
+      ],
+      "mcp-auth-proxy": [
+        "run",
+        "services",
+        "update",
+        "caelo-production-gateway-bbb",
+        "--region",
+        "europe-west1",
+        "--project",
+        "acme",
+        "--image",
+        "registry/mcp-auth-proxy@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "--service-account=caelo-production-mcp-proxy-sa@acme.iam.gserviceaccount.com",
+        "--remove-env-vars=PUBLIC_DATABASE_URL",
+        "--update-env-vars=CAELO_PROVIDER=gcp-firebase,CAELO_REMOTE_MCP=available,CAELO_TRUSTED_PROXY_HOPS=1,CAELO_ADMIN_URL=https://caelo-production-admin-aaa-xyz.a.run.app,CAELO_MCP_PUBLIC_URL=https://caelo-production-gateway-bbb-xyz.a.run.app",
+        "--remove-secrets=PUBLIC_DATABASE_PASSWORD,CAELO_STAGING_GATE_SECRET",
+        "--timeout=3600",
+        "--cpu-throttling",
+        "--clear-network",
+        "--update-secrets=/secrets/operator-oauth-client/client.json=caelo-production-operator-oauth-client:latest",
+        "--quiet"
+      ],
+      "jobs moved onto the admin's image": [
+        "caelo-production-audit",
+        "caelo-production-capture",
+        "caelo-production-audit-run",
+        "caelo-production-import",
+        "caelo-production-build",
+        "caelo-production-index",
+        "caelo-production-plugin-batch",
+        "caelo-production-plugin-batch-m",
+        "caelo-production-plugin-batch-l"
+      ]
+    }
+  },
+  "answers": {
+    "gcp-firebase on db-f1-micro": {
+      "run services describe caelo-production-admin-aaa --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/admin@sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"env\":[{\"name\":\"CAELO_FIREBASE_SITE\",\"value\":\"caelo-production-site-abc123\"},{\"name\":\"ADMIN_DATABASE_URL\",\"value\":\"postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_admin?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_ADMIN_DATABASE_URL\",\"value\":\"postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"ADMIN_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-postgres-password\",\"key\":\"latest\"}}},{\"name\":\"PUBLIC_ADMIN_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-postgres-password\",\"key\":\"latest\"}}}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-admin-aaa --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-admin-aaa-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-data-gateway --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:old\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-role-password\",\"key\":\"latest\"}}}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-data-gateway --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-data-gateway-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-gateway-bbb --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:old\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-role-password\",\"key\":\"latest\"}}},{\"name\":\"CAELO_STAGING_GATE_SECRET\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-staging-gate-secret\",\"key\":\"latest\"}}},{\"name\":\"CAELO_MCP_OAUTH_SEAL_KEY\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-mcp-oauth-seal-key\",\"key\":\"latest\"}}},{\"name\":\"CAELO_OPERATOR_OAUTH_CLIENT_FILE\",\"value\":\"/secrets/operator-oauth-client/client.json\"}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-gateway-bbb --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-gateway-bbb-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-staging-gateway --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:old\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_staging_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-staging-role-password\",\"key\":\"latest\"}}}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-staging-gateway --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-staging-gateway-00001-old\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-admin --format=value(metadata.name)": {
+        "stdout": "caelo-production-admin-aaa\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-data-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-data-gateway\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-gateway-bbb\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-staging-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-staging-gateway\n",
+        "exitCode": 0
+      },
+      "sql instances describe caelo-production-pg-abc --project acme --format=json": {
+        "stdout": "{\"name\":\"caelo-production-pg-abc\",\"settings\":{\"tier\":\"db-f1-micro\",\"databaseFlags\":[{\"name\":\"max_connections\",\"value\":\"100\"},{\"name\":\"cloudsql.iam_authentication\",\"value\":\"on\"}]}}",
+        "exitCode": 0
+      },
+      "sql instances list --project acme --filter name~^caelo-production-pg --format=value(name)": {
+        "stdout": "caelo-production-pg-abc\n",
+        "exitCode": 0
+      }
+    },
+    "gcp-firebase on db-custom-1-3840": {
+      "run services describe caelo-production-admin-aaa --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/admin@sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"env\":[{\"name\":\"CAELO_FIREBASE_SITE\",\"value\":\"caelo-production-site-abc123\"},{\"name\":\"ADMIN_DATABASE_URL\",\"value\":\"postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_admin?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_ADMIN_DATABASE_URL\",\"value\":\"postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"ADMIN_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-postgres-password\",\"key\":\"latest\"}}},{\"name\":\"PUBLIC_ADMIN_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-postgres-password\",\"key\":\"latest\"}}}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-admin-aaa --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-admin-aaa-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-data-gateway --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:old\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-role-password\",\"key\":\"latest\"}}}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-data-gateway --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-data-gateway-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-gateway-bbb --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:old\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-role-password\",\"key\":\"latest\"}}},{\"name\":\"CAELO_STAGING_GATE_SECRET\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-staging-gate-secret\",\"key\":\"latest\"}}},{\"name\":\"CAELO_MCP_OAUTH_SEAL_KEY\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-mcp-oauth-seal-key\",\"key\":\"latest\"}}},{\"name\":\"CAELO_OPERATOR_OAUTH_CLIENT_FILE\",\"value\":\"/secrets/operator-oauth-client/client.json\"}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-gateway-bbb --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-gateway-bbb-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-staging-gateway --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:old\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_staging_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-staging-role-password\",\"key\":\"latest\"}}}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-staging-gateway --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-staging-gateway-00001-old\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-admin --format=value(metadata.name)": {
+        "stdout": "caelo-production-admin-aaa\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-data-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-data-gateway\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-gateway-bbb\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-staging-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-staging-gateway\n",
+        "exitCode": 0
+      },
+      "sql instances describe caelo-production-pg-abc --project acme --format=json": {
+        "stdout": "{\"name\":\"caelo-production-pg-abc\",\"settings\":{\"tier\":\"db-custom-1-3840\",\"databaseFlags\":[{\"name\":\"max_connections\",\"value\":\"100\"}]}}",
+        "exitCode": 0
+      },
+      "sql instances list --project acme --filter name~^caelo-production-pg --format=value(name)": {
+        "stdout": "caelo-production-pg-abc\n",
+        "exitCode": 0
+      }
+    },
+    "gcp-firebase on db-custom-2-7680": {
+      "run services describe caelo-production-admin-aaa --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/admin@sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"env\":[{\"name\":\"CAELO_FIREBASE_SITE\",\"value\":\"caelo-production-site-abc123\"},{\"name\":\"ADMIN_DATABASE_URL\",\"value\":\"postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_admin?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_ADMIN_DATABASE_URL\",\"value\":\"postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"ADMIN_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-postgres-password\",\"key\":\"latest\"}}},{\"name\":\"PUBLIC_ADMIN_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-postgres-password\",\"key\":\"latest\"}}}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-admin-aaa --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-admin-aaa-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-data-gateway --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:old\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-role-password\",\"key\":\"latest\"}}}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-data-gateway --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-data-gateway-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-gateway-bbb --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:old\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-role-password\",\"key\":\"latest\"}}},{\"name\":\"CAELO_STAGING_GATE_SECRET\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-staging-gate-secret\",\"key\":\"latest\"}}},{\"name\":\"CAELO_MCP_OAUTH_SEAL_KEY\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-mcp-oauth-seal-key\",\"key\":\"latest\"}}},{\"name\":\"CAELO_OPERATOR_OAUTH_CLIENT_FILE\",\"value\":\"/secrets/operator-oauth-client/client.json\"}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-gateway-bbb --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-gateway-bbb-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-staging-gateway --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:old\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_staging_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-staging-role-password\",\"key\":\"latest\"}}}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-staging-gateway --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-staging-gateway-00001-old\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-admin --format=value(metadata.name)": {
+        "stdout": "caelo-production-admin-aaa\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-data-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-data-gateway\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-gateway-bbb\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-staging-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-staging-gateway\n",
+        "exitCode": 0
+      },
+      "sql instances describe caelo-production-pg-abc --project acme --format=json": {
+        "stdout": "{\"name\":\"caelo-production-pg-abc\",\"settings\":{\"tier\":\"db-custom-2-7680\",\"databaseFlags\":[{\"name\":\"max_connections\",\"value\":\"100\"}]}}",
+        "exitCode": 0
+      },
+      "sql instances list --project acme --filter name~^caelo-production-pg --format=value(name)": {
+        "stdout": "caelo-production-pg-abc\n",
+        "exitCode": 0
+      }
+    },
+    "gcp on db-f1-micro": {
+      "run services describe caelo-production-admin-aaa --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/admin@sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"env\":[{\"name\":\"CAELO_FIREBASE_SITE\",\"value\":\"caelo-production-site-abc123\"},{\"name\":\"ADMIN_DATABASE_URL\",\"value\":\"postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_admin?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_ADMIN_DATABASE_URL\",\"value\":\"postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"ADMIN_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-postgres-password\",\"key\":\"latest\"}}},{\"name\":\"PUBLIC_ADMIN_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-postgres-password\",\"key\":\"latest\"}}}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-admin-aaa --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-admin-aaa-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-gateway-bbb --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:old\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-role-password\",\"key\":\"latest\"}}},{\"name\":\"CAELO_STAGING_GATE_SECRET\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-staging-gate-secret\",\"key\":\"latest\"}}},{\"name\":\"CAELO_MCP_OAUTH_SEAL_KEY\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-mcp-oauth-seal-key\",\"key\":\"latest\"}}},{\"name\":\"CAELO_OPERATOR_OAUTH_CLIENT_FILE\",\"value\":\"/secrets/operator-oauth-client/client.json\"}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-gateway-bbb --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-gateway-bbb-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-mcp-auth-proxy --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\"}},\"spec\":{\"containers\":[{\"image\":\"registry/mcp-auth-proxy@sha256:old\",\"env\":[]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-mcp-auth-proxy --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-mcp-auth-proxy-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-staging-gateway --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:old\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_staging_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-staging-role-password\",\"key\":\"latest\"}}}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-staging-gateway --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-staging-gateway-00001-old\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-admin --format=value(metadata.name)": {
+        "stdout": "caelo-production-admin-aaa\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-gateway-bbb\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-mcp-auth-proxy --format=value(metadata.name)": {
+        "stdout": "caelo-production-mcp-auth-proxy\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-staging-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-staging-gateway\n",
+        "exitCode": 0
+      },
+      "sql instances describe caelo-production-pg-abc --project acme --format=json": {
+        "stdout": "{\"name\":\"caelo-production-pg-abc\",\"settings\":{\"tier\":\"db-f1-micro\",\"databaseFlags\":[{\"name\":\"max_connections\",\"value\":\"100\"},{\"name\":\"cloudsql.iam_authentication\",\"value\":\"on\"}]}}",
+        "exitCode": 0
+      },
+      "sql instances list --project acme --filter name~^caelo-production-pg --format=value(name)": {
+        "stdout": "caelo-production-pg-abc\n",
+        "exitCode": 0
+      }
+    },
+    "gcp-firebase on db-f1-micro, converged on the current release": {
+      "run services describe caelo-production-admin-aaa --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"},\"labels\":{\"caelo-budget-max-instances\":\"1\",\"caelo-budget-pool\":\"4\",\"caelo-budget-public-pool\":\"4\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"true\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\",\"autoscaling.knative.dev/maxScale\":\"3\",\"run.googleapis.com/execution-environment\":\"gen2\"}},\"spec\":{\"containers\":[{\"image\":\"registry/admin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"env\":[{\"name\":\"CAELO_FIREBASE_SITE\",\"value\":\"caelo-production-site-abc123\"},{\"name\":\"ADMIN_DATABASE_URL\",\"value\":\"postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_admin?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_ADMIN_DATABASE_URL\",\"value\":\"postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"ADMIN_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-postgres-password\",\"key\":\"latest\"}}},{\"name\":\"PUBLIC_ADMIN_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-postgres-password\",\"key\":\"latest\"}}},{\"name\":\"CAELO_PROVIDER\",\"value\":\"gcp-firebase\"},{\"name\":\"CAELO_ENV\",\"value\":\"production\"},{\"name\":\"MEDIA_STORAGE_URL\",\"value\":\"gs://acme-caelo-production-media\"},{\"name\":\"PUBLIC_STAGING_ADMIN_DATABASE_URL\",\"value\":\"postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"CAELO_SITE_URL\",\"value\":\"https://acme.com\"},{\"name\":\"CAELO_GENERATOR_CLI\",\"value\":\"/app/apps/static-generator/src/cli.ts\"},{\"name\":\"MEDIA_ROOT_DIR\",\"value\":\"/app/apps/admin/data/media\"},{\"name\":\"CAELO_MCP_IAP_SERVICE_ACCOUNT\",\"value\":\"caelo-mcp@acme.iam.gserviceaccount.com\"},{\"name\":\"CAELO_OPERATOR_ACCESS_JOB\",\"value\":\"projects/acme/locations/europe-west1/jobs/caelo-production-operator-access-sync\"},{\"name\":\"CAELO_UPGRADER_JOB\",\"value\":\"projects/acme/locations/europe-west1/jobs/caelo-production-upgrader\"},{\"name\":\"CAELO_CONVERGE_JOB\",\"value\":\"projects/acme/locations/europe-west1/jobs/caelo-production-converge\"},{\"name\":\"CAELO_AUDIT_JOB\",\"value\":\"projects/acme/locations/europe-west1/jobs/caelo-production-audit\"},{\"name\":\"CAELO_AUDIT_RESULTS_BUCKET\",\"value\":\"acme-caelo-production-audit-results\"},{\"name\":\"CAELO_CAPTURE_JOB\",\"value\":\"projects/acme/locations/europe-west1/jobs/caelo-production-capture\"},{\"name\":\"CAELO_CAPTURE_BUCKET\",\"value\":\"acme-caelo-production-capture\"},{\"name\":\"CAELO_MEDIA_BUCKET\",\"value\":\"acme-caelo-production-media\"},{\"name\":\"CAELO_AUDIT_RUNNER_JOB\",\"value\":\"projects/acme/locations/europe-west1/jobs/caelo-production-audit-run\"},{\"name\":\"CAELO_AUDIT_RUNNER_SERVICE_ACCOUNT\",\"value\":\"caelo-production-audit-run@acme.iam.gserviceaccount.com\"},{\"name\":\"CAELO_IMPORT_CRAWL_JOB\",\"value\":\"projects/acme/locations/europe-west1/jobs/caelo-production-import\"},{\"name\":\"CAELO_IMPORT_CRAWL_SERVICE_ACCOUNT\",\"value\":\"caelo-production-import@acme.iam.gserviceaccount.com\"},{\"name\":\"CAELO_BUILD_CARRIER_JOB\",\"value\":\"projects/acme/locations/europe-west1/jobs/caelo-production-build\"},{\"name\":\"CAELO_BUILD_CARRIER_SERVICE_ACCOUNT\",\"value\":\"caelo-production-build@acme.iam.gserviceaccount.com\"},{\"name\":\"CAELO_COLLECTION_INDEX_JOB\",\"value\":\"projects/acme/locations/europe-west1/jobs/caelo-production-index\"},{\"name\":\"CAELO_COLLECTION_INDEX_SERVICE_ACCOUNT\",\"value\":\"caelo-production-index@acme.iam.gserviceaccount.com\"},{\"name\":\"CAELO_PLUGIN_BATCH_JOB\",\"value\":\"projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch\"},{\"name\":\"CAELO_PLUGIN_BATCH_JOB_M\",\"value\":\"projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-m\"},{\"name\":\"CAELO_PLUGIN_BATCH_JOB_L\",\"value\":\"projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-l\"},{\"name\":\"CAELO_PLUGIN_BATCH_SERVICE_ACCOUNT\",\"value\":\"caelo-production-plugin-batch@acme.iam.gserviceaccount.com\"},{\"name\":\"CAELO_COLLECTIONS_STAGING_STORE\",\"value\":\"gs://acme-caelo-production-coll-staging\"},{\"name\":\"CAELO_COLLECTIONS_LIVE_STORE\",\"value\":\"gs://acme-caelo-production-coll-live\"},{\"name\":\"CAELO_SCHEDULER_SERVICE_ACCOUNT\",\"value\":\"caelo-production-scheduler@acme.iam.gserviceaccount.com\"},{\"name\":\"CAELO_OPERATOR_OAUTH_CLIENT_STORE\",\"value\":\"projects/acme/secrets/caelo-production-operator-oauth-client\"},{\"name\":\"CAELO_VISITOR_AI_KEY_STORE\",\"value\":\"projects/acme/secrets/caelo-production-visitor-ai-key\"},{\"name\":\"CAELO_VISITOR_AI_STAGING_KEY_STORE\",\"value\":\"projects/acme/secrets/caelo-production-visitor-ai-staging-key\"},{\"name\":\"CAELO_GATEWAY_MAIL_KEY_STORE\",\"value\":\"projects/acme/secrets/caelo-production-gateway-mail-key\"},{\"name\":\"CAELO_GATEWAY_MAIL_STAGING_KEY_STORE\",\"value\":\"projects/acme/secrets/caelo-production-gateway-mail-staging-key\"},{\"name\":\"CAELO_STAGING_BUCKET\",\"value\":\"acme-caelo-production-staging\"},{\"name\":\"CAELO_FIREBASE_STAGING_SITE\",\"value\":\"caelo-production-stg-6eace1\"},{\"name\":\"CAELO_GATEWAY_SERVICE\",\"value\":\"caelo-production-data-gateway\"},{\"name\":\"CAELO_GATEWAY_REGION\",\"value\":\"europe-west1\"},{\"name\":\"CAELO_STAGING_HOST\",\"value\":\"staging.acme.com\"},{\"name\":\"CAELO_DB_POOL_MAX\",\"value\":\"4\"},{\"name\":\"CAELO_DB_PUBLIC_POOL_MAX\",\"value\":\"4\"},{\"name\":\"PUBLIC_STAGING_ADMIN_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-postgres-password\",\"key\":\"latest\"}}},{\"name\":\"CAELO_SECRET_KEK\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-secret-kek\",\"key\":\"latest\"}}},{\"name\":\"CAELO_INTERNAL_SECRET\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-internal-secret\",\"key\":\"latest\"}}},{\"name\":\"CAELO_TOOL_APPROVAL_SECRET\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-tool-approval-secret\",\"key\":\"latest\"}}},{\"name\":\"CAELO_STAGING_GATE_SECRET\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-staging-gate-secret\",\"key\":\"latest\"}}}],\"volumeMounts\":[{\"name\":\"media\",\"mountPath\":\"/app/apps/admin/data/media\"}],\"resources\":{\"limits\":{\"memory\":\"4Gi\"}}}],\"volumes\":[{\"name\":\"media\",\"csi\":{\"driver\":\"gcsfuse.run.googleapis.com\",\"volumeAttributes\":{\"bucketName\":\"acme-caelo-production-media\"}}}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-admin-aaa --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-admin-aaa-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-data-gateway --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"},\"labels\":{\"caelo-budget-max-instances\":\"6\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"true\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\",\"autoscaling.knative.dev/maxScale\":\"6\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-role-password\",\"key\":\"latest\"}}},{\"name\":\"CAELO_PROVIDER\",\"value\":\"gcp-firebase\"},{\"name\":\"CAELO_ENV\",\"value\":\"production\"},{\"name\":\"MEDIA_STORAGE_URL\",\"value\":\"gs://acme-caelo-production-media\"},{\"name\":\"CAELO_GATEWAY_ENVIRONMENT\",\"value\":\"live\"},{\"name\":\"CAELO_TRUSTED_PROXY_HOPS\",\"value\":\"1\"},{\"name\":\"CAELO_COLLECTIONS_LIVE_STORE\",\"value\":\"gs://acme-caelo-production-coll-live\"},{\"name\":\"CAELO_GATEWAY_REFRESH_ACCOUNT\",\"value\":\"caelo-production-run-sa@acme.iam.gserviceaccount.com\"},{\"name\":\"CAELO_VISITOR_AI_KEY_FILE\",\"value\":\"/secrets/visitor-ai/key.json\"},{\"name\":\"CAELO_GATEWAY_MAIL_KEY_FILE\",\"value\":\"/secrets/gateway-mail/key.json\"},{\"name\":\"CAELO_DB_PUBLIC_POOL_MAX\",\"value\":\"2\"}],\"volumeMounts\":[{\"name\":\"secret-0\",\"mountPath\":\"/secrets/visitor-ai\"},{\"name\":\"secret-1\",\"mountPath\":\"/secrets/gateway-mail\"},{\"name\":\"operator-oauth-client\",\"mountPath\":\"/secrets/operator-oauth-client\"}],\"resources\":{\"limits\":{\"memory\":\"1Gi\"}}}],\"volumes\":[{\"name\":\"secret-0\",\"secret\":{\"secretName\":\"caelo-production-visitor-ai-key\",\"items\":[{\"key\":\"latest\",\"path\":\"key.json\"}]}},{\"name\":\"secret-1\",\"secret\":{\"secretName\":\"caelo-production-gateway-mail-key\",\"items\":[{\"key\":\"latest\",\"path\":\"key.json\"}]}},{\"name\":\"operator-oauth-client\",\"secret\":{\"secretName\":\"caelo-production-operator-oauth-client\",\"items\":[{\"key\":\"latest\",\"path\":\"client.json\"}]}}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-data-gateway --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-data-gateway-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-gateway-bbb --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"true\"}},\"spec\":{\"containers\":[{\"image\":\"registry/mcp-auth-proxy@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"env\":[{\"name\":\"CAELO_MCP_OAUTH_SEAL_KEY\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-mcp-oauth-seal-key\",\"key\":\"latest\"}}},{\"name\":\"CAELO_OPERATOR_OAUTH_CLIENT_FILE\",\"value\":\"/secrets/operator-oauth-client/client.json\"},{\"name\":\"CAELO_PROVIDER\",\"value\":\"gcp-firebase\"},{\"name\":\"CAELO_REMOTE_MCP\",\"value\":\"available\"},{\"name\":\"CAELO_TRUSTED_PROXY_HOPS\",\"value\":\"1\"}],\"volumeMounts\":[{\"name\":\"secret-0\",\"mountPath\":\"/secrets/operator-oauth-client\"}]}],\"volumes\":[{\"name\":\"secret-0\",\"secret\":{\"secretName\":\"caelo-production-operator-oauth-client\",\"items\":[{\"key\":\"latest\",\"path\":\"client.json\"}]}}],\"timeoutSeconds\":3600}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-gateway-bbb --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-gateway-bbb-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-staging-gateway --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"true\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\",\"autoscaling.knative.dev/maxScale\":\"1\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_staging_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-staging-role-password\",\"key\":\"latest\"}}},{\"name\":\"CAELO_PROVIDER\",\"value\":\"gcp-firebase\"},{\"name\":\"CAELO_ENV\",\"value\":\"production\"},{\"name\":\"CAELO_GATEWAY_ENVIRONMENT\",\"value\":\"staging\"},{\"name\":\"CAELO_TRUSTED_PROXY_HOPS\",\"value\":\"1\"},{\"name\":\"CAELO_STAGING_STORAGE\",\"value\":\"gs://acme-caelo-production-staging\"},{\"name\":\"CAELO_COLLECTIONS_STAGING_STORE\",\"value\":\"gs://acme-caelo-production-coll-staging\"},{\"name\":\"CAELO_GATEWAY_REFRESH_ACCOUNT\",\"value\":\"caelo-production-run-sa@acme.iam.gserviceaccount.com\"},{\"name\":\"CAELO_VISITOR_AI_KEY_FILE\",\"value\":\"/secrets/visitor-ai/key.json\"},{\"name\":\"CAELO_GATEWAY_MAIL_KEY_FILE\",\"value\":\"/secrets/gateway-mail/key.json\"},{\"name\":\"CAELO_DB_PUBLIC_POOL_MAX\",\"value\":\"2\"}],\"volumeMounts\":[{\"name\":\"secret-0\",\"mountPath\":\"/secrets/visitor-ai\"},{\"name\":\"secret-1\",\"mountPath\":\"/secrets/gateway-mail\"}],\"resources\":{\"limits\":{\"memory\":\"1Gi\"}}}],\"volumes\":[{\"name\":\"secret-0\",\"secret\":{\"secretName\":\"caelo-production-visitor-ai-staging-key\",\"items\":[{\"key\":\"latest\",\"path\":\"key.json\"}]}},{\"name\":\"secret-1\",\"secret\":{\"secretName\":\"caelo-production-gateway-mail-staging-key\",\"items\":[{\"key\":\"latest\",\"path\":\"key.json\"}]}}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-staging-gateway --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-staging-gateway-00001-old\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-admin --format=value(metadata.name)": {
+        "stdout": "caelo-production-admin-aaa\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-data-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-data-gateway\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-gateway-bbb\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-staging-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-staging-gateway\n",
+        "exitCode": 0
+      },
+      "secrets describe caelo-production-gateway-mail-key --project=acme --format=value(name)": {
+        "stdout": "name\n",
+        "exitCode": 0
+      },
+      "secrets describe caelo-production-gateway-mail-staging-key --project=acme --format=value(name)": {
+        "stdout": "name\n",
+        "exitCode": 0
+      },
+      "secrets describe caelo-production-operator-oauth-client --project=acme --format=value(name)": {
+        "stdout": "name\n",
+        "exitCode": 0
+      },
+      "secrets describe caelo-production-visitor-ai-key --project=acme --format=value(name)": {
+        "stdout": "name\n",
+        "exitCode": 0
+      },
+      "secrets describe caelo-production-visitor-ai-staging-key --project=acme --format=value(name)": {
+        "stdout": "name\n",
+        "exitCode": 0
+      },
+      "sql instances describe caelo-production-pg-abc --project acme --format=json": {
+        "stdout": "{\"name\":\"caelo-production-pg-abc\",\"settings\":{\"tier\":\"db-f1-micro\",\"databaseFlags\":[{\"name\":\"max_connections\",\"value\":\"100\"},{\"name\":\"cloudsql.iam_authentication\",\"value\":\"on\"}]}}",
+        "exitCode": 0
+      },
+      "sql instances list --project acme --filter name~^caelo-production-pg --format=value(name)": {
+        "stdout": "caelo-production-pg-abc\n",
+        "exitCode": 0
+      }
+    },
+    "gcp-firebase on db-f1-micro, converge route, services on the private IP": {
+      "projects describe acme --format=value(projectNumber)": {
+        "stdout": "42\n",
+        "exitCode": 0
+      },
+      "projects get-ancestors acme --format=json": {
+        "stdout": "{}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-admin-aaa --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/admin@sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"env\":[{\"name\":\"CAELO_FIREBASE_SITE\",\"value\":\"caelo-production-site-abc123\"},{\"name\":\"ADMIN_DATABASE_URL\",\"value\":\"postgresql://admin_role@10.20.0.3:5432/cms_admin?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_ADMIN_DATABASE_URL\",\"value\":\"postgresql://admin_role@10.20.0.3:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"ADMIN_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-postgres-password\",\"key\":\"latest\"}}},{\"name\":\"PUBLIC_ADMIN_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-postgres-password\",\"key\":\"latest\"}}}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-admin-aaa --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-admin-aaa-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-admin-aaa --region=europe-west1 --project=acme --format=value(status.url)": {
+        "stdout": "https://caelo-production-admin-aaa-xyz.a.run.app\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-data-gateway --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:old\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_role@10.20.0.3:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-role-password\",\"key\":\"latest\"}}}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-data-gateway --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-data-gateway-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-gateway-bbb --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:old\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-role-password\",\"key\":\"latest\"}}},{\"name\":\"CAELO_STAGING_GATE_SECRET\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-staging-gate-secret\",\"key\":\"latest\"}}},{\"name\":\"CAELO_MCP_OAUTH_SEAL_KEY\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-mcp-oauth-seal-key\",\"key\":\"latest\"}}},{\"name\":\"CAELO_OPERATOR_OAUTH_CLIENT_FILE\",\"value\":\"/secrets/operator-oauth-client/client.json\"}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-gateway-bbb --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-gateway-bbb-00001-old\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-gateway-bbb --region=europe-west1 --project=acme --format=value(status.url)": {
+        "stdout": "https://caelo-production-gateway-bbb-xyz.a.run.app\n",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-staging-gateway --region europe-west1 --project acme --format=json": {
+        "stdout": "{\"metadata\":{\"annotations\":{\"run.googleapis.com/ingress\":\"all\"}},\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"run.googleapis.com/cpu-throttling\":\"false\",\"run.googleapis.com/network-interfaces\":\"[{\\\"network\\\":\\\"caelo-production-vpc\\\",\\\"subnetwork\\\":\\\"caelo-production-subnet\\\"}]\"}},\"spec\":{\"containers\":[{\"image\":\"registry/gateway@sha256:old\",\"env\":[{\"name\":\"PUBLIC_DATABASE_URL\",\"value\":\"postgresql://public_staging_role@10.20.0.3:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem\"},{\"name\":\"PUBLIC_DATABASE_PASSWORD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"caelo-production-public-staging-role-password\",\"key\":\"latest\"}}}]}]}}}}",
+        "exitCode": 0
+      },
+      "run services describe caelo-production-staging-gateway --region europe-west1 --project acme --format=value(status.traffic[0].revisionName)": {
+        "stdout": "caelo-production-staging-gateway-00001-old\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-admin --format=value(metadata.name)": {
+        "stdout": "caelo-production-admin-aaa\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-data-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-data-gateway\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-gateway-bbb\n",
+        "exitCode": 0
+      },
+      "run services list --region europe-west1 --project acme --filter metadata.name~^caelo-production-staging-gateway --format=value(metadata.name)": {
+        "stdout": "caelo-production-staging-gateway\n",
+        "exitCode": 0
+      },
+      "sql instances describe caelo-production-pg-abc --project acme --format=json": {
+        "stdout": "{\"name\":\"caelo-production-pg-abc\",\"settings\":{\"tier\":\"db-f1-micro\",\"databaseFlags\":[{\"name\":\"max_connections\",\"value\":\"100\"},{\"name\":\"cloudsql.iam_authentication\",\"value\":\"on\"}]}}",
+        "exitCode": 0
+      },
+      "sql instances list --project acme --filter name~^caelo-production-pg --format=value(name)": {
+        "stdout": "caelo-production-pg-abc\n",
+        "exitCode": 0
+      }
+    }
+  }
+}

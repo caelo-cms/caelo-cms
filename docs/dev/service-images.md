@@ -46,7 +46,14 @@ A service that takes untrusted traffic gets a minimal image: the API gateway (is
 
    For the bug intake: it must refuse to start without its configuration, and then, against a Firestore emulator, admin-core's `BugIntakeClient` registers, sends two reports (the second takes the matcher-outage path, the image having no usable model key) and refreshes their status (`apps/bug-intake/scripts/image-smoke.ts`).
 
-The admin image is not minimal, so gates 1 and 2 do not apply to it; its boot smoke is the `admin-prod-image` job in `ci.yml` (boot, Chromium, Lighthouse). There, every catalog model also embeds a probe on ONNX Runtime WebAssembly and native, each loaded from the built server's chunks the way the admin loads them (`packages/models/scripts/bundle-self-check.ts`), and the two vectors must agree. 0.12.11 shipped an admin whose bundled runtime could not find its WebAssembly build, and no step ran a semantic query in the image.
+The admin and ops images are not minimal, so gate 1 does not apply to them.
+
+Gate 2 does, with the same scanner, severities and `.trivyignore.yaml`, on the package types their matrix entry in `release-images.yml` names (`trivy_pkg_types`). For now that is their OS packages:
+- A second, non-blocking run prints their npm, Go-binary and bundled-Python findings in the job log. When #1932 has cleared those, the entries move to `os,library` and the report step goes.
+- Both run on `oven/bun:<version>-slim`, pinned by digest. Every Debian package of their runtime stage comes from one snapshot.debian.org timestamp (`ARG DEBIAN_SNAPSHOT`, the same in both Dockerfiles), and the base's packages are upgraded to it before anything else installs. Moving the timestamp takes newer Debian fixes, and it is also what rebuilds the layer: a plain `apt-get upgrade` would be replayed from the layer cache.
+- `scripts/admin-ops-images.test.ts` holds all of this.
+
+The admin image's boot smoke is the `admin-prod-image` job in `ci.yml` (boot, Chromium, Lighthouse). There, every catalog model also embeds a probe on ONNX Runtime WebAssembly and native, each loaded from the built server's chunks the way the admin loads them (`packages/models/scripts/bundle-self-check.ts`), and the two vectors must agree. 0.12.11 shipped an admin whose bundled runtime could not find its WebAssembly build, and no step ran a semantic query in the image.
 
 ## Adding a minimal image (for example the MCP auth proxy)
 

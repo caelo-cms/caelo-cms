@@ -86,7 +86,7 @@ with the build that is live. "The live build" is the staging run the live
 production site build was promoted from (deploy.promote stamps its id into
 the production run's `build_id`), so after a rollback the review compares
 with the build that is live again. A plugin-data build (#1155) is a
-production run of its own that re-renders baked regions of the live build;
+production run of its own that re-renders page-data regions of the live build;
 it is skipped, never read as the live build (`deploy/release-runs.ts`;
 before #1750 every review after one said live was "built directly" and
 listed nothing). Two sources, both recorded by every Stage:

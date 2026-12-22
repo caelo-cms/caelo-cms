@@ -366,7 +366,7 @@ export function collectSources(input: SourceInput): ListSourceSnapshot {
     // page, or on none of another language) offers nothing to translate,
     // but its values still exist: its stored translations are kept, not
     // orphaned. Only a removed instance, field or entry orphans them, so a
-    // change consumer re-checks exactly the instances a change names.
+    // draft-feed call re-checks exactly the instances a change names.
     const into =
       ci.locales.size > 0
         ? out

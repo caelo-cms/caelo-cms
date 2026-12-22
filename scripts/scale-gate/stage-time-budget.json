@@ -1,0 +1,16 @@
+{
+  "pages": 3620,
+  "perPage": {
+    "stage": 6.67,
+    "generator": 5.22,
+    "compose": 1.02
+  },
+  "tolerance": 0.64,
+  "recordedFrom": [
+    "stage-time.yml run 47178729480 attempt 1 (992b32127)",
+    "stage-time.yml run 47181822622 attempt 1 (c8bab8bad)",
+    "stage-time.yml run 47181822622 attempt 2 (c8bab8bad)",
+    "stage-time.yml run 47181822622 attempt 3 (c8bab8bad)",
+    "stage-time.yml run 47181822622 attempt 4 (c8bab8bad)"
+  ]
+}

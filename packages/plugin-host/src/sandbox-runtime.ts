@@ -7,11 +7,15 @@ import { join } from "node:path";
 import { validateSource } from "@caelo-cms/plugin-sandbox";
 import {
   CONFIG_ENTITY_KINDS,
+  MAIL_HTML_MAX_BYTES,
+  MAIL_TEMPLATE_NAME_RE,
+  MAIL_TOKEN_RE,
   type PluginContext,
   type PluginContextTier1,
   type PluginManifest,
 } from "@caelo-cms/plugin-sdk";
 import { z } from "zod";
+import type { HostAdminQuery } from "./host-admin-query.js";
 import { sandboxEntrySource, sandboxPreludeSource } from "./sandbox-entry.js";
 import type { SandboxKind } from "./sandbox-kind.js";
 import {
@@ -22,6 +26,7 @@ import {
   sandboxLines,
   sandboxMessage,
 } from "./sandbox-protocol.js";
+import type { HostSourceDocument } from "./source-document.js";
 
 /** Per-invocation inputs are host-owned; the child cannot select its identity or context. */
 export interface SandboxInvocation {
@@ -74,6 +79,8 @@ export const SANDBOX_BUDGETS: Readonly<Record<SandboxKind, SandboxBudget>> = Obj
   rebuild: { pool: "background", timeoutMs: 120_000, callLimit: SANDBOX_BACKGROUND_CALL_LIMIT },
   /** A batch operation; the caller sets the budget from its `maxRunSeconds`. */
   batch: { pool: "background", timeoutMs: 240_000, callLimit: SANDBOX_BATCH_CALL_LIMIT },
+  /** #1990 — reading one external document into rows: its parts and the configuration. */
+  source: { pool: "background", timeoutMs: 60_000, callLimit: SANDBOX_CALL_LIMIT },
 });
 
 /** An interactive call that may spend the install's AI (`ai_provider`, `image_generation`). */
@@ -171,6 +178,18 @@ const collectionName = z.string().regex(/^[a-z][a-z0-9_]{0,39}$/);
 const entityKind = z.enum(CONFIG_ENTITY_KINDS);
 const record = z.record(z.string(), z.unknown());
 const id = z.string().uuid();
+
+/** A declared mail as the sandbox may ask for one (`ctx.email.send({ mail, … })`). */
+const declaredMailSendInput = z
+  .object({
+    mail: z.string().regex(MAIL_TEMPLATE_NAME_RE),
+    to: z.string().max(320).optional(),
+    row: z.record(z.string().max(64), z.unknown()).optional(),
+    values: z.record(z.string().max(64), z.string().max(MAIL_HTML_MAX_BYTES)).optional(),
+    token: z.string().regex(MAIL_TOKEN_RE).optional(),
+    unsubscribeRecipientId: id.optional(),
+  })
+  .strict();
 
 /**
  * Run one SDK call a sandboxed plugin made, on the host's context for it.
@@ -305,28 +324,17 @@ async function broker(ctx: PluginContext, method: string, args: unknown[]): Prom
       ? ai.complete(opts as Parameters<typeof ai.complete>[0])
       : ai.generateObject(opts as Parameters<typeof ai.generateObject>[0]);
   }
-  if (method === "email.queue" || method === "email.unsubscribeLink") {
+  if (method === "email.send") {
     const email = (ctx as PluginContextTier1).email;
     if (!email) throw new Error("SandboxCapabilityDenied: email");
-    if (method === "email.unsubscribeLink") {
-      const [input] = z.tuple([z.object({ recipientId: id }).strict()]).parse(args);
-      return email.unsubscribeLink(input);
-    }
-    // The handle checks the template is the plugin's own, the address and
-    // the token, and the origin a mail may come from.
-    const [input] = z
-      .tuple([
-        z
-          .object({
-            template: z.string().max(64),
-            to: z.string().max(320),
-            token: z.string().max(128).optional(),
-          })
-          .strict(),
-      ])
-      .parse(args);
-    await email.queue(input);
-    return null;
+    // Epic #1893 part C (#1735) — only a declared mail crosses: `mail` is
+    // required and nothing of a free-form mail (`html`, `subject`) is
+    // accepted. The host handle checks the mail is the plugin's own, who it
+    // goes to and the call's origin; the sender renders it under the mail
+    // rules and books it against every cap, the plugin's own daily cap
+    // included.
+    const [input] = z.tuple([declaredMailSendInput]).parse(args);
+    return email.send(input);
   }
   if (method.startsWith("images.")) {
     const images = (ctx as PluginContextTier1).images;
@@ -412,13 +420,6 @@ async function broker(ctx: PluginContext, method: string, args: unknown[]): Prom
     }
     return answer;
   }
-  if (method === "changes.cursorState") {
-    // #1729 — about the plugin's own consumer; it takes nothing.
-    const changes = ctx.changes;
-    if (!changes) throw new Error("SandboxCapabilityDenied: change_journal");
-    if (args.length !== 0) throw new Error("SandboxArgumentsInvalid");
-    return changes.cursorState();
-  }
   if (method === "consentPurposes.list") {
     const purposes = (ctx as PluginContextTier1).consentPurposes;
     if (!purposes) throw new Error("SandboxCapabilityDenied: consent_provider");
@@ -427,54 +428,74 @@ async function broker(ctx: PluginContext, method: string, args: unknown[]): Prom
     if (args.length !== 0) throw new Error("SandboxArgumentsInvalid");
     return purposes.list();
   }
+  if (method === "source.readChunk") {
+    // #1990 — present only in the call of a source's operation.
+    const source = ctx.source as HostSourceDocument | undefined;
+    if (!source) throw new Error("SandboxCapabilityDenied: source (no external-source call)");
+    const [index] = z.tuple([z.number().int().min(0).max(1_000_000)]).parse(args);
+    return source.readChunk(index);
+  }
+  if (method === "feed.requestFullPass") {
+    const feed = ctx.feed;
+    if (!feed) throw new Error("SandboxCapabilityDenied: page_output");
+    if (args.length !== 0) throw new Error("SandboxArgumentsInvalid");
+    return feed.requestFullPass();
+  }
   if (method.startsWith("adminQuery.")) {
     const adminQuery = (ctx as PluginContextTier1).adminQuery;
-    if (!adminQuery) throw new Error("SandboxCapabilityDenied: cms_admin_schema");
-    if (method === "adminQuery.upsert") {
-      // #1659 — private storage only, so it never reaches the `query.` switch.
-      const [t, key, values, options] = z
-        .tuple([
-          table,
-          z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
-          record,
-          z
-            .object({ ifExists: z.enum(["update", "keep"]).optional() })
-            .strict()
-            .optional(),
-        ])
-        .parse([args[0], args[1], args[2], args[3]]);
-      if (args.length > 4) throw new Error("InvalidArguments");
-      return adminQuery.upsert(t, key, values, options);
+    // Epic #1893 — every plugin holds its own tables; a call that may not
+    // read or write them (a visitor's, or one for someone who may not
+    // author) has no handle.
+    if (!adminQuery) throw new Error("SandboxCapabilityDenied: tables");
+    const bulk = await brokerBulkStorage(adminQuery as HostAdminQuery, method, args);
+    if (bulk !== NOT_BULK) return bulk;
+    switch (method) {
+      case "adminQuery.upsert": {
+        const [t, key, values, options] = z
+          .tuple([
+            table,
+            z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
+            record,
+            z
+              .object({ ifExists: z.enum(["update", "keep"]).optional() })
+              .strict()
+              .optional(),
+          ])
+          .parse([args[0], args[1], args[2], args[3]]);
+        if (args.length > 4) throw new Error("InvalidArguments");
+        return adminQuery.upsert(t, key, values, options);
+      }
+      case "adminQuery.compareAndSwap": {
+        const a = z.tuple([table, id, record, record]).parse(args);
+        return adminQuery.compareAndSwap(...a);
+      }
+      case "adminQuery.insert": {
+        const a = z.tuple([table, record]).parse(args);
+        return adminQuery.insert(...a);
+      }
+      case "adminQuery.list": {
+        const a = z.tuple([table, record.optional()]).parse([args[0], args[1]]);
+        if (args.length > 2) throw new Error("InvalidArguments");
+        return adminQuery.list(...a);
+      }
+      case "adminQuery.update": {
+        const a = z.tuple([table, id, record]).parse(args);
+        return adminQuery.update(...a);
+      }
+      case "adminQuery.updateMany": {
+        // The op caps the list at UPDATE_MANY_MAX; the bridge only checks the shape.
+        const a = z.tuple([table, z.array(id), record]).parse(args);
+        return adminQuery.updateMany(...a);
+      }
+      case "adminQuery.delete": {
+        const a = z.tuple([table, id]).parse(args);
+        return adminQuery.delete(...a);
+      }
+      default:
+        throw new Error("SandboxMethodDenied");
     }
-    return broker({ ...ctx, query: adminQuery }, method.replace("adminQuery.", "query."), args);
   }
   switch (method) {
-    case "query.compareAndSwap": {
-      const a = z.tuple([table, id, record, record]).parse(args);
-      return ctx.query.compareAndSwap(...a);
-    }
-    case "query.insert": {
-      const a = z.tuple([table, record]).parse(args);
-      return ctx.query.insert(...a);
-    }
-    case "query.list": {
-      const a = z.tuple([table, record.optional()]).parse([args[0], args[1]]);
-      if (args.length > 2) throw new Error("InvalidArguments");
-      return ctx.query.list(...a);
-    }
-    case "query.update": {
-      const a = z.tuple([table, id, record]).parse(args);
-      return ctx.query.update(...a);
-    }
-    case "query.updateMany": {
-      // The op caps the list at UPDATE_MANY_MAX; the bridge only checks the shape.
-      const a = z.tuple([table, z.array(id), record]).parse(args);
-      return ctx.query.updateMany(...a);
-    }
-    case "query.delete": {
-      const a = z.tuple([table, id]).parse(args);
-      return ctx.query.delete(...a);
-    }
     case "api.list":
       return ctx.api.list(z.tuple([record]).parse(args)[0]);
     case "api.get":
@@ -483,6 +504,80 @@ async function broker(ctx: PluginContext, method: string, args: unknown[]): Prom
       return ctx.captcha.requireProof(z.tuple([z.string().nullable()]).parse(args)[0]);
     default:
       throw new Error("SandboxMethodDenied");
+  }
+}
+
+const NOT_BULK: unique symbol = Symbol("not a bulk call");
+const scalar = z.union([z.string().max(2000), z.number(), z.boolean()]);
+/** What one bulk-read page may take: its answer crosses the child's line with its envelope. */
+const BULK_PAGE_BYTES = SANDBOX_MESSAGE_BYTES - 64 * 1024;
+
+/** #1843 — the bulk storage calls (bulk-storage.ts); the host handle checks tables and columns. */
+async function brokerBulkStorage(
+  adminQuery: HostAdminQuery,
+  method: string,
+  args: unknown[],
+): Promise<unknown> {
+  switch (method) {
+    case "adminQuery.readAllPage": {
+      const [t, filter, after] = z
+        .tuple([table, record, z.string().uuid().nullable()])
+        .parse([args[0], args[1] ?? {}, args[2] ?? null]);
+      if (args.length > 3) throw new Error("InvalidArguments");
+      return adminQuery.readAllPage(t, filter, after, BULK_PAGE_BYTES);
+    }
+    case "adminQuery.readByKeysPage": {
+      const [t, column, values, cursor] = z
+        .tuple([
+          table,
+          table,
+          z.array(scalar).max(10_000),
+          z
+            .object({ chunk: z.number().int().min(0), afterId: z.string().uuid().nullable() })
+            .strict()
+            .nullable(),
+        ])
+        .parse([args[0], args[1], args[2], args[3] ?? null]);
+      if (args.length > 4) throw new Error("InvalidArguments");
+      return adminQuery.readByKeysPage(t, column, values, cursor, BULK_PAGE_BYTES);
+    }
+    case "adminQuery.distinct": {
+      const [t, column, filter] = z
+        .tuple([table, table, record])
+        .parse([args[0], args[1], args[2] ?? {}]);
+      if (args.length > 3) throw new Error("InvalidArguments");
+      return adminQuery.distinct(t, column, filter);
+    }
+    case "adminQuery.insertMany": {
+      const [t, rows] = z.tuple([table, z.array(record).max(1000)]).parse(args);
+      return adminQuery.insertMany(t, rows);
+    }
+    case "adminQuery.upsertMany": {
+      const [t, rows, options] = z
+        .tuple([
+          table,
+          z
+            .array(z.object({ key: z.record(z.string(), scalar), values: record }).strict())
+            .max(1000),
+          z
+            .object({ ifExists: z.enum(["update", "keep"]).optional() })
+            .strict()
+            .optional(),
+        ])
+        .parse([args[0], args[1], args[2]]);
+      if (args.length > 3) throw new Error("InvalidArguments");
+      return adminQuery.upsertMany(t, rows, options);
+    }
+    case "adminQuery.deleteMany": {
+      const [t, ids] = z.tuple([table, z.array(id).max(1000)]).parse(args);
+      return adminQuery.deleteMany(t, ids);
+    }
+    case "adminQuery.collectNow": {
+      const [t] = z.tuple([table]).parse(args);
+      return adminQuery.collectNow(t);
+    }
+    default:
+      return NOT_BULK;
   }
 }
 
@@ -771,7 +866,17 @@ export async function runSandboxWithBundler(
       hasConfig: Boolean(context.config),
       collections: Object.keys(context.collections ?? {}),
       hasChatTools: Boolean(context.chatTools),
-      hasChanges: Boolean(context.changes),
+      hasFeed: Boolean(context.feed),
+      // #1990 — the document's facts; its text comes in parts (`source.readChunk`).
+      ...(context.source
+        ? {
+            source: {
+              name: context.source.name,
+              bytes: context.source.bytes,
+              contentType: context.source.contentType,
+            },
+          }
+        : {}),
       hasCms: Boolean((context as PluginContextTier1).cms),
       hasAi: Boolean((context as PluginContextTier1).ai),
       hasEmail: Boolean((context as PluginContextTier1).email),

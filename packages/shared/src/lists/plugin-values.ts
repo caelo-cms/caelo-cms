@@ -45,6 +45,10 @@ import type { ListTypeDef, NodeDef } from "./list-type.js";
 //   reference image); {@link checkPluginMedia} takes what the media table
 //   says of the ids (the plugin host reads it, `describePluginMedia`).
 //
+// - every kind: no U+0000 anywhere in the value (`nul-character`, review
+//   of #1952). No stored text holds one, and a Stage cuts its pages at
+//   marks that start with it (`page-parts.ts`).
+//
 // A refusal names the rule (`element-script`, `attribute-onerror`,
 // `url-scheme`, …), which becomes the `plugin-value-refused` render
 // failure with the field it was in.
@@ -95,9 +99,15 @@ export function isLinkScheme(scheme: string): boolean {
   return s === "caelo" || ALLOWED_SCHEMES.has(`${s}:`);
 }
 
-/** Escape text for HTML content and quoted attribute values alike. */
+/**
+ * Escape text for HTML content and quoted attribute values alike. A
+ * U+0000 becomes U+FFFD, as a browser reads it (review of #1952): a page
+ * never carries one, so plugin text can never forge the marks a Stage cuts
+ * its pages at (shared `page-parts.ts`).
+ */
 export function escapePluginText(text: string): string {
   return text
+    .replaceAll("\u0000", "\ufffd")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
@@ -243,10 +253,22 @@ export function richtextProblem(html: string): string | null {
  */
 export function checkPluginValue(field: FieldDef, value: unknown): PluginValueCheck {
   try {
+    // Review of #1952 — no page text holds U+0000 (stored content cannot):
+    // a plugin's value that does is its fault, refused and named as such,
+    // never a mark the Stage would take for its own.
+    if (holdsNul(value)) return { ok: false, rule: "nul-character" };
     return checkValue(field, value);
   } catch {
     return { ok: false, rule: "value-unreadable" };
   }
+}
+
+/** Whether any string in `value` (a link's object, a list's items) holds U+0000. */
+export function holdsNul(value: unknown, depth = 0): boolean {
+  if (typeof value === "string") return value.includes("\u0000");
+  if (depth > 8 || value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some((v) => holdsNul(v, depth + 1));
+  return Object.entries(value).some(([k, v]) => k.includes("\u0000") || holdsNul(v, depth + 1));
 }
 
 function checkValue(field: FieldDef, value: unknown): PluginValueCheck {
@@ -311,6 +333,33 @@ export function checkPluginMedia(
 /** Marker kind of a plugin value the host refused. */
 export const PLUGIN_VALUE_REFUSED = "plugin-value-refused";
 
+/** The rules {@link checkPluginMedia} refuses a media value by. */
+export const PLUGIN_MEDIA_RULES: ReadonlySet<string> = new Set([
+  "media-missing",
+  "media-reference",
+  "media-not-image",
+]);
+
+/**
+ * Review of #1972 — the image a render failure names when the host refused
+ * a plugin's value because it is a reference image: making that image a
+ * library image lifts the failure, so the page reads it (`media:<id>`).
+ * Null for any other failure. A missing image or one that is no image is
+ * not counted: no operation brings a deleted image back or changes its
+ * type, so nothing but the plugin's answer can lift those.
+ */
+export function refusedReferenceImage(reason: string): string | null {
+  if (!reason.startsWith(`${PLUGIN_VALUE_REFUSED}:`)) return null;
+  const { rule, mediaId } = parsePluginValueRefused(reason.slice(PLUGIN_VALUE_REFUSED.length + 1));
+  if (rule !== "media-reference") return null;
+  if (mediaId === null) {
+    throw new Error(
+      `plugin-values: the refusal "${reason}" names no image; every refusal of a media value carries its id (pluginValueRefusedMarker)`,
+    );
+  }
+  return mediaId;
+}
+
 /**
  * #1729 — the `<source>` of a refusal from the head-contribution point
  * (head entries, sitemap adjustments, the document language): not a list
@@ -324,13 +373,29 @@ export const PLUGIN_SHARE_IMAGES_POINT = "share-images";
 /** The key of a refused value's stand-in; a plugin entry value can never be an object with it. */
 const REFUSED_KEY = "$caeloRefused";
 
-/** The marker of a refused value: which plugin, source and field, and the rule it broke. */
+/**
+ * The marker of a refused value: which plugin, source and field, and the
+ * rule it broke. A media rule ({@link PLUGIN_MEDIA_RULES}) also names the
+ * image (`<rule>@<media id>`, review of #1972), so a Stage knows which
+ * image a page waits for ({@link refusedReferenceImage}).
+ *
+ * @param mediaId the refused image's id; required with a media rule.
+ */
 export function pluginValueRefusedMarker(
   plugin: string,
   source: string,
   field: string,
   rule: string,
+  mediaId: string | null = null,
 ): string {
+  if (PLUGIN_MEDIA_RULES.has(rule)) {
+    if (mediaId === null) {
+      throw new Error(
+        `plugin-values: a ${rule} refusal of ${plugin}.${source}.${field} must name its image`,
+      );
+    }
+    return `${PLUGIN_VALUE_REFUSED}:${plugin}.${source}.${field}:${rule}@${mediaId}`;
+  }
   return `${PLUGIN_VALUE_REFUSED}:${plugin}.${source}.${field}:${rule}`;
 }
 
@@ -352,11 +417,21 @@ export function parsePluginValueRefused(body: string): {
   readonly source: string;
   readonly field: string;
   readonly rule: string;
+  /** The refused image of a media rule; null for any other rule. */
+  readonly mediaId: string | null;
 } {
   const at = body.lastIndexOf(":");
   const where = at < 0 ? body : body.slice(0, at);
   const [plugin = "", source = "", field = ""] = where.split(".");
-  return { plugin, source, field, rule: at < 0 ? "" : body.slice(at + 1) };
+  const ruled = at < 0 ? "" : body.slice(at + 1);
+  const image = ruled.indexOf("@");
+  return {
+    plugin,
+    source,
+    field,
+    rule: image < 0 ? ruled : ruled.slice(0, image),
+    mediaId: image < 0 ? null : ruled.slice(image + 1),
+  };
 }
 
 /** The key of a plugin-owned local list (see {@link pluginLocalList}). */
@@ -415,6 +490,7 @@ export function checkPluginListEntries(
             "content-variants",
             `${owner.address}/item/${item.id}/${name}`,
             rule,
+            pluginMediaId(value),
           ),
         );
       if (field === undefined) {

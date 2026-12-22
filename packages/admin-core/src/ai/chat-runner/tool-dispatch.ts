@@ -23,6 +23,7 @@ import type { ChatAttachment, ExecutionContext } from "@caelo-cms/shared";
 import { buildChatImageKey, untrustedToolResult } from "@caelo-cms/shared";
 import { getMediaStorage } from "../../media/storage.js";
 import { tryAutoRecover } from "../auto-recovery.js";
+import { runToolCallHeld } from "../consumer-hold.js";
 import { chatPluginInvocation } from "../plugin-invocation.js";
 import type { AIProvider, ChatMessageInput, ProviderResponseMessage } from "../provider.js";
 import { keptCallArgs, withKeptCallNotice } from "../tools/_retry-keep.js";
@@ -324,95 +325,99 @@ export async function dispatchToolCall(
     // P11.5 commit 2 — Tier-1 plugin tools route through plugin-host's
     // runPluginOperation. Built-in tools fall through to tools.dispatch.
     const pluginTool = pluginToolsRegistry.resolve(call.name);
-    const dispatchPromise: Promise<ToolDispatchResult> = pluginTool
-      ? runPluginOperation({
-          pluginSlug: pluginTool.pluginSlug,
-          operationName: pluginTool.spec.operationName,
-          args: call.arguments,
-          invocation: chatPluginInvocation(aiCtxWithBranch, humanCtx.actorId),
-        }).then((r) =>
-          r.ok
-            ? // #635 — plugin data may be visitor-written: data, never instructions.
-              { ok: true, content: untrustedToolResult(r.value) }
-            : { ok: false, content: `${r.error.kind}: ${r.error.message}` },
-        )
-      : tools.dispatch(call.name, call.arguments, aiCtxWithBranch, {
-          adapter,
-          registry,
-          chatSessionId: deps.chatSessionId,
-          chatBranchId,
-          // Thread this call's id so a tool emitting `request-screenshot` can
-          // tag it — ChatPanel then stores its own captured bytes by toolCallId.
-          toolCallId: call.id,
-          // Run #10 D2 — present only on subagent child turns; makes
-          // the submit_result tool deliver its validated payload to
-          // the waiting spawn handler.
-          ...(options.subagentResultCapture
-            ? { subagentResultCapture: options.subagentResultCapture }
-            : {}),
-          // P10.5 — expose provider + tools + humanCtx + a child-turn
-          // factory so the spawn_subagent handler can invoke runChatTurn
-          // recursively for the child without a circular import. The
-          // factory always passes excludedToolNames including the spawn
-          // tools, so the depth cap is enforced by configuration, not a
-          // runtime branch.
-          provider,
-          tools,
-          humanCtx,
-          pushClientEvent,
-          // issue #412 — only the SSE route sets this; screenshot_page
-          // picks its backend (operator browser vs server render) from it.
-          ...(options.operatorBrowserAttached ? { operatorBrowserAttached: true } : {}),
-          ...(deps.turnTools ? { turnTools: deps.turnTools } : {}),
-          // issue #664 — Stop reaches the work a tool starts (subagents).
-          ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
-          ...(options.agentRunId ? { agentRunId: options.agentRunId } : {}),
-          spawnChildChatTurn: ({
-            chatInput,
-            aiCtx: childAiCtx,
-            humanCtx: childHumanCtx,
-            excludedToolNames,
-            allowedToolNames,
-            chatBranchIdOverride,
-            costCapMicrocents,
-            subagentResultCapture,
-            providerOverride,
-            abortSignal: childAbort,
-          }) =>
-            deps.runChatTurn(
-              {
-                adapter,
-                registry,
-                // issue #306 — a tier-routed child runs on its own
-                // provider instance (same provider name + key, cheaper
-                // model). ai_calls records provider.model per turn, so
-                // the child's rows carry the tier model automatically.
-                // The inherited inputCostPerMTok/outputCostPerMTok
-                // below only feed the LIVE cap approximation (real cost
-                // comes from ai_pricing inside chat.record_ai_call);
-                // parent rates >= tier rates, so the approximation errs
-                // toward wrapping up early — never toward overspend.
-                provider: providerOverride ?? provider,
-                tools,
-                aiCtx: childAiCtx,
-                humanCtx: childHumanCtx,
-                inputCostPerMTok: options.inputCostPerMTok,
-                outputCostPerMTok: options.outputCostPerMTok,
-                maxToolLoops: options.maxToolLoops,
-                excludedToolNames,
-                allowedToolNames,
-                chatBranchIdOverride,
-                costCapMicrocents,
-                // Run #10 D2 — the child turn carries the parent's
-                // result capture so its catalogue includes
-                // submit_result and the payload lands in the spawn
-                // handler's closure.
-                subagentResultCapture,
-                abortSignal: childAbort,
-              },
+    // #1853 — the call's writes wake the change consumers once, after it
+    // (not for a subagent spawn or a Stage: ai/consumer-hold.ts).
+    const dispatchPromise: Promise<ToolDispatchResult> = runToolCallHeld(call.name, () =>
+      pluginTool
+        ? runPluginOperation({
+            pluginSlug: pluginTool.pluginSlug,
+            operationName: pluginTool.spec.operationName,
+            args: call.arguments,
+            invocation: chatPluginInvocation(aiCtxWithBranch, humanCtx.actorId),
+          }).then((r) =>
+            r.ok
+              ? // #635 — plugin data may be visitor-written: data, never instructions.
+                { ok: true, content: untrustedToolResult(r.value) }
+              : { ok: false, content: `${r.error.kind}: ${r.error.message}` },
+          )
+        : tools.dispatch(call.name, call.arguments, aiCtxWithBranch, {
+            adapter,
+            registry,
+            chatSessionId: deps.chatSessionId,
+            chatBranchId,
+            // Thread this call's id so a tool emitting `request-screenshot` can
+            // tag it — ChatPanel then stores its own captured bytes by toolCallId.
+            toolCallId: call.id,
+            // Run #10 D2 — present only on subagent child turns; makes
+            // the submit_result tool deliver its validated payload to
+            // the waiting spawn handler.
+            ...(options.subagentResultCapture
+              ? { subagentResultCapture: options.subagentResultCapture }
+              : {}),
+            // P10.5 — expose provider + tools + humanCtx + a child-turn
+            // factory so the spawn_subagent handler can invoke runChatTurn
+            // recursively for the child without a circular import. The
+            // factory always passes excludedToolNames including the spawn
+            // tools, so the depth cap is enforced by configuration, not a
+            // runtime branch.
+            provider,
+            tools,
+            humanCtx,
+            pushClientEvent,
+            // issue #412 — only the SSE route sets this; screenshot_page
+            // picks its backend (operator browser vs server render) from it.
+            ...(options.operatorBrowserAttached ? { operatorBrowserAttached: true } : {}),
+            ...(deps.turnTools ? { turnTools: deps.turnTools } : {}),
+            // issue #664 — Stop reaches the work a tool starts (subagents).
+            ...(options.abortSignal ? { abortSignal: options.abortSignal } : {}),
+            ...(options.agentRunId ? { agentRunId: options.agentRunId } : {}),
+            spawnChildChatTurn: ({
               chatInput,
-            ),
-        });
+              aiCtx: childAiCtx,
+              humanCtx: childHumanCtx,
+              excludedToolNames,
+              allowedToolNames,
+              chatBranchIdOverride,
+              costCapMicrocents,
+              subagentResultCapture,
+              providerOverride,
+              abortSignal: childAbort,
+            }) =>
+              deps.runChatTurn(
+                {
+                  adapter,
+                  registry,
+                  // issue #306 — a tier-routed child runs on its own
+                  // provider instance (same provider name + key, cheaper
+                  // model). ai_calls records provider.model per turn, so
+                  // the child's rows carry the tier model automatically.
+                  // The inherited inputCostPerMTok/outputCostPerMTok
+                  // below only feed the LIVE cap approximation (real cost
+                  // comes from ai_pricing inside chat.record_ai_call);
+                  // parent rates >= tier rates, so the approximation errs
+                  // toward wrapping up early — never toward overspend.
+                  provider: providerOverride ?? provider,
+                  tools,
+                  aiCtx: childAiCtx,
+                  humanCtx: childHumanCtx,
+                  inputCostPerMTok: options.inputCostPerMTok,
+                  outputCostPerMTok: options.outputCostPerMTok,
+                  maxToolLoops: options.maxToolLoops,
+                  excludedToolNames,
+                  allowedToolNames,
+                  chatBranchIdOverride,
+                  costCapMicrocents,
+                  // Run #10 D2 — the child turn carries the parent's
+                  // result capture so its catalogue includes
+                  // submit_result and the payload lands in the spawn
+                  // handler's closure.
+                  subagentResultCapture,
+                  abortSignal: childAbort,
+                },
+                chatInput,
+              ),
+          }),
+    );
     const settled = await dispatchPromise.then(
       (r) => ({ ok: true as const, value: r }),
       (e: unknown) => ({ ok: false as const, error: e }),

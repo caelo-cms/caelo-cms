@@ -52,6 +52,7 @@
     CardHeader,
   } from "#lib/components/ui/card/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import {
     AUDIT_LOOKUP_PERMISSION,
     filterSettingsGroups,
@@ -242,7 +243,7 @@
                     type="submit"
                     variant="outline"
                     size="sm"
-                    disabled={requestId.trim() === ""}
+                    disabled={untilHydrated(requestId.trim() === "")}
                   >
                     Open
                   </Button>

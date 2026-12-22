@@ -16,7 +16,7 @@
  * identity-gate check on user creation (security/identity-gate.ts).
  *
  * Removing the client leaves its ID in `operator_oauth_removed_client`,
- * written by a trigger on this table (migration 0960), so the sync job takes
+ * written by a trigger on this table (migration 1235), so the sync job takes
  * exactly that client out of IAP and then drops the record
  * ({@link operatorOAuthRemovalAppliedOp}). Without a configured client the
  * job touches no other: one set in Google directly is not Caelo's to clear
@@ -101,7 +101,7 @@ export const setOperatorOAuthClientOp = defineOperation({
             configured_by = EXCLUDED.configured_by,
             configured_at = EXCLUDED.configured_at
     `);
-    // The table's trigger (0960) drops an earlier removal with this write:
+    // The table's trigger (1235) drops an earlier removal with this write:
     // the sync job replaces whatever IAP holds with this client.
     await recordAudit(tx, {
       actorId,
@@ -130,7 +130,7 @@ export const clearOperatorOAuthClientOp = defineOperation({
   input: z.object({}).strict(),
   output: z.object({ cleared: z.boolean() }),
   handler: async (ctx, _input, tx) => {
-    // The table's trigger (0960) records the deleted client as removed: what
+    // The table's trigger (1235) records the deleted client as removed: what
     // the sync job takes out of IAP. Without a row there was no client of
     // Caelo's, and an earlier removal stays as it is.
     const rows = (await tx.execute(sql`
@@ -161,7 +161,7 @@ const removedClient = z.object({
  * or, with none configured, the client the Owner removed and the job takes
  * out of IAP. Selects only the columns named here: the job's
  * `operator_access_reader` role may read nothing else of the two tables
- * (migrations 0324, 0960).
+ * (migrations 0324, 1235).
  */
 export const operatorOAuthClientForSyncOp = defineOperation({
   name: "operator_oauth.client_for_sync",

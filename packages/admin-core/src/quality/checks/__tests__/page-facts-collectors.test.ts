@@ -9,11 +9,11 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { mediaOfPath, pixelDimension } from "@caelo-cms/plugin-host";
 import { AUDIT_FACT_LIMITS } from "@caelo-cms/plugin-sdk";
 import type { StagedPage } from "../check.js";
 import { siteHostsOf } from "../links-analysis.js";
 import { extractPageFacts } from "../page-facts.js";
-import { mediaOfPath, pixelDimension } from "../page-facts-collectors.js";
 
 const HOSTS = siteHostsOf(["http://s.test", "https://example.com"]);
 const HERO = "11111111-1111-4111-8111-111111111111";
@@ -30,7 +30,7 @@ function facts(html: string) {
   return extractPageFacts(page, HOSTS, "no-sitemap");
 }
 
-const NO_PLACE = { moduleId: null, listItem: null, pluginSlug: null };
+const NO_PLACE = { moduleId: null, listItem: null, pluginSlug: null, pluginSource: null };
 
 describe("#1755 headings", () => {
   it("lists every heading in document order with its level, text and module", () => {
@@ -45,9 +45,30 @@ describe("#1755 headings", () => {
       <noscript><h2>Ohne JS</h2></noscript>
     </body></html>`);
     expect(f.headings).toEqual([
-      { level: 1, text: "Unser Team", moduleId: HERO, listItem: null, pluginSlug: null },
-      { level: 2, text: "Logo Werte", moduleId: HERO, listItem: null, pluginSlug: null },
-      { level: 4, text: "Anna", moduleId: CARD, listItem: "local/cards/a", pluginSlug: null },
+      {
+        level: 1,
+        text: "Unser Team",
+        moduleId: HERO,
+        listItem: null,
+        pluginSlug: null,
+        pluginSource: null,
+      },
+      {
+        level: 2,
+        text: "Logo Werte",
+        moduleId: HERO,
+        listItem: null,
+        pluginSlug: null,
+        pluginSource: null,
+      },
+      {
+        level: 4,
+        text: "Anna",
+        moduleId: CARD,
+        listItem: "local/cards/a",
+        pluginSlug: null,
+        pluginSource: null,
+      },
       { level: 3, text: "", ...NO_PLACE },
     ]);
     expect(f.truncatedFacts).toEqual([]);
@@ -105,6 +126,7 @@ describe("#1755 images", () => {
         moduleId: HERO,
         listItem: null,
         pluginSlug: null,
+        pluginSource: null,
       },
       {
         src: {

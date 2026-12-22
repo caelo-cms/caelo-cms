@@ -79,7 +79,7 @@ export async function publishTestIndex(
   });
   await drainProjectionOnce(admin, staging);
   // What the admin's tick does next: publish every section from its state.
-  await publishProjectionOnce(admin, staging, { comments: false });
+  await publishProjectionOnce(admin, staging);
   const published = await asSystem(
     urls.publicAdmin,
     async (tx) =>

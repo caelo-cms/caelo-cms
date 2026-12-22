@@ -43,6 +43,16 @@ export function linkEnvOfTarget(env: "dev" | "staging" | "production"): LinkRend
 export interface BuildLinkIndex extends SiteLinkIndex {
   /** The page's title, or null when unknown. */
   titleOf(pageId: string): string | null;
+  /**
+   * #1875 — the variant the page's references resolve in (its language), or
+   * null: two pages of one variant get the same resolution of every
+   * reference (`forPage`).
+   */
+  variantOf(pageId: string): string | null;
+  /** #1878 — every live page the index knows: its path and status (part of its face). */
+  readonly pageFacts: ReadonlyMap<string, { readonly path: string; readonly status: string }>;
+  /** #1878 — every live media asset's slug, by id (a media change names its slug). */
+  readonly mediaSlugs: ReadonlyMap<string, string>;
 }
 
 /**
@@ -80,5 +90,8 @@ export async function loadBuildLinkIndex(
       ...(pageVariants ? { pageVariants } : {}),
     }),
     titleOf: (pageId) => titles.get(pageId) ?? null,
+    variantOf: (pageId) => pageVariants?.get(pageId)?.variant ?? null,
+    pageFacts: new Map(pages.map((p) => [p.id, { path: p.path, status: p.status }])),
+    mediaSlugs: new Map(media.map((m) => [m.id, m.slug])),
   };
 }

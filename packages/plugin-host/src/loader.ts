@@ -34,8 +34,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import {
-  adminGrantTarget,
-  adminSchemaFromSpec,
   generateManifestKeyPair,
   releaseManifestDigest,
   signManifest,
@@ -44,6 +42,7 @@ import {
   verifyManifestSignature,
 } from "@caelo-cms/plugin-sandbox";
 import {
+  codeListSources,
   externalCapabilityRefusal,
   manifestFromDefinition,
   type PluginContext,
@@ -61,6 +60,8 @@ import { runActivationSerialized } from "./activation-lock.js";
 import { makePluginContext } from "./capabilities.js";
 import { registerPluginChangeOps } from "./change-consumers.js";
 import { ensureConfigOps } from "./config-handle.js";
+import { rememberWaitingRelease } from "./cost-measure/waiting-release.js";
+import { inspectPluginDefinition } from "./definition-inspect.js";
 import {
   hostSystemActorId,
   type LoadedPlugin,
@@ -82,12 +83,13 @@ import { loadReported, reportLoadFailure } from "./load-outcome.js";
 import { timedStep } from "./load-timing.js";
 import { resetLocalLoadOutcomes } from "./local-availability.js";
 import { resolveTrustRoot, unapprovedCapabilities } from "./manifest-definition.js";
-import { CONFIG_OPS, withHostConfigTables } from "./plugin-config.js";
+import { assertModuleTemplates } from "./page-data/module-templates.js";
+import { declarePageDataSources, registerPageDataSources } from "./page-data/registry.js";
+import { CONFIG_OPS } from "./plugin-config.js";
 import { inactiveRequiredPlugins, requirementsMessage } from "./plugin-dependencies.js";
 import { notifyPluginRegistered } from "./plugin-registered.js";
 import { resetPluginRuntimeStats } from "./plugin-runtime-stats.js";
-import { pluginPromptContextRegistry } from "./prompt-context-registry.js";
-import { provisionPluginPublicSchemas } from "./public-schemas.js";
+import { applyReleasePreapproval } from "./release-preapproval.js";
 import {
   configureRuntimeHeartbeat,
   inPhase,
@@ -96,11 +98,25 @@ import {
   recordPluginError,
   stopRuntimeHeartbeat,
 } from "./runtime-health.js";
-import { runSandbox } from "./sandbox-runtime.js";
 import { pluginWorkerScheduler } from "./scheduler.js";
+import { provisionPluginStorage } from "./tables/provision.js";
 import { pluginToolsRegistry } from "./tools-registry.js";
 import { urlContributionsRegistry } from "./url-composition.js";
 import { declaredUrlContributions } from "./url-tables.js";
+
+/**
+ * The tables of an approved release's manifest (see the update check in
+ * activation): each table's columns, read loosely, because an older
+ * manifest may carry fields this release refuses. A manifest of format 1
+ * has none; the legacy step moves its data (tables/legacy.ts).
+ */
+const previousTables = z
+  .object({
+    tables: z
+      .record(z.string(), z.object({ columns: z.record(z.string(), z.unknown()) }).loose())
+      .optional(),
+  })
+  .loose();
 
 export interface BootstrapOpts {
   readonly infra: PluginHostInfra;
@@ -599,36 +615,15 @@ async function loadTier2Row(
   assertUrlSlotsClaimable(definition);
   // Both the registry and in-chat activation paths use this idempotent
   // provisioning, in both public databases (#1329).
+  // #1645 — a declared configuration adds the host's config tables; epic
+  // #1893 — the plugin's `tables` (tables/provision.ts).
   const emitted = await inPhase("provision", async () => {
-    const live = await provisionPluginPublicSchemas(opts.infra, {
+    const provisioned = await provisionPluginStorage(opts.infra, {
       pluginId: row.id,
       slug: row.slug,
-      schema: definition.schema,
-      indexes: definition.indexes?.schema,
-      tableKinds: definition.tableKinds,
+      declaration: definition,
     });
-    // #1645 — a declared configuration adds the host's config tables.
-    const admin1 = withHostConfigTables(
-      definition,
-      definition.adminSchema,
-      definition.indexes?.adminSchema,
-    );
-    if (Object.keys(admin1.adminSchema).length) {
-      const privateSchema = adminSchemaFromSpec({
-        pluginId: row.id,
-        slug: row.slug,
-        adminSchema: admin1.adminSchema,
-        indexes: admin1.indexes,
-        // #635 — the declared projection's tables republish on every write.
-        projectedTables: Object.keys(definition.visitorProjection ?? {}),
-        target: adminGrantTarget(opts.infra.adapter.installNames.roles),
-      });
-      await opts.infra.adapter.provisionPluginAdminSchema({
-        pluginId: row.id,
-        sql: privateSchema.sql,
-      });
-    }
-    return live;
+    return provisioned.live;
   });
   const actorId = await opts.infra.adapter.withAdminTransaction(
     {
@@ -907,14 +902,19 @@ export async function activateApprovedExternalPlugin(
       if (live.loaded) setPluginDisabled(manifest.slug, false);
       return live;
     }
-    const previous = pluginManifest.parse(artifact.previousManifest);
+    // Only the approved release's tables: what the update must keep
+    // compatible. An older manifest may name a field a newer SDK refuses
+    // (#1843 removed `changeConsumer` and `auditFindingsOperation`), and
+    // refusing it here would make the plugin impossible to update.
+    const previous = previousTables.parse(artifact.previousManifest);
     // Do not silently change existing column types or remove author data on an update.
-    for (const key of ["schema", "adminSchema"] as const) {
-      for (const [table, columns] of Object.entries(previous[key] ?? {})) {
-        for (const [column, type] of Object.entries(columns)) {
-          if (manifest[key]?.[table]?.[column] !== type)
-            throw new Error(`Incompatible schema update: ${key}.${table}.${column}`);
-        }
+    for (const [table, decl] of Object.entries(previous.tables ?? {})) {
+      for (const [column, spec] of Object.entries(decl.columns)) {
+        const next = manifest.tables[table]?.columns[column];
+        if (JSON.stringify(next) !== JSON.stringify(spec))
+          throw new Error(
+            `Incompatible tables update: tables.${table}.columns.${column} changed or was removed — keep it as declared, or add a new column beside it`,
+          );
       }
     }
     for (const tool of manifest.tools ?? []) {
@@ -945,7 +945,8 @@ export async function activateApprovedExternalPlugin(
           slug: manifest.slug,
           version: manifest.version,
           tier: 2,
-          schema: {},
+          manifestFormat: 2,
+          tables: {},
           operations: {},
         },
       },
@@ -953,45 +954,18 @@ export async function activateApprovedExternalPlugin(
       // Inspection runs no SDK call (denySdkCalls); it acts for nobody.
       invocation: { origin: "system", actorId: system.actorId },
     });
-    await runSandbox({
-      source: artifact.source,
-      manifest,
-      operation: "$inspect",
-      // The child compares declarations with the definition; reviewed
-      // markup and files are host data it never needs (and they would
-      // crowd the 1 MB message line).
-      args: { ...manifest, deferralPlaceholders: undefined, clientFiles: undefined },
-      context,
-      authorize: async () => {},
-      denySdkCalls: true,
-    });
-    await provisionPluginPublicSchemas(opts.infra, {
+    // The same check ran when the package was submitted
+    // (plugins.stage_installation); the approved artifact is checked again.
+    await inspectPluginDefinition(manifest, artifact.source, context);
+    // #1843 (decision 5) — the measurement before activation ran when the
+    // package was submitted (cost-measure/sandboxed.ts), and approval
+    // refuses a package whose cost per page grows or that was not measured
+    // (plugins.approve_installation): activation runs none of it again.
+    await provisionPluginStorage(opts.infra, {
       pluginId: artifact.pluginId,
       slug: manifest.slug,
-      schema: manifest.schema,
-      indexes: manifest.indexes?.schema,
-      tableKinds: manifest.tableKinds,
+      declaration: manifest,
     });
-    const admin2 = withHostConfigTables(
-      manifest,
-      manifest.adminSchema,
-      manifest.indexes?.adminSchema,
-    );
-    if (Object.keys(admin2.adminSchema).length) {
-      const privateSchema = adminSchemaFromSpec({
-        pluginId: artifact.pluginId,
-        slug: manifest.slug,
-        adminSchema: admin2.adminSchema,
-        indexes: admin2.indexes,
-        // #635 — the declared projection's tables republish on every write.
-        projectedTables: Object.keys(manifest.visitorProjection ?? {}),
-        target: adminGrantTarget(opts.infra.adapter.installNames.roles),
-      });
-      await opts.infra.adapter.provisionPluginAdminSchema({
-        pluginId: artifact.pluginId,
-        sql: privateSchema.sql,
-      });
-    }
     const finalized = await execute(
       opts.infra.registry,
       opts.infra.adapter,
@@ -1211,12 +1185,25 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
           )[0];
           const row = current?.unchanged === true ? current : await upsertPluginRow();
           if (!row) throw new Error("plugins upsert returned no id");
-          const {
-            id,
-            status: persistedStatus,
-            approved_capabilities: approvedCapabilities,
-            approved_manifest_digest: approvedDigest,
-          } = row;
+          const { id, status: persistedStatus } = row;
+          let approvedCapabilities = row.approved_capabilities;
+          let approvedDigest = row.approved_manifest_digest;
+          // #1894 — the Owner may have approved this exact manifest on
+          // Settings → Updates before the update installed it: it becomes
+          // the plugin's approval now.
+          if (def.tier === 1 && approvedDigest !== manifestDigest) {
+            const applied = await applyReleasePreapproval(tx, {
+              slug: def.slug,
+              manifestDigest,
+              manifestJson,
+              requestedCapabilities: requestedCaps,
+              systemActorId: opts.systemActorId,
+            });
+            if (applied) {
+              approvedCapabilities = applied.approvedCapabilities;
+              approvedDigest = applied.approvedDigest;
+            }
+          }
 
           const actorId = await ensurePluginActor(tx, id, def.slug);
           return {
@@ -1255,15 +1242,19 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
       console.warn(
         `[plugin-host] ${def.slug} waits for the Owner to approve new capabilities (${unapproved.join(", ")}) at /settings/plugins`,
       );
+      rememberWaitingRelease(def, opts.manifest, manifestDigest, opts.sourcePath);
       return { plugin: null, status: AWAITING_CAPABILITY_APPROVAL };
     }
     // #1332 — the same gate for the whole manifest: a release that changes
-    // what the plugin declares (its visitor operations, table kinds, tools)
+    // what the plugin declares (its visitor operations, tables, tools)
     // is a new artifact and waits for the Owner (CLAUDE.md §2).
     if (approvedDigest !== manifestDigest) {
       console.warn(
         `[plugin-host] ${def.slug} ${def.version} changes what it declares; it waits for the Owner to approve this release at /settings/plugins`,
       );
+      // #1843 — its approval card shows what the release costs per page,
+      // as CI measured it (the package's feed-cost.json): nothing of it runs.
+      rememberWaitingRelease(def, opts.manifest, manifestDigest, opts.sourcePath);
       return { plugin: null, status: AWAITING_CAPABILITY_APPROVAL };
     }
   }
@@ -1279,51 +1270,24 @@ async function registerLoadedPlugin(opts: RegisterOpts): Promise<RegisterOutcome
   // plugin is loaded (registerPluginSurfaces).
   assertUrlSlotsClaimable(def);
 
-  // #387 — provision the plugin's declared cms_public schema at load.
-  // Before this, only the sandboxed activation path ran `schemaFromSpec`,
-  // so release-signed plugins booted `active` with `ctx.query` pointing
-  // at tables that did not exist ("relation does not exist" on first
-  // use, i.e. a fresh-install break). The emitted DDL is fully
-  // IF-NOT-EXISTS guarded, so re-provisioning on every boot is an
-  // idempotent no-op for an already-provisioned schema. #1329: in both
+  // #387 — provision the plugin's declared tables at load, for every
+  // plugin: provisioning only on the sandboxed activation path once let
+  // release-signed plugins boot `active` against tables that did not exist
+  // ("relation does not exist" on first use, i.e. a fresh-install break).
+  // The emitted DDL is fully IF-NOT-EXISTS guarded, so re-provisioning on
+  // every boot is an idempotent no-op for an already-provisioned schema.
+  // #1329: in both
   // public databases — the first boot after the upgrade that brings the
   // staging database backfills every active plugin's tables there.
-  if (Object.keys(def.schema).length > 0) {
-    await timedStep("provision", () =>
-      inPhase("provision", () =>
-        provisionPluginPublicSchemas(opts.infra, {
-          pluginId,
-          slug: def.slug,
-          schema: def.schema,
-          indexes: def.indexes?.schema,
-          tableKinds: def.tableKinds,
-        }),
-      ),
-    );
-  }
-
-  // #389 — provision the plugin's OWN cms_admin schema (release-signed
-  // only; the validator rejects runtime-authored adminSchema and
-  // requires the cms_admin_schema capability). The emitted DDL adds the
+  // #389 — and the plugin's OWN cms_admin schema. The emitted DDL adds the
   // columns a version bump declares and drops the ones it no longer
   // declares (#1146, pre-1.0; audited), host caelo_ columns untouched.
-  const admin3 = withHostConfigTables(def, def.adminSchema, def.indexes?.adminSchema);
-  if (Object.keys(admin3.adminSchema).length > 0) {
-    const emitted = adminSchemaFromSpec({
-      pluginId,
-      slug: def.slug,
-      adminSchema: admin3.adminSchema,
-      indexes: admin3.indexes,
-      // #635 — the declared projection's tables republish on every write.
-      projectedTables: Object.keys(def.visitorProjection ?? {}),
-      target: adminGrantTarget(opts.infra.adapter.installNames.roles),
-    });
-    await timedStep("provision", () =>
-      inPhase("provision", () =>
-        opts.infra.adapter.provisionPluginAdminSchema({ pluginId, sql: emitted.sql }),
-      ),
-    );
-  }
+  // Epic #1893 — the plugin's `tables` (tables/provision.ts).
+  await timedStep("provision", () =>
+    inPhase("provision", () =>
+      provisionPluginStorage(opts.infra, { pluginId, slug: def.slug, declaration: def }),
+    ),
+  );
 
   const lp: LoadedPlugin = {
     pluginId,
@@ -1462,35 +1426,6 @@ function preflightRegistration(
       `plugin "${def.slug}" declares workers without the background_workers capability — registration refused`,
     );
   }
-  // #1267 — the change journal is gated per kind: the consumer needs the
-  // journal capability, and every core kind the read grant of core data.
-  const consumer = def.changeConsumer;
-  if (consumer) {
-    if (!grantedCaps.has("change_journal")) {
-      throw new Error(
-        `plugin "${def.slug}" declares a changeConsumer without the change_journal capability — registration refused`,
-      );
-    }
-    if (consumer.kinds.length > 0 && !grantedCaps.has("cms_admin")) {
-      throw new Error(
-        `plugin "${def.slug}" consumes core changes (${consumer.kinds.join(", ")}) without the cms_admin read grant — registration refused`,
-      );
-    }
-    for (const name of [consumer.operationName, consumer.rebuildOperationName]) {
-      if (!def.operations[name]) {
-        throw new Error(
-          `plugin "${def.slug}" names "${name}" in changeConsumer, which is not one of its operations`,
-        );
-      }
-    }
-    for (const t of consumer.ownTables ?? []) {
-      if (!def.adminSchema || !(t in def.adminSchema)) {
-        throw new Error(
-          `plugin "${def.slug}" consumes changes of "${t}", which is not a table of its adminSchema`,
-        );
-      }
-    }
-  }
   // #1340 — a public operation runs its declaration, never plugin code: an
   // entry that is also a code operation would read as "this code answers
   // visitors" while the code never runs. The manifest lint refuses it; the
@@ -1538,16 +1473,28 @@ function preflightRegistration(
   // Epic #1107 — list sources, list types and list-resolve overlays each
   // change what pages render, so each needs its own grant; refused here,
   // before any side effect, like tools and workers above.
-  // Epic #1644 — collections, page output and batch jobs each need their grant.
+  // Epic #1644 — collections, the content feed and batch jobs each need their grant.
   if (Object.keys(def.collections ?? {}).length > 0 && !grantedCaps.has("collections")) {
     throw new Error(
       `plugin "${def.slug}" declares collections without the collections capability — registration refused`,
     );
   }
-  if (def.pageOutputObserver !== undefined && !grantedCaps.has("page_output")) {
+  if (def.contentFeed !== undefined && !grantedCaps.has("page_output")) {
     throw new Error(
-      `plugin "${def.slug}" declares a page-output observer without the page_output capability — registration refused`,
+      `plugin "${def.slug}" declares a content feed without the page_output capability — registration refused`,
     );
+  }
+  // #1843 — the draft feed hands core content from the change journal: the
+  // grants a change consumer of those kinds needs.
+  if ((def.contentFeed?.subscriptions ?? []).some((s) => s.feed === "draft")) {
+    if (!grantedCaps.has("change_journal"))
+      throw new Error(
+        `plugin "${def.slug}" subscribes to the draft feed without the change_journal capability — registration refused`,
+      );
+    if (!grantedCaps.has("cms_admin"))
+      throw new Error(
+        `plugin "${def.slug}" subscribes to the draft feed without the cms_admin read grant — registration refused`,
+      );
   }
   // #1654 — a visitor conversation spends the Owner's visitor-AI budget.
   if ((def.aiChatOperations?.length ?? 0) > 0 && !grantedCaps.has("visitor_ai")) {
@@ -1558,6 +1505,12 @@ function preflightRegistration(
   if ((def.batchOperations?.length ?? 0) > 0 && !grantedCaps.has("batch_jobs")) {
     throw new Error(
       `plugin "${def.slug}" declares batch operations without the batch_jobs capability — registration refused`,
+    );
+  }
+  // #1990 — a declared source makes the host request an address on a schedule.
+  if ((def.externalSources?.length ?? 0) > 0 && !grantedCaps.has("external_data")) {
+    throw new Error(
+      `plugin "${def.slug}" declares external sources without the external_data capability — registration refused`,
     );
   }
   // Data imports (docs/data-imports.md): every kind is an AI tool
@@ -1694,12 +1647,15 @@ function preflightRegistration(
   // contributes nothing, but a module written while it ran still says
   // `{{#its_source}}`; remembering the name lets the renderer report
   // "that plugin is switched off" instead of "unknown source".
-  if (def.listSources && def.listSources.length > 0) {
-    if (!grantedCaps.has("list_sources")) {
-      throw new Error(
-        `plugin "${def.slug}" declares listSources without the list_sources capability — registration refused`,
-      );
-    }
+  if (def.listSources && def.listSources.length > 0 && !grantedCaps.has("list_sources")) {
+    throw new Error(
+      `plugin "${def.slug}" declares listSources without the list_sources capability — registration refused`,
+    );
+  }
+  // Epic #1893 — only sources answered by code need the operation; a
+  // declared source (`from`) is read by the build from data.
+  const codeSources = codeListSources(def.listSources);
+  if (codeSources.length > 0) {
     if (!def.listSourcesOperation) {
       throw new Error(
         `plugin "${def.slug}" declares listSources without a listSourcesOperation to resolve them`,
@@ -1710,8 +1666,12 @@ function preflightRegistration(
         `plugin "${def.slug}" names listSourcesOperation "${def.listSourcesOperation}", which is not one of its operations`,
       );
     }
-    pluginListSourcesRegistry.declare(def.slug, def.listSources);
+    pluginListSourcesRegistry.declare(def.slug, codeSources);
   }
+  declarePageDataSources(def);
+  // Epic #1893 — a module template must pass as a module before the
+  // plugin runs (the checks modules.create runs, set by admin-core).
+  assertModuleTemplates(def);
 }
 
 /**
@@ -1858,24 +1818,11 @@ async function registerPluginSurfaces(
   // them, leaves none of the earlier version's answering through an entry
   // it no longer has. Their declared names stay, for diagnostics.
   pluginListSourcesRegistry.unregisterPlugin(def.slug);
-  if (def.listSources && def.listSources.length > 0 && def.listSourcesOperation) {
-    pluginListSourcesRegistry.register(def.slug, def.listSources, def.listSourcesOperation);
+  const codeSources = codeListSources(def.listSources);
+  if (codeSources.length > 0 && def.listSourcesOperation) {
+    pluginListSourcesRegistry.register(def.slug, codeSources, def.listSourcesOperation);
   }
-  for (const renderer of def.promptContext ?? []) {
-    pluginPromptContextRegistry.register({
-      pluginSlug: def.slug,
-      label: renderer.label,
-      render: () =>
-        // Render with a fresh ctx every turn — handles get the live infra.
-        Promise.resolve(
-          makePluginContext({
-            plugin: lp,
-            infra: host.infra,
-            invocation: { origin: "system", actorId: hostSystemActorId() },
-          }),
-        ).then((ctx) => Promise.resolve(renderer.render(ctx as PluginContext))),
-    });
-  }
+  registerPageDataSources(lp);
   // Always, also without workers: scheduling replaces what an earlier load
   // of the plugin registered, so a release that drops a worker (or fixes
   // the cron of one that was off the schedule, #1728) leaves nothing stale.
@@ -1912,7 +1859,6 @@ export function resetPluginHost(): void {
   pluginWorkerScheduler.shutdown();
   pluginToolsRegistry.reset();
   pluginListSourcesRegistry.reset();
-  pluginPromptContextRegistry.reset();
   urlContributionsRegistry.reset();
   loadedPlugins.reset();
   // Audit fix #2: also clear the disabled-flags set so a previous test's

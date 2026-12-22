@@ -21,7 +21,13 @@ import { recordAudit } from "../../audit.js";
 
 const pendingRow = z.object({
   id: z.string(),
-  kind: z.enum(["activate", "uninstall", "revoke_capability", "approve_release"]),
+  kind: z.enum([
+    "activate",
+    "uninstall",
+    "revoke_capability",
+    "approve_release",
+    "apply_source_result",
+  ]),
   proposedBy: z.string(),
   preview: z.record(z.string(), z.unknown()),
   status: proposalStatus,
@@ -44,7 +50,12 @@ export const listPluginPendingActionsOp = defineOperation({
       LIMIT ${input.limit ?? 50}
     `)) as unknown as Array<{
       id: string;
-      kind: "activate" | "uninstall" | "revoke_capability" | "approve_release";
+      kind:
+        | "activate"
+        | "uninstall"
+        | "revoke_capability"
+        | "approve_release"
+        | "apply_source_result";
       proposed_by: string;
       preview: unknown;
       status: z.infer<typeof proposalStatus>;

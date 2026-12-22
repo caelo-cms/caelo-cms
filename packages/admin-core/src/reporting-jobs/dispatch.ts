@@ -26,6 +26,7 @@ import { execute, type QueryError } from "@caelo-cms/query-api";
 import { describeError } from "../ai/tools/_describe-error.js";
 import {
   ActionRefusal,
+  ActionStop,
   type AdminJobDeps,
   REPORTING_JOB_CTX,
   type ReportingJobKindDef,
@@ -334,11 +335,48 @@ async function prepareAction(
           }
           return answered(result.value);
         } catch (e) {
+          if (e instanceof ActionStop) return stopped(deps, def, envelope, e);
           return failure(def, envelope, e);
         }
       },
     },
   };
+}
+
+/**
+ * #1839 — the work ended under the job (a newer Stage superseded the
+ * audit): finish its row, so this and every later report of the attempt is
+ * answered 409 and the job stops instead of doing more work nobody reads.
+ */
+async function stopped(
+  deps: AdminJobDeps,
+  def: ReportingJobKindDef,
+  envelope: ReportEnvelope,
+  e: ActionStop,
+): Promise<ReportResponse> {
+  try {
+    await op(deps, "reporting_jobs.finish", {
+      kind: def.kind,
+      subjectId: envelope.subjectId,
+      attempt: envelope.attempt,
+      outcome: "stopped",
+      note: e.message.slice(0, 2000),
+    });
+    // Its CPU came free: start what waited now, as a `done` report does.
+    await admitWaitingJobs(deps).catch((admitFailure: unknown) =>
+      console.error(
+        `[job-capacity] admission after a stopped ${def.kind} failed (the next tick runs it):`,
+        admitFailure instanceof Error ? admitFailure.message : admitFailure,
+      ),
+    );
+  } catch (finishFailure) {
+    // The job stops on the 409 either way; its row then ends with its lease.
+    console.error(
+      `[reporting-jobs] ${def.kind} ${envelope.subjectId}: could not finish a stopped job:`,
+      finishFailure instanceof Error ? finishFailure.message : finishFailure,
+    );
+  }
+  return refused(409, "finished", `${e.message.slice(0, 1900)}: stop`);
 }
 
 function isRefusal(error: QueryError): boolean {

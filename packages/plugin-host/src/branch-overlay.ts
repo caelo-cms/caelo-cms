@@ -26,12 +26,24 @@
  * the draft head is readable by every actor. A read that saw its own
  * transaction's uncommitted writes is never kept, since a rollback would
  * undo them without a journal row (`JournalMark.dirty`).
+ *
+ * #1965 — a change does not throw the remembered rows away: the journal
+ * rows between their mark and now name the pending rows that changed (a
+ * `plugin_row` insert names its row), and only those are read again. A
+ * chat that writes N rows of a table, reading it before each write (an
+ * upsert reads it to find the row), so reads each row about once, not
+ * 1 + 2 + … + N times. Everything the journal rows cannot narrow is read
+ * whole, as before: a pending row discarded, a Stage, an undo or a
+ * takeover (a snapshot header changed), more journal rows than one read, a
+ * reader older than the remembered rows, a reader that wrote rows itself.
  */
 
 import {
   checkJournalMark,
   type JournalFilter,
   type JournalMark,
+  readChanges,
+  snapshotFollows,
   type TransactionRunner,
 } from "@caelo-cms/query-api";
 import { loadBranchRowStates, type PluginRowState } from "./row-snapshots.js";
@@ -68,6 +80,11 @@ const MAX_CACHED_OVERLAYS = 64;
 
 /** How many overlays this process read from the draft head (test seam). */
 let overlayReads = 0;
+/** How many pending rows this process read from the draft head, whole or changed (test seam). */
+let overlayRowsRead = 0;
+
+/** Most journal rows one carry-forward reads; past it the overlay is read whole. */
+export const MAX_OVERLAY_DELTA = 500;
 
 /**
  * The latest pending state of every row of `table` on `chatBranchId`, as
@@ -94,10 +111,61 @@ export async function loadBranchOverlay(
     if (!mark.dirty) remember(key, { mark, states: hit.states });
     return hit.states;
   }
+  // #1965 — the remembered rows carried forward by the rows that changed.
+  // Not for a reader that wrote rows itself: its own transaction's journal
+  // rows may lie past its snapshot's bounds, so they are read whole.
+  const changed = hit && !mark.dirty ? await changedPendingRows(tx, input, hit.mark, mark) : null;
+  if (hit && changed !== null) {
+    const states = new Map(hit.states);
+    if (changed.length > 0) {
+      const now = await loadBranchRowStates(tx, { ...input, rowIds: changed });
+      overlayRowsRead += now.size;
+      for (const id of changed) {
+        const state = now.get(id);
+        if (state === undefined) states.delete(id);
+        else states.set(id, state);
+      }
+    }
+    remember(key, { mark, states });
+    return states;
+  }
   overlayReads += 1;
   const states = await loadBranchRowStates(tx, input);
+  overlayRowsRead += states.size;
   if (!mark.dirty) remember(key, { mark, states });
   return states;
+}
+
+/**
+ * #1965 — the pending rows of the table whose state may have changed
+ * between the remembered mark `from` and `to` (the journal rows other
+ * transactions committed between them; `to` is clean), or null when they
+ * cannot be narrowed and the overlay is read whole (see the file header).
+ */
+async function changedPendingRows(
+  tx: TransactionRunner,
+  input: { readonly pluginId: string; readonly table: string; readonly chatBranchId: string },
+  from: JournalMark,
+  to: JournalMark,
+): Promise<string[] | null> {
+  if (!snapshotFollows(from.snapshot, to.snapshot, from.ownXid)) return null;
+  const read = await readChanges(tx, {
+    cursor: from.snapshot,
+    target: to.snapshot,
+    after: null,
+    filter: branchOverlayJournalFilter(input),
+    limit: MAX_OVERLAY_DELTA,
+    ownXid: from.ownXid,
+  });
+  if (read.needsRebuild || read.more) return null;
+  const rows = new Set<string>();
+  for (const c of read.changes) {
+    // A new pending state of a row on the branch names that row; anything
+    // else (a discard, a Stage, an undo, a takeover) may change any row.
+    if (c.kind !== "plugin_row" || c.op !== "insert") return null;
+    rows.add(c.rowId);
+  }
+  return [...rows];
 }
 
 function remember(key: string, entry: CachedOverlay): void {
@@ -118,4 +186,9 @@ export function clearBranchOverlayCache(): void {
 /** Test seam: how many overlays were read from the draft head so far. */
 export function branchOverlayReadCount(): number {
   return overlayReads;
+}
+
+/** Test seam (#1965): how many pending rows were read from the draft head so far. */
+export function branchOverlayRowsRead(): number {
+  return overlayRowsRead;
 }

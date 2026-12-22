@@ -16,9 +16,10 @@
     CHAT_MAX_ATTACHMENTS,
     CHAT_MAX_ATTACHMENT_BYTES,
     isLiveTopic,
+    measureClippedTextWhenFontsReady,
     screenshotTargetNotRendered,
   } from "@caelo-cms/shared";
-  import { ArrowDown, ImagePlus, Lock, Square, Unlock } from "lucide-svelte";
+  import { ArrowDown, Brain, Bug, ImagePlus, Lock, Square, Unlock } from "lucide-svelte";
   import { onMount, tick } from "svelte";
   import { page } from "$app/state";
   import { Alert, AlertDescription } from "#lib/components/ui/alert/index.js";
@@ -31,8 +32,9 @@
     CardTitle,
   } from "#lib/components/ui/card/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
-  import { Label } from "#lib/components/ui/label/index.js";
   import { Textarea } from "#lib/components/ui/textarea/index.js";
+  import { Toggle } from "#lib/components/ui/toggle/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { cn } from "#lib/utils.js";
   import RunningAgentsBar from "#lib/components/agents/RunningAgentsBar.svelte";
   import { coalescedRefresh } from "#lib/components/edit/coalesced-refresh.js";
@@ -84,7 +86,7 @@
   } from "./status-notes.js";
   import StreamingMarkdown from "./StreamingMarkdown.svelte";
   import ToolCardRouter from "./tool-cards/ToolCardRouter.svelte";
-  import type { ChatMessage, ChatModule, ChatSession } from "./types.js";
+  import type { ChatMessage, ChatModule, ChatSession, ChatSuggestion } from "./types.js";
 
   import { readPluginPreviewReference, type PluginPreviewSelection } from "@caelo-cms/shared";
 
@@ -150,7 +152,7 @@
      * carries three entry points; clicking one SENDS the prefilled
      * answer (zero typing for the choice itself, per CLAUDE.md §1A).
      */
-    firstRunSuggestions?: { label: string; message: string }[];
+    firstRunSuggestions?: ChatSuggestion[];
     /** P6.7.3 — when set, the runner gets a Current-page system block. */
     activePageId?: string | null;
     onToolResult?: (payload: ToolResultPayload) => void;
@@ -196,15 +198,6 @@
 
   let messages = $state<ChatMessage[]>(initialMessages);
   let composer = $state("");
-  /**
-   * SSR renders the composer disabled; onMount flips it. Until
-   * hydration the keydown/submit handlers don't exist, so a visitor
-   * (or Playwright) typing into the server-rendered textarea would
-   * hit Enter into the void — CI lost exactly that race on every
-   * cold-started run. Disabled-until-hydrated makes readiness visible
-   * to actionability checks instead of a silent no-op window.
-   */
-  let hydrated = $state(false);
   let composerEl = $state<HTMLTextAreaElement | null>(null);
   // #1460 — the Owner runs this install without an AI key: the composer gives
   // way to a notice, and nothing here starts a turn. Approval cards stay,
@@ -1237,6 +1230,16 @@
         await uploadFailure(notRendered);
         return;
       }
+      // Text cut off in its box, measured on the render the pixels come
+      // from, once its web fonts are in (a wider web font can cut a line
+      // its fallback fits): the tool result names each clipped element,
+      // so the AI fixes it before a Stage's layout check blocks it.
+      let clipped: { clippedText: unknown } | { clippedTextError: string };
+      try {
+        clipped = { clippedText: await measureClippedTextWhenFontsReady(doc) };
+      } catch (e) {
+        clipped = { clippedTextError: (e as Error).message ?? "unknown measurement error" };
+      }
       // html2canvas-pro: maintained fork with modern CSS color support
       // (color-mix(), oklch, color()) — the original html2canvas parser
       // threw "unsupported color function" on AI-authored module CSS and
@@ -1317,7 +1320,7 @@
       const res = await fetch(`/content/chat/${session.id}/screenshot/${req.requestId}`, {
         method: "POST",
         headers: { "x-csrf-token": csrfToken, "content-type": "application/json" },
-        body: JSON.stringify({ base64, mediaType: "image/jpeg", meta }),
+        body: JSON.stringify({ base64, mediaType: "image/jpeg", meta, ...clipped }),
       });
       if (!res.ok) {
         // Best-effort: log + continue. The server-side awaitScreenshot
@@ -1335,18 +1338,22 @@
 
   /**
    * v0.2.54 — flip extended thinking on/off via the page-server action.
-   * Optimistic UI: toggle the local mirror first, fire the POST, revert
+   * Optimistic UI: set the local mirror first, fire the POST, revert
    * if the server rejects. SvelteKit form actions accept JSON-style
    * application/x-www-form-urlencoded bodies on the action URL.
+   *
+   * The action lives on the chat's own page, `/content/chat/<id>`, and
+   * is addressed there from every surface: a relative `?/…` from Live
+   * Edit reached `/edit`, which has no such action, so the switch
+   * flipped back with an error every time.
    */
-  async function toggleExtendedThinking(): Promise<void> {
-    const next = !extendedThinkingEnabled;
+  async function setExtendedThinking(next: boolean): Promise<void> {
     extendedThinkingEnabled = next;
     try {
       const fd = new FormData();
       fd.set("_csrf", csrfToken);
       fd.set("enabled", next ? "1" : "0");
-      const res = await fetch("?/set_extended_thinking", {
+      const res = await fetch(`/content/chat/${session.id}?/set_extended_thinking`, {
         method: "POST",
         body: fd,
         headers: { accept: "application/json" },
@@ -1361,7 +1368,8 @@
     }
   }
   // Pinned chips (from session.pinnedElements) ride every send; transient
-  // chips (dropdown picks, iframe element-clicks) are sent once and cleared.
+  // chips (an element the operator right-clicked on the page) are sent once
+  // and cleared.
   let chips = $state<Chip[]>(
     (session.pinnedElements ?? []).map((p) => ({
       moduleId: p.moduleId,
@@ -1371,7 +1379,6 @@
     })),
   );
   let proposedDiffs = $state<ProposedDiff[]>([]);
-  let pickedModuleId = $state("");
 
   /** v0.2.46 — `tool-start` events carry the tool name + arguments;
    *  `tool-result` only carries the toolCallId + content. Bridge them
@@ -1641,17 +1648,6 @@
     if (typeof m.html === "string") moduleStateBefore[m.id] = m.html;
   }
 
-  function addChipFromDropdown(): void {
-    if (!pickedModuleId) return;
-    const m = modules.find((x) => x.id === pickedModuleId);
-    if (!m) return;
-    chips = [
-      ...chips,
-      { moduleId: m.id, selector: "", label: `${m.slug} — ${m.displayName}` },
-    ];
-    pickedModuleId = "";
-  }
-
   function removeChip(idx: number): void {
     const removed = chips[idx];
     chips = chips.filter((_, i) => i !== idx);
@@ -1707,8 +1703,6 @@
    * action for the operator, in the editor's own trusted UI.
    */
   onMount(() => {
-    // Hydration gate — see the composer's `disabled` binding.
-    hydrated = true;
     // v0.2.63 — initial fetch of pending proposals scoped to this
     // chat. Subsequent refreshes are triggered by tool-result events
     // (the runner just queued or executed something).
@@ -2700,6 +2694,7 @@
           {#if !followBottom && hasNewContent}
             <button
               type="button"
+              disabled={untilHydrated()}
               onclick={jumpToLatest}
               class="absolute bottom-2 left-1/2 inline-flex -translate-x-1/2 items-center gap-1 rounded-full border bg-background px-3 py-1 text-xs shadow-md hover:bg-accent"
               data-testid="chat-jump-latest"
@@ -2713,7 +2708,7 @@
         {#if previewSelection}
           <div class="flex items-center gap-2 px-2 text-xs" data-testid="plugin-selection-chip">
             <span class="rounded-full bg-primary/10 px-2 py-1">{previewSelection.label}</span>
-            {#if onClearPreviewSelection}<button type="button" onclick={onClearPreviewSelection} aria-label="Remove preview reference">×</button>{/if}
+            {#if onClearPreviewSelection}<button type="button" disabled={untilHydrated()} onclick={onClearPreviewSelection} aria-label="Remove preview reference">×</button>{/if}
           </div>
         {/if}
         {#if chips.length > 0}
@@ -2734,6 +2729,7 @@
                 </span>
                 <button
                   type="button"
+                  disabled={untilHydrated()}
                   onclick={() => void togglePin(i)}
                   class="text-muted-foreground hover:text-foreground"
                   aria-label={c.pinned ? "Unpin chip" : "Pin chip across messages"}
@@ -2743,6 +2739,7 @@
                 </button>
                 <button
                   type="button"
+                  disabled={untilHydrated()}
                   onclick={() => removeChip(i)}
                   class="text-muted-foreground hover:text-foreground"
                   aria-label="Remove chip">×</button
@@ -2899,6 +2896,7 @@
                       </span>
                       <div class="flex gap-1.5">
                         <select
+                          disabled={untilHydrated()}
                           class="rounded border bg-background px-1 py-0.5"
                           value={k.provider}
                           onchange={(e) =>
@@ -2913,6 +2911,7 @@
                         </select>
                         <input
                           type="password"
+                          disabled={untilHydrated()}
                           autocomplete="off"
                           class="min-w-0 flex-1 rounded border bg-background px-1.5 py-0.5"
                           placeholder="API key"
@@ -2927,6 +2926,7 @@
                       <label class="flex items-center gap-1.5">
                         <input
                           type="checkbox"
+                          disabled={untilHydrated()}
                           checked={k.staging}
                           onchange={(e) =>
                             (visitorAiKeys = {
@@ -2952,15 +2952,15 @@
                     <button
                       type="button"
                       class={buttonVariants({ variant: "decide", size: "sm" })}
-                      disabled={(external ? approvalDeciding[a.approvalId] === true : streaming) ||
-                        missing.length > 0}
+                      disabled={untilHydrated((external ? approvalDeciding[a.approvalId] === true : streaming) ||
+                        missing.length > 0)}
                       data-testid="chat-approval-approve"
                       onclick={() => resolveSdkApproval(a, true)}>Approve</button
                     >
                     <button
                       type="button"
                       class={buttonVariants({ variant: "outline", size: "sm" })}
-                      disabled={external ? approvalDeciding[a.approvalId] === true : streaming}
+                      disabled={untilHydrated(external ? approvalDeciding[a.approvalId] === true : streaming)}
                       data-testid="chat-approval-reject"
                       onclick={() => resolveSdkApproval(a, false)}>Reject</button
                     >
@@ -3098,6 +3098,8 @@
               {#each firstRunSuggestions as sug (sug.label)}
                 <button
                   type="button"
+                  disabled={untilHydrated()}
+                  data-kind={sug.kind}
                   class="rounded-full border border-primary/30 bg-primary/5 px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-primary/10"
                   onclick={() => void sendAutoMessage(sug.message, "operator")}
                 >
@@ -3118,6 +3120,7 @@
                   />
                   <button
                     type="button"
+                    disabled={untilHydrated()}
                     aria-label={`Remove ${att.alt}`}
                     class="absolute -right-1.5 -top-1.5 flex size-4 items-center justify-center rounded-full bg-foreground text-[10px] leading-none text-background"
                     onclick={() => {
@@ -3136,6 +3139,7 @@
             <input
               bind:this={imageInput}
               type="file"
+              disabled={untilHydrated()}
               accept={CHAT_IMAGE_MIMES.join(",")}
               multiple
               class="sr-only"
@@ -3149,7 +3153,7 @@
               }}
             />
             <Button type="button" variant="outline" size="sm"
-              disabled={!hydrated || uploadingImages || pendingAttachments.length >= MAX_PENDING_ATTACHMENTS}
+              disabled={untilHydrated(uploadingImages || pendingAttachments.length >= MAX_PENDING_ATTACHMENTS)}
               onclick={() => imageInput?.click()} data-testid="chat-attach-images">
               <ImagePlus class="mr-1.5 size-4" />
               {uploadingImages ? "Uploading…" : "Add images"}
@@ -3172,7 +3176,7 @@
               dragOver && "border-primary ring-2 ring-primary/30",
             )}
             data-testid="chat-composer"
-            disabled={!hydrated}
+            disabled={untilHydrated()}
             oninput={() => {
               autoSizeComposer();
               detectMention();
@@ -3193,6 +3197,7 @@
                     <li>
                       <button
                         type="button"
+                        disabled={untilHydrated()}
                         class={cn(
                           "flex w-full items-center gap-2 px-3 py-1.5 text-left",
                           i === mentionIndex ? "bg-accent" : "hover:bg-accent/60",
@@ -3212,6 +3217,7 @@
                     <li>
                       <button
                         type="button"
+                        disabled={untilHydrated()}
                         class={cn(
                           "flex w-full flex-col items-start px-3 py-1.5 text-left",
                           i === mentionIndex ? "bg-accent" : "hover:bg-accent/60",
@@ -3239,62 +3245,46 @@
           <!-- Wraps: in a narrow chat (a phone, a 420 px column with Debug on)
                the Thinking / Send buttons moved past the panel's clipped edge. -->
           <div class="flex flex-wrap items-center gap-2" data-testid="chat-composer-actions">
-            <Label for="picker" class="whitespace-nowrap text-xs text-muted-foreground"
-              >+ Reference module</Label
-            >
-            <select
-              id="picker"
-              bind:value={pickedModuleId}
-              onchange={addChipFromDropdown}
-              class="flex h-8 min-w-0 max-w-full rounded-md border border-input bg-transparent px-2 text-xs shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              <option value="">…</option>
-              {#each modules as m (m.id)}
-                <option value={m.id}>{m.slug} — {m.displayName}</option>
-              {/each}
-            </select>
-            <!-- v0.2.54 — extended thinking toggle. Per-chat-session
-                 preference; the chat-runner reads it on each turn and
-                 passes the thinking budget to Anthropic. Posts to the
-                 page server's `set_extended_thinking` action via
-                 fetch (HTML doesn't allow nesting <form> elements,
-                 so we can't use a separate <form> inside the chat
-                 composer's form). The local mirror gets flipped
-                 optimistically; on failure we revert. -->
-            <Button
-              type="button"
+            <!-- v0.2.54 — extended thinking. Per-chat-session preference;
+                 the chat-runner reads it on each turn and passes the
+                 thinking budget to the provider. A switch, not an action:
+                 a Toggle (aria-pressed) whose on state is a tint, so the
+                 only filled button in the row is Send. Saves through the
+                 chat page's `set_extended_thinking` action via fetch (HTML
+                 doesn't allow nesting <form> elements); the local mirror
+                 flips optimistically and reverts on failure. -->
+            <Toggle
+              variant="outline"
               size="sm"
-              class="ml-auto"
-              variant={extendedThinkingEnabled ? "default" : "outline"}
-              title={extendedThinkingEnabled
-                ? "Extended thinking is ON — click to disable"
-                : "Click to enable extended thinking (the model reasons before replying)"}
+              pressed={extendedThinkingEnabled}
+              onPressedChange={(on) => void setExtendedThinking(on)}
+              title="Extended thinking: the AI reasons before it replies"
               data-testid="chat-extended-thinking-toggle"
-              onclick={toggleExtendedThinking}
             >
-              {extendedThinkingEnabled ? "✦ Thinking" : "Thinking"}
-            </Button>
+              <Brain />
+              Thinking
+            </Toggle>
             {#if canDebug}
               <!-- v0.2.55 — Debug toggle. Shows the panel + console-
                    logs every SSE event when on. Visible only to
                    operators with settings.read permission. -->
-              <Button
-                type="button"
+              <Toggle
+                variant="outline"
                 size="sm"
-                variant={debug ? "default" : "outline"}
-                title={debug
-                  ? "Debug is ON — click to hide the panel + stop logging events"
-                  : "Click to enable debug (panel + console event log)"}
+                pressed={debug}
+                onPressedChange={() => onToggleDebug?.()}
+                title="Debug: the debug panel and a console log of every chat event"
                 data-testid="chat-debug-toggle"
-                onclick={() => onToggleDebug?.()}
               >
-                {debug ? "🐞 Debug ON" : "🐞 Debug"}
-              </Button>
+                <Bug />
+                Debug
+              </Toggle>
             {/if}
             {#if streaming}
               <Button
                 type="button"
                 size="sm"
+                class="ml-auto"
                 variant="destructive"
                 onclick={() => void stopStreaming()}
                 data-testid="chat-stop"
@@ -3306,7 +3296,8 @@
               <Button
                 type="submit"
                 size="sm"
-                disabled={!hydrated || uploadingImages || (composer.trim().length === 0 && pendingAttachments.length === 0)}
+                class="ml-auto"
+                disabled={untilHydrated(uploadingImages || (composer.trim().length === 0 && pendingAttachments.length === 0))}
                 data-testid="chat-send"
               >
                 Send

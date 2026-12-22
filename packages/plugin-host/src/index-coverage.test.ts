@@ -18,7 +18,7 @@ import { parseListFilter } from "./storage-ops.js";
 const read = (
   access: Partial<ListIndexAccess>,
   leads: string[] = ["id", "status"],
-  zone: "schema" | "adminSchema" = "schema",
+  zone: "tables" | "outside" = "tables",
   hashed: string[] = [],
 ) =>
   listIndexRefusal({
@@ -43,7 +43,7 @@ describe("listIndexRefusal", () => {
   it("refuses a filter no index leads with, naming the index to declare", () => {
     const r = read({ equals: ["page_id"], orderBy: "created_at" });
     expect(r).toContain('no index covers this read of "entries" (it filters by page_id)');
-    expect(r).toContain('indexes: { schema: { entries: [["page_id","created_at"]] } }');
+    expect(r).toContain('tables.entries.indexes: [["page_id","created_at"]]');
   });
 
   it("does not let an indexed order column drive a filtered read", () => {
@@ -58,23 +58,23 @@ describe("listIndexRefusal", () => {
     expect(read({ createdAtRange: true }, ["id", "created_at"])).toBeNull();
   });
 
-  it("names the private-storage key for adminSchema tables", () => {
-    expect(read({ equals: ["group_id"] }, ["id"], "adminSchema")).toContain(
-      "indexes: { adminSchema: { entries:",
+  it("names an outside index for a visitor call's read of an outside twin", () => {
+    expect(read({ equals: ["group_id"] }, ["id"], "outside")).toContain(
+      'tables.entries.indexes: [{ columns: ["group_id"], outside: true }]',
     );
   });
 });
 
 describe("hash indexes", () => {
   it("drive equality and anyOf filters, never an order", () => {
-    expect(read({ equals: ["email"] }, ["id"], "schema", ["email"])).toBeNull();
-    expect(read({ anyOf: ["email"] }, ["id"], "schema", ["email"])).toBeNull();
-    expect(read({ orderBy: "email" }, ["id"], "schema", ["email"])).toContain("orders by email");
+    expect(read({ equals: ["email"] }, ["id"], "tables", ["email"])).toBeNull();
+    expect(read({ anyOf: ["email"] }, ["id"], "tables", ["email"])).toBeNull();
+    expect(read({ orderBy: "email" }, ["id"], "tables", ["email"])).toContain("orders by email");
   });
 
   it("do not drive an IS NULL filter (hash supports only =)", () => {
     const nullRead = { equals: ["email"], isNull: ["email"] };
-    expect(read(nullRead, ["id"], "schema", ["email"])).toContain("filters by email");
+    expect(read(nullRead, ["id"], "tables", ["email"])).toContain("filters by email");
     expect(read(nullRead, ["id", "email"])).toBeNull();
   });
 });

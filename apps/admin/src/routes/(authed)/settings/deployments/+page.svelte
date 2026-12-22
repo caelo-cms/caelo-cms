@@ -136,6 +136,13 @@
                  build, which is wasteful but not destructive. Keeping
                  it native so the page-level data.targets list (which
                  reads the "succeeded" status) refreshes correctly. -->
+            {#if t.buildRefusal}
+              <!-- #1877 — a cloud install builds only by Stage; say why
+                   instead of offering a button that is refused. -->
+              <span class="ml-auto max-w-md text-xs text-muted-foreground" data-testid="build-refusal">
+                {t.buildRefusal}
+              </span>
+            {:else}
             <form method="post" action="?/trigger" class="ml-auto flex items-center gap-2">
               <input type="hidden" name="_csrf" value={data.csrfToken} />
               <input type="hidden" name="targetName" value={t.name} />
@@ -156,6 +163,7 @@
               {/if}
               <Button type="submit" size="sm" variant="outline">Build {t.name}</Button>
             </form>
+            {/if}
           </li>
         {/each}
       </ul>

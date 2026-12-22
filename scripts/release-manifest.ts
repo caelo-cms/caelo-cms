@@ -26,16 +26,22 @@
 import { readdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { INFRA_CONTRACT_VERSION } from "../packages/provisioning/src/infra-contract.ts";
-import { RELEASE_MIN_FROM_VERSION } from "../packages/provisioning/src/release-contract.ts";
+import {
+  RELEASE_DIRECT_FROM_VERSION,
+  RELEASE_MIN_FROM_VERSION,
+} from "../packages/provisioning/src/release-contract.ts";
 import {
   channelForVersion,
   compareImageDigests,
+  compareSemver,
   fetchVerifiedReleaseManifest,
   RELEASE_IMAGES,
   type ReleaseImage,
   type ReleaseManifest,
   ReleaseManifestSchema,
 } from "../packages/provisioning/src/release-manifest.ts";
+import type { ReleasePlugin, ReleaseWithdrawal } from "../packages/shared/src/release-manifest.ts";
+import { ROLL_CONFIG_VERSION } from "../packages/shared/src/roll-config.ts";
 import { MIGRATIONS_DIR, migrationHead } from "./migration-lint.ts";
 import { type ReleaseMeta, readReleaseMeta, runReleaseChecks } from "./release-checks.ts";
 
@@ -53,6 +59,10 @@ export function buildReleaseManifest(input: {
   platformDigests: Record<ReleaseImage, string>;
   contractMigrations: boolean;
   migrationHead: string;
+  /** #1894 — the shipped plugins (release-plugins.ts). */
+  plugins: readonly ReleasePlugin[];
+  /** #1910 — the releases withdrawn from automatic installs (release-withdrawn.ts). */
+  withdrawn: readonly ReleaseWithdrawal[];
 }): ReleaseManifest {
   // The schema lets an image added later be absent (OPTIONAL_RELEASE_IMAGES:
   // manifests signed before it must still parse); a release cut now ships
@@ -63,6 +73,13 @@ export function buildReleaseManifest(input: {
   ] as const) {
     const missing = RELEASE_IMAGES.filter((i) => !forms[i]);
     if (missing.length > 0) throw new Error(`no ${what} for: ${missing.join(", ")}`);
+  }
+  // Every stage 1 refuses below minFromVersion before this release's own
+  // job could install a stepping stone, so the direct floor sits above it.
+  if (compareSemver(RELEASE_DIRECT_FROM_VERSION, RELEASE_MIN_FROM_VERSION) < 0) {
+    throw new Error(
+      `RELEASE_DIRECT_FROM_VERSION ${RELEASE_DIRECT_FROM_VERSION} is below RELEASE_MIN_FROM_VERSION ${RELEASE_MIN_FROM_VERSION} (release-contract.ts)`,
+    );
   }
   const channel = channelForVersion(input.meta.version);
   if (!channel) {
@@ -77,7 +94,9 @@ export function buildReleaseManifest(input: {
     digests: input.digests,
     platformDigests: input.platformDigests,
     minFromVersion: RELEASE_MIN_FROM_VERSION,
+    directFromVersion: RELEASE_DIRECT_FROM_VERSION,
     infraContractVersion: INFRA_CONTRACT_VERSION,
+    rollConfigVersion: ROLL_CONFIG_VERSION,
     migrations: {
       contract: input.contractMigrations,
       head: input.migrationHead,
@@ -86,6 +105,8 @@ export function buildReleaseManifest(input: {
     security: input.meta.security,
     advisories: input.meta.advisories,
     ...(input.meta.ownerAction !== null ? { ownerAction: input.meta.ownerAction } : {}),
+    plugins: input.plugins,
+    withdrawn: input.withdrawn,
   });
 }
 
@@ -157,6 +178,8 @@ async function generate(argv: readonly string[], repoRoot: string): Promise<void
     platformDigests: platformDigests as Record<ReleaseImage, string>,
     contractMigrations: checks.contractMigrations,
     migrationHead: migrationHead(readdirSync(resolve(repoRoot, MIGRATIONS_DIR, "cms_admin"))),
+    plugins: checks.plugins,
+    withdrawn: checks.withdrawn,
   });
   writeFileSync(outPath, `${JSON.stringify(manifest, null, 2)}\n`);
   console.log(JSON.stringify(manifest, null, 2));

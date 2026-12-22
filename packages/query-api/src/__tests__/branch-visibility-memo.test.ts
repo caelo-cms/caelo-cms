@@ -12,6 +12,7 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import {
   firstInvisibleBranch,
   rememberedFirstInvisible,
+  seesEveryBranch,
   withBranchVisibilityScope,
 } from "../branch-access.js";
 import type { TransactionRunner } from "../operation.js";
@@ -79,7 +80,9 @@ describe("#1392 — the request-scoped branch-visibility memory", () => {
       for (const other of [
         ctx({ actorId: "00000000-0000-0000-0000-00000000bbbb" }),
         ctx({ actorKind: "human" }),
-        ctx({ chatTaskId: undefined }),
+        // Another chat of the same caller (an AI call outside any chat
+        // needs no verdict at all, #1853: see the test below).
+        ctx({ chatTaskId: "55555555-5555-4555-8555-555555555555" }),
       ]) {
         expect(await rememberedFirstInvisible(other, [BRANCH])).toBeUndefined();
       }
@@ -106,6 +109,32 @@ describe("#1392 — the request-scoped branch-visibility memory", () => {
       });
     } finally {
       setSystemTime();
+    }
+    expect(db.asked()).toBe(2);
+  });
+
+  it("does not ask for a caller the rule lets see every branch: the system, a plugin, an AI call outside a chat (#1853)", async () => {
+    const db = fakeTx({ [BRANCH]: false });
+    const always = [
+      ctx({ actorKind: "system", chatTaskId: undefined }),
+      ctx({ actorKind: "system" }),
+      ctx({ actorKind: "plugin", pluginId: "44444444-4444-4444-8444-444444444444" }),
+      ctx({ actorKind: "ai", chatTaskId: undefined }),
+    ];
+    for (const c of always) {
+      expect(seesEveryBranch(c)).toBe(true);
+      // Outside a scope too: nothing is remembered there, and nothing is asked.
+      expect(await firstInvisibleBranch(db.tx, [BRANCH, OTHER], c)).toBeNull();
+      expect(await rememberedFirstInvisible(c, [BRANCH, OTHER])).toBeNull();
+      // A malformed id still names no branch.
+      expect(await firstInvisibleBranch(db.tx, ["not-a-uuid"], c)).toBe("not-a-uuid");
+      expect(await rememberedFirstInvisible(c, ["not-a-uuid"])).toBe("not-a-uuid");
+    }
+    expect(db.asked()).toBe(0);
+    // A person, and an AI inside a chat, are asked as before.
+    for (const c of [ctx({ actorKind: "human", chatTaskId: undefined }), ctx()]) {
+      expect(seesEveryBranch(c)).toBe(false);
+      expect(await firstInvisibleBranch(db.tx, [BRANCH], c)).toBe(BRANCH);
     }
     expect(db.asked()).toBe(2);
   });

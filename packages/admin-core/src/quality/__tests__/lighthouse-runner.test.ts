@@ -18,6 +18,7 @@ import {
   resolveLighthouseChild,
   runAuditJob,
 } from "../lighthouse-runner.js";
+import { PAGE_BROWSER_BUDGET_MS } from "../page-browser.js";
 import { sampleMetrics } from "./fixtures/sample-metrics.js";
 
 const dir = mkdtempSync(join(tmpdir(), "caelo-lh-runner-"));
@@ -28,6 +29,18 @@ const job: AuditJob = {
   pages: [{ pageId: PAGE_ID, url: "http://127.0.0.1:1/" }],
   performanceRuns: 3,
 };
+
+/** The child's layout measurement of a page (layout-measure.ts). */
+const LAYOUT = {
+  kind: "measured",
+  widths: [
+    {
+      width: 412,
+      measurement: { viewportWidth: 412, clipped: [], pageOverflow: null, truncated: false },
+      settled: true,
+    },
+  ],
+} as const;
 
 function stub(name: string, body: string): string {
   const path = join(dir, `${name}.ts`);
@@ -48,7 +61,8 @@ out({ kind: "page", pageId: job.pages[0].pageId, url: job.pages[0].url,
   measurement: { scores: { performance: 98, accessibility: 100, "best-practices": 100, seo: 100 },
     failingAudits: [{ id: "image-alt", title: "alt", score: 0, categories: ["accessibility"] }],
     metrics: ${JSON.stringify(sampleMetrics())} },
-  performanceRuns: [97, 98, 99] });
+  performanceRuns: [97, 98, 99],
+  pageBrowser: { layout: ${JSON.stringify(LAYOUT)}, renderedText: { ok: true, differences: [] } } });
 out({ kind: "page-error", pageId: job.pages[0].pageId, url: "http://x/", code: "ERRORED_DOCUMENT_REQUEST", message: "404" });
 out({ kind: "done" });`,
     );
@@ -59,6 +73,10 @@ out({ kind: "done" });`,
     expect(r.pages[0]?.measurement.scores.performance).toBe(98);
     expect(r.pages[0]?.performanceRuns).toEqual([97, 98, 99]);
     expect(r.pages[0]?.measurement.metrics).toEqual(sampleMetrics());
+    // The browser's one pass reaches the audit with the page's measurement:
+    // its layout and its rendered text (#1886).
+    expect(r.pages[0]?.layout).toEqual(LAYOUT);
+    expect(r.pages[0]?.renderedText).toEqual({ ok: true, differences: [] });
     expect(r.pageErrors).toEqual([
       { pageId: PAGE_ID, url: "http://x/", code: "ERRORED_DOCUMENT_REQUEST", message: "404" },
     ]);
@@ -120,7 +138,8 @@ out({ kind: "done" });`,
 out({ kind: "page", pageId: job.pages[0].pageId, url: job.pages[0].url,
   measurement: { scores: { performance: 98, accessibility: 100, "best-practices": 100, seo: 100 },
     failingAudits: [] },
-  performanceRuns: [98] });
+  performanceRuns: [98],
+  pageBrowser: { layout: ${JSON.stringify(LAYOUT)}, renderedText: { ok: true, differences: [] } } });
 out({ kind: "done" });`,
     );
     const r = await runAuditJob(job, { childPath: path });
@@ -130,8 +149,25 @@ out({ kind: "done" });`,
     expect(r.failure.message).toContain("metrics");
   });
 
+  it("rejects a page result without the browser pass the child always makes", async () => {
+    const path = stub(
+      "nolayout",
+      `${READ_STDIN}
+out({ kind: "page", pageId: job.pages[0].pageId, url: job.pages[0].url,
+  measurement: { scores: { performance: 98, accessibility: 100, "best-practices": 100, seo: 100 },
+    failingAudits: [], metrics: ${JSON.stringify(sampleMetrics())} },
+  performanceRuns: [98] });
+out({ kind: "done" });`,
+    );
+    const r = await runAuditJob(job, { childPath: path });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.failure.code).toBe("protocol");
+    expect(r.failure.message).toContain("pageBrowser");
+  });
+
   it("budgets time per page and run, counting every page's possible confirmation runs", () => {
-    expect(auditTimeoutMs(job)).toBe(30_000 + 5 * 60_000);
+    expect(auditTimeoutMs(job)).toBe(30_000 + 5 * 60_000 + PAGE_BROWSER_BUDGET_MS);
   });
 });
 

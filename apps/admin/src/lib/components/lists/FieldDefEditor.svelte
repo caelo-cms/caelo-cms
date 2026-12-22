@@ -12,6 +12,7 @@
   import { Input } from "#lib/components/ui/input/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
   import { Select } from "#lib/components/ui/select/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import type { FieldEditorContext } from "#lib/lists/field-context.js";
   import { coerceFieldValue } from "#lib/lists/field-form.js";
   import { withFieldType } from "#lib/lists/type-editor.js";
@@ -101,15 +102,15 @@
     </div>
     {#if !ro}
       <div class="flex items-end gap-1">
-        <button type="button" class="rounded p-2 hover:bg-accent" aria-label="Move field up" onclick={() => onmove(-1)}><ArrowUp class="size-3.5" /></button>
-        <button type="button" class="rounded p-2 hover:bg-accent" aria-label="Move field down" onclick={() => onmove(1)}><ArrowDown class="size-3.5" /></button>
-        <button type="button" class="rounded p-2 text-destructive hover:bg-accent" aria-label="Remove field" onclick={onremove}><Trash2 class="size-3.5" /></button>
+        <button type="button" disabled={untilHydrated()} class="rounded p-2 hover:bg-accent" aria-label="Move field up" onclick={() => onmove(-1)}><ArrowUp class="size-3.5" /></button>
+        <button type="button" disabled={untilHydrated()} class="rounded p-2 hover:bg-accent" aria-label="Move field down" onclick={() => onmove(1)}><ArrowDown class="size-3.5" /></button>
+        <button type="button" disabled={untilHydrated()} class="rounded p-2 text-destructive hover:bg-accent" aria-label="Remove field" onclick={onremove}><Trash2 class="size-3.5" /></button>
       </div>
     {/if}
   </div>
   <div class="flex flex-wrap items-end gap-4 text-sm">
     <label class="inline-flex items-center gap-1">
-      <input type="checkbox" checked={field.required === true} disabled={ro} onchange={(e) => patch({ required: (e.currentTarget as HTMLInputElement).checked || undefined })} />
+      <input type="checkbox" checked={field.required === true} disabled={untilHydrated(ro)} onchange={(e) => patch({ required: (e.currentTarget as HTMLInputElement).checked || undefined })} />
       Required
     </label>
     {#if field.type === "text" || field.type === "richtext"}
@@ -142,7 +143,7 @@
         </Select>
       </label>
       <label class="inline-flex items-center gap-1">
-        <input type="checkbox" checked={field.multiple === true} disabled={ro} onchange={(e) => patch({ multiple: (e.currentTarget as HTMLInputElement).checked || undefined })} />
+        <input type="checkbox" checked={field.multiple === true} disabled={untilHydrated(ro)} onchange={(e) => patch({ multiple: (e.currentTarget as HTMLInputElement).checked || undefined })} />
         Several
       </label>
     {:else if field.type === "page"}
@@ -155,7 +156,7 @@
         </Select>
       </label>
       <label class="inline-flex items-center gap-1">
-        <input type="checkbox" checked={field.multiple === true} disabled={ro} onchange={(e) => patch({ multiple: (e.currentTarget as HTMLInputElement).checked || undefined })} />
+        <input type="checkbox" checked={field.multiple === true} disabled={untilHydrated(ro)} onchange={(e) => patch({ multiple: (e.currentTarget as HTMLInputElement).checked || undefined })} />
         Several, in order
       </label>
     {/if}

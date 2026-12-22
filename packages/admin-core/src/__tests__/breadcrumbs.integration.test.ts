@@ -224,22 +224,28 @@ describe("#1142 breadcrumbs", () => {
       ],
     });
 
-    // The generator re-renders only this page (an incremental build): the
-    // trail's other pages come from the database, not from its bundles.
+    // The generator's SEO pass over the trail's pages (a build renders
+    // every page, #1812): the crumbs come from their bundles.
+    const shell = (body: string) =>
+      `<html><head><title>x</title></head><body>${body}</body></html>`;
     const page = {
       pageId: ids.team,
       pageSlug: "t1142-team",
       pageTitle: "Team",
-      html: "<html><head><title>x</title></head><body>b</body></html>",
+      html: shell("b"),
       breadcrumbTrail: [ids.home, ids.about, ids.team],
     };
+    const trail = [
+      { pageId: ids.home, pageSlug: "t1142-home", pageTitle: "Home", html: shell("h") },
+      { pageId: ids.about, pageSlug: "t1142-about", pageTitle: "About", html: shell("a") },
+    ];
     await adapter.withAdminTransaction(SYS, async (tx) => {
       await runSeoPass({
         tx,
         plugins: localBuildPluginServices,
         buildDir,
         mediaRoot: buildDir,
-        pages: [page],
+        pages: [...trail, page],
         settings: {
           siteBaseUrl: BASE,
           sitemapEnabled: false,
@@ -323,7 +329,6 @@ describe("#1142 breadcrumbs", () => {
         },
         runId,
         repoRoot: buildDir,
-        changedPageIds: [auth],
       }),
     );
     const built = await readFile(

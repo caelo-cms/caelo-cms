@@ -144,28 +144,28 @@ async function loadScopedListState(
   memo: RenderMemo,
 ): Promise<ScopedListState> {
   const { cms, q } = deps;
-  // Scope-independent: once per pass, however many batches it asks for.
-  const allLists = () =>
-    onceIn(memo, "listResolve.lists", () =>
-      cms.call<{
-        lists: { id: string; slug: string; name: string; type: string; items?: ListItem[] }[];
-      }>("lists.list", { includeItems: true }),
-    );
-  const allModules = () =>
-    onceIn(memo, "listResolve.modules", () =>
-      cms.call<{ modules: ModuleInfo[] }>("modules.list", {}),
-    );
+  const listIds = new Set(scope.listIds);
+  // The scope's lists only (#1880: a declared call reads what its scope
+  // names), once per pass and scope however many batches ask for them.
+  const scopeLists = () =>
+    onceIn(memo, `listResolve.lists:${[...listIds].sort().join(",")}`, async () => ({
+      lists: await perChunk([...listIds], async (slice) => {
+        const r = await cms.call<{
+          lists: { id: string; slug: string; name: string; type: string; items?: ListItem[] }[];
+        }>("lists.list", { ids: slice, includeItems: true });
+        return r.lists;
+      }),
+    }));
   const defaultCode = [...deps.locales.values()].find((l) => l.is_default)?.code ?? null;
   const nonDefault = [...deps.locales.values()].filter((l) => !l.is_default).map((l) => l.code);
   // A variant row of a language the registry no longer has is no variant.
   const known = (v: PageVariantRow | undefined): PageVariantRow | undefined =>
     v && deps.locales.has(v.locale_code) ? v : undefined;
-  const listIds = new Set(scope.listIds);
 
   // 1. The shared lists, and which of the instances hold local lists on
   //    which pages.
   const [lists, placed] = await Promise.all([
-    listIds.size > 0 ? allLists() : { lists: [] },
+    listIds.size > 0 ? scopeLists() : { lists: [] },
     perChunk(scope.contentInstanceIds, async (slice) => {
       const r = await cms.call<{
         listInstances: { contentInstanceId: string; pageIds: string[] }[];
@@ -174,18 +174,25 @@ async function loadScopedListState(
     }),
   ]);
   const pagesOfInstance = new Map(placed.map((r) => [r.contentInstanceId, r.pageIds]));
-  const [instances, modules] =
+  const instances =
     pagesOfInstance.size > 0
-      ? await Promise.all([
-          perChunk([...pagesOfInstance.keys()], async (slice) => {
-            const r = await cms.call<{ instances: InstanceInfo[] }>("content_instances.list", {
-              ids: slice,
-            });
-            return r.instances;
-          }),
-          allModules(),
-        ])
-      : [[] as InstanceInfo[], { modules: [] as ModuleInfo[] }];
+      ? await perChunk([...pagesOfInstance.keys()], async (slice) => {
+          const r = await cms.call<{ instances: InstanceInfo[] }>("content_instances.list", {
+            ids: slice,
+          });
+          return r.instances;
+        })
+      : [];
+  // The modules of those contents only (#1880: what shapes a content's local
+  // list is its own module, which every page showing the content renders).
+  const moduleIds = [...new Set(instances.map((i) => i.moduleId))].sort();
+  const modules = await onceIn(memo, `listResolve.modules:${moduleIds.join(",")}`, async () => ({
+    modules: await perChunk(
+      moduleIds,
+      async (slice) =>
+        (await cms.call<{ modules: ModuleInfo[] }>("modules.list", { moduleIds: slice })).modules,
+    ),
+  }));
 
   // 2. The variants of the pages those instances sit on (shared with the
   //    render pass's link_resolve).

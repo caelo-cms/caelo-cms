@@ -178,3 +178,24 @@ describe("prepareJobModeInstall — a resumed install's Owner email", () => {
     expect(args).toContain("nonInteractive: opts.nonInteractive");
   });
 });
+
+describe("showResult — the summary the operator sees", () => {
+  // showResult runs gcloud, so what it hands the summary is pinned on the source.
+  const source = readFileSync(join(import.meta.dir, "gcp-install-job.ts"), "utf8");
+  const body = source.slice(
+    source.indexOf("async function showResult("),
+    source.indexOf("export async function launchInstallJob("),
+  );
+
+  it("reads the staging host from the job's status, which the stack's outputs do not carry", () => {
+    expect(body).toContain("readInstallJobStatus(opsBucketName(projectId), realSyncGcloud)");
+    expect(body).toContain("status?.dnsRecords");
+    expect(body).toContain("status?.stagingProblem");
+  });
+
+  it("names staging, the admin and the catch-all trap", () => {
+    for (const block of ["stagingHostLines(", "adminHostLines(", "catchAllLines("]) {
+      expect(body).toContain(block);
+    }
+  });
+});

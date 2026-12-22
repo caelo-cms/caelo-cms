@@ -9,17 +9,19 @@
  * | module on up to `fullMax` pages                  | fully, on each                       |
  * | module on up to `reducedMax` pages               | reduced, on each                     |
  * | module on more, or on more than half (from 11)   | only on its home page (else not)     |
- * | header, navigation, footer (layout chrome)       | text only on its home page; links    |
- * |                                                  | describe their targets (anchor text) |
+ * | header, navigation, footer (layout chrome)       | text never (S3, #1876: the feed      |
+ * |                                                  | hands chrome apart, once per part);  |
+ * |                                                  | links describe their targets         |
  * | form fields, labels and buttons                  | never                                |
  * | template blocks (the page's own values)          | always                               |
  * | plugin regions, noindex, 404, results page,      | never (the page is not a result)     |
  * | excluded pages                                   |                                      |
  *
  * An explicit mode on the content instance, then on the module, wins over
- * the automatic rule. The thresholds are placement steps the host knows
- * (`pageOutputObserver.placementSteps`), so a module crossing one makes the
- * same Stage deliver every page it is on again.
+ * the automatic rule, except in the layout: its chrome never counts as a
+ * page's text (the settings' texts say so). The thresholds are placement steps the host knows
+ * (`contentFeed` subscription `placementSteps`), so a module crossing one
+ * makes the same Stage deliver every page it is on again.
  */
 
 import { type PageOutputFacts, type PageOutputModule, placementStep } from "@caelo-cms/plugin-sdk";
@@ -69,6 +71,9 @@ export function moduleWeighting(
   moduleSettings: ModuleSettings | undefined,
   instanceMode: SearchMode | undefined,
 ): ModuleVerdict {
+  // S3 (#1876): the layout's chrome is never a page's text, whatever its
+  // settings; its links describe the pages they point to (anchors).
+  if (m.zone === "layout") return { weighting: "none", reason: "chrome" };
   const homePage = moduleSettings?.homePage ?? null;
   const explicit =
     instanceMode && instanceMode !== "auto" ? instanceMode : (moduleSettings?.mode ?? "auto");
@@ -78,11 +83,6 @@ export function moduleWeighting(
         ? { weighting: "full", reason: "home-page" }
         : { weighting: "none", reason: homePage ? "not-home-page" : "no-home-page" };
     return { weighting: explicit === "never" ? "none" : explicit, reason: "explicit" };
-  }
-  if (m.zone === "layout") {
-    return homePage === pageId
-      ? { weighting: "full", reason: "home-page" }
-      : { weighting: "none", reason: "chrome" };
   }
   if (m.zone === "template") return { weighting: "full", reason: "template" };
   // What repeats is the content, not the design: a text module with each
@@ -115,7 +115,11 @@ export function pageExclusion(
 /** Text sources that count: visible text, code and image descriptions. */
 const COUNTED_SOURCES = new Set(["text", "literal", "alt"]);
 
-/** Whether one text run can count at all (before its module's weighting). */
+/**
+ * Whether one text run can count at all (before its module's weighting).
+ * A plugin's page data (approved comments, a rating: a page-data region,
+ * `pluginSlug`) is the visitors' or the plugin's words, not the page's.
+ */
 export function textMayCount(t: PageOutputFacts["texts"][number]): boolean {
   return (
     t.pluginSlug === null &&

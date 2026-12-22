@@ -38,18 +38,19 @@ import {
   RECORD_TOO_LARGE_RULE,
   siteNodeId,
 } from "@caelo-cms/shared";
+import { DECLARED_ROWS_WIRE_BYTES, PLUGIN_CALL_ARGS_BYTES } from "./call-wire-budget.js";
 import { compositionCalls } from "./composition-calls.js";
 import {
   isPluginDisabled,
   loadedPlugins,
   type RenderScope,
-  renderInvocation,
   runPluginOperation,
 } from "./dispatch.js";
 import { resolveTargetPageUrls } from "./head-composition.js";
 import { checkPluginMedia, describePluginMedia } from "./plugin-values.js";
 import type { PublicUrlContext } from "./public-urls.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
+import { runRenderCall } from "./render-own-rows.js";
 import {
   type CheckedPageAnswer,
   type CheckedRef,
@@ -67,6 +68,11 @@ export interface CollectedStructuredData {
   readonly parts: Map<string, GraphContribution[]>;
   /** pageId → the `plugin-value-refused` markers of what core refused. */
   readonly refused: Map<string, string[]>;
+  /**
+   * #1880 — pageId → the other pages its parts name (whose URLs it shows):
+   * what the build records of them for it (their entry and address keys).
+   */
+  readonly named: Map<string, string[]>;
 }
 
 /** The pages a render asks about, and what they name. */
@@ -98,13 +104,19 @@ export async function collectStructuredData(
   input: StructuredDataInput,
   opts: PublicUrlContext & RenderScope,
 ): Promise<CollectedStructuredData> {
-  const out: CollectedStructuredData = { parts: new Map(), refused: new Map() };
+  const out: CollectedStructuredData = { parts: new Map(), refused: new Map(), named: new Map() };
   if (input.pages.length === 0) return out;
   const plugins = contributors();
   if (plugins.length === 0) return out;
 
   const refuse = (slug: string, r: StructuredDataRefusal) => {
-    const marker = pluginValueRefusedMarker(slug, PLUGIN_STRUCTURED_DATA_POINT, r.field, r.rule);
+    const marker = pluginValueRefusedMarker(
+      slug,
+      PLUGIN_STRUCTURED_DATA_POINT,
+      r.field,
+      r.rule,
+      r.mediaId ?? null,
+    );
     const list = out.refused.get(r.pageId) ?? [];
     if (!list.includes(marker)) list.push(marker);
     out.refused.set(r.pageId, list);
@@ -115,8 +127,13 @@ export async function collectStructuredData(
   const answers: { slug: string; pages: ReadonlyMap<string, CheckedPageAnswer> }[] = [];
   // Calls by count and by wire size (composition-calls.ts); a page too large
   // for any call is refused for every plugin, never left out unsaid.
-  const { calls, oversized } = compositionCalls(input);
+  const full = compositionCalls(input);
+  // #1880 — a sandboxed plugin that declares its reads gets them in the same
+  // one message: its calls keep room for them (call-wire-budget.ts).
+  const roomy = compositionCalls(input, PLUGIN_CALL_ARGS_BYTES - DECLARED_ROWS_WIRE_BYTES);
   for (const lp of plugins) {
+    const { calls, oversized } =
+      lp.tier === 2 && lp.definition.renderOwnRows?.structuredData !== undefined ? roomy : full;
     const operationName = lp.definition.structuredDataOperation as string;
     const label = `structured-data: ${lp.slug}.${operationName}`;
     for (const page of oversized) {
@@ -124,13 +141,22 @@ export async function collectStructuredData(
     }
     for (const call of calls) {
       const asked = new Set(call.pages.map((p) => p.pageId));
-      const r = await runPluginOperation({
-        invocation: renderInvocation(opts),
-        pluginSlug: lp.slug,
-        operationName,
-        args: call.args,
-        maxAnswerBytes: STRUCTURED_DATA_ANSWER_MAX_BYTES,
-      });
+      // #1880 — under the point's declared reads, when it declares them.
+      const r = await runRenderCall(
+        lp,
+        "structuredData",
+        [...asked],
+        opts,
+        (declared) =>
+          runPluginOperation({
+            invocation: declared.invocation,
+            pluginSlug: lp.slug,
+            operationName,
+            args: { ...(call.args as object), ...declared.args },
+            maxAnswerBytes: STRUCTURED_DATA_ANSWER_MAX_BYTES,
+          }),
+        { callArgs: call.args },
+      );
       const tooLarge = r.ok
         ? Buffer.byteLength(JSON.stringify(r.value ?? null)) > STRUCTURED_DATA_ANSWER_MAX_BYTES
         : r.error.message.includes("SandboxAnswerTooLarge");
@@ -163,18 +189,23 @@ export async function collectStructuredData(
   const pageIds = new Set(input.pages.map((p) => p.pageId.toLowerCase()));
   const mediaIds = new Set<string>();
   for (const a of answers) {
-    for (const part of a.pages.values()) {
+    for (const [pageId, part] of a.pages) {
+      const own = new Set<string>();
       for (const value of part.webPage.values()) {
-        pagesNamedBy(value, pageIds);
+        pagesNamedBy(value, own);
         mediaNamedBy(value, mediaIds);
       }
       for (const node of part.nodes) {
-        if (node.id.page !== null) pageIds.add(node.id.page);
+        if (node.id.page !== null) own.add(node.id.page);
         for (const value of node.props.values()) {
-          pagesNamedBy(value, pageIds);
+          pagesNamedBy(value, own);
           mediaNamedBy(value, mediaIds);
         }
       }
+      for (const id of own) pageIds.add(id);
+      own.delete(pageId.toLowerCase());
+      if (own.size > 0)
+        out.named.set(pageId, [...new Set([...(out.named.get(pageId) ?? []), ...own])]);
     }
   }
   const { urls: resolved, overridden } = await resolveTargetPageUrls([...pageIds], opts);
@@ -207,7 +238,7 @@ export async function collectStructuredData(
       const webPage: Record<string, unknown> = {};
       for (const [name, value] of part.webPage) {
         const v = resolver.value(value);
-        if ("rule" in v) refuse(a.slug, { pageId, field: name, rule: v.rule });
+        if ("rule" in v) refuse(a.slug, { pageId, field: name, ...v });
         else webPage[name] = v.json;
       }
       const nodes: Record<string, unknown>[] = [];
@@ -223,7 +254,7 @@ export async function collectStructuredData(
         };
         for (const [name, value] of node.props) {
           const v = resolver.value(value);
-          if ("rule" in v) refuse(a.slug, { pageId, field: name, rule: v.rule });
+          if ("rule" in v) refuse(a.slug, { pageId, field: name, ...v });
           else json[name] = v.json;
         }
         nodes.push(json);
@@ -242,6 +273,9 @@ export async function collectStructuredData(
 }
 
 /** Turns checked values into the JSON core writes, for one page. */
+/** A value the vocabulary refuses: the rule, and the image a media rule refused. */
+type Refused = { readonly rule: string; readonly mediaId?: string };
+
 class ValueResolver {
   constructor(
     private readonly siteBaseUrl: string,
@@ -251,7 +285,7 @@ class ValueResolver {
     private readonly ownHosts: ReadonlySet<string>,
   ) {}
 
-  value(value: CheckedValue): { json: unknown } | { rule: string } {
+  value(value: CheckedValue): { json: unknown } | Refused {
     if (value.k !== "list") return this.scalar(value);
     const json: unknown[] = [];
     for (const item of value.items) {
@@ -262,7 +296,7 @@ class ValueResolver {
     return { json };
   }
 
-  private ref(ref: CheckedRef): { json: unknown } | { rule: string } {
+  private ref(ref: CheckedRef): { json: unknown } | Refused {
     if ("core" in ref) {
       switch (ref.core) {
         case "organization":
@@ -280,7 +314,7 @@ class ValueResolver {
       : { json: { "@id": pageNodeId(url, ref.fragment) } };
   }
 
-  private scalar(value: CheckedScalar): { json: unknown } | { rule: string } {
+  private scalar(value: CheckedScalar): { json: unknown } | Refused {
     switch (value.k) {
       case "text":
       case "number":
@@ -296,7 +330,7 @@ class ValueResolver {
       }
       case "media": {
         const rule = this.mediaRules.get(value.id);
-        return rule ? { rule } : { json: { [MEDIA_PLACEHOLDER_KEY]: value.id } };
+        return rule ? { rule, mediaId: value.id } : { json: { [MEDIA_PLACEHOLDER_KEY]: value.id } };
       }
       case "url":
         return this.ownHosts.has(new URL(value.v).host)

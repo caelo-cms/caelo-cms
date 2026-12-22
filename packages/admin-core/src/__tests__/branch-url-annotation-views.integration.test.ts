@@ -63,9 +63,15 @@ const plugin = definePlugin({
   slug: SLUG,
   version: "0.1.0",
   tier: 1,
-  schema: {},
-  adminSchema: { tags: { page_id: "uuid", prefix: "string", note: "text" } },
-  requestedCapabilities: ["cms_admin_schema", "cms_admin", "url_slots"],
+  manifestFormat: 2,
+  tables: {
+    tags: {
+      description: "tags.",
+      columns: { page_id: "uuid", prefix: "string", note: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
+  requestedCapabilities: ["cms_admin", "url_slots"],
   urlAnnotationsOperation: "annotations",
   urlContributions: [
     {

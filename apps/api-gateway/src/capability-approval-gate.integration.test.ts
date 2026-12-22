@@ -32,7 +32,6 @@ import {
 import {
   bootstrap,
   bootstrapDispatchOnly,
-  registerGatewayOperations,
   resetDispatchOnlyHost,
   resetPluginHost,
   syncDispatchPlugins,
@@ -69,8 +68,17 @@ const gated = definePlugin({
   slug: SLUG,
   version: "1.0.0",
   tier: 1,
-  schema: { pings: { id: "uuid", pinged_at: "timestamp" } },
-  tableKinds: { pings: "visitor-state" },
+  manifestFormat: 2,
+  tables: {
+    pings: {
+      description: "One row per ping.",
+      columns: { pinged_at: "timestamp" },
+      direction: { collect: { within: "1h" } },
+      visitors: { insert: ["pinged_at"] },
+      retention: { live: "30d" },
+      dailyCap: 1000,
+    },
+  },
   requestedCapabilities: ["list_types"],
   publicOperations: [
     {
@@ -78,7 +86,7 @@ const gated = definePlugin({
       kind: "write" as const,
       captcha: "none" as const,
       input: z.looseObject({}),
-      reads: ["pings"],
+      reads: [],
       writes: ["pings"],
       // #1340 — declared: one row per ping.
       run: {
@@ -229,7 +237,6 @@ beforeAll(async () => {
   });
   await gatewayAdapter.verifyRoles();
   const registry = new OperationRegistry();
-  registerGatewayOperations(registry);
   setGatewayAdapter(gatewayAdapter);
   invalidateGatewaySettings();
   invalidateRateLimitSpecCache();

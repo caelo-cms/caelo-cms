@@ -22,7 +22,7 @@
  * latest one.
  *
  * The report also names a sign-in client Google IAP uses although Caelo has
- * none configured (`unmanagedSignInClientId`, migration 0960): the job
+ * none configured (`unmanagedSignInClientId`, migration 1235): the job
  * leaves it in place, and Settings → Google sign-in offers to take it over.
  */
 

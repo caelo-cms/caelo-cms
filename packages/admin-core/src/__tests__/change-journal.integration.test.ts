@@ -85,7 +85,12 @@ async function asSystem<T>(query: (tx: SQL) => Promise<T>): Promise<T> {
   }
 }
 
-/** The journal rows of one entity, oldest transaction first. */
+/**
+ * The journal rows of one entity, oldest transaction first. Table names in
+ * byte order: the database's collation would order `modules` before
+ * `module_snapshots` on glibc (Debian's postgres, Cloud SQL) and after it on
+ * musl (the Alpine image CI runs).
+ */
 async function journalOf(rowId: string): Promise<JournalRow[]> {
   return asSystem(
     (tx) =>
@@ -95,7 +100,7 @@ async function journalOf(rowId: string): Promise<JournalRow[]> {
              site_snapshot_id::text AS site_snapshot_id, prev_snapshot_id::text AS prev_snapshot_id,
              op_name
         FROM entity_changes WHERE row_id = ${rowId}
-       ORDER BY xid, table_name` as Promise<JournalRow[]>,
+       ORDER BY xid, table_name COLLATE "C"` as Promise<JournalRow[]>,
   );
 }
 
@@ -150,6 +155,29 @@ async function writeProbeRow(op: "insert" | "update" = "insert"): Promise<string
  */
 async function analyzeJournal(): Promise<void> {
   await asSystem((tx) => tx`ANALYZE entity_changes`);
+}
+
+/**
+ * #2043 — the planner's worst case for a read of in-flight rows: journal
+ * statistics of an older journal that holds no row of the kind read
+ * (20,000 rows of other kinds over 1,000 earlier transactions, analyzed),
+ * on a journal truncated since, as the per-file reset leaves it. On
+ * Postgres 16 an `xid = ANY(…)` under the kind filter
+ * then became a filter of a `(kind, xid)` scan by the kind alone, which
+ * read every row of the kind (68 and 129 buffers in the tests below; 70
+ * and 133 in the release gate of v0.12.38-rc.1). 17 takes both as index
+ * conditions either way.
+ */
+async function statisticsWithoutTheKind(): Promise<void> {
+  await adapter.withAdminTransaction(SYS, (tx) =>
+    tx.execute(sql`
+      INSERT INTO entity_changes (xid, table_name, row_id, kind, op)
+      SELECT (pg_current_xact_id()::text::bigint - 1000 + i / 20)::text::xid8, 't2043_stats',
+             i::text, (ARRAY['t2043_page', 't2043_module', 't2043_content'])[1 + i % 3], 'update'
+        FROM generate_series(1, 20000) i`),
+  );
+  await analyzeJournal();
+  await asSystem((tx) => tx`TRUNCATE entity_changes`);
 }
 
 /** Sequential scans of the journal so far in `tx`'s transaction. */
@@ -382,7 +410,12 @@ describe("#1267 — every committed change, on every path, is journaled", () => 
     );
     await op(SYS, "media.update_alt", { assetId, alt: "A journal" });
     const media = (await journalOf(assetId)).at(-1);
-    expect([media?.kind, media?.op, media?.changed_columns]).toEqual(["media", "update", ["alt"]]);
+    // Review of #1972 — an alt edit also dates the image (migration 1193).
+    expect([media?.kind, media?.op, media?.changed_columns]).toEqual([
+      "media",
+      "update",
+      ["alt", "updated_at"],
+    ]);
     expect(media?.op_name).toBe("media.update_alt");
 
     const defaults = await asSystem(
@@ -608,6 +641,7 @@ describe("#1267 — the journal never serialises writers and its cursor never sk
   it("a read costs what the cursor has not seen, even while a long transaction holds xmin back (#1392)", async () => {
     const name = `test:${crypto.randomUUID()}`;
     const filter = { kinds: ["redirect"] };
+    await statisticsWithoutTheKind();
     await adapter.withAdminTransaction(SYS, (tx) => registerConsumer(tx, name));
     // A long transaction with an xid holds every later snapshot's xmin at it,
     // as a plugin's first rebuild or a build does.
@@ -667,6 +701,7 @@ describe("#1267 — the journal never serialises writers and its cursor never sk
 
   it("a cache check costs what the mark has not seen; an in-flight writer's later commit invalidates it (#1392)", async () => {
     const filter = { kinds: ["redirect"] };
+    await statisticsWithoutTheKind();
     let release!: () => void;
     const released = new Promise<void>((r) => {
       release = r;

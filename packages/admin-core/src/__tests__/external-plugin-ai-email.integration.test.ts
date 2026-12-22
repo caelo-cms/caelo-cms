@@ -12,12 +12,11 @@
  * plugin without an AI grant carrying a cap cannot spend at all, parallel
  * reservations cannot overshoot, and a render cannot spend.
  *
- * Email (decision Q5 A): the plugin queues its reviewed templates (worker,
- * Owner panel, its declared double opt-in) and the drain delivers them
- * within the per-recipient cap; it cannot queue another plugin's template,
- * mail from a chat, use a link token minted for another plugin, or reach a
- * free-form `send`. An installation that needs mail is not approved while
- * the site has no working transport.
+ * Email: an installation that needs mail is not approved while the site
+ * has no working transport, and an unsubscribe token signed for the
+ * plugin says nothing about another plugin's list. Its declared mails
+ * (`ctx.email.send({ mail })`, #1735):
+ * external-plugin-declared-mail.integration.test.ts.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -28,15 +27,15 @@ import {
   loadedPlugins,
   resetPluginHost,
   runPluginOperation,
+  signMailUnsubscribeToken,
   verifyMailUnsubscribeToken,
 } from "@caelo-cms/plugin-host";
-import { manifestFromDefinition, type PluginInvocation } from "@caelo-cms/plugin-sdk";
+import type { PluginInvocation } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
 import { sql } from "drizzle-orm";
 import newsletter from "../../../plugins/newsletter/src/index.js";
 import { invalidateAllPricing } from "../ai/pricing-cache.js";
-import { drainOutboxOnce } from "../email/outbox.js";
 import { lockPluginRow } from "../locks.js";
 import { stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
@@ -55,15 +54,12 @@ const system = {
 };
 const PROVIDER = "t1729-provider";
 const MODEL = "t1729-model";
-const LIVE = "https://www.t1729.test";
 const SCHEMAS = ["ext-ai", "ext-ai-b", "ext-ai-none", "ext-mail", "ext-mail-gate"].map(
   (slug) => `plugin_${slug.replaceAll("-", "_")}`,
 );
 
 let adapter: DatabaseAdapter;
 const registry = new OperationRegistry();
-const sent: Array<{ to: string; subject: string }> = [];
-const realFetch = globalThis.fetch;
 let providerCalls = 0;
 
 /** Test-only reads and cleanup on their own connection, as the other spend suites do. */
@@ -149,7 +145,8 @@ function aiPlugin(slug: string, capMicrocents: number) {
       slug,
       version: "1.0.0",
       tier: 2,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: ["ask", "shape"],
       requestedCapabilities: ["ai_provider"],
       capabilityReasons: { ai_provider: "Summarise the operator's notes" },
@@ -202,7 +199,7 @@ beforeAll(async () => {
       registry,
       lockPluginRow,
       stagingAdapter: stagingPublicAdapter(STAGING_ADMIN_URL as string),
-      mailLinks: async () => ({ origin: LIVE, key: "ab".repeat(32) }),
+      mailLinks: async () => ({ key: "ab".repeat(32), environment: "live" }),
       aiProvider: {
         resolve: async () => ({ provider: PROVIDER, model: MODEL }),
         complete: async () => {
@@ -235,17 +232,9 @@ beforeAll(async () => {
     pluginsRoot: "/dev/null/unused",
     systemActorId: system.actorId,
   });
-  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    if (url !== "https://api.resend.com/emails") throw new Error(`unexpected fetch ${url}`);
-    const body = JSON.parse(String(init?.body)) as { to: string[]; subject: string };
-    sent.push({ to: body.to[0] ?? "", subject: body.subject });
-    return new Response(JSON.stringify({ id: `msg-${sent.length}` }), { status: 200 });
-  }) as typeof fetch;
 });
 
 afterAll(async () => {
-  globalThis.fetch = realFetch;
   resetPluginHost();
   await adapter.withAdminTransaction(system, async (tx) => {
     for (const schema of SCHEMAS)
@@ -254,7 +243,6 @@ afterAll(async () => {
       sql`UPDATE email_config SET transport = 'none', config_json = '{}' WHERE id = 1`,
     );
   });
-  await onDb(PUBLIC_ADMIN_URL as string, (tx) => tx`DELETE FROM mail_outbox`);
   await adapter.close();
 });
 
@@ -378,11 +366,17 @@ describe("#1729 ai_provider — an installed plugin spends under the cap approve
         slug: "ext-ai-none",
         version: "1.0.0",
         tier: 2,
-        schema: {},
-        adminSchema: { notes: { body: "text" } },
+        manifestFormat: 2,
+        tables: {
+          notes: {
+            description: "notes.",
+            columns: { body: "text" },
+            direction: { adminOnly: { draft: true } },
+          },
+        },
         operations: ["noop"],
-        requestedCapabilities: ["cms_admin_schema"],
-        capabilityReasons: { cms_admin_schema: "Keep notes" },
+        requestedCapabilities: [],
+        capabilityReasons: {},
       },
       `export default {slug:"ext-ai-none",version:"1.0.0",tier:2,operations:{noop:async()=>null}};`,
     );
@@ -447,66 +441,63 @@ describe("#1729 ai_provider — an installed plugin spends under the cap approve
   });
 });
 
-describe("#1729 email — an installed plugin queues its reviewed templates (Q5 A)", () => {
-  const base = manifestFromDefinition(newsletter);
-  /** The newsletter's double opt-in, as an installed plugin declares it. */
+describe("#1729 email — an installed plugin's mail needs a transport and its own tokens", () => {
+  /** A format-2 plugin that mails a list's recipients, with their unsubscribe link. */
   const mailManifest = (slug: string) => ({
     slug,
     version: "1.0.0",
     tier: 2,
-    schema: { subscribers: base.schema.subscribers },
-    tableKinds: { subscribers: "visitor-state" },
-    indexes: { schema: { subscribers: base.indexes?.schema?.subscribers } },
+    manifestFormat: 2,
+    tables: {
+      subscribers: {
+        description: "Who gets the plugin's note.",
+        columns: { email: "email", email_hash: "hash", unsubscribed_at: "timestamp_nullable" },
+        direction: {
+          both: { within: "1h", checks: { email_hash: "row", unsubscribed_at: "row" } },
+        },
+        visitors: { insert: ["email", "email_hash"], update: ["unsubscribed_at"] },
+        retention: { live: "forever" },
+        dailyCap: 1000,
+      },
+    },
     requires: ["email"],
     requestedCapabilities: ["email"],
-    capabilityReasons: { email: "Confirm sign-ups and send a note" },
-    mailTemplates: {
-      confirm_it: {
-        subject: "Confirm your sign-up",
-        body: ["Please confirm."],
-        link: { operation: "confirm", label: "Confirm", done: "Confirmed." },
+    capabilityReasons: { email: "Send a note to its subscribers" },
+    capabilityConstraints: { email: { maxDailySends: 100 } },
+    mails: {
+      note: {
+        description: "A note to one subscriber.",
+        on: { send: true },
+        to: { recipient: true },
+        template: { subject: "A note", text: ["Just a note. {{mail.unsubscribe_url}}"] },
       },
-      note: { subject: "A note", body: ["Just a note."] },
     },
     mailUnsubscribe: { operation: "leave", label: "Leave", done: "You left." },
-    publicOperations: (base.publicOperations ?? [])
-      .filter((op) => ["subscribe", "confirm", "unsubscribe"].includes(op.name))
-      .map((op) =>
-        op.name === "subscribe"
-          ? {
-              ...op,
-              // An installed plugin's schemas keep to the safe subset (no `pattern`).
-              inputJsonSchema: {
-                type: "object",
-                additionalProperties: false,
-                required: ["email"],
-                properties: {
-                  email: { type: "string", maxLength: 254, format: "email" },
-                  hp_address: { type: "string", maxLength: 500 },
-                },
-              },
-              run: {
-                action: "block",
-                block: "double-opt-in.subscribe",
-                options: { table: "subscribers", template: "confirm_it", hours: 48 },
-              },
-            }
-          : op.name === "unsubscribe"
-            ? { ...op, name: "leave" }
-            : op,
-      ),
-    operations: ["notify", "flood", "foreign", "link"],
+    publicOperations: [
+      {
+        name: "leave",
+        kind: "write",
+        captcha: "required",
+        rateLimit: { max: 10, windowSeconds: 60 },
+        inputJsonSchema: {
+          type: "object",
+          additionalProperties: false,
+          required: ["token"],
+          properties: { token: { type: "string", maxLength: 128 } },
+        },
+        reads: ["subscribers"],
+        writes: ["subscribers"],
+        run: {
+          action: "block",
+          block: "mail.unsubscribe",
+          options: { table: "subscribers", column: "unsubscribed_at" },
+        },
+      },
+    ],
+    operations: ["noop"],
   });
-  const mailSource = (
-    slug: string,
-  ) => `export default {slug:"${slug}",version:"1.0.0",tier:2,operations:{
-    notify: async (ctx, args) => { await ctx.email.queue({ template: "note", to: args.to }); return typeof ctx.email.send; },
-    flood: async (ctx, args) => { for (let i = 0; i < 30; i++) await ctx.email.queue({ template: "note", to: args.to }); return 30; },
-    foreign: async (ctx) => { await ctx.email.queue({ template: "confirm_subscription", to: "x@example.test" }); },
-    link: async (ctx, args) => ctx.email.unsubscribeLink({ recipientId: args.recipientId }),
-  }};`;
-  const drain = () =>
-    drainOutboxOnce({ registry, adapter, publicAdapter: adapter, environment: "live" });
+  const mailSource = (slug: string) =>
+    `export default {slug:"${slug}",version:"1.0.0",tier:2,operations:{noop:async()=>null}};`;
 
   it("is not approved while the site has no working mail transport", async () => {
     await adapter.withAdminTransaction(system, (tx) =>
@@ -529,103 +520,22 @@ describe("#1729 email — an installed plugin queues its reviewed templates (Q5 
     expect(grants).toHaveLength(0);
   });
 
-  it("queues a template from a worker; the drain delivers it, within the per-recipient cap", async () => {
-    await adapter.withAdminTransaction(system, async (tx) => {
-      await tx.execute(sql`UPDATE site_defaults SET site_base_url = ${LIVE} WHERE id = 1`);
-      await tx.execute(sql`UPDATE email_config SET transport = 'resend', from_address = 'noreply@t1729.test',
-               config_json = '{"apiKey":"re_test_key"}' WHERE id = 1`);
-      await tx.execute(sql`DELETE FROM public_mail_deliveries`);
-    });
-    await onDb(PUBLIC_ADMIN_URL as string, (tx) => tx`DELETE FROM mail_outbox`);
-    const { pluginId } = await install(mailManifest("ext-mail"), mailSource("ext-mail"));
-    const worker = { origin: "worker" as const, actorId: system.actorId };
-    const r = await run("ext-mail", "notify", worker, { to: "Reader@Example.test" });
-    if (!r.ok) throw new Error(JSON.stringify(r.error));
-    // There is no free-form send in the sandbox.
-    expect(r.value).toBe("undefined");
-    const rows = await onDb(
-      PUBLIC_ADMIN_URL as string,
-      (tx) => tx`SELECT plugin_id::text AS plugin_id, template, recipient FROM mail_outbox`,
+  it("an unsubscribe token is signed for this plugin only (adversarial)", async () => {
+    await adapter.withAdminTransaction(system, (tx) =>
+      tx.execute(sql`UPDATE email_config SET transport = 'resend', from_address = 'noreply@t1729.test',
+               config_json = '{"apiKey":"re_test_key"}' WHERE id = 1`),
     );
-    expect(rows).toEqual([
-      { plugin_id: pluginId, template: "note", recipient: "reader@example.test" },
-    ]);
-    sent.length = 0;
-    expect((await drain()).sent).toBe(1);
-    expect(sent).toEqual([{ to: "reader@example.test", subject: "A note" }]);
-    // A flood to one address gets no more than the per-recipient cap (5 a day, 0611).
-    const flood = await run("ext-mail", "flood", worker, { to: "victim@example.test" });
-    expect(flood.ok).toBe(true);
-    sent.length = 0;
-    await drain();
-    expect(sent.length).toBeGreaterThan(0);
-    expect(sent.length).toBeLessThanOrEqual(5);
-  });
-
-  it("refuses another plugin's template and a chat call (adversarial)", async () => {
-    const foreign = await run("ext-mail", "foreign", { origin: "worker", actorId: system.actorId });
-    expect(foreign.ok ? "" : JSON.stringify(foreign.error)).toContain(
-      'declares no mail template \\"confirm_subscription\\"',
-    );
-    const person = await owner();
-    const session = (await call(
-      "chat.create_session",
-      { isolation: "experiment", title: "t1729 mail from a chat" },
-      person,
-    )) as { chatSessionId: string; chatBranchId: string };
-    const chat = await run(
-      "ext-mail",
-      "notify",
-      {
-        origin: "chat",
-        actorId: system.actorId,
-        operatorActorId: person.actorId,
-        chatBranchId: session.chatBranchId,
-        chatTaskId: session.chatSessionId,
-      },
-      { to: "a@example.test" },
-    );
-    expect(chat.ok ? "" : JSON.stringify(chat.error)).toContain("cannot mail from a chat call");
-  });
-
-  it("an unsubscribe link is signed for this plugin only (adversarial)", async () => {
-    const recipientId = crypto.randomUUID();
-    const r = await run(
-      "ext-mail",
-      "link",
-      { origin: "worker", actorId: system.actorId },
-      { recipientId },
-    );
-    if (!r.ok) throw new Error(JSON.stringify(r.error));
-    const url = new URL(String(r.value));
-    expect(`${url.origin}${url.pathname}`).toBe(`${LIVE}/api/_caelo/mail-link/ext-mail/leave`);
-    const token = url.searchParams.get("token");
+    await install(mailManifest("ext-mail"), mailSource("ext-mail"));
     const infra = {
       adapter,
       registry,
-      mailLinks: async () => ({ origin: LIVE, key: "ab".repeat(32) }),
+      mailLinks: async () => ({ key: "ab".repeat(32), environment: "live" as const }),
     };
     const own = loadedPlugins.bySlug("ext-mail") as LoadedPlugin;
+    const token = await signMailUnsubscribeToken(own, infra, crypto.randomUUID());
     expect(await verifyMailUnsubscribeToken(own, infra, token)).toBe(true);
     // The same token says nothing about another plugin's list.
     const other = { ...own, slug: "newsletter", definition: newsletter } as unknown as LoadedPlugin;
     expect(await verifyMailUnsubscribeToken(other, infra, token)).toBe(false);
-  });
-
-  it("a visitor's double opt-in queues the plugin's confirmation template", async () => {
-    await onDb(PUBLIC_ADMIN_URL as string, (tx) => tx`DELETE FROM mail_outbox`);
-    const r = await run(
-      "ext-mail",
-      "subscribe",
-      { origin: "system", actorId: system.actorId },
-      { email: "fan@example.test" },
-    );
-    if (!r.ok) throw new Error(JSON.stringify(r.error));
-    expect(r.value).toEqual({ awaitingConfirm: true });
-    const rows = await onDb(
-      PUBLIC_ADMIN_URL as string,
-      (tx) => tx`SELECT template, recipient FROM mail_outbox`,
-    );
-    expect(rows).toEqual([{ template: "confirm_it", recipient: "fan@example.test" }]);
   });
 });

@@ -56,6 +56,46 @@ export function fixedNotFound(): Response {
   });
 }
 
+/**
+ * The fixed 404 as a page a person can read, for a browser that opened a
+ * site address (server.ts): never raw JSON on a site address. A site
+ * address reaches this service only over an old route: on gcp-firebase, the
+ * staging host's Cloud Run domain mapping from before #1330, which leads
+ * here. The converge sends that host on to the staging site while it keeps
+ * the mapping, so a person sees this page only when that is missing. It
+ * names the fix the Owner takes in the Caelo admin, not a command, and
+ * nothing of the request goes into it.
+ *
+ * @param updatesUrl Settings → Updates in the admin (`<admin origin>/settings/updates`),
+ *   or null when this service does not know the admin's origin
+ */
+export function siteAddressNotServed(updatesUrl: string | null): Response {
+  const where = updatesUrl
+    ? `<a href="${updatesUrl}">Settings → Updates</a>`
+    : "Settings → Updates";
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>This address is not served here</title></head>
+<body><main>
+<h1>This address is not served here</h1>
+<p>This address still points at an old route of this Caelo site. If it is the site's staging address: the staging site moved, and the address answers again once its DNS records point at the new place.</p>
+<p>Site owner: in the Caelo admin, ${where} shows the DNS records to set at your domain's registrar.</p>
+</main></body></html>
+`;
+  return new Response(html, {
+    status: 404,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+      "x-frame-options": "DENY",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "cache-control": "no-store",
+    },
+  });
+}
+
 /** A JSON response with CORS and `no-store` (tokens and metadata must not sit in shared caches). */
 export function json(body: unknown, status = 200, extra?: Record<string, string>): Response {
   const headers = withCors(new Headers(extra));

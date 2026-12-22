@@ -232,6 +232,11 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
   "email_config.list_pending": PENDING_QUEUE,
   "domains.list_pending": PENDING_QUEUE,
   "redirects.list_pending": PENDING_QUEUE,
+  "plugins.offered_release_changes": {
+    kind: "covered",
+    by: ["get_caelo_update"],
+    note: "#1894 — Settings → Updates' read; `platform_updates.get` (get_caelo_update) carries the same offered plugin changes",
+  },
   "plugins.list_approvals": {
     kind: "covered",
     by: ["list_plugins"],
@@ -259,6 +264,11 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
       "chat-runner fixes which plugin skills a chat's pinned `# Skills` index left out (#1008)",
   },
   "chat.mark_message_interrupted": { kind: "internal", reason: "chat-runner abort bookkeeping" },
+  "plugins.stage_installation_version": {
+    kind: "covered",
+    by: ["submit_plugin"],
+    note: "the transaction step of plugins.stage_installation (#1845), which submit_plugin calls: it stages the artifact, then measures it before activation outside the transaction",
+  },
   "plugins.unseen_draft_rows": {
     kind: "internal",
     reason:
@@ -314,6 +324,11 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
     kind: "internal",
     reason: "tool-call idempotency cache (chat-runner + mcp.execute_tool)",
   },
+  "skills.loaded_in_chats": {
+    kind: "internal",
+    reason:
+      "backing read of Live Edit's workflow chips: a new plugin's workflow is offered until a chat loaded it; the agent loads skills with load_skill and has nothing to ask here",
+  },
   "chat.lookup_tool_result": {
     kind: "internal",
     reason: "tool-call idempotency cache (chat-runner + mcp.execute_tool)",
@@ -332,7 +347,6 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
   "chat.rename_session": { kind: "internal", reason: "chat sidebar UI (session title)" },
   "chat.archive_session": { kind: "internal", reason: "chat sidebar UI (session lifecycle)" },
   "chat.branch_edited_modules": { kind: "internal", reason: "/edit preview + pending-changes UI" },
-  "chat.branch_edited_entities": { kind: "internal", reason: "/edit preview + pending-changes UI" },
   "chat.branch_change_count": { kind: "internal", reason: "/edit toolbar pending-changes pill" },
   "chat.list_active_pages": {
     kind: "internal",
@@ -365,10 +379,6 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
     kind: "internal",
     reason:
       "pre-v0.12 placement-content read kept for plugin actors (#397); the AI reads placement content through content_instances",
-  },
-  "snapshots.publish_impact_pages": {
-    kind: "internal",
-    reason: "publish dialog read; publishing a chat is the operator's review step",
   },
   "ai_providers.get_mode": {
     kind: "internal",
@@ -410,16 +420,6 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
     reason:
       "subagent run ledger for the chat UI; spawn_subagent(s) returns the child's result to the AI",
   },
-  "comment_archive.insert": {
-    kind: "internal",
-    reason:
-      "plugin-owned moderation path: reached through the comments plugin's own tool when that plugin is active",
-  },
-  "comment_archive.list_for_page": {
-    kind: "internal",
-    reason:
-      "plugin-owned moderation path: reached through the comments plugin's own tool when that plugin is active",
-  },
   // Data imports (docs/data-imports.md): the pipeline's steps. The AI
   // reaches them through import_<kind> and undo_data_import, which run the
   // whole pipeline (data-imports/run.ts) in one call.
@@ -447,13 +447,14 @@ export const AI_OP_EXCEPTIONS: Readonly<Record<string, AiOpException>> = {
     kind: "internal",
     reason: "the last step of undo_data_import, after the kind removed its rows",
   },
+  "plugin_tables.remove_import_rows": {
+    kind: "internal",
+    reason:
+      "a step of undo_data_import: the rows an undone import stamped in its plugin's format-2 tables (#1893)",
+  },
   "data_uploads.get": {
     kind: "internal",
     reason: "the import pipeline reads the uploads import_<kind> names",
-  },
-  "comment_archive.stats_many": {
-    kind: "internal",
-    reason: "the comments plugin's bake and signature read it during a build; no AI tool needs it",
   },
   "telemetry.get": {
     kind: "internal",

@@ -101,6 +101,12 @@ export {
 export { REMOVE_HIDDEN_ELEMENTS_SCRIPT } from "./hidden-elements.js";
 export { htmlToMarkdown } from "./html-to-markdown.js";
 export {
+  type CdpSession,
+  type IsolatedWorld,
+  type IsolatedWorldPage,
+  openIsolatedWorld,
+} from "./isolated-world.js";
+export {
   type ProposedModuleBlock,
   rebuiltHeaderHasLogoRef,
   type SourceLogoSignal,

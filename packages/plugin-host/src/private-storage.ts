@@ -19,11 +19,13 @@
  * main and on a branch (the overlay comes from JSON snapshots).
  */
 
+import { externalArtifactDigest } from "@caelo-cms/plugin-sandbox/artifact";
 import { privateReadColumns } from "@caelo-cms/plugin-sandbox/schema";
 import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { loadBranchOverlay } from "./branch-overlay.js";
+import { type ImportView, importedRowShownSql } from "./import-rows.js";
 import {
   emitPluginRowSnapshot,
   emitPluginRowSnapshots,
@@ -77,6 +79,50 @@ function snapshotRef(ctx: ExecutionContext, t: Target, rowId: string) {
   return { pluginId: ctx.pluginId, schema: t.schema, table: t.table, rowId };
 }
 
+/**
+ * Epic #1893 — contexts of writes to a table without a draft (a format-2
+ * `collect`, `both`, `publish now` or `adminOnly { draft: false }` table):
+ * they act on main at once, also from a chat, take no row lock and record
+ * no snapshot (docs/branch-aware-plugin-storage.md). The audit row of the
+ * plugin operation and the change journal record them.
+ */
+const NO_DRAFT_CONTEXTS = new WeakSet<ExecutionContext>();
+
+/** The context a write to a table without a draft runs with: no branch, no snapshot. */
+export function noDraftContext(ctx: ExecutionContext): ExecutionContext {
+  const { chatBranchId: _branch, chatTaskId: _task, ...rest } = ctx;
+  const out: ExecutionContext = { ...rest };
+  NO_DRAFT_CONTEXTS.add(out);
+  return out;
+}
+
+/** Whether a write under `ctx` records plugin row snapshots (every write but one to a table without a draft). */
+export function recordsRowSnapshots(ctx: ExecutionContext): boolean {
+  return !NO_DRAFT_CONTEXTS.has(ctx);
+}
+
+/**
+ * Epic #1893 — a write may skip the draft only on a table the database
+ * itself keeps off every branch (`caelo_never_branched`, plugin-sandbox
+ * tables-schema.ts), so a call cannot write a draft table's main line
+ * from a chat by claiming it has no draft.
+ *
+ * @returns null when the table has no draft, else the reason
+ */
+export async function noDraftRefusal(
+  tx: TransactionRunner,
+  t: Target,
+  operation: string,
+): Promise<string | null> {
+  const rows = (await tx.execute(sql`
+    SELECT 1 AS ok FROM pg_constraint
+     WHERE conrelid = to_regclass(${`"${t.schema}"."${t.table}"`}) AND conname = 'caelo_never_branched'
+  `)) as unknown as unknown[];
+  return rows.length > 0
+    ? null
+    : `${operation}: ${t.table} has a draft — its writes from a chat land on the chat's branch`;
+}
+
 async function snapshot(
   tx: TransactionRunner,
   ctx: ExecutionContext,
@@ -85,6 +131,7 @@ async function snapshot(
   rowId: string,
   state: PluginRowState,
 ): Promise<void> {
+  if (!recordsRowSnapshots(ctx)) return;
   await emitPluginRowSnapshot(tx, {
     ...snapshotRef(ctx, t, rowId),
     actorId: ctx.snapshotActorId ?? ctx.actorId,
@@ -305,6 +352,7 @@ export async function privateUpdateMany(
       rowIds.filter((id) => !found.has(id)),
     );
   }
+  if (!recordsRowSnapshots(ctx)) return { ok: true, value: { updated: rows.length } };
   await emitPluginRowSnapshots(tx, {
     ...header,
     rows: rows.map((r) => ({ rowId: r.id, state: rowToState(r.row) })),
@@ -416,18 +464,21 @@ function jsonEqual(a: unknown, b: unknown): boolean {
 }
 
 /**
- * May this plugin touch its private storage right now? Runs first in every
+ * May this plugin touch its own tables right now? Runs first in every
  * private storage operation, in the operation's own transaction: it holds
- * the plugin's registry row `FOR SHARE`, so disabling the plugin or
- * revoking its grant (both lock that row) waits for an accepted write to
- * commit, and no write starts after the revocation committed.
+ * the plugin's registry row `FOR SHARE`, so disabling the plugin (which
+ * locks that row) waits for an accepted write to commit, and no write
+ * starts after the change committed.
  *
- * A plugin installed as an external artifact additionally needs an
- * unrevoked `cms_admin_schema` receipt for the artifact it runs
- * (CMS_REQUIREMENTS §14.5).
+ * Every plugin holds its own `tables` without a grant (epic #1893); a
+ * plugin installed as an external artifact may touch them only while that
+ * exact artifact is the active one (CMS_REQUIREMENTS §14.5): the active
+ * installation version, or — for a package that asks for no capability,
+ * which the Owner activates without an installation review
+ * (`plugins.activate`) — the artifact its registry row holds.
  *
  * A read (`access: "read"`) checks the same state without the lock: there
- * is no write for a revocation to wait for.
+ * is no write for a change to wait for.
  *
  * @returns null when allowed, else the reason
  */
@@ -436,23 +487,19 @@ export function privateStorageRefusal(
   ctx: ExecutionContext,
   access: "read" | "write" = "write",
 ): Promise<string | null> {
-  return privateGrantRefusal(tx, ctx, "cms_admin_schema", access);
+  return privateGrantRefusal(tx, ctx, null, access);
 }
 
 /**
- * The same check for any author-side grant (`cms_admin_schema`,
- * `private_files`): plugin active, and — for an installed artifact — that
- * exact artifact active with an unrevoked receipt for `capability`.
+ * The same check for an author-side grant (`private_files`, …): plugin
+ * active, and — for an installed artifact — that exact artifact active
+ * with an unrevoked receipt for `capability`. `null`: the plugin's own
+ * tables, which need no receipt.
  */
 export async function privateGrantRefusal(
   tx: TransactionRunner,
   ctx: ExecutionContext,
-  capability:
-    | "cms_admin_schema"
-    | "private_files"
-    | "image_generation"
-    | "font_assets"
-    | "site_media_read",
+  capability: "private_files" | "image_generation" | "font_assets" | "site_media_read" | null,
   access: "read" | "write" = "write",
 ): Promise<string | null> {
   if (!ctx.pluginId) return "no plugin id on the context";
@@ -465,13 +512,16 @@ export async function privateGrantRefusal(
     SELECT status FROM plugins WHERE id = ${ctx.pluginId}::uuid ${lock}
   `)) as unknown as { status: string }[];
   if (plugin[0]?.status !== "active") return "the plugin is not active";
-  const rows = (await tx.execute(sql`
-    SELECT v.artifact_digest,
-           EXISTS (
+  const granted =
+    capability === null
+      ? sql`true`
+      : sql`EXISTS (
              SELECT 1 FROM plugin_capability_grants g
              WHERE g.plugin_id = v.plugin_id AND g.artifact_digest = v.artifact_digest
                AND g.capability = ${capability} AND g.revoked_at IS NULL
-           ) AS granted
+           )`;
+  const rows = (await tx.execute(sql`
+    SELECT v.artifact_digest, ${granted} AS granted
     FROM plugin_installation_versions v
     WHERE v.plugin_id = ${ctx.pluginId}::uuid AND v.status = 'active'
   `)) as unknown as { artifact_digest: string; granted: boolean }[];
@@ -479,13 +529,17 @@ export async function privateGrantRefusal(
   if (ctx.pluginArtifactDigest !== undefined) {
     // An installed artifact may write only while it is the active,
     // granted one — not a successor finalised while it was running.
-    if (!active || active.artifact_digest !== ctx.pluginArtifactDigest) {
+    const running = active
+      ? active.artifact_digest
+      : capability === null
+        ? await registryArtifactDigest(tx, ctx.pluginId)
+        : null;
+    if (running !== ctx.pluginArtifactDigest) {
       return "this plugin version is no longer the active one — reload it";
     }
   }
-  if (active && !active.granted) {
+  if (active && !active.granted && capability !== null) {
     const what = {
-      cms_admin_schema: "private storage",
       private_files: "private files",
       image_generation: "image generation",
       font_assets: "the font library",
@@ -494,6 +548,23 @@ export async function privateGrantRefusal(
     return `the Owner has not granted (or has revoked) ${what} for this plugin version`;
   }
   return null;
+}
+
+/**
+ * The artifact a plugin's registry row holds (its manifest and source), as
+ * `plugin_external.approval` digests it: the running artifact of a
+ * package the Owner activated without an installation review. Read in the
+ * transaction that locked the row, so it is the state the check holds.
+ */
+async function registryArtifactDigest(
+  tx: TransactionRunner,
+  pluginId: string,
+): Promise<string | null> {
+  const rows = (await tx.execute(sql`
+    SELECT manifest_json, source_code FROM plugins WHERE id = ${pluginId}::uuid
+  `)) as unknown as { manifest_json: unknown; source_code: string | null }[];
+  const row = rows[0];
+  return row?.source_code ? externalArtifactDigest(row.manifest_json, row.source_code) : null;
 }
 
 function notFoundMany(
@@ -539,7 +610,11 @@ function declaredRowJson(columns: Readonly<Record<string, string>>) {
  * can use them. Exported so the index tests EXPLAIN exactly what runs.
  */
 export function privateListSql(
-  t: Target & { readonly columns: Readonly<Record<string, string>> },
+  t: Target & {
+    readonly columns: Readonly<Record<string, string>>;
+    /** Epic #1893 — a format-2 table's read: which imported rows it shows. */
+    readonly importView?: ImportView | undefined;
+  },
   plan: ListPlan,
   excludedIds: readonly string[],
 ) {
@@ -548,6 +623,7 @@ export function privateListSql(
   if (excludedIds.length > 0) {
     wheres.push(sql`t.id <> ALL(${uuidArray([...excludedIds])})`);
   }
+  if (t.importView) wheres.push(importedRowShownSql("t", t.importView));
   if (plan.since !== null) wheres.push(sql`t."created_at" > ${plan.since}`);
   if (plan.before !== null) wheres.push(sql`t."created_at" < ${plan.before}`);
   if (plan.afterId !== null) wheres.push(sql`t.id > ${plan.afterId}::uuid`);
@@ -577,7 +653,10 @@ export function privateListSql(
 export async function privateList(
   tx: TransactionRunner,
   ctx: ExecutionContext,
-  t: Target & { readonly columns: Readonly<Record<string, string>> },
+  t: Target & {
+    readonly columns: Readonly<Record<string, string>>;
+    readonly importView?: ImportView | undefined;
+  },
   plan: ListPlan,
 ): Promise<Record<string, unknown>[]> {
   // #1669 — the branch's pending rows of the table, carried by the journal

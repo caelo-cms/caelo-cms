@@ -10,7 +10,7 @@
  * draft, with its pending history); `"system"` on main.
  */
 
-import { type FixtureRefs, RR_PREFIX } from "./fixture.js";
+import type { FixtureRefs } from "./fixture.js";
 
 /** One measured call. */
 export interface RowsReadInput {
@@ -41,17 +41,6 @@ export function inputKey(entry: RowsReadInput): string {
 }
 
 export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
-  // #1721 — a plugin's Stage-audit batch call reads the pages it names by
-  // the audit run: by id and by path, the same request on every size.
-  {
-    op: "quality_audits.staged_pages",
-    ctx: "system",
-    input: (r) => ({
-      auditRunId: r.auditRunId,
-      pageIds: [r.pageId],
-      paths: [`/${RR_PREFIX}search-target`],
-    }),
-  },
   // Single-entity reads: the editor and the AI read these on every turn.
   { op: "pages.get", ctx: "chat", input: (r) => ({ pageId: r.pageId }) },
   { op: "pages.get_with_modules", ctx: "chat", input: (r) => ({ pageId: r.pageId }) },
@@ -65,12 +54,7 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     input: (r) => ({ pageId: r.pageId }),
   },
   { op: "modules.get", ctx: "chat", input: (r) => ({ moduleId: r.moduleId }) },
-  {
-    op: "content_instances.get",
-    ctx: "chat",
-    plugins: ["international-site"],
-    input: (r) => ({ id: r.instanceId }),
-  },
+  { op: "content_instances.get", ctx: "chat", input: (r) => ({ id: r.instanceId }) },
   // #1453 — international-site asks where the content it is about to write renders.
   {
     op: "content_instances.rendered_on_many",
@@ -86,7 +70,33 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     plugins: ["international-site"],
     input: (r) => ({ pageId: r.pageId }),
   },
+  // #1843 — the same read for many pages at once, with their SEO texts:
+  // international-site's staleness reads the changed pages through it, one
+  // call per 200 (the plugin's and the system's read, so measured on main).
+  {
+    op: "page_module_content.list_for_pages",
+    ctx: "system",
+    plugins: ["international-site"],
+    input: (r) => ({ pageIds: [r.pageId] }),
+  },
   { op: "lists.get", ctx: "chat", input: (r) => ({ id: r.listId }) },
+  // #1882 — international-site's list resolve and reconcile ask about the
+  // list instances a render batch shows: their placements, never every
+  // module of the site. A plugin or system read (no chat actor may call it).
+  {
+    label: "pages.list_shared_content {listInstanceIds}",
+    op: "pages.list_shared_content",
+    ctx: "system",
+    plugins: ["international-site"],
+    input: (r) => ({ listInstanceIds: [r.instanceId] }),
+  },
+  {
+    label: "pages.list_shared_content {listPageIds}",
+    op: "pages.list_shared_content",
+    ctx: "system",
+    plugins: ["international-site"],
+    input: (r) => ({ listPageIds: [r.pageId] }),
+  },
   // #1323 — international-site reads the texts other plugins offer it.
   {
     op: "lists.plugin_source_texts",
@@ -119,6 +129,21 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
   },
   // One page of the overview (the Changes page asks for its pages the same way).
   { op: "chat.list_open_changes", ctx: "system", input: () => ({ limit: 20 }) },
+  // What every admin page asks for besides its own content: the bell, the
+  // approvals inbox, the chat list, the last builds, a chat's audit state.
+  // Each timed out on searchVIU's saturated database (2026-12-01); none
+  // may read the history.
+  { op: "notifications.aggregate", ctx: "system", input: () => ({}) },
+  { op: "pending_proposals.list", ctx: "system", input: () => ({}) },
+  // The chats of the page being edited (the list without a page is capped, not flat).
+  { op: "chat.list_sessions", ctx: "system", input: (r) => ({ pageId: r.pageId }) },
+  { op: "chat.list_active_pages", ctx: "system", input: () => ({}) },
+  { op: "deploy.list_runs", ctx: "system", input: () => ({ limit: 50 }) },
+  {
+    op: "quality_audits.chat_status",
+    ctx: "system",
+    input: (r) => ({ chatSessionId: r.chatSessionId }),
+  },
   // Unbounded list ops (#1269 makes them keyset-paginated).
   { op: "pages.list", ctx: "chat", input: () => ({}) },
   // #1269 — one page of the site, and the pages a plugin names
@@ -149,15 +174,24 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
   { op: "modules.list_usage", ctx: "chat", input: (r) => ({ moduleIds: [r.moduleId] }) },
   { op: "snapshots.module_impact", ctx: "chat", input: (r) => ({ moduleId: r.moduleId }) },
   { op: "content_instances.list", ctx: "chat", input: () => ({}) },
-  // The shapes plugins call in the background, after every write: the
-  // consent-manager's change consumer re-reads the instances of what a
-  // write touched (2026-11-03: these read the draft's whole pending
-  // history and passed the statement timeout on production).
+  // #1853 — what `list_content_instances` asks: one page, named rows
+  // first, usage counted up to the cap. It read every instance of the site
+  // before and failed at 3,620 pages; a page reads what it returns.
+  {
+    op: "content_instances.list",
+    label: "content_instances.list {tool page}",
+    ctx: "chat",
+    input: () => ({ order: "shared-first", limit: 50, usage: true, usagePageCap: 100 }),
+  },
+  // The shapes read in the background after every write: the content
+  // feed's draft feed reads the changed instances and modules once per
+  // batch for every subscriber (#1843; before, the consent-manager's change
+  // consumer read them itself — 2026-11-03 these read the draft's whole
+  // pending history and passed the statement timeout on production).
   {
     label: "content_instances.list {ids}",
     op: "content_instances.list",
     ctx: "chat",
-    plugins: ["consent-manager"],
     input: (r) => ({ ids: [r.instanceId] }),
   },
   {
@@ -171,7 +205,6 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     label: "content_instances.list {moduleIds}",
     op: "content_instances.list",
     ctx: "chat",
-    plugins: ["consent-manager"],
     input: (r) => ({ moduleIds: [r.write.moduleId] }),
   },
   { op: "lists.list", ctx: "chat", input: () => ({}) },
@@ -237,5 +270,85 @@ export const ROWS_READ_INPUTS: readonly RowsReadInput[] = [
     op: "content_instances.list_module_peers",
     ctx: "chat",
     input: (r) => ({ moduleIds: [r.moduleId], matches: [{ field: "heading", value: "Page 1" }] }),
+  },
+  // #1995 — each chunk of a draft-feed subscriber's full pass (the plugin
+  // host's, for consent-manager and international-site): the next instance
+  // ids off the primary key. Ordered
+  // by the text the select names `id`, every chunk read and sorted every
+  // instance after the cursor, and the pass over a 50,000-page site's 1.85
+  // million instances never ended.
+  {
+    op: "content_feed.draft_ids",
+    ctx: "system",
+    input: () => ({ kind: "sharedContent", after: null, limit: 100 }),
+  },
+  {
+    label: "content_feed.draft_ids {mid-pass}",
+    op: "content_feed.draft_ids",
+    ctx: "system",
+    input: (r) => ({ kind: "sharedContent", after: r.instanceId, limit: 100 }),
+  },
+  // #1998 — a chunk of a draft-feed subscriber's full pass (the plugin
+  // host's, for consent-manager and international-site): the next instance
+  // ids off the primary key and their contents with every detail, in one
+  // transaction; and a journal batch's items by id. Each chunk of a pass
+  // over a 50,000-page site's 1.85 million instances runs it. Ten items:
+  // a hundred random instances share heap pages on the small fixture and
+  // sit on a page each on the large one (176 → 484 buffers, bounded by the
+  // limit), which would hide the shape this measures; ten read the same
+  // pages at both sizes, and a read that scans the table still shows.
+  {
+    label: "content_feed.draft_contents {walk}",
+    op: "content_feed.draft_contents",
+    ctx: "system",
+    input: () => ({
+      walk: { kind: "sharedContent", after: null, limit: 10 },
+      details: ["shownOn", "module"],
+    }),
+  },
+  {
+    label: "content_feed.draft_contents {walk mid-pass}",
+    op: "content_feed.draft_contents",
+    ctx: "system",
+    input: (r) => ({
+      walk: { kind: "sharedContent", after: r.instanceId, limit: 10 },
+      details: ["shownOn", "module"],
+    }),
+  },
+  {
+    label: "content_feed.draft_contents {ids}",
+    op: "content_feed.draft_contents",
+    ctx: "system",
+    input: (r) => ({
+      ids: { modules: [r.moduleId], sharedContent: [r.instanceId], pages: [r.pageId] },
+      details: ["content", "shownOn", "module", "layoutPlacements"],
+    }),
+  },
+];
+
+/**
+ * Calls measured in the history phases only (rows-read.integration.test.ts,
+ * "closed history"): operations of a Stage whose purpose is the whole site
+ * (`readScope: "site"`), so they may grow with the site, but never with
+ * what earlier Stages merged. They run after {@link ROWS_READ_INPUTS} in
+ * each phase.
+ */
+export const HISTORY_ONLY_INPUTS: readonly RowsReadInput[] = [
+  // Step 1 of every Stage, for the isolated branch that holds a change
+  // consumer's pending plugin rows (searchVIU had 2,362 on one): which
+  // pending headers the Stage takes and what they change. Reads what is
+  // pending on the branch, not what earlier Stages merged.
+  {
+    op: "quality_audits.classify_stage",
+    ctx: "system",
+    input: (r) => ({ chatSessionId: r.isolatedChatSessionId }),
+  },
+  // The same step for a chat on the shared draft: the closed selection
+  // over the draft's pending headers (`pendingHeaders`, draft.ts).
+  {
+    label: "quality_audits.classify_stage {draft chat}",
+    op: "quality_audits.classify_stage",
+    ctx: "system",
+    input: (r) => ({ chatSessionId: r.chatSessionId }),
   },
 ];

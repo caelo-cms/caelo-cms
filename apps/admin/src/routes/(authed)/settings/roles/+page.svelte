@@ -12,6 +12,7 @@
   } from "#lib/components/ui/card/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 </script>
@@ -44,7 +45,7 @@
                 <form method="post" action="?/delete" class="ml-auto" use:confirmSubmit={{ title: `Delete role ${role.name}?`, description: "Users who have this role lose its permissions.", confirmLabel: "Delete role" }}>
                   <input type="hidden" name="_csrf" value={data.csrfToken} />
                   <input type="hidden" name="roleId" value={role.id} />
-                  <Button type="submit" size="sm" variant="destructive">Delete</Button>
+                  <Button type="submit" disabled={untilHydrated()} size="sm" variant="destructive">Delete</Button>
                 </form>
               {/if}
             </div>

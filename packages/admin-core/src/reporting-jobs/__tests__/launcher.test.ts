@@ -108,7 +108,9 @@ describe("gcpReportingJobLauncher", () => {
     expect(call.url).toBe(`https://run.googleapis.com/v2/${JOB}:run`);
     const overrides = call.body.overrides;
     expect(overrides.taskCount).toBe(1);
-    expect(overrides.timeout).toBe("3600s");
+    // The audit's two hours (#1906 review), passed with every execution, so
+    // the job's provisioned default needs no converge.
+    expect(overrides.timeout).toBe("7200s");
     const env = (overrides.containerOverrides as { env: { name: string; value: string }[] }[])[0]
       ?.env;
     expect(env?.map((e) => e.name)).toEqual([JOB_ORDER_ENV_VAR]);

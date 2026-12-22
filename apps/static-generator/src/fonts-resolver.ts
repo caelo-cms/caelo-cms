@@ -27,7 +27,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { type FontMetadata, type FontRef, fontRef } from "@caelo-cms/font-service";
 import {
@@ -52,6 +52,7 @@ import {
   type WeightUsage,
 } from "@caelo-cms/shared";
 import { pinnedFaceSlices, preloadSliceFor } from "./pinned-font-delivery.js";
+import { writeAtomic } from "./write-atomic.js";
 
 /**
  * Face bytes are only fetched from the fonts CDN. The srcUrl comes out
@@ -165,7 +166,8 @@ async function fetchFamily(
       throw new Error(`font file request failed with HTTP ${bytesRes.status} (${face.srcUrl})`);
     }
     await mkdir(dirname(target), { recursive: true });
-    await writeFile(target, new Uint8Array(await bytesRes.arrayBuffer()));
+    // #1877 — never in place: builds and `current/` link this file.
+    await writeAtomic(target, new Uint8Array(await bytesRes.arrayBuffer()));
     faces.push({
       family: face.family,
       style: face.style,
@@ -303,7 +305,7 @@ export async function resolveThemeFonts(args: ResolveThemeFontsArgs): Promise<Re
         if (!files.some((f) => f.relPath === licensePath)) {
           const licenseCache = join(args.cacheDir, licensePath);
           await mkdir(dirname(licenseCache), { recursive: true });
-          await writeFile(licenseCache, metadata.license.text);
+          await writeAtomic(licenseCache, metadata.license.text);
           files.push({ cachePath: licenseCache, relPath: licensePath });
         }
       } catch (error) {
@@ -327,7 +329,7 @@ export async function resolveThemeFonts(args: ResolveThemeFontsArgs): Promise<Re
         try {
           manifest = await fetchFamily(req, args.cacheDir, fetcher);
           await mkdir(dirname(mPath), { recursive: true });
-          await writeFile(mPath, JSON.stringify(manifest, null, 2));
+          await writeAtomic(mPath, JSON.stringify(manifest, null, 2));
         } catch {
           unresolved.push(req.family);
           continue;

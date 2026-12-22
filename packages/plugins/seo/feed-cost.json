@@ -1,0 +1,24 @@
+{
+  "slug": "seo",
+  "version": "1.2.0",
+  "declarationsDigest": "00fc1b6cbd19cec587bfbb44416ad2fd68cfb72f71ab836204cbbfcc96291220",
+  "handlers": [
+    {
+      "handler": "observe_pages (pages)",
+      "small": {
+        "pages": 50,
+        "calls": 0,
+        "rows": 0,
+        "largest": null
+      },
+      "large": {
+        "pages": 5000,
+        "calls": 0,
+        "rows": 0,
+        "largest": null
+      },
+      "grew": null
+    }
+  ],
+  "refusal": null
+}

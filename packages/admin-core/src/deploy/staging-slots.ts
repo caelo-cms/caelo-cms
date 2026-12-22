@@ -16,8 +16,18 @@
  * diff is the diff of two Stages: usually a handful of files.
  *
  * A sync deletes the slot's manifest before it writes anything: should it
- * stop halfway, the next sync finds no manifest and writes every file
- * again, instead of trusting a manifest that no longer describes the slot.
+ * stop halfway, the next sync finds no manifest and does not trust one that
+ * no longer describes the slot. #1883 — it checkpoints instead what the
+ * build wrote: one small object per chunk under `<slot>.partial/`, each
+ * with that chunk's files and the run that wrote them, written by one
+ * serialized writer (write-once objects, so Cloud Storage's one write per
+ * second per object never applies). The next sync of the slot folds them in
+ * order and relies on exactly those files, and a Stage continuing the
+ * stopped build keeps them where they are, each from the run that wrote it.
+ * A file a checkpoint names is never written over before a retraction is
+ * stored: should the sync stop mid-write, no checkpoint names bytes that
+ * may have changed. Files kept from the served build are not checkpointed:
+ * a Stage that continues keeps them from the served build again.
  * The first Stage after the update fills a slot completely the same way: on
  * gcp by server-side copies from the live bucket (no byte passes the
  * admin), on gcp-firebase (Hosting files cannot be read back) by uploading
@@ -37,10 +47,17 @@ import {
   stagingSlotLocation,
 } from "@caelo-cms/shared";
 import type { Bucket, File } from "@google-cloud/storage";
+import { z } from "zod";
+import { bucketWrite } from "./provider-writes.js";
+import { StagedRunError } from "./staged-build-files.js";
 
 const PARALLEL_DELETES = 100;
-/** Slot writes in flight at once. */
-const PARALLEL_WRITES = 50;
+/**
+ * Slot writes in flight at once. #1877 — 200 (50 before): after a header
+ * change every page is a new object, one request each, and a bucket takes
+ * about 1,000 writes a second at first.
+ */
+export const SLOT_PARALLEL_WRITES = 200;
 
 /** What one slot sync did. */
 export interface SlotSyncSummary {
@@ -59,17 +76,71 @@ export class GcsSlotSync {
   readonly #bucket: Bucket;
   readonly #location: string;
   readonly #previous: StagedManifest | null;
+  /** #1881 — the slot staging serves now, and its manifest: what a kept file is copied from. */
+  readonly #served: { readonly location: string; readonly manifest: StagedManifest } | null;
+  /**
+   * #1883 — what stopped syncs of this slot checkpointed (folded from
+   * `<slot>.partial/`), when no manifest describes the slot: each file the
+   * slot holds as they wrote it, with the runs that wrote those bytes, less
+   * any this sync writes again (retracted before the write starts).
+   */
+  readonly #known = new Map<string, FoldedFile>();
+  /** #1883 — the runs whose files the stopped syncs' checkpoints name. */
+  readonly #partialRuns: readonly string[];
+  /** #1883 — whether `<slot>.partial/` holds objects (to delete at the end). */
+  #hasCheckpoints: boolean;
+  /** #1883 — the next checkpoint object's number. */
+  #nextCheckpoint: number;
   readonly #files = new Map<string, StagedFileEntry>();
-  readonly #inflight = new Set<Promise<void>>();
+  /**
+   * #1883 — files a run of the build wrote whose bytes are in the slot and
+   * no checkpoint names yet, with the chunk (epoch) they were taken in.
+   */
+  #unrecorded: {
+    readonly path: string;
+    readonly file: CheckpointedFile;
+    readonly epoch: number;
+  }[] = [];
+  /** #1883 — writes in flight, with the chunk they were taken in. */
+  readonly #inflight = new Map<Promise<void>, number>();
+  /**
+   * #1971 — the takes waiting for a write to end, woken one per write that
+   * ends, and all at once when no write may start any more (a write failed,
+   * the sync was given up or finished: {@link #wakeAllWaiters}). Not
+   * `Promise.race` over the writes in flight: every race leaves a reaction
+   * on each of the 200 writes until that write settles, so a write that
+   * stays in flight while thousands of others end holds thousands of them
+   * (379,306 reactions, 13 MB, after a 1,000-page Stage in the build-memory
+   * test), and each write that ended woke every waiting take to race again
+   * (about 1.8 ms of CPU per write with 200 takes waiting).
+   */
+  readonly #slotWaiters: (() => void)[] = [];
+  /** #1883 — the chunk takes belong to now ({@link checkpoint} closes it). */
+  #epoch = 0;
+  /** #1883 — the one writer of checkpoint objects: each waits for the one before. */
+  #writer: Promise<void> = Promise.resolve();
+  /** #1883 — retractions waiting for the next checkpoint object, and that object's write. */
+  #retracting: { readonly paths: string[]; readonly stored: Promise<void> } | null = null;
   #failure: Error | null = null;
   #written = 0;
   #unchanged = 0;
-  #state: "open" | "finished" = "open";
+  #state: "open" | "finished" | "aborted" = "open";
 
-  private constructor(bucket: Bucket, location: string, previous: StagedManifest | null) {
+  private constructor(
+    bucket: Bucket,
+    location: string,
+    previous: StagedManifest | null,
+    served: { readonly location: string; readonly manifest: StagedManifest } | null,
+    checkpoints: FoldedCheckpoints,
+  ) {
     this.#bucket = bucket;
     this.#location = location;
     this.#previous = previous;
+    this.#served = served;
+    for (const [path, file] of checkpoints.files) this.#known.set(path, file);
+    this.#partialRuns = checkpoints.runs;
+    this.#hasCheckpoints = checkpoints.objects > 0;
+    this.#nextCheckpoint = checkpoints.next;
   }
 
   /**
@@ -80,17 +151,164 @@ export class GcsSlotSync {
   static async open(bucket: Bucket, servedLocation: string | null): Promise<GcsSlotSync> {
     const location = stagingSlotLocation(nextStagingSlot(servedLocation));
     const manifestFile = bucket.file(stagedManifestKey(location));
-    let previous: StagedManifest | null = null;
-    const [exists] = await manifestFile.exists();
-    if (exists) {
-      const parsed = stagedManifestSchema.safeParse(
-        JSON.parse((await manifestFile.download())[0].toString("utf8")),
-      );
-      // A manifest this release cannot read is no base: everything is written.
-      previous = parsed.success ? parsed.data : null;
-      await manifestFile.delete({ ignoreNotFound: true });
+    const previous = await readManifest(manifestFile);
+    if (previous !== undefined) {
+      await bucketWrite(bucket.name, () => manifestFile.delete({ ignoreNotFound: true }));
     }
-    return new GcsSlotSync(bucket, location, previous);
+    // #1883 — no manifest: a sync stopped halfway; its checkpoints say what
+    // its build wrote. A slot with a manifest has none (finish deletes them
+    // before it writes the manifest).
+    const checkpoints =
+      previous === undefined ? await readCheckpoints(bucket, location) : NO_CHECKPOINTS;
+    // #1881 — the served slot's manifest: an incremental Stage keeps files
+    // from the build it describes.
+    const servedManifest =
+      servedLocation === null
+        ? undefined
+        : await readManifest(bucket.file(stagedManifestKey(servedLocation)));
+    return new GcsSlotSync(
+      bucket,
+      location,
+      previous ?? null,
+      servedLocation !== null && servedManifest
+        ? { location: servedLocation, manifest: servedManifest }
+        : null,
+      checkpoints,
+    );
+  }
+
+  /** #1883 — the runs of stopped syncs whose files this slot still holds (their checkpoints'). */
+  get partialRuns(): readonly string[] {
+    return this.#partialRuns;
+  }
+
+  /**
+   * #1883 — take `path` over from a stopped sync of this slot: its bytes
+   * are here already, written by run `runId` (the run whose record row
+   * keeps the page), so nothing is written. Bytes another run wrote there
+   * are never taken over under this run's record. Second review of #1883 —
+   * a later run that wrote the same bytes again (the sample check, a page
+   * an observer needed, a script two runs' pages share) adds itself to the
+   * runs that wrote them: either run's record keeps the file.
+   */
+  async keepTaken(path: string, runId: string): Promise<StagedFileEntry> {
+    const known = this.#known.get(path);
+    if (known === undefined || !known.runs.includes(runId)) {
+      throw new Error(
+        known === undefined
+          ? `staging slot: the build record keeps ${path} from the stopped Stage ${runId}, but no checkpoint of its slot names it. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`
+          : `staging slot: the build record keeps ${path} from the stopped Stage ${runId}, but the slot holds what Stage ${known.runs.join(", ")} wrote there. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+      );
+    }
+    const entry = { type: known.type, hash: known.hash };
+    await this.take(path, entry, async () => {
+      throw new Error(`staging slot: ${path} of a stopped Stage was to be written again`);
+    });
+    return entry;
+  }
+
+  /** #1883 — the bytes of `path` in the slot being filled (a file kept from a stopped sync). */
+  async bytesHere(path: string): Promise<Buffer> {
+    return (await this.#bucket.file(stagedFileKey(this.#location, path)).download())[0];
+  }
+
+  /**
+   * #1883 — close the build's chunk and checkpoint the one before it: the
+   * files of earlier chunks are written and named in one new object under
+   * `<slot>.partial/` (the build commits that chunk's record after this),
+   * while the closed chunk's writes run on behind the build. `final` waits
+   * for every write and names them all (the build's last record rows).
+   */
+  async checkpoint(opts: { readonly final?: boolean } = {}): Promise<void> {
+    if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
+    const closed = this.#epoch;
+    this.#epoch += 1;
+    const through = opts.final ? closed : closed - 1;
+    await Promise.all([...this.#inflight].filter(([, e]) => e <= through).map(([p]) => p));
+    if (this.#failure) throw this.#failure;
+    const due = this.#unrecorded.filter((u) => u.epoch <= through);
+    if (due.length === 0) return;
+    this.#unrecorded = this.#unrecorded.filter((u) => u.epoch > through);
+    await this.#store({
+      version: 2,
+      files: Object.fromEntries(due.map((u) => [u.path, u.file])),
+      retract: [],
+    });
+  }
+
+  /** #1883 — write the next checkpoint object, after every one before it. */
+  #store(checkpoint: CheckpointObject): Promise<void> {
+    const n = this.#nextCheckpoint;
+    this.#nextCheckpoint += 1;
+    this.#hasCheckpoints = true;
+    const stored = this.#writer.then(() =>
+      bucketWrite(this.#bucket.name, () =>
+        this.#bucket.file(checkpointKey(this.#location, n)).save(JSON.stringify(checkpoint), {
+          contentType: "application/json",
+          resumable: false,
+          metadata: { cacheControl: "no-store" },
+        }),
+      ),
+    );
+    this.#writer = stored.catch(() => {});
+    return stored;
+  }
+
+  /**
+   * #1883 — stop naming `path` in the checkpoints before its bytes change:
+   * retractions wait together for the next object, so a build that writes
+   * many such files writes one object, not one per file.
+   */
+  #retract(path: string): Promise<void> {
+    if (this.#retracting !== null) {
+      this.#retracting.paths.push(path);
+      return this.#retracting.stored;
+    }
+    const paths = [path];
+    const stored = this.#writer.then(() => {
+      // Later retractions join a new object from here on.
+      this.#retracting = null;
+      return this.#store({ version: 2, files: {}, retract: paths });
+    });
+    this.#retracting = { paths, stored };
+    return stored;
+  }
+
+  /** #1881 — the run of the build staging serves now (whose files {@link keep} takes over); null: none. */
+  get servedRunId(): string | null {
+    return this.#served?.manifest.runId ?? null;
+  }
+
+  /** #1881 — the served build's entry for `path` (its type and the provider's hash of it). */
+  servedEntry(path: string): StagedFileEntry {
+    const entry = this.#served?.manifest.files[path];
+    if (!this.#served || entry === undefined) {
+      throw new Error(
+        `staging slot: the build record keeps ${path}, but the build staging serves does not list it. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+      );
+    }
+    return entry;
+  }
+
+  /** #1881 — the bytes of `path` in the served build (a provider that lacks them asks). */
+  async servedBytes(path: string): Promise<Buffer> {
+    const served = this.#served;
+    if (!served) throw new Error(`staging slot: no served build to read ${path} from`);
+    return (await this.#bucket.file(stagedFileKey(served.location, path)).download())[0];
+  }
+
+  /**
+   * #1881 — take `path` over from the build staging serves: nothing when the
+   * slot being filled holds the same bytes, else a server-side copy (no
+   * byte passes the admin).
+   */
+  async keep(path: string): Promise<StagedFileEntry> {
+    const entry = this.servedEntry(path);
+    const served = this.#served as { readonly location: string };
+    await this.take(path, entry, async (destination) => {
+      await this.#bucket.file(stagedFileKey(served.location, path)).copy(destination);
+    });
+    return entry;
   }
 
   /** The slot being filled. */
@@ -100,42 +318,108 @@ export class GcsSlotSync {
 
   /** Whether `path` with `hash` must be written (the slot holds something else, or nothing). */
   needs(path: string, hash: string): boolean {
-    return this.#previous?.files[path]?.hash !== hash;
+    const base = this.#previous ? this.#previous.files[path] : this.#known.get(path);
+    return base?.hash !== hash;
   }
 
   /**
    * Take `path`: write it with `write` when the slot holds other bytes,
    * otherwise only record it. `write` gets the object to write. Writes run
-   * {@link PARALLEL_WRITES} at a time: this resolves once the write is
+   * {@link SLOT_PARALLEL_WRITES} at a time: this resolves once the write is
    * queued, and waits only while that many are running, so a caller that
    * streams a whole build (the first Stage after the update) is never held
    * to one upload at a time. A failed write fails {@link finish}.
+   *
+   * @param writtenBy #1883 — the run whose build wrote the file (a file of
+   *   the build, not one kept from another): its next checkpoint names it,
+   *   so a Stage continuing that run keeps it. Bytes the slot holds already
+   *   are named too: the checkpoints then name both runs for them.
    */
   async take(
     path: string,
     entry: StagedFileEntry,
     write: (destination: File) => Promise<void>,
+    writtenBy?: string,
   ): Promise<void> {
-    if (this.#state !== "open") throw new Error("slot sync is finished");
+    if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
     if (this.#files.has(path)) throw new Error(`staging slot: ${path} was taken twice`);
     this.#files.set(path, entry);
+    const epoch = this.#epoch;
+    const recorded = (): void => {
+      if (writtenBy !== undefined)
+        this.#unrecorded.push({ path, file: { ...entry, run: writtenBy }, epoch });
+    };
     if (!this.needs(path, entry.hash)) {
       this.#unchanged += 1;
+      recorded();
       return;
     }
-    while (this.#inflight.size >= PARALLEL_WRITES) await Promise.race(this.#inflight);
+    // #1883 — a file a checkpoint names is written over: the checkpoints
+    // stop naming it before its bytes may change (one object for all the
+    // retractions that wait together).
+    const retracted = this.#known.delete(path) ? this.#retract(path) : null;
+    // #1971 review — this take may stop below before its write chains on the
+    // retraction, and a retraction that fails must still fail the sync, not
+    // go unhandled.
+    retracted?.catch((e: unknown) => this.#fail(e));
+    while (
+      this.#inflight.size >= SLOT_PARALLEL_WRITES &&
+      this.#state === "open" &&
+      this.#failure === null
+    )
+      await new Promise<void>((resolve) => this.#slotWaiters.push(resolve));
+    // Again after the wait: the sync may have been given up meanwhile, and a
+    // write started now would land after abort() returned.
+    if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
     if (this.#failure) throw this.#failure;
-    const running: Promise<void> = write(this.#bucket.file(stagedFileKey(this.#location, path)))
+    const destination = this.#bucket.file(stagedFileKey(this.#location, path));
+    // #1877 — at the bucket's pace, retried when Cloud Storage says later.
+    const running: Promise<void> = (retracted ?? Promise.resolve())
+      .then(() => bucketWrite(this.#bucket.name, () => write(destination)))
       .then(
         () => {
           this.#written += 1;
+          recorded();
         },
-        (e: unknown) => {
-          this.#failure ??= e instanceof Error ? e : new Error(String(e));
-        },
+        (e: unknown) => this.#fail(e),
       )
-      .finally(() => this.#inflight.delete(running));
-    this.#inflight.add(running);
+      .finally(() => {
+        this.#inflight.delete(running);
+        this.#slotWaiters.shift()?.();
+      });
+    this.#inflight.set(running, epoch);
+  }
+
+  /** A write failed: the sync fails, and no waiting take may start one. */
+  #fail(e: unknown): void {
+    this.#failure ??= e instanceof Error ? e : new Error(String(e));
+    this.#wakeAllWaiters();
+  }
+
+  /**
+   * #1971 review — wake every waiting take once no write may start any more.
+   * A write that ends wakes one take; a take that then stops (the sync
+   * failed, was given up or finished) would not pass that on, and with more
+   * takes waiting than writes in flight the rest would wait for good.
+   */
+  #wakeAllWaiters(): void {
+    for (const wake of this.#slotWaiters.splice(0)) wake();
+  }
+
+  /**
+   * #1877 — give the sync up: no write starts any more, and this resolves
+   * once every write in flight ended (their failures no longer matter). The
+   * slot keeps no manifest, so nothing serves it, and the Stage that gives
+   * up releases its staging publication lease only after this: the next
+   * Stage refills the same slot, and a write of this one landing after that
+   * would mix the two builds.
+   */
+  async abort(): Promise<void> {
+    if (this.#state === "finished") return;
+    this.#state = "aborted";
+    this.#wakeAllWaiters();
+    await Promise.allSettled(this.#inflight.keys());
+    await this.#writer;
   }
 
   /**
@@ -148,22 +432,24 @@ export class GcsSlotSync {
     /** #1454 — the headers of the build's pages. */
     siteHeaders: SiteHeaderSet | null;
   }): Promise<SlotSyncSummary> {
-    if (this.#state !== "open") throw new Error("slot sync is finished");
+    if (this.#state !== "open") throw new Error(`slot sync is ${this.#state}`);
     this.#state = "finished";
-    await Promise.all(this.#inflight);
+    this.#wakeAllWaiters();
+    await Promise.all(this.#inflight.keys());
+    await this.#writer;
     if (this.#failure) {
       throw new Error(
         `the staging slot ${this.#location} could not be written (${this.#failure.message}); staging keeps serving the previous build. Stage again.`,
       );
     }
-    // Every object under the slot that the new build does not list: the
-    // previous manifest's leftovers and whatever a stopped sync wrote.
-    const prefix = `${this.#location}/`;
-    const [objects] = await this.#bucket.getFiles({ prefix });
-    const stale = objects.filter((o) => !this.#files.has(o.name.slice(prefix.length)));
+    const stale = await this.#stale();
     await runBatched(stale, PARALLEL_DELETES, async (o) => {
-      await o.delete({ ignoreNotFound: true });
+      await bucketWrite(this.#bucket.name, () => o.delete({ ignoreNotFound: true }));
     });
+    // #1883 — the slot is complete: its checkpoints (a stopped sync's, or
+    // this one's) go before the manifest says so, so a slot with a manifest
+    // never has checkpoints a later sync would trust.
+    if (this.#hasCheckpoints) await deleteCheckpoints(this.#bucket, this.#location);
     const manifest: StagedManifest = {
       version: 1,
       runId: args.runId,
@@ -171,10 +457,13 @@ export class GcsSlotSync {
       files: Object.fromEntries([...this.#files].sort(([a], [b]) => (a < b ? -1 : 1))),
       ...(args.siteHeaders ? stagedHeaderFields(args.siteHeaders) : {}),
     };
-    await this.#bucket.file(stagedManifestKey(this.#location)).save(JSON.stringify(manifest), {
-      contentType: "application/json",
-      metadata: { cacheControl: "no-store" },
-    });
+    await bucketWrite(this.#bucket.name, () =>
+      this.#bucket.file(stagedManifestKey(this.#location)).save(JSON.stringify(manifest), {
+        contentType: "application/json",
+        metadata: { cacheControl: "no-store" },
+      }),
+    );
+
     return {
       location: this.#location,
       written: this.#written,
@@ -182,6 +471,133 @@ export class GcsSlotSync {
       deleted: stale.length,
     };
   }
+
+  /**
+   * The objects of the slot the new build does not list. #1877 — with a
+   * base manifest the slot holds exactly what it lists (a sync that stopped
+   * halfway deleted it first, see the module comment), so they are the
+   * base's paths the build dropped, and the slot is not listed. Without one
+   * the slot is listed: the previous manifest's leftovers and whatever a
+   * stopped sync wrote.
+   */
+  async #stale(): Promise<File[]> {
+    if (this.#previous !== null) {
+      return Object.keys(this.#previous.files)
+        .filter((path) => !this.#files.has(path))
+        .map((path) => this.#bucket.file(stagedFileKey(this.#location, path)));
+    }
+    const prefix = `${this.#location}/`;
+    const [objects] = await this.#bucket.getFiles({ prefix });
+    return objects.filter((o) => !this.#files.has(o.name.slice(prefix.length)));
+  }
+}
+
+/** #1883 — a file a checkpoint names: its type, the provider's hash, and the run that wrote it. */
+const checkpointedFileSchema = z
+  .object({
+    type: z.string().min(1).max(200),
+    hash: z.string().min(1).max(200),
+    run: z.string().uuid(),
+  })
+  .strict();
+type CheckpointedFile = z.infer<typeof checkpointedFileSchema>;
+
+/**
+ * Second review of #1883 — a file as the checkpoints, folded, name it: its
+ * type, the provider's hash, and every run that wrote those bytes (oldest
+ * first). A run that wrote other bytes there retracted the file first.
+ */
+interface FoldedFile {
+  readonly type: string;
+  readonly hash: string;
+  readonly runs: readonly string[];
+}
+
+/**
+ * #1883 — one checkpoint object: files a chunk of the build wrote, or the
+ * files the sync is about to write over (`retract`), which the checkpoints
+ * before it named.
+ */
+const checkpointObjectSchema = z
+  .object({
+    version: z.literal(2),
+    files: z.record(z.string(), checkpointedFileSchema),
+    retract: z.array(z.string()),
+  })
+  .strict();
+type CheckpointObject = z.infer<typeof checkpointObjectSchema>;
+
+/** #1883 — a slot's checkpoints, folded in order. */
+interface FoldedCheckpoints {
+  readonly files: ReadonlyMap<string, FoldedFile>;
+  readonly runs: readonly string[];
+  /** How many objects there were. */
+  readonly objects: number;
+  /** The number the next object gets. */
+  readonly next: number;
+}
+
+const NO_CHECKPOINTS: FoldedCheckpoints = { files: new Map(), runs: [], objects: 0, next: 0 };
+
+/** The prefix a slot's checkpoint objects sit under (next to its manifest, outside its files). */
+function checkpointPrefix(location: string): string {
+  return `${location}.partial/`;
+}
+
+/** Storage key of a slot's checkpoint object `n` (zero-padded: listed in order). */
+function checkpointKey(location: string, n: number): string {
+  return `${checkpointPrefix(location)}${String(n).padStart(10, "0")}.json`;
+}
+
+/**
+ * A slot's checkpoints, folded in order. One this release cannot read
+ * makes the slot's checkpoints unusable: nothing is kept from them.
+ */
+async function readCheckpoints(bucket: Bucket, location: string): Promise<FoldedCheckpoints> {
+  const [objects] = await bucket.getFiles({ prefix: checkpointPrefix(location) });
+  if (objects.length === 0) return NO_CHECKPOINTS;
+  const sorted = [...objects].sort((a, b) => (a.name < b.name ? -1 : 1));
+  const files = new Map<string, FoldedFile>();
+  let next = 0;
+  for (const object of sorted) {
+    const n = Number(object.name.slice(checkpointPrefix(location).length, -".json".length));
+    if (Number.isInteger(n)) next = Math.max(next, n + 1);
+    const parsed = checkpointObjectSchema.safeParse(
+      JSON.parse((await object.download())[0].toString("utf8")),
+    );
+    if (!parsed.success) return { files: new Map(), runs: [], objects: objects.length, next };
+    for (const path of parsed.data.retract) files.delete(path);
+    for (const [path, file] of Object.entries(parsed.data.files)) {
+      const was = files.get(path);
+      files.set(
+        path,
+        was !== undefined && was.hash === file.hash && was.type === file.type
+          ? { ...was, runs: was.runs.includes(file.run) ? was.runs : [...was.runs, file.run] }
+          : { type: file.type, hash: file.hash, runs: [file.run] },
+      );
+    }
+  }
+  const runs = [...new Set([...files.values()].flatMap((f) => f.runs))].sort();
+  return { files, runs, objects: objects.length, next };
+}
+
+/** Delete a slot's checkpoint objects. */
+async function deleteCheckpoints(bucket: Bucket, location: string): Promise<void> {
+  const [objects] = await bucket.getFiles({ prefix: checkpointPrefix(location) });
+  await runBatched(objects, PARALLEL_DELETES, async (o) => {
+    await bucketWrite(bucket.name, () => o.delete({ ignoreNotFound: true }));
+  });
+}
+
+/** A slot's manifest, or undefined when it has none (or one this release cannot read). */
+async function readManifest(file: File): Promise<StagedManifest | undefined> {
+  const [exists] = await file.exists();
+  if (!exists) return undefined;
+  const parsed = stagedManifestSchema.safeParse(
+    JSON.parse((await file.download())[0].toString("utf8")),
+  );
+  // A manifest this release cannot read is no base: everything is written.
+  return parsed.success ? parsed.data : undefined;
 }
 
 let bucketForTests: Bucket | null = null;
@@ -214,7 +630,21 @@ export async function stagingBucket(
  * replaced it): the next step is a new Stage.
  */
 export async function stagedSlotFiles(location: string, runId: string): Promise<Set<string>> {
-  const bucket = await stagingBucket();
+  return new Set(
+    Object.keys((await readStagedSlotManifest(await stagingBucket(), location, runId)).files),
+  );
+}
+
+/**
+ * The manifest of staged build `runId` in its slot `location` of `bucket`:
+ * every file with its type and hash. #1877 — what a GCS Publish live copies
+ * from. Throws, with "Stage again", as {@link stagedSlotFiles}.
+ */
+export async function readStagedSlotManifest(
+  bucket: Bucket,
+  location: string,
+  runId: string,
+): Promise<StagedManifest> {
   const file = bucket.file(stagedManifestKey(location));
   const [exists] = await file.exists();
   if (!exists) {
@@ -222,13 +652,26 @@ export async function stagedSlotFiles(location: string, runId: string): Promise<
       `the staging slot ${location} has no manifest (a Stage is resyncing it), so the files of build ${runId} cannot be read. Stage again.`,
     );
   }
-  const manifest = stagedManifestSchema.parse(
-    JSON.parse((await file.download())[0].toString("utf8")),
-  );
+  let parsed: ReturnType<typeof stagedManifestSchema.safeParse>;
+  try {
+    parsed = stagedManifestSchema.safeParse(
+      JSON.parse((await file.download())[0].toString("utf8")),
+    );
+  } catch (e) {
+    throw new StagedRunError(
+      `the manifest of staging slot ${location} is not JSON (${e instanceof Error ? e.message : String(e)}), so build ${runId} cannot be read. Stage again.`,
+    );
+  }
+  if (!parsed.success) {
+    throw new StagedRunError(
+      `the manifest of staging slot ${location} is not a staged-build manifest (${parsed.error.issues[0]?.message ?? "invalid"}), so build ${runId} cannot be read. Stage again.`,
+    );
+  }
+  const manifest = parsed.data;
   if (manifest.runId !== runId) {
     throw new Error(
       `the staging slot ${location} holds build ${manifest.runId}, not ${runId}: a later Stage replaced it. Stage again.`,
     );
   }
-  return new Set(Object.keys(manifest.files));
+  return manifest;
 }

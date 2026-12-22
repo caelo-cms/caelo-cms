@@ -62,10 +62,20 @@ export function formatChecksSummary(
   const c = checks.findingCounts;
   // With no page check installed (they come from plugins, #727) nothing
   // reads the pages; "none — 0 page(s) read" read like a broken fetch.
+  const everyPage = checks.ran.filter((r) => r.scope !== "rendered");
+  // A rendered check (`layout`) measures only the pages Lighthouse loaded.
+  const rendered = checks.ran.filter((r) => r.scope === "rendered");
   const lines = [
-    checks.ran.length === 0
+    everyPage.length === 0
       ? "page checks: none installed (page checks come from plugins; no active plugin adds one) — only Lighthouse checked this Stage"
-      : `page checks (every page, every Stage): ${checks.ran.map((r) => r.id).join(", ")} — ${checks.pagesChecked} page(s) read; ${c.error} error(s), ${c.warning} warning(s), ${c.info} hint(s)`,
+      : `page checks (every page, every Stage): ${everyPage.map((r) => r.id).join(", ")} — ${checks.pagesChecked} page(s) read; ${c.error} error(s), ${c.warning} warning(s), ${c.info} hint(s)`,
+    ...(rendered.length > 0
+      ? [
+          `rendered checks (on the pages Lighthouse audited, at 412 and 1280px): ${rendered
+            .map((r) => r.id)
+            .join(", ")}`,
+        ]
+      : []),
   ];
   for (const e of checks.errors) {
     lines.push(`- CHECK FAILED${e.checkId ? ` (${e.checkId})` : ""}: ${e.message}`);

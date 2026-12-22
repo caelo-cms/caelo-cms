@@ -402,8 +402,8 @@ function seed(): Seed {
         VALUES ('en', 'English', 'none', true), ('de', 'Deutsch', 'subdirectory', false)\`);
       for (const [en, de] of [[enPricing, dePreise], [enAbout, deUeber]]) {
         const g = crypto.randomUUID();
-        await tx.unsafe(\`INSERT INTO plugin_international_site.page_variants (group_id, page_id, locale_code, translation_status)
-          VALUES ('\${g}', '\${en}', 'en', 'source'), ('\${g}', '\${de}', 'de', 'up_to_date')\`);
+        await tx.unsafe(\`INSERT INTO plugin_international_site.page_variants (group_id, page_id, locale_code, translation_status, label)
+          VALUES ('\${g}', '\${en}', 'en', 'source', 'English'), ('\${g}', '\${de}', 'de', 'up_to_date', 'Deutsch')\`);
       }
       const values = JSON.stringify({ tagline: "Mit Sorgfalt gemacht", nav: [{ id: "00000000-0000-4000-9000-000000000001", node: "link", values: { label: "Über uns", link: { href: "caelo:page/" + enAbout } } }] });
       await tx\`INSERT INTO plugin_international_site.chrome_variants
@@ -595,8 +595,8 @@ test("#1240 — publishing a language version with an untranslated link target: 
         const plug = await tx\`SELECT id FROM plugins WHERE slug = 'international-site'\`;
         await tx.unsafe(\`SET LOCAL caelo.plugin_id = '\${plug[0].id}'\`);
         const g = crypto.randomUUID();
-        await tx.unsafe(\`INSERT INTO plugin_international_site.page_variants (group_id, page_id, locale_code, translation_status)
-          VALUES ('\${g}', '\${solo}', 'en', 'source')\`);
+        await tx.unsafe(\`INSERT INTO plugin_international_site.page_variants (group_id, page_id, locale_code, translation_status, label)
+          VALUES ('\${g}', '\${solo}', 'en', 'source', 'English')\`);
         const values = JSON.stringify({ tagline: "Mit Sorgfalt gemacht", nav: [{ id: "00000000-0000-4000-9000-000000000001", node: "link", values: { label: "Solo", link: { href: "caelo:page/" + solo } } }] });
         await tx\`UPDATE plugin_international_site.chrome_variants SET values = (\${values}::text)::jsonb WHERE locale_code = 'de'\`;
         return null;

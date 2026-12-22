@@ -12,9 +12,9 @@ const base = {
   slug: "langs",
   version: "1.0.0",
   tier: 2 as const,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: ["editor_languages", "translate"],
-  hasStaticRender: false,
 };
 
 const item: PluginEditorToolbarItem = {
@@ -69,7 +69,8 @@ describe("editorToolbar in the manifest", () => {
       slug: base.slug,
       version: base.version,
       tier: 2,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: { editor_languages: async () => ({}), translate: async () => ({}) },
       editorToolbar: [item],
     });

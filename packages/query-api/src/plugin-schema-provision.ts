@@ -50,8 +50,9 @@ interface DdlTx {
 }
 
 /**
- * Both emitters (`plugin-sandbox` `schemaFromSpec` / `adminSchemaFromSpec`)
- * open with exactly this statement. Anything else is not SQL we emitted.
+ * Every emitter (`plugin-sandbox` `hostTablesFromSpec`, `adminTablesFromSpec`,
+ * `outsideTablesFromSpec`) opens with exactly this statement. Anything else
+ * is not SQL we emitted.
  */
 const SCHEMA_HEADER_RE = /^CREATE SCHEMA IF NOT EXISTS "(plugin_[a-z][a-z0-9_]*)";/;
 
@@ -65,7 +66,7 @@ export function provisionedSchemaName(caller: string, ddl: string): string {
   const name = SCHEMA_HEADER_RE.exec(ddl)?.[1];
   if (name === undefined) {
     throw new Error(
-      `${caller}: the SQL does not start with CREATE SCHEMA IF NOT EXISTS "plugin_<slug>"; — pass the output of schemaFromSpec / adminSchemaFromSpec unchanged`,
+      `${caller}: the SQL does not start with CREATE SCHEMA IF NOT EXISTS "plugin_<slug>"; — pass the output of the plugin-sandbox emitters unchanged`,
     );
   }
   return name;

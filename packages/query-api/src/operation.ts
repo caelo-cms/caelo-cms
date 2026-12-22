@@ -148,6 +148,19 @@ export interface OperationDefinition<I = unknown, O = unknown> {
   readonly readScope: OperationReadScope;
   /** #1729 — required when `actorScope` admits `plugin` ({@link PluginAccess}). */
   readonly pluginAccess?: PluginAccess;
+  /**
+   * #1853 — the operation only reads. Its own transaction opens read-only
+   * (Postgres refuses any write in it, so a wrong declaration fails loudly)
+   * and skips the projection-dirty check: one statement less per call, on
+   * operations an editor's page load runs some thirty of. Omitted:
+   * read-write, the default. A call joined to a held transaction (#1254)
+   * runs as its savepoint and leaves the holder's mode alone.
+   *
+   * The flow budget (docs/dev/scale-gate.md) fails a flow that runs an
+   * operation which wrote nothing and is not declared, so the declaration
+   * keeps up with the code.
+   */
+  readonly readOnly?: true;
   /** Which database this op touches. */
   readonly database: "cms_admin" | "cms_public";
   readonly input: z.ZodType<I>;

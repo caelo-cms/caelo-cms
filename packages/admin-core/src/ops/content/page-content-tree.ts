@@ -156,30 +156,39 @@ export function rewriteNestedRefsAt(
   return out;
 }
 
+/** A root placement of a nested walk: its key, bound content instance and its values. */
+export interface NestedRoot {
+  readonly key: string;
+  readonly contentInstanceId: string;
+  readonly values: Readonly<Record<string, unknown>>;
+}
+
+/** A nested content instance without `exclusive`, which asks about one page. */
+export type NestedTreeContent = Omit<NestedContent, "exclusive">;
+
+interface WalkedNested extends Ref {
+  readonly root: string;
+  readonly values: Record<string, unknown>;
+}
+
 /**
- * The nested content of each root placement, keyed like `roots`.
- *
- * @param pageId the page the roots are placed on: `exclusive` says
- *   whether a nested instance renders on this page alone.
- * @param roots the page's placements: their key, bound content instance
- *   and its values (as the caller sees them).
+ * Every content instance nested under `roots`, as the caller's branch
+ * shows it, with the modules they render with: one read per level of
+ * nesting for all roots together, whatever pages they are placed on.
  */
-export async function loadNestedContent(
+async function walkNested(
   tx: TransactionRunner,
   chatBranchId: string | null,
-  pageId: string,
-  roots: readonly {
-    readonly key: string;
-    readonly contentInstanceId: string;
-    readonly values: Readonly<Record<string, unknown>>;
-  }[],
-): Promise<Map<string, NestedContent[]>> {
-  const out = new Map<string, NestedContent[]>(roots.map((r) => [r.key, []]));
+  roots: readonly NestedRoot[],
+): Promise<{
+  found: WalkedNested[];
+  modules: Map<string, { slug: string; fields: PlacementField[] }>;
+}> {
   type Pending = Ref & { readonly root: string; readonly depth: number };
   let frontier: Pending[] = roots.flatMap((r) =>
     nestedRefPaths(r.values).map((ref) => ({ ...ref, root: r.key, depth: 1 })),
   );
-  const found: (Pending & { values: Record<string, unknown> })[] = [];
+  const found: WalkedNested[] = [];
   const valuesOf = new Map<string, Record<string, unknown>>();
   const moduleIds = new Set<string>();
   while (frontier.length > 0) {
@@ -207,7 +216,13 @@ export async function loadNestedContent(
       // A dangling reference renders nothing (the references check
       // reports it); there is no text to read.
       if (values === undefined) continue;
-      found.push({ ...f, values });
+      found.push({
+        path: f.path,
+        moduleId: f.moduleId,
+        contentInstanceId: f.contentInstanceId,
+        root: f.root,
+        values,
+      });
       moduleIds.add(f.moduleId);
       if (f.depth < MAX_NESTING) {
         for (const ref of nestedRefPaths(values)) {
@@ -217,9 +232,8 @@ export async function loadNestedContent(
     }
     frontier = next;
   }
-  if (found.length === 0) return out;
-
   const modules = new Map<string, { slug: string; fields: PlacementField[] }>();
+  if (found.length === 0) return { found, modules };
   const moduleRows = (await tx.execute(sql`
     SELECT id::text AS id, slug, fields FROM modules
     WHERE id = ANY(${uuidArray([...moduleIds])}) AND deleted_at IS NULL
@@ -233,6 +247,53 @@ export async function loadNestedContent(
       else modules.set(id, { slug: state.slug, fields: placementFieldsOf(state.fields) });
     }
   }
+  return { found, modules };
+}
+
+/**
+ * The nested content of each root placement, keyed like `roots`, without
+ * `exclusive`: for a reader of many pages' text at once (#1843,
+ * `page_module_content.list_for_pages`). Root keys must be unique across
+ * the pages.
+ */
+export async function loadNestedTree(
+  tx: TransactionRunner,
+  chatBranchId: string | null,
+  roots: readonly NestedRoot[],
+): Promise<Map<string, NestedTreeContent[]>> {
+  const out = new Map<string, NestedTreeContent[]>(roots.map((r) => [r.key, []]));
+  const { found, modules } = await walkNested(tx, chatBranchId, roots);
+  for (const f of found) {
+    const m = modules.get(f.moduleId);
+    if (!m) continue;
+    out.get(f.root)?.push({
+      path: f.path,
+      contentInstanceId: f.contentInstanceId,
+      moduleSlug: m.slug,
+      fields: m.fields,
+      values: f.values,
+    });
+  }
+  return out;
+}
+
+/**
+ * The nested content of each root placement, keyed like `roots`.
+ *
+ * @param pageId the page the roots are placed on: `exclusive` says
+ *   whether a nested instance renders on this page alone.
+ * @param roots the page's placements: their key, bound content instance
+ *   and its values (as the caller sees them).
+ */
+export async function loadNestedContent(
+  tx: TransactionRunner,
+  chatBranchId: string | null,
+  pageId: string,
+  roots: readonly NestedRoot[],
+): Promise<Map<string, NestedContent[]>> {
+  const out = new Map<string, NestedContent[]>(roots.map((r) => [r.key, []]));
+  const { found, modules } = await walkNested(tx, chatBranchId, roots);
+  if (found.length === 0) return out;
 
   const exclusive = await exclusiveToPage(
     tx,

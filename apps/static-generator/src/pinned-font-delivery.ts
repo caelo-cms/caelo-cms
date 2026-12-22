@@ -20,11 +20,12 @@
  * reports the face as unresolved (the deploy then fails).
  */
 
-import { createHash, randomUUID } from "node:crypto";
-import { access, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { access, mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { deliveryToolchainTag, deriveWebDelivery } from "@caelo-cms/font-service";
 import { axisSpecKey, type EffectiveAxisSpec } from "@caelo-cms/shared";
+import { writeAtomic } from "./write-atomic.js";
 
 /** One cached slice of a pinned face. */
 export interface PinnedSlice {
@@ -49,13 +50,6 @@ const memo = new Map<string, SliceManifest>();
 /** Test seam: forget memoised manifests (disk cache stays). */
 export function clearPinnedDeliveryMemo(): void {
   memo.clear();
-}
-
-/** Write via a unique temp file + rename so a concurrent build never reads half a file. */
-async function writeAtomic(path: string, data: Uint8Array | string): Promise<void> {
-  const tmp = `${path}.${randomUUID()}.tmp`;
-  await writeFile(tmp, data);
-  await rename(tmp, path);
 }
 
 async function readCachedManifest(cacheDir: string, path: string): Promise<SliceManifest | null> {

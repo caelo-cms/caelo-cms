@@ -30,6 +30,7 @@
  * human step behind the #553 quality gate.
  */
 
+import { drainChangeConsumersNow } from "@caelo-cms/plugin-host";
 import type { DatabaseAdapter, OperationRegistry, QueryError } from "@caelo-cms/query-api";
 import { execute } from "@caelo-cms/query-api";
 import { type ExecutionContext, PhaseTimer, type PhaseTiming } from "@caelo-cms/shared";
@@ -43,6 +44,9 @@ import type { AffectedChat } from "../draft.js";
 import type { LinkNotice } from "../links/link-notice.js";
 import { STAGE_CHANGED_PREFIX } from "../ops/chat/publish.js";
 import type { StagedBy } from "../quality/chat-feedback.js";
+import type { BuildPlanSummary } from "./build-record.js";
+import { mergeWithReferencesLeftToBuild } from "./references-checked-by-build.js";
+import { buildWithStagePhases } from "./stage-phases-of-build.js";
 
 /** Registry + adapter the flow executes ops through. */
 export interface StageFlowDeps {
@@ -107,6 +111,11 @@ export interface StagedChats {
    * staging site lacks their output and Publish live refuses this Stage.
    */
   readonly pluginProblems: readonly DeployPluginProblem[];
+  /**
+   * Epic #1872 (#1881) — how the Stage was built: the pages its changes
+   * reached (the rest kept from the last Stage), or why it built every page.
+   */
+  readonly buildPlan: BuildPlanSummary | null;
 }
 
 /** One merge of a Stage: the shared draft's chats, or one isolated chat. */
@@ -228,10 +237,17 @@ export async function stageChatSessions(
      * again at once. Nothing merged is finalized: the chats stay pending.
      */
     readonly abortSignal?: AbortSignal;
+    /**
+     * #1881 — "Build everything again", with the reason a person or the AI
+     * gave: every page is built and the build record written anew.
+     */
+    readonly rebuildAll?: { readonly reason: string };
   } = {},
 ): Promise<{ ok: true; value: StagedChats } | { ok: false; error: StageFailure }> {
   const { adapter, registry } = deps;
-  const timer = new PhaseTimer();
+  // #1873 — CPU and memory per step: the merge's cost is mostly the
+  // admin's own work, not the database's.
+  const timer = new PhaseTimer(undefined, { memory: "boundaries" });
   const stagedBy = options.stagedBy ?? "operator";
   const ids = [...new Set(chatSessionIds)];
   if (ids.length === 0) {
@@ -284,6 +300,7 @@ export async function stageChatSessions(
     if (!c.ok) return c;
     classified.push({ unit, chatSessionId: unit.chatSessionIds[0] ?? "", value: c.value });
   }
+  timer.lap("classify");
 
   const merged: {
     unit: Unit;
@@ -296,17 +313,20 @@ export async function stageChatSessions(
     const { unit } = entry;
     let attempt = 1;
     for (;;) {
-      const r = unit.draft
-        ? await execute(registry, adapter, ctx, "chat.merge_draft_to_main", {
-            chatSessionIds: unit.chatSessionIds,
-            deferConsume: true,
-            headerIds: entry.value.headerIds,
-          })
-        : await execute(registry, adapter, ctx, "chat.merge_to_main", {
-            chatSessionId: unit.chatSessionIds[0],
-            deferConsume: true,
-            headerIds: entry.value.headerIds,
-          });
+      // #1873 — deploy.trigger below checks the merged state's references.
+      const r = await mergeWithReferencesLeftToBuild(() =>
+        unit.draft
+          ? execute(registry, adapter, ctx, "chat.merge_draft_to_main", {
+              chatSessionIds: unit.chatSessionIds,
+              deferConsume: true,
+              headerIds: entry.value.headerIds,
+            })
+          : execute(registry, adapter, ctx, "chat.merge_to_main", {
+              chatSessionId: unit.chatSessionIds[0],
+              deferConsume: true,
+              headerIds: entry.value.headerIds,
+            }),
+      );
       if (
         !r.ok &&
         r.error.kind === "HandlerError" &&
@@ -349,7 +369,17 @@ export async function stageChatSessions(
     }
   }
 
+  // A unit classified again because its changes moved on mid-Stage counts here.
   timer.lap("merge");
+  // #1853 — the merge's changes are on the main line now: drain the change
+  // consumers before the build, whatever tool calls hold their wake-ups on
+  // this instance (the holds are per process, ai/consumer-hold.ts), so the
+  // build and its audit read what the main-line consumers derive from
+  // them (international-site's staleness marks: `chrome-translation-stale`).
+  if (merged.some((m) => m.entityCount > 0)) {
+    await drainChangeConsumersNow();
+    timer.lap("consumers");
+  }
   if (options.abortSignal?.aborted) {
     return {
       ok: false,
@@ -370,27 +400,38 @@ export async function stageChatSessions(
     classified[0]?.chatSessionId ??
     null;
   // #1211 — deploy.trigger holds no transaction while it builds; the
-  // signal reaches its generator.
-  const deployed = await execute(
-    registry,
-    adapter,
-    ctx,
-    "deploy.trigger",
-    {
-      targetName: "staging",
-      ...(options.deployRunId ? { runId: options.deployRunId } : {}),
-      qualityAudit:
-        feedbackChat === null
-          ? { chatSessionId: null, branch: null }
-          : {
-              chatSessionId: feedbackChat,
-              branch: combineStageClassifications(classified.map((c) => c.value)),
-              stagedBy,
-            },
-    },
-    options.abortSignal ? { signal: options.abortSignal } : {},
+  // signal reaches its generator. #1873 — the run records the whole Stage,
+  // its merge included (out of band: no caller can set them, #1875).
+  const deployed = await buildWithStagePhases(timer.phases(), () =>
+    execute(
+      registry,
+      adapter,
+      ctx,
+      "deploy.trigger",
+      {
+        targetName: "staging",
+        ...(options.deployRunId ? { runId: options.deployRunId } : {}),
+        ...(options.rebuildAll ? { rebuildAll: options.rebuildAll } : {}),
+        qualityAudit:
+          feedbackChat === null
+            ? { chatSessionId: null, branch: null }
+            : {
+                chatSessionId: feedbackChat,
+                branch: combineStageClassifications(classified.map((c) => c.value)),
+                stagedBy,
+              },
+      },
+      options.abortSignal ? { signal: options.abortSignal } : {},
+    ),
   );
-  if (deployed.ok) timer.include("deploy", (deployed.value as { phases: PhaseTiming[] }).phases);
+  if (deployed.ok) {
+    // The run's list starts with this Stage's own steps (buildWithStagePhases above).
+    const phases = (deployed.value as { phases: PhaseTiming[] }).phases;
+    timer.include(
+      "deploy",
+      phases.filter((p) => !p.phase.startsWith("stage.")),
+    );
+  }
   timer.lap("deploy");
   if (!deployed.ok) {
     // issue #262 — run #7's "silent no-op": keep this breadcrumb so a Stage
@@ -460,6 +501,7 @@ export async function stageChatSessions(
     truncatedLists: TruncatedListReport[];
     renderReport: RenderReport | null;
     pluginProblems: DeployPluginProblem[];
+    buildPlan: BuildPlanSummary | null;
   };
   // The whole wait behind the Stage button, step by step; the deploy.*
   // breakdown is also stored on the run (deploy_runs.phase_timings).
@@ -497,6 +539,7 @@ export async function stageChatSessions(
       unpublishedLinks: summary.unpublishedLinkTargets,
       truncatedLists: summary.truncatedLists,
       pluginProblems: summary.pluginProblems,
+      buildPlan: summary.buildPlan,
     },
   };
 }

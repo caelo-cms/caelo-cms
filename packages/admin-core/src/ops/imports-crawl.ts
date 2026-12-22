@@ -346,6 +346,7 @@ export const finishCrawlOp = defineOperation({
 
 export const sweepUnstartedCrawlsOp = defineOperation({
   name: "imports.sweep_unstarted_crawls",
+  readOnly: true,
   readScope: "request",
   // Why system-only: the scheduler tick's backstop (#1360) — it finds the
   // crawls whose job was never started and starts them.

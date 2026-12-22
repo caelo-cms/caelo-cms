@@ -47,7 +47,7 @@
  *
  * The job's database role may make two writes: the report (migration 0341:
  * INSERT on `operator_access_sync_runs` and its audit rows) and dropping an
- * applied removal (migration 0960: DELETE on `operator_oauth_removed_client`).
+ * applied removal (migration 1235: DELETE on `operator_oauth_removed_client`).
  *
  *
  * Its whole input is the database and the env the provisioner set on the

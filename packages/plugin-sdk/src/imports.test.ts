@@ -24,7 +24,8 @@ function manifest(imports: unknown[]) {
     slug: "guestbook",
     version: "1.0.0",
     tier: 1,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     operations: ["apply_entries", "remove_entries"],
     imports,
   });
@@ -70,7 +71,8 @@ describe("pluginManifest — imports", () => {
       slug: "guestbook",
       version: "1.0.0",
       tier: 1,
-      schema: {},
+      manifestFormat: 2,
+      tables: {},
       operations: { apply_entries: async () => ({}), remove_entries: async () => ({}) },
       imports: [KIND],
     } as unknown as Parameters<typeof manifestFromDefinition>[0]);

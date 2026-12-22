@@ -11,6 +11,7 @@
   import { page } from "$app/state";
   import EmptyStatePlaceholder from "#lib/components/EmptyStatePlaceholder.svelte";
   import { Alert, AlertDescription } from "#lib/components/ui/alert/index.js";
+  import { Badge } from "#lib/components/ui/badge/index.js";
   import { buttonVariants } from "#lib/components/ui/button/index.js";
   import {
     Card,
@@ -27,6 +28,7 @@
     TableHeader,
     TableRow,
   } from "#lib/components/ui/table/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import type { TableState } from "#lib/plugin-panels.js";
   import { cn } from "#lib/utils.js";
   import ActionForm from "./ActionForm.svelte";
@@ -206,6 +208,7 @@
                   {#if row.key !== null}
                     <input
                       type="checkbox"
+                      disabled={untilHydrated()}
                       class="size-4"
                       aria-label="Select row {i + 1}"
                       checked={selected.includes(key)}
@@ -217,6 +220,9 @@
               {#each section.columns as column, c (column.key)}
                 <TableCell class={cn("align-top", column.format === "number" && "text-right")}>
                   <PanelValue display={column} value={row.cells[c]} />
+                  {#if c === 0 && row.testData}
+                    <Badge variant="secondary" class="ml-2" data-testid="panel-row-test-data">Test data</Badge>
+                  {/if}
                 </TableCell>
               {/each}
               {#if hasRowActions}

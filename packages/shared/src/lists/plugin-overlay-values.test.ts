@@ -17,7 +17,12 @@ import { renderTemplate, type TemplateField } from "../template-engine.js";
 import type { FieldDef } from "./fields.js";
 import { fixtureData, fixtureLinkIndex, ITEM, LIST, PAGE, PAGES } from "./list-fixtures.test.js";
 import type { ListTypeDef } from "./list-type.js";
-import type { PluginMediaFacts } from "./plugin-values.js";
+import {
+  type PluginMediaFacts,
+  parsePluginValueRefused,
+  pluginValueRefusedMarker,
+  refusedReferenceImage,
+} from "./plugin-values.js";
 import type { ListRenderData, ListVariantOverlay } from "./render-data.js";
 import { createListRenderContext, type ListFieldSpec } from "./resolve.js";
 import type { ScopeEntry, ScopeValue } from "./scope.js";
@@ -177,7 +182,7 @@ describe("list-resolve values (#1729, §4.5)", () => {
       `plugin-value-refused:probe.list-resolve.${at("caption")}:element-script`,
     );
     expect(failed(bad.get("image"))).toBe(
-      `plugin-value-refused:probe.list-resolve.${at("image")}:media-reference`,
+      `plugin-value-refused:probe.list-resolve.${at("image")}:media-reference@${REFERENCE}`,
     );
   });
 });
@@ -290,6 +295,13 @@ describe("#1819 — a translated overlay on the core value's markup (§4.5)", ()
     },
   );
 
+  it("a text holding U+0000 is refused whole, never rebuilt on the source (review of #1952)", () => {
+    const forged = EN.replace("Revenue</title>", "Rev\u0000caelo:part:x:cut\u0000enue</title>");
+    const r = render("<ul>{{#pics}}<li>{{caption}}</li>{{/pics}}</ul>", forged);
+    expect(r.missingSlots).toEqual([`plugin-value-refused:probe.list-resolve.${at}:nul-character`]);
+    expect(r.html).not.toContain("\u0000");
+  });
+
   it("another number of texts is refused", () => {
     const value = EN.replace("</svg>", "<text>More</text></svg>");
     const r = render("<ul>{{#pics}}<li>{{caption}}</li>{{/pics}}</ul>", value);
@@ -342,6 +354,63 @@ describe("#1819 — a translated overlay on the core value's markup (§4.5)", ()
     expect(failed(bad.get("caption"))).toBe(
       `plugin-value-refused:probe.list-resolve.${cap}:element-svg`,
     );
+  });
+
+  it("#1880: a page property shown from an overlay records the page's overlay unit", () => {
+    const pageVariants = new Map<string, LinkPageVariant>([
+      [PAGE.newsA, { variant: "de", group: null }],
+    ]);
+    const data = fixtureData({
+      pageVariants,
+      overlays: overlay([[`page/${PAGE.newsA}/props/grafik`, EN]]),
+      pages: PAGES.map((p) =>
+        p.id === PAGE.newsA ? { ...p, properties: { ...p.properties, grafik: DE } } : p,
+      ),
+    });
+    const news = data.pageTypes.get("news");
+    if (!news) throw new Error("the fixture has no news page type");
+    (news.def.properties as FieldDef[]).push({ name: "grafik", label: "Grafik", type: "text" });
+    const keys: string[] = [];
+    renderTemplate({
+      html: "<figure>{{page.props.grafik}}</figure>",
+      fields: [],
+      contentValues: {},
+      lists: createListRenderContext(data).forPage(PAGE.newsA, {
+        linkResolver: fixtureLinkIndex(pageVariants).forPage(PAGE.newsA),
+        reads: { key: (k) => keys.push(k), pageSet: () => {}, clock: () => {} },
+      }),
+      linkResolver: fixtureLinkIndex(pageVariants).forPage(PAGE.newsA),
+    });
+    expect(keys).toContain(`overlayUnit:page/${PAGE.newsA}`);
+  });
+
+  it("#1880: a page property not translated yet records the page's overlay unit too", () => {
+    const pageVariants = new Map<string, LinkPageVariant>([
+      [PAGE.newsA, { variant: "de", group: null }],
+    ]);
+    // The language has overlays, none of them this page's.
+    const data = fixtureData({
+      pageVariants,
+      overlays: overlay([[`page/${PAGE.home}/props/grafik`, EN]]),
+      pages: PAGES.map((p) =>
+        p.id === PAGE.newsA ? { ...p, properties: { ...p.properties, grafik: DE } } : p,
+      ),
+    });
+    const news = data.pageTypes.get("news");
+    if (!news) throw new Error("the fixture has no news page type");
+    (news.def.properties as FieldDef[]).push({ name: "grafik", label: "Grafik", type: "text" });
+    const keys: string[] = [];
+    renderTemplate({
+      html: "<figure>{{page.props.grafik}}</figure>",
+      fields: [],
+      contentValues: {},
+      lists: createListRenderContext(data).forPage(PAGE.newsA, {
+        linkResolver: fixtureLinkIndex(pageVariants).forPage(PAGE.newsA),
+        reads: { key: (k) => keys.push(k), pageSet: () => {}, clock: () => {} },
+      }),
+      linkResolver: fixtureLinkIndex(pageVariants).forPage(PAGE.newsA),
+    });
+    expect(keys).toContain(`overlayUnit:page/${PAGE.newsA}`);
   });
 
   it("a page property's overlay keeps the page's own markup the same way", () => {
@@ -450,5 +519,54 @@ describe("#1819 — a translated overlay on the core value's markup (§4.5)", ()
       );
       expect(r.missingSlots.some((m) => m.startsWith("value-breaks-markup:"))).toBe(true);
     });
+  });
+});
+
+describe("review of #1972 — a refused reference image is named by its marker", () => {
+  const ID = "0f6b1a52-6d2e-4c4b-9a3e-2b5f1c0d9e81";
+
+  it("names the image a Stage reads, for a reference image only", () => {
+    expect(
+      refusedReferenceImage(
+        pluginValueRefusedMarker("p", "share-images", "image", "media-reference", ID),
+      ),
+    ).toBe(ID);
+    // No change of the media lifts these: the page reads no image for them.
+    for (const rule of ["media-missing", "media-not-image"])
+      expect(
+        refusedReferenceImage(pluginValueRefusedMarker("p", "share-images", "image", rule, ID)),
+      ).toBeNull();
+    expect(
+      refusedReferenceImage(
+        pluginValueRefusedMarker("p", "share-images", "image", "image-id-invalid"),
+      ),
+    ).toBeNull();
+    expect(refusedReferenceImage("site-text-missing:media-reference")).toBeNull();
+  });
+
+  it("parses back without the image in the rule, so every hint keeps its rule", () => {
+    const marker = pluginValueRefusedMarker(
+      "p",
+      "content-variants",
+      "layout:h:0/logo",
+      "media-reference",
+      ID,
+    );
+    expect(marker).toBe(
+      `plugin-value-refused:p.content-variants.layout:h:0/logo:media-reference@${ID}`,
+    );
+    expect(parsePluginValueRefused(marker.slice("plugin-value-refused:".length))).toEqual({
+      plugin: "p",
+      source: "content-variants",
+      field: "layout:h:0/logo",
+      rule: "media-reference",
+      mediaId: ID,
+    });
+  });
+
+  it("refuses a media refusal that does not name its image", () => {
+    expect(() => pluginValueRefusedMarker("p", "share-images", "image", "media-reference")).toThrow(
+      /must name its image/,
+    );
   });
 });

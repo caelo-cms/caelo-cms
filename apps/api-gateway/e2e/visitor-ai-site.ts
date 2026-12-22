@@ -44,6 +44,7 @@ import {
   VISITOR_AI_KEY_FILE_ENV,
 } from "../src/visitor-ai/provider.js";
 import { type Script, scriptedVisitorModel } from "../src/visitor-ai/scripted-model.js";
+import { requireAttached } from "./attached.js";
 import { publishTestIndex } from "./test-index.js";
 
 const SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-00000000ffff";
@@ -213,8 +214,7 @@ export async function startVisitorAiSite(
     systemActorId: SYSTEM_ACTOR_ID,
     testPlugins: [{ definition: options.definition }],
   });
-  if (gw.loaded.length !== 1)
-    throw new Error(`the gateway did not attach ${slug}: ${JSON.stringify(gw)}`);
+  requireAttached(gw, [slug]);
   const scripted = scriptedVisitorModel(options.script);
   setVisitorAiModelFactoryForTests(() => scripted.model);
 
@@ -248,7 +248,8 @@ const ASSISTANT = definePlugin({
   slug: "e2e-assistant",
   version: "1.0.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["collections", "visitor_ai"],
   requires: ["visitor-ai"],
   collections: {

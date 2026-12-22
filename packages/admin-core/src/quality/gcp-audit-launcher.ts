@@ -87,12 +87,11 @@ export function gcpAuditLauncher(
           `Lighthouse runs at once must be a positive whole number, got ${tasksAtOnce}`,
         );
       const taskCount = Math.min(batch.orders.length, tasksAtOnce);
-      const rounds = Math.ceil(batch.orders.length / taskCount);
       const op = (await googleCall(deps, `https://run.googleapis.com/v2/${job}:run`, "POST", {
         overrides: {
           taskCount,
-          // Per task: it runs `rounds` orders one after another.
-          timeout: `${Math.round(parallelAuditTimeoutMs(rounds) / 1000)}s`,
+          // Per task: its share of the orders, one after another.
+          timeout: `${Math.ceil(parallelAuditTimeoutMs(batch.orders, taskCount) / 1000)}s`,
           containerOverrides: [
             { env: [{ name: AUDIT_TASK_ENV_VAR, value: JSON.stringify(batch) }] },
           ],

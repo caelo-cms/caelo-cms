@@ -22,6 +22,12 @@ import {
 export interface TruncatedListReport extends TruncatedList {
   readonly pageSlug: string;
   readonly pagePath: string;
+  /**
+   * Epic #1893 — a plugin's declared source cut at its own `max`
+   * (`field` is the source's name; `total` is `shown + 1`: more rows
+   * exist, how many is not counted).
+   */
+  readonly pluginSource?: { readonly plugin: string; readonly source: string };
 }
 
 /**

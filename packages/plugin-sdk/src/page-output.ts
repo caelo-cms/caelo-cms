@@ -1,21 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Page output for build observers (epic #1644, R1, issue #1647).
- *
- * With the `page_output` grant, a plugin declares one observer operation.
- * At every Stage, core calls it with the facts of the pages whose output
- * changed since the plugin last saw them, in batches of up to 200, and once
- * more at the end with the pages that are gone and the modules whose
- * placement count changed. Facts are read from the staged HTML exactly as
- * Publish live ships it; observers never see a chat branch.
- *
- * In an observer call a plugin may write only to its collections and its
- * private storage: never to a `published` table, which visitors would see
- * before Publish live.
+ * Page output (epic #1644, R1, issue #1647): what core reads from one
+ * staged page, exactly as Publish live ships it. The content feed hands it
+ * to the plugins that subscribe to a page's `output` (content-feed.ts,
+ * #1843).
  */
-
-import { z } from "zod";
 
 /** Where a module sits in a page's composition. */
 export const PAGE_OUTPUT_ZONES = ["layout", "template", "page"] as const;
@@ -60,7 +50,7 @@ const HEADING_TAG = /^h([1-6])$/;
 
 /**
  * The level of a heading element, or null for any other element. One rule
- * for every fact core reads from a page: the observer's
+ * for every fact core reads from a page: the feed's
  * {@link PageOutputText.heading} and the audit's `PluginAuditHeading.level`.
  *
  * @param tag the element name, lower-case (as an HTML parser reports it).
@@ -78,12 +68,23 @@ export interface PageOutputText {
   /** The content instance of the placement the run sits in ({@link placementKey}). */
   readonly contentInstanceId: string | null;
   readonly listItem: string | null;
+  /**
+   * The plugin whose page data the run sits in: a page-data region
+   * (`<!--caelo-src:…-->`), where a module shows a plugin's declared source
+   * (approved comments, a rating), null outside every region.
+   */
   readonly pluginSlug: string | null;
+  /** That region's declared source (`approved_comments`), null outside every region. */
+  readonly pluginSource: string | null;
   /** `text`, a visible attribute (`alt`, `placeholder`, …), or `literal` (code, `translate="no"`). */
   readonly source: string;
   /** 1–6 when the run is inside a heading ({@link headingLevel}), else null. */
   readonly heading: number | null;
-  /** The `id` of the nearest heading or section at or before the run: the link target of its section. */
+  /**
+   * The `id` of the nearest heading or section at or before the run: the
+   * link target of its section. Null in a chrome part (S3, #1876): the
+   * layout's text belongs to no section of the page.
+   */
   readonly anchor: string | null;
   /** True inside a `<form>`; field labels and buttons are form text. */
   readonly inForm: boolean;
@@ -133,7 +134,10 @@ export interface PageOutputLink {
   readonly contentInstanceId: string | null;
   /** The zone of the module it sits in, null outside every module. */
   readonly zone: PageOutputZone | null;
+  /** The plugin whose page data (a page-data region) it sits in, as {@link PageOutputText.pluginSlug}. */
   readonly pluginSlug: string | null;
+  /** That region's declared source. */
+  readonly pluginSource: string | null;
 }
 
 /** What one staged page shows. */
@@ -157,9 +161,11 @@ export interface PageOutputFacts {
   /** The site's 404 page. */
   readonly notFoundPage: boolean;
   /**
-   * The page carries a module a plugin withholds (`data-caelo-deferred`) or
-   * a baked plugin region: some visitors see different text. Core has no
-   * login-protected pages; withheld content is what an observer can tell.
+   * The page carries a module a plugin withholds until the visitor consents
+   * (`data-caelo-deferred`): some visitors see different text. Core has no
+   * login-protected pages; withheld content is what a plugin can tell. A
+   * page-data region is not withheld: every visitor gets its rows in the
+   * HTML ({@link PageOutputText.pluginSlug} says which text came with them).
    */
   readonly hasDeferredContent: boolean;
   /** Text past 200,000 characters or links past 2,000 were left out of these facts. */
@@ -167,56 +173,21 @@ export interface PageOutputFacts {
   readonly modules: readonly PageOutputModule[];
   readonly texts: readonly PageOutputText[];
   readonly links: readonly PageOutputLink[];
-  /** A digest of everything above; equal digests, equal facts. */
+  /**
+   * A digest of everything above; equal digests, equal facts. A content-feed
+   * page's own facts digest its body's facts; put together with its chrome
+   * parts (`wholePageFacts`) it is that digest and the parts' hashes in
+   * document order, joined by `.`.
+   */
   readonly outputHash: string;
 }
 
-/** A module whose placement count changed since the plugin's last Stage. */
+/** A module whose placement count changed since the plugin last received the site. */
 export interface PlacementChange {
   readonly moduleId: string;
   readonly before: number;
   readonly after: number;
 }
-
-/** What an observer operation is called with. */
-export interface PageOutputObserverArgs {
-  /** The Stage's deploy run. */
-  readonly runId: string;
-  /** Changed or new pages (empty on the final call). */
-  readonly pages: readonly PageOutputFacts[];
-  /** Pages the plugin saw before that this Stage no longer ships (final call only). */
-  readonly removed: readonly string[];
-  /** Placement counts that changed (final call only). */
-  readonly placementChanges: readonly PlacementChange[];
-  /** True on the last call of this Stage. */
-  readonly final: boolean;
-  /** Published pages in this Stage, for "more than half of all pages" rules. */
-  readonly publishedPageCount: number;
-}
-
-/** Manifest form. */
-export const pageOutputObserverManifest = z
-  .object({
-    /** The operation core calls; it must be in `operations`. */
-    operation: z.string().min(1).max(120),
-    /**
-     * Placement steps: the plugin treats a module by how many pages it is
-     * on (a footer on every page counts differently from a block on three).
-     * The thresholds are int fields of the plugin's configuration, by path;
-     * a module whose placement count crosses one (or, with `halfFrom`, comes
-     * to be on more than half of all pages while on at least `halfFrom`)
-     * makes the same Stage deliver every page it is on again. A count that
-     * moves within a step re-delivers nothing.
-     */
-    placementSteps: z
-      .object({
-        thresholds: z.array(z.string().min(1).max(200)).min(1).max(4),
-        halfFrom: z.number().int().min(2).max(100_000).optional(),
-      })
-      .strict()
-      .optional(),
-  })
-  .strict();
 
 /**
  * The step of a module on `count` of `pages` published pages under
@@ -233,7 +204,3 @@ export function placementStep(
   const i = thresholds.findIndex((t) => count <= t);
   return i === -1 ? thresholds.length : i;
 }
-export type PageOutputObserverManifest = z.infer<typeof pageOutputObserverManifest>;
-
-/** Pages per observer call. */
-export const PAGE_OUTPUT_BATCH = 200;

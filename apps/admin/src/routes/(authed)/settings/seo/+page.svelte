@@ -118,7 +118,7 @@
             type="checkbox"
             id="sitemapEnabled"
             name="sitemapEnabled"
-            checked={data.settings.sitemapEnabled}
+            defaultChecked={data.settings.sitemapEnabled}
           />
           <Label for="sitemapEnabled">Emit sitemap.xml on production deploys</Label>
         </div>
@@ -128,7 +128,7 @@
               type="checkbox"
               id="feedEnabled"
               name="feedEnabled"
-              checked={data.settings.feedEnabled}
+              defaultChecked={data.settings.feedEnabled}
             />
             <Label for="feedEnabled">Publish a feed of the latest changes (/feed.xml)</Label>
           </div>
@@ -144,7 +144,7 @@
               type="checkbox"
               id="indexNowEnabled"
               name="indexNowEnabled"
-              checked={data.settings.indexNowEnabled}
+              defaultChecked={data.settings.indexNowEnabled}
             />
             <Label for="indexNowEnabled">Tell IndexNow search engines what changed</Label>
           </div>

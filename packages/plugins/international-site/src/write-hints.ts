@@ -13,7 +13,7 @@
  * CURRENT page's language (internal links follow the language), so a
  * language switch built from it never switches. The `language_links`
  * list source is the one correct switch: per page, exactly its published
- * versions.
+ * versions; the plugin's `language-switcher` module template shows it.
  */
 
 import type { PluginWrite } from "@caelo-cms/plugin-sdk";
@@ -111,7 +111,7 @@ export function writeHints(state: WriteHintState, writes: readonly PluginWrite[]
   }
   if (found.size === 0) return [];
   return [
-    `${[...found.values()].slice(0, 3).join(". ")}. For a language switch, iterate the language_links list source instead — <nav>{{#language_links}}<a href="{{href}}" hreflang="{{locale}}"{{#is_current}} aria-current="page"{{/is_current}}>{{label}}</a>{{/language_links}}</nav> — it lists exactly the published versions of each page. For a link to content, link the page itself: page links follow the language of the page they are on.`.slice(
+    `${[...found.values()].slice(0, 3).join(". ")}. For a language switch, copy the plugin's switch instead — insert_module_template with template "language-switcher" and target layout — or iterate the language_links list source ({{#language_links}}…{{/language_links}}): it lists exactly the published versions of each page. For a link to content, link the page itself: page links follow the language of the page they are on.`.slice(
       0,
       600,
     ),

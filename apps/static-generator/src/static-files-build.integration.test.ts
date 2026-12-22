@@ -18,6 +18,7 @@ import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-ap
 import { type ExecutionContext, parseStaticFilesManifest } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { assertStaticFilesFit, generateSite } from "./generate.js";
+import { readWholeSitemap } from "./sitemap-index.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -178,7 +179,9 @@ describe("static files in the build", () => {
       pages: { path: string; outputPath: string }[];
     };
     expect(manifest.pages.some((p) => p.outputPath.includes("ips"))).toBe(false);
-    expect(await readFile(join(dir, "sitemap.xml"), "utf8")).not.toContain("ips.json");
+    expect(
+      await readWholeSitemap((rel) => readFile(join(dir, rel), "utf8").catch(() => null)),
+    ).not.toContain("ips.json");
   });
 
   it("leaves a deleted file out of the next build", async () => {

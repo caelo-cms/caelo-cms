@@ -15,7 +15,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -32,6 +32,7 @@ import { registerAdminOps } from "../register.js";
 import { runSeoPass } from "./fixtures/seo-pass.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
+import { urlBlocksByLoc, wholeSitemap } from "./fixtures/sitemap.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -211,7 +212,16 @@ async function emitted(): Promise<string> {
     out.push(`--- build ${pages[i]?.name}`, headOf(b.html));
   });
   // The sitemap's dates follow the clock; everything else is pinned.
-  const sitemap = readFileSync(join(buildDir, "sitemap.xml"), "utf8")
+  // #1879 — the index's parts as one urlset, its entries by address.
+  const parts = (await wholeSitemap(buildDir)) ?? "";
+  const sitemap = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">',
+    ...urlBlocksByLoc(parts),
+    "</urlset>",
+    "",
+  ]
+    .join("\n")
     .split("\n")
     .filter((line) => !line.includes("<lastmod>"))
     .filter((line, i, all) => !line.includes("<url>") || all[i + 1]?.includes("t1729h-"))
@@ -388,7 +398,7 @@ const EXPECTED = `--- preview en
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
   <url>
-    <loc>https://example.com/t1729h-pricing/</loc>
+    <loc>https://es.example.com/t1729h-precios/</loc>
     <xhtml:link rel="alternate" hreflang="de" href="https://example.com/de/t1729h-preise/" />
     <xhtml:link rel="alternate" hreflang="en" href="https://example.com/t1729h-pricing/" />
     <xhtml:link rel="alternate" hreflang="es" href="https://es.example.com/t1729h-precios/" />
@@ -415,7 +425,7 @@ const EXPECTED = `--- preview en
     <priority>0.5</priority>
   </url>
   <url>
-    <loc>https://es.example.com/t1729h-precios/</loc>
+    <loc>https://example.com/t1729h-pricing/</loc>
     <xhtml:link rel="alternate" hreflang="de" href="https://example.com/de/t1729h-preise/" />
     <xhtml:link rel="alternate" hreflang="en" href="https://example.com/t1729h-pricing/" />
     <xhtml:link rel="alternate" hreflang="es" href="https://es.example.com/t1729h-precios/" />

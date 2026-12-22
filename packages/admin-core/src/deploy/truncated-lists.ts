@@ -29,6 +29,12 @@ export const truncatedListSchema = z
     shown: z.number().int(),
     total: z.number().int(),
     limit: z.number().int(),
+    /**
+     * Epic #1893 — a plugin's declared source cut at the `max` its
+     * declaration sets: `field` is the source, `total` is `shown + 1`
+     * (more rows exist; the build does not count them).
+     */
+    pluginSource: z.object({ plugin: z.string(), source: z.string() }).strict().optional(),
   })
   .strict();
 export type TruncatedListReport = z.infer<typeof truncatedListSchema>;
@@ -41,6 +47,40 @@ export const TRUNCATED_LISTS_LISTED = 10;
  * there are none. Worded for both the operator and the AI.
  */
 export function describeTruncatedLists(lists: readonly TruncatedListReport[]): string | null {
+  const core = lists.filter((l) => l.pluginSource === undefined);
+  const plugin = lists.filter((l) => l.pluginSource !== undefined);
+  const sentences = [describeCoreLists(core), describePluginSourceCuts(plugin)].filter(
+    (s): s is string => s !== null,
+  );
+  return sentences.length === 0 ? null : sentences.join(" ");
+}
+
+/**
+ * Epic #1893 — plugin data a page shows only partly: the plugin's
+ * declaration caps the rows (`max`), so the rest appear nowhere. A
+ * warning; the cap is the plugin's, not the site's.
+ */
+function describePluginSourceCuts(lists: readonly TruncatedListReport[]): string | null {
+  if (lists.length === 0) return null;
+  const listed = lists
+    .slice(0, TRUNCATED_LISTS_LISTED)
+    .map(
+      (l) =>
+        `${l.pagePath} "${l.field}" (plugin ${l.pluginSource?.plugin}) shows its first ${l.shown}`,
+    )
+    .join(", ");
+  const more =
+    lists.length > TRUNCATED_LISTS_LISTED
+      ? ` and ${lists.length - TRUNCATED_LISTS_LISTED} more`
+      : "";
+  return (
+    `${lists.length} plugin list(s) have more entries than the plugin shows on a page: ${listed}${more}. ` +
+    "The plugin sets that number. A short excerpt needs nothing; if visitors must see every entry, the plugin needs a version with a higher limit."
+  );
+}
+
+/** The sentence for page lists cut at the query cap (#1257). */
+function describeCoreLists(lists: readonly TruncatedListReport[]): string | null {
   if (lists.length === 0) return null;
   const listed = lists
     .slice(0, TRUNCATED_LISTS_LISTED)

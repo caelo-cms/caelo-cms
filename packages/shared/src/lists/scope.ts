@@ -9,9 +9,7 @@
  * resolver knows nothing about template syntax.
  *
  * Every lookup is lazy: a children list, a query or an embedded module
- * is only resolved when the template actually reaches it, so render
- * dependencies (`ListRenderDeps`) record what a page really rendered,
- * not what it could have.
+ * is only resolved when the template actually reaches it.
  *
  * A value a plugin supplied carries its `plugin` origin (#1729, §4.5): the
  * template engine escapes or refuses it by where the module places it

@@ -15,6 +15,7 @@
   import { Bell } from "lucide-svelte";
   import { onDestroy, onMount } from "svelte";
   import { coalescedRefresh } from "#lib/components/edit/coalesced-refresh.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { liveFetch, liveHub } from "#lib/live/live-refresh.js";
   import { pluginApprovals } from "#lib/plugin-approvals.svelte.js";
   import { Badge } from "#lib/components/ui/badge/index.js";
@@ -168,6 +169,7 @@
             {#if counts.pluginApprovals > 0}
               <button
                 type="button"
+                disabled={untilHydrated()}
                 class="-mx-1 flex w-full items-center gap-2 rounded-md px-2 py-2 text-left hover:bg-accent"
                 data-testid="plugin-approval-notice"
                 onclick={() => {

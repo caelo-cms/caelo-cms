@@ -91,7 +91,7 @@ interface FrameGroup {
 
 /** `structure/heavy-chrome` findings for the measured pages. */
 export function heavyChromeFindings(
-  weights: readonly PageWeight[],
+  weights: Iterable<PageWeight>,
   frame: ReadonlySet<string>,
   byId: ReadonlyMap<string, StructureModule>,
 ): Finding[] {

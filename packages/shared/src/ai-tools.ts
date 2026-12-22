@@ -28,6 +28,7 @@ import {
 import type { SourceLanguage } from "./escaped-line-breaks.js";
 import { LIST_ITEM_ATTR_RE } from "./lists/item-attr.js";
 import { pluginPreviewSelectionSchema } from "./plugin-preview.js";
+import { MAIL_HTML_MAX_BYTES } from "./plugin-tables.js";
 import { redirectTargetPathSchema } from "./redirect-target.js";
 import {
   ogDescriptionSchema,
@@ -262,26 +263,6 @@ export const addModuleToolInput = z
   });
 export type AddModuleToolInput = z.infer<typeof addModuleToolInput>;
 
-/**
- * v0.2.16 — `add_plugin_to_page` AI tool. Inserts a plugin's
- * `<div data-caelo-plugin>` placeholder into a page's block via a
- * synthetic module. The placeholder is what the static-generator's
- * plugin pass (apps/static-generator/src/plugin-pass.ts) replaces
- * with the plugin's `staticRender` output at deploy time, and what
- * the plugin's Web Component hydrates against on the client. The
- * tool resolves `plugin-host`'s in-memory registry to confirm the
- * plugin is loaded + active before creating the module.
- */
-export const addPluginToPageToolInput = z
-  .object({
-    pageId: z.string().uuid(),
-    pluginSlug: z.string().min(1).max(80),
-    blockName: z.string().min(1).max(80),
-    /** "top" | "bottom" | a 0-based integer index. */
-    position: positionInputSchema,
-  })
-  .strict();
-
 // ─── v0.12.0 — content_instances + placement AI tools ─────────────────
 
 /**
@@ -319,7 +300,6 @@ export const deleteContentInstanceToolInput = contentInstanceDeleteSchema;
 export const setPlacementContentToolInput = setPlacementContentSchema;
 export const forkPlacementContentToolInput = forkPlacementContentSchema;
 
-export type AddPluginToPageToolInput = z.infer<typeof addPluginToPageToolInput>;
 export type ListContentInstancesToolInput = z.infer<typeof listContentInstancesToolInput>;
 export type GetContentInstanceToolInput = z.infer<typeof getContentInstanceToolInput>;
 export type CreateContentInstanceToolInput = z.infer<typeof createContentInstanceToolInput>;
@@ -1179,3 +1159,227 @@ export const revertChatChangesToolInput = z
   })
   .strict();
 export type RevertChatChangesToolInput = z.infer<typeof revertChatChangesToolInput>;
+
+// ─── Epic #1893 — module templates (part B) and mails (part C) ─────────
+
+/** A plugin's slug, as the manifest allows it. */
+const pluginSlugArg = z
+  .string()
+  .min(1)
+  .max(55)
+  .regex(/^[a-z][a-z0-9-]*$/)
+  .describe("The plugin's slug (`list_plugins`).");
+
+/** A declared mail's name (snake_case, as the manifest declares it). */
+const mailNameArg = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^[a-z][a-z0-9_]*$/)
+  .describe("The mail's name as `get_mail_design` lists it.");
+
+/** Sample or test values for a mail's `row.*` and `values.*` placeholders. */
+const mailSampleValues = z
+  .record(z.string().max(64), z.string().max(2000))
+  .describe(
+    "Text for the mail's `row.<column>` and `values.<name>` placeholders, keyed `row.<column>` / `values.<name>`. Omitted ones get sample text.",
+  );
+
+/**
+ * `insert_module_template` — copy a plugin's module template into the
+ * module library and, with `target`, place it in the same call (op
+ * `modules.insert_from_plugin_template`). The copy is the site's own
+ * module from then on; a newer template version is offered, never forced.
+ */
+export const insertModuleTemplateToolInput = z
+  .object({
+    plugin: pluginSlugArg,
+    template: z
+      .string()
+      .min(1)
+      .max(64)
+      .describe("The template's name as `list_module_templates` lists it."),
+    displayName: z.string().min(1).max(128).describe("The new module's name in the library."),
+    target: z
+      .enum(["page", "layout", "template"])
+      .optional()
+      .describe("Where to place the module. Omit to only add it to the library."),
+    targetRef: z
+      .string()
+      .min(1)
+      .max(500)
+      .optional()
+      .describe("Required with `target`. Page: id or URL path. Layout or template: slug or id."),
+    blockName: z.string().min(1).max(80).optional().describe("Required with `target`."),
+    position: positionInputSchema.optional(),
+    values: z
+      .record(z.string(), z.unknown())
+      .optional()
+      .describe("Initial content of the placement's fields, by field name."),
+  })
+  .strict()
+  .superRefine((input, ctx) => {
+    const placed = [input.targetRef, input.blockName, input.position, input.values].some(
+      (v) => v !== undefined,
+    );
+    if (input.target === undefined) {
+      if (placed) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "`targetRef`, `blockName`, `position` and `values` place the module: name the `target` too, or drop them to only add the module to the library.",
+        });
+      }
+      return;
+    }
+    for (const key of ["targetRef", "blockName"] as const) {
+      if (input[key] === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key],
+          message: `\`${key}\` is required when \`target\` is set.`,
+        });
+      }
+    }
+  });
+export type InsertModuleTemplateToolInput = z.infer<typeof insertModuleTemplateToolInput>;
+
+/** `list_module_templates` — the active plugins' module templates. */
+export const listModuleTemplatesToolInput = z
+  .object({
+    plugin: pluginSlugArg.optional(),
+    search: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe("Matches a template's name and description, case-insensitive."),
+  })
+  .strict();
+export type ListModuleTemplatesToolInput = z.infer<typeof listModuleTemplatesToolInput>;
+
+/** `get_mail_design` — the theme's mail frame and every declared mail's template. */
+export const getMailDesignToolInput = z.object({ plugin: pluginSlugArg.optional() }).strict();
+export type GetMailDesignToolInput = z.infer<typeof getMailDesignToolInput>;
+
+/**
+ * `set_mail_frame` — the active theme's mail frame (`themes.mail_frame`),
+ * draft state like every theme change.
+ */
+export const setMailFrameToolInput = z
+  .object({
+    html: sourceTextArg(z.string().min(1).max(MAIL_HTML_MAX_BYTES), "html")
+      .nullable()
+      .describe(
+        "The frame's HTML around every mail, with inline styles only. null resets to the neutral default frame.",
+      ),
+  })
+  .strict();
+export type SetMailFrameToolInput = z.infer<typeof setMailFrameToolInput>;
+
+/** One mail template change: the site's own version, or back to the plugin's. */
+const mailTemplateItem = z
+  .object({
+    plugin: pluginSlugArg,
+    mail: mailNameArg,
+    reset: z
+      .boolean()
+      .optional()
+      .describe("true: drop the site's version and use the plugin's again. Send nothing else."),
+    subject: z.string().min(1).max(200).optional().describe("Required unless `reset`."),
+    text: z
+      .array(z.string().max(2000))
+      .min(1)
+      .max(20)
+      .optional()
+      .describe("The plain-text body, one paragraph per entry. Required unless `reset`."),
+    html: sourceTextArg(z.string().min(1).max(MAIL_HTML_MAX_BYTES), "html")
+      .optional()
+      .describe("The HTML body (inside the frame). Omit for a text-only mail."),
+  })
+  .strict()
+  .superRefine((item, ctx) => {
+    const content = [item.subject, item.text, item.html].some((v) => v !== undefined);
+    if (item.reset === true) {
+      if (content) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "`reset: true` takes no `subject`, `text` or `html`: send either a reset or a template.",
+        });
+      }
+      return;
+    }
+    for (const key of ["subject", "text"] as const) {
+      if (item[key] === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key],
+          message: `\`${key}\` is required unless \`reset: true\`.`,
+        });
+      }
+    }
+  });
+
+/** `set_mail_templates_many` — set or reset several mail templates in one call. */
+export const setMailTemplatesManyToolInput = z
+  .object({ items: z.array(mailTemplateItem).min(1).max(32) })
+  .strict()
+  .refine((v) => new Set(v.items.map((i) => `${i.plugin}/${i.mail}`)).size === v.items.length, {
+    message: "each plugin mail may appear only once",
+    path: ["items"],
+  });
+export type SetMailTemplatesManyToolInput = z.infer<typeof setMailTemplatesManyToolInput>;
+
+/** One declared mail, with optional text for its placeholders. */
+const mailWithValuesShape = {
+  plugin: pluginSlugArg,
+  mail: mailNameArg,
+  values: mailSampleValues.optional(),
+};
+
+/** `preview_mail` — one mail rendered in its frame with sample data, plus the rule findings. */
+export const previewMailToolInput = z.object(mailWithValuesShape).strict();
+export type PreviewMailToolInput = z.infer<typeof previewMailToolInput>;
+
+/** `send_test_mail` — one mail to the acting human, its subject marked [Test]. */
+export const sendTestMailToolInput = z.object(mailWithValuesShape).strict();
+export type SendTestMailToolInput = z.infer<typeof sendTestMailToolInput>;
+
+/**
+ * `propose_set_gateway_mail` — the non-secret settings of one gateway's
+ * mail (sender and caps), through the owner-settings approval gate. The
+ * key itself is pasted by a human in Settings → Email.
+ */
+export const proposeSetGatewayMailToolInput = z
+  .object({
+    environment: z.enum(["live", "staging"]),
+    fromAddress: z.string().email().max(254).optional().describe("The sender address."),
+    fromName: z.string().min(1).max(120).optional().describe("The sender name."),
+    perRecipientPerDay: z
+      .number()
+      .int()
+      .min(1)
+      .max(100)
+      .optional()
+      .describe("Mails one visitor address gets within 24 hours."),
+    sitePerHour: z
+      .number()
+      .int()
+      .min(1)
+      .max(100_000)
+      .optional()
+      .describe("Mails this gateway sends per hour, all recipients together."),
+    teamPerHour: z
+      .number()
+      .int()
+      .min(1)
+      .max(1000)
+      .optional()
+      .describe("Team notifications per hour; beyond it the team gets one summary."),
+  })
+  .strict()
+  .refine((v) => Object.keys(v).length > 1, {
+    message: "name at least one setting to change besides `environment`",
+  });
+export type ProposeSetGatewayMailToolInput = z.infer<typeof proposeSetGatewayMailToolInput>;

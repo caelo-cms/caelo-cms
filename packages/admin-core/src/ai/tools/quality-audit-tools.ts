@@ -18,7 +18,7 @@
  */
 
 import { execute } from "@caelo-cms/query-api";
-import type { StageStatusRun } from "@caelo-cms/shared";
+import { describeFeedWait, type FeedWaitText, type StageStatusRun } from "@caelo-cms/shared";
 import { z } from "zod";
 import { ORPHANED_RUN_MESSAGE } from "../../ops/deploy-run-lifecycle.js";
 import type { classifyStageOp } from "../../ops/quality/classify_stage.js";
@@ -77,10 +77,14 @@ const CATEGORY_LABEL: Record<string, string> = {
 export const AUDIT_PENDING_NEXT_STEP =
   "Do not re-read it now: when the operator's chat is open, the result appears in this chat, and when it finds problems the operator is asked whether you should fix them — finish your turn with your summary. Only without an open chat (Power-MCP): call get_quality_audit again (it waits for the result) and fix every problem it names before you report back.";
 
-function statusLine(run: AuditRun): string {
+/** The first line of an audit's read: how it stands (exported for its test). */
+export function statusLine(run: AuditRun): string {
   switch (run.status) {
     case "queued":
     case "running":
+      // #1843 — it waits for a plugin re-checking every page: no time limit.
+      if (run.status === "queued" && run.feedWait && run.feedWait.length > 0)
+        return `Audit queued — it waits for ${describeFeedWait(run.feedWait)}, and starts on its own when that is done (pages a plugin has not re-checked would read as clean). Publish live waits for it. ${AUDIT_PENDING_NEXT_STEP}`;
       return `Audit ${run.status} — it takes 2–4 minutes. ${AUDIT_PENDING_NEXT_STEP}`;
     case "passed":
       return "Audit passed: 100 in every category and no findings.";
@@ -502,10 +506,22 @@ function formatLastMetrics(pages: NonNullable<StageValue["lastMetrics"]>): strin
   return lines;
 }
 
+/**
+ * #1843 — what check_stage_audit says about plugins re-checking every page:
+ * the next Stage's check waits for them (exported for its test).
+ */
+export function stageFeedWaitLines(waiting: readonly FeedWaitText[]): string[] {
+  if (waiting.length === 0) return [];
+  return [
+    "",
+    `Plugin page checks: ${describeFeedWait(waiting)}. The quality check after the next Stage waits for it (it starts on its own when that is done), and so do the Stage's search index and Publish live; no second Stage is needed.`,
+  ];
+}
+
 export const checkStageAuditTool = makeReadTool<z.infer<typeof checkStageInput>>({
   name: "check_stage_audit",
   description:
-    "Before suggesting a Stage: will THIS chat's pending changes trigger a Lighthouse audit, and why? (Active plugin page checks read every page on EVERY Stage regardless.) Lighthouse runs for new/changed module html/css/js, layout/template/theme changes, new pages, plugin config — not for only text/field values, placing/moving existing modules, SEO texts, redirects. " +
+    "Before suggesting a Stage: will THIS chat's pending changes trigger a Lighthouse audit, and why? (Plugin page checks come with every Stage regardless; a plugin re-checking every page makes the check wait for it.) Lighthouse runs for new/changed module html/css/js, layout/template/theme changes, new pages, plugin config — not for only text/field values, placing/moving existing modules, SEO texts, redirects. " +
     "Returns the deciding changes, covered pages, and last Performance metrics (FCP, LCP, TBT, CLS, Speed Index; LCP element, layout shifts) of those pages + homepage — the start for a speed fix (target Performance 100). Never run Lighthouse yourself: the audit runs on the real staged build.",
   opName: "quality_audits.classify_stage",
   input: checkStageInput,
@@ -521,12 +537,17 @@ export const checkStageAuditTool = makeReadTool<z.infer<typeof checkStageInput>>
     const verdict = c.auditNeeded
       ? [
           `The next Stage will be quality-checked (Lighthouse) because: ${c.reasons.map((r) => `${r.rule} — ${r.label}`).join("; ")}.`,
-          `Pages it touches: ${v.touchedPageIds.length} (the homepage is always included; up to 5 are audited by Lighthouse; plugin page checks, when any is active, read every page). Publish live waits for the result.`,
+          `Pages it touches: ${v.touchedPageIds.length} (the homepage is always included; up to 5 are audited by Lighthouse; plugin page checks cover every page: a page that did not change keeps its findings). Publish live waits for the result.`,
         ]
       : [
-          `The next Stage needs no Lighthouse audit by its own changes (${c.skipped.join("; ") || "nothing pending"}); plugin page checks, when any is active, still read every page and Publish live waits for them. Lighthouse can still run when this is the site's first Stage, a plugin was activated, or the previous Lighthouse audit did not end clean.`,
+          `The next Stage needs no Lighthouse audit by its own changes (${c.skipped.join("; ") || "nothing pending"}); plugin page checks still cover every page (a page that did not change keeps its findings) and Publish live waits for them. Lighthouse can still run when this is the site's first Stage, a plugin was activated, or the previous Lighthouse audit did not end clean.`,
         ];
-    return [...verdict, "", ...formatLastMetrics(v.lastMetrics ?? [])].join("\n");
+    return [
+      ...verdict,
+      ...stageFeedWaitLines(v.feedWait ?? []),
+      "",
+      ...formatLastMetrics(v.lastMetrics ?? []),
+    ].join("\n");
   },
 });
 

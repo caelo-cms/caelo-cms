@@ -100,8 +100,6 @@ export function externalPluginDefinition(opts: {
       ...Object.fromEntries(manifest.operations.map((name) => [name, invoke(name)])),
       ...points.operations,
     }),
-    // No `staticRender`: refused above until the build can bake it (#1737);
-    // the child still answers `$staticRender` for that follow-up.
     // #1729 (Q1) — create-time defaults, run on main as the plugin actor
     // each time the host brings the plugin up, like a shipped `onActivate`.
     ...(manifest.hasOnActivate
@@ -118,7 +116,8 @@ export function externalPluginDefinition(opts: {
  * What a call is for (#1729 Q10): the caller's explicit kind (a journal
  * batch, a rebuild chunk), else the invocation's origin. A render with a
  * `renderId` is one editor preview pass; any other render (a build, a Stage
- * audit, a link migration) has the build budget.
+ * audit, a link migration) has the build budget, whether or not it names
+ * its pass (`buildPassId`).
  */
 export function sandboxKindOf(context: PluginContext): SandboxKind {
   const explicit = (context as PluginContext & SandboxKindCarrier)[SANDBOX_KIND];
@@ -128,18 +127,21 @@ export function sandboxKindOf(context: PluginContext): SandboxKind {
       return "worker";
     case "batch":
       return "batch";
+    // #1990 — an external-source call: the document's parts, 60 seconds.
+    case "source":
+      return "source";
     case "render":
       return context.invocation.renderId ? "preview" : "build";
+    // #1843 — a Stage's build delivers inline; a full pass is background work.
+    case "feed":
+      return context.invocation.stageRunId ? "build" : "worker";
     default:
       return "interactive";
   }
 }
 
 /** The manifest's declarations, as a definition carries them: data only, no operation. */
-export type ExternalDeclarations = Omit<
-  PluginDefinition<PluginContext>,
-  "operations" | "staticRender"
->;
+export type ExternalDeclarations = Omit<PluginDefinition<PluginContext>, "operations">;
 
 /**
  * Everything of a reviewed external manifest the host consumes as data,
@@ -152,10 +154,10 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     slug: manifest.slug,
     version: manifest.version,
     tier: 2,
-    schema: manifest.schema,
-    adminSchema: manifest.adminSchema,
-    // #1292 — reviewed manifest data: the broker refuses reads no index covers.
-    ...(manifest.indexes ? { indexes: manifest.indexes } : {}),
+    // Epic #1893 — the plugin's tables, which the host provisions and its
+    // storage handle reaches, like a shipped plugin's (one plugin model).
+    manifestFormat: manifest.manifestFormat,
+    tables: manifest.tables,
     // #1387 — reviewed manifest data: what the host may show the AI of a row.
     ...(manifest.aiReadableTables ? { aiReadableTables: manifest.aiReadableTables } : {}),
     requestedCapabilities: manifest.requestedCapabilities,
@@ -172,6 +174,10 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     // `$listSources` entry (render-points.ts), checked like a shipped
     // plugin's (plugin-values.ts).
     ...(manifest.listSources ? { listSources: manifest.listSources } : {}),
+    // Epic #1893 — the module templates the AI copies into the site,
+    // validated at load and at approval like a shipped plugin's (part of
+    // the reviewed artifact, so of its digest).
+    ...(manifest.moduleTemplates ? { moduleTemplates: manifest.moduleTemplates } : {}),
     // #1729 — the kinds a plugin adds to the head and sitemap; the entries
     // come from the `$contributions` entry (and a default share image from
     // `$shareImages`), held to the vocabulary every plugin is
@@ -200,13 +206,14 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     ...(manifest.publicOperations
       ? { publicOperations: manifest.publicOperations.map(publicOperationFromManifest) }
       : {}),
-    ...(manifest.tableKinds ? { tableKinds: manifest.tableKinds } : {}),
     ...(manifest.requires ? { requires: manifest.requires } : {}),
-    // #1729 — reviewed manifest data: the only mail an installed plugin can
-    // queue (the outbox drain renders it from here), and the unsubscribe
-    // link its tokens are signed for.
-    ...(manifest.mailTemplates ? { mailTemplates: manifest.mailTemplates } : {}),
+    // #1432 — reviewed manifest data: the unsubscribe link its tokens are
+    // signed for.
     ...(manifest.mailUnsubscribe ? { mailUnsubscribe: manifest.mailUnsubscribe } : {}),
+    // Epic #1893 part C (#1735) — the declared mails: the host sends them
+    // on the plugin's inserts and operations and on `ctx.email.send`, the
+    // same as a shipped plugin's.
+    ...(manifest.mails ? { mails: manifest.mails } : {}),
     // Admin panels are reviewed manifest data: an installed plugin gets
     // the same admin pages a shipped one declares (one plugin model).
     ...(manifest.adminPanels ? { adminPanels: manifest.adminPanels } : {}),
@@ -214,20 +221,15 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
     ...(manifest.editorToolbar ? { editorToolbar: manifest.editorToolbar } : {}),
     requiresPlugins: manifest.requiresPlugins,
     consentPurposes: manifest.consentPurposes,
-    // Epic #1107 — the Stage-audit hook is a manifest field, so a
+    // The Stage audit's whole-site call is a manifest field, so a
     // runtime-installed plugin contributes findings like a shipped one.
-    ...(manifest.auditFindingsOperation
-      ? { auditFindingsOperation: manifest.auditFindingsOperation }
-      : {}),
-    // #1155 — reviewed manifest data, carried like the panels.
-    ...(manifest.bakedData ? { bakedData: manifest.bakedData } : {}),
+    ...(manifest.siteAuditOperation ? { siteAuditOperation: manifest.siteAuditOperation } : {}),
     ...(manifest.writeHintsOperation ? { writeHintsOperation: manifest.writeHintsOperation } : {}),
     ...(manifest.writeHintsKinds ? { writeHintsKinds: manifest.writeHintsKinds } : {}),
     ...(manifest.agentFilesOperation ? { agentFilesOperation: manifest.agentFilesOperation } : {}),
-    ...(manifest.changeConsumer ? { changeConsumer: manifest.changeConsumer } : {}),
     // Epic #1644 — reviewed manifest data: an installed plugin keeps
-    // configuration, collections, page output and batch jobs like a shipped
-    // one (one plugin model); its observer and batch code run in the sandbox.
+    // configuration, collections, the content feed and batch jobs like a
+    // shipped one (one plugin model); its feed and batch code run in the sandbox.
     ...(manifest.config ? { config: manifest.config } : {}),
     ...(manifest.entityConfig ? { entityConfig: manifest.entityConfig } : {}),
     ...(manifest.configPreviewOperation
@@ -239,13 +241,17 @@ export function externalDeclarations(manifest: PluginManifest): ExternalDeclarat
       : {}),
     // #1654 — a declaration the gateway runs with core code, like collections.
     ...(manifest.aiChatOperations ? { aiChatOperations: manifest.aiChatOperations } : {}),
-    ...(manifest.pageOutputObserver ? { pageOutputObserver: manifest.pageOutputObserver } : {}),
+    ...(manifest.contentFeed ? { contentFeed: manifest.contentFeed } : {}),
+    ...(manifest.renderOwnRows ? { renderOwnRows: manifest.renderOwnRows } : {}),
     ...(manifest.batchOperations ? { batchOperations: manifest.batchOperations } : {}),
+    // #1990 — reviewed manifest data: the addresses the host fetches for
+    // the plugin and the table each one fills. The reader runs in the
+    // sandbox with the document and no other handle.
+    ...(manifest.externalSources ? { externalSources: manifest.externalSources } : {}),
     // #1729 — data the host consumes for a shipped plugin too: a list-type
-    // extension core validates, the private columns published to visitors
-    // (#635), and the Web Component the plugin's markup mounts.
+    // extension core validates, and the Web Component the plugin's markup
+    // mounts.
     ...(manifest.listExt ? { listExt: manifest.listExt } : {}),
-    ...(manifest.visitorProjection ? { visitorProjection: manifest.visitorProjection } : {}),
     ...(manifest.component ? { component: manifest.component } : {}),
     // #1729 (decision Q7 A) — the `host` / `path-prefix` slots as tables the
     // host reads while it composes addresses (url-tables.ts); no plugin

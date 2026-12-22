@@ -46,13 +46,19 @@ import {
   type PageMeasurement,
   type QualityProblem,
 } from "../../quality/ratchet.js";
+import { BROWSER_MEASURED_RULE_IDS } from "../../quality/rendered-text.js";
 import { jsonbParam } from "../../sql-helpers.js";
+import { deletePluginCallsOf } from "./plugin-calls.js";
 import {
   applyAcceptanceTightening,
   loadCheckAcceptances,
   measuredCheckIdsFor,
   summarizeChecks,
 } from "./record-checks.js";
+
+/** #1886 — the rules a page has only when the audit browser read it. */
+const BROWSER_MEASURED: ReadonlySet<string> = new Set(BROWSER_MEASURED_RULE_IDS);
+const NONE: ReadonlySet<string> = new Set();
 
 type Tx = Parameters<Parameters<typeof defineOperation>[0]["handler"]>[2];
 
@@ -223,11 +229,15 @@ async function recordCompleted(
 }> {
   const checks = outcome.checks;
   // A page deleted outright while the audit ran has nothing left to gate;
-  // its measurement is dropped and named in the audit record.
+  // its measurement is dropped and named in the audit record. #1885: the
+  // pages the checks could not read are named too: an error of a page that
+  // still exists is never dropped (it was, and the audit passed without
+  // the page).
   const named = [
     ...outcome.pages.map((p) => p.pageId),
     ...outcome.pageErrors.map((e) => e.pageId),
     ...checks.pages.map((p) => p.pageId),
+    ...checks.errors.flatMap((e) => (e.pageId === undefined ? [] : [e.pageId])),
   ];
   const existing = new Set(
     (
@@ -266,7 +276,12 @@ async function recordCompleted(
   const lighthouseErrors = outcome.pageErrors.filter((e) => existing.has(e.pageId));
   for (const e of lighthouseErrors) rowFor(e.pageId, e.url).lighthouseError = e;
 
-  // The per-rule ratchet of the findings checks.
+  // The per-rule ratchet of the findings checks. #1886: the audit browser
+  // read the rendered text of Lighthouse's pages only. A page it could not
+  // read is in this set too, but carries a `structure` check error
+  // (audit-run.ts `rendered-text-unread`), so `measuredCheckIdsFor` drops
+  // `structure` there and none of its acceptances move.
+  const browserMeasured = new Set(outcome.pages.map((p) => p.pageId));
   const accepted = await loadCheckAcceptances(
     tx,
     checkedPages.map((p) => p.pageId),
@@ -298,6 +313,9 @@ async function recordCompleted(
     findingsByPage,
     siteFindings,
     measured: (pageId) => measuredCheckIdsFor(checks, pageId),
+    // #1886 — the browser measured only the pages Lighthouse audited.
+    unmeasuredRules: (pageId) =>
+      pageId !== null && browserMeasured.has(pageId) ? NONE : BROWSER_MEASURED,
   });
 
   let problemCount = siteProblems.length;
@@ -396,6 +414,8 @@ export const recordAuditResultOp = defineOperation({
              problem_count = ${settled.problemCount}
        WHERE id = ${input.auditRunId}::uuid
     `);
+    // #1839 — the audit's plugin calls served its attempts; it has ended.
+    await deletePluginCallsOf(tx, [input.auditRunId]);
     await recordAudit(tx, {
       actorId: ctx.actorId,
       requestId: ctx.requestId,

@@ -78,6 +78,19 @@ describe("pageWeightHints", () => {
     });
     expect(pageWeightHints([local, mod(6)], [local.id], new Set())).toEqual([]);
   });
+
+  it("counts a list split into windows once: the first ten open, the rest collapsed (#1893)", () => {
+    const loop = "{{#menu}}<a>{{label}}</a>{{/menu}}";
+    const split = mod(7, {
+      html: `<nav>{{#menu.first_10}}${loop}{{/menu.first_10}}{{#menu.after_10}}<details>${loop}</details>{{/menu.after_10}}</nav>`,
+    });
+    expect(pageWeightHints([split], [split.id], new Set())).toEqual([]);
+    // A loop over the whole list next to a window writes the window's entries twice.
+    const twice = mod(8, { html: `<nav>${loop}{{#menu.after_10}}${loop}{{/menu.after_10}}</nav>` });
+    expect(pageWeightHints([twice], [twice.id], new Set())[0]).toContain(
+      "iterates the list field `menu` 2 times",
+    );
+  });
 });
 
 describe("moduleWriteGuardSuffix", () => {

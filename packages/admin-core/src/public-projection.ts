@@ -44,11 +44,11 @@ import {
   type ProjectionDatabases,
   type PublishReport,
   publishPublicProjection,
+  type ReleaseProjectionDeclarations,
   recordBootPublish,
   releaseMainLineForTests,
-  type VisitorProjectionDeclarations,
 } from "@caelo-cms/migrations/public-projection";
-import { loadedPlugins } from "@caelo-cms/plugin-host";
+import { loadedPlugins, releaseProjectionOf } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
 import {
   ADMIN_PUBLIC_STAGING_POOL_MAX,
@@ -87,15 +87,17 @@ export function stagingPublicAdapter(
 }
 
 /**
- * The visitorProjection declaration of every plugin this host loaded —
+ * The release projection of every plugin this host loaded (its
+ * `publish: { when: "release" }` tables and their columns) —
  * `null` for one that declares none. A plugin not loaded here has no entry,
  * so this instance cannot freeze a release state (#1329,
  * `freezeRelease`).
  */
-export function loadedVisitorProjections(): VisitorProjectionDeclarations {
+export function loadedReleaseProjections(): ReleaseProjectionDeclarations {
   const out = new Map<string, Readonly<Record<string, ReadonlyArray<string>>> | null>();
   for (const p of loadedPlugins.all()) {
-    const projection = p.definition.visitorProjection;
+    // Epic #1893 — the plugin's `publish: { when: "release" }` tables.
+    const projection = releaseProjectionOf(p.definition.tables);
     out.set(p.slug, projection && Object.keys(projection).length > 0 ? projection : null);
   }
   return out;
@@ -122,22 +124,17 @@ export function projectionDatabases(
 }
 
 /**
- * Publish every section once — including, with `comments: true`, the full
- * approved-comment set — and consume the outbox. For one-shot callers
+ * Publish every section once and consume the outbox. For one-shot callers
  * (tooling, tests); the admin process uses {@link createPublicProjectionPublisher}.
  */
 export function publishProjectionOnce(
   adapter: DatabaseAdapter,
   stagingAdapter: DatabaseAdapter,
-  opts: {
-    readonly declarations?: VisitorProjectionDeclarations;
-    readonly comments?: boolean;
-  } = {},
+  opts: { readonly declarations?: ReleaseProjectionDeclarations } = {},
 ): Promise<PublishReport> {
   return publishPublicProjection(
     projectionDatabases(adapter, stagingAdapter),
-    opts.declarations ?? loadedVisitorProjections(),
-    { comments: opts.comments ?? true },
+    opts.declarations ?? loadedReleaseProjections(),
   );
 }
 
@@ -150,7 +147,7 @@ export function publishProjectionOnce(
 export function releaseProjectionForTests(
   adapter: DatabaseAdapter,
   stagingAdapter: DatabaseAdapter,
-  declarations: VisitorProjectionDeclarations = loadedVisitorProjections(),
+  declarations: ReleaseProjectionDeclarations = loadedReleaseProjections(),
   completeness: FreezeCompleteness = "required",
 ): Promise<PublishReport> {
   return releaseMainLineForTests(
@@ -207,7 +204,7 @@ export function createPublicProjectionPublisher(opts: {
   readonly adapter: DatabaseAdapter;
   /** #1329 — the admin's adapter on cms_public_staging. */
   readonly stagingAdapter: DatabaseAdapter;
-  readonly declarations?: () => VisitorProjectionDeclarations;
+  readonly declarations?: () => ReleaseProjectionDeclarations;
   /**
    * Run after every publish that succeeded, before the next one starts: the
    * refresh pings to the gateways whose database it wrote
@@ -217,7 +214,7 @@ export function createPublicProjectionPublisher(opts: {
   readonly afterPublish?: (report: PublishReport) => Promise<void>;
 }): PublicProjectionPublisher {
   const dbs = projectionDatabases(opts.adapter, opts.stagingAdapter);
-  const declarations = opts.declarations ?? loadedVisitorProjections;
+  const declarations = opts.declarations ?? loadedReleaseProjections;
   const afterPublish = async (report: PublishReport): Promise<PublishReport> => {
     if (opts.afterPublish) {
       await opts.afterPublish(report).catch((e: unknown) => {
@@ -249,7 +246,7 @@ export function createPublicProjectionPublisher(opts: {
         let report: PublishReport;
         const loaded = declarations();
         try {
-          report = await publishPublicProjection(dbs, loaded, { comments: false });
+          report = await publishPublicProjection(dbs, loaded);
         } catch (e) {
           fullPublishDue = true;
           throw e;

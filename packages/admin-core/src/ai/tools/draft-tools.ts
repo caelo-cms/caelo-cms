@@ -30,6 +30,7 @@ import { describeStagedPluginProblems } from "../../deploy/plugin-problems.js";
 import { describeTruncatedLists } from "../../deploy/truncated-lists.js";
 import { describeUnpublishedLinks } from "../../deploy/unpublished-links.js";
 import type { AffectedChat } from "../../draft.js";
+import { describeBuildPlan } from "../../stage/build-record.js";
 import { stageChatSessions } from "../../stage/stage-chats.js";
 import { describeError, toolError } from "./_describe-error.js";
 import type { ToolDefinitionWithHandler } from "./dispatch.js";
@@ -101,6 +102,15 @@ const stageInput = z
       .describe(
         "`all_my_chats` = every open chat of the operator with unstaged changes, one build.",
       ),
+    rebuildAll: z
+      .string()
+      .trim()
+      .min(3)
+      .max(500)
+      .optional()
+      .describe(
+        "Build every page again, with the reason. Only when the operator asks for it or a Stage's answer says to; a Stage otherwise builds the pages its changes reach and keeps the rest.",
+      ),
   })
   .strict();
 
@@ -153,12 +163,14 @@ export const stageChangesTool: ToolDefinitionWithHandler<z.infer<typeof stageInp
             stagedBy: "live_edit_ai",
             deployRunId,
             ...(toolCtx.abortSignal ? { abortSignal: toolCtx.abortSignal } : {}),
+            ...(input.rebuildAll ? { rebuildAll: { reason: input.rebuildAll } } : {}),
           })
         : await carryStage(deps, opCtx, ids, {
             stagedBy: "other_agent",
             id: deployRunId,
             waitMs: stageToolWaitMs(),
             ...(toolCtx.abortSignal ? { stopSignal: operatorStopOf(toolCtx.abortSignal) } : {}),
+            ...(input.rebuildAll ? { rebuildAll: { reason: input.rebuildAll } } : {}),
           });
     if ("state" in staged) return stillRunningResult(toolCtx, opCtx, deployRunId);
     if (!staged.ok) {
@@ -184,7 +196,9 @@ export const stageChangesTool: ToolDefinitionWithHandler<z.infer<typeof stageInp
     // #1604 — content the build could not render: staged anyway, shown as
     // the preview shows it, and refused by Publish live until repaired.
     const renderNote = v.renderReport ? `${v.renderReport.aiText} Repair them now.` : null;
-    const drafts = `${renderNote ? ` ${renderNote}` : ""}${draftNote ? ` ${draftNote}` : ""}${unpublishedNote ? ` ${unpublishedNote}` : ""}${linkNote ? ` ${linkNote}` : ""}${truncatedNote ? ` ${truncatedNote}` : ""}${pluginNote ? ` ${pluginNote} Tell the operator.` : ""}`;
+    // #1881 — what was built: the reach of the changes, or why every page.
+    const planNote = describeBuildPlan(v.buildPlan);
+    const drafts = `${planNote ? ` ${planNote}` : ""}${renderNote ? ` ${renderNote}` : ""}${draftNote ? ` ${draftNote}` : ""}${unpublishedNote ? ` ${unpublishedNote}` : ""}${linkNote ? ` ${linkNote}` : ""}${truncatedNote ? ` ${truncatedNote}` : ""}${pluginNote ? ` ${pluginNote} Tell the operator.` : ""}`;
     if (v.mergedEntityCount === 0) {
       return {
         ok: true,

@@ -9,8 +9,9 @@
  * answered with a fixed running Stage instead (`page.route`); the real
  * endpoint's shape is checked once. Asserted:
  * - the menu shows "Building pages …" with the estimate and its basis;
- * - the open menu reads the status once and then waits on live topics: no
- *   timer re-reads it (CLAUDE.md §11.B);
+ * - the open menu reads the status once and no timer re-reads it (CLAUDE.md
+ *   §11.B); its live wait is answered with a failure, so another spec's
+ *   Stage cannot re-read it through the `deploys` topic either;
  * - the deployments page shows the same line for the run in its table.
  */
 
@@ -72,6 +73,12 @@ test("the Staging menu shows a running Stage's progress and time left, read once
     reads += 1;
     return route.fulfill({ json: { runs: [runningStage] } });
   });
+  // Another spec's Stage publishes the `deploys` topic on the shared stack,
+  // and the topic re-reads the status by design: in run 49985544173 it
+  // arrived inside the four seconds below. This page's live wait fails
+  // instead, which suspends the channel until a focus, so only a timer
+  // could still re-read the status.
+  await page.route("**/api/live-events*", (route) => route.fulfill({ status: 503, body: "" }));
   await login(page);
   await page.getByTestId("staging-menu").click();
 

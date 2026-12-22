@@ -10,7 +10,7 @@
 import { describe, expect, it } from "bun:test";
 import type { StagedPage } from "../check.js";
 import { findingSchema } from "../findings.js";
-import { analyseModuleJs } from "../module-js-analysis.js";
+import { analyseModuleJs, REWRITE_DESCRIPTION } from "../module-js-analysis.js";
 import { foreignHooks, hookOwners } from "../module-js-hooks.js";
 import { type StructureLayout, structureFindings } from "../structure.js";
 import type { StructureModule } from "../structure-analysis.js";
@@ -525,6 +525,147 @@ describe("structure/js-rendered-content and js-written-text (#1198)", () => {
       ["structure/js-written-text", "warning"],
     ]);
     expect(findings[0]?.message).toContain('"Gratis-Tools"');
+    for (const f of findings) expect(() => findingSchema.parse(f)).not.toThrow();
+  });
+});
+
+/** #1886 — the split-flap board the issue was filed for, as its module JS. */
+const FLAP_JS = `(function () {
+  const CHARS = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  document.querySelectorAll(".board__cell").forEach((cell) => {
+    const text = cell.textContent.trim().toUpperCase();
+    cell.textContent = "";
+    for (const ch of text) {
+      const flap = document.createElement("span");
+      flap.className = "flap";
+      flap.innerHTML = \`<span class="flap__top">\${ch}</span><span class="flap__bottom">\${ch}</span>\`;
+      cell.appendChild(flap);
+      let n = 0;
+      const t = setInterval(() => {
+        flap.querySelector(".flap__top").textContent = CHARS[Math.floor(Math.random() * CHARS.length)];
+        if (++n > 10) { clearInterval(t); flap.querySelector(".flap__top").textContent = ch; }
+      }, 50);
+    }
+  });
+})();`;
+
+describe("#1886 — spellings the analysis follows since the departure board", () => {
+  it("a string split into entries is read like an array literal", () => {
+    const facts = analyseModuleJs(`(function () {
+      const head = document.querySelector(".board__head");
+      "Flight|Destination|Gate|Status".split("|").forEach((h) => {
+        const s = document.createElement("span");
+        s.textContent = h;
+        head.appendChild(s);
+      });
+    })();`);
+    expect(facts.rendersContent).toEqual([
+      'renders 4 entries from a JS array ("Flight", "Destination", "Gate", …)',
+    ]);
+    const bound = analyseModuleJs(
+      'const cols = `Flug Ziel Gate`.split(" "); cols.forEach((c) => { const th = document.createElement("th"); th.textContent = c; row.appendChild(th); });',
+    );
+    expect(bound.rendersContent).toHaveLength(1);
+  });
+
+  it("a split list of ids that only reorders existing elements is not content", () => {
+    const facts = analyseModuleJs(
+      '"card-one card-two card-three".split(" ").forEach(function (id) { list.appendChild(document.getElementById(id)); });',
+    );
+    expect(facts.rendersContent).toEqual([]);
+  });
+
+  it("the page's own text written back piece by piece is written text, not its character set", () => {
+    const facts = analyseModuleJs(FLAP_JS);
+    expect(facts.rendersContent).toEqual([]);
+    expect(facts.writesText).toEqual([REWRITE_DESCRIPTION]);
+    const indexed = analyseModuleJs(`(function () {
+      const text = title.innerText;
+      title.textContent = "";
+      for (let i = 0; i < text.length; i++) {
+        const s = document.createElement("span");
+        s.textContent = text[i];
+        title.appendChild(s);
+      }
+    })();`);
+    expect(indexed.writesText).toEqual([REWRITE_DESCRIPTION]);
+  });
+
+  it("a data-* value written back as text piece by piece is the same rewrite (Copilot on #1914)", () => {
+    const facts = analyseModuleJs(`(function () {
+      document.querySelectorAll(".board__cell").forEach((cell) => {
+        for (const ch of cell.dataset.text) {
+          const s = document.createElement("span");
+          s.textContent = ch;
+          cell.appendChild(s);
+        }
+      });
+    })();`);
+    expect(facts.writesText).toEqual([REWRITE_DESCRIPTION]);
+    const appended = analyseModuleJs(
+      'for (const word of title.textContent.split(" ")) { title.append(word.toUpperCase()); }',
+    );
+    expect(appended.writesText).toEqual([REWRITE_DESCRIPTION]);
+  });
+
+  it("a text read inside a filter callback does not make the iterated elements text", () => {
+    const facts = analyseModuleJs(`(function () {
+      cards
+        .filter((c) => c.dataset.tag === tag || c.textContent.includes(q))
+        .forEach((c) => { c.querySelector(".badge").textContent = "Treffer"; });
+    })();`);
+    expect(facts.writesText).toEqual([]);
+  });
+
+  it("letters copied into data-* attributes for CSS to draw write no text", () => {
+    const facts = analyseModuleJs(`(function () {
+      document.querySelectorAll(".board__cell").forEach((cell) => {
+        const layer = document.createElement("span");
+        layer.setAttribute("aria-hidden", "true");
+        for (const ch of cell.dataset.text) {
+          const flap = document.createElement("span");
+          flap.dataset.char = ch;
+          layer.appendChild(flap);
+        }
+        cell.append(layer);
+      });
+    })();`);
+    expect(facts.rendersContent).toEqual([]);
+    expect(facts.writesText).toEqual([]);
+  });
+
+  it("an entry of a string or array written by index is a value, not the literal", () => {
+    const facts = analyseModuleJs(
+      'const CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 abcdefghijklmnopqrstuvwxyz"; el.textContent = CHARS[i];',
+    );
+    expect(facts.writesText).toEqual([]);
+  });
+
+  it("iterating elements, not their text, rewrites nothing", () => {
+    const facts = analyseModuleJs(`(function () {
+      document.querySelectorAll(".faq details").forEach((d) => {
+        d.querySelector("summary").addEventListener("click", () => { d.classList.toggle("open"); });
+        list.appendChild(d);
+      });
+      label.textContent = label.textContent.toUpperCase();
+    })();`);
+    expect(facts.rendersContent).toEqual([]);
+    expect(facts.writesText).toEqual([]);
+  });
+
+  it("at Stage the board is a warning: the audit browser decides whether the text changed", () => {
+    const board = mod(
+      5,
+      "Departure board",
+      '<section class="board"><table><tr><td class="board__cell">About me</td></tr></table></section>',
+      FLAP_JS,
+    );
+    const findings = jsFindings([page(5, "/", placed(board))], [board]);
+    expect(findings.map((f) => [f.ruleId, f.severity])).toEqual([
+      ["structure/js-written-text", "warning"],
+    ]);
+    expect(findings[0]?.message).toContain("piece by piece");
+    expect(findings[0]?.fix?.hint).toContain("content: attr(...)");
     for (const f of findings) expect(() => findingSchema.parse(f)).not.toThrow();
   });
 });

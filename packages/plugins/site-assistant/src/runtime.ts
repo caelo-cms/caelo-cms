@@ -16,8 +16,12 @@
  *       <a data-text="handoff" href="/kontakt/">Kontakt</a>
  *       <span data-text="placeholder">Ihre Frage</span> … (skills.ts lists them all)
  *     </template>
- *     <div data-caelo-plugin="site-assistant" data-page-id="…"></div>
+ *     <div data-caelo-assistant-settings data-feedback="on" hidden></div>
  *   </div>
+ *
+ * The settings element is there only while the Owner keeps feedback: the
+ * module renders it from the plugin's `assistant_settings` source, so it
+ * changes with the release that ships the switch.
  *
  * Until the visitor opens it, the launcher is the site's static button and
  * nothing is fetched. Opening it mounts `<caelo-assistant>`, a Web Component
@@ -127,7 +131,9 @@ const MAIN = String.raw`
             return crypto.subtle
               .digest("SHA-256", enc.encode(env.data.challenge + "|" + scope + "|" + nonce))
               .then(function (d) {
-                return hex(d).indexOf(env.data.target) === 0
+                // The gateway's meetsPowTarget: the first digits at most the target.
+                var t = env.data.target;
+                return hex(d).slice(0, t.length) <= t
                   ? { challenge: env.data.challenge, nonce: nonce }
                   : next();
               });
@@ -150,7 +156,7 @@ const MAIN = String.raw`
     return infoAsked;
   }
 
-  // The settings the plugin renders into its placeholder: whether feedback is kept.
+  // Whether feedback is kept: the settings element the page carries only then.
   function feedbackOn(root) {
     var s = (root || document).querySelector("[data-caelo-assistant-settings]") ||
       document.querySelector("[data-caelo-assistant-settings]");

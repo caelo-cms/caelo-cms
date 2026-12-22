@@ -12,17 +12,18 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { PluginTables } from "@caelo-cms/plugin-sdk";
 import { DEFAULT_INSTALL_NAMES, prefixedInstallNames } from "@caelo-cms/shared";
 import {
   adminGrantTarget,
-  adminSchemaFromSpec,
   grantStatement,
+  hostTablesFromSpec,
   type PluginSchemaDatabase,
   type PluginSchemaRoles,
   pluginSchemaGrantees,
   publicGrantTargets,
-  schemaFromSpec,
 } from "./schema.js";
+import { adminTablesFromSpec, outsideTablesFromSpec } from "./tables-schema.js";
 
 /** Every GRANT statement in `sql`, as `{ privileges, grantee }`. */
 function grants(sql: string): { privileges: string; grantee: string }[] {
@@ -93,39 +94,57 @@ describe("grantStatement (#635)", () => {
   });
 });
 
+/** A collect, a both and a released table: every grant shape the emitters write. */
+const TABLES = {
+  comments: {
+    description: "What visitors wrote.",
+    columns: { body: "text" },
+    direction: { collect: { within: "1h" } },
+    visitors: { insert: ["body"] },
+    retention: { live: "forever" },
+    dailyCap: 100,
+  },
+  votes: {
+    description: "Votes visitors change.",
+    columns: { n: "int" },
+    direction: { both: { within: "1h", checks: { n: "row" } } },
+    visitors: { insert: ["n"], update: ["n"], delete: true },
+    retention: { live: "forever" },
+    dailyCap: 100,
+  },
+  settings: {
+    description: "What the Owner set.",
+    columns: { label: "string" },
+    direction: { publish: { when: "release", columns: ["label"] } },
+  },
+} satisfies PluginTables;
+
 describe("plugin schema DDL grants (#635)", () => {
   const ddl = (roles: PluginSchemaRoles): [PluginSchemaDatabase, string][] => {
     const targets = publicGrantTargets(roles);
     return [
-      [
-        "cms_public",
-        schemaFromSpec({
-          tableKinds: { comments: "visitor-state", votes: "visitor-state" },
-          ...SPEC,
-          schema: { comments: { body: "text" }, votes: { n: "int" } },
-          indexes: undefined,
-          target: targets.live,
-        }).sql,
-      ],
+      ["cms_public", outsideTablesFromSpec({ ...SPEC, tables: TABLES, target: targets.live }).sql],
       [
         "cms_public_staging",
-        schemaFromSpec({
-          tableKinds: { comments: "inbox", votes: "visitor-state" },
-          ...SPEC,
-          schema: { comments: { body: "text" }, votes: { n: "int" } },
-          indexes: undefined,
-          target: targets.staging,
-        }).sql,
+        outsideTablesFromSpec({ ...SPEC, tables: TABLES, target: targets.staging }).sql,
       ],
       [
         "cms_admin",
-        adminSchemaFromSpec({
-          ...SPEC,
-          adminSchema: { settings: { label: "string" }, approved: { digest: "text" } },
-          projectedTables: ["settings"],
-          indexes: undefined,
-          target: adminGrantTarget(roles),
-        }).sql,
+        `${
+          hostTablesFromSpec({
+            ...SPEC,
+            tables: { caelo_config: { id: "uuid", values: "jsonb" } },
+            indexes: {},
+            target: adminGrantTarget(roles),
+          }).sql
+        }\n${
+          adminTablesFromSpec({
+            ...SPEC,
+            tables: TABLES,
+            sources: [],
+            target: adminGrantTarget(roles),
+          }).sql
+        }`,
       ],
     ];
   };
@@ -155,10 +174,11 @@ describe("plugin schema DDL grants (#635)", () => {
   });
 
   it("the emitters write no GRANT except through grantStatement", () => {
-    const source = readFileSync(resolve(import.meta.dir, "schema.ts"), "utf8");
-    const literalGrants = source
-      .split("\n")
-      .filter((line) => /[`"']\s*GRANT\b/.test(line) && !line.trimStart().startsWith("*"));
+    const literalGrants = ["schema.ts", "tables-schema.ts"].flatMap((file) =>
+      readFileSync(resolve(import.meta.dir, file), "utf8")
+        .split("\n")
+        .filter((line) => /[`"']\s*GRANT\b/.test(line) && !line.trimStart().startsWith("*")),
+    );
     expect(literalGrants).toHaveLength(1);
     expect(literalGrants[0]).toMatch(
       /^ {2}return `GRANT \$\{privileges\} ON \$\{object\} TO \$\{roleIdent\(grantee\)\};`;$/,

@@ -117,7 +117,7 @@ async function moduleJsHints(
     }
     if (facts.writesText.length > 0) {
       hints.push(
-        `the js of ${name} writes text ${facts.writesText.join(", ")} into the page — keep that text in the module html (hidden until needed) and toggle it`,
+        `the js of ${name} writes text ${facts.writesText.join(", ")} into the page — keep that text in the module html (hidden until needed) and toggle it; letters an animation draws (split-flap, typewriter) go into data-* attributes shown with CSS \`content: attr(...)\`. The Stage reads every audited page in a browser and blocks when a module's text there differs from its html source (structure/rendered-text-differs)`,
       );
     }
   }

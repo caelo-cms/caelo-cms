@@ -268,3 +268,23 @@ export async function acceptConfirm(page: Page): Promise<void> {
   await dialog.getByTestId("confirm-accept").click();
   await expect(dialog).toBeHidden();
 }
+
+/**
+ * Opens a plugin's admin page after the spec activated the plugin in the
+ * database (not through Settings → Plugins, whose Activate loads it at
+ * once). The admin brings its plugin host in line with the plugin rows at
+ * the start of a request, at most every 2 s and sharing a run already in
+ * flight (plugin-host reconcile.ts), so while other specs keep the server
+ * busy the first request after the activation can still find the plugin
+ * not running and answer 404. Reloads until `ready` shows.
+ */
+export async function openActivatedPluginPage(
+  page: Page,
+  url: string,
+  ready: Locator,
+): Promise<void> {
+  await expect(async () => {
+    await page.goto(url);
+    await expect(ready).toBeVisible({ timeout: 2_000 });
+  }).toPass({ timeout: 60_000 });
+}

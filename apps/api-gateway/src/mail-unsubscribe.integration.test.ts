@@ -4,20 +4,29 @@
  * #1432 — an unsubscribe link end to end, from the mail the admin sends to
  * the gateway's two ways in.
  *
- * The admin side sends a mail through `ctx.email` with a stubbed transport;
- * the link in it then goes through `handleRequest` with the gateway's real
- * identity (public_role, no cms_admin pool). Proves that the link is
- * absolute and carries the RFC 8058 headers, that opening it changes
+ * The admin side sends a declared mail to a list's recipient through
+ * `ctx.email.send({ mail, to, unsubscribeRecipientId })` and the admin's
+ * mail sender with a stubbed transport; the host signs the recipient's
+ * link. The link in it then goes through `handleRequest` with the
+ * gateway's real identity (public_role, no cms_admin pool). Proves that
+ * the link is absolute and carries the RFC 8058 headers, that a plugin
+ * names only the recipient (never the link), that opening it changes
  * nothing, that a one-click POST unsubscribes with nothing but the token,
  * and that a token cannot be forged, reused for someone else or used to
  * reach another operation without a proof-of-work.
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { releaseProjectionForTests, stagingPublicAdapter } from "@caelo-cms/admin-core";
+import {
+  createAdminMailSender,
+  registerAdminOps,
+  releaseProjectionForTests,
+  stagingPublicAdapter,
+} from "@caelo-cms/admin-core";
 import {
   bootstrap,
   bootstrapDispatchOnly,
+  type EmailTransport,
   resetDispatchOnlyHost,
   resetPluginHost,
   runPluginOperation,
@@ -56,17 +65,32 @@ const fixture = definePlugin<PluginContextTier1>({
   slug: SLUG,
   version: "1.0.0",
   tier: 1,
-  schema: {
+  manifestFormat: 2,
+  tables: {
     recipients: {
-      id: "uuid",
-      unsub_token: "string",
-      unsubscribed_at: "timestamp_nullable",
+      description: "Who gets the letter.",
+      columns: { email: "email", unsubscribed_at: "timestamp_nullable" },
+      direction: { both: { within: "1h", checks: { unsubscribed_at: "row" } } },
+      visitors: { insert: ["email"], update: ["unsubscribed_at"] },
+      retention: { live: "forever" },
+      dailyCap: 1000,
     },
   },
-  tableKinds: { recipients: "visitor-state" },
-  indexes: { schema: { recipients: [["unsub_token"]] } },
   requires: ["email"],
   requestedCapabilities: ["email"],
+  capabilityConstraints: { email: { maxDailySends: 1000 } },
+  mails: {
+    news: {
+      description: "One letter to one recipient, with the recipient's unsubscribe link.",
+      on: { send: true },
+      to: { recipient: true },
+      template: {
+        subject: "News",
+        text: ["News. Unsubscribe: {{mail.unsubscribe_url}}"],
+        html: '<p>News</p><p><a href="{{mail.unsubscribe_url}}">Unsubscribe</a></p>',
+      },
+    },
+  },
   mailUnsubscribe: { operation: "leave", label: "Unsubscribe", done: "You are out." },
   publicOperations: [
     {
@@ -91,31 +115,20 @@ const fixture = definePlugin<PluginContextTier1>({
       run: {
         action: "insert",
         table: "recipients",
-        values: { unsub_token: { from: "input", field: "token" } },
+        values: { email: { from: "input", field: "token" } },
         answer: { ran: true },
       },
     },
   ],
   operations: {
-    mail_with_link: async (ctx, args) => {
-      await ctx.email?.send({
-        to: "reader@t1432.test",
-        subject: "News",
-        html: "<p>News</p>",
-        unsubscribeUrl: (args as { url: string }).url,
-      });
-      return {};
-    },
+    // A worker's campaign batch: one mail per recipient, by the recipient's id.
     mail_one: async (ctx, args) => {
       const { recipientId } = args as { recipientId: string };
-      const url = await ctx.email?.unsubscribeLink({ recipientId });
-      await ctx.email?.send({
-        to: "reader@t1432.test",
-        subject: "News",
-        html: `<a href="${url}">Unsubscribe</a>`,
-        unsubscribeUrl: url,
+      return ctx.email?.send({
+        mail: "news",
+        to: `r-${recipientId.slice(0, 8)}@t1432.test`,
+        unsubscribeRecipientId: recipientId,
       });
-      return { url };
     },
   },
 });
@@ -128,93 +141,102 @@ interface SentMail {
 let adminAdapter: DatabaseAdapter;
 let gatewayAdapter: DatabaseAdapter;
 const stagingAdapter = stagingPublicAdapter(STAGING_ADMIN_URL);
+const adminRegistry = new OperationRegistry();
 const sent: SentMail[] = [];
+const fakeTransport: EmailTransport = {
+  send: async (m) => {
+    sent.push({ html: m.html, ...(m.headers ? { headers: m.headers } : {}) });
+    return { messageId: `t1432-${sent.length}` };
+  },
+};
+let saved: { siteName: string | null; baseUrl: string | null } | null = null;
 
-/** Run `fn` on cms_public as the admin, scoped to the fixture plugin. */
-async function asPlugin<T>(fn: (tx: SQL) => Promise<T>): Promise<T> {
-  const admin = new SQL(ADMIN_URL as string);
-  const db = new SQL(PUBLIC_ADMIN_URL as string);
+/** Run `fn` on a database as the system. */
+async function onDb<T>(url: string, fn: (tx: SQL) => Promise<T>): Promise<T> {
+  const conn = new SQL(url);
   try {
-    const pluginId = await admin.begin(async (tx) => {
+    return (await conn.begin(async (tx) => {
       await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
-      const rows = (await tx`SELECT id::text AS id FROM plugins WHERE slug = ${SLUG}`) as {
-        id: string;
-      }[];
-      return rows[0]?.id as string;
-    });
-    return (await db.begin(async (tx) => {
-      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
-      await tx`SELECT set_config('caelo.plugin_id', ${pluginId}, true)`;
       return fn(tx as unknown as SQL);
     })) as T;
   } finally {
-    await admin.end();
-    await db.end();
+    await conn.end();
   }
+}
+
+/** Run `fn` on cms_public as the admin, scoped to the fixture plugin. */
+async function asPlugin<T>(fn: (tx: SQL) => Promise<T>): Promise<T> {
+  const pluginId = await onDb(ADMIN_URL as string, async (tx) => {
+    const rows = (await tx`SELECT id::text AS id FROM plugins WHERE slug = ${SLUG}`) as {
+      id: string;
+    }[];
+    return rows[0]?.id as string;
+  });
+  return onDb(PUBLIC_ADMIN_URL as string, async (tx) => {
+    await tx`SELECT set_config('caelo.plugin_id', ${pluginId}, true)`;
+    return fn(tx);
+  });
 }
 
 async function unsubscribedAt(recipientId: string): Promise<string | null> {
   return asPlugin(async (tx) => {
     const rows = (await tx.unsafe(
-      `SELECT unsubscribed_at FROM ${SCHEMA}.recipients WHERE unsub_token = $1`,
+      `SELECT unsubscribed_at FROM ${SCHEMA}.recipients WHERE id = $1::uuid`,
       [recipientId],
     )) as { unsubscribed_at: string | null }[];
     return rows[0]?.unsubscribed_at ?? null;
   });
 }
 
+/** A recipient on the list, as its row stands outside (the signed token names it). */
 async function addRecipient(): Promise<string> {
   const id = crypto.randomUUID();
   await asPlugin((tx) =>
-    // The signed token names the row (core's block swaps that row).
-    tx.unsafe(`INSERT INTO ${SCHEMA}.recipients (id, unsub_token) VALUES ($1::uuid, $1)`, [id]),
+    tx.unsafe(`INSERT INTO ${SCHEMA}.recipients (id) VALUES ($1::uuid)`, [id]),
   );
   return id;
 }
 
-/** The link of a mail to `recipientId`, as the admin sends it. */
+/** The admin's mail to `recipientId`, sent by a worker: its unsubscribe link. */
 async function mailLink(recipientId: string): Promise<string> {
   resetDispatchOnlyHost();
   await adminHost();
+  sent.length = 0;
   const r = await runPluginOperation({
-    invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
+    invocation: { origin: "worker", actorId: SYSTEM_ACTOR_ID },
     pluginSlug: SLUG,
     operationName: "mail_one",
     args: { recipientId },
   });
   if (!r.ok) throw new Error(JSON.stringify(r.error));
   await gatewayHost();
-  return (r.value as { url: string }).url;
+  const header = sent[0]?.headers?.["List-Unsubscribe"];
+  if (!header) throw new Error(`the mail carries no unsubscribe header: ${JSON.stringify(r)}`);
+  return header.slice(1, -1);
 }
 
 /** The key where the admin holds it: cms_admin, never the public side. */
 async function adminKey(): Promise<string | null> {
-  const db = new SQL(ADMIN_URL as string);
-  try {
-    return await db.begin(async (tx) => {
-      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
-      const rows = (await tx`SELECT mail_link_key FROM site_settings WHERE id = 1`) as {
-        mail_link_key: string | null;
-      }[];
-      return rows[0]?.mail_link_key ?? null;
-    });
-  } finally {
-    await db.end();
-  }
+  return onDb(ADMIN_URL as string, async (tx) => {
+    const rows = (await tx`SELECT mail_link_key FROM site_settings WHERE id = 1`) as {
+      mail_link_key: string | null;
+    }[];
+    return rows[0]?.mail_link_key ?? null;
+  });
 }
 
-async function adminHost(origin: string | null = LIVE_HOST): Promise<void> {
+async function adminHost(): Promise<void> {
   const report = await bootstrap({
     infra: {
       adapter: adminAdapter,
-      registry: new OperationRegistry(),
-      mailLinks: async () => ({ origin, key: await adminKey() }),
-      emailTransport: {
-        send: async (m) => {
-          sent.push(m);
-          return { messageId: "m" };
-        },
-      },
+      stagingAdapter,
+      registry: adminRegistry,
+      mailLinks: async () => ({ key: await adminKey(), environment: "live" }),
+      mailSender: createAdminMailSender({
+        registry: adminRegistry,
+        adapter: adminAdapter,
+        transport: async () => fakeTransport,
+      }).sender,
     },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
@@ -225,12 +247,9 @@ async function adminHost(origin: string | null = LIVE_HOST): Promise<void> {
 
 async function gatewayHost(): Promise<void> {
   resetPluginHost();
+  const registry = new OperationRegistry();
   const report = await bootstrapDispatchOnly({
-    infra: {
-      adapter: gatewayAdapter,
-      registry: new OperationRegistry(),
-      mailLinks: gatewayMailLinks,
-    },
+    infra: { adapter: gatewayAdapter, registry, mailLinks: gatewayMailLinks },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
     testPlugins: [{ definition: fixture }],
@@ -266,34 +285,43 @@ function oneClick(
 async function cleanup(): Promise<void> {
   resetPluginHost();
   resetDispatchOnlyHost();
-  const admin = new SQL(ADMIN_URL as string);
-  try {
-    await admin.begin(async (tx) => {
-      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
-      await tx`DELETE FROM audit_events WHERE actor_id IN (
-        SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG}))`;
-      await tx`DELETE FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG})`;
-      await tx`DELETE FROM plugin_schema_migrations WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG})`;
-      await tx`DELETE FROM plugins WHERE slug = ${SLUG}`;
-    });
-  } finally {
-    await admin.end();
-  }
-  const pub = new SQL(PUBLIC_ADMIN_URL as string);
-  try {
-    await pub.unsafe(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`);
-  } finally {
-    await pub.end();
-  }
+  for (const url of [ADMIN_URL, PUBLIC_ADMIN_URL, STAGING_ADMIN_URL] as string[])
+    await onDb(url, (tx) => tx.unsafe(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`));
+  await onDb(ADMIN_URL as string, async (tx) => {
+    await tx`DELETE FROM plugin_schema_provisions WHERE schema_name = ${SCHEMA}`;
+    await tx`DELETE FROM public_mail_deliveries WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG})`;
+    await tx`DELETE FROM audit_events WHERE actor_id IN (
+      SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG}))`;
+    await tx`DELETE FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG})`;
+    await tx`DELETE FROM plugin_schema_migrations WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG})`;
+    await tx`DELETE FROM plugins WHERE slug = ${SLUG}`;
+  });
+}
+
+/** Point the live site at `baseUrl` (null: no base URL). */
+async function setBaseUrl(baseUrl: string | null): Promise<void> {
+  await onDb(
+    ADMIN_URL as string,
+    (tx) => tx`UPDATE site_defaults SET site_base_url = ${baseUrl} WHERE id = 1`,
+  );
 }
 
 beforeAll(async () => {
   process.env.CAELO_TRUSTED_PROXY_HOPS = "2";
   await cleanup();
+  saved = await onDb(ADMIN_URL as string, async (tx) => {
+    const [d] = (await tx`SELECT site_name, site_base_url FROM site_defaults WHERE id = 1`) as {
+      site_name: string | null;
+      site_base_url: string | null;
+    }[];
+    await tx`UPDATE site_defaults SET site_name = 'T1432', site_base_url = ${LIVE_HOST} WHERE id = 1`;
+    return { siteName: d?.site_name ?? null, baseUrl: d?.site_base_url ?? null };
+  });
   adminAdapter = new DatabaseAdapter({
     adminDatabaseUrl: ADMIN_URL,
     publicDatabaseUrl: PUBLIC_ADMIN_URL,
   });
+  registerAdminOps(adminRegistry);
   await adminHost();
   await registerTestLiveOrigin(ADMIN_URL as string);
   await releaseProjectionForTests(adminAdapter, stagingAdapter, new Map([[SLUG, {}]]));
@@ -314,6 +342,13 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  const s = saved;
+  if (s)
+    await onDb(
+      ADMIN_URL as string,
+      (tx) =>
+        tx`UPDATE site_defaults SET site_name = ${s.siteName}, site_base_url = ${s.baseUrl} WHERE id = 1`,
+    );
   await cleanup();
   await gatewayAdapter.close();
   await adminAdapter.close();
@@ -332,46 +367,46 @@ describe("the mail (#1432)", () => {
       "List-Unsubscribe": `<${url}>`,
       "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
     });
+    // The footer link is the same one: the plugin's template names only the placeholder.
+    expect(sent[0]?.html).toContain(`href="${url.replaceAll("&", "&amp;")}"`);
   });
 
   it("is refused without a base URL, naming the setting", async () => {
-    resetPluginHost();
-    await adminHost(null);
-    const r = await runPluginOperation({
-      invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
-      pluginSlug: SLUG,
-      operationName: "mail_one",
-      args: { recipientId: crypto.randomUUID() },
-    });
-    resetPluginHost();
-    await gatewayHost();
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.error.message).toContain("no base URL");
-    expect(sent).toEqual([]);
+    await setBaseUrl(null);
+    try {
+      resetDispatchOnlyHost();
+      await adminHost();
+      sent.length = 0;
+      const r = await runPluginOperation({
+        invocation: { origin: "worker", actorId: SYSTEM_ACTOR_ID },
+        pluginSlug: SLUG,
+        operationName: "mail_one",
+        args: { recipientId: crypto.randomUUID() },
+      });
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.error.message).toContain("no base URL");
+      expect(sent).toEqual([]);
+    } finally {
+      await setBaseUrl(LIVE_HOST);
+      await gatewayHost();
+    }
   });
 });
 
-describe("a link a plugin altered (#1432)", () => {
-  it("never becomes a mail header: not on another host, not with an unsigned token", async () => {
-    const id = await addRecipient();
-    const url = await mailLink(id);
-    sent.length = 0;
+describe("the link is the host's (#1432, #1896)", () => {
+  it("a plugin names only the recipient: a malformed id is refused, and nothing is sent", async () => {
     resetDispatchOnlyHost();
     await adminHost();
-    const attempts = [
-      url.replace(LIVE_HOST, "https://evil.example"),
-      url.replace(/_[A-Za-z0-9_-]{43}$/, `_${"A".repeat(43)}`),
-    ];
-    for (const altered of attempts) {
-      const r = await runPluginOperation({
-        invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
-        pluginSlug: SLUG,
-        operationName: "mail_with_link",
-        args: { url: altered },
-      });
-      expect(r.ok).toBe(false);
-    }
+    sent.length = 0;
+    const r = await runPluginOperation({
+      invocation: { origin: "worker", actorId: SYSTEM_ACTOR_ID },
+      pluginSlug: SLUG,
+      operationName: "mail_one",
+      args: { recipientId: "not-a-recipient-uuid" },
+    });
     await gatewayHost();
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.message).toContain("unsubscribeRecipientId");
     expect(sent).toEqual([]);
   });
 });
@@ -557,7 +592,7 @@ describe("the signing key (#1432)", () => {
       infra: {
         adapter: gatewayAdapter,
         registry: new OperationRegistry(),
-        mailLinks: async () => ({ origin: null, key: "0".repeat(64) }),
+        mailLinks: async () => ({ key: "0".repeat(64), environment: "live" }),
       },
       pluginsRoot: "/dev/null/unused",
       systemActorId: SYSTEM_ACTOR_ID,

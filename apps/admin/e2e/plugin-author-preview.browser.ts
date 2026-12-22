@@ -20,10 +20,16 @@ test("plugin preview is authenticated, read-only and inert even when opened dire
     slug,
     version: "1.0.0",
     tier: 2,
-    schema: {},
-    adminSchema: { notes: { body: "text" } },
+    manifestFormat: 2,
+    tables: {
+      notes: {
+        description: "notes.",
+        columns: { body: "text" },
+        direction: { adminOnly: { draft: true } },
+      },
+    },
     operations: ["preview"],
-    requestedCapabilities: ["cms_admin_schema", "companion_skills"],
+    requestedCapabilities: ["companion_skills"],
     skills: [
       {
         slug: `${slug}-authoring`,
@@ -34,7 +40,6 @@ test("plugin preview is authenticated, read-only and inert even when opened dire
       },
     ],
     capabilityReasons: {
-      cms_admin_schema: "Read private drafts",
       companion_skills: "Offer the reviewed author workflow",
     },
   };
@@ -54,7 +59,6 @@ test("plugin preview is authenticated, read-only and inert even when opened dire
   });
   await page.getByRole("button", { name: "Submit package for review" }).click();
   const review = page.getByTestId(`installation-${slug}`);
-  await review.getByRole("checkbox", { name: /cms_admin_schema/ }).check();
   await review.getByRole("checkbox", { name: /companion_skills/ }).check();
   await review.getByRole("button", { name: "Approve selected access and activate" }).click();
   await expect(page.getByRole("status")).toContainText("Approved package is running.");
@@ -86,7 +90,8 @@ test("plugin preview is authenticated, read-only and inert even when opened dire
   await expect(page.locator("a,script")).toHaveCount(0);
   await expect(page.locator("img[src]")).toHaveCount(0);
   await page.goto("/settings/plugins/installations");
-  await review.getByRole("button", { name: "Revoke cms_admin_schema", exact: true }).click();
+  // Revoking a grant of the running version stops the plugin (its tables need none).
+  await review.getByRole("button", { name: "Revoke companion_skills", exact: true }).click();
   await acceptConfirm(page);
   await expect(page.getByRole("status")).toContainText("Access revoked.");
   expect((await page.goto(previewPath))?.status()).toBe(404);

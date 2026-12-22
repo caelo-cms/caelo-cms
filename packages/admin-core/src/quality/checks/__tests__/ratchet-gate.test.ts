@@ -6,6 +6,7 @@ import {
   formatCheckProblem,
   formatChecksSummary,
 } from "../../../ai/tools/quality-check-format.js";
+import { measuredCheckIdsFor } from "../../../ops/quality/record-checks.js";
 import { chatFeedbackFor } from "../../chat-feedback.js";
 import { CURRENT_GATE_RULES, checkKey, decideGate, type GateAudit } from "../../gate.js";
 import { groupOpenProblems } from "../../problem-groups.js";
@@ -72,6 +73,91 @@ describe("evaluateCheckFindings (the per-rule ratchet)", () => {
       ["img/alt", 1],
       ["img/size", 0],
     ]);
+  });
+
+  it("a page whose rendered text could not be read moves no structure acceptance (#1886)", () => {
+    const pageId = "00000000-0000-4000-8000-000000001886";
+    const checks = {
+      ran: [
+        {
+          id: "structure",
+          title: "Structure",
+          scope: "site" as const,
+          source: { kind: "core" as const },
+        },
+      ],
+      pages: [{ pageId, url: "https://s.test/" }],
+      findings: [],
+      errors: [
+        {
+          checkId: "structure",
+          pageId,
+          code: "rendered-text-unread",
+          message: "the text of https://s.test/ after its scripts ran could not be read: timeout",
+        },
+      ],
+    };
+    const measured = measuredCheckIdsFor(checks, pageId);
+    expect(measured.has("structure")).toBe(false);
+    const next = tightenedAcceptances(
+      new Map([["structure/rendered-text-differs", 1]]),
+      [],
+      measured,
+    );
+    expect([...next]).toEqual([]);
+  });
+
+  describe("#1885 review — what a check that did not see every page measured", () => {
+    const Q = "00000000-0000-4000-8000-000000001885";
+    const ran = [
+      { id: "links", title: "Links", scope: "site" as const, source: { kind: "core" as const } },
+      { id: "jsonld", title: "JSON-LD", scope: "page" as const, source: { kind: "core" as const } },
+    ];
+
+    it("a check whose facts step threw measured nothing, on no page and not site-wide", () => {
+      const checks = {
+        ran,
+        pages: [
+          { pageId: P, url: "https://s.test/" },
+          { pageId: Q, url: "https://s.test/q/" },
+        ],
+        findings: [],
+        errors: [
+          // run-staged.ts: the error of a facts step names no page.
+          { checkId: "links", code: "check-failed", message: "check 'links' on /q/ failed: boom" },
+        ],
+      };
+      for (const at of [P, Q, null])
+        expect(measuredCheckIdsFor(checks, at).has("links")).toBe(false);
+      expect(measuredCheckIdsFor(checks, P).has("jsonld")).toBe(true);
+    });
+
+    it("a page not read leaves a check across pages unmeasured everywhere", () => {
+      const checks = {
+        ran,
+        pages: [{ pageId: P, url: "https://s.test/" }],
+        findings: [],
+        errors: [
+          { checkId: null, code: "page-fetch-deadline", message: "1 of 2 pages were not fetched" },
+        ],
+      };
+      expect([...measuredCheckIdsFor(checks, P)]).toEqual(["jsonld"]);
+      expect([...measuredCheckIdsFor(checks, null)]).toEqual([]);
+    });
+  });
+
+  it("leaves a rule its check did not measure here alone (#1886: a browser-measured rule)", () => {
+    const accepted = new Map([
+      ["structure/rendered-text-differs", 2],
+      ["structure/js-rendered-content", 1],
+    ]);
+    const next = tightenedAcceptances(
+      accepted,
+      [],
+      new Set(["structure"]),
+      new Set(["structure/rendered-text-differs"]),
+    );
+    expect([...next]).toEqual([["structure/js-rendered-content", 0]]);
   });
 });
 
@@ -173,6 +259,30 @@ describe("the gate with page-check problems", () => {
     });
     expect(summary[0]).toContain("img — 4 page(s) read; 2 error(s)");
     expect(summary[1]).toBe("- CHECK FAILED: staging answered 404 for /x");
+  });
+
+  it("names a rendered check apart, never as a check of every page", () => {
+    const summary = formatChecksSummary({
+      ran: [
+        { id: "img", title: "Images", scope: "page", source: { kind: "core" } },
+        {
+          id: "layout",
+          title: "Layout",
+          scope: "rendered",
+          source: { kind: "core" },
+          pageIds: [P],
+        },
+      ],
+      pagesChecked: 4,
+      findingCounts: { error: 0, warning: 0, info: 0 },
+      siteFindings: [],
+      siteProblems: [],
+      errors: [],
+    });
+    expect(summary[0]).toContain("page checks (every page, every Stage): img — 4 page(s) read");
+    expect(summary[1]).toBe(
+      "rendered checks (on the pages Lighthouse audited, at 412 and 1280px): layout",
+    );
   });
 
   it("says no page check is installed instead of reporting 0 pages read", () => {

@@ -10,6 +10,7 @@
     CardHeader,
     CardTitle,
   } from "#lib/components/ui/card/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 </script>
@@ -49,7 +50,7 @@
               <form method="post" action="?/revertModule" use:confirmSubmit={{ title: `Revert module ${m.state.slug} to this snapshot?`, description: "A new snapshot is added to the history, so you can undo this there.", confirmLabel: "Revert module" }}>
                 <input type="hidden" name="_csrf" value={data.csrfToken} />
                 <input type="hidden" name="moduleId" value={m.entityId} />
-                <Button type="submit" variant="outline" size="sm">Revert this module</Button>
+                <Button type="submit" disabled={untilHydrated()} variant="outline" size="sm">Revert this module</Button>
               </form>
             </li>
           {/each}
@@ -71,7 +72,7 @@
               <form method="post" action="?/revertTemplate" use:confirmSubmit={{ title: `Revert template ${t.state.slug} to this snapshot?`, description: "A new snapshot is added to the history, so you can undo this there.", confirmLabel: "Revert template" }}>
                 <input type="hidden" name="_csrf" value={data.csrfToken} />
                 <input type="hidden" name="templateId" value={t.entityId} />
-                <Button type="submit" variant="outline" size="sm">Revert this template</Button>
+                <Button type="submit" disabled={untilHydrated()} variant="outline" size="sm">Revert this template</Button>
               </form>
             </li>
           {/each}
@@ -93,7 +94,7 @@
               <form method="post" action="?/revertPage" use:confirmSubmit={{ title: `Revert page ${p.state.slug} to this snapshot?`, description: "A new snapshot is added to the history, so you can undo this there.", confirmLabel: "Revert page" }}>
                 <input type="hidden" name="_csrf" value={data.csrfToken} />
                 <input type="hidden" name="pageId" value={p.entityId} />
-                <Button type="submit" variant="outline" size="sm">Revert this page (metadata)</Button>
+                <Button type="submit" disabled={untilHydrated()} variant="outline" size="sm">Revert this page (metadata)</Button>
               </form>
             </li>
           {/each}
@@ -115,7 +116,7 @@
               <form method="post" action="?/revertPage" use:confirmSubmit={{ title: "Restore this page layout from the snapshot?", description: "A new snapshot is added to the history, so you can undo this there.", confirmLabel: "Restore layout" }}>
                 <input type="hidden" name="_csrf" value={data.csrfToken} />
                 <input type="hidden" name="pageId" value={l.entityId} />
-                <Button type="submit" variant="outline" size="sm">Restore this layout</Button>
+                <Button type="submit" disabled={untilHydrated()} variant="outline" size="sm">Restore this layout</Button>
               </form>
             </li>
           {/each}
@@ -135,7 +136,7 @@
         use:confirmSubmit={{ title: "Revert the entire site to this snapshot?", description: "A new snapshot is added to the history, so you can undo this there.", confirmLabel: "Revert site" }}
       >
         <input type="hidden" name="_csrf" value={data.csrfToken} />
-        <Button type="submit" variant="destructive">Revert site to this snapshot</Button>
+        <Button type="submit" disabled={untilHydrated()} variant="destructive">Revert site to this snapshot</Button>
       </form>
     </CardContent>
   </Card>

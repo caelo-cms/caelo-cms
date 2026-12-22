@@ -38,6 +38,7 @@ export const ownerSettingsKind = z.enum([
   "set_mail_caps",
   "set_security_headers",
   "set_visitor_ai",
+  "set_gateway_mail",
 ]);
 export type OwnerSettingsKind = z.infer<typeof ownerSettingsKind>;
 

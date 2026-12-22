@@ -22,6 +22,9 @@
  *   - the report's revert target is the latest unreverted conversion
  *     that changed something (not a later dry run or no-op re-run);
  *   - an edit committed while the migration runs is not overwritten;
+ *   - an applying run locks only the rows it writes, `FOR NO KEY UPDATE`
+ *     (#1996): a row without a literal link, and a foreign-key check on
+ *     a converted one, never wait for it;
  *   - a media literal becomes `caelo:media/<id>`.
  */
 
@@ -174,9 +177,15 @@ const storePlugin = definePlugin<PluginContextTier1>({
   slug: PLUGIN_SLUG,
   version: "0.1.0",
   tier: 1,
-  schema: {},
-  adminSchema: { items: { payload: "jsonb", created_at: "timestamp" } },
-  requestedCapabilities: ["cms_admin_schema"],
+  manifestFormat: 2,
+  tables: {
+    items: {
+      description: "items.",
+      columns: { payload: "jsonb" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
+  requestedCapabilities: [],
   operations: {
     put: async (ctx, args) => {
       const q = ctx.adminQuery;
@@ -640,5 +649,85 @@ describe("links.migrate_to_references", () => {
     expect((await moduleRow(ids.nav)).html).toBe(
       `<nav data-edit="1"><a href="caelo:page/${ids.about}">About</a></nav>`,
     );
+  });
+
+  it("locks only the rows it writes, and never against a row that only references them (#1996)", async () => {
+    // The state of an upgraded install again: this instance and the layout
+    // hold a literal link; a second instance holds none.
+    const plain = (
+      await run<{ contentInstanceId: string }>("content_instances.create", {
+        moduleId: ids.card,
+        slug: `${PFX}-card-plain`,
+        displayName: `${PFX} plain card`,
+        values: {
+          cta_label: "Read",
+          cta_href: "https://example.com/z",
+          price_note: "z",
+          body_html: "<p>z</p>",
+        },
+      })
+    ).contentInstanceId;
+    await asSystem(async (tx) => {
+      await tx`UPDATE content_instances SET "values" = jsonb_set("values", '{cta_href}', to_jsonb(${PRICING}::text))
+               WHERE id = ${ids.instance}::uuid`;
+      await tx`UPDATE layouts SET html = ${`<body><a class="frame" href="${ABOUT}">About</a><caelo-slot name="content">_</caelo-slot></body>`}
+               WHERE id = ${ids.layout}::uuid`;
+    });
+    // An editor holds the layout, which the migration converts after the
+    // instances: while it waits there, its locks on instances are in place.
+    let holding!: () => void;
+    const held = new Promise<void>((r) => {
+      holding = r;
+    });
+    let release!: () => void;
+    const released = new Promise<void>((r) => {
+      release = r;
+    });
+    const editor = asSystem(async (tx) => {
+      await tx`SELECT id FROM layouts WHERE id = ${ids.layout}::uuid FOR UPDATE`;
+      holding();
+      await released;
+    });
+    await held;
+    const migrating = run<MigrateOut>("links.migrate_to_references", {});
+    const probe = async (query: string): Promise<"free" | "locked"> => {
+      try {
+        await asSystem(async (tx) => {
+          await tx.unsafe("SET LOCAL lock_timeout = '200ms'");
+          await tx.unsafe(query);
+        });
+        return "free";
+      } catch {
+        return "locked";
+      }
+    };
+    try {
+      // Until the migration waits on the layout: it then holds the
+      // converted instance (and only it) as a writer does.
+      const deadline = Date.now() + 10_000;
+      while (
+        (await probe(
+          `SELECT 1 FROM content_instances WHERE id = '${ids.instance}' FOR UPDATE NOWAIT`,
+        )) === "free"
+      ) {
+        if (Date.now() > deadline)
+          throw new Error("the migration never locked the instance it converts");
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      // A row that only references the converted one (a foreign-key
+      // check, FOR KEY SHARE) does not wait for it.
+      expect(
+        await probe(`SELECT 1 FROM content_instances WHERE id = '${ids.instance}' FOR KEY SHARE`),
+      ).toBe("free");
+      // A row with no literal link is not locked at all.
+      expect(await probe(`SELECT 1 FROM content_instances WHERE id = '${plain}' FOR UPDATE`)).toBe(
+        "free",
+      );
+    } finally {
+      release();
+      await editor;
+    }
+    await migrating;
+    expect((await instanceValues(ids.instance)).cta_href).toBe(`caelo:page/${ids.pricing}`);
   });
 });

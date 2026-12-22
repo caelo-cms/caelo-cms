@@ -27,6 +27,7 @@
   import { Label } from "#lib/components/ui/label/index.js";
   import { Select } from "#lib/components/ui/select/index.js";
   import { Textarea } from "#lib/components/ui/textarea/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import type { FieldEditorContext } from "#lib/lists/field-context.js";
   import { PROPERTY_FIELD_TYPES, pageTypeIssues } from "#lib/lists/type-editor.js";
   import ConflictDialog from "./ConflictDialog.svelte";
@@ -131,7 +132,7 @@
         <div class="flex flex-wrap gap-x-4 gap-y-1">
           {#each templates as t (t.id)}
             <label class="inline-flex items-center gap-1 text-sm">
-              <input type="checkbox" checked={def.templates.includes(t.id)} disabled={ro} onchange={(e) => toggleTemplate(t.id, (e.currentTarget as HTMLInputElement).checked)} />
+              <input type="checkbox" checked={def.templates.includes(t.id)} disabled={untilHydrated(ro)} onchange={(e) => toggleTemplate(t.id, (e.currentTarget as HTMLInputElement).checked)} />
               {t.displayName}
             </label>
           {/each}
@@ -173,7 +174,7 @@
             <option value="many">Several per page</option>
           </Select>
           <label class="inline-flex items-center gap-1">
-            <input type="checkbox" checked={v.required === true} disabled={ro} onchange={(e) => {
+            <input type="checkbox" checked={v.required === true} disabled={untilHydrated(ro)} onchange={(e) => {
               const on = (e.currentTarget as HTMLInputElement).checked;
               edit({ ...def, vocabularies: def.vocabularies.map((x, k) => {
                 if (k !== i) return x;
@@ -184,7 +185,7 @@
             Required
           </label>
           {#if !ro}
-            <button type="button" class="ml-auto rounded p-1 text-destructive hover:bg-accent" aria-label="Remove vocabulary" onclick={() => edit({ ...def, vocabularies: def.vocabularies.filter((_, k) => k !== i) })}><Trash2 class="size-3.5" /></button>
+            <button type="button" disabled={untilHydrated()} class="ml-auto rounded p-1 text-destructive hover:bg-accent" aria-label="Remove vocabulary" onclick={() => edit({ ...def, vocabularies: def.vocabularies.filter((_, k) => k !== i) })}><Trash2 class="size-3.5" /></button>
           {/if}
         </div>
       {/each}

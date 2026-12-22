@@ -10,9 +10,12 @@ export * from "./base-css.js";
 export * from "./body-cap.js";
 export * from "./bug-intake.js";
 export * from "./build-page.js";
+export * from "./build-record/index.js";
 export * from "./cap-failures.js";
 export * from "./change-journal.js";
+export * from "./chrome-renders.js";
 export * from "./client-address.js";
+export * from "./clipped-text.js";
 export * from "./cloud-shell-install.js";
 export * from "./content.js";
 export * from "./context.js";
@@ -31,6 +34,7 @@ export * from "./document-language.js";
 export * from "./edit-markers.js";
 export * from "./embedding-models.js";
 export * from "./escaped-line-breaks.js";
+export * from "./feed-wait.js";
 export * from "./font-assets.js";
 export * from "./font-axis-policy.js";
 export * from "./font-usage.js";
@@ -64,24 +68,32 @@ export {
   type ServiceName,
   type StructuredLogEntry,
 } from "./logger.js";
+export * from "./mail-html.js";
+export * from "./mail-release.js";
 export * from "./markup-segments.js";
 export * from "./markup-structure.js";
 export * from "./mcp-access.js";
 export * from "./media.js";
 export {
   CONTENT_INSTANCE_ATTRIBUTE,
+  MODULE_ID_ATTRIBUTE,
   markNosnippet,
   stripContentInstances,
   tagContentInstance,
 } from "./module-id-tag.js";
 export * from "./nested-module-render.js";
 export * from "./owner-setup-token.js";
+export * from "./page-data-regions.js";
 export * from "./page-log.js";
+export * from "./page-parts.js";
 export * from "./page-reading.js";
 export * from "./phase-timer.js";
 export * from "./platform-updates.js";
 export * from "./plugin-preview.js";
+export * from "./plugin-tables.js";
 export * from "./pool-budget.js";
+export * from "./pool-budget-fit.js";
+export * from "./pool-budget-memory.js";
 export * from "./preview-compose.js";
 export * from "./preview-scanner.js";
 export * from "./proposal-status.js";
@@ -95,11 +107,13 @@ export * from "./redirect-emit-gcp.js";
 export * from "./redirect-plan.js";
 export * from "./redirect-release.js";
 export * from "./redirect-target.js";
+export * from "./release-list.js";
 export * from "./release-manifest.js";
 export * from "./render-failure-markers.js";
 export * from "./responsive-images.js";
 export * from "./result.js";
 export * from "./robots-rules.js";
+export * from "./roll-config.js";
 export * from "./run-batched.js";
 export * from "./safe-keys.js";
 export * from "./schema-org-types.js";
@@ -116,6 +130,7 @@ export * from "./source-text-transport.js";
 export * from "./stage-status.js";
 export * from "./staged-site.js";
 export * from "./staging-gate.js";
+export * from "./staging-old-route.js";
 export * from "./staging-plugin-stub.js";
 export * from "./static-cache-policy.js";
 export * from "./static-files.js";
@@ -136,13 +151,18 @@ export * from "./theme-render.js";
 export * from "./themes.js";
 export * from "./themes-errors.js";
 export * from "./untrusted-tool-result.js";
+export * from "./update-path.js";
 export * from "./url.js";
 export * from "./uuid-diagnose.js";
+export * from "./verdict-store.js";
 export {
   CAELO_VERSION,
   CALEO_VERSION,
   type CaeloVersion,
+  compareVersions,
   isNewerVersion,
+  isStableVersion,
   parseVersion,
+  SEMVER_PATTERN,
 } from "./version.js";
 export * from "./visitor-ai-origin.js";

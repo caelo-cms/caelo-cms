@@ -236,6 +236,7 @@ describe("auditClaimedRun on gcp-firebase (#650, #1330)", () => {
                   metrics: sampleMetrics(),
                 },
                 performanceRuns: [],
+                renderedText: { ok: true, differences: [] },
               },
             ],
             pageErrors: [
@@ -264,5 +265,81 @@ describe("auditClaimedRun on gcp-firebase (#650, #1330)", () => {
     expect(text).toContain("https://cdn.example.net/widget.js");
     // The Performance metrics reach record_result untouched.
     expect(text).toContain('"lcpElement":{"selector":"body > h1"');
+  });
+});
+
+describe("auditClaimedRun — the text the audit browser measured (#1886)", () => {
+  const PAGE = "00000000-0000-4000-8000-0000000000cc";
+  const BOARD = "11111111-1111-4111-8111-111111111111";
+  const measured = (renderedText: unknown) =>
+    auditClaimedRun(
+      run({ stagingLocation: "_slots/a", stagingOrigin: "https://staging.example.com" }),
+      {
+        env: { provider: "gcp-firebase", loopbackSource: () => ({ read: async () => null }) },
+        checks: testCheckRegistry(async () => {
+          throw new Error("runJob replaces the Lighthouse runner");
+        }),
+        fetchPage: (async () =>
+          new Response(
+            '<html><head><meta name="description" content="A real description."></head><body></body></html>',
+          )) as unknown as typeof fetch,
+        moduleNames: async () => new Map([[BOARD, "Departure board"]]),
+        runJob: async (job) => ({
+          ok: true,
+          pages: [
+            {
+              pageId: PAGE,
+              url: job.pages[0]?.url as string,
+              measurement: {
+                scores: { performance: 100, accessibility: 100, "best-practices": 100, seo: 100 },
+                failingAudits: [],
+                metrics: sampleMetrics(),
+              },
+              performanceRuns: [100],
+              renderedText: renderedText as never,
+            },
+          ],
+          pageErrors: [],
+        }),
+      },
+    );
+
+  it("files a blocking finding per changed module on the page, by the module's name", async () => {
+    const report = await measured({
+      ok: true,
+      differences: [
+        { moduleId: BOARD, added: ["flight"], addedCount: 1, lost: ["about"], lostCount: 1 },
+      ],
+    });
+    if (report.outcome.kind !== "completed") throw new Error("expected a completed audit");
+    const checks = report.outcome.checks as {
+      findings: { ruleId: string; severity: string; pageId?: string; message: string }[];
+      errors: unknown[];
+    };
+    expect(checks.errors).toEqual([]);
+    const text = checks.findings.filter((f) => f.ruleId === "structure/rendered-text-differs");
+    expect(text).toHaveLength(1);
+    expect(text[0]).toMatchObject({ severity: "error", pageId: PAGE });
+    expect(text[0]?.message).toContain(`"Departure board" (${BOARD})`);
+  });
+
+  it("files nothing when the text is unchanged", async () => {
+    const report = await measured({ ok: true, differences: [] });
+    if (report.outcome.kind !== "completed") throw new Error("expected a completed audit");
+    expect(JSON.stringify(report.outcome.checks)).not.toContain("rendered-text");
+  });
+
+  it("an unread page is a check error, never a clean page", async () => {
+    const report = await measured({
+      ok: false,
+      message: "the text of https://site--ch.web.app/ after its scripts ran could not be read: x",
+    });
+    if (report.outcome.kind !== "completed") throw new Error("expected a completed audit");
+    const checks = report.outcome.checks as {
+      errors: { checkId: string | null; pageId?: string; code: string; message: string }[];
+    };
+    expect(checks.errors).toEqual([
+      expect.objectContaining({ checkId: "structure", pageId: PAGE, code: "rendered-text-unread" }),
+    ]);
   });
 });

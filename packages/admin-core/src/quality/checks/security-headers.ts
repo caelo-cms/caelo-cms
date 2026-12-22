@@ -26,7 +26,7 @@
  */
 
 import { parseSiteHeaderSet, SECURITY_HEADERS_BUILD_FILE } from "@caelo-cms/shared";
-import type { SiteCheck, StagedPage } from "./check.js";
+import type { AuditPage, SiteCheck } from "./check.js";
 import type { Finding } from "./findings.js";
 
 export const SECURITY_HEADERS_CHECK_ID = "security-headers";
@@ -47,7 +47,7 @@ const HINT = {
 } as const;
 
 /** The page a build-relative file path belongs to. */
-function pageOfFile(pages: readonly StagedPage[], file: string): StagedPage | undefined {
+function pageOfFile(pages: readonly AuditPage[], file: string): AuditPage | undefined {
   const path = file.replace(/(?:\/index)?\.html$/, "").replace(/\/$/, "") || "/";
   return pages.find((p) => (p.path.replace(/\/$/, "") || "/") === path);
 }

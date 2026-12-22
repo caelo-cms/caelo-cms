@@ -32,11 +32,14 @@ import {
   OperationAbortError,
   type OperationDefinition,
   type OperationRegistry,
+  type TransactionRunner,
   uuidArray,
 } from "@caelo-cms/query-api";
-import { type ExecutionContext, err, ok } from "@caelo-cms/shared";
+import { type ExecutionContext, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
+import { makeBulkStorageOps } from "./bulk-storage.js";
+import { importViewSchema } from "./import-rows.js";
 import {
   listAccessOf,
   listIndexRefusal,
@@ -45,6 +48,8 @@ import {
 } from "./index-coverage.js";
 import {
   type ListPlan,
+  noDraftContext,
+  noDraftRefusal,
   type PluginRowLocker,
   privateCompareAndSwap,
   privateDelete,
@@ -55,22 +60,74 @@ import {
   privateUpdateMany,
 } from "./private-storage.js";
 import { privateUpsert, upsertKeyPlan } from "./private-upsert.js";
+import { makeSourceSyncOp } from "./source-sync.js";
+import {
+  checkColumn,
+  fail,
+  IDENT_RE,
+  UUID_RE,
+  undefinedValueProblem,
+  upsertKeyOf,
+  valueSql,
+} from "./storage-columns.js";
+import { withImportRule } from "./tables/imports.js";
 
-/** Identifiers interpolated into SQL: lowercase, underscore, ≤63 chars. */
-const IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const ident = z.string().regex(IDENT_RE);
-const HOST_COLUMN_PREFIX = "caelo_";
 
 const base = {
   schema: ident,
   table: ident,
   /** The table's declared columns → declared type, from the manifest. */
   columns: z.record(ident, z.string().min(1).max(200)),
+  /**
+   * Epic #1893 — false for a table without a draft: the write acts on main
+   * at once, without a row lock or snapshot, also from a chat
+   * ({@link withDraftRule}). Omitted: the table has a draft.
+   */
+  draft: z.boolean().optional(),
 };
 
-const insertInput = z.object({ ...base, data: z.record(z.string(), z.unknown()) }).strict();
+const insertInput = z
+  .object({
+    ...base,
+    data: z.record(z.string(), z.unknown()),
+    /**
+     * Epic #1893 — public zone: the table's `dailyCap`. The insert first
+     * counts itself at the door (`plugin_table_door_counts`, per table and
+     * UTC day) and is refused, with nothing written, once the day's count
+     * reached it.
+     */
+    dailyCap: z.number().int().min(1).max(1_000_000).optional(),
+    /**
+     * Epic #1893 — public zone: an outside twin grants visitors
+     * `INSERT` on their columns and `SELECT (id)`, not `INSERT (id)`: the
+     * database picks the id and the insert reads it back.
+     */
+    returnId: z.literal(true).optional(),
+    /**
+     * Epic #1893 — private zone: the import whose apply call this insert
+     * belongs to (`PluginInvocation.importId`); the row is the import's
+     * (tables/imports.ts).
+     */
+    importId: z.string().uuid().optional(),
+  })
+  .strict();
 const listInput = z
-  .object({ ...base, filter: z.record(z.string(), z.unknown()).optional() })
+  .object({
+    ...base,
+    filter: z.record(z.string(), z.unknown()).optional(),
+    /**
+     * Epic #1893 — private zone: which imported rows the
+     * read shows (`importedRowShownSql`); rows no import wrote always.
+     */
+    importView: importViewSchema.optional(),
+    /**
+     * Epic #1893 — public zone: the columns to read. An outside twin
+     * grants the visitor login SELECT on some columns only, so its reads
+     * name them; omitted, every column is read.
+     */
+    select: z.array(ident).min(1).max(65).optional(),
+  })
   .strict();
 const updateInput = z
   .object({ ...base, id: z.string().uuid(), patch: z.record(z.string(), z.unknown()) })
@@ -100,8 +157,6 @@ const upsertInput = z
     ifExists: z.enum(["update", "keep"]),
   })
   .strict();
-/** Key columns one upsert takes at most: an index holds at most four. */
-const UPSERT_KEY_MAX = 4;
 const casInput = z
   .object({
     ...base,
@@ -172,113 +227,7 @@ function patchFragments(
   return { patch, sets };
 }
 
-/**
- * #1659 — one key value in the one spelling its column stores, or the
- * reason it is refused. Two spellings of one value (`"01"` and `1` for an
- * int, an upper- and a lowercase uuid) would take two locks and miss each
- * other's pending row, so a key takes only the column's own type, and a
- * uuid is lowercased as Postgres prints it. A timestamp or jsonb column
- * names no row by equality and cannot be part of a key.
- */
-function keyValueOf(
-  op: string,
-  column: string,
-  spec: string,
-  v: unknown,
-): string | number | boolean | { problem: string } {
-  const refuse = (what: string) => ({
-    problem: `${op}: key value for column "${column}" is ${v === null ? "null" : JSON.stringify(v)} — the ${spec} column takes ${what} as a key`,
-  });
-  if (spec === "uuid" || spec.startsWith("ref:")) {
-    return typeof v === "string" && UUID_RE.test(v) ? v.toLowerCase() : refuse("a uuid string");
-  }
-  if (spec === "int") return Number.isInteger(v) ? (v as number) : refuse("an integer");
-  if (spec === "bool") return typeof v === "boolean" ? v : refuse("true or false");
-  if (spec === "string" || spec === "text" || spec.startsWith("enum:")) {
-    return typeof v === "string" ? v : refuse("a string");
-  }
-  return { problem: `${op}: the ${spec} column "${column}" cannot be part of a key` };
-}
-
-/**
- * #1659 — the key of an upsert, or the reason the call is refused: 1–4
- * declared key columns, each value in its column's spelling
- * ({@link keyValueOf}), and values on other declared columns.
- */
-function upsertKeyOf(
-  op: string,
-  columns: Readonly<Record<string, string>>,
-  rawKey: Readonly<Record<string, unknown>>,
-  values: Readonly<Record<string, unknown>>,
-): Record<string, string | number | boolean> | string {
-  const entries = Object.entries(rawKey);
-  if (entries.length === 0 || entries.length > UPSERT_KEY_MAX) {
-    return `${op}: key must name 1..${UPSERT_KEY_MAX} columns`;
-  }
-  const key: Record<string, string | number | boolean> = {};
-  // A table may declare `id`, but it is the row's primary key: an update
-  // never writes it (patchFragments), and neither does an upsert.
-  const noId = `${op}: "id" is the row's primary key, which an upsert never writes — name the row by its other columns in key, and leave id out of key and values`;
-  for (const [k, v] of entries) {
-    if (k === "id") return noId;
-    const problem = checkColumn(op, columns, k);
-    if (problem) return problem;
-    const value = keyValueOf(op, k, columns[k] as string, v);
-    if (typeof value === "object") return value.problem;
-    key[k] = value;
-  }
-  for (const [k, v] of Object.entries(values)) {
-    if (k === "id") return noId;
-    const problem = checkColumn(op, columns, k) ?? undefinedValueProblem(op, "data", k, v);
-    if (problem) return problem;
-    if (k in key) return `${op}: column "${k}" is in the key — values cannot change it`;
-  }
-  return key;
-}
-
 type Zone = "private" | "public";
-
-function fail(operation: string, message: string) {
-  return err({ kind: "HandlerError" as const, operation, message });
-}
-
-/** A column the caller may touch: declared, a safe identifier, not host-owned. */
-function checkColumn(
-  operation: string,
-  columns: Readonly<Record<string, string>>,
-  column: string,
-): string | null {
-  if (!IDENT_RE.test(column)) return `${operation}: refusing column "${column}"`;
-  if (column.startsWith(HOST_COLUMN_PREFIX))
-    return `${operation}: column "${column}" is host-owned and cannot be read or written by a plugin`;
-  if (!(column in columns)) return `${operation}: column "${column}" is not declared`;
-  return null;
-}
-
-function valueSql(columns: Readonly<Record<string, string>>, column: string, value: unknown) {
-  // A jsonb object/array must travel as ONE parameter: bound straight
-  // into the template drizzle expands an array into a SQL tuple.
-  return columns[column] === "jsonb" && value !== null && typeof value === "object"
-    ? sql`${sql.param(value)}`
-    : sql`${value}`;
-}
-
-/**
- * #644 — an `undefined` value is refused, never bound. Drizzle renders an
- * undefined template value as nothing at all, so `{ page_id: undefined }`
- * became `t."page_id" =  LIMIT 1`: a syntax error far from the caller
- * whose argument was missing. Fail at the boundary and name the column.
- */
-function undefinedValueProblem(
-  op: string,
-  where: "filter" | "data" | "patch",
-  column: string,
-  value: unknown,
-): string | null {
-  return value === undefined
-    ? `${op}: ${where} value for column "${column}" is undefined — the caller's value is missing; pass a value (or null explicitly), or leave the key out`
-    : null;
-}
 
 /** Parse a `list` filter once; the private zone applies it as SQL and to overlay rows. */
 export function parseListFilter(
@@ -333,7 +282,6 @@ export function parseListFilter(
   return { limit, orderBy, orderDir, since, before, afterId, equals, anyOf };
 }
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Values one `anyOf` column may list — the same ceiling as one read's rows. */
 const ANY_OF_MAX = 1000;
 
@@ -387,6 +335,7 @@ export function publicListSql(
     readonly schema: string;
     readonly table: string;
     readonly columns: Readonly<Record<string, string>>;
+    readonly select?: readonly string[] | undefined;
   },
   plan: ListPlan,
 ) {
@@ -416,7 +365,41 @@ export function publicListSql(
   const orderSql = plan.orderBy
     ? sql.raw(`ORDER BY "${plan.orderBy}" ${plan.orderDir.toUpperCase()}`)
     : sql.raw("");
-  return sql`SELECT * FROM ${sql.raw(`"${t.schema}"."${t.table}"`)} ${whereSql} ${orderSql} ${sql.raw(`LIMIT ${plan.limit}`)}`;
+  const what = t.select ? sql.raw(t.select.map((c) => `"${c}"`).join(", ")) : sql.raw("*");
+  return sql`SELECT ${what} FROM ${sql.raw(`"${t.schema}"."${t.table}"`)} ${whereSql} ${orderSql} ${sql.raw(`LIMIT ${plan.limit}`)}`;
+}
+
+/**
+ * Epic #1893 — count one visitor insert at the door of a table with a
+ * `dailyCap`: one statement adds it to today's count unless the count
+ * already reached the cap; a refused insert is counted as refused, and the
+ * first refusal of the day records when the door closed (plugin health
+ * shows it). In the insert's own transaction: an insert that fails after
+ * the count takes the count back with it.
+ *
+ * @returns whether the insert may go in
+ */
+async function passDoor(
+  tx: TransactionRunner,
+  pluginId: string,
+  table: string,
+  cap: number,
+): Promise<boolean> {
+  const today = sql.raw(`(now() AT TIME ZONE 'UTC')::date`);
+  const counted = (await tx.execute(sql`
+    INSERT INTO plugin_table_door_counts AS d (plugin_id, table_name, day, accepted)
+    VALUES (${pluginId}::uuid, ${table}, ${today}, 1)
+    ON CONFLICT (plugin_id, table_name, day)
+      DO UPDATE SET accepted = d.accepted + 1 WHERE d.accepted < ${cap}
+    RETURNING accepted
+  `)) as unknown as unknown[];
+  if (counted.length > 0) return true;
+  await tx.execute(sql`
+    UPDATE plugin_table_door_counts
+       SET refused = refused + 1, capped_at = COALESCE(capped_at, now())
+     WHERE plugin_id = ${pluginId}::uuid AND table_name = ${table} AND day = ${today}
+  `);
+  return false;
 }
 
 function makeOps(zone: Zone, locker: PluginRowLocker | undefined) {
@@ -444,7 +427,8 @@ function makeOps(zone: Zone, locker: PluginRowLocker | undefined) {
     actorScope: ["plugin"],
     database,
     input: insertInput,
-    output: z.object({ id: z.string() }),
+    // `capped`: the public zone's door refused the insert (`dailyCap`); nothing was written.
+    output: z.object({ id: z.string(), capped: z.boolean().optional() }),
     handler: async (ctx, input, tx) => {
       const op = `${family}.insert`;
       const denied = pluginOnly(ctx, op);
@@ -466,6 +450,20 @@ function makeOps(zone: Zone, locker: PluginRowLocker | undefined) {
         return fail(op, `${op}: data must include at least one declared column`);
       if (zone === "private") {
         return settle(op, await privateInsert(tx, ctx, input, cols, values, locker, op));
+      }
+      if (input.dailyCap !== undefined && ctx.pluginId) {
+        if (!(await passDoor(tx, ctx.pluginId, input.table, input.dailyCap)))
+          return ok({ id: "", capped: true });
+      }
+      if (input.returnId) {
+        if (cols.length === 0 || "id" in input.data)
+          return fail(op, `${op}: a row the database numbers names its own columns, not its id`);
+        const inserted = (await tx.execute(
+          sql`INSERT INTO ${table(input.schema, input.table)} (${sql.raw(cols.map((c) => `"${c}"`).join(", "))}) VALUES (${sql.join(values, sql`, `)}) RETURNING id::text AS id`,
+        )) as unknown as { id: string }[];
+        const first = inserted[0];
+        if (!first) throw new Error(`${op}: the insert returned no id`);
+        return ok({ id: first.id });
       }
       // #1332 — the id is chosen here, not read back: an inbox table grants
       // visitors INSERT only, and `RETURNING` would need SELECT.
@@ -511,7 +509,7 @@ function makeOps(zone: Zone, locker: PluginRowLocker | undefined) {
       if (readsByColumn(access)) {
         const unindexed = listIndexRefusal({
           label: op,
-          zone: zone === "private" ? "adminSchema" : "schema",
+          zone: zone === "private" ? "tables" : "outside",
           table: input.table,
           leads: await rememberedIndexLeadColumns(
             tx,
@@ -705,7 +703,7 @@ function makeUpsertOp(locker: PluginRowLocker | undefined) {
       // #1292 — the key is read like a list filter: an index must drive it.
       const unindexed = listIndexRefusal({
         label: op,
-        zone: "adminSchema",
+        zone: "tables",
         table: input.table,
         leads: await rememberedIndexLeadColumns(
           tx,
@@ -801,6 +799,26 @@ function makeUrlTablesLockOp() {
 }
 
 /**
+ * Epic #1893 — a private storage operation called with `draft: false`
+ * works on a table without a draft: it runs with {@link noDraftContext}
+ * (main line, no lock, no snapshot) after the database confirmed the
+ * table can hold no branch row ({@link noDraftRefusal}).
+ */
+function withDraftRule<I, O>(op: OperationDefinition<I, O>): OperationDefinition<I, O> {
+  const handler = op.handler;
+  return {
+    ...op,
+    handler: async (ctx, input, tx) => {
+      const target = input as { schema: string; table: string; draft?: boolean };
+      if (target.draft !== false) return handler(ctx, input, tx);
+      const refused = await noDraftRefusal(tx, target, op.name);
+      if (refused) return fail(op.name, refused);
+      return handler(noDraftContext(ctx), input, tx);
+    },
+  };
+}
+
+/**
  * Register the storage operations on a registry. Idempotent: the admin
  * app, the gateway and tests each bootstrap their own registry. The
  * first registration binds `lockPluginRow`; a branch write on a registry
@@ -811,10 +829,20 @@ export function registerPluginStorageOps(
   deps: { readonly lockPluginRow?: PluginRowLocker } = {},
 ): void {
   if (registry.has(STORAGE_OPS.private.insert)) return;
+  // Epic #1893 — inside the draft rule, so a table without a draft is
+  // proven one before an import's insert runs (tables/imports.ts).
+  const privateRules = (op: OperationDefinition<unknown, unknown>) =>
+    withDraftRule(withImportRule(op));
   for (const op of [
-    ...makeOps("private", deps.lockPluginRow),
-    makeUpsertOp(deps.lockPluginRow),
+    ...makeOps("private", deps.lockPluginRow).map((op) =>
+      privateRules(op as OperationDefinition<unknown, unknown>),
+    ),
+    privateRules(makeUpsertOp(deps.lockPluginRow) as OperationDefinition<unknown, unknown>),
     makeUrlTablesLockOp(),
+    // #1843 — the private zone's bulk reads and writes (bulk-storage.ts).
+    ...makeBulkStorageOps(deps.lockPluginRow).map(privateRules),
+    // #1990 — the sync of a table an external source fills (source-sync.ts).
+    withDraftRule(makeSourceSyncOp()),
     ...makeOps("public", deps.lockPluginRow),
   ]) {
     // The registry stores every op as OperationDefinition<unknown, unknown>.

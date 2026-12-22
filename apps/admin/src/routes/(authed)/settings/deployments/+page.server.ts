@@ -54,6 +54,8 @@ export const load: PageServerLoad = async ({ locals }) => {
               outDir: string;
               robotsDefault: string;
               isDefault: boolean;
+              /** #1877 — why this install does not build it; null when it does. */
+              buildRefusal: string | null;
             }[];
           }
         ).targets

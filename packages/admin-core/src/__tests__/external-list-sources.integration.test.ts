@@ -13,6 +13,9 @@
  *   link are refused, the spot stays raw and the preview lists
  *   `plugin-value-refused`, which blocks Publish live.
  * - A build asks about many pages in chunks below the 1 MB wire line.
+ * - Review of #1952: a value carrying U+0000 (a forged content-feed part
+ *   mark) is the plugin's refusal, named for it, in the sandbox too
+ *   (plugin-value-part-mark.integration.test.ts runs a Stage on one).
  *
  * The preview's cost with an external source is printed (PR measurement).
  */
@@ -50,8 +53,14 @@ const manifest = {
   slug: SLUG,
   version: "1.0.0",
   tier: 2,
-  schema: {},
-  adminSchema: { items: { label: "text", body: "text", href: "text" } },
+  manifestFormat: 2,
+  tables: {
+    items: {
+      description: "items.",
+      columns: { label: "text", body: "text", href: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
   operations: ["entries"],
   hasOnActivate: true,
   listSources: [
@@ -66,14 +75,14 @@ const manifest = {
           { name: "body", label: "Body", type: "richtext" },
           { name: "link", label: "Link", type: "link" },
           { name: "note", label: "Note", type: "text" },
+          { name: "mark", label: "Mark", type: "text" },
         ],
       },
     },
   ],
-  requestedCapabilities: ["list_sources", "cms_admin_schema"],
+  requestedCapabilities: ["list_sources"],
   capabilityReasons: {
     list_sources: "Offer the stored items to modules",
-    cms_admin_schema: "Keep the items private",
   },
 };
 const source = `export default {slug:"${SLUG}",version:"1.0.0",tier:2,
@@ -91,7 +100,7 @@ const source = `export default {slug:"${SLUG}",version:"1.0.0",tier:2,
       catch (e) { note = String(e.message).includes("cannot write from a render call") ? "write refused" : String(e.message); }
       const entries = rows
         .sort((a, b) => (a.label === "Safe" ? -1 : 1))
-        .map((r, i) => ({ id: "item-" + i, values: { label: r.label, body: r.body, link: { href: r.href }, note } }));
+        .map((r, i) => ({ id: "item-" + i, values: { label: r.label, body: r.body, link: { href: r.href }, note, mark: "\\u0000caelo:part:forged\\u0000" } }));
       return { sources: Object.fromEntries(args.pageIds.map((id) => [id, { probe_items: entries }])) };
     },
   }};`;
@@ -215,7 +224,7 @@ async function pageWithSource(): Promise<string> {
         displayName: `${PFX} Probe list`,
         description: "Lists the probe plugin's items.",
         kind: "content",
-        html: '<ul class="probe">{{#probe_items}}<li><b>{{label}}</b><div>{{body}}</div><a href="{{link}}">go</a><i>{{note}}</i></li>{{/probe_items}}</ul>',
+        html: '<ul class="probe">{{#probe_items}}<li><b>{{label}}</b><div>{{body}}</div><a href="{{link}}">go</a><i>{{note}}</i><s>{{mark}}</s></li>{{/probe_items}}</ul>',
         fields: [],
         content: { source: "inline", values: {} },
       },
@@ -252,6 +261,12 @@ it("a runtime-installed plugin's list source renders checked values in the previ
   expect(preview.missingSlots).toContain(
     "plugin-value-refused:list-probe.probe_items.link:url-scheme",
   );
+  // A value holding U+0000 (a forged part mark) is the plugin's refusal.
+  expect(preview.html).toContain("<s>{{mark}}</s>");
+  expect(preview.html).not.toContain("\u0000");
+  expect(preview.missingSlots).toContain(
+    "plugin-value-refused:list-probe.probe_items.mark:nul-character",
+  );
 
   // A second preview of the same page, for the cost of one sandboxed point.
   const again = performance.now();
@@ -268,7 +283,7 @@ it("a build asks about many pages in chunks below the wire line", async () => {
     (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
   );
   const started = performance.now();
-  const resolved = await resolveListSources(ids, MAIN_RENDER, "directory");
+  const resolved = await resolveListSources(ids, MAIN_RENDER, "directory", "skip");
   const ms = performance.now() - started;
   expect(resolved.size).toBe(ids.length);
   expect(resolved.get(ids[29_999] as string)?.probe_items).toHaveLength(2);

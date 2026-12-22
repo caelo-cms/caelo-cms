@@ -17,8 +17,15 @@
  * no use for either, and `plugins.list` carries both.
  */
 
+import { siteData } from "@caelo-cms/shared";
 import { z } from "zod";
-import { awaitingApprovalReason } from "../../ops/plugins/health.js";
+import {
+  awaitingApprovalReason,
+  collectTableProblems,
+  externalSourceProblems,
+  type PluginCollectTableHealth,
+  type PluginExternalSourceHealth,
+} from "../../ops/plugins/health.js";
 import { makeListReadTool } from "./_list-read-tool.js";
 
 const listPluginsInput = z.object({}).strict();
@@ -74,6 +81,10 @@ export function healthProblem(h: PluginListRow["health"]): string {
       `worker ${w.workerName} off the schedule: its cron "${w.cron}" does not parse (${w.reason}); the plugin's other workers run, this one only after a release fixes the pattern`,
     );
   }
+  // Epic #1893 — a failed collect, a backlog, a closed daily door.
+  parts.push(...collectTableProblems(h.collectTables ?? []));
+  // #1990 — a failing, held or paused external source; its error is another website's text.
+  parts.push(...externalSourceProblems(h.externalSources ?? [], siteData));
   return parts.join("; ");
 }
 
@@ -91,6 +102,8 @@ interface PluginListRow {
     problem: { message: string } | null;
     consumerBackoff: { consecutiveFailures: number; nextRetryAt: string } | null;
     unscheduledWorkers: { workerName: string; cron: string; reason: string }[];
+    collectTables?: PluginCollectTableHealth[];
+    externalSources?: PluginExternalSourceHealth[];
   };
   requiresPlugins: string[];
   requiredBy: string[];

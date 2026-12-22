@@ -8,11 +8,13 @@ import { join } from "node:path";
 import {
   bootstrap,
   loadActivatedPlugin,
+  loadedPlugins,
   resetPluginHost,
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
+import { privateStorageRefusal } from "../../../plugin-host/src/private-storage.js";
 import { registerAdminOps } from "../register.js";
 
 // Every plugin dispatch names who acts (#509): these calls are system
@@ -33,18 +35,23 @@ const manifest = {
   slug,
   version: "1.0.0",
   tier: 2,
-  schema: { notes: { id: "uuid", body: "text" } },
-  tableKinds: { notes: "visitor-state" },
+  manifestFormat: 2,
+  tables: {
+    notes: {
+      description: "Notes.",
+      columns: { body: "text" } as Record<string, string>,
+      direction: { adminOnly: { draft: false } },
+    },
+  },
   operations: ["save", "read", "compare"],
   // #1340 — no public operation: this probe's operations run admin-side,
   // in the sandbox; a visitor reaches none of them (asserted below).
-  hasStaticRender: false,
 };
 const source = `import { definePlugin } from "@caelo-cms/plugin-sdk";
-export default definePlugin({ slug:"${slug}",version:"1.0.0",tier:2,schema:{},operations:{
- save:async(ctx,args)=>ctx.query.insert("notes",{body:args.body}),
- read:async(ctx)=>ctx.query.list("notes"),
- compare:async(ctx,args)=>ctx.query.compareAndSwap("notes",args.id,{body:"persistent"},{body:"updated"})}});`;
+export default definePlugin({ slug:"${slug}",version:"1.0.0",tier:2,manifestFormat:2,tables:{},operations:{
+ save:async(ctx,args)=>ctx.adminQuery.insert("notes",{body:args.body}),
+ read:async(ctx)=>ctx.adminQuery.list("notes"),
+ compare:async(ctx,args)=>ctx.adminQuery.compareAndSwap("notes",args.id,{body:"persistent"},{body:"updated"})}});`;
 let pluginsRoot: string;
 let adapter: DatabaseAdapter;
 let registry: OperationRegistry;
@@ -127,6 +134,23 @@ describe("external plugin installation", () => {
     });
     expect(saved.ok).toBe(true);
     if (!saved.ok) throw new Error(saved.error.message);
+    // Epic #1893 — a package with no capability is activated without an
+    // installation review: its own tables need no grant, and the artifact
+    // its registry row holds is the one that may write them.
+    const loaded = loadedPlugins.bySlug(slug);
+    if (!loaded?.externalApproval) throw new Error("the package is not loaded as installed");
+    const pluginCtx = {
+      actorId: loaded.pluginActorId,
+      actorKind: "plugin" as const,
+      pluginId: loaded.pluginId,
+      requestId: "t1893-registry-artifact",
+    };
+    const refusalFor = (digest: string) =>
+      adapter.withAdminTransaction(pluginCtx, (tx) =>
+        privateStorageRefusal(tx, { ...pluginCtx, pluginArtifactDigest: digest }),
+      );
+    expect(await refusalFor(loaded.externalApproval.artifactDigest)).toBeNull();
+    expect(await refusalFor("0".repeat(64))).toContain("no longer the active one");
     // Two concurrent swaps through the isolated runtime: exactly one wins.
     const changed = await Promise.all(
       [0, 1].map(() =>
@@ -185,7 +209,7 @@ describe("external plugin installation", () => {
       ).ok,
     ).toBe(false);
   });
-  it("adds public columns on upgrade while preserving stored rows", async () => {
+  it("adds columns on upgrade while preserving stored rows", async () => {
     const upgradeSlug = "external-upgrade-probe";
     const firstManifest = { ...manifest, slug: upgradeSlug };
     const firstSource = source.replaceAll(slug, upgradeSlug);
@@ -228,7 +252,12 @@ describe("external plugin installation", () => {
     const upgraded = {
       ...firstManifest,
       version: "1.1.0",
-      schema: { notes: { ...manifest.schema.notes, tags: "jsonb" } },
+      tables: {
+        notes: {
+          ...manifest.tables.notes,
+          columns: { ...manifest.tables.notes.columns, tags: "jsonb" },
+        },
+      },
     };
     const nextSource = firstSource
       .replace('version:"1.0.0"', 'version:"1.1.0"')

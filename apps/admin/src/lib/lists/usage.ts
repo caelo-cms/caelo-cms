@@ -12,7 +12,10 @@ export interface ListUsageInput {
   modules: readonly { displayName: string }[];
   placementCount: number;
   samplePages: readonly { path: string; title: string }[];
-  taggedPageCount: number;
+  /** #1853 — null in `lists.list` for a list no page type uses as a vocabulary (not counted). */
+  taggedPageCount: number | null;
+  /** #1853 — more pages than the counted cap carry its terms. */
+  taggedPageCountCapped?: boolean;
 }
 
 /** One line: "Header navigation on 12 pages (/, /about, …)" or "Not used yet". */
@@ -27,8 +30,9 @@ export function usageSummary(usage: ListUsageInput): string {
         : "";
     parts.push(`${shown}${pages}`);
   }
-  if (usage.taggedPageCount > 0) {
-    parts.push(`${usage.taggedPageCount} page${usage.taggedPageCount === 1 ? "" : "s"} tagged`);
+  if (usage.taggedPageCount !== null && usage.taggedPageCount > 0) {
+    const n = `${usage.taggedPageCount}${usage.taggedPageCountCapped ? "+" : ""}`;
+    parts.push(`${n} page${usage.taggedPageCount === 1 ? "" : "s"} tagged`);
   }
   return parts.length > 0 ? parts.join(" · ") : "Not used yet";
 }

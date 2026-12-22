@@ -2,6 +2,7 @@
   // SPDX-License-Identifier: MPL-2.0
   import { Mail } from "lucide-svelte";
   import { enhance } from "$app/forms";
+  import GatewayMailCard from "#lib/components/GatewayMailCard.svelte";
   import { Button } from "#lib/components/ui/button/index.js";
   import {
     Card,
@@ -11,6 +12,7 @@
     CardTitle,
   } from "#lib/components/ui/card/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
+  import { Select } from "#lib/components/ui/select/index.js";
 
   let { data, form } = $props();
 
@@ -18,11 +20,13 @@
   let transport = $state<Transport>(data.config.transport);
   let fromAddress = $state(data.config.fromAddress);
   let apiKey = $state((data.config.config?.apiKey as string | undefined) ?? "");
+  // The stored SMTP shape is { host, port, secure, auth?: { user, pass } } (#1836).
+  const smtpAuth = data.config.config?.auth as { user?: string; pass?: string } | undefined;
   let smtpHost = $state((data.config.config?.host as string | undefined) ?? "");
   let smtpPort = $state(((data.config.config?.port as number | undefined) ?? 587).toString());
-  let smtpSecure = $state(Boolean(data.config.config?.secure));
-  let smtpUser = $state((data.config.config?.user as string | undefined) ?? "");
-  let smtpPass = $state((data.config.config?.pass as string | undefined) ?? "");
+  let smtpEncryption = $state(data.config.config?.secure === true ? "tls" : "starttls");
+  let smtpUser = $state(smtpAuth?.user ?? "");
+  let smtpPass = $state(smtpAuth?.pass ?? "");
 </script>
 
 <div class="space-y-6">
@@ -57,12 +61,12 @@
       <form method="post" action="?/save" use:enhance class="grid gap-4 max-w-xl">
         <label class="grid gap-1 text-sm">
           <span>Transport</span>
-          <select bind:value={transport} name="transport" class="rounded border px-3 py-2 text-sm">
+          <Select bind:value={transport} name="transport" class="h-auto w-auto rounded border px-3 py-2 text-sm">
             <option value="none">None (no-op stub — logs to stderr)</option>
             <option value="resend">Resend (recommended for production)</option>
-            <option value="smtp" disabled>SMTP (lands in P15)</option>
-            <option value="ses" disabled>AWS SES (lands in P15)</option>
-          </select>
+            <option value="smtp">SMTP (your mail provider's server)</option>
+            <option value="ses" disabled>AWS SES (not available: use SMTP with SES SMTP credentials)</option>
+          </Select>
         </label>
         <label class="grid gap-1 text-sm">
           <span>From address</span>
@@ -86,21 +90,25 @@
               <Input name="smtpPort" type="number" bind:value={smtpPort} />
             </label>
           </div>
-          <label class="flex items-center gap-2 text-sm">
-            <input type="checkbox" name="smtpSecure" bind:checked={smtpSecure} />
-            <span>Use TLS</span>
+          <label class="grid gap-1 text-sm">
+            <span>Encryption</span>
+            <Select bind:value={smtpEncryption} name="smtpEncryption" class="h-auto w-auto rounded border px-3 py-2 text-sm">
+              <option value="tls">TLS from the start (usually port 465)</option>
+              <option value="starttls">STARTTLS (usually port 587)</option>
+            </Select>
           </label>
           <label class="grid gap-1 text-sm">
-            <span>Username (optional)</span>
+            <span>Username</span>
             <Input name="smtpUser" bind:value={smtpUser} autocomplete="off" />
           </label>
           <label class="grid gap-1 text-sm">
-            <span>Password (optional)</span>
+            <span>Password</span>
             <Input name="smtpPass" type="password" bind:value={smtpPass} autocomplete="off" />
           </label>
-          <p class="text-xs text-amber-700 dark:text-amber-400">
-            SMTP transport is a placeholder — saving works, but plugin sends will throw. Use Resend
-            until SMTP/SES adapters land.
+          <p class="text-xs text-muted-foreground">
+            Use the values your mail provider lists for sending from a mail program. Leave username
+            and password empty only for a relay that accepts mail without a login. Port 25 does not
+            work on Google Cloud. Mail is sent encrypted only, except to a relay at 127.0.0.1.
           </p>
         {/if}
 
@@ -133,11 +141,12 @@
 
   <Card>
     <CardHeader>
-      <CardTitle>Visitor mail caps</CardTitle>
+      <CardTitle>Mail caps</CardTitle>
       <CardDescription>
-        How many sign-up confirmations, password resets and newsletter opt-ins the site sends.
-        Mails over a cap are dropped, which protects your mail quota and your domain's sending
-        reputation from abuse.
+        How many mails the admin sends: newsletter campaigns, your team's notices and test mails.
+        Mails over a cap are not sent, which protects your mail quota and your domain's sending
+        reputation. Mails to visitors (sign-up confirmations, password resets, opt-ins) have the
+        gateway's own limits below.
       </CardDescription>
     </CardHeader>
     <CardContent>
@@ -147,12 +156,8 @@
           <Input name="perRecipientPerDay" type="number" min="1" max="100" required value={data.mailCaps.perRecipientPerDay} />
         </label>
         <label class="grid gap-1 text-sm">
-          <span>Live site, per hour</span>
+          <span>Per hour, all recipients together</span>
           <Input name="livePerHour" type="number" min="1" max="100000" required value={data.mailCaps.livePerHour} />
-        </label>
-        <label class="grid gap-1 text-sm">
-          <span>Staging site, per hour (team members only)</span>
-          <Input name="stagingPerHour" type="number" min="1" max="10000" required value={data.mailCaps.stagingPerHour} />
         </label>
         <div>
           <Button type="submit" variant="secondary">Save caps</Button>
@@ -160,6 +165,8 @@
       </form>
     </CardContent>
   </Card>
+
+  <GatewayMailCard settings={data.gatewayMail} health={data.gatewayMailHealth} />
 
   {#if data.config.transport === "resend"}
     <Card>

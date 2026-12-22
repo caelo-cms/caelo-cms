@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * `/feed.xml` — the site's Atom 1.0 feed (RFC 4287) of the pages changed
- * last (docs/dev/search-engine-feed.md). Each entry names a page by a
+ * `/feed.xml` — the site's Atom 1.0 feed (RFC 4287) of the pages whose
+ * version went live last (docs/dev/search-engine-feed.md). Each entry names a page by a
  * permanent id (`urn:uuid:<page id>`, which survives a URL change), its
  * canonical URL, when it was first published and when what it shows last
  * changed. The feed names its WebSub hub, so subscribers learn of a Publish
@@ -35,12 +35,16 @@ export function renderAtomFeed(args: {
   /** BCP 47 tag of the site language. */
   readonly language: string;
   readonly hubUrl: string;
-  /** Newest first. */
+  /** In feed order (content-states.ts `feedEntryOrder`). */
   readonly entries: readonly FeedEntry[];
-  /** The feed's `<updated>` when it has no entry (the build's publish instant). */
-  readonly emptyUpdated: string;
+  /**
+   * The feed's `<updated>`: the latest go-live it reflects (review of
+   * #1972, `ContentStatesResult.feedUpdated`), never an entry's content
+   * date, which can be older than the feed's last change.
+   */
+  readonly updated: string;
 }): string {
-  const updated = args.entries[0]?.changedAt ?? args.emptyUpdated;
+  const updated = args.updated;
   const lines = [
     '<?xml version="1.0" encoding="utf-8"?>',
     `<feed xmlns="http://www.w3.org/2005/Atom" xml:lang="${xmlText(args.language)}">`,

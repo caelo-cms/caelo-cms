@@ -14,6 +14,7 @@
    * dismissing the dropdown leaves whatever the operator typed.
    */
   import { Input } from "#lib/components/ui/input/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   interface FontEntry {
     family: string;
@@ -107,6 +108,7 @@
       {#each suggestions as f (f.family)}
         <button
           type="button"
+          disabled={untilHydrated()}
           role="option"
           aria-selected={value === f.family}
           class="block w-full rounded px-2 py-1 text-left text-xs hover:bg-accent hover:text-accent-foreground"

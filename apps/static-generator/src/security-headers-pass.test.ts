@@ -65,6 +65,41 @@ describe("CspScanner", () => {
     expect(facts.origins.img).toEqual(["https://img.vendor.com", "https://img2.vendor.com"]);
   });
 
+  it("tells font faces from the CSS around them: any case, any spacing, never closed", () => {
+    const facts = scan(`
+      <style>
+        .a { background: url(https://img-a.vendor.com/a.png); }
+        @FONT-FACE{src:url(https://fonts-a.vendor.com/a.woff2)}
+        .b { background: url(https://img-b.vendor.com/b.png); }
+        @font-face
+        { src: url("https://fonts-b.vendor.com/b.woff2") }
+        .c { background: url(https://img-c.vendor.com/c.png); }
+        @font-face { src: url(https://never-closed.vendor.com/c.woff2);
+      </style>`);
+    expect(facts.origins.font).toEqual([
+      "https://fonts-a.vendor.com",
+      "https://fonts-b.vendor.com",
+    ]);
+    // A block with no `}` is no font face, so its URL counts with the rest.
+    expect(facts.origins.img).toEqual([
+      "https://img-a.vendor.com",
+      "https://img-b.vendor.com",
+      "https://img-c.vendor.com",
+      "https://never-closed.vendor.com",
+    ]);
+  });
+
+  it("reads a sheet of font faces that are never closed in linear time", () => {
+    // A pattern over the whole block reads on to the end of the sheet from
+    // each of these 50,000: several seconds, against a few milliseconds.
+    const sheet = `${"@font-face{".repeat(50_000)}url(https://img.vendor.com/a.png)`;
+    const t0 = performance.now();
+    const facts = scan(`<style>${sheet}</style>`);
+    expect(performance.now() - t0).toBeLessThan(2_000);
+    expect(facts.origins.img).toEqual(["https://img.vendor.com"]);
+    expect(facts.origins.font).toBeUndefined();
+  });
+
   it("hashes executable inline scripts over their exact text, and no data block", () => {
     const body = "console.log('a < b && \"c\"');\n";
     const facts = scan(
@@ -116,17 +151,13 @@ describe("CspScanner", () => {
     expect(scan('<my-widget onready="x"></my-widget><div once="1"></div>').blockers).toEqual([]);
   });
 
-  it("takes in plugins, and a previous build's facts on an incremental build", () => {
-    const first = new CspScanner("https://www.example.com");
-    first.scanPage('<iframe src="https://old.vendor.com/x"></iframe>', "/old");
-    const second = new CspScanner("https://www.example.com");
-    second.addPrevious({ facts: first.facts(), blockers: first.blockerPages() });
-    second.addPlugin("consent-manager", {
+  it("takes in what plugins say their client code reaches", () => {
+    const scanner = new CspScanner("https://www.example.com");
+    scanner.addPlugin("consent-manager", {
       origins: { script: ["https://*.googletagmanager.com"] },
       inlineScripts: ["gtag()"],
     });
-    const facts = second.facts();
-    expect(facts.origins.frame).toEqual(["https://old.vendor.com"]);
+    const facts = scanner.facts();
     expect(facts.origins.script).toEqual(["https://*.googletagmanager.com"]);
     expect(facts.inlineScriptHashes).toEqual([inlineScriptHash("gtag()")]);
     expect(facts.plugins).toEqual([
@@ -141,18 +172,6 @@ describe("CspScanner", () => {
       <script type="importmap" src="https://map.vendor.com/m.json"></script>`);
     expect(facts.objectOrigins).toEqual(["'self'"]);
     expect(facts.origins.script).toBeUndefined();
-  });
-
-  it("an incremental build drops the blocker a rebuilt page no longer has", () => {
-    const first = new CspScanner("https://www.example.com");
-    first.scanPage('<button onclick="go()">x</button>', "/a");
-    first.scanPage('<button onclick="go()">x</button>', "/b");
-    const second = new CspScanner("https://www.example.com");
-    second.addPrevious({ facts: first.facts(), blockers: first.blockerPages() });
-    second.scanPage("<button>x</button>", "/a");
-    expect(second.facts().blockers.find((b) => b.detail === "onclick")?.pages).toEqual(["/b"]);
-    second.scanPage("<button>x</button>", "/b");
-    expect(second.facts().blockers).toEqual([]);
   });
 
   it("the policy of a 50,000-page-style site stays in budget: no per-page hash", async () => {

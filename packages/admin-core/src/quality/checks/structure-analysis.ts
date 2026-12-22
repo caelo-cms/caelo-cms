@@ -28,8 +28,14 @@
  * links plus those of nested card modules and template-owned scalar
  * fields (`card1_href`) — resolved to site paths. A separate collection,
  * so `duplicate-navigation` keeps its meaning.
+ *
+ * #1885 — in two steps: `analysisPageFacts` takes what the rules need of
+ * one page (JSON, kept by the page's bytes and the templates it noted),
+ * and `foldStructure` folds every page's facts into the analysis. The fold
+ * reads facts only, so kept facts and facts taken now give one analysis.
  */
 
+import { createHash } from "node:crypto";
 import {
   freeRegions,
   type MarkupNode,
@@ -151,22 +157,176 @@ interface ParsedModule {
   readonly template: MarkupNode[];
 }
 
-/** Analyse every staged page against the module templates. */
-export function analyseStructure(
-  pages: readonly StagedPage[],
-  modules: readonly StructureModule[],
-): StructureAnalysis {
+/**
+ * #1885 — a pattern's shape as facts carry it: the edge set as a list (a
+ * set does not survive JSON).
+ */
+export interface ShapeFacts {
+  readonly signature: string;
+  readonly nodeCount: number;
+  readonly depth: number;
+  readonly hasClass: boolean;
+  readonly edges: readonly string[];
+}
+
+/** #1885 — what the check takes of one module root on a page. */
+export interface RootFacts {
+  readonly moduleId: string;
+  /** Module ids of the roots inside it, at any depth. */
+  readonly nested: readonly string[];
+  /**
+   * What its template says of it; absent when no module has this id (its
+   * template is unknown, so nothing of it is free markup).
+   */
+  readonly known?: {
+    /** Classes its template renders, and classes its free markup carries. */
+    readonly templateClasses: readonly string[];
+    readonly freeClasses: readonly string[];
+    /** The outermost patterns of its free markup. */
+    readonly patterns: readonly { readonly label: string; readonly shape: ShapeFacts }[];
+    /** The links it carries as its own data, when they are a group ({@link MIN_LINK_GROUP}). */
+    readonly hrefs: readonly string[];
+    /** Patterns written out side by side in its free markup. */
+    readonly siblingRepeats: readonly { readonly label: string; readonly count: number }[];
+  };
+}
+
+/** #1885 — what the analysis takes of one page (structure.ts adds weight and JS). */
+export interface AnalysisPageFacts {
+  /** Classes of the layout's own markup, outside every module root. */
+  readonly chromeClasses: readonly string[];
+  /** Every module root, nested ones included, in document order. */
+  readonly roots: readonly RootFacts[];
+  /** Hand-kept internal links per outermost module root (#1256). */
+  readonly listing: readonly { readonly moduleId: string; readonly targets: readonly string[] }[];
+  /** Lists rendered twice or more (#1371). */
+  readonly listRenders: readonly {
+    readonly list: string;
+    readonly renders: number;
+    readonly byModule: readonly [string, number][];
+    readonly inOneRoot: readonly [string, number][];
+  }[];
+}
+
+/** The module templates of one audit, parsed once. */
+export interface PreparedStructure {
+  readonly parsed: ReadonlyMap<string, ParsedModule>;
+  /** Module id → its template's root shape (patterns only matter). */
+  readonly templateShapes: ReadonlyMap<string, SubtreeShape>;
+  readonly listing: ReturnType<typeof listingTemplates>;
+  /** Module id → the digest of what a page's facts read of it. */
+  readonly digests: ReadonlyMap<string, string>;
+}
+
+/**
+ * The digest of what a page's facts read of a module: its template and the
+ * field names the listing rule's walk reads (#1885). A page's kept facts
+ * noted it; another digest takes the page's facts again.
+ */
+function moduleDigest(m: StructureModule): string {
+  return createHash("sha256")
+    .update(JSON.stringify([m.html, m.listFields, m.moduleListFields, m.fieldNames, m.entryKeys]))
+    .digest("base64url");
+}
+
+/** Parse every module template once for an audit. */
+export function prepareStructure(modules: readonly StructureModule[]): PreparedStructure {
   const parsed = new Map<string, ParsedModule>();
   const templateShapes = new Map<string, SubtreeShape>();
+  const digests = new Map<string, string>();
   for (const m of modules) {
     const template = parseMarkup(stripMustache(m.html));
     parsed.set(m.id, { module: m, template });
+    digests.set(m.id, moduleDigest(m));
     const root = template[0];
     const shape = root ? shapeTree(root).get(root) : undefined;
     if (shape) templateShapes.set(m.id, shape);
   }
+  return { parsed, templateShapes, listing: listingTemplates(modules), digests };
+}
 
-  const listing = listingTemplates(modules);
+/**
+ * The analysis' facts of one staged page: a function of its HTML, its URL
+ * path (the listing links resolve against it) and the templates of the
+ * modules rendered on it, each of which it passes to `note`.
+ */
+export function analysisPageFacts(
+  page: StagedPage,
+  roots: readonly MarkupNode[],
+  prepared: PreparedStructure,
+  note: (moduleId: string) => void,
+): AnalysisPageFacts {
+  const chromeClasses = new Set<string>();
+  markChrome(roots, (cls) => chromeClasses.add(cls));
+  const out: RootFacts[] = [];
+  for (const root of moduleRoots(roots)) {
+    const id = root.moduleId as string;
+    note(id);
+    const inside = new Set<string>();
+    nestedModuleIds(root, inside);
+    const mod = prepared.parsed.get(id);
+    if (!mod) {
+      out.push({ moduleId: id, nested: [...inside] });
+      continue;
+    }
+    const free = freeRegions(root, mod.template);
+    const freeSet = new Set(free ?? []);
+    const templateClasses = new Set<string>();
+    const freeClasses = new Set<string>();
+    walkModule(root, freeSet, (cls, inFree) => {
+      if (inFree) freeClasses.add(cls);
+      else templateClasses.add(cls);
+    });
+    const hrefs = ownLinks(root, freeSet);
+    out.push({
+      moduleId: id,
+      nested: [...inside],
+      known: {
+        templateClasses: [...templateClasses],
+        freeClasses: [...freeClasses],
+        patterns: outermostPatterns(free ?? []).map((p) => ({
+          label: patternLabel(p.node),
+          shape: { ...p.shape, edges: [...p.shape.edges] },
+        })),
+        hrefs: hrefs.length >= MIN_LINK_GROUP ? hrefs : [],
+        siblingRepeats: repeatedSiblingPatterns(free ?? []).map((r) => ({
+          label: patternLabel(r.node),
+          count: r.count,
+        })),
+      },
+    });
+  }
+  // The listing walk reads the templates of the roots it meets, which are
+  // the roots above: every one of them is noted.
+  const listing = listingLinkGroups(page, roots, prepared.listing).map((g) => ({
+    moduleId: g.moduleId,
+    targets: g.targets,
+  }));
+  const listRenders = repeatedListRenders(page.pageId, page.path, roots).map((r) => ({
+    list: r.list,
+    renders: r.renders,
+    byModule: [...r.byModule],
+    inOneRoot: [...r.inOneRoot],
+  }));
+  return { chromeClasses: [...chromeClasses], roots: out, listing, listRenders };
+}
+
+/** A page's analysis facts with where it is. */
+export interface AnalysedPage {
+  readonly pageId: string;
+  readonly path: string;
+  readonly facts: AnalysisPageFacts;
+}
+
+/**
+ * Fold every page's facts into the analysis the rules judge. A function
+ * of the facts and the templates, nothing else: the same facts give the
+ * same analysis however they were taken.
+ */
+export function foldStructure(
+  pages: readonly AnalysedPage[],
+  prepared: PreparedStructure,
+): StructureAnalysis {
   const listingGroups: ListingLinkGroup[] = [];
   const occurrences: PatternOccurrence[] = [];
   const siblingRepeats: SiblingRepeat[] = [];
@@ -184,53 +344,48 @@ export function analyseStructure(
     return u;
   };
 
-  for (const page of pages) {
-    const roots = parseMarkup(page.html);
-    markChrome(roots, (cls) => {
-      use(cls).chrome = true;
-    });
-    listingGroups.push(...listingLinkGroups(page, roots, listing));
-    listRenders.push(...repeatedListRenders(page.pageId, page.path, roots));
-    for (const root of moduleRoots(roots)) {
-      const id = root.moduleId as string;
+  for (const { pageId, path, facts } of pages) {
+    for (const cls of facts.chromeClasses) use(cls).chrome = true;
+    for (const g of facts.listing)
+      listingGroups.push({ pageId, moduleId: g.moduleId, targets: g.targets });
+    for (const r of facts.listRenders) {
+      listRenders.push({
+        pageId,
+        path,
+        list: r.list,
+        renders: r.renders,
+        byModule: new Map(r.byModule),
+        inOneRoot: new Map(r.inOneRoot),
+      });
+    }
+    for (const root of facts.roots) {
+      const id = root.moduleId;
       let onPages = placements.get(id);
       if (!onPages) {
         onPages = new Set();
         placements.set(id, onPages);
       }
-      onPages.add(page.pageId);
+      onPages.add(pageId);
       const inside = nested.get(id) ?? new Set<string>();
-      nestedModuleIds(root, inside);
+      for (const n of root.nested) inside.add(n);
       nested.set(id, inside);
-      const mod = parsed.get(id);
-      if (!mod) continue;
-      const free = freeRegions(root, mod.template);
-      const freeSet = new Set(free ?? []);
-      walkModule(root, freeSet, (cls, inFree) => {
-        if (inFree) use(cls).freeIn.add(id);
-        else use(cls).modules.add(id);
-      });
-      for (const p of outermostPatterns(free ?? [])) {
+      const known = root.known;
+      if (!known) continue;
+      for (const cls of known.templateClasses) use(cls).modules.add(id);
+      for (const cls of known.freeClasses) use(cls).freeIn.add(id);
+      for (const p of known.patterns) {
         occurrences.push({
-          pageId: page.pageId,
-          path: page.path,
+          pageId,
+          path,
           hostModuleId: id,
-          label: patternLabel(p.node),
-          shape: p.shape,
+          label: p.label,
+          shape: { ...p.shape, edges: new Set(p.shape.edges) },
         });
       }
-      const hrefs = ownLinks(root, freeSet);
-      if (hrefs.length >= MIN_LINK_GROUP) {
-        linkGroups.push({ pageId: page.pageId, path: page.path, moduleId: id, hrefs });
-      }
-      for (const r of repeatedSiblingPatterns(free ?? [])) {
-        siblingRepeats.push({
-          pageId: page.pageId,
-          path: page.path,
-          hostModuleId: id,
-          label: patternLabel(r.node),
-          count: r.count,
-        });
+      if (known.hrefs.length > 0)
+        linkGroups.push({ pageId, path, moduleId: id, hrefs: known.hrefs });
+      for (const r of known.siblingRepeats) {
+        siblingRepeats.push({ pageId, path, hostModuleId: id, label: r.label, count: r.count });
       }
     }
   }
@@ -241,7 +396,7 @@ export function analyseStructure(
     listingGroups,
     classUse,
     placements,
-    templateShapes,
+    templateShapes: prepared.templateShapes,
     nested,
     listRenders,
   };

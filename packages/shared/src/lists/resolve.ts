@@ -12,16 +12,20 @@
  * and the editor preview and the static generator get byte-identical
  * output from the same input.
  *
- * Per page it also records what the render read ({@link ListRenderDeps}),
- * which the generator writes to `render-deps.json` so an incremental
- * build can rebuild exactly the pages a change reaches.
- *
  * Loud, never silently empty (CLAUDE.md §2): an unbound shared field, a
  * deleted list, an unknown type, a plugin source whose plugin is off and
  * a malformed entry all resolve to a failure marker the engine renders
  * raw.
  */
 
+import {
+  type PageSetPredicate,
+  type PageSetWindow,
+  type PageSortKey,
+  pageSetMatches,
+} from "../build-record/page-set.js";
+import { NO_READS, type RenderReadSink, readKey } from "../build-record/reads.js";
+import { recordingListData } from "../build-record/recording-data.js";
 import type { LinkResolver } from "../link-refs.js";
 import { parseLinkRef } from "../link-refs.js";
 import { onSourceMarkup } from "../markup-segments.js";
@@ -41,6 +45,7 @@ import {
 } from "./list-type.js";
 import { type PagePropertyIndex, pagePropertyIndex, pagePropUnknownMarker } from "./page-props.js";
 import { pageRefsOfProperties, parsePageRef } from "./page-refs.js";
+import { makeDateFormatter, pageUpdatedToken } from "./page-updated.js";
 import {
   type EffectivePagination,
   effectivePagination,
@@ -59,6 +64,7 @@ import {
   type PluginMediaFacts,
   type PluginValueOrigin,
   pluginLocalListOf,
+  pluginMediaId,
   pluginValue,
   pluginValueOf,
   pluginValueRefusedMarker,
@@ -69,9 +75,7 @@ import { mergeQuerySource } from "./query-merge.js";
 import { parseListRef } from "./refs.js";
 import type {
   ListPageRecord,
-  ListQueryDep,
   ListRenderData,
-  ListRenderDeps,
   ListVariantOverlay,
   LoadedList,
   PluginSourceEntry,
@@ -87,6 +91,7 @@ import {
   mediaValue,
   plainValue,
   positionValue,
+  record,
   selectFlag,
   text,
   untypedValue,
@@ -166,6 +171,37 @@ export interface ListPageOptions {
    * how many pages there are, so a pager rendered BEFORE the list knows.
    */
   readonly pagination?: { readonly page: number; readonly pageCount?: number };
+  /**
+   * Epic #1893 — a build's page-data regions: for a declared source whose
+   * rows change between releases, the recorder the section pass renders
+   * the source's section through (`template-sections.ts`). Null or absent
+   * for every other name, and in the editor preview.
+   */
+  readonly sourceRegions?: (name: string) => SourceRegionRecorder | null;
+  /**
+   * Epic #1872 (#1878) — where a build's render reports what it read: every
+   * list, type, page and media lookup, and the filter of every scan over the
+   * pages (`build-record/reads.ts`). The editor preview passes none.
+   */
+  readonly reads?: RenderReadSink;
+}
+
+/**
+ * Epic #1893 — renders one page-data region of a build
+ * (docs/plugin-page-data.md "Regions"). The section pass hands it the
+ * section's template with everything that is not the source's own data
+ * frozen to its value (`{{#name}}…{{/name}}`); the recorder renders it on
+ * its own, exactly as a plugin-data build renders it again from stored
+ * data, and gives back the text the page holds in its place.
+ */
+export interface SourceRegionRecorder {
+  /** The names an entry of the source answers (its fields, `id`, positions): kept in the template. */
+  readonly entryKeys: ReadonlySet<string>;
+  /**
+   * Render `template` as a region. Null when it cannot be one (the
+   * section then renders in place, as without regions).
+   */
+  render(template: string): { readonly key: string; readonly missing: readonly string[] } | null;
 }
 
 /**
@@ -262,8 +298,8 @@ export interface ListPageContext {
    * Null when no installed plugin declares the name.
    */
   pluginSource(name: string): ListFieldResolution | null;
-  /** What this page's render read so far. */
-  deps(): ListRenderDeps;
+  /** Epic #1893 — the build's region recorder for declared source `name`, if it has regions. */
+  sourceRegion(name: string): SourceRegionRecorder | null;
   /** Overlay values this page's render refused (also the render-wide ones). */
   overlayIssues(): readonly ListOverlayIssue[];
   /** #1257 — the paginated list this render resolved, or null. */
@@ -484,10 +520,21 @@ function pluginOverlayValue(
     : checkPluginValue(field, value);
   const origin = { plugin: owner, point: "list-resolve", address, type: field.type };
   if (checked.ok) return pluginValue(origin, checked.value);
-  const onSource = translationOnSource(field, source, value);
+  // A value holding U+0000 is refused whole (review of #1952): no rebuild
+  // on the source's markup carries it into the page.
+  const onSource =
+    checked.rule === "nul-character" ? null : translationOnSource(field, source, value);
   return onSource !== null
     ? pluginValue({ ...origin, markup: "source" }, onSource)
-    : refusedPluginValue(pluginValueRefusedMarker(owner, "list-resolve", address, checked.rule));
+    : refusedPluginValue(
+        pluginValueRefusedMarker(
+          owner,
+          "list-resolve",
+          address,
+          checked.rule,
+          pluginMediaId(value),
+        ),
+      );
 }
 
 /**
@@ -643,27 +690,6 @@ interface SharedState {
   readonly pageProps: PagePropertyIndex;
 }
 
-function makeDateFormatter(language: string): (iso: string) => string {
-  let fmt: Intl.DateTimeFormat;
-  try {
-    fmt = new Intl.DateTimeFormat(language, { dateStyle: "long", timeZone: "UTC" });
-  } catch {
-    // An invalid BCP-47 tag in site_settings is caught on write; the
-    // render must not crash on stored data, so format in the root locale.
-    fmt = new Intl.DateTimeFormat("und", { dateStyle: "long", timeZone: "UTC" });
-  }
-  const cache = new Map<string, string>();
-  return (iso) => {
-    let out = cache.get(iso);
-    if (out === undefined) {
-      const t = Date.parse(iso);
-      out = Number.isNaN(t) ? iso : fmt.format(new Date(t));
-      cache.set(iso, out);
-    }
-    return out;
-  };
-}
-
 /** Where a stored tree lives — decides item attributes, overlays and markers. */
 interface TreeCtx {
   readonly type: ListTypeDef;
@@ -700,17 +726,61 @@ function createPageContext(
   opts: ListPageOptions,
   renderIssues: readonly ListOverlayIssue[],
 ): ListPageContext {
-  const { data } = s;
-  const current = pageId === null ? null : (data.pages.get(pageId) ?? null);
-  const variant = pageId === null ? null : (data.pageVariants?.get(pageId)?.variant ?? null);
+  // #1878 — every lookup through `data` lands in the page's build record;
+  // `raw` is for the scans below, which record what they filter by instead.
+  const raw = s.data;
+  const reads = opts.reads ?? NO_READS;
+  const data = opts.reads ? recordingListData(raw, opts.reads) : raw;
+  const current = pageId === null ? null : (raw.pages.get(pageId) ?? null);
+  const variant = pageId === null ? null : (raw.pageVariants?.get(pageId)?.variant ?? null);
+  /** The variant of a page as a scan's filter reads it. */
+  const variantOfPage = (id: string): string | null => raw.pageVariants?.get(id)?.variant ?? null;
+  /**
+   * A page and its other language versions, recorded as a read of the
+   * group's members (a page joining or leaving the group reaches the
+   * reader), or of the page itself while it has no group.
+   */
+  const versionsOf = (id: string): readonly string[] => {
+    const group = raw.pageVariants?.get(id)?.group ?? null;
+    reads.key(group === null ? readKey.entry(id) : readKey.group(group));
+    return s.versionsOf(id);
+  };
+  /** The filter each scan's hits came from, recorded once the reader knows what it shows. */
+  const scanned = new WeakMap<readonly ListPageRecord[], PageSetPredicate>();
+  /** The pages of `candidates` in the set `predicate` (see {@link recordScan}). */
+  const scan = (
+    candidates: readonly ListPageRecord[],
+    predicate: PageSetPredicate,
+  ): ListPageRecord[] => {
+    const hits = candidates.filter((p) =>
+      pageSetMatches(predicate, p.id, {
+        inBuild: p.inBuild,
+        variant: variantOfPage(p.id),
+        pageTypeSlug: p.pageTypeSlug,
+        parentId: p.parentId,
+        terms: p.terms,
+        refs: () => pageRefsOfProperties(p.properties),
+      }),
+    );
+    scanned.set(hits, predicate);
+    return hits;
+  };
+  /**
+   * #1878 — record a scan as a page-set read, with how much of it the reader
+   * shows (`window`); the pages it shows are recorded as entries.
+   */
+  const recordScan = (hits: readonly ListPageRecord[], window: PageSetWindow | null): void => {
+    const predicate = scanned.get(hits);
+    if (predicate) reads.pageSet(window === null ? predicate : { ...predicate, window });
+  };
+  /** A scan the reader shows whole (children, siblings), recorded. */
+  const shownWhole = (hits: ListPageRecord[]): ListPageRecord[] => {
+    recordScan(hits, null);
+    return hits;
+  };
   const overlay = variant === null ? undefined : s.overlays.get(variant);
   const resolver = opts.linkResolver;
   const pageIssues: ListOverlayIssue[] = [];
-  const depLists = new Set<string>();
-  const depTypes = new Set<string>();
-  const depQueries = new Map<string, ListQueryDep>();
-  let depTree = false;
-  const depPages = new Set<string>();
   let trail: readonly string[] | null = null;
   // #1257 — pagination and cut lists of this render.
   const requestedPage = opts.pagination?.page ?? 1;
@@ -723,12 +793,6 @@ function createPageContext(
   // #1759 — the pages query lists showed, and the paginated slice.
   const listed: string[] = [];
   let pagedListed: readonly string[] | null = null;
-  /** Entries of a page-shaped system source: their pages become deps. */
-  const readPages = (pages: ListPageRecord[]): ListPageRecord[] => {
-    for (const pg of pages) depPages.add(pg.id);
-    return pages;
-  };
-
   const urlOf = (href: string): string | null => {
     const ref = parseLinkRef(href);
     if (ref === null) return href.startsWith("/") ? normaliseUrl(href) : null;
@@ -934,12 +998,10 @@ function createPageContext(
       const m = TERM_REF_RE.exec(ref);
       if (!m) return { kind: "failed", marker: `list-malformed:${field}[${ref}]` };
       const [, listId, itemId] = m as unknown as [string, string, string];
-      depLists.add(listId);
       const list = data.lists.get(listId);
       if (!list) return { kind: "failed", marker: `list-missing:${listId}` };
       const type = data.listTypes.get(list.typeSlug);
       if (!type) return { kind: "failed", marker: `list-type-missing:${list.typeSlug}` };
-      depTypes.add(list.typeSlug);
       const hit = s.itemsOf(list).get(itemId);
       if (!hit) return { kind: "failed", marker: `list-missing:${listId}/item/${itemId}` };
       if (overlay?.listHidden.has(`${listId}/${itemId}`)) continue;
@@ -969,6 +1031,10 @@ function createPageContext(
   const propsValue = (p: ListPageRecord): ScopeValue => {
     const defs = data.pageTypes.get(p.pageTypeSlug)?.def.properties ?? [];
     const propOverlay = overlay?.pageProps.get(p.id);
+    // #1880 — a page's properties in a language a list-resolve plugin
+    // answers for: what it reads of their translations counts for the page,
+    // whether or not one is translated yet (the first one changes it).
+    if (overlay) reads.key(readKey.overlayUnit(`page/${p.id}`));
     const stored = (name: string): unknown =>
       propOverlay?.has(name) ? propOverlay.get(name) : p.properties[name];
     const memo = new Map<string, ScopeValue>();
@@ -981,9 +1047,10 @@ function createPageContext(
         Object.fromEntries(selects.map((d) => [d.name, stored(d.name)])),
         key,
       );
-      return (
-        flag ?? s.pageProps.absent(key) ?? { kind: "failed", marker: pagePropUnknownMarker(key) }
-      );
+      if (flag) return flag;
+      // What other page types declare under this name: every page type.
+      reads.key(readKey.pageTypes());
+      return s.pageProps.absent(key) ?? { kind: "failed", marker: pagePropUnknownMarker(key) };
     };
     return {
       kind: "record",
@@ -1006,7 +1073,10 @@ function createPageContext(
     text: null,
     present: p.terms.length > 0,
     get(slug) {
-      const lists = [...data.lists.values()].filter((l) => l.slug === slug);
+      // #1878 — a lookup by slug: a list taking this slug later reaches the page.
+      reads.key(readKey.listSlug(slug));
+      const lists = [...raw.lists.values()].filter((l) => l.slug === slug);
+      for (const l of lists) reads.key(readKey.list(l.id));
       if (lists.length === 0) return undefined;
       const ids = new Set(lists.map((l) => l.id));
       return termEntries(
@@ -1033,7 +1103,14 @@ function createPageContext(
             ? dateValue("", valueEnv)
             : dateValue(p.firstPublishedAt, valueEnv);
         case "updated_at":
-          return dateValue(p.updatedAt, valueEnv);
+          // #1900 — when what the page shows last changed live: a token the
+          // caller dates once the page is (lists/page-updated.ts). A page
+          // that never went live and does not go live has none.
+          return p.firstPublishedAt === null
+            ? dateValue("", valueEnv)
+            : record(pageUpdatedToken(p.id, "iso"), true, {
+                formatted: text(pageUpdatedToken(p.id, "formatted")),
+              });
         case "summary":
           return text(p.summary ?? "");
         case "image":
@@ -1066,6 +1143,7 @@ function createPageContext(
   const propertyTypeOf = (p: ListPageRecord, name: string): string | null => {
     const own = data.pageTypes.get(p.pageTypeSlug)?.def.properties.find((d) => d.name === name);
     if (own) return own.type;
+    reads.key(readKey.pageTypes());
     const elsewhere = s.pageProps.types(name);
     return elsewhere.length > 0 ? elsewhere.join("|") : null;
   };
@@ -1080,6 +1158,8 @@ function createPageContext(
     ancestor?: (p: ListPageRecord, index: number) => boolean,
   ): ScopeEntry[] =>
     pages.map((p, index) => {
+      // #1878 — a page shown is a page read: its face is in the record.
+      reads.key(readKey.entry(p.id));
       const get = pageValue(p);
       const pos = { index, count: pages.length, depth: 1 };
       const isAncestor = ancestor ? bool(ancestor(p, index)) : undefined;
@@ -1107,7 +1187,8 @@ function createPageContext(
     const hv = data.pageVariants?.get(home.id);
     if (hv === undefined || hv.variant === variant) return home;
     if (hv.group === null) return null;
-    for (const [id, v] of data.pageVariants ?? []) {
+    reads.key(readKey.group(hv.group));
+    for (const [id, v] of raw.pageVariants ?? []) {
       if (v.group === hv.group && v.variant === variant) return data.pages.get(id) ?? null;
     }
     return null;
@@ -1124,7 +1205,7 @@ function createPageContext(
    */
   const inVariant = (p: ListPageRecord): ListPageRecord => {
     if (sameVariant(p)) return p;
-    for (const id of s.versionsOf(p.id)) {
+    for (const id of versionsOf(p.id)) {
       const version = data.pages.get(id);
       if (version && sameVariant(version)) return version;
     }
@@ -1145,10 +1226,6 @@ function createPageContext(
       const page = data.pages.get(id);
       if (!page) return { kind: "failed", marker: `list-missing:page/${id}` };
       const version = inVariant(page);
-      // The entry shows the page's title, image and properties: an edit
-      // of any of them must rebuild this page.
-      depPages.add(id);
-      depPages.add(version.id);
       if (!version.inBuild || seen.has(version.id)) continue;
       seen.add(version.id);
       shown.push(version);
@@ -1162,7 +1239,9 @@ function createPageContext(
    */
   const refersToProblem = (q: PageQuery, field: string): ScopeValue | null => {
     const property = q.refers_to?.property;
-    if (property === undefined || s.pageProps.types(property).includes("page")) return null;
+    if (property === undefined) return null;
+    reads.key(readKey.pageTypes());
+    if (s.pageProps.types(property).includes("page")) return null;
     return {
       kind: "failed",
       marker: `list-malformed:${field}[query.refers_to.property]`,
@@ -1184,7 +1263,7 @@ function createPageContext(
     return out;
   };
 
-  /** Every page a query matches, in its order (deps recorded). */
+  /** Every page a query matches, in its order. */
   const queryHits = (q: PageQuery): ListPageRecord[] => {
     const parent = q.parent
       ? ((parseLinkRef(q.parent) as { pageId: string } | null)?.pageId ?? null)
@@ -1200,39 +1279,41 @@ function createPageContext(
         ? null
         : {
             property: ref.property,
-            pages: target === null ? [] : [...s.versionsOf(target)].sort(),
+            pages: target === null ? [] : [...versionsOf(target)].sort(),
           };
-    const key = JSON.stringify([q.page_type ?? null, [...terms].sort(), parent, refersTo]);
-    if (!depQueries.has(key)) {
-      depQueries.set(key, {
-        pageType: q.page_type ?? null,
-        terms: [...terms].sort(),
-        parent,
-        refersTo,
-      });
-    }
     const excludeCurrent = q.exclude_current ?? true;
     const mode = q.terms_mode ?? "any";
     const candidates =
       refersTo === null ? s.pageList : referrersOf(refersTo.property, refersTo.pages);
-    const hits = candidates.filter(
-      (p) =>
-        p.inBuild &&
-        sameVariant(p) &&
-        (q.page_type === undefined || p.pageTypeSlug === q.page_type) &&
-        (parent === null || p.parentId === parent) &&
-        (!excludeCurrent || p.id !== pageId) &&
-        (terms.length === 0 ||
-          (mode === "all"
-            ? terms.every((t) => p.terms.includes(t))
-            : terms.some((t) => p.terms.includes(t)))),
-    );
+    // #1878 — the filter is a page set: the record keeps it, and the
+    // planner evaluates the same filter against a changed page.
+    const hits = scan(candidates, {
+      variant,
+      ...(q.page_type !== undefined ? { pageType: q.page_type } : {}),
+      ...(parent !== null ? { parent } : {}),
+      ...(excludeCurrent && pageId !== null ? { exclude: pageId } : {}),
+      ...(terms.length > 0 ? { terms: { ids: terms, mode } } : {}),
+      ...(refersTo !== null
+        ? { refersTo: { property: refersTo.property, targets: refersTo.pages } }
+        : {}),
+    });
     hits.sort(pageOrder(q.order, s.collator));
+    orderOf.set(hits, q.order);
     return hits;
   };
 
+  /** The order each sorted scan's hits are in. */
+  const orderOf = new WeakMap<readonly ListPageRecord[], PageQuery["order"]>();
   /** The first `limit` hits; a cut is recorded, never silent (#1257). */
   const cutAt = (hits: readonly ListPageRecord[], limit: number, field: string): ScopeValue => {
+    const last = hits[limit - 1];
+    const order = orderOf.get(hits);
+    recordScan(
+      hits,
+      hits.length > limit && last !== undefined && order !== undefined
+        ? { order, last: pageSortKeyOf(order, last) }
+        : null,
+    );
     if (hits.length > limit) {
       const key = `${field}:${limit}:${hits.length}`;
       if (!truncated.has(key))
@@ -1267,26 +1348,22 @@ function createPageContext(
       pageCount: pageCountOf(hits.length, eff.perPage),
       followUps: eff.followUps,
     };
+    recordScan(hits, "paged");
     const from = (requestedPage - 1) * eff.perPage;
     pagedListed = hits.slice(from, from + eff.perPage).map((h) => h.id);
     return listValue(pageEntries(hits.slice(from, from + eff.perPage)));
   };
 
-  /** Hits of the term_pages source for `terms` (deps recorded). */
+  /** Hits of the term_pages source for `terms`. */
   const termPageHits = (terms: readonly string[]): ListPageRecord[] => {
-    depTree = true;
     if (terms.length === 0) return [];
-    const sorted = [...terms].sort();
-    const key = JSON.stringify([null, sorted, null, null]);
-    if (!depQueries.has(key)) {
-      depQueries.set(key, { pageType: null, terms: sorted, parent: null, refersTo: null });
-    }
-    return s.pageList
-      .filter(
-        (p) =>
-          p.inBuild && sameVariant(p) && p.id !== pageId && terms.some((t) => p.terms.includes(t)),
-      )
-      .sort(byTitle);
+    const hits = scan(s.pageList, {
+      variant,
+      terms: { ids: terms, mode: "any" },
+      ...(pageId !== null ? { exclude: pageId } : {}),
+    }).sort(byTitle);
+    orderOf.set(hits, "title_asc");
+    return hits;
   };
 
   /**
@@ -1352,7 +1429,6 @@ function createPageContext(
     vocabularyIds: readonly string[],
   ): ListPageRecord | null => {
     const vocabularies = new Set(vocabularyIds);
-    for (const id of vocabularyIds) depLists.add(id);
     for (const term of page.terms) {
       const m = TERM_REF_RE.exec(term);
       const list = m?.[1] && vocabularies.has(m[1]) ? data.lists.get(m[1]) : undefined;
@@ -1392,7 +1468,6 @@ function createPageContext(
   ): ScopeValue => {
     switch (name) {
       case "breadcrumbs": {
-        depTree = true;
         if (!current) return EMPTY_LIST;
         const via = vocabularyIds === null ? null : termOverviewPage(current, vocabularyIds);
         // #1598 — every crumb but the rendering page's own links its page,
@@ -1434,34 +1509,27 @@ function createPageContext(
         if (home?.inBuild && !seen.has(home.id)) chain.unshift(home);
         trail = chain.map((pg) => pg.id);
         const last = chain.length - 1;
-        return listValue(pageEntries(readPages(chain), (_pg, index) => index < last));
+        return listValue(pageEntries(chain, (_pg, index) => index < last));
       }
       case "children": {
-        depTree = true;
         if (!current) return EMPTY_LIST;
         return listValue(
           pageEntries(
-            readPages(
-              s.pageList.filter((p) => p.inBuild && p.parentId === current.id).sort(byTitle),
-            ),
+            shownWhole(scan(s.pageList, { variant: null, parent: current.id }).sort(byTitle)),
           ),
         );
       }
       case "siblings": {
-        depTree = true;
         if (!current) return EMPTY_LIST;
         return listValue(
           pageEntries(
-            readPages(
-              s.pageList.filter((p) => p.inBuild && p.parentId === current.parentId).sort(byTitle),
-            ),
+            shownWhole(scan(s.pageList, { variant: null, parent: current.parentId }).sort(byTitle)),
           ),
         );
       }
       case "page_terms": {
         if (!current) return EMPTY_LIST;
         const ids = vocabularyIds === null ? null : new Set(vocabularyIds);
-        for (const id of vocabularyIds ?? []) depLists.add(id);
         return termEntries(
           current.terms.filter((t) => ids === null || ids.has(TERM_REF_RE.exec(t)?.[1] ?? "")),
           field,
@@ -1475,6 +1543,11 @@ function createPageContext(
   };
 
   const pluginEntries = (name: string): ScopeValue => {
+    // #1880 — the page shows the source: its point's reads count for it,
+    // and in a language a list-resolve plugin answers for, so do its reads
+    // of the source's translations.
+    reads.key(readKey.listSource(name));
+    if (overlay) reads.key(readKey.overlayUnit(`source/${name}`));
     const entries = opts.pluginSources?.[name];
     if (entries === undefined) {
       const owner = s.dormant[name] ?? "unknown";
@@ -1502,6 +1575,16 @@ function createPageContext(
               // #1729 — a value the plugin host refused stays raw and fails.
               const refused = refusedPluginValueMarker(e.values[key]);
               if (refused !== null) return { kind: "failed", marker: refused };
+              // Epic #1893 — a value checked as a date is a date here too,
+              // so `{{submitted_at.formatted}}` reads the site's date format.
+              const owned = pluginValueOf(e.values[key]);
+              if (owned?.origin.type === "date") {
+                return dateValue(
+                  typeof owned.value === "string" ? owned.value : "",
+                  valueEnv,
+                  owned.origin,
+                );
+              }
               return untypedValue(e.values[key]) ?? EMPTY_TEXT;
             }
             return positionValue(key, pos);
@@ -1532,10 +1615,12 @@ function createPageContext(
           return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
         });
         const vocabSlugs = termFields.map((f) => (f.type === "term" ? f.list : ""));
+        for (const slug of vocabSlugs) reads.key(readKey.listSlug(slug));
         const vocabIds =
           vocabSlugs.length === 0
             ? null
-            : [...data.lists.values()].filter((l) => vocabSlugs.includes(l.slug)).map((l) => l.id);
+            : [...raw.lists.values()].filter((l) => vocabSlugs.includes(l.slug)).map((l) => l.id);
+        for (const id of vocabIds ?? []) reads.key(readKey.list(id));
         return systemSource(source.name, terms, vocabIds, field);
       }
       case "plugin":
@@ -1623,7 +1708,6 @@ function createPageContext(
     }
     const typeRow = data.listTypes.get(field.listType);
     if (!typeRow) return { ok: false, marker: `list-type-missing:${field.listType}` };
-    depTypes.add(field.listType);
     const type = typeRow.def;
     if (bind === "shared") {
       const raw = field.list ?? (typeof value === "string" ? value : undefined) ?? field.default;
@@ -1632,7 +1716,6 @@ function createPageContext(
       }
       const listId = typeof raw === "string" ? parseListRef(raw) : null;
       if (listId === null) return { ok: false, marker: `list-malformed:${field.name}[list]` };
-      depLists.add(listId);
       const list = data.lists.get(listId);
       if (!list) return { ok: false, marker: `list-missing:${listId}` };
       if (list.typeSlug !== field.listType) {
@@ -1664,6 +1747,10 @@ function createPageContext(
       ? { ok: true as const, items: checkPluginListEntries(type, tree.items, fromPlugin.owner) }
       : tree;
     const ci = holder.contentInstanceId;
+    // #1880 — a content's local list in a language a list-resolve plugin
+    // answers for: what it reads of the content's translations counts for
+    // the page.
+    if (ci !== null && overlay) reads.key(readKey.overlayUnit(`instance/${ci}`));
     const local: TreeCtx = {
       type,
       field: field.name,
@@ -1725,11 +1812,12 @@ function createPageContext(
   /** `{{site_text.<key>}}` — see {@link ListPageContext.siteTextScope}. */
   const siteTextScope = (): ScopeValue => {
     if (siteTextMemo !== undefined) return siteTextMemo;
-    depTypes.add(SITE_TEXTS_LIST_TYPE);
     const byKey = new Map<string, { list: LoadedList; item: ListItem }[]>();
-    for (const list of data.lists.values()) {
+    // #1878 — every site-texts list: a list of that type added later reaches the page.
+    reads.key(readKey.listsOfType(SITE_TEXTS_LIST_TYPE));
+    for (const list of raw.lists.values()) {
       if (list.typeSlug !== SITE_TEXTS_LIST_TYPE) continue;
-      depLists.add(list.id);
+      reads.key(readKey.list(list.id));
       for (const item of list.items) {
         if (overlay?.listHidden.has(`${list.id}/${item.id}`)) continue;
         const key = item.values.key;
@@ -1777,12 +1865,7 @@ function createPageContext(
     pageId,
     resolveField,
     siteTextScope,
-    linkScope: (link, plugin) => {
-      // `{{f.title}}` shows the target's title: its edit must rebuild this page.
-      const ref = link.href.length > 0 ? parseLinkRef(link.href) : null;
-      if (ref?.kind === "page") depPages.add(ref.pageId);
-      return linkValue(link, data, plugin);
-    },
+    linkScope: (link, plugin) => linkValue(link, data, plugin),
     breadcrumbTrail: () => trail,
     listedPages: () => pagedListed ?? listed,
     pagePropertyType: (name) => (current === null ? null : propertyTypeOf(current, name)),
@@ -1800,13 +1883,8 @@ function createPageContext(
       if (opts.pluginSources?.[name] === undefined && s.dormant[name] === undefined) return null;
       return fromValue(pluginEntries(name));
     },
-    deps: () => ({
-      lists: [...depLists].sort(),
-      listTypes: [...depTypes].sort(),
-      queries: [...depQueries.values()],
-      pageTree: depTree,
-      pages: [...depPages].sort(),
-    }),
+    sourceRegion: (name) =>
+      opts.pluginSources?.[name] === undefined ? null : (opts.sourceRegions?.(name) ?? null),
     overlayIssues: () => [...renderIssues, ...pageIssues],
     pagination: () =>
       paged === null
@@ -1832,6 +1910,42 @@ function normaliseUrl(url: string): string {
 
 function compareIds(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * #1878 — what of `p` the order `order` sorts by (the build record keeps the
+ * last page a cut list showed, to tell whether a changed page moves in).
+ */
+export function pageSortKeyOf(order: PageQuery["order"], p: ListPageRecord): PageSortKey {
+  const prop = order.startsWith("prop_") ? order.slice(order.indexOf(":") + 1) : null;
+  return {
+    id: p.id,
+    f: p.firstPublishedAt,
+    u: p.updatedAt,
+    t: p.title,
+    ...(prop !== null ? { p: p.properties[prop] ?? null } : {}),
+  };
+}
+
+/**
+ * #1878 — whether `p` sorts before the page with sort key `last` under
+ * `order` (the resolver's own order, so the planner and the render agree).
+ */
+export function sortsBefore(
+  order: PageQuery["order"],
+  last: PageSortKey,
+  p: ListPageRecord,
+  collator: Intl.Collator,
+): boolean {
+  const prop = order.startsWith("prop_") ? order.slice(order.indexOf(":") + 1) : null;
+  const lastRecord = {
+    id: last.id,
+    firstPublishedAt: last.f,
+    updatedAt: last.u,
+    title: last.t,
+    properties: prop !== null ? { [prop]: last.p } : {},
+  } as unknown as ListPageRecord;
+  return pageOrder(order, collator)(p, lastRecord) < 0;
 }
 
 /** Sort order of a query. Pages without the sort key sort last; ties break by id (deterministic). */

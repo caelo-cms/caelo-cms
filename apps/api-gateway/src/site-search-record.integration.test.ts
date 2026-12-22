@@ -3,11 +3,14 @@
 /**
  * Epic #1644 (#1651, #1340) — the site search's `record` operation is a
  * declaration the gateway runs, no plugin code. A visitor's search is kept
- * only while the Owner turned counting on (the switch the admin projects),
- * text that looks like personal data is dropped before storage, a filled
- * honeypot stores nothing, and every one of those answers the same, so a
- * client cannot tell what was kept. Runs the real plugin on the gateway's
- * own database identity, with the proof-of-work the runtime solves.
+ * only while the Owner turned counting on (since epic #1893 the released,
+ * visitor-visible `popular_suggestions` setting, which each site's
+ * gateway reads from its own release), text that looks like personal data
+ * is dropped before storage, a filled honeypot stores nothing, and every
+ * one of those answers the same, so a client cannot tell what was kept.
+ * Runs the real plugin on the gateway's own database identity, with the
+ * proof-of-work the runtime solves, on the live and on the staging site;
+ * the admin then collects both, the staging site's marked as test data.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -23,6 +26,9 @@ import {
   releaseManifestDigest,
   resetDispatchOnlyHost,
   resetPluginHost,
+  resetPluginHostSync,
+  runPluginOperation,
+  syncPluginHost,
 } from "@caelo-cms/plugin-host";
 import { manifestFromDefinition } from "@caelo-cms/plugin-sdk";
 import siteSearch from "@caelo-cms/plugin-site-search";
@@ -36,14 +42,17 @@ import {
   setGatewayAdapter,
 } from "./server.js";
 import { registerTestLiveOrigin, TEST_LIVE_ORIGIN } from "./test-support.js";
+import { resetVisitorAiCacheForTests } from "./visitor-ai/published.js";
 
 const STAGING_ADAPTER = stagingPublicAdapter(process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL ?? "");
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_ADMIN_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_DATABASE_URL;
-if (!ADMIN_URL || !PUBLIC_ADMIN_URL || !PUBLIC_URL) {
+const STAGING_ADMIN_URL = process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL;
+const STAGING_URL = process.env.PUBLIC_STAGING_DATABASE_URL;
+if (!ADMIN_URL || !PUBLIC_ADMIN_URL || !PUBLIC_URL || !STAGING_ADMIN_URL || !STAGING_URL) {
   throw new Error(
-    "ADMIN_DATABASE_URL, PUBLIC_ADMIN_DATABASE_URL and PUBLIC_DATABASE_URL are required",
+    "ADMIN_DATABASE_URL, PUBLIC_ADMIN_DATABASE_URL, PUBLIC_DATABASE_URL and the staging URLs are required",
   );
 }
 
@@ -53,7 +62,9 @@ const SCHEMA = "plugin_site_search";
 const RECORD = `/api/plugin/${SLUG}/record`;
 
 let adminAdapter: DatabaseAdapter;
+let adminRegistry: OperationRegistry;
 let gatewayAdapter: DatabaseAdapter;
+let stagingGatewayAdapter: DatabaseAdapter;
 let pluginId = "";
 let before: {
   status: string;
@@ -61,6 +72,11 @@ let before: {
   approved_manifest_digest: string | null;
 } | null = null;
 let captchaBefore: { captcha_provider: string; captcha_pow_target_prefix: string } | undefined;
+let stagingHostBefore: string | null = null;
+/** The staging site's host: its gateway takes posts from this origin only. */
+const STAGING_HOST = "staging.example.com";
+/** The origin the visitor's page has: the live site's, or the staging host's. */
+let origin = TEST_LIVE_ORIGIN;
 
 async function onDb<T>(url: string, fn: (tx: SQL) => Promise<T>, pluginScope?: string): Promise<T> {
   const conn = new SQL(url);
@@ -75,18 +91,44 @@ async function onDb<T>(url: string, fn: (tx: SQL) => Promise<T>, pluginScope?: s
   }
 }
 
-/** The Owner's counting switch, released as a Stage plus Publish live does. */
+/**
+ * The Owner's counting switch (`popular_suggestions`), stored on the main
+ * line and released to both sites as a Stage plus Publish live does. The
+ * approval gate in front of it is the admin's (site-search.integration).
+ */
 async function setCounting(on: boolean): Promise<void> {
   await onDb(
     ADMIN_URL as string,
     async (tx) => {
-      await tx.unsafe(`DELETE FROM ${SCHEMA}.public_settings`);
-      await tx.unsafe(`INSERT INTO ${SCHEMA}.public_settings (counting) VALUES (${on})`);
+      const updated = (await tx.unsafe(
+        `UPDATE ${SCHEMA}.caelo_config SET "values" = "values" || jsonb_build_object('popular_suggestions', ${on})
+         WHERE caelo_chat_branch_id IS NULL AND "values" ? 'popular_suggestions' RETURNING id`,
+      )) as unknown[];
+      expect(updated.length).toBeGreaterThan(0);
     },
     pluginId,
   );
   await releaseProjectionForTests(adminAdapter, STAGING_ADAPTER, undefined, "as-loaded");
   invalidateGatewaySettings();
+  resetVisitorAiCacheForTests();
+}
+
+/** Serve visitors as the live or the staging site's gateway. */
+async function serveAs(site: "live" | "staging"): Promise<void> {
+  resetDispatchOnlyHost();
+  process.env.CAELO_GATEWAY_ENVIRONMENT = site;
+  const adapter = site === "live" ? gatewayAdapter : stagingGatewayAdapter;
+  origin = site === "live" ? TEST_LIVE_ORIGIN : `https://${STAGING_HOST}`;
+  setGatewayAdapter(adapter);
+  invalidateGatewaySettings();
+  resetVisitorAiCacheForTests();
+  const gw = await bootstrapDispatchOnly({
+    infra: { adapter, registry: new OperationRegistry() },
+    pluginsRoot: "/dev/null/unused",
+    systemActorId: SYSTEM_ACTOR_ID,
+    testPlugins: [{ definition: siteSearch }],
+  });
+  expect(gw.loaded.map((p) => p.slug)).toEqual([SLUG]);
 }
 
 let client = 0;
@@ -119,7 +161,7 @@ async function record(body: Record<string, unknown>, withProof = true): Promise<
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Origin: TEST_LIVE_ORIGIN,
+        Origin: origin,
         "X-Forwarded-For": ip,
       },
       body: JSON.stringify({ ...body, ...proof }),
@@ -127,11 +169,11 @@ async function record(body: Record<string, unknown>, withProof = true): Promise<
   );
 }
 
-async function stored(): Promise<
-  { kind: string; text: string; previous: string | null; day: string }[]
-> {
+async function stored(
+  site: "live" | "staging" = "live",
+): Promise<{ kind: string; text: string; previous: string | null; day: string }[]> {
   return onDb(
-    PUBLIC_ADMIN_URL as string,
+    (site === "live" ? PUBLIC_ADMIN_URL : STAGING_ADMIN_URL) as string,
     async (tx) =>
       (await tx.unsafe(
         `SELECT kind, text, previous, day::text AS day FROM ${SCHEMA}.search_events ORDER BY created_at`,
@@ -141,8 +183,16 @@ async function stored(): Promise<
 }
 
 async function clearEvents(): Promise<void> {
+  for (const url of [PUBLIC_ADMIN_URL, STAGING_ADMIN_URL])
+    await onDb(
+      url as string,
+      async (tx) => {
+        await tx.unsafe(`DELETE FROM ${SCHEMA}.search_events`);
+      },
+      pluginId,
+    );
   await onDb(
-    PUBLIC_ADMIN_URL as string,
+    ADMIN_URL as string,
     async (tx) => {
       await tx.unsafe(`DELETE FROM ${SCHEMA}.search_events`);
     },
@@ -168,6 +218,11 @@ beforeAll(async () => {
     captchaBefore = c;
     // One hex digit keeps the proof cheap in a test; the runtime solves the same.
     await tx`UPDATE site_settings SET captcha_provider = 'pow', captcha_pow_target_prefix = '0' WHERE id = 1`;
+    const [s] = (await tx`SELECT staging_host FROM staging_access WHERE id = 1`) as {
+      staging_host: string | null;
+    }[];
+    stagingHostBefore = s?.staging_host ?? null;
+    await tx`UPDATE staging_access SET staging_host = ${STAGING_HOST} WHERE id = 1`;
     return rows[0] ?? null;
   });
 
@@ -176,7 +231,7 @@ beforeAll(async () => {
     publicDatabaseUrl: PUBLIC_ADMIN_URL,
   });
   // The plugin's list types are stored through the admin's own ops.
-  const adminRegistry = new OperationRegistry();
+  adminRegistry = new OperationRegistry();
   registerAdminOps(adminRegistry);
   const report = await bootstrap({
     infra: {
@@ -210,30 +265,25 @@ beforeAll(async () => {
     expectedRoles: GATEWAY_DATABASE_ROLES,
   });
   await gatewayAdapter.verifyRoles();
-  setGatewayAdapter(gatewayAdapter);
-  invalidateGatewaySettings();
-  const gw = await bootstrapDispatchOnly({
-    infra: { adapter: gatewayAdapter, registry: new OperationRegistry() },
-    pluginsRoot: "/dev/null/unused",
-    systemActorId: SYSTEM_ACTOR_ID,
-    testPlugins: [{ definition: siteSearch }],
+  stagingGatewayAdapter = new DatabaseAdapter({
+    adminDatabaseUrl: null,
+    publicDatabaseUrl: STAGING_URL,
+    publicDatabase: "cms_public_staging",
+    expectedRoles: { admin: null, public: ["public_staging_role"] },
   });
-  expect(gw.loaded.map((p) => p.slug)).toEqual([SLUG]);
+  await stagingGatewayAdapter.verifyRoles();
+  await serveAs("live");
   await clearEvents();
 });
 
 afterAll(async () => {
   await clearEvents();
-  await onDb(
-    ADMIN_URL as string,
-    async (tx) => {
-      await tx.unsafe(`DELETE FROM ${SCHEMA}.public_settings`);
-    },
-    pluginId,
-  );
+  await setCounting(false);
+  delete process.env.CAELO_GATEWAY_ENVIRONMENT;
   await onDb(ADMIN_URL as string, async (tx) => {
     await tx`UPDATE site_settings SET captcha_provider = ${captchaBefore?.captcha_provider ?? "pow"},
       captcha_pow_target_prefix = ${captchaBefore?.captcha_pow_target_prefix ?? "000fff"} WHERE id = 1`;
+    await tx`UPDATE staging_access SET staging_host = ${stagingHostBefore} WHERE id = 1`;
     if (before) {
       const approved = JSON.stringify(before.approved_capabilities);
       await tx`UPDATE plugins SET status = ${before.status},
@@ -243,6 +293,7 @@ afterAll(async () => {
         WHERE slug = ${SLUG}`;
     } else {
       // This file created the row: take it out again, with what it brought.
+      await tx`DELETE FROM audit_events WHERE actor_id IN (SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG}))`;
       await tx`DELETE FROM site_snapshots WHERE actor_id IN (SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG}))`;
       await tx`DELETE FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG})`;
       await tx`DELETE FROM list_types WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG})`;
@@ -253,6 +304,7 @@ afterAll(async () => {
   resetDispatchOnlyHost();
   resetPluginHost();
   await gatewayAdapter?.close();
+  await stagingGatewayAdapter?.close();
   await adminAdapter?.close();
 });
 
@@ -354,6 +406,64 @@ describe("site search `record`, declared and run by the gateway (#1340)", () => 
       expect(await stored()).toEqual([]);
     } finally {
       await setCounting(true);
+    }
+  });
+
+  it("counts on the staging site too, from the staging site's own release", async () => {
+    await clearEvents();
+    await serveAs("staging");
+    try {
+      const r = await record({ kind: "search", text: "testsuche", lang: "de", results: 2 });
+      expect(r.status).toBe(200);
+      expect(((await r.json()) as { data: unknown }).data).toEqual({ recorded: true });
+      expect((await stored("staging")).map((e) => e.text)).toEqual(["testsuche"]);
+      expect(await stored("live")).toEqual([]);
+    } finally {
+      await serveAs("live");
+    }
+  });
+
+  it("the admin collects both sites' searches; the staging site's are test data", async () => {
+    await clearEvents();
+    expect((await record({ kind: "search", text: "preise", lang: "de", results: 3 })).status).toBe(
+      200,
+    );
+    await serveAs("staging");
+    try {
+      expect(
+        (await record({ kind: "search", text: "testsuche", lang: "de", results: 0 })).status,
+      ).toBe(200);
+    } finally {
+      await serveAs("live");
+    }
+    // The admin's host: an Owner-panel read collects what waits outside first.
+    resetPluginHost();
+    resetPluginHostSync();
+    const report = await bootstrap({
+      infra: { adapter: adminAdapter, registry: adminRegistry, stagingAdapter: STAGING_ADAPTER },
+      pluginsRoot: "/dev/null/unused",
+      systemActorId: SYSTEM_ACTOR_ID,
+      testPlugins: [{ definition: siteSearch }],
+    });
+    expect(report.failed).toEqual([]);
+    await syncPluginHost(true);
+    try {
+      const r = await runPluginOperation({
+        pluginSlug: SLUG,
+        operationName: "list_searches",
+        args: {},
+        invocation: { origin: "owner-panel", actorId: SYSTEM_ACTOR_ID },
+      });
+      if (!r.ok) throw new Error(`${r.error.kind}: ${r.error.message}`);
+      const rows = (r.value as { searches: { text: string; environment: string }[] }).searches;
+      expect(rows.map((x) => [x.text, x.environment]).sort()).toEqual([
+        ["preise", "live"],
+        ["testsuche", "staging"],
+      ]);
+      expect(await stored("live")).toEqual([]);
+      expect(await stored("staging")).toEqual([]);
+    } finally {
+      resetPluginHost();
     }
   });
 });

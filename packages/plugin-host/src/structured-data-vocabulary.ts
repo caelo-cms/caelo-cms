@@ -35,6 +35,8 @@ export interface StructuredDataRefusal {
   readonly pageId: string;
   readonly field: string;
   readonly rule: string;
+  /** The image a media rule refused (review of #1972: its marker names it). */
+  readonly mediaId?: string;
 }
 
 /** A reference after the check: a core node, or a node of a page. */

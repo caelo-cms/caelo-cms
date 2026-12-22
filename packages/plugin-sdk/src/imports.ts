@@ -16,11 +16,13 @@
  *
  * - `apply`: core hands every batch of checked rows to it before keeping
  *   them. It may refuse single rows (a check across fields) and may store
- *   them in the plugin's own storage too (comments write their archive
- *   through a core operation).
- * - `remove`: an `apply` that stores rows declares it; it takes an
- *   import's rows away again when the import is undone before a Stage
- *   shipped it.
+ *   them in the plugin's own tables too (comments insert them into its
+ *   `comments` table). The storage handle stamps each row it inserts with
+ *   the import, so the rows show where the import is released and go when
+ *   it is undone before a build carried it (docs/plugin-tables.md §2.11).
+ * - `remove`: an `apply` that stores rows anywhere but its own tables
+ *   declares it; it takes those rows away again when the import is undone
+ *   before a build carried it.
  *
  * Needs the `chat_runner_tools` grant: every kind is an AI tool.
  */

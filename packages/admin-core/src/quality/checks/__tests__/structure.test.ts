@@ -18,6 +18,7 @@ import {
 } from "@caelo-cms/shared";
 import type { StagedPage } from "../check.js";
 import { findingSchema } from "../findings.js";
+import { auditPagesOf } from "../page-facts-pipeline.js";
 import { runFindingChecks } from "../runner.js";
 import { createStructureCheck, type StructureLayout, structureFindings } from "../structure.js";
 import { type StructureModule, selectorClasses } from "../structure-analysis.js";
@@ -585,7 +586,7 @@ describe("createStructureCheck", () => {
           check,
         },
       ],
-      [page(1, "/a", text(chain(2))), page(2, "/b", text(chain(4)))],
+      await auditPagesOf([check], [page(1, "/a", text(chain(2))), page(2, "/b", text(chain(4)))]),
       NO_PROBE_BUILD,
     );
     expect(result.errors).toEqual([]);

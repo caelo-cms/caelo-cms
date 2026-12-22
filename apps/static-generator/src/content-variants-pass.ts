@@ -22,10 +22,10 @@ import {
   type ResolvedContentVariant,
   type ResolvedContentVariants,
 } from "@caelo-cms/plugin-host";
-import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
+import type { TransactionRunner } from "@caelo-cms/query-api";
 import type { ModuleFieldKind } from "@caelo-cms/shared";
-import { sql } from "drizzle-orm";
 import { BuildRefusal } from "./build-refusal.js";
+import { type ModuleDefinition, ModuleDefinitions } from "./module-definitions.js";
 
 /** A module as the composer consumes it (layout or page block entry). */
 export interface VariantComposeModule {
@@ -35,7 +35,13 @@ export interface VariantComposeModule {
   html: string;
   css: string;
   js: string;
-  fields?: { name: string; kind?: ModuleFieldKind; default?: unknown }[];
+  fields?: {
+    name: string;
+    kind?: ModuleFieldKind;
+    default?: unknown;
+    listType?: string;
+    bind?: "local" | "shared" | "source";
+  }[];
   contentValues?: Record<string, unknown>;
 }
 
@@ -61,8 +67,14 @@ function defaultsOf(m: VariantComposeModule): Record<string, unknown> {
   return out;
 }
 
-function fieldsOf(m: VariantComposeModule): { name: string; kind: string }[] {
-  return (m.fields ?? []).map((f) => ({ name: f.name, kind: f.kind ?? "text" }));
+/** The module's fields as the point hands them over; a list field with its type and binding. */
+function fieldsOf(m: VariantComposeModule): ContentVariantPlacement["fields"] {
+  return (m.fields ?? []).map((f) => ({
+    name: f.name,
+    kind: f.kind ?? "text",
+    ...(f.listType !== undefined ? { listType: f.listType } : {}),
+    ...(f.bind !== undefined ? { bind: f.bind } : {}),
+  }));
 }
 
 /** The placement payload for one page — same keys the preview builds. */
@@ -103,20 +115,52 @@ export function variantPlacementsOf(page: VariantPassPage): ContentVariantPlacem
   return out;
 }
 
+/** The composer's view of each override module's definition, built once per definition. */
+const overrideViews = new WeakMap<ModuleDefinition, VariantComposeModule>();
+
+/**
+ * An override module as the composer takes it: its fields as stored (a
+ * module that swaps in renders its own defaults), built once per definition.
+ */
+function overrideModuleOf(def: ModuleDefinition): VariantComposeModule {
+  const hit = overrideViews.get(def);
+  if (hit) return hit;
+  const parsed = JSON.parse(def.fieldsJson) as unknown;
+  const module: VariantComposeModule = {
+    moduleId: def.moduleId,
+    slug: def.slug,
+    displayName: def.displayName,
+    html: def.html,
+    css: def.css,
+    js: def.js,
+    fields: Array.isArray(parsed) ? (parsed as VariantComposeModule["fields"] & object) : [],
+  };
+  overrideViews.set(def, module);
+  return module;
+}
+
 /**
  * Resolve the whole build's variants and load every override module.
  * Throws when any plugin reported a problem — the message lists them all
  * with the page each one is on.
+ *
+ * @param modules the build's module definitions (#1876 S3): an override
+ *   module (a translated footer, read for every page of its language) is
+ *   read once while it stays the same. A call outside a build reads into
+ *   a cache of its own.
  */
 export async function resolveBuildContentVariants(
   tx: TransactionRunner,
   plugins: BuildPluginServices,
   pages: ReadonlyArray<VariantPassPage>,
+  modules: ModuleDefinitions = new ModuleDefinitions(),
 ): Promise<{
   resolutions: ResolvedContentVariants;
   overrideModules: ReadonlyMap<string, VariantComposeModule>;
+  /** Review of #1972 — each override module's `updated_at` (content-times.ts). */
+  overrideTimes: ReadonlyMap<string, number>;
 }> {
-  const empty = { resolutions: new Map(), overrideModules: new Map() };
+  const empty = { resolutions: new Map(), overrideModules: new Map(), overrideTimes: new Map() };
   if (pages.length === 0 || !(await plugins.hasContentVariantContributors())) return empty;
   const resolutions = await plugins.resolveContentVariants(
     pages.map((p) => ({ pageId: p.pageId, placements: variantPlacementsOf(p) })),
@@ -142,34 +186,12 @@ export async function resolveBuildContentVariants(
   }
 
   const overrideModules = new Map<string, VariantComposeModule>();
+  const overrideTimes = new Map<string, number>();
   if (overrideIds.size > 0) {
-    const rows = (await tx.execute(sql`
-      SELECT id::text AS module_id, slug, display_name, html, css, js, fields::text AS fields
-      FROM modules
-      WHERE id = ANY(${uuidArray([...overrideIds])})
-        AND deleted_at IS NULL AND chat_branch_id IS NULL
-    `)) as unknown as {
-      module_id: string;
-      slug: string;
-      display_name: string;
-      html: string;
-      css: string;
-      js: string;
-      fields: string | null;
-    }[];
-    for (const r of rows) {
-      const parsed = r.fields ? (JSON.parse(r.fields) as unknown) : [];
-      overrideModules.set(r.module_id, {
-        moduleId: r.module_id,
-        slug: r.slug,
-        displayName: r.display_name,
-        html: r.html,
-        css: r.css,
-        js: r.js,
-        fields: Array.isArray(parsed)
-          ? (parsed as { name: string; kind?: ModuleFieldKind; default?: unknown }[])
-          : [],
-      });
+    // #1876 S3 — current versions, the code read only where the cache does not hold it.
+    for (const [id, def] of await modules.current(tx, overrideIds)) {
+      overrideModules.set(id, overrideModuleOf(def));
+      overrideTimes.set(id, def.updatedAt);
     }
     const missing = [...overrideIds].filter((id) => !overrideModules.has(id));
     if (missing.length > 0) {
@@ -178,7 +200,11 @@ export async function resolveBuildContentVariants(
       );
     }
   }
-  return { resolutions: checkedResolutions(pages, resolutions, overrideModules), overrideModules };
+  return {
+    resolutions: checkedResolutions(pages, resolutions, overrideModules),
+    overrideModules,
+    overrideTimes,
+  };
 }
 
 /**

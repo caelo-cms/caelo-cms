@@ -9,6 +9,8 @@
  *   deploy.renew_run_lease             heartbeat of a run: its own lease and
  *                                      every publish lease it holds
  *   deploy.acquire_staging_publication take the staging-publication lease
+ *   deploy.acquire_staging_slot        #1877 — take the lease of one staging
+ *                                      slot (staging-slot-pin.ts)
  *   deploy.acquire_live_release        take the live-release lease
  *   deploy.fail_run                    finish a run as failed, release its leases
  *
@@ -28,6 +30,7 @@ import { defineOperation, OperationAbortError, type TransactionRunner } from "@c
 import { ok, phaseTimingSchema } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
+import { unstampImportsOfFailedRun } from "../data-imports/release.js";
 import { deployRunIsOrphaned, lockBuildOrderInTx } from "../deploy/deploy-run-lock.js";
 import {
   acquireLiveRelease,
@@ -40,7 +43,14 @@ import {
   releaseStagingPublication,
   renewStagingPublication,
 } from "../deploy/staging-publication-lock.js";
+import {
+  acquireStagingSlotPin,
+  releaseStagingSlotPin,
+  renewStagingSlotPin,
+} from "../deploy/staging-slot-pin.js";
 import { jsonbParam } from "../sql-helpers.js";
+import { discardContentFeedRun, discardOrphanedFeedState } from "./content_feed_commit.js";
+import { holdFeedStoreStartLock } from "./content_feed_store.js";
 
 /** What a run that died mid-build says, and what to do about it. */
 export const ORPHANED_RUN_MESSAGE =
@@ -127,6 +137,13 @@ export async function failRunIfOrphanedInTx(
   // A lease the dead run held has lapsed too; free it so the row says so.
   await releaseStagingPublication(tx, runId);
   await releaseLiveRelease(tx, runId);
+  await releaseStagingSlotPin(tx, runId);
+  // #1845 review — what its build wrote for the content feed (its facts
+  // sets, pending rows and deliveries) never counts, and no failure path of
+  // the dead process will drop it: dropped here, with the run's failure.
+  await discardContentFeedRun(tx, runId);
+  // #1959 — the imports it stamped wait for the next run's stamp.
+  await unstampImportsOfFailedRun(tx, runId);
   console.error("[deploy] marked a run that stopped mid-build as failed", { runId });
   return finishedAt;
 }
@@ -224,6 +241,9 @@ export async function beginRunInTx(
       refusal: true,
     });
   }
+  // Review of #1952 — a site build reads the staged page store: it starts
+  // before or after a rebuild of it (content_feed.rebuild_store), never under one.
+  if (input.buildKind === "site") await holdFeedStoreStartLock(tx);
   const running = (await tx.execute(sql`
     SELECT id::text AS id FROM deploy_runs WHERE status = 'running' AND id <> ${input.runId}::uuid
   `)) as unknown as { id: string }[];
@@ -231,6 +251,9 @@ export async function beginRunInTx(
   for (const { id } of running) {
     if ((await failRunIfOrphanedInTx(tx, id)) !== null) orphanedRunIds.push(id);
   }
+  // #1845 review — and the feed state a run that failed before its commit
+  // left behind (a site build's start; the tick's plugin-data builds write none).
+  if (input.buildKind === "site") await discardOrphanedFeedState(tx);
   await tx.execute(sql`
     INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at, render_fingerprint,
                              caelo_version, plugin_problems, build_kind, base_run_id,
@@ -261,6 +284,8 @@ export const renewDeployRunLeaseOp = defineOperation({
     running: z.boolean(),
     publication: z.enum(["renewed", "lost", "not-held"]),
     liveRelease: z.enum(["renewed", "lost", "not-held"]),
+    /** #1877 — the lease of the staging slot the run fills or copies. */
+    slotPin: z.enum(["renewed", "lost", "not-held"]),
   }),
   // No audit row: a heartbeat only moves an expiry forward.
   handler: async (_ctx, input, tx) => {
@@ -274,6 +299,7 @@ export const renewDeployRunLeaseOp = defineOperation({
       running: rows.length > 0,
       publication: await renewStagingPublication(tx, input),
       liveRelease: await renewLiveRelease(tx, input),
+      slotPin: await renewStagingSlotPin(tx, input),
     });
   },
 });
@@ -308,6 +334,26 @@ export const acquireStagingPublicationOp = defineOperation({
       heldByRunId: null,
       servedLocation: served[0]?.served_location ?? null,
     });
+  },
+});
+
+export const acquireStagingSlotOp = defineOperation({
+  name: "deploy.acquire_staging_slot",
+  readScope: "request",
+  // Why human-only: internal step of deploy.trigger and deploy.promote
+  // (system actor); #1877 — a Stage takes the slot it fills, a Publish live
+  // on gcp the slot it copies (staging-slot-pin.ts).
+  actorScope: ["human", "system"],
+  database: "cms_admin",
+  input: z.object({ runId: z.string().uuid(), ttlMs: leaseTtl, slot: z.enum(["a", "b"]) }).strict(),
+  output: leaseAcquired,
+  handler: async (_ctx, input, tx) => {
+    const r = await acquireStagingSlotPin(tx, input);
+    return ok(
+      r.acquired
+        ? { acquired: true, heldByRunId: null }
+        : { acquired: false, heldByRunId: r.heldBy?.runId ?? null },
+    );
   },
 });
 
@@ -348,7 +394,7 @@ export const failDeployRunOp = defineOperation({
     .strict(),
   output: z.object({}),
   handler: async (_ctx, input, tx) => {
-    await tx.execute(sql`
+    const failed = (await tx.execute(sql`
       UPDATE deploy_runs
       SET status = 'failed', finished_at = clock_timestamp(), error_message = ${input.message},
           phase_timings = ${jsonbParam(input.phaseTimings)}, lease_expires_at = NULL,
@@ -356,9 +402,19 @@ export const failDeployRunOp = defineOperation({
           -- nor needs the link check recorded for it).
           planned_audit = NULL, reference_check = NULL
       WHERE id = ${input.runId}::uuid AND status = 'running'
-    `);
+      RETURNING id
+    `)) as unknown as { id: string }[];
     await releaseStagingPublication(tx, input.runId);
     await releaseLiveRelease(tx, input.runId);
+    // #1883 — a failed Stage leaves the record rows of the pages it built
+    // and its progress: the next Stage continues the build (build-plan.ts).
+    await releaseStagingSlotPin(tx, input.runId);
+    // #1959 — the imports it stamped wait for the next run's stamp, which
+    // plans their pages whether or not that run continues this build. Only
+    // when this call failed the run: a run that already succeeded (its
+    // finish committed, its answer lost) shipped them, and its stamps say
+    // what staging and live show.
+    if (failed.length > 0) await unstampImportsOfFailedRun(tx, input.runId);
     return ok({});
   },
 });

@@ -1,0 +1,577 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`admin twin emits the forms table (publish release) 1`] = `
+"CREATE TABLE IF NOT EXISTS "plugin_forms"."forms" (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  "title" text,
+  "fields" jsonb,
+  "notify" text[] CHECK (cardinality("notify") <= 5 AND array_ndims("notify") <= 1 AND octet_length(array_to_string("notify", '')) <= 5080),
+  "page" uuid NOT NULL REFERENCES public."pages"(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  caelo_import_id uuid NULL,
+  caelo_chat_branch_id uuid NULL,
+  caelo_deleted_at timestamptz NULL,
+  caelo_version integer NOT NULL DEFAULT 1,
+  caelo_updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE "plugin_forms"."forms" ADD COLUMN IF NOT EXISTS "title" text;
+ALTER TABLE "plugin_forms"."forms" ADD COLUMN IF NOT EXISTS "fields" jsonb;
+ALTER TABLE "plugin_forms"."forms" ADD COLUMN IF NOT EXISTS "notify" text[] CHECK (cardinality("notify") <= 5 AND array_ndims("notify") <= 1 AND octet_length(array_to_string("notify", '')) <= 5080);
+ALTER TABLE "plugin_forms"."forms" ADD COLUMN IF NOT EXISTS "page" uuid NOT NULL REFERENCES public."pages"(id) ON DELETE CASCADE;
+ALTER TABLE "plugin_forms"."forms" ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE "plugin_forms"."forms" ADD COLUMN IF NOT EXISTS caelo_import_id uuid NULL;
+ALTER TABLE "plugin_forms"."forms" ADD COLUMN IF NOT EXISTS caelo_chat_branch_id uuid NULL;
+ALTER TABLE "plugin_forms"."forms" ADD COLUMN IF NOT EXISTS caelo_deleted_at timestamptz NULL;
+ALTER TABLE "plugin_forms"."forms" ADD COLUMN IF NOT EXISTS caelo_version integer NOT NULL DEFAULT 1;
+ALTER TABLE "plugin_forms"."forms" ADD COLUMN IF NOT EXISTS caelo_updated_at timestamptz NOT NULL DEFAULT now();
+DO $caelo_drop$
+DECLARE
+  col text;
+  dropped text := coalesce(current_setting('caelo.plugin_dropped_columns', true), '');
+BEGIN
+  FOR col IN
+    SELECT column_name FROM information_schema.columns
+     WHERE table_schema = 'plugin_forms' AND table_name = 'forms'
+       AND column_name NOT LIKE 'caelo\\_%'
+       AND column_name <> ALL (ARRAY['id', 'title', 'fields', 'notify', 'page', 'created_at']::text[])
+  LOOP
+    EXECUTE format('ALTER TABLE %I.%I DROP COLUMN %I', 'plugin_forms', 'forms', col);
+    dropped := dropped || 'forms' || '.' || col || ',';
+  END LOOP;
+  PERFORM set_config('caelo.plugin_dropped_columns', dropped, true);
+END
+$caelo_drop$;
+ALTER TABLE "plugin_forms"."forms" DROP CONSTRAINT IF EXISTS "caelo_never_branched";
+ALTER TABLE "plugin_forms"."forms" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "plugin_forms"."forms" FORCE  ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "plugin_forms_forms_plugin_scope" ON "plugin_forms"."forms";
+CREATE POLICY "plugin_forms_forms_plugin_scope" ON "plugin_forms"."forms"
+  USING (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'))
+  WITH CHECK (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'));
+GRANT SELECT, INSERT, UPDATE, DELETE ON "plugin_forms"."forms" TO admin_role;
+CREATE INDEX IF NOT EXISTS "caelo_ix_forms_page_1c4e038a" ON "plugin_forms"."forms" ("page");
+CREATE INDEX IF NOT EXISTS "caelo_ix_forms_caelo_import_id_6bf98080" ON "plugin_forms"."forms" ("caelo_import_id") WHERE "caelo_import_id" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "caelo_ix_forms_caelo_chat_branch_id_fdd73bcc" ON "plugin_forms"."forms" ("caelo_chat_branch_id") WHERE "caelo_chat_branch_id" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "caelo_src_form_titles_406b551b" ON "plugin_forms"."forms" ("title") WHERE "caelo_chat_branch_id" IS NULL AND "caelo_deleted_at" IS NULL;
+DO $caelo_indexes$
+DECLARE
+  ix text;
+BEGIN
+  FOR ix IN
+    SELECT indexname FROM pg_indexes
+     WHERE schemaname = 'plugin_forms' AND tablename = 'forms'
+       AND (starts_with(indexname, 'caelo_ix_') OR starts_with(indexname, 'caelo_src_'))
+       AND indexname <> ALL (ARRAY['caelo_ix_forms_page_1c4e038a', 'caelo_ix_forms_caelo_import_id_6bf98080', 'caelo_ix_forms_caelo_chat_branch_id_fdd73bcc', 'caelo_src_form_titles_406b551b']::text[])
+  LOOP
+    EXECUTE format('DROP INDEX %I.%I', 'plugin_forms', ix);
+  END LOOP;
+END
+$caelo_indexes$;"
+`;
+
+exports[`admin twin emits the submissions table (collect) 1`] = `
+"CREATE TABLE IF NOT EXISTS "plugin_forms"."submissions" (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  "page_id" uuid,
+  "form_id" uuid,
+  "answers" jsonb CHECK (jsonb_typeof("answers") = 'object' AND octet_length("answers"::text) <= 65536),
+  "contact" text CHECK (char_length("contact") <= 254 AND "contact" = lower("contact") AND "contact" ~ '^[^][[:space:]@<>",;:\\\\()]+@[^][[:space:]@<>",;:\\\\()]+\\.[^][[:space:]@<>",;:\\\\()]+$'),
+  "status" text CHECK ("status" IN ('new', 'approved', 'spam')),
+  "author" text,
+  "tags" text[] CHECK (cardinality("tags") <= 4 AND array_ndims("tags") <= 1 AND octet_length(array_to_string("tags", '')) <= 320),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  environment text NOT NULL CHECK (environment IN ('live', 'staging')),
+  caelo_collected_at timestamptz NULL,
+  caelo_import_id uuid NULL,
+  caelo_chat_branch_id uuid NULL,
+  caelo_deleted_at timestamptz NULL,
+  caelo_version integer NOT NULL DEFAULT 1,
+  caelo_updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS "page_id" uuid;
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS "form_id" uuid;
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS "answers" jsonb CHECK (jsonb_typeof("answers") = 'object' AND octet_length("answers"::text) <= 65536);
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS "contact" text CHECK (char_length("contact") <= 254 AND "contact" = lower("contact") AND "contact" ~ '^[^][[:space:]@<>",;:\\\\()]+@[^][[:space:]@<>",;:\\\\()]+\\.[^][[:space:]@<>",;:\\\\()]+$');
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS "status" text CHECK ("status" IN ('new', 'approved', 'spam'));
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS "author" text;
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS "tags" text[] CHECK (cardinality("tags") <= 4 AND array_ndims("tags") <= 1 AND octet_length(array_to_string("tags", '')) <= 320);
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS environment text NOT NULL CHECK (environment IN ('live', 'staging'));
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS caelo_collected_at timestamptz NULL;
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS caelo_import_id uuid NULL;
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS caelo_chat_branch_id uuid NULL;
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS caelo_deleted_at timestamptz NULL;
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS caelo_version integer NOT NULL DEFAULT 1;
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS caelo_updated_at timestamptz NOT NULL DEFAULT now();
+DO $caelo_drop$
+DECLARE
+  col text;
+  dropped text := coalesce(current_setting('caelo.plugin_dropped_columns', true), '');
+BEGIN
+  FOR col IN
+    SELECT column_name FROM information_schema.columns
+     WHERE table_schema = 'plugin_forms' AND table_name = 'submissions'
+       AND column_name NOT LIKE 'caelo\\_%'
+       AND column_name <> ALL (ARRAY['id', 'page_id', 'form_id', 'answers', 'contact', 'status', 'author', 'tags', 'created_at', 'environment']::text[])
+  LOOP
+    EXECUTE format('ALTER TABLE %I.%I DROP COLUMN %I', 'plugin_forms', 'submissions', col);
+    dropped := dropped || 'submissions' || '.' || col || ',';
+  END LOOP;
+  PERFORM set_config('caelo.plugin_dropped_columns', dropped, true);
+END
+$caelo_drop$;
+DO $caelo_never_branched$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                  WHERE conname = 'caelo_never_branched' AND conrelid = 'plugin_forms.submissions'::regclass) THEN
+    ALTER TABLE "plugin_forms"."submissions" ADD CONSTRAINT "caelo_never_branched" CHECK (caelo_chat_branch_id IS NULL);
+  END IF;
+END
+$caelo_never_branched$;
+ALTER TABLE "plugin_forms"."submissions" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "plugin_forms"."submissions" FORCE  ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "plugin_forms_submissions_plugin_scope" ON "plugin_forms"."submissions";
+CREATE POLICY "plugin_forms_submissions_plugin_scope" ON "plugin_forms"."submissions"
+  USING (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'))
+  WITH CHECK (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'));
+GRANT SELECT, INSERT, UPDATE, DELETE ON "plugin_forms"."submissions" TO admin_role;
+CREATE INDEX IF NOT EXISTS "caelo_ix_submissions_form_id_created_at_61f7803f" ON "plugin_forms"."submissions" ("form_id", "created_at") WHERE "caelo_deleted_at" IS NULL;
+CREATE INDEX IF NOT EXISTS "caelo_ix_submissions_environment_created_at_ad9f4105" ON "plugin_forms"."submissions" ("environment", "created_at") WHERE "caelo_deleted_at" IS NULL;
+CREATE INDEX IF NOT EXISTS "caelo_ix_submissions_caelo_import_id_ce1b405b" ON "plugin_forms"."submissions" ("caelo_import_id") WHERE "caelo_import_id" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "caelo_ix_submissions_caelo_deleted_at_d65dcfa9" ON "plugin_forms"."submissions" ("caelo_deleted_at") WHERE "caelo_deleted_at" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "caelo_src_approved_entries_004b6cb0" ON "plugin_forms"."submissions" ("page_id", "status", "created_at") WHERE "environment" = 'live' AND "caelo_deleted_at" IS NULL;
+DO $caelo_indexes$
+DECLARE
+  ix text;
+BEGIN
+  FOR ix IN
+    SELECT indexname FROM pg_indexes
+     WHERE schemaname = 'plugin_forms' AND tablename = 'submissions'
+       AND (starts_with(indexname, 'caelo_ix_') OR starts_with(indexname, 'caelo_src_'))
+       AND indexname <> ALL (ARRAY['caelo_ix_submissions_form_id_created_at_61f7803f', 'caelo_ix_submissions_environment_created_at_ad9f4105', 'caelo_ix_submissions_caelo_import_id_ce1b405b', 'caelo_ix_submissions_caelo_deleted_at_d65dcfa9', 'caelo_src_approved_entries_004b6cb0']::text[])
+  LOOP
+    EXECUTE format('DROP INDEX %I.%I', 'plugin_forms', ix);
+  END LOOP;
+END
+$caelo_indexes$;"
+`;
+
+exports[`admin twin emits the subscribers table (both) 1`] = `
+"CREATE TABLE IF NOT EXISTS "plugin_forms"."subscribers" (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  "email" text CHECK (char_length("email") <= 254 AND "email" = lower("email") AND "email" ~ '^[^][[:space:]@<>",;:\\\\()]+@[^][[:space:]@<>",;:\\\\()]+\\.[^][[:space:]@<>",;:\\\\()]+$'),
+  "email_hash" text CHECK ("email_hash" ~ '^[A-Za-z0-9$+/=.,:_-]{16,255}$'),
+  "confirmed" boolean,
+  "confirm_expires_at" timestamptz NOT NULL DEFAULT now(),
+  "name" text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  environment text NOT NULL CHECK (environment IN ('live', 'staging')),
+  caelo_collected_at timestamptz NULL,
+  caelo_import_id uuid NULL,
+  caelo_chat_branch_id uuid NULL,
+  caelo_deleted_at timestamptz NULL,
+  caelo_version integer NOT NULL DEFAULT 1,
+  caelo_updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS "email" text CHECK (char_length("email") <= 254 AND "email" = lower("email") AND "email" ~ '^[^][[:space:]@<>",;:\\\\()]+@[^][[:space:]@<>",;:\\\\()]+\\.[^][[:space:]@<>",;:\\\\()]+$');
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS "email_hash" text CHECK ("email_hash" ~ '^[A-Za-z0-9$+/=.,:_-]{16,255}$');
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS "confirmed" boolean;
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS "confirm_expires_at" timestamptz NOT NULL DEFAULT now();
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS "name" text;
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS environment text NOT NULL CHECK (environment IN ('live', 'staging'));
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS caelo_collected_at timestamptz NULL;
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS caelo_import_id uuid NULL;
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS caelo_chat_branch_id uuid NULL;
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS caelo_deleted_at timestamptz NULL;
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS caelo_version integer NOT NULL DEFAULT 1;
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS caelo_updated_at timestamptz NOT NULL DEFAULT now();
+DO $caelo_drop$
+DECLARE
+  col text;
+  dropped text := coalesce(current_setting('caelo.plugin_dropped_columns', true), '');
+BEGIN
+  FOR col IN
+    SELECT column_name FROM information_schema.columns
+     WHERE table_schema = 'plugin_forms' AND table_name = 'subscribers'
+       AND column_name NOT LIKE 'caelo\\_%'
+       AND column_name <> ALL (ARRAY['id', 'email', 'email_hash', 'confirmed', 'confirm_expires_at', 'name', 'created_at', 'environment']::text[])
+  LOOP
+    EXECUTE format('ALTER TABLE %I.%I DROP COLUMN %I', 'plugin_forms', 'subscribers', col);
+    dropped := dropped || 'subscribers' || '.' || col || ',';
+  END LOOP;
+  PERFORM set_config('caelo.plugin_dropped_columns', dropped, true);
+END
+$caelo_drop$;
+DO $caelo_never_branched$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                  WHERE conname = 'caelo_never_branched' AND conrelid = 'plugin_forms.subscribers'::regclass) THEN
+    ALTER TABLE "plugin_forms"."subscribers" ADD CONSTRAINT "caelo_never_branched" CHECK (caelo_chat_branch_id IS NULL);
+  END IF;
+END
+$caelo_never_branched$;
+ALTER TABLE "plugin_forms"."subscribers" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "plugin_forms"."subscribers" FORCE  ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "plugin_forms_subscribers_plugin_scope" ON "plugin_forms"."subscribers";
+CREATE POLICY "plugin_forms_subscribers_plugin_scope" ON "plugin_forms"."subscribers"
+  USING (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'))
+  WITH CHECK (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'));
+GRANT SELECT, INSERT, UPDATE, DELETE ON "plugin_forms"."subscribers" TO admin_role;
+CREATE INDEX IF NOT EXISTS "caelo_ix_subscribers_confirmed_f3c13025" ON "plugin_forms"."subscribers" ("confirmed") WHERE "caelo_deleted_at" IS NULL;
+CREATE INDEX IF NOT EXISTS "caelo_ix_subscribers_environment_created_at_e900e6f1" ON "plugin_forms"."subscribers" ("environment", "created_at") WHERE "caelo_deleted_at" IS NULL;
+CREATE INDEX IF NOT EXISTS "caelo_ix_subscribers_caelo_import_id_326512ab" ON "plugin_forms"."subscribers" ("caelo_import_id") WHERE "caelo_import_id" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "caelo_ix_subscribers_caelo_deleted_at_387130f1" ON "plugin_forms"."subscribers" ("caelo_deleted_at") WHERE "caelo_deleted_at" IS NOT NULL;
+DO $caelo_indexes$
+DECLARE
+  ix text;
+BEGIN
+  FOR ix IN
+    SELECT indexname FROM pg_indexes
+     WHERE schemaname = 'plugin_forms' AND tablename = 'subscribers'
+       AND (starts_with(indexname, 'caelo_ix_') OR starts_with(indexname, 'caelo_src_'))
+       AND indexname <> ALL (ARRAY['caelo_ix_subscribers_confirmed_f3c13025', 'caelo_ix_subscribers_environment_created_at_e900e6f1', 'caelo_ix_subscribers_caelo_import_id_326512ab', 'caelo_ix_subscribers_caelo_deleted_at_387130f1']::text[])
+  LOOP
+    EXECUTE format('DROP INDEX %I.%I', 'plugin_forms', ix);
+  END LOOP;
+END
+$caelo_indexes$;"
+`;
+
+exports[`admin twin emits the ratings table (publish now) 1`] = `
+"CREATE TABLE IF NOT EXISTS "plugin_forms"."ratings" (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  "page_id" uuid,
+  "average" integer,
+  "votes" integer,
+  "internal" text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  environment text NOT NULL CHECK (environment IN ('live', 'staging')),
+  caelo_import_id uuid NULL,
+  caelo_chat_branch_id uuid NULL,
+  caelo_deleted_at timestamptz NULL,
+  caelo_version integer NOT NULL DEFAULT 1,
+  caelo_updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE "plugin_forms"."ratings" ADD COLUMN IF NOT EXISTS "page_id" uuid;
+ALTER TABLE "plugin_forms"."ratings" ADD COLUMN IF NOT EXISTS "average" integer;
+ALTER TABLE "plugin_forms"."ratings" ADD COLUMN IF NOT EXISTS "votes" integer;
+ALTER TABLE "plugin_forms"."ratings" ADD COLUMN IF NOT EXISTS "internal" text;
+ALTER TABLE "plugin_forms"."ratings" ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE "plugin_forms"."ratings" ADD COLUMN IF NOT EXISTS environment text NOT NULL CHECK (environment IN ('live', 'staging'));
+ALTER TABLE "plugin_forms"."ratings" ADD COLUMN IF NOT EXISTS caelo_import_id uuid NULL;
+ALTER TABLE "plugin_forms"."ratings" ADD COLUMN IF NOT EXISTS caelo_chat_branch_id uuid NULL;
+ALTER TABLE "plugin_forms"."ratings" ADD COLUMN IF NOT EXISTS caelo_deleted_at timestamptz NULL;
+ALTER TABLE "plugin_forms"."ratings" ADD COLUMN IF NOT EXISTS caelo_version integer NOT NULL DEFAULT 1;
+ALTER TABLE "plugin_forms"."ratings" ADD COLUMN IF NOT EXISTS caelo_updated_at timestamptz NOT NULL DEFAULT now();
+DO $caelo_drop$
+DECLARE
+  col text;
+  dropped text := coalesce(current_setting('caelo.plugin_dropped_columns', true), '');
+BEGIN
+  FOR col IN
+    SELECT column_name FROM information_schema.columns
+     WHERE table_schema = 'plugin_forms' AND table_name = 'ratings'
+       AND column_name NOT LIKE 'caelo\\_%'
+       AND column_name <> ALL (ARRAY['id', 'page_id', 'average', 'votes', 'internal', 'created_at', 'environment']::text[])
+  LOOP
+    EXECUTE format('ALTER TABLE %I.%I DROP COLUMN %I', 'plugin_forms', 'ratings', col);
+    dropped := dropped || 'ratings' || '.' || col || ',';
+  END LOOP;
+  PERFORM set_config('caelo.plugin_dropped_columns', dropped, true);
+END
+$caelo_drop$;
+DO $caelo_never_branched$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                  WHERE conname = 'caelo_never_branched' AND conrelid = 'plugin_forms.ratings'::regclass) THEN
+    ALTER TABLE "plugin_forms"."ratings" ADD CONSTRAINT "caelo_never_branched" CHECK (caelo_chat_branch_id IS NULL);
+  END IF;
+END
+$caelo_never_branched$;
+ALTER TABLE "plugin_forms"."ratings" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "plugin_forms"."ratings" FORCE  ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "plugin_forms_ratings_plugin_scope" ON "plugin_forms"."ratings";
+CREATE POLICY "plugin_forms_ratings_plugin_scope" ON "plugin_forms"."ratings"
+  USING (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'))
+  WITH CHECK (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'));
+GRANT SELECT, INSERT, UPDATE, DELETE ON "plugin_forms"."ratings" TO admin_role;
+CREATE INDEX IF NOT EXISTS "caelo_ix_ratings_environment_created_at_50e0ae09" ON "plugin_forms"."ratings" ("environment", "created_at") WHERE "caelo_deleted_at" IS NULL;
+CREATE INDEX IF NOT EXISTS "caelo_ix_ratings_caelo_import_id_2e69ca4a" ON "plugin_forms"."ratings" ("caelo_import_id") WHERE "caelo_import_id" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "caelo_ix_ratings_caelo_deleted_at_05562628" ON "plugin_forms"."ratings" ("caelo_deleted_at") WHERE "caelo_deleted_at" IS NOT NULL;
+DO $caelo_indexes$
+DECLARE
+  ix text;
+BEGIN
+  FOR ix IN
+    SELECT indexname FROM pg_indexes
+     WHERE schemaname = 'plugin_forms' AND tablename = 'ratings'
+       AND (starts_with(indexname, 'caelo_ix_') OR starts_with(indexname, 'caelo_src_'))
+       AND indexname <> ALL (ARRAY['caelo_ix_ratings_environment_created_at_50e0ae09', 'caelo_ix_ratings_caelo_import_id_2e69ca4a', 'caelo_ix_ratings_caelo_deleted_at_05562628']::text[])
+  LOOP
+    EXECUTE format('DROP INDEX %I.%I', 'plugin_forms', ix);
+  END LOOP;
+END
+$caelo_indexes$;"
+`;
+
+exports[`admin twin emits the notes table (admin only) 1`] = `
+"CREATE TABLE IF NOT EXISTS "plugin_forms"."notes" (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  "note" text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  caelo_import_id uuid NULL,
+  caelo_chat_branch_id uuid NULL,
+  caelo_deleted_at timestamptz NULL,
+  caelo_version integer NOT NULL DEFAULT 1,
+  caelo_updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE "plugin_forms"."notes" ADD COLUMN IF NOT EXISTS "note" text;
+ALTER TABLE "plugin_forms"."notes" ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE "plugin_forms"."notes" ADD COLUMN IF NOT EXISTS caelo_import_id uuid NULL;
+ALTER TABLE "plugin_forms"."notes" ADD COLUMN IF NOT EXISTS caelo_chat_branch_id uuid NULL;
+ALTER TABLE "plugin_forms"."notes" ADD COLUMN IF NOT EXISTS caelo_deleted_at timestamptz NULL;
+ALTER TABLE "plugin_forms"."notes" ADD COLUMN IF NOT EXISTS caelo_version integer NOT NULL DEFAULT 1;
+ALTER TABLE "plugin_forms"."notes" ADD COLUMN IF NOT EXISTS caelo_updated_at timestamptz NOT NULL DEFAULT now();
+DO $caelo_drop$
+DECLARE
+  col text;
+  dropped text := coalesce(current_setting('caelo.plugin_dropped_columns', true), '');
+BEGIN
+  FOR col IN
+    SELECT column_name FROM information_schema.columns
+     WHERE table_schema = 'plugin_forms' AND table_name = 'notes'
+       AND column_name NOT LIKE 'caelo\\_%'
+       AND column_name <> ALL (ARRAY['id', 'note', 'created_at']::text[])
+  LOOP
+    EXECUTE format('ALTER TABLE %I.%I DROP COLUMN %I', 'plugin_forms', 'notes', col);
+    dropped := dropped || 'notes' || '.' || col || ',';
+  END LOOP;
+  PERFORM set_config('caelo.plugin_dropped_columns', dropped, true);
+END
+$caelo_drop$;
+DO $caelo_never_branched$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                  WHERE conname = 'caelo_never_branched' AND conrelid = 'plugin_forms.notes'::regclass) THEN
+    ALTER TABLE "plugin_forms"."notes" ADD CONSTRAINT "caelo_never_branched" CHECK (caelo_chat_branch_id IS NULL);
+  END IF;
+END
+$caelo_never_branched$;
+ALTER TABLE "plugin_forms"."notes" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "plugin_forms"."notes" FORCE  ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "plugin_forms_notes_plugin_scope" ON "plugin_forms"."notes";
+CREATE POLICY "plugin_forms_notes_plugin_scope" ON "plugin_forms"."notes"
+  USING (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'))
+  WITH CHECK (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'));
+GRANT SELECT, INSERT, UPDATE, DELETE ON "plugin_forms"."notes" TO admin_role;
+CREATE INDEX IF NOT EXISTS "caelo_ix_notes_caelo_import_id_657931db" ON "plugin_forms"."notes" ("caelo_import_id") WHERE "caelo_import_id" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "caelo_ix_notes_caelo_deleted_at_f09c63fe" ON "plugin_forms"."notes" ("caelo_deleted_at") WHERE "caelo_deleted_at" IS NOT NULL;
+DO $caelo_indexes$
+DECLARE
+  ix text;
+BEGIN
+  FOR ix IN
+    SELECT indexname FROM pg_indexes
+     WHERE schemaname = 'plugin_forms' AND tablename = 'notes'
+       AND (starts_with(indexname, 'caelo_ix_') OR starts_with(indexname, 'caelo_src_'))
+       AND indexname <> ALL (ARRAY['caelo_ix_notes_caelo_import_id_657931db', 'caelo_ix_notes_caelo_deleted_at_f09c63fe']::text[])
+  LOOP
+    EXECUTE format('DROP INDEX %I.%I', 'plugin_forms', ix);
+  END LOOP;
+END
+$caelo_indexes$;"
+`;
+
+exports[`outside twin emits the submissions table 1`] = `
+"CREATE TABLE IF NOT EXISTS "plugin_forms"."submissions" (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  "page_id" uuid,
+  "form_id" uuid,
+  "answers" jsonb CHECK (jsonb_typeof("answers") = 'object' AND octet_length("answers"::text) <= 65536),
+  "contact" text CHECK (char_length("contact") <= 254 AND "contact" = lower("contact") AND "contact" ~ '^[^][[:space:]@<>",;:\\\\()]+@[^][[:space:]@<>",;:\\\\()]+\\.[^][[:space:]@<>",;:\\\\()]+$'),
+  "author" text,
+  "tags" text[] CHECK (cardinality("tags") <= 4 AND array_ndims("tags") <= 1 AND octet_length(array_to_string("tags", '')) <= 320),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  caelo_claim uuid NULL,
+  caelo_claimed_until timestamptz NULL
+);
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS "page_id" uuid;
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS "form_id" uuid;
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS "answers" jsonb CHECK (jsonb_typeof("answers") = 'object' AND octet_length("answers"::text) <= 65536);
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS "contact" text CHECK (char_length("contact") <= 254 AND "contact" = lower("contact") AND "contact" ~ '^[^][[:space:]@<>",;:\\\\()]+@[^][[:space:]@<>",;:\\\\()]+\\.[^][[:space:]@<>",;:\\\\()]+$');
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS "author" text;
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS "tags" text[] CHECK (cardinality("tags") <= 4 AND array_ndims("tags") <= 1 AND octet_length(array_to_string("tags", '')) <= 320);
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS caelo_claim uuid NULL;
+ALTER TABLE "plugin_forms"."submissions" ADD COLUMN IF NOT EXISTS caelo_claimed_until timestamptz NULL;
+DO $caelo_drop$
+DECLARE
+  col text;
+  dropped text := coalesce(current_setting('caelo.plugin_dropped_columns', true), '');
+BEGIN
+  FOR col IN
+    SELECT column_name FROM information_schema.columns
+     WHERE table_schema = 'plugin_forms' AND table_name = 'submissions'
+       AND column_name NOT LIKE 'caelo\\_%'
+       AND column_name <> ALL (ARRAY['id', 'page_id', 'form_id', 'answers', 'contact', 'author', 'tags', 'created_at']::text[])
+  LOOP
+    EXECUTE format('ALTER TABLE %I.%I DROP COLUMN %I', 'plugin_forms', 'submissions', col);
+    dropped := dropped || 'submissions' || '.' || col || ',';
+  END LOOP;
+  PERFORM set_config('caelo.plugin_dropped_columns', dropped, true);
+END
+$caelo_drop$;
+DROP TRIGGER IF EXISTS "caelo_row_pending" ON "plugin_forms"."submissions";
+ALTER TABLE "plugin_forms"."submissions" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "plugin_forms"."submissions" FORCE  ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "plugin_forms_submissions_plugin_scope" ON "plugin_forms"."submissions";
+CREATE POLICY "plugin_forms_submissions_plugin_scope" ON "plugin_forms"."submissions"
+  USING (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'))
+  WITH CHECK (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'));
+REVOKE ALL ON "plugin_forms"."submissions" FROM public_role;
+GRANT INSERT ("page_id", "form_id", "answers", "contact", "author", "tags") ON "plugin_forms"."submissions" TO public_role;
+GRANT SELECT ("id") ON "plugin_forms"."submissions" TO public_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON "plugin_forms"."submissions" TO admin_role;
+CREATE INDEX IF NOT EXISTS "caelo_ix_submissions_created_at_ac0f6b78" ON "plugin_forms"."submissions" ("created_at");
+DO $caelo_indexes$
+DECLARE
+  ix text;
+BEGIN
+  FOR ix IN
+    SELECT indexname FROM pg_indexes
+     WHERE schemaname = 'plugin_forms' AND tablename = 'submissions'
+       AND (starts_with(indexname, 'caelo_ix_') OR starts_with(indexname, 'caelo_src_'))
+       AND indexname <> ALL (ARRAY['caelo_ix_submissions_created_at_ac0f6b78']::text[])
+  LOOP
+    EXECUTE format('DROP INDEX %I.%I', 'plugin_forms', ix);
+  END LOOP;
+END
+$caelo_indexes$;"
+`;
+
+exports[`outside twin emits the subscribers table 1`] = `
+"CREATE TABLE IF NOT EXISTS "plugin_forms"."subscribers" (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  "email" text CHECK (char_length("email") <= 254 AND "email" = lower("email") AND "email" ~ '^[^][[:space:]@<>",;:\\\\()]+@[^][[:space:]@<>",;:\\\\()]+\\.[^][[:space:]@<>",;:\\\\()]+$'),
+  "email_hash" text CHECK ("email_hash" ~ '^[A-Za-z0-9$+/=.,:_-]{16,255}$'),
+  "confirmed" boolean,
+  "confirm_expires_at" timestamptz DEFAULT now(),
+  "name" text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  caelo_rev bigint NOT NULL DEFAULT 0,
+  caelo_pending boolean NOT NULL DEFAULT true,
+  caelo_claim uuid NULL,
+  caelo_claimed_until timestamptz NULL
+);
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS "email" text CHECK (char_length("email") <= 254 AND "email" = lower("email") AND "email" ~ '^[^][[:space:]@<>",;:\\\\()]+@[^][[:space:]@<>",;:\\\\()]+\\.[^][[:space:]@<>",;:\\\\()]+$');
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS "email_hash" text CHECK ("email_hash" ~ '^[A-Za-z0-9$+/=.,:_-]{16,255}$');
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS "confirmed" boolean;
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS "confirm_expires_at" timestamptz DEFAULT now();
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS "name" text;
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS caelo_rev bigint NOT NULL DEFAULT 0;
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS caelo_pending boolean NOT NULL DEFAULT true;
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS caelo_claim uuid NULL;
+ALTER TABLE "plugin_forms"."subscribers" ADD COLUMN IF NOT EXISTS caelo_claimed_until timestamptz NULL;
+DO $caelo_drop$
+DECLARE
+  col text;
+  dropped text := coalesce(current_setting('caelo.plugin_dropped_columns', true), '');
+BEGIN
+  FOR col IN
+    SELECT column_name FROM information_schema.columns
+     WHERE table_schema = 'plugin_forms' AND table_name = 'subscribers'
+       AND column_name NOT LIKE 'caelo\\_%'
+       AND column_name <> ALL (ARRAY['id', 'email', 'email_hash', 'confirmed', 'confirm_expires_at', 'name', 'created_at']::text[])
+  LOOP
+    EXECUTE format('ALTER TABLE %I.%I DROP COLUMN %I', 'plugin_forms', 'subscribers', col);
+    dropped := dropped || 'subscribers' || '.' || col || ',';
+  END LOOP;
+  PERFORM set_config('caelo.plugin_dropped_columns', dropped, true);
+END
+$caelo_drop$;
+CREATE OR REPLACE TRIGGER "caelo_row_pending" BEFORE UPDATE ON "plugin_forms"."subscribers" FOR EACH ROW EXECUTE FUNCTION public."caelo_plugin_row_pending"();
+ALTER TABLE "plugin_forms"."subscribers" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "plugin_forms"."subscribers" FORCE  ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "plugin_forms_subscribers_plugin_scope" ON "plugin_forms"."subscribers";
+CREATE POLICY "plugin_forms_subscribers_plugin_scope" ON "plugin_forms"."subscribers"
+  USING (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'))
+  WITH CHECK (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'));
+REVOKE ALL ON "plugin_forms"."subscribers" FROM public_role;
+GRANT SELECT ("id", "email_hash", "confirmed", "confirm_expires_at") ON "plugin_forms"."subscribers" TO public_role;
+GRANT INSERT ("email", "email_hash", "name", "confirm_expires_at") ON "plugin_forms"."subscribers" TO public_role;
+GRANT UPDATE ("confirmed") ON "plugin_forms"."subscribers" TO public_role;
+GRANT DELETE ON "plugin_forms"."subscribers" TO public_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON "plugin_forms"."subscribers" TO admin_role;
+CREATE INDEX IF NOT EXISTS "caelo_ix_subscribers_created_at_ef91f560" ON "plugin_forms"."subscribers" ("created_at") WHERE "caelo_pending";
+CREATE UNIQUE INDEX IF NOT EXISTS "caelo_ix_subscribers_email_hash_33a6c62f" ON "plugin_forms"."subscribers" ("email_hash");
+DO $caelo_indexes$
+DECLARE
+  ix text;
+BEGIN
+  FOR ix IN
+    SELECT indexname FROM pg_indexes
+     WHERE schemaname = 'plugin_forms' AND tablename = 'subscribers'
+       AND (starts_with(indexname, 'caelo_ix_') OR starts_with(indexname, 'caelo_src_'))
+       AND indexname <> ALL (ARRAY['caelo_ix_subscribers_created_at_ef91f560', 'caelo_ix_subscribers_email_hash_33a6c62f']::text[])
+  LOOP
+    EXECUTE format('DROP INDEX %I.%I', 'plugin_forms', ix);
+  END LOOP;
+END
+$caelo_indexes$;"
+`;
+
+exports[`outside twin emits the ratings table 1`] = `
+"CREATE TABLE IF NOT EXISTS "plugin_forms"."ratings" (
+  id uuid PRIMARY KEY,
+  "page_id" uuid,
+  "average" integer,
+  "votes" integer
+);
+ALTER TABLE "plugin_forms"."ratings" ADD COLUMN IF NOT EXISTS "page_id" uuid;
+ALTER TABLE "plugin_forms"."ratings" ADD COLUMN IF NOT EXISTS "average" integer;
+ALTER TABLE "plugin_forms"."ratings" ADD COLUMN IF NOT EXISTS "votes" integer;
+DO $caelo_drop$
+DECLARE
+  col text;
+  dropped text := coalesce(current_setting('caelo.plugin_dropped_columns', true), '');
+BEGIN
+  FOR col IN
+    SELECT column_name FROM information_schema.columns
+     WHERE table_schema = 'plugin_forms' AND table_name = 'ratings'
+       AND column_name NOT LIKE 'caelo\\_%'
+       AND column_name <> ALL (ARRAY['id', 'page_id', 'average', 'votes']::text[])
+  LOOP
+    EXECUTE format('ALTER TABLE %I.%I DROP COLUMN %I', 'plugin_forms', 'ratings', col);
+    dropped := dropped || 'ratings' || '.' || col || ',';
+  END LOOP;
+  PERFORM set_config('caelo.plugin_dropped_columns', dropped, true);
+END
+$caelo_drop$;
+DROP TRIGGER IF EXISTS "caelo_row_pending" ON "plugin_forms"."ratings";
+ALTER TABLE "plugin_forms"."ratings" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "plugin_forms"."ratings" FORCE  ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "plugin_forms_ratings_plugin_scope" ON "plugin_forms"."ratings";
+CREATE POLICY "plugin_forms_ratings_plugin_scope" ON "plugin_forms"."ratings"
+  USING (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'))
+  WITH CHECK (caelo_setting_is('caelo.plugin_id', '11111111-1111-4111-8111-111111111111'));
+REVOKE ALL ON "plugin_forms"."ratings" FROM public_role;
+GRANT SELECT ("id", "page_id", "average", "votes") ON "plugin_forms"."ratings" TO public_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON "plugin_forms"."ratings" TO admin_role;
+CREATE INDEX IF NOT EXISTS "caelo_ix_ratings_page_id_3f3116d3" ON "plugin_forms"."ratings" ("page_id");
+DO $caelo_indexes$
+DECLARE
+  ix text;
+BEGIN
+  FOR ix IN
+    SELECT indexname FROM pg_indexes
+     WHERE schemaname = 'plugin_forms' AND tablename = 'ratings'
+       AND (starts_with(indexname, 'caelo_ix_') OR starts_with(indexname, 'caelo_src_'))
+       AND indexname <> ALL (ARRAY['caelo_ix_ratings_page_id_3f3116d3']::text[])
+  LOOP
+    EXECUTE format('DROP INDEX %I.%I', 'plugin_forms', ix);
+  END LOOP;
+END
+$caelo_indexes$;"
+`;

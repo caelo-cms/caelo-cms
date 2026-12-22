@@ -21,13 +21,28 @@
  * public gateway on every provider (LB URL map / Firebase rewrite / Caddy
  * `handle /api/*`, CLAUDE.md §11.B Tier 3) — forms, plugin operations, the
  * captcha. Plugin PAGES are ordinary pages of the build and are checked.
+ *
+ * Plugin data reaches a page only through page-data regions (epic #1893,
+ * docs/plugin-page-data.md): a section of a module that shows a plugin's
+ * declared source, between `<!--caelo-src:…-->` markers. A URL there is
+ * attributed to its region, so the fix can name the plugin's rows. The
+ * `data-caelo-plugin` attribute marks no plugin output: the build stamps
+ * it on plugin client assets, and an old module may still hold a
+ * placeholder carrying it, which is the module's own markup.
  */
 
-import { extractMediaUrlPaths } from "@caelo-cms/shared";
+import { pathKey, resolveLink, type SiteHosts } from "@caelo-cms/plugin-host";
+import { extractMediaUrlPaths, sourceRegionLookup } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
 
 /** A reference to a page (navigation, canonical, hreflang) or to a file. */
 export type LinkKind = "page" | "asset";
+
+/** The page-data region a URL sits in: the plugin and its declared source. */
+export interface LinkRegion {
+  readonly slug: string;
+  readonly source: string;
+}
 
 /** One URL-carrying attribute of a staged page. */
 export interface ExtractedLink {
@@ -40,8 +55,12 @@ export interface ExtractedLink {
   readonly navigational: boolean;
   /** The module root (`data-caelo-module-id`) it sits in, if any. */
   readonly moduleId: string | null;
-  /** The plugin output (`data-caelo-plugin`) it sits in, if any. */
-  readonly pluginSlug: string | null;
+  /**
+   * The page-data region (`<!--caelo-src:…-->`) it sits in, if any. Its
+   * module renders the region's rows; the plugin-data build renders them
+   * again from the plugin's live rows between releases.
+   */
+  readonly region: LinkRegion | null;
   /**
    * The list entry (`data-caelo-list-item`, epic #1107) it sits in, if
    * any — the innermost one inside its module (a nested module root
@@ -95,7 +114,6 @@ const SRCSET_TAGS = new Set(["img", "source"]);
 
 interface Scope {
   readonly moduleId: string | null;
-  readonly pluginSlug: string | null;
   readonly listItem: string | null;
 }
 
@@ -111,8 +129,10 @@ export function extractLinks(html: string): ExtractedPage {
   const stack: Scope[] = [];
   let baseHref: string | null = null;
   let truncated = false;
-  const top = (): Scope =>
-    stack[stack.length - 1] ?? { moduleId: null, pluginSlug: null, listItem: null };
+  const top = (): Scope => stack[stack.length - 1] ?? { moduleId: null, listItem: null };
+  // The shared grammar's regions, as the page facts plugins read attribute them.
+  const regionAt = sourceRegionLookup(html);
+  let region: LinkRegion | null = null;
   const add = (raw: string | undefined, where: string, kind: LinkKind, nav: boolean) => {
     if (raw === undefined) return;
     if (links.length >= MAX_LINKS_PER_PAGE) {
@@ -126,21 +146,21 @@ export function extractLinks(html: string): ExtractedPage {
       kind,
       navigational: nav,
       moduleId: scope.moduleId,
-      pluginSlug: scope.pluginSlug,
+      region,
       listItem: scope.listItem,
     });
   };
-  const parser = new Parser(
+  const parser: Parser = new Parser(
     {
       onopentag(name, attrs) {
         const parent = top();
         const moduleId = attrs["data-caelo-module-id"];
-        const pluginSlug = attrs["data-caelo-plugin"];
+        const r = regionAt(parser.startIndex);
+        region = r === null ? null : { slug: r.slug, source: r.source };
         // Scopes push BEFORE the element's own attributes are read: a
         // module root's own href belongs to that module.
         stack.push({
           moduleId: moduleId ?? parent.moduleId,
-          pluginSlug: pluginSlug ?? parent.pluginSlug,
           listItem:
             attrs["data-caelo-list-item"] ?? (moduleId === undefined ? parent.listItem : null),
         });
@@ -219,28 +239,15 @@ export function srcsetUrls(srcset: string): string[] {
   return urls;
 }
 
-/** Why a URL is not checked. */
-export type SkipReason = "empty" | "fragment" | "scheme" | "external" | "runtime" | "malformed";
-
-/** A URL resolved on the site. */
-export interface SameSiteUrl {
-  readonly kind: "same-site";
-  /** The URL path as a browser would request it (percent-encoded, no query). */
-  readonly requestPath: string;
-  /** The path to compare with pages and redirects ({@link pathKey}). */
-  readonly key: string;
-}
-
-/** The hosts that are this site, lower-case `host[:port]` (as `URL.host`). */
-export type SiteHosts = ReadonlySet<string>;
-
-/** The path prefix the public API gateway owns on every provider. */
-export const GATEWAY_PATH_PREFIX = "/api/";
-
-/** Paths served by the gateway, not the static build. */
-export function isRuntimePath(path: string): boolean {
-  return path === "/api" || path.startsWith(GATEWAY_PATH_PREFIX);
-}
+// #1843 — the site URL helpers live in the plugin host, beside the page
+// facts the content feed extracts during the build (audit-facts/).
+export {
+  pathKey,
+  resolveLink,
+  type SameSiteUrl,
+  type SiteHosts,
+  siteHostsOf,
+} from "@caelo-cms/plugin-host";
 
 /**
  * #1600 — a media URL the build's media pass read and could not publish.
@@ -251,8 +258,8 @@ export function isRuntimePath(path: string): boolean {
  * HTML with shared `extractMediaUrlPaths`, so the URL counts only when its
  * spelling as written matches that pattern for the same path: a relative
  * `_caelo/media/x` resolves to `/_caelo/media/x` but the pass never saw it.
- * It holds only outside baked plugin output: the build splices that in
- * after the media pass, so the caller keeps a media URL there.
+ * It holds in page-data regions too: they are part of the composed page
+ * the media pass reads.
  *
  * @param raw the attribute value as the page carries it.
  * @param path the path it resolves to ({@link SameSiteUrl.requestPath}).
@@ -261,68 +268,6 @@ export function isUnpublishedMediaUrl(raw: string, path: string): boolean {
   const first = extractMediaUrlPaths(path)[0];
   if (first === undefined || !path.startsWith(first.path)) return false;
   return extractMediaUrlPaths(raw).some((m) => m.path === first.path);
-}
-
-/**
- * Resolve one attribute value the way a browser does, and decide whether
- * the check looks at it.
- *
- * @param raw - the attribute value.
- * @param documentBase - the page URL, or its `<base href>` resolved against it.
- * @param hosts - the site's own hosts.
- */
-export function resolveLink(
-  raw: string,
-  documentBase: string,
-  hosts: SiteHosts,
-): SameSiteUrl | { readonly kind: "skip"; readonly reason: SkipReason } {
-  const value = raw.trim();
-  if (value === "") return { kind: "skip", reason: "empty" };
-  if (value.startsWith("#")) return { kind: "skip", reason: "fragment" };
-  let url: URL;
-  try {
-    url = new URL(value, documentBase);
-  } catch {
-    return { kind: "skip", reason: "malformed" };
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return { kind: "skip", reason: "scheme" };
-  }
-  if (!hosts.has(url.host.toLowerCase())) return { kind: "skip", reason: "external" };
-  if (isRuntimePath(url.pathname)) return { kind: "skip", reason: "runtime" };
-  return { kind: "same-site", requestPath: url.pathname, key: pathKey(url.pathname) };
-}
-
-/**
- * The comparable form of a site path: percent-decoded, no trailing slash
- * (except the root), `…/index.html` folded into its directory — the forms
- * one page answers to on every provider (`/about`, `/about/`,
- * `/about/index.html`).
- */
-export function pathKey(path: string): string {
-  let p: string;
-  try {
-    p = decodeURIComponent(path);
-  } catch {
-    p = path;
-  }
-  if (p.endsWith("/index.html")) p = p.slice(0, -"index.html".length);
-  while (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1);
-  return p === "" ? "/" : p;
-}
-
-/** The site's own hosts from the origins and domains that serve it. */
-export function siteHostsOf(urls: readonly (string | null | undefined)[]): Set<string> {
-  const hosts = new Set<string>();
-  for (const u of urls) {
-    if (!u) continue;
-    try {
-      hosts.add(new URL(u.includes("://") ? u : `https://${u}`).host.toLowerCase());
-    } catch {
-      // A malformed domain row cannot be a link target either.
-    }
-  }
-  return hosts;
 }
 
 /** A row of the redirects table. */

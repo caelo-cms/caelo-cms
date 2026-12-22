@@ -11,8 +11,8 @@ import { type AiWorkItem, indexCheckedQuery, type PluginContextTier1 } from "@ca
 import plugin from "./index.js";
 
 const rows = [
-  { id: "1", status: "new", data: { message: "Pricing?" } },
-  { id: "2", status: "read", data: { message: "HELLO" } },
+  { id: "1", status: null, environment: "live", data: { message: "Pricing?" } },
+  { id: "2", status: "read", environment: "live", data: { message: "HELLO" } },
 ];
 
 function harness(opts: {
@@ -21,7 +21,7 @@ function harness(opts: {
   withAi?: boolean;
   empty?: boolean;
 }) {
-  const state = { aiCalls: 0, aiPrompt: undefined as unknown };
+  const state = { aiCalls: 0, aiPrompt: undefined as unknown, filters: [] as unknown[] };
   const ai =
     opts.withAi === false
       ? undefined
@@ -35,8 +35,9 @@ function harness(opts: {
         };
   const ctx = {
     invocation: { origin: "chat", actorId: "a", aiDelegated: opts.delegated },
-    query: indexCheckedQuery(plugin, "schema", {
-      list: async () => {
+    adminQuery: indexCheckedQuery(plugin, "tables", {
+      list: async (_table: string, filter: unknown) => {
+        state.filters.push(filter);
         return opts.empty ? [] : rows;
       },
     }),
@@ -92,6 +93,22 @@ describe("summarize", () => {
       messages: [{ role: "user", content: expectedUser }],
       maxTokens: 400,
     });
+  });
+
+  it("reads the live messages unless asked for the test ones, `since` on the arrival time", async () => {
+    const { ctx, state } = harness({ aiText: "ok" });
+    await run(ctx, { since: "2026-11-01T00:00:00Z" });
+    await run(ctx, { environment: "staging" });
+    expect(state.filters).toEqual([
+      {
+        environment: "live",
+        limit: 50,
+        orderBy: "created_at",
+        orderDir: "desc",
+        since: "2026-11-01T00:00:00.000Z",
+      },
+      { environment: "staging", limit: 50, orderBy: "created_at", orderDir: "desc" },
+    ]);
   });
 
   it("requires the ai capability on the install-side path", async () => {

@@ -23,7 +23,7 @@ import {
   SYSTEM_ACTOR_ID,
   type TransactionRunner,
 } from "@caelo-cms/query-api";
-import type { BuildSearchFeed, PageChange } from "@caelo-cms/shared";
+import { type BuildSearchFeed, FINGERPRINT_VERSION, type PageChange } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import {
   claimSearchNotificationsOp,
@@ -100,6 +100,7 @@ function change(pageId: string, over: Partial<PageChange>): PageChange {
     kind: "changed",
     url: url(pageId),
     fingerprint: FP("a"),
+    fingerprintVersion: FINGERPRINT_VERSION,
     pluginFingerprint: null,
     title: `Page ${pageId.slice(0, 4)}`,
     summary: "",
@@ -428,6 +429,107 @@ describe("the live record", () => {
     expect([row?.kind, row?.changed_at.toISOString()]).toEqual(["redated", t1]);
     await inTx((tx) => queueSearchNotifications(tx, { runId: rollback, announced: r.announced }));
     expect((await notifications(rollback)).map((n) => n.channel)).not.toContain("indexnow");
+  });
+
+  describe("fingerprints of two formulas (#1900)", () => {
+    const t1 = "2026-11-20T08:00:00.000Z";
+    /** The page live as an older release recorded it: fingerprint version 1. */
+    const v1 = (over: Partial<PageChange> = {}) =>
+      change(P1, { kind: "added", prevUrl: null, fingerprintVersion: 1, changedAt: t1, ...over });
+    /** What a build records for the same content under the current formula. */
+    const rehashed = change(P1, { kind: "rehashed", fingerprint: FP("e"), changedAt: t1 });
+
+    async function versionRows(runId: string) {
+      return (await admin(
+        (tx) => tx`SELECT kind, fingerprint, fingerprint_version, changed_at
+                   FROM live_page_versions WHERE run_id = ${runId}::uuid ORDER BY page_id`,
+      )) as { kind: string; fingerprint: string; fingerprint_version: number; changed_at: Date }[];
+    }
+
+    it("a rehashed page keeps its date, takes the new fingerprint and is not announced", async () => {
+      await publish([v1()], "2026-11-20T08:00:00Z");
+      const prod = await run("production", "2026-11-20T10:00:00Z");
+      const r = await inTx(async (tx) => {
+        const out = await applyLiveChanges(tx, {
+          runId: prod,
+          feed: feed(await liveVersionsHead(tx), [rehashed]),
+          shippedAt: "2026-11-20T10:00:00Z",
+        });
+        await queueSearchNotifications(tx, { runId: prod, announced: out.announced });
+        return out;
+      });
+      expect(r.announced).toBe(0);
+      const [row] = await versionRows(prod);
+      expect([row?.kind, row?.fingerprint, row?.fingerprint_version]).toEqual([
+        "rehashed",
+        FP("e"),
+        FINGERPRINT_VERSION,
+      ]);
+      expect(row?.changed_at.toISOString()).toBe(t1);
+      expect((await notifications(prod)).map((n) => n.channel)).not.toContain("indexnow");
+    });
+
+    it("when the record moved since the Stage, the same date stands for the same content", async () => {
+      await publish([v1(), change(P2, { kind: "added", prevUrl: null })], "2026-11-20T08:00:00Z");
+      const stagedBase = await head();
+      // An Owner's build in between changed another page only.
+      await publish([change(P2, { fingerprint: FP("c") })], "2026-11-20T09:00:00Z");
+      const prod = await run("production", "2026-11-20T10:00:00Z");
+      const r = await inTx((tx) =>
+        applyLiveChanges(tx, {
+          runId: prod,
+          feed: feed(stagedBase, [rehashed]),
+          shippedAt: "2026-11-20T09:30:00Z",
+        }),
+      );
+      // P1 is rehashed with its date; P2 goes back to what the Stage shipped.
+      expect((await rowsOf(prod)).map((x) => [x.page_id, x.kind])).toEqual([
+        [P1, "rehashed"],
+        [P2, "changed"],
+      ]);
+      expect(r.announced).toBe(1);
+      expect((await versionRows(prod))[0]?.changed_at.toISOString()).toBe(t1);
+    });
+
+    it("a rollback across formulas restores content that differs and keeps what is the same", async () => {
+      const first = await publish([v1()], "2026-11-20T08:00:00Z");
+      await publish([rehashed], "2026-11-20T09:00:00Z");
+      // Back to the first build: the same content as live, of an older
+      // formula — the record keeps the newer one and appends nothing.
+      const back = await run("production", "2026-11-20T09:30:00Z");
+      expect(
+        await inTx((tx) =>
+          restoreLiveVersions(tx, {
+            runId: back,
+            restoredRunId: first,
+            at: "2026-11-20T09:30:00Z",
+          }),
+        ),
+      ).toEqual({ announced: 0, restorable: true });
+      expect(await rowsOf(back)).toEqual([]);
+      // A real change, then back to the first build again: restored with the
+      // formula that build recorded, so the next build compares under it.
+      await publish(
+        [change(P1, { fingerprint: FP("b"), changedAt: "2026-11-20T10:00:00.000Z" })],
+        "2026-11-20T10:00:00Z",
+      );
+      const rollback = await run("production", "2026-11-20T11:00:00Z");
+      const r = await inTx((tx) =>
+        restoreLiveVersions(tx, {
+          runId: rollback,
+          restoredRunId: first,
+          at: "2026-11-20T11:00:00.000Z",
+        }),
+      );
+      expect(r.announced).toBe(1);
+      const [row] = await versionRows(rollback);
+      expect([row?.kind, row?.fingerprint, row?.fingerprint_version]).toEqual([
+        "restored",
+        FP("a"),
+        1,
+      ]);
+      expect(row?.changed_at.toISOString()).toBe(t1);
+    });
   });
 
   it("a rollback to a build from before the record appends nothing", async () => {

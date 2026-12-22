@@ -299,6 +299,22 @@ describe("IntakeService", () => {
     expect(tracker.issues.get(100)?.state).not.toBe("open");
   });
 
+  it("refuses a fixed-in label that is no release version instead of reopening the issue", async () => {
+    const s = service();
+    const a = await s.ingest(INSTALL_A, report({ caeloVersion: "0.12.1" }));
+    tracker.close(100, "completed", "2026-10-21T00:00:00Z", ["fixed-in:0.12"]);
+    clock = new Date("2026-10-22T00:00:00Z");
+    expect((await s.status([a.clusterId]))[0]).toMatchObject({
+      status: "fixed",
+      fixedInVersion: "0.12",
+    });
+    clock = new Date("2026-10-23T00:00:00Z");
+    await expect(s.ingest(INSTALL_B, report({ caeloVersion: "0.12.5" }))).rejects.toThrow(
+      'issue #100 is marked fixed in "0.12", which is not a release version',
+    );
+    expect(tracker.issues.get(100)?.state).not.toBe("open");
+  });
+
   it("honours a fixed-in label and maps not-planned to wontfix", async () => {
     const s = service();
     const a = await s.ingest(INSTALL_A, report());

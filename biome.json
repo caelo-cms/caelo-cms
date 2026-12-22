@@ -19,6 +19,7 @@
       "!claude-workflow",
       "!packages/plugins/*/manifest.json",
       "!packages/mcp-server/power-catalogue.json",
+      "!scripts/test-timings.json",
       "!**/data/fonts",
       "!**/__tests__/fixtures",
       "!packages/collection-index/src/__fixtures__/format2/*.json"

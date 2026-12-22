@@ -65,9 +65,8 @@ import {
   servingImageDigests,
 } from "../packages/provisioning/src/upgrade/gcp-lookup.ts";
 import { releaseImageRef } from "../packages/provisioning/src/upgrade/release-images.ts";
-import { isNewerVersion } from "../packages/shared/src/version.ts";
+import { isNewerVersion, SEMVER_PATTERN } from "../packages/shared/src/version.ts";
 
-const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
 const REPO_ROOT = resolve(import.meta.dir, "..");
 
 /**
@@ -78,7 +77,7 @@ export function previousStable(tags: readonly string[], candidate: string): stri
   let best: string | null = null;
   for (const tag of tags) {
     const v = tag.trim().replace(/^v/, "");
-    const m = SEMVER.exec(v);
+    const m = SEMVER_PATTERN.exec(v);
     if (!m || m[4] !== undefined) continue;
     if (!isNewerVersion(candidate, v)) continue;
     if (best === null || isNewerVersion(v, best)) best = v;
@@ -272,7 +271,7 @@ function releaseTags(): string[] {
 
 async function main(argv: readonly string[]): Promise<number> {
   const candidate = flag(argv, "candidate")?.replace(/^v/, "");
-  if (!candidate || !SEMVER.test(candidate)) {
+  if (!candidate || !SEMVER_PATTERN.test(candidate)) {
     console.error(
       "Usage: bun scripts/upgrader-smoke.ts --candidate <x.y.z[-rc.n]> --mode gate|verify …",
     );

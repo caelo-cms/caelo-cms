@@ -52,9 +52,13 @@ export const load: LayoutServerLoad = async ({ locals, url }) => {
   if (!locals.user) throw redirect(303, "/login");
 
   const { adapter, registry } = getQueryContext();
-  const modeResult = await execute(registry, adapter, locals.ctx, "ai_providers.get_mode", {});
-  if (!modeResult.ok) throw error(500, "Could not read the AI mode (ai_providers.get_mode).");
-  const { mode: aiMode } = modeResult.value as { mode: InstallAiMode };
+  // #1853 — the AI mode and the spend badge in one transaction.
+  const shell = await execute(registry, adapter, locals.ctx, "admin_shell.read", { spendDays: 7 });
+  if (!shell.ok) throw error(500, "Could not read the AI mode (admin_shell.read).");
+  const { mode: aiMode, spend } = shell.value as {
+    mode: InstallAiMode;
+    spend: { costMicrocents: number; days: number } | null;
+  };
 
   // P18 — block all non-/settings routes until the Owner decided how this
   // install gets its AI. Skip the check on routes the Owner needs to reach
@@ -64,19 +68,16 @@ export const load: LayoutServerLoad = async ({ locals, url }) => {
   const exempt = pathExempt(url.pathname);
   if (aiMode === "unset" && !exempt) throw redirect(303, "/welcome/ai");
 
-  // Live "AI spend — last 7 days" readout for the top bar. Best-effort:
-  // a failed read must never break the layout, so it degrades to null.
-  let aiSpend7d: { display: string; costMicrocents: number; days: number } | null = null;
-  try {
-    const r = await execute(registry, adapter, locals.ctx, "ai_calls.spend_window", { days: 7 });
-    if (r.ok) {
-      const { costMicrocents, days } = r.value as { costMicrocents: number; days: number };
-      // Microcents are 1e-8 USD.
-      aiSpend7d = { display: `$${(costMicrocents / 1e8).toFixed(2)}`, costMicrocents, days };
-    }
-  } catch {
-    aiSpend7d = null;
-  }
+  // Live "AI spend — last 7 days" readout for the top bar. Best-effort: a
+  // failed spend read answers null, and the badge is left out.
+  // Microcents are 1e-8 USD.
+  const aiSpend7d = spend
+    ? {
+        display: `$${(spend.costMicrocents / 1e8).toFixed(2)}`,
+        costMicrocents: spend.costMicrocents,
+        days: spend.days,
+      }
+    : null;
 
   return {
     permissions: [...locals.user.permissions].sort(),

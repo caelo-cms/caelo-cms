@@ -113,6 +113,13 @@ interface PluginRow {
   artifact_digest: string | null;
   /** That artifact's unrevoked grant ids, sorted, comma-separated. */
   grant_ids: string;
+  /**
+   * #1894 — the manifest digests the Owner approved for it besides the
+   * current approval, sorted, comma-separated: a pre-approval given while
+   * the plugin already waits here (an update rolling) loads it on every
+   * instance, which applies it.
+   */
+  preapproved_digests: string;
 }
 
 /**
@@ -211,7 +218,12 @@ async function readPluginRows(host: Host): Promise<PluginRow[]> {
                  FROM plugin_capability_grants g
                  WHERE g.plugin_id = p.id AND g.artifact_digest = v.artifact_digest
                    AND g.revoked_at IS NULL
-               ), '') AS grant_ids
+               ), '') AS grant_ids,
+               coalesce((
+                 SELECT string_agg(pr.manifest_digest, ',' ORDER BY pr.manifest_digest)
+                 FROM plugin_release_preapprovals pr
+                 WHERE pr.slug = p.slug
+               ), '') AS preapproved_digests
         FROM plugins p
         LEFT JOIN plugin_installation_versions v ON v.plugin_id = p.id AND v.status = 'active'
         ORDER BY p.slug

@@ -623,6 +623,13 @@ export const moduleUpdateSchema = z
     css: moduleCss.optional(),
     js: moduleJs.optional(),
     fields: moduleFieldsArray.optional(),
+    /**
+     * Epic #1893 — a copy of a plugin's module template now follows the
+     * running plugin's current template: the server records that
+     * template's version and digest as the copy's origin, which takes or
+     * dismisses an update offer. The caller never names a version.
+     */
+    followsTemplateVersion: z.literal(true).optional(),
   })
   .strict();
 

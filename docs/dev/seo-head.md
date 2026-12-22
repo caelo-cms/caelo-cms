@@ -106,7 +106,7 @@ page 1 has them, because only those are in the live record.
   `ARTICLE_MODIFIED_TIME_PENDING`, in the meta and as every live
   `dateModified` of the JSON-LD graph (#1753); `recordStates` replaces it
   (`setArticleModifiedTime`) and refuses a page that kept it.
-- **Plugin-data build:** a page whose baked data moved its date gets the
+- **Plugin-data build:** a page whose page-data regions moved its date gets the
   same date in its `article:modified_time` (`patchSearchFiles`).
 - **Preview:** the dates of what is live now (the record's newest row). A
   page not live yet shows none; its first build dates it.

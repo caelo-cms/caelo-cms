@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
-import { canonicalSitePath } from "@caelo-cms/plugin-sdk";
+import { canonicalSitePath, FEED_CALL_BYTES } from "@caelo-cms/plugin-sdk";
+import { sourceRegionStart, wrapSourceRegion } from "@caelo-cms/shared";
+import { feedBatches } from "./content-feed/deliver.js";
 import { extractPageHtmlFacts, MAX_PAGE_TEXT_CHARS, sitePathOf } from "./page-output-facts.js";
-import { factBatches, PAGE_OUTPUT_BATCH_BYTES } from "./page-output-host.js";
 
 const ORIGINS = new Set(["https://example.com", "https://www.example.com"]);
 
@@ -77,6 +78,7 @@ describe("extractPageHtmlFacts", () => {
         contentInstanceId: null,
         zone: "layout",
         pluginSlug: null,
+        pluginSource: null,
       },
       {
         href: "https://other.org/x",
@@ -86,6 +88,7 @@ describe("extractPageHtmlFacts", () => {
         contentInstanceId: null,
         zone: "layout",
         pluginSlug: null,
+        pluginSource: null,
       },
     ]);
   });
@@ -141,6 +144,62 @@ describe("extractPageHtmlFacts", () => {
   });
 });
 
+describe("plugin page data (epic #1893)", () => {
+  const PAGE_ID = "0b9d6a3e-6f1c-4e21-9a55-3c1f2a7b8d90";
+  const TPL = "0123456789abcdef";
+  const region = wrapSourceRegion(
+    { slug: "comments", source: "approved_comments", pageId: PAGE_ID, tplHash: TPL },
+    `<li><b>Ann</b><p>Zauberwort im Kommentar</p><img src="/a.png" alt="Avatar"><a href="/blog/">Zum Blog</a></li>`,
+  );
+  const html = `<html lang="de"><head><title>Post</title>
+<link rel="stylesheet" href="/_caelo/plugins/comments/c.css" data-caelo-plugin="comments"></head><body>
+<section data-caelo-module-id="m-comments"><h2>Kommentare</h2><ul>${region}</ul></section>
+<div data-caelo-module-id="m-old"><div data-caelo-plugin="comments" data-page-id="${PAGE_ID}"><p>Alter Platzhalter</p></div></div>
+<ul data-caelo-module-id="m-cut">${sourceRegionStart({ slug: "ratings", source: "stars", pageId: PAGE_ID, tplHash: TPL })}<li>Ohne Ende</li></ul>
+<script defer src="/_caelo/plugins/comments/c.js" data-caelo-plugin="comments"></script>
+</body></html>`;
+  const facts = extractPageHtmlFacts({
+    pageId: PAGE_ID,
+    path: "/post/",
+    url: "https://example.com/post/",
+    html,
+    composed: [{ moduleId: "m-comments", zone: "page", contentInstanceId: null }],
+    siteOrigins: ORIGINS,
+  });
+  const by = (t: string) => facts.texts.find((x) => x.text === t);
+
+  it("attributes a region's text and links to its plugin and source, inside its module", () => {
+    for (const t of ["Ann", "Zauberwort im Kommentar", "Avatar", "Zum Blog"])
+      expect(by(t)).toMatchObject({
+        moduleId: "m-comments",
+        pluginSlug: "comments",
+        pluginSource: "approved_comments",
+      });
+    expect(by("Kommentare")).toMatchObject({ pluginSlug: null, pluginSource: null });
+    expect(facts.links).toEqual([
+      {
+        href: "/blog/",
+        path: "/blog",
+        text: "Zum Blog",
+        moduleId: "m-comments",
+        contentInstanceId: null,
+        zone: "page",
+        pluginSlug: "comments",
+        pluginSource: "approved_comments",
+      },
+    ]);
+  });
+
+  it("reads a 1.x placeholder and a start marker without its end as the module's own text", () => {
+    expect(by("Alter Platzhalter")).toMatchObject({ moduleId: "m-old", pluginSlug: null });
+    expect(by("Ohne Ende")).toMatchObject({ moduleId: "m-cut", pluginSlug: null });
+  });
+
+  it("counts neither a plugin's scripts and styles nor a region as withheld content", () => {
+    expect(facts.hasDeferredContent).toBe(false);
+  });
+});
+
 describe("bounded facts", () => {
   it("leaves text past the bound out and says so", () => {
     const para = `<p>${"Wort ".repeat(10_000)}</p>`;
@@ -158,16 +217,33 @@ describe("bounded facts", () => {
     );
   });
 
-  it("splits observer calls by bytes as well as by pages", () => {
+  it("splits feed calls by bytes as well as by pages, beside the run inputs", () => {
     const page = (i: number, chars: number) =>
-      ({ pageId: String(i), texts: [{ text: "x".repeat(chars) }] }) as never;
-    const small = factBatches(Array.from({ length: 450 }, (_, i) => page(i, 10)));
-    expect(small.map((b) => b.length)).toEqual([200, 200, 50]);
-    const large = factBatches(Array.from({ length: 10 }, (_, i) => page(i, 300_000)));
-    expect(large.every((b) => JSON.stringify(b).length <= PAGE_OUTPUT_BATCH_BYTES + 300_100)).toBe(
-      true,
+      ({
+        pageId: String(i),
+        ownRows: {},
+        output: { texts: [{ text: "x".repeat(chars) }] },
+      }) as never;
+    const run = { lists: {}, ownTables: {} };
+    const small = feedBatches(
+      Array.from({ length: 450 }, (_, i) => page(i, 10)),
+      run,
     );
+    expect(small.map((b) => b.length)).toEqual([200, 200, 50]);
+    const large = feedBatches(
+      Array.from({ length: 10 }, (_, i) => page(i, 300_000)),
+      run,
+    );
+    expect(large.every((b) => JSON.stringify(b).length <= FEED_CALL_BYTES + 300_200)).toBe(true);
     expect(large.length).toBe(5);
+    // Run inputs travel with every call: they leave less room for pages.
+    const heavy = { lists: {}, ownTables: { glossary: [{ text: "y".repeat(200_000) }] } };
+    expect(
+      feedBatches(
+        Array.from({ length: 10 }, (_, i) => page(i, 300_000)),
+        heavy,
+      ).length,
+    ).toBe(10);
   });
 });
 

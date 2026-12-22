@@ -5,7 +5,7 @@
  * and prints the resources it declares as JSON lines on stdout — one process
  * per run, because a stack program is a module that declares its resources
  * once, on import. Used by tests that pin what a given stack config
- * declares (gateway-bootstrap.test.ts).
+ * declares (gateway-bootstrap.test.ts, pool-budget-stacks.test.ts).
  *
  * Usage: bun src/__tests__/stack-under-mocks.ts <gcp|gcp-firebase> '<config JSON>'
  * where the config JSON maps unprefixed keys (`domain`) to string values.
@@ -26,8 +26,48 @@ pulumi.runtime.setAllConfig(
   Object.fromEntries(Object.entries(config).map(([k, v]) => [`${project}:${k}`, v])),
 );
 
-/** One declared resource: its type, logical name and, when set, its fixed cloud name. */
-const declared: { type: string; name: string; cloudName?: string }[] = [];
+/**
+ * #1772 — what the connection budget sets on a Cloud Run service: the most
+ * instances it may start, its pool env, and the labels that record which of
+ * them the stack set from the database tier's size.
+ */
+interface ServiceBudget {
+  readonly maxInstances?: number;
+  readonly poolEnv?: Record<string, string>;
+  readonly budgetLabels?: Record<string, string>;
+}
+
+function serviceBudget(inputs: Record<string, unknown>): ServiceBudget {
+  const template = inputs.template as
+    | {
+        scaling?: { maxInstanceCount?: number };
+        containers?: { envs?: { name: string; value?: string }[] }[];
+      }
+    | undefined;
+  const poolEnv = Object.fromEntries(
+    (template?.containers?.[0]?.envs ?? [])
+      .filter((e) => /^CAELO_DB_(PUBLIC_)?POOL_MAX$/.test(e.name))
+      .map((e) => [e.name, e.value ?? ""]),
+  );
+  const budgetLabels = Object.fromEntries(
+    Object.entries((inputs.labels as Record<string, string> | undefined) ?? {}).filter(([key]) =>
+      key.startsWith("caelo-budget-"),
+    ),
+  );
+  return {
+    ...(template?.scaling?.maxInstanceCount === undefined
+      ? {}
+      : { maxInstances: template.scaling.maxInstanceCount }),
+    poolEnv,
+    budgetLabels,
+  };
+}
+
+/**
+ * One declared resource: its type, logical name and, when set, its fixed
+ * cloud name; a Cloud Run service also with its {@link ServiceBudget}.
+ */
+const declared: ({ type: string; name: string; cloudName?: string } & ServiceBudget)[] = [];
 pulumi.runtime.setMocks(
   {
     newResource: (args) => {
@@ -35,6 +75,7 @@ pulumi.runtime.setMocks(
         type: args.type,
         name: args.name,
         ...(typeof args.inputs.name === "string" ? { cloudName: args.inputs.name } : {}),
+        ...(args.type === "gcp:cloudrunv2/service:Service" ? serviceBudget(args.inputs) : {}),
       });
       const state: Record<string, unknown> = {
         ...args.inputs,

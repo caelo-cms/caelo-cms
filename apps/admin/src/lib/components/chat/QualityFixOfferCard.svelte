@@ -19,6 +19,7 @@
     QualityProblemGroup,
   } from "#lib/components/edit/quality-status.svelte.js";
   import { Button } from "#lib/components/ui/button/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { groupSelection, MIN_ACCEPT_REASON, selectionPageCount } from "./quality-offer.js";
 
   interface Props {
@@ -160,6 +161,7 @@
               <label class="flex items-center gap-1.5 font-medium">
                 <input
                   type="checkbox"
+                  disabled={untilHydrated()}
                   checked={picked.length === group.pages.length}
                   onchange={(e) => selectAll(group, e.currentTarget.checked)}
                   data-testid="quality-offer-pick-all"
@@ -170,6 +172,7 @@
                 <label class="flex items-center gap-1.5">
                   <input
                     type="checkbox"
+                    disabled={untilHydrated()}
                     checked={picked.includes(page.pagePath)}
                     onchange={(e) => togglePage(group.key, page.pagePath, e.currentTarget.checked)}
                     data-testid="quality-offer-pick-page"
@@ -205,7 +208,7 @@
                 type="submit"
                 size="sm"
                 class="h-6 px-2 text-xs"
-                disabled={busy || count === 0 || reason.trim().length < MIN_ACCEPT_REASON}
+                disabled={untilHydrated(busy || count === 0 || reason.trim().length < MIN_ACCEPT_REASON)}
                 data-testid="quality-offer-accept-confirm"
               >
                 Accept on {count} page(s)

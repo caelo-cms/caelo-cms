@@ -20,7 +20,6 @@ test("preview exposes reads but strips effects, cross-plugin calls and elevated 
     },
   };
   const ctx = {
-    query,
     adminQuery: query,
     api: { list: write, get: write },
     captcha: { requireProof: write },
@@ -32,7 +31,7 @@ test("preview exposes reads but strips effects, cross-plugin calls and elevated 
   const preview = previewContext(ctx);
   expect(await preview.adminQuery!.list("books")).toEqual([{ title: "Private draft" }]);
   await expect(preview.adminQuery!.insert("books", {})).rejects.toThrow("PluginPreviewReadOnly");
-  await expect(preview.query.delete("books", {})).rejects.toThrow("PluginPreviewReadOnly");
+  await expect(preview.adminQuery!.delete("books", "1")).rejects.toThrow("PluginPreviewReadOnly");
   expect(preview.ai).toBeUndefined();
   expect(preview.cms).toBeUndefined();
   expect(writes).toBe(0);

@@ -17,6 +17,7 @@ export {
   checkPluginMedia,
   checkPluginValue,
   escapePluginText,
+  holdsNul,
   type PluginMediaFacts,
   pluginMediaId,
   richtextProblem,

@@ -81,6 +81,7 @@ import {
   type ValuePlace,
   valuePlaceOf,
 } from "./template-contexts.js";
+import { forgetOnNewStore, verdictStore } from "./verdict-store.js";
 
 type Element = DefaultTreeAdapterTypes.Element;
 type Attribute = Element["attrs"][number];
@@ -135,6 +136,46 @@ export function verifyRenderedPlaces(
   html: string,
   checks: readonly RenderedCheck[],
 ): RenderedVerification {
+  // #1875 (decision 4) — the verdict is a function of the rendered text and
+  // the checks alone: one render seen again (the same module with the same
+  // values, on many pages) is read once.
+  if (checks.length === 0 || html.length > VERIFIED_ENTRY_CHARS) return verifyAnew(html, checks);
+  const key = `${JSON.stringify(checks)}\u0000${html}`;
+  const hit = verified.get(key);
+  if (hit !== undefined) {
+    verified.delete(key);
+    verified.set(key, hit);
+    return hit;
+  }
+  const result = verifyAnew(html, checks);
+  verified.set(key, result);
+  verifiedChars += key.length;
+  for (const [oldest] of verified) {
+    if (verifiedChars <= VERIFIED_CACHE_CHARS) break;
+    verified.delete(oldest);
+    verifiedChars -= oldest.length;
+  }
+  return result;
+}
+
+/** How many characters of rendered text (with its checks) remembered verifications hold, at most. */
+const VERIFIED_CACHE_CHARS = 2 * 1024 * 1024;
+/** A render longer than this is verified every time: it would push out many others. */
+const VERIFIED_ENTRY_CHARS = VERIFIED_CACHE_CHARS / 16;
+/** Remembered verifications, least recently used first; never mutated once stored. */
+const verified = new Map<string, RenderedVerification>();
+let verifiedChars = 0;
+/** How many verifications with checks were worked out (not remembered), for tests. */
+let verifications = 0;
+
+/** Test hook: how many verifications with checks were worked out. */
+export function renderedVerificationCount(): number {
+  return verifications;
+}
+
+/** {@link verifyRenderedPlaces} without the remembered verdicts. */
+function verifyAnew(html: string, checks: readonly RenderedCheck[]): RenderedVerification {
+  if (checks.length > 0) verifications += 1;
   try {
     const on = verifyIn(html, checks, true);
     if (!/<noscript/i.test(html)) return on;
@@ -715,6 +756,7 @@ export function verifyPlacedValues(env: {
 /** How many rendered parts' ends {@link renderedEndsInContent} keeps: the chrome every page repeats. */
 const RENDERED_END_CACHE_SIZE = 256;
 const renderedEnds = new Map<string, boolean>();
+forgetOnNewStore(() => renderedEnds.clear());
 
 /**
  * #1822 — whether a part's rendered HTML (a placed module's render) ends in
@@ -734,7 +776,12 @@ export function renderedEndsInContent(html: string): boolean {
     renderedEnds.set(html, hit);
     return hit;
   }
-  const ends = verifyRenderedPlaces(html, []).endsInContent;
+  // #1875 D2 — a render the build's stored verdicts know ends in content
+  // (`verdict-store.ts`): the verdict reads nothing but the HTML.
+  const store = verdictStore();
+  const known = store?.knownClean("rendered-end", html) === true;
+  const ends = known || verifyRenderedPlaces(html, []).endsInContent;
+  if (!known && ends && store !== null) store.clean("rendered-end", html);
   renderedEnds.set(html, ends);
   if (renderedEnds.size > RENDERED_END_CACHE_SIZE) {
     const oldest = renderedEnds.keys().next().value;

@@ -5,6 +5,7 @@
 import { describe, expect, it } from "bun:test";
 import { classifyDatabaseTrouble } from "./database-trouble.js";
 import { PoolAcquireTimeoutError } from "./pool-guard.js";
+import { PoolDemand } from "./pool-pressure.js";
 
 /** A driver error the way Bun.SQL throws it, wrapped by drizzle. */
 const pgError = (errno: string, message: string) => {
@@ -14,8 +15,11 @@ const pgError = (errno: string, message: string) => {
 
 describe("classifyDatabaseTrouble", () => {
   it("knows the pool deadline", () => {
+    const pressure = new PoolDemand("admin", 5).snapshot();
     expect(
-      classifyDatabaseTrouble(new PoolAcquireTimeoutError("admin", "modules.list", 10_000)),
+      classifyDatabaseTrouble(
+        new PoolAcquireTimeoutError("admin", "modules.list", 10_000, pressure),
+      ),
     ).toBe("pool_wait_timeout");
   });
 

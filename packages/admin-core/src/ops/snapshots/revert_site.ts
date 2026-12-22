@@ -14,6 +14,7 @@ import {
   loadPageLayoutState,
   loadPageState,
   loadTemplateState,
+  moduleOriginSet,
   parseAndUpgradeListState,
   parseAndUpgradeListTypeState,
   parseAndUpgradeModuleState,
@@ -222,7 +223,8 @@ export const revertSiteOp = defineOperation({
           description = COALESCE(${t.description ?? null}::text, description),
           kind = COALESCE(${t.kind ?? null}::text, kind),
           type = ${t.type}, html = ${t.html},
-          css = ${t.css}, js = ${t.js}, deleted_at = ${t.deletedAt}, updated_at = now()
+          css = ${t.css}, js = ${t.js}, deleted_at = ${t.deletedAt},${moduleOriginSet(t.origin)}
+          updated_at = now()
         WHERE id = ${r.entity_id}::uuid
       `);
     }

@@ -76,7 +76,7 @@
                 type="checkbox"
                 name={field.arg}
                 class="mt-0.5 size-4"
-                checked={values[field.arg] === true}
+                defaultChecked={values[field.arg] === true}
               />
               <div class="grid gap-1">
                 <Label for={id}>{field.label}</Label>

@@ -2,8 +2,8 @@
 
 /**
  * #1757 — the rule family of the rendered pages: every rule of
- * ./page-rules.ts on each staged page of a fact batch, and one rule that
- * needs the site's robots.txt rules too:
+ * ./page-rules.ts on each staged page (from the content feed, #1843), and
+ * one rule that needs the site's robots.txt rules too:
  *
  * - `noindex-blocked` — a noindex page robots.txt keeps search engines
  *   from fetching. They never read its noindex and may keep listing the
@@ -11,14 +11,9 @@
  *   not indexing.
  */
 
-import type {
-  PluginAuditFinding,
-  PluginAuditPageFacts,
-  PluginContextTier1,
-  RobotsRules,
-} from "@caelo-cms/plugin-sdk";
+import type { PluginAuditFinding, PluginContextTier1, RobotsRules } from "@caelo-cms/plugin-sdk";
 import type { SeoAuditRule } from "../checks/index.js";
-import { isNoindex, pageFindings } from "./page-rules.js";
+import { pageFindings } from "./page-rules.js";
 import { mayFetch } from "./robots-match.js";
 
 /** The crawler whose group decides whether search engines read a page. */
@@ -35,61 +30,51 @@ async function robotsRules(ctx: PluginContextTier1): Promise<RobotsRules> {
   return r.robotsRules as RobotsRules;
 }
 
+/** Whether a search engine may fetch the page at `path`, as the build serves it. */
+function fetchable(rules: RobotsRules, path: string, style: "directory" | "no-extension"): boolean {
+  const served = style === "directory" && path !== "/" ? `${path}/` : path;
+  return mayFetch(rules, SEARCH_CRAWLER, served);
+}
+
+/** A page the site keeps out of search, as the plugin's page index holds it. */
+export interface NoindexPage {
+  readonly pageId: string;
+  readonly path: string;
+}
+
 /**
- * The style a page is served in, as crawlers request it: with the trailing
- * slash of a directory-style site (`/private/`), without it on a
- * no-extension one (`/private`). Facts name pages by their identity path,
- * so the style is read from a self-canonical page of the batch (every page
- * of a build shares it). Null when the batch shows none: then only a path
- * blocked in both spellings counts.
+ * The rule family over the staged pages: every rule of ./page-rules.ts on
+ * each page the content feed delivers (`page`), and, once per Stage audit,
+ * `noindex-blocked` over the pages the site keeps out of search (`site`):
+ * robots.txt is a site setting, so a change of it re-judges every noindex
+ * page without any page coming again. `noindexPages` reads them from the
+ * plugin's page index (the root wires it, ../rule-sets.ts).
  */
-export function servedPathStyle(
-  facts: readonly PluginAuditPageFacts[],
-): "directory" | "no-extension" | null {
-  for (const f of facts) {
-    const canonical = f.canonical;
-    if (f.path === "/" || canonical === null || canonical.path !== f.path) continue;
-    if (!URL.canParse(canonical.href)) continue;
-    return new URL(canonical.href).pathname.endsWith("/") ? "directory" : "no-extension";
-  }
-  return null;
+export function pagesAuditRule(
+  noindexPages: (ctx: PluginContextTier1) => Promise<readonly NoindexPage[]>,
+): SeoAuditRule {
+  return {
+    name: "pages",
+    page: ({ audit }) => pageFindings(audit),
+    async site(ctx, { pageUrlStyle }) {
+      const noindex = await noindexPages(ctx);
+      if (noindex.length === 0) return [];
+      const rules = await robotsRules(ctx);
+      const out: PluginAuditFinding[] = [];
+      for (const p of noindex) {
+        if (fetchable(rules, p.path, pageUrlStyle)) continue;
+        out.push({
+          rule: "noindex-blocked",
+          severity: "error",
+          pageId: p.pageId,
+          message: `noindex not seen: ${p.path} is noindex, but robots.txt keeps search engines from fetching it, so they never read the noindex and may keep listing its URL. Disallow stops crawling, not indexing.`,
+          fix: {
+            tool: "propose_set_site_seo",
+            hint: "Let crawlers reach the page (drop the Disallow that matches its path from robotsRules) until it is out of search; its noindex keeps it out.",
+          },
+        });
+      }
+      return out;
+    },
+  };
 }
-
-/** Whether a search engine may fetch the page at `path`, as it is served. */
-function fetchable(
-  rules: RobotsRules,
-  path: string,
-  style: "directory" | "no-extension" | null,
-): boolean {
-  const withSlash = path === "/" ? path : `${path}/`;
-  if (style === "directory") return mayFetch(rules, SEARCH_CRAWLER, withSlash);
-  if (style === "no-extension") return mayFetch(rules, SEARCH_CRAWLER, path);
-  return mayFetch(rules, SEARCH_CRAWLER, path) || mayFetch(rules, SEARCH_CRAWLER, withSlash);
-}
-
-/** The rule family over the staged pages' facts. */
-export const PAGE_AUDIT_RULE: SeoAuditRule = {
-  name: "pages",
-  async facts(ctx, { facts }) {
-    const out: PluginAuditFinding[] = [];
-    for (const f of facts) out.push(...pageFindings(f));
-    const noindex = facts.filter(isNoindex);
-    if (noindex.length === 0) return out;
-    const rules = await robotsRules(ctx);
-    const style = servedPathStyle(facts);
-    for (const f of noindex) {
-      if (fetchable(rules, f.path, style)) continue;
-      out.push({
-        rule: "noindex-blocked",
-        severity: "error",
-        pageId: f.pageId,
-        message: `noindex not seen: ${f.path} is noindex, but robots.txt keeps search engines from fetching it, so they never read the noindex and may keep listing its URL. Disallow stops crawling, not indexing.`,
-        fix: {
-          tool: "propose_set_site_seo",
-          hint: "Let crawlers reach the page (drop the Disallow that matches its path from robotsRules) until it is out of search; its noindex keeps it out.",
-        },
-      });
-    }
-    return out;
-  },
-};

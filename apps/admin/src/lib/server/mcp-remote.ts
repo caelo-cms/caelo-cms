@@ -316,11 +316,13 @@ export async function handleRemoteMcpRequest(
     });
   } catch (thrown) {
     // #1375 — the pool filled up between the gate in hooks.server.ts and
-    // this checkout: the same 429 the gate answers, not a 500.
+    // this checkout: the same 429 the gate answers, not a 500. #1772 — it
+    // says what the pool looked like when this wait ran out.
     if (thrown instanceof PoolAcquireTimeoutError) {
       return mcpBusyResponse(
         new URL(request.url).pathname,
         Math.ceil(POOL_BUSY_RETRY_AFTER_MS / 1000),
+        { pressure: thrown.pressure, waited: true },
       );
     }
     throw thrown;

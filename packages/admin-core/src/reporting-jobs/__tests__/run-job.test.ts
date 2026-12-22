@@ -44,16 +44,30 @@ function recording(answer: unknown = {}): ReportTransport & { sent: ReportEnvelo
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Until `holds`, or 10 s. The heartbeat tests wait for the beats they
+ * count instead of counting what fits into a fixed time: on a busy runner
+ * fewer do (the v0.12.38-rc.2 release gate saw two of three). A beat that
+ * never comes ends the wait at 10 s and fails the count.
+ */
+async function until(holds: () => boolean): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!holds() && Date.now() < deadline) await wait(5);
+}
+
+const heartbeats = (sent: readonly ReportEnvelope[]) =>
+  sent.filter((e) => e.action === "heartbeat").length;
+
 describe("runJobAttempt", () => {
   it("renews the lease while the main works, and stops renewing when it returns", async () => {
     const t = recording();
     const reporter = createJobReporter(ORDER, t);
-    const outcome = await runJobAttempt(reporter, () => wait(80), 15);
+    const outcome = await runJobAttempt(reporter, () => until(() => heartbeats(t.sent) >= 2), 15);
     expect(outcome).toBe("completed");
-    const beats = t.sent.filter((e) => e.action === "heartbeat").length;
+    const beats = heartbeats(t.sent);
     expect(beats).toBeGreaterThanOrEqual(2);
     await wait(60);
-    expect(t.sent.filter((e) => e.action === "heartbeat").length).toBe(beats);
+    expect(heartbeats(t.sent)).toBe(beats);
   });
 
   it("renews the lease while a report of the main waits for a slow answer", async () => {
@@ -64,7 +78,11 @@ describe("runJobAttempt", () => {
       label: "test",
       async send(envelope) {
         sent.push(envelope);
-        if (envelope.action === "source") await wait(100);
+        // The answer comes once three beats went out while it was awaited.
+        if (envelope.action === "source") {
+          const sourceAt = sent.length;
+          await until(() => heartbeats(sent.slice(sourceAt)) >= 3);
+        }
         return { status: 200, answer: { ok: true, value: {} } };
       },
     };

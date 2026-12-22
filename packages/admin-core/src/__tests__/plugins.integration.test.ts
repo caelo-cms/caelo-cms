@@ -14,14 +14,11 @@
  */
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { publicGrantTargets, schemaFromSpec } from "@caelo-cms/plugin-sandbox";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { DEFAULT_INSTALL_NAMES, type ExecutionContext } from "@caelo-cms/shared";
+import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { sql } from "drizzle-orm";
 import { registerAdminOps } from "../register.js";
-
-const LIVE_TARGET = publicGrantTargets(DEFAULT_INSTALL_NAMES.roles).live;
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -43,18 +40,18 @@ const helloManifest = {
   slug: HELLO_SLUG,
   version: "0.0.1",
   tier: 2,
-  schema: {
+  manifestFormat: 2,
+  tables: {
     greetings: {
-      id: "uuid",
-      page_id: "string",
-      locale: "string",
-      message: "string",
-      created_at: "timestamp",
+      description: "Greetings visitors leave on a page.",
+      columns: { page_id: "string", locale: "string", message: "string" },
+      direction: { collect: { within: "1h" } },
+      visitors: { insert: ["page_id", "locale", "message"] },
+      retention: { live: "30d" },
+      dailyCap: 1000,
     },
   },
-  tableKinds: { greetings: "visitor-state" },
   operations: ["submit", "list"],
-  hasStaticRender: false,
 };
 
 const helloSource = `
@@ -63,19 +60,11 @@ export default definePlugin({
   slug: "${HELLO_SLUG}",
   version: "0.0.1",
   tier: 2,
-  schema: {
-    greetings: {
-      id: "uuid",
-      page_id: "string",
-      locale: "string",
-      message: "string",
-      created_at: "timestamp",
-    },
-  },
-  tableKinds: { greetings: "visitor-state" },
+  manifestFormat: 2,
+  tables: {},
   operations: {
-    submit: async ({ query }, data) => query.insert("greetings", data),
-    list: async ({ query }, args) => query.list("greetings", args),
+    submit: async ({ adminQuery }, data) => adminQuery.insert("greetings", data),
+    list: async ({ adminQuery }, args) => adminQuery.list("greetings", args),
   },
 });
 `;
@@ -307,8 +296,7 @@ describe("plugins.activate", () => {
     expect(remaining).toHaveLength(0);
   });
 
-  it("provisionPluginPublicSchema actually creates the cms_public schema + table with FORCE RLS", async () => {
-    // Submit + read the plugin so we know its id.
+  it("provisionPluginPublicSchema creates the collect table's outside twin in cms_public with FORCE RLS", async () => {
     const submit = await execute(registry, adapter, aiCtx, "plugins.submit", {
       slug: HELLO_SLUG,
       version: "0.0.1",
@@ -318,17 +306,13 @@ describe("plugins.activate", () => {
     expect(submit.ok).toBe(true);
     if (!submit.ok) return;
     const pluginId = (submit.value as { pluginId: string }).pluginId;
-    const emitted = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: Object.fromEntries(
-        Object.keys(helloManifest.schema).map((t) => [t, "visitor-state" as const]),
-      ),
-      pluginId,
+    // The outside DDL activation provisions (prepare_activation's appliedSql).
+    const prep = await execute(registry, adapter, systemCtx, "plugins.prepare_activation", {
       slug: HELLO_SLUG,
-      schema: helloManifest.schema,
-      indexes: undefined,
     });
-    await adapter.provisionPluginPublicSchema({ pluginId, sql: emitted.sql });
+    if (!prep.ok) throw new Error(`prepare failed: ${prep.error.kind}`);
+    const emitted = prep.value as { schemaName: string; appliedSql: string };
+    await adapter.provisionPluginPublicSchema({ pluginId, sql: emitted.appliedSql });
 
     // Verify schema + table exist with FORCE RLS + per-plugin policy.
     const pub = adapter.rawPublic();

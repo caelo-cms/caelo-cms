@@ -14,7 +14,6 @@
  * the second pass.
  */
 
-import type { ListRenderDeps } from "./render-data.js";
 import type { ListPageContext } from "./resolve.js";
 
 /** Which page of the sequence a render shows, and how many there are. */
@@ -55,23 +54,4 @@ export function renderEveryPage<R extends PaginatedRender>(
     out.push(render({ page: n, pageCount: state.pageCount }));
   }
   return out;
-}
-
-/**
- * The render dependencies of a whole page sequence: an overview depends
- * on what any of its pages read (`render-deps.json` keeps one entry per
- * page id, follow-up pages included).
- */
-export function mergeListRenderDeps(all: readonly ListRenderDeps[]): ListRenderDeps {
-  const queries = new Map<string, ListRenderDeps["queries"][number]>();
-  for (const d of all) for (const q of d.queries) queries.set(JSON.stringify(q), q);
-  const union = (pick: (d: ListRenderDeps) => readonly string[]): string[] =>
-    [...new Set(all.flatMap(pick))].sort();
-  return {
-    lists: union((d) => d.lists),
-    listTypes: union((d) => d.listTypes),
-    queries: [...queries.values()],
-    pageTree: all.some((d) => d.pageTree),
-    pages: union((d) => d.pages),
-  };
 }

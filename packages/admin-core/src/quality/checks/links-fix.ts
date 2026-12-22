@@ -6,17 +6,26 @@
  * it without asking the operator).
  *
  * The rendered HTML says where a URL sits: inside a module root
- * (`data-caelo-module-id`), inside baked plugin output
- * (`data-caelo-plugin`), or in the page's chrome. The stored sources say
- * which layer holds it: a module's template, a content value of that
- * module, a layout, or a template. A URL inside a rendered list entry
- * (`data-caelo-list-item`, epic #1107) is stored in that entry: a shared
- * list's (`<listId>/<itemId>`) or a module field default's
- * (`local/<field>/<itemId>`); a placement's local list is a content value.
+ * (`data-caelo-module-id`), inside a page-data region of that module
+ * (`<!--caelo-src:…-->`, epic #1893), or in the page's chrome. The stored
+ * sources say which layer holds it: a module's template, a content value
+ * of that module, a plugin's rows, a layout, or a template. A URL inside
+ * a rendered list entry (`data-caelo-list-item`, epic #1107) is stored in
+ * that entry: a shared list's (`<listId>/<itemId>`) or a module field
+ * default's (`local/<field>/<itemId>`); a placement's local list is a
+ * content value.
+ *
+ * A region is a section of its module's template filled with the rows of
+ * a plugin's declared source. A URL the module's HTML spells out is the
+ * module's; any other URL there came with the rows (or a module value the
+ * section froze in), and the plugin-data build renders it again from the
+ * plugin's live rows after Publish live, so the fix goes to the plugin's
+ * data, never to the page.
  */
 
 import { truncateKeepingIds } from "@caelo-cms/shared";
 import type { FindingFix } from "./findings.js";
+import type { LinkRegion } from "./links-analysis.js";
 
 /** A module as the link check needs it. */
 export interface LinkModule {
@@ -38,7 +47,8 @@ export interface LinkLayout {
 export interface LinkPlace {
   readonly raw: string;
   readonly moduleId: string | null;
-  readonly pluginSlug: string | null;
+  /** The page-data region it sits in (`<!--caelo-src:…-->`), if any. */
+  readonly region: LinkRegion | null;
   /** The rendered list entry it sits in (`data-caelo-list-item`), if any. */
   readonly listItem?: string | null;
 }
@@ -50,7 +60,12 @@ export interface OriginContext {
 
 type Origin =
   | { readonly kind: "theme-asset" }
-  | { readonly kind: "plugin"; readonly slug: string }
+  | {
+      readonly kind: "plugin-rows";
+      readonly slug: string;
+      readonly source: string;
+      readonly module: LinkModule | null;
+    }
   | { readonly kind: "module-template"; readonly module: LinkModule }
   | { readonly kind: "module-value"; readonly module: LinkModule }
   | { readonly kind: "layout"; readonly layout: LinkLayout }
@@ -66,10 +81,22 @@ type Origin =
 const SHARED_ENTRY_RE = /^([0-9a-f-]{36})\/([0-9a-f-]{36})$/i;
 const DEFAULT_ENTRY_RE = /^local\/([a-z][a-z0-9_]*)\/([0-9a-f-]{36})$/i;
 
+/**
+ * The plugin rows a URL came with: its page-data region, unless the
+ * region's module spells the URL out in its own HTML (then the module's
+ * template holds it). Null outside every region.
+ */
+export function pluginRowsOf(place: LinkPlace, ctx: OriginContext): LinkRegion | null {
+  if (place.region === null) return null;
+  const module = place.moduleId ? ctx.modules.get(place.moduleId) : undefined;
+  return module?.html.includes(place.raw) ? null : place.region;
+}
+
 function originOf(place: LinkPlace, ctx: OriginContext): Origin {
   if (place.raw.includes("{{theme_")) return { kind: "theme-asset" };
-  if (place.pluginSlug) return { kind: "plugin", slug: place.pluginSlug };
   const module = place.moduleId ? ctx.modules.get(place.moduleId) : undefined;
+  const rows = pluginRowsOf(place, ctx);
+  if (rows) return { kind: "plugin-rows", ...rows, module: module ?? null };
   const shared = place.listItem ? SHARED_ENTRY_RE.exec(place.listItem) : null;
   if (shared?.[1] && shared[2]) return { kind: "list-entry", listId: shared[1], itemId: shared[2] };
   const local = place.listItem ? DEFAULT_ENTRY_RE.exec(place.listItem) : null;
@@ -91,8 +118,8 @@ export function describeOrigin(place: LinkPlace, ctx: OriginContext): string {
   switch (o.kind) {
     case "theme-asset":
       return "(an unbound theme asset)";
-    case "plugin":
-      return `in the output of plugin "${o.slug}"`;
+    case "plugin-rows":
+      return `in list "${o.source}" of plugin "${o.slug}"${o.module ? `, shown by module "${o.module.displayName}" (${o.module.id})` : ""}`;
     case "module-template":
       return `in the template of module "${o.module.displayName}" (${o.module.id})`;
     case "module-value":
@@ -140,11 +167,11 @@ export function fixFor(
         tool: "set_theme_asset",
         hint: clip(`bind the theme asset ${place.raw} with set_theme_asset, then Stage again`),
       };
-    case "plugin":
+    case "plugin-rows":
       return {
         tool: "get_plugin",
         hint: clip(
-          `plugin "${o.slug}" renders "${place.raw}": check its data and settings with get_plugin and change the URL there to ${to}; if the plugin builds the URL itself, report it with bug_report`,
+          `"${place.raw}" comes from the rows of list "${o.source}" of plugin "${o.slug}": change it to ${to} in the plugin's data with the tools get_plugin names, then Stage again${o.module ? `; if it is a content value of module "${o.module.displayName}" (${o.module.id}), set it with set_page_module_content_many instead` : ""}`,
         ),
       };
     case "module-template":

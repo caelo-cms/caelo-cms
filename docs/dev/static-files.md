@@ -12,7 +12,7 @@ Rules: `packages/shared/src/static-files.ts`. Ops: `packages/admin-core/src/ops/
 | Never | HTML, JavaScript, CSS, SVG: they would bypass "no raw HTML on pages" and the module and plugin rules (CLAUDE.md §2) |
 | Path ending | `.json`, `.txt`, `.csv`, `.xml` or none, and it must fit the type. A path without an ending takes any allowed type (`/.well-known/apple-app-site-association`) |
 | Size | 256 KiB per file, 50 files per site, 20 per write |
-| Reserved | any first segment starting with `_`, `api`, the files every build writes (`robots.txt`, `sitemap.xml`, `routing-manifest.json`, `cdn_manifest.json`, `render-deps.json`), `/.well-known/oauth-*`, `openid-configuration` and `acme-challenge`. `/.well-known/` is otherwise open; it is the only path that may start with a dot |
+| Reserved | any first segment starting with `_`, `api`, the files every build writes (`robots.txt`, `sitemap.xml`, `routing-manifest.json`, `cdn_manifest.json`), `/.well-known/oauth-*`, `openid-configuration` and `acme-challenge`. `/.well-known/` is otherwise open; it is the only path that may start with a dot |
 | JSON | must parse |
 | XML | no DOCTYPE, no stylesheet, no XHTML, SVG or MathML namespace, and no `xmlns` value spelled with character references |
 

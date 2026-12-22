@@ -17,8 +17,8 @@ export function previewContext(ctx: PluginContext | PluginContextTier1): PluginC
       delete: forbidden,
     });
   const author = ctx as PluginContextTier1;
+  const adminQuery = author.adminQuery;
   return Object.freeze({
-    query: query(ctx.query),
     api: Object.freeze({ list: forbidden, get: forbidden }),
     captcha: Object.freeze({ requireProof: forbidden }),
     theme: ctx.theme,
@@ -37,8 +37,21 @@ export function previewContext(ctx: PluginContext | PluginContextTier1): PluginC
           }),
         }
       : {}),
-    ...(author.adminQuery
-      ? { adminQuery: Object.freeze({ ...query(author.adminQuery), upsert: forbidden }) }
+    ...(adminQuery
+      ? {
+          adminQuery: Object.freeze({
+            ...query(adminQuery),
+            // Reads pass through, called on the host handle when used.
+            readAll: ((...a) => adminQuery.readAll(...a)) as typeof adminQuery.readAll,
+            readByKeys: ((...a) => adminQuery.readByKeys(...a)) as typeof adminQuery.readByKeys,
+            distinct: ((...a) => adminQuery.distinct(...a)) as typeof adminQuery.distinct,
+            upsert: forbidden,
+            insertMany: forbidden,
+            upsertMany: forbidden,
+            deleteMany: forbidden,
+            collectNow: forbidden,
+          }),
+        }
       : {}),
   });
 }

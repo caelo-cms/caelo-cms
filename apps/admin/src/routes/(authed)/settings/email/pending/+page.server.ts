@@ -4,7 +4,7 @@
  * v0.2.25 — Owner queue for AI-proposed email_config changes.
  *
  * Approve action collects per-transport secret(s) inline via the form
- * (smtpPassword / resendApiKey / sesAccessKeyId+sesSecretAccessKey).
+ * (smtpPassword / resendApiKey).
  * The proposal payload never contained a secret; the Owner-supplied
  * field is merged in at execute_proposal time.
  */
@@ -46,12 +46,7 @@ export const actions: Actions = {
     // is optional; the underlying handler validates that the
     // proposed transport's required secrets are actually present.
     const secrets: Record<string, string> = {};
-    for (const k of [
-      "smtpPassword",
-      "resendApiKey",
-      "sesAccessKeyId",
-      "sesSecretAccessKey",
-    ] as const) {
+    for (const k of ["smtpPassword", "resendApiKey"] as const) {
       const v = form.get(k);
       if (typeof v === "string" && v.length > 0) secrets[k] = v;
     }

@@ -26,6 +26,7 @@
    *                            live-site menu: this page live, the live
    *                            site, and whether live matches staging.
    */
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { pluginApprovals } from "#lib/plugin-approvals.svelte.js";
   import { Check, ChevronDown, ExternalLink, LoaderCircle } from "lucide-svelte";
   import { enhance, type SubmitFunction } from "$app/forms";
@@ -508,6 +509,20 @@
     >
       {staging ? "Staging…" : "Stage again"}
     </Button>
+    <!-- #1881 — a Stage builds the pages its changes reach and keeps the
+         rest; this builds every page and writes the build record anew. -->
+    <Button
+      type="submit"
+      name="rebuildAll"
+      value="1"
+      size="sm"
+      variant="ghost"
+      disabled={staging || publishing}
+      title="Build every page of staging again, not only the pages the changes reach"
+      data-testid="rebuild-all-btn"
+    >
+      Build everything again
+    </Button>
   </form>
 {/snippet}
 
@@ -601,6 +616,7 @@
             <li>
               <button
                 type="button"
+                disabled={untilHydrated()}
                 class="w-full rounded px-2 py-1.5 text-left hover:bg-accent"
                 title="Ask the AI to fix this one"
                 data-testid="quality-top-problem"

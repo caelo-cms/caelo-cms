@@ -65,6 +65,7 @@ jobs:
           #   platform (issue #794), so a sharp bump does not trip the gate.
           # - CC-BY-3.0 SPDX data files (attribution-only, not code) and pako's
           #   Zlib component.
+          # - MIT-0 for nodemailer, the admin's SMTP client (issue #1836).
           allow-dependencies-licenses: >-
             pkg:npm/@fontsource-variable/schibsted-grotesk,
             pkg:npm/@fontsource/ibm-plex-mono,
@@ -80,5 +81,6 @@ jobs:
             pkg:npm/@img/sharp-libvips-linuxmusl-x64,
             pkg:npm/spdx-exceptions,
             pkg:npm/spdx-ranges,
-            pkg:npm/pako
+            pkg:npm/pako,
+            pkg:npm/nodemailer
           comment-summary-in-pr: on-failure

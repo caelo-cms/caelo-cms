@@ -29,7 +29,7 @@
  * one's.
  */
 
-import type { PluginManifest } from "@caelo-cms/plugin-sdk";
+import { isDeclaredSource, type PluginManifest } from "@caelo-cms/plugin-sdk";
 
 /**
  * A composition point's reserved entry: the definition key that names the
@@ -80,9 +80,14 @@ export const RENDER_POINT_ENTRIES = Object.freeze({
 /** The name of a reserved entry. */
 export type RenderPointEntryName = keyof typeof RENDER_POINT_ENTRIES;
 
-/** Whether `value` (a manifest field) announces its point: `true` or a non-empty list. */
+/**
+ * Whether `value` (a manifest field) announces its point: `true`, or a
+ * list with an entry code answers. A declared list source (`from`, epic
+ * #1893) is read by the build from data, so it announces no entry.
+ */
 function announces(value: unknown): boolean {
-  return Array.isArray(value) ? value.length > 0 : value === true;
+  if (!Array.isArray(value)) return value === true;
+  return value.some((v) => typeof v !== "object" || v === null || !isDeclaredSource(v));
 }
 
 /** The reserved entries a reviewed manifest announces, in table order. */

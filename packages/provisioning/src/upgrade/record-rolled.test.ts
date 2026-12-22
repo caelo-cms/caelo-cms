@@ -9,7 +9,12 @@
 
 import { describe, expect, it } from "bun:test";
 import type { ImageDigests } from "../install-state.js";
-import { type RecordRolledDeps, recordRolledDigests } from "./record-rolled.js";
+import {
+  type RecordRolledDeps,
+  recordRolledDigests,
+  rolledRecordsOk,
+  unrecordedRecords,
+} from "./record-rolled.js";
 
 const DIGESTS: ImageDigests = {
   admin: `sha256:${"a".repeat(64)}`,
@@ -23,11 +28,13 @@ function deps(overrides: Partial<RecordRolledDeps> = {}) {
     recordInstall: (_digests, version) => {
       calls.push(`install ${version}`);
     },
-    pinStack: async () => {
-      calls.push("stack");
-      return { removedOverrides: [] };
+    stack: {
+      pin: async () => {
+        calls.push("stack");
+        return { removedOverrides: [] };
+      },
+      recovery: () => "  pulumi config set …",
     },
-    stackRecovery: () => "  pulumi config set …",
     installJsonLocation: "gs://acme-caelo-ops/install/install.json",
     log: {
       info: (message) => lines.push({ level: "info", message }),
@@ -42,7 +49,10 @@ function deps(overrides: Partial<RecordRolledDeps> = {}) {
 describe("recordRolledDigests", () => {
   it("records install.json and the stack config", async () => {
     const { d, calls, lines } = deps();
-    expect(await recordRolledDigests(DIGESTS, "0.10.53", d)).toBe(true);
+    const outcome = await recordRolledDigests(DIGESTS, "0.10.53", d);
+    expect(outcome).toEqual({ installJson: { ok: true }, stackConfig: { ok: true } });
+    expect(rolledRecordsOk(outcome)).toBe(true);
+    expect(unrecordedRecords(outcome)).toEqual([]);
     expect(calls).toEqual(["install 0.10.53", "stack"]);
     expect(lines.filter((l) => l.level === "error")).toEqual([]);
   });
@@ -53,7 +63,17 @@ describe("recordRolledDigests", () => {
         throw new Error("Could not write gs://acme-caelo-ops/install/install.json: 403");
       },
     });
-    expect(await recordRolledDigests(DIGESTS, "0.10.53", d)).toBe(false);
+    const outcome = await recordRolledDigests(DIGESTS, "0.10.53", d);
+    expect(rolledRecordsOk(outcome)).toBe(false);
+    // The outcome names the record that failed, and only that one.
+    expect(outcome.installJson).toEqual({
+      ok: false,
+      reason: "Could not write gs://acme-caelo-ops/install/install.json: 403",
+    });
+    expect(outcome.stackConfig).toEqual({ ok: true });
+    expect(unrecordedRecords(outcome)).toEqual([
+      "install.json (Could not write gs://acme-caelo-ops/install/install.json: 403)",
+    ]);
     const error = lines.find((l) => l.level === "error")?.message ?? "";
     expect(error).toContain("gs://acme-caelo-ops/install/install.json");
     expect(error).toContain(DIGESTS.admin);
@@ -68,7 +88,7 @@ describe("recordRolledDigests", () => {
         throw new Error("403");
       },
     });
-    expect(await recordRolledDigests(DIGESTS, null, d)).toBe(false);
+    expect(rolledRecordsOk(await recordRolledDigests(DIGESTS, null, d))).toBe(false);
     const error = lines.find((l) => l.level === "error")?.message ?? "";
     expect(error).toContain(DIGESTS.admin);
     expect(error).not.toContain('"releaseVersion":');
@@ -88,17 +108,77 @@ describe("recordRolledDigests", () => {
 
   it("a failed stack-config pin fails the upgrade too, with the commands to run", async () => {
     const { d, lines } = deps({
-      pinStack: async () => {
-        throw new Error("passphrase missing");
+      stack: {
+        pin: async () => {
+          throw new Error("passphrase missing");
+        },
+        recovery: () => "  pulumi config set …",
       },
     });
-    expect(await recordRolledDigests(DIGESTS, "0.10.53", d)).toBe(false);
+    const outcome = await recordRolledDigests(DIGESTS, "0.10.53", d);
+    expect(rolledRecordsOk(outcome)).toBe(false);
+    expect(outcome.installJson).toEqual({ ok: true });
+    expect(unrecordedRecords(outcome)).toEqual([
+      "the Pulumi stack config on this machine (passphrase missing)",
+    ]);
     expect(lines.find((l) => l.level === "error")?.message).toContain("pulumi config set");
+  });
+
+  it("regression v0.12.29: a Pulumi failure names Pulumi's own error, not the SDK's code: -2", async () => {
+    // The Automation API's CommandError, as the converge job got it from an
+    // unparsable Pulumi.yaml: the first line is the SDK's catch-all code.
+    const sdkError = new Error(
+      [
+        "code: -2",
+        " stdout: ",
+        " stderr: Command failed with exit code 255: pulumi stack select --stack production --non-interactive",
+        "error: could not unmarshal '/w/Pulumi.yaml': invalid YAML file: yaml: line 74: mapping values are not allowed in this context",
+        " err?: Error: Command failed with exit code 255",
+      ].join("\n"),
+    );
+    const { d, lines } = deps({
+      stack: {
+        pin: async () => {
+          throw sdkError;
+        },
+        recovery: () => "  pulumi config set …",
+      },
+    });
+    const outcome = await recordRolledDigests(DIGESTS, "0.12.29", d);
+    expect(outcome.stackConfig).toEqual({
+      ok: false,
+      reason:
+        "error: could not unmarshal '/w/Pulumi.yaml': invalid YAML file: yaml: line 74: mapping values are not allowed in this context",
+    });
+    const error = lines.find((l) => l.level === "error")?.message ?? "";
+    expect(error).toContain("invalid YAML file");
+    expect(error).not.toContain("code: -2");
+  });
+
+  it("a run that keeps no stack config (the converge job) records install.json and never pins", async () => {
+    const { d, calls, lines } = deps({ stack: null });
+    const outcome = await recordRolledDigests(DIGESTS, "0.12.29", d);
+    expect(outcome).toEqual({ installJson: { ok: true }, stackConfig: null });
+    expect(rolledRecordsOk(outcome)).toBe(true);
+    expect(calls).toEqual(["install 0.12.29"]);
+    expect(lines.filter((l) => l.level === "error")).toEqual([]);
+  });
+
+  it("with no stack config, a failed install.json write is the only failure named", async () => {
+    const { d } = deps({
+      stack: null,
+      recordInstall: () => {
+        throw new Error("403");
+      },
+    });
+    const outcome = await recordRolledDigests(DIGESTS, "0.12.29", d);
+    expect(rolledRecordsOk(outcome)).toBe(false);
+    expect(unrecordedRecords(outcome)).toEqual(["install.json (403)"]);
   });
 
   it("an unknown release version is recorded as none, with a warning, not a failure", async () => {
     const { d, calls, lines } = deps();
-    expect(await recordRolledDigests(DIGESTS, null, d)).toBe(true);
+    expect(rolledRecordsOk(await recordRolledDigests(DIGESTS, null, d))).toBe(true);
     expect(calls).toEqual(["install null", "stack"]);
     expect(lines.some((l) => l.level === "warn")).toBe(true);
   });

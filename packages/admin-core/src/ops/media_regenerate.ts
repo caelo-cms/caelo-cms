@@ -298,7 +298,8 @@ async function recordVariants(
     // Only while the asset still has no dimensions: a concurrent run or an
     // edit that set them keeps its values.
     await tx.execute(sql`
-      UPDATE media_assets SET width = ${pipeline.width}, height = ${pipeline.height}
+      UPDATE media_assets SET width = ${pipeline.width}, height = ${pipeline.height},
+                              updated_at = now()
       WHERE id = ${asset.id}::uuid AND width IS NULL
     `);
   }

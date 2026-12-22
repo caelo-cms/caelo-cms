@@ -9,7 +9,7 @@
  * This is the test that would have caught the two live defects the
  * gateway shipped with: `@caelo-cms/plugin-component-kit` missing from
  * the validator's import allowlist, and the SQL-keyword rule flagging
- * legitimate operation-name string literals ("comment_archive.insert") —
+ * legitimate operation-name string literals ("plugin_storage.insert") —
  * together those marked 5/6 plugins `failed` on every gateway boot.
  *
  * No DB required: the pipeline pieces under test are pure. The dists are

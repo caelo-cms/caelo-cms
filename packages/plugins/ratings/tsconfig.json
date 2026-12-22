@@ -10,9 +10,6 @@
   "references": [
     {
       "path": "../../plugin-sdk"
-    },
-    {
-      "path": "../../plugin-component-kit"
     }
   ],
   "exclude": ["**/*.test.ts", "**/dist", "**/node_modules"]

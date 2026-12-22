@@ -25,6 +25,8 @@
  */
 
 import { createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
+import { recordVisitorQuestion } from "@caelo-cms/plugin-host/gateway";
+import type { AiChatOperationManifest } from "@caelo-cms/plugin-sdk";
 import { z } from "zod";
 
 /** A conversation lives a day; after that its next question starts a new one. */
@@ -148,4 +150,32 @@ export function verifyHistory(
   }
   if (now - first.t0 > CONVERSATION_MAX_AGE_MS) return { ok: false, problem: "expired" };
   return { ok: true, turns };
+}
+
+/**
+ * Epic #1893 — keep a turn's question when the conversation declares
+ * `questions`: an insert into the plugin's collect table, through the
+ * Owner's switch, the drop patterns and the table's door
+ * (`recordVisitorQuestion`). Never throws: the visitor's answer does not
+ * wait for it or depend on it, and a failure is logged under the request.
+ */
+export async function keepQuestion(
+  slug: string,
+  op: AiChatOperationManifest,
+  question: string,
+  lang: string,
+  requestId: string,
+): Promise<void> {
+  if (!op.questions) return;
+  try {
+    const outcome = await recordVisitorQuestion({ slug, op, question, lang });
+    if (outcome === "too-many-today")
+      console.warn(
+        `[api-gateway] request ${requestId}: ai-chat question not kept: ${slug}.${op.questions.table} took its daily cap`,
+      );
+  } catch (e) {
+    console.error(
+      `[api-gateway] request ${requestId}: ai-chat question not kept: ${e instanceof Error ? e.message : String(e)}`,
+    );
+  }
 }

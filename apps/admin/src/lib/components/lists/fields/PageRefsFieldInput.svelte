@@ -11,6 +11,7 @@
    */
   import { ArrowDown, ArrowUp, X } from "lucide-svelte";
   import { Select } from "#lib/components/ui/select/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import type { FieldEditorContext } from "#lib/lists/field-context.js";
   import type { FieldInputSpec } from "#lib/lists/field-form.js";
 
@@ -72,10 +73,10 @@
           </span>
           {#if !disabled}
             {#if spec.multiple}
-              <button type="button" class="rounded p-1 hover:bg-accent" aria-label="Move up" onclick={() => move(i, -1)}><ArrowUp class="size-3.5" /></button>
-              <button type="button" class="rounded p-1 hover:bg-accent" aria-label="Move down" onclick={() => move(i, 1)}><ArrowDown class="size-3.5" /></button>
+              <button type="button" disabled={untilHydrated()} class="rounded p-1 hover:bg-accent" aria-label="Move up" onclick={() => move(i, -1)}><ArrowUp class="size-3.5" /></button>
+              <button type="button" disabled={untilHydrated()} class="rounded p-1 hover:bg-accent" aria-label="Move down" onclick={() => move(i, 1)}><ArrowDown class="size-3.5" /></button>
             {/if}
-            <button type="button" class="rounded p-1 text-destructive hover:bg-accent" aria-label="Remove" onclick={() => emit(chosen.filter((_, k) => k !== i))}><X class="size-3.5" /></button>
+            <button type="button" disabled={untilHydrated()} class="rounded p-1 text-destructive hover:bg-accent" aria-label="Remove" onclick={() => emit(chosen.filter((_, k) => k !== i))}><X class="size-3.5" /></button>
           {/if}
         </li>
       {/each}

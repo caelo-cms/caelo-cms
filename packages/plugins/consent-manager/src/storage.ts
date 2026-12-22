@@ -20,8 +20,6 @@ export interface SettingsRow {
   placeholder_module_slug: string;
   /** Last change to anything the cookie declaration shows (tags, policy). */
   declaration_updated_at: string | Date;
-  /** #1269 — when the stored value hosts were first filled on main; null before. */
-  value_hosts_filled_at?: string | Date | null;
 }
 
 export interface GuardRow {
@@ -46,12 +44,12 @@ export function cmsOf(ctx: unknown): CmsHandle {
   return cms;
 }
 
-/** The plugin's own cms_admin schema (`cms_admin_schema` grant). */
+/** The plugin's own tables (manifest format 2: no grant needed). */
 export function adminQueryOf(ctx: unknown): PluginAdminQuery {
   const q = (ctx as { adminQuery?: PluginAdminQuery }).adminQuery;
   if (!q) {
     throw new Error(
-      "consent-manager: ctx.adminQuery missing — the cms_admin_schema capability was not granted",
+      "consent-manager: ctx.adminQuery missing — the host did not attach the plugin's tables to this call",
     );
   }
   return q;

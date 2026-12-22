@@ -15,9 +15,10 @@
 
 import { createHash } from "node:crypto";
 import {
+  type DeclaredMailSend,
+  type DeclaredMailSendResult,
   isPublicOperationBusyError,
   isPublicOperationError,
-  type PageUrlStyle,
   type PluginContext,
   type PluginContextTier1,
   type PluginDefinition,
@@ -29,27 +30,30 @@ import {
 } from "@caelo-cms/plugin-sdk";
 import {
   type DatabaseAdapter,
-  execute,
   joinHeldTransaction,
   type OperationRegistry,
+  withCancellation,
 } from "@caelo-cms/query-api";
-import type { LiveBuildUrls, RenderImportView } from "@caelo-cms/shared";
+import type { RenderImportView } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { bakedDataPageIds, bakedDataTrigger } from "./baked-data-pages.js";
 import { type ExternalApproval, operatorHasPermission } from "./external-authorization.js";
+import type { SourceFetcher } from "./external-sources/fetch.js";
+import { refuseUnsignedMailLink } from "./mail/link.js";
 import { refuseMailUnsubscribeCall } from "./mail-link-token.js";
+import { runOperationHooks } from "./operation-hooks.js";
 import { previewContext } from "./preview-context.js";
 import type { PluginRowLocker } from "./private-storage.js";
 import { refusePublicCall, VISITOR_MESSAGE_MAX, visitorSafeResult } from "./public-contract.js";
+import type { PublicRunContext } from "./public-run-context.js";
 import { runDeclaredPublicOperation } from "./public-run-host.js";
 import {
-  emitPublicPluginOpEvent,
   isProjectionNotPublished,
   isPublicSideHost,
   unpublishedRegistryError,
 } from "./published-state.js";
 import type { PluginRenderFailure } from "./render-failures.js";
+import { invocationReads, type PluginRenderReads, trackInvocationReads } from "./render-reads.js";
 import { recordPluginError } from "./runtime-health.js";
 import {
   SANDBOX_ANSWER_BYTES,
@@ -57,6 +61,8 @@ import {
   type SandboxKind,
   type SandboxKindCarrier,
 } from "./sandbox-kind.js";
+import type { FetchedSourceDocument } from "./source-document.js";
+import { isTooManyTodayError } from "./tables/door.js";
 import { consumeExternalToolApproval } from "./tool-approval-binding.js";
 import type { AIProvider } from "./types.js";
 
@@ -200,7 +206,7 @@ export interface PluginHostInfra {
   /**
    * #1329 — the staging site's public database (cms_public_staging) as a
    * public-only adapter connected as admin_role: every load provisions a
-   * plugin's public tables there too (public-schemas.ts). The admin process
+   * plugin's outside tables there too (tables/provision.ts). The admin process
    * always has one (apps/admin query.ts refuses to start without it);
    * tests and tooling that never touch the staging database leave it out.
    */
@@ -208,42 +214,68 @@ export interface PluginHostInfra {
   readonly registry: OperationRegistry;
   /** Optional — only required if any active plugin requested `ai_provider`. */
   readonly aiProvider?: AIProvider;
-  /** P12 PR1.3 — optional outbound email transport. When omitted,
-   *  ctx.email.send falls back to a no-op stderr stub. */
-  readonly emailTransport?: EmailTransport;
   /**
-   * #1432 — what unsubscribe links need. Admin side: the live origin (null
-   * without a base URL) and the key, from cms_admin. Gateway: the key as the
-   * admin published it, and no origin, because a gateway only checks links.
+   * #1432 — the key mail links are signed with. Admin side: from cms_admin,
+   * to sign. Gateway: as the admin published it, to check.
    */
   readonly mailLinks?: () => Promise<{
-    readonly origin: string | null;
     readonly key: string | null;
+    /** Epic #1893 part C — the public database links of this side open in (the admin's: live). */
+    readonly environment: "live" | "staging";
   }>;
+  /** Epic #1893 part C — this side's sender of declared mails; absent where none is set up. */
+  readonly mailSender?: DeclaredMailSender;
   /** Takes the chat lock for a plugin row written on a branch. Required
    *  for any chat-origin private-storage write; admin-core supplies it
    *  (it owns chat locks). A branch write without it fails loudly. */
   readonly lockPluginRow?: PluginRowLocker;
+  /**
+   * #1990 — fetches the document of an external source through the admin's
+   * SSRF guard (admin-core external-sources/fetch.ts). Plugin code never
+   * reaches the network; the host makes the one request a declared source
+   * names. Absent where no source runs (the gateway, tests that fetch
+   * nothing): a run then fails and says so.
+   */
+  readonly fetchSourceDocument?: SourceFetcher;
 }
 
-/** Outbound email transport. Implementations live in the host process
- *  (apps/admin) and may wrap nodemailer / Resend / SES. */
+/** Outbound email transport: Resend or SMTP (`mail/transports/`), used by
+ *  the declared-mail sender of each side. */
 export interface EmailTransport {
   send(args: {
     to: string;
     subject: string;
     html: string;
+    /** The text part; every declared mail has one (epic #1893 part C). */
+    text?: string;
     replyTo?: string;
-    /** Extra mail headers; only the host sets them (#1432, mail-queue.ts). */
+    /** Extra mail headers; only the host's mail sender sets them (#1432, `mail/send.ts`). */
     headers?: Readonly<Record<string, string>>;
+    /** Cuts the send off (the gateway's bound inside a visitor's request). */
+    signal?: AbortSignal;
   }): Promise<{ messageId: string }>;
+}
+
+/**
+ * Epic #1893 part C — sends a plugin's declared mails (`ctx.email.send({
+ * mail })`) on this side: the gateway for a visitor's call, the admin for
+ * everything else (docs/dev/mail.md). Rendering, caps and the ledger are
+ * the sender's; the plugin names the mail and the data.
+ */
+export interface DeclaredMailSender {
+  send(
+    plugin: LoadedPlugin,
+    invocation: PluginInvocation,
+    args: DeclaredMailSend,
+  ): Promise<DeclaredMailSendResult>;
 }
 
 /** The capability factory is injected to break a circular import between
  *  dispatch + capabilities (capabilities call dispatch.runPluginOperation
  *  for `ctx.cms.call`-style cases). The loader sets this once at boot. */
-let makeContext: ((opts: MakeContextOpts) => Promise<PluginContext | PluginContextTier1>) | null =
-  null;
+let makeContext:
+  | ((opts: MakeContextOpts) => Promise<PluginContext | PluginContextTier1 | PublicRunContext>)
+  | null = null;
 
 interface MakeContextOpts {
   readonly plugin: LoadedPlugin;
@@ -253,14 +285,12 @@ interface MakeContextOpts {
   /** Visitor-facing context if dispatched from the API gateway. */
   readonly visitorContext?: VisitorDispatchContext;
   /** #1332 — the declared contract of the visitor call being served; its
-   *  `reads` / `writes` bound what `ctx.query` may touch. */
+   *  `reads` / `writes` bound which outside twins the run may touch. */
   readonly publicOperation?: PublicOperationDef;
-  /** #1333 — see `MakePluginContextOpts.publicTarget`. */
-  readonly publicTarget?: "live" | "staging";
-  /** #1495 — see `MakePluginContextOpts.liveUrls`. */
-  readonly liveUrls?: LiveBuildUrls;
   /** #1729 — see `MakePluginContextOpts.sandboxKind`. */
   readonly sandboxKind?: SandboxKind;
+  /** #1990 — see `MakePluginContextOpts.sourceDocument`. */
+  readonly sourceDocument?: FetchedSourceDocument;
 }
 
 /**
@@ -305,7 +335,7 @@ export interface VisitorDispatchContext {
 }
 
 export function setContextFactory(
-  fn: (opts: MakeContextOpts) => Promise<PluginContext | PluginContextTier1>,
+  fn: (opts: MakeContextOpts) => Promise<PluginContext | PluginContextTier1 | PublicRunContext>,
 ): void {
   makeContext = fn;
 }
@@ -330,12 +360,6 @@ export interface RunPluginOperationOpts {
    *  it would silently act as "main, nobody" — the defect §14.7 closes. */
   readonly invocation: PluginInvocation;
   /**
-   * #1333 — the public database `ctx.query` works on; live unless given.
-   * `"staging"` is for a worker declared `publicDatabases: "each"` and
-   * attaches no other handle (capabilities.ts).
-   */
-  readonly publicTarget?: "live" | "staging";
-  /**
    * #1729 — what a plugin's call is for, when the origin alone does not
    * say it: a change-journal batch or a rebuild chunk. For a sandboxed
    * (runtime-installed) plugin it picks the slot pool and time budget
@@ -351,7 +375,29 @@ export interface RunPluginOperationOpts {
    * checked against the same number by the point. Default: one line (1 MB).
    */
   readonly maxAnswerBytes?: number;
+  /**
+   * #1843 — the caller's cancellation: when it aborts (the request ended,
+   * the Stage was stopped, the audit was superseded), the plugin's running
+   * SQL is cancelled down to the statement and it starts no new
+   * transaction (query-api cancellation.ts). The call then fails.
+   */
+  readonly signal?: AbortSignal;
+  /**
+   * #1990 — host-only, for origin `source`: the document the host fetched
+   * for the source the invocation names. The call's context carries it as
+   * `ctx.source` and no storage, core, AI or mail handle.
+   */
+  readonly sourceDocument?: FetchedSourceDocument;
 }
+
+/** Epic #1893 — the origins a data import's apply call can have. */
+const IMPORT_ORIGINS: ReadonlySet<PluginInvocation["origin"]> = new Set([
+  "chat",
+  "owner-panel",
+  "approved",
+  "system",
+]);
+const IMPORT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * Reject an invocation that contradicts itself, loudly: a visitor call
@@ -373,21 +419,56 @@ export function assertInvocationConsistent(
   if (invocation.origin === "chat" && !invocation.chatBranchId) {
     throw new Error("PluginInvocationInvalid: a chat invocation needs the chat's branch");
   }
-  if (invocation.origin === "observer" && !invocation.stageRunId) {
-    throw new Error("PluginInvocationInvalid: an observer invocation needs its Stage's run id");
+  // #1843 — a feed call says which feed it belongs to, and nothing else
+  // does: what its handles allow depends on it (a draft call writes no
+  // collection), so a feed call without it is refused, never guessed.
+  if ((invocation.origin === "feed") !== (invocation.feed !== undefined)) {
+    throw new Error(
+      invocation.origin === "feed"
+        ? 'PluginInvocationInvalid: a content-feed call names its feed ("stage" or "draft")'
+        : `PluginInvocationInvalid: origin "${invocation.origin}" names a content feed; only a content-feed call does`,
+    );
+  }
+  // #1843 — a Stage's run binds collection writes to that Stage's index;
+  // only a stage-feed call a Stage's build makes may name one.
+  if (invocation.stageRunId && invocation.feed !== "stage") {
+    throw new Error(
+      `PluginInvocationInvalid: origin "${invocation.origin}"${invocation.feed ? ` (the ${invocation.feed} feed)` : ""} names a Stage run; only a stage-feed call of a Stage's build does`,
+    );
+  }
+  // Epic #1893 — a data import's apply call writes the import's rows: only
+  // an authoring call core makes for an import names one.
+  if (
+    invocation.importId !== undefined &&
+    (!IMPORT_ORIGINS.has(invocation.origin) || !IMPORT_ID_RE.test(invocation.importId))
+  ) {
+    throw new Error(
+      `PluginInvocationInvalid: origin "${invocation.origin}" names a data import; only the apply call of an import (a chat, the Owner's panel, an approved or a system call) names one, by the import's id`,
+    );
+  }
+  // #1990 — a source call names its source, and nothing else names one:
+  // the origin decides that the call's context holds the document alone.
+  if ((invocation.origin === "source") !== (invocation.source !== undefined)) {
+    throw new Error(
+      invocation.origin === "source"
+        ? "PluginInvocationInvalid: an external-source call names its source"
+        : `PluginInvocationInvalid: origin "${invocation.origin}" names an external source; only a source call does`,
+    );
   }
   if (invocation.origin === "batch" && (!invocation.batchRunId || invocation.stageRunId)) {
     throw new Error(
       "PluginInvocationInvalid: a batch invocation names its run (batchRunId) and no Stage run: its collection writes go to the next Stage",
     );
   }
-  // A branch is allowed for a chat, a branch preview render, and an
-  // approved action whose approver cannot publish (it stays in the chat).
+  // A branch is allowed for a chat, a branch preview render, an approved
+  // action whose approver cannot publish (it stays in the chat), and a
+  // draft-feed call about changes on that branch (#1843; never a Stage's).
   if (
     invocation.chatBranchId &&
     invocation.origin !== "chat" &&
     invocation.origin !== "render" &&
-    invocation.origin !== "approved"
+    invocation.origin !== "approved" &&
+    invocation.feed !== "draft"
   ) {
     throw new Error(
       `PluginInvocationInvalid: origin "${invocation.origin}" cannot carry a chat branch`,
@@ -446,7 +527,10 @@ export type RunPluginOperationResult =
           | "Rejected"
           // #1334 — the handler refused because the instance is at a
           // resource bound it guards (`PublicOperationBusyError`): a 503.
-          | "Busy";
+          | "Busy"
+          // Epic #1893 (amendment 2) — a table's door is closed for the
+          // day (`dailyCap`): a 429 the visitor's form words itself.
+          | "TooManyToday";
         readonly message: string;
       };
     };
@@ -510,11 +594,19 @@ export interface RenderScope {
    * pass as `invocation.renderId`, so a plugin can read its data once per
    * pass instead of once per composition point. Set it only on a scope
    * that lives for exactly one pass (the editor preview creates one per
-   * render, a build one per build for its per-batch `list-resolve`
-   * calls, #1307); a long-lived scope such as {@link MAIN_RENDER} leaves
-   * it out, because a plugin would then reuse reads across passes.
+   * render); a long-lived scope such as {@link MAIN_RENDER} leaves it out,
+   * because a plugin would then reuse reads across passes. A build names
+   * its pass with {@link buildPassId} instead: a render with a `renderId`
+   * has the preview's time budget (`sandboxKindOf`).
    */
   readonly renderId?: string;
+  /**
+   * #1843 — one id per build, handed to every plugin call of it as
+   * `invocation.buildPassId` (its render points and page batches), so a
+   * plugin reads what does not depend on the page batch once per build.
+   * `localBuildPluginServicesFor` sets it.
+   */
+  readonly buildPassId?: string;
   /**
    * #650 — the public origin a static build renders for (see
    * `PluginInvocation.siteBaseUrl`). Unset outside a build: core then
@@ -523,25 +615,46 @@ export interface RenderScope {
   readonly siteBaseUrl?: string;
   /**
    * Which imported rows the render shows (`PluginInvocation.importView`,
-   * docs/data-imports.md): a build's own run, or `live` for a plugin-data
-   * build. Unset outside a build.
+   * docs/data-imports.md): the build's own run. Unset outside a build; the
+   * plugin-data build calls no plugin.
    */
   readonly importView?: RenderImportView;
+  /**
+   * Epic #1872 (#1878) — a build's per-page render call: what the plugin's
+   * code reads under it is noted here (render-reads.ts). Unset elsewhere.
+   */
+  readonly reads?: PluginRenderReads;
 }
 
 /** A render of the deployed site / live state: no branch. */
 export const MAIN_RENDER: RenderScope = Object.freeze({ chatBranchId: null });
 
+/**
+ * `scope` as a pass of its own: a plugin's per-pass memo starts empty for
+ * the calls made under it. The pass keeps its kind — an editor preview's
+ * gets a new `renderId`, any other render (a build, a Stage audit, a link
+ * migration) a new `buildPassId` — because the kind decides the time a
+ * runtime-installed plugin has for the call (`sandboxKindOf`): a build's
+ * call under a `renderId` had the preview's 5 s (#1843).
+ */
+export function ownPass(scope: RenderScope): RenderScope {
+  const id = crypto.randomUUID();
+  return scope.renderId ? { ...scope, renderId: id } : { ...scope, buildPassId: id };
+}
+
 /** The invocation a render-time plugin call runs under. */
 export function renderInvocation(scope: RenderScope): PluginInvocation {
-  return {
+  const invocation: PluginInvocation = {
     origin: "render",
     actorId: hostSystemActorId(),
     ...(scope.chatBranchId ? { chatBranchId: scope.chatBranchId } : {}),
     ...(scope.renderId ? { renderId: scope.renderId } : {}),
+    ...(scope.buildPassId ? { buildPassId: scope.buildPassId } : {}),
     ...(scope.siteBaseUrl ? { siteBaseUrl: scope.siteBaseUrl } : {}),
     ...(scope.importView ? { importView: scope.importView } : {}),
   };
+  if (scope.reads) trackInvocationReads(invocation, scope.reads);
+  return invocation;
 }
 
 /**
@@ -621,6 +734,8 @@ async function runPluginOperationNow(
       },
     };
   }
+  // #1878 — a build's per-page call: the plugin's answer is part of pages.
+  invocationReads(opts.invocation)?.answered(plugin.pluginId, plugin.slug);
   // #1254 — a sandboxed (Tier-2) plugin answers over a subprocess round
   // trip; run at render time inside a held transaction, it would keep the
   // holder idle in transaction for as long as the sandbox takes. Its render
@@ -650,21 +765,33 @@ async function runPluginOperationNow(
       : undefined;
   const handler: ((ctx: PluginContext, args: unknown) => unknown) | undefined = declared
     ? (ctx, args) => {
+        const tables = plugin.definition.tables;
+        // Epic #1893 — a run reaches the outside twins of the plugin's
+        // tables, which only the gateway's context carries.
+        if (!("query" in ctx))
+          throw new Error(
+            `${opts.operationName}: a public operation runs on the API gateway, which holds the outside twins of the plugin's tables; this host does not`,
+          );
+        const runCtx = ctx as PublicRunContext;
         if (opts.visitorContext)
           return runDeclaredPublicOperation(
             declared,
-            ctx as PluginContextTier1,
+            runCtx,
             args,
             plugin.pluginId,
+            { pluginId: plugin.pluginId, pluginSlug: opts.pluginSlug },
+            tables,
           );
         const parsed = declared.input.safeParse(args);
         if (!parsed.success)
           throw new Error(`${opts.operationName}: the input does not match its declared schema`);
         return runDeclaredPublicOperation(
           declared,
-          ctx as PluginContextTier1,
+          runCtx,
           parsed.data,
           plugin.pluginId,
+          undefined,
+          tables,
         );
       }
     : opts.visitorContext
@@ -717,6 +844,14 @@ async function runPluginOperationNow(
       ? await refuseMailUnsubscribeCall(plugin, cachedInfra, args)
       : null;
     if (unsigned) return { ok: false, error: unsigned };
+    // Epic #1893 part C — an operation a declared mail links to takes only
+    // a token the host signed for it and this environment; it gets the
+    // bare token (mail/link.ts).
+    const linked = unsubscribes
+      ? { ok: true as const, args }
+      : await refuseUnsignedMailLink(plugin, cachedInfra, opts.operationName, args);
+    if (!linked.ok) return { ok: false, error: linked.error };
+    args = linked.args as typeof args;
     // #1332 — the declared contract runs before the handler: the captcha
     // the operation requires, then the visitor's input against its schema.
     const refused = refusePublicCall(
@@ -826,14 +961,25 @@ async function runPluginOperationNow(
   let ctx: PluginContext | PluginContextTier1;
   try {
     assertInvocationConsistent(opts.invocation, opts.visitorContext);
+    // #1990 — a source call runs the operation its source declares, and no
+    // other: the narrow context of origin `source` is that operation's.
+    if (opts.invocation.origin === "source") {
+      const declared = (plugin.definition.externalSources ?? []).find(
+        (s) => s.name === opts.invocation.source,
+      );
+      if (declared?.operation !== opts.operationName)
+        throw new Error(
+          `a source call of "${opts.invocation.source}" runs the operation that source declares, not "${opts.operationName}"`,
+        );
+    }
     ctx = await makeContext({
       plugin,
       infra: cachedInfra,
       visitorContext: opts.visitorContext,
       invocation: opts.invocation,
       ...(publicOperation ? { publicOperation } : {}),
-      ...(opts.publicTarget ? { publicTarget: opts.publicTarget } : {}),
       ...(opts.sandboxKind ? { sandboxKind: opts.sandboxKind } : {}),
+      ...(opts.sourceDocument ? { sourceDocument: opts.sourceDocument } : {}),
     });
   } catch (e) {
     if (isProjectionNotPublished(e)) {
@@ -865,10 +1011,9 @@ async function runPluginOperationNow(
     ctx = Object.assign({}, ctx, marked);
   }
   try {
-    const value = await handler(
-      opts.readOnlyPreview ? previewContext(ctx) : (ctx as PluginContext),
-      args,
-    );
+    // #1843 — every transaction the handler's calls open stops with the caller.
+    const handlerCtx = opts.readOnlyPreview ? previewContext(ctx) : (ctx as PluginContext);
+    const value = await withCancellation(opts.signal, async () => handler(handlerCtx, args));
     if (opts.readOnlyPreview) return { ok: true, value };
     // #1212 — a render call only reads (its storage writes are refused,
     // capabilities.ts), and the preview makes several per view of a page:
@@ -876,38 +1021,17 @@ async function runPluginOperationNow(
     // of its own per call. A failing one still lands in the plugin's error
     // log below.
     if (opts.invocation.origin === "render") return { ok: true, value };
+    // #635 — the public side (no cms_admin login) records no op event: the
+    // authoring audit trail lives in cms_admin, where the public side must
+    // not forge rows, and the admin reads nothing back from visitor calls
+    // (#1895: page data reaches the live HTML through the change journal of
+    // the collected rows, plugin-data/page-data-marks.ts). The gateway's
+    // request log keeps the visitor call.
+    if (isPublicSideHost(cachedInfra)) return { ok: true, value };
     // v0.2.16 — emit an audit_events row so plugin write ops (e.g.
     // `comments.moderate`) show in the operator's audit trail.
     // Best-effort: failure to audit doesn't fail the op.
     try {
-      // #635 — on the public side (no cms_admin login) the record lands in
-      // cms_public, where the admin reads it back only as untrusted hints.
-      if (isPublicSideHost(cachedInfra)) {
-        // #1338 — the admin reads these rows for one purpose only: the
-        // re-bake hint of a declared baked-data trigger (#1155). Any other
-        // call would be a write per visitor request that nobody reads, on
-        // the database every environment shares.
-        if (!bakedDataTrigger(plugin.definition.bakedData, opts.operationName)) {
-          return { ok: true, value };
-        }
-        await emitPublicPluginOpEvent(cachedInfra, {
-          pluginId: plugin.pluginId,
-          actorId: plugin.pluginActorId,
-          operation: `${plugin.slug}.${opts.operationName}`,
-          inputHash: auditInputDigest(opts.args),
-          entityId: extractEntityId(value),
-          // #1155 — the page a declared baked-data trigger changed; the
-          // admin reads it back as an untrusted hint, never as a fact.
-          pageId:
-            bakedDataPageIds(
-              plugin.definition.bakedData,
-              opts.operationName,
-              { args: opts.args, result: value },
-              { single: true },
-            )[0] ?? null,
-        });
-        return { ok: true, value };
-      }
       await emitPluginAuditRow(cachedInfra.adapter, {
         actorId: plugin.pluginActorId,
         operation: `${plugin.slug}.${opts.operationName}`,
@@ -918,7 +1042,17 @@ async function runPluginOperationNow(
     } catch {
       // Audit failure shouldn't surface to the visitor / caller.
     }
-    await markBakedPagesStale(plugin, opts.operationName, opts.args, value);
+    // Epic #1893 — the admin's after-success work (mails) is registered,
+    // never named here (operation-hooks.ts).
+    await runOperationHooks({
+      plugin,
+      operation: opts.operationName,
+      args: opts.args,
+      result: value,
+      infra: cachedInfra,
+      systemActorId: hostSystemActorId(),
+      invocation: opts.invocation,
+    });
     return { ok: true, value };
   } catch (e) {
     if (
@@ -957,6 +1091,9 @@ async function runPluginOperationNow(
         error: { kind: "Busy", message: e.message.slice(0, VISITOR_MESSAGE_MAX) },
       };
     }
+    if (publicOperation && isTooManyTodayError(e)) {
+      return { ok: false, error: { kind: "TooManyToday", message: e.message } };
+    }
     if (publicOperation && isPublicOperationError(e)) {
       return {
         ok: false,
@@ -989,56 +1126,6 @@ async function runPluginOperationNow(
       },
     };
   }
-}
-
-/** The admin op that records stale bakes (admin-core `ops/plugin-data.ts`). */
-const MARK_BAKED_PAGES_OP = "plugin_data.mark_pages";
-
-/**
- * #1155 — after a declared baked-data trigger succeeded in the admin, ask
- * the next plugin-data build to re-bake the pages it names. The operation
- * already happened, so a failure to record this is not the caller's: the
- * item is live through the delta feed either way, and only its bake waits
- * for the next Stage. It is recorded under the plugin (#1008), never
- * swallowed.
- */
-async function markBakedPagesStale(
-  plugin: LoadedPlugin,
-  operationName: string,
-  args: unknown,
-  result: unknown,
-): Promise<void> {
-  if (!cachedInfra) return;
-  const pageIds = bakedDataPageIds(plugin.definition.bakedData, operationName, {
-    args,
-    result,
-  });
-  if (pageIds.length === 0) return;
-  const infra = cachedInfra;
-  const fail = async (message: string): Promise<void> => {
-    await recordPluginError({
-      infra,
-      systemActorId: hostSystemActorId(),
-      slug: plugin.slug,
-      pluginId: plugin.pluginId,
-      phase: "operation",
-      error: new Error(
-        `"${operationName}" succeeded, but its pages were not queued for a plugin-data build: ${message}. They get the new data with the next Stage and Publish live.`,
-      ),
-    });
-  };
-  if (!infra.registry.has(MARK_BAKED_PAGES_OP)) {
-    await fail(`the admin registers no ${MARK_BAKED_PAGES_OP} operation`);
-    return;
-  }
-  const r = await execute(
-    infra.registry,
-    infra.adapter,
-    { actorId: hostSystemActorId(), actorKind: "system", requestId: `baked-data-${plugin.slug}` },
-    MARK_BAKED_PAGES_OP,
-    { pluginId: plugin.pluginId, pageIds, source: "operation" },
-  );
-  if (!r.ok) await fail(JSON.stringify(r.error));
 }
 
 /** Field names whose values are redacted before the audit digest is taken. */
@@ -1133,97 +1220,4 @@ function extractEntityId(result: unknown): string | null {
   // Generic fallback.
   if (typeof r.id === "string" && /^[0-9a-f-]{36}$/i.test(r.id)) return r.id;
   return null;
-}
-
-/**
- * P13 — invoke the plugin's `staticRender(ctx, {pageId, pageUrlStyle, lang})`
- * function via the same context factory used by ordinary ops. Returns
- * `null` when the plugin doesn't declare a staticRender. Used by the
- * static generator's plugin pass to bake plugin-emitted HTML at deploy.
- */
-export async function runPluginStaticRender(opts: {
-  pluginSlug: string;
-  pageId: string;
-  pageUrlStyle: PageUrlStyle;
-  /** The page's document language (`<html lang>`), #1511. */
-  lang: string;
-  invocation: PluginInvocation;
-  /** #1495 — a plugin-data build: page URLs come from the live build. */
-  liveUrls?: LiveBuildUrls;
-}): Promise<string | null> {
-  const plugin = loadedPlugins.bySlug(opts.pluginSlug);
-  if (!plugin) return null;
-  const render = plugin.definition.staticRender;
-  if (typeof render !== "function") return null;
-  if (!cachedInfra || !makeContext) {
-    throw new Error("plugin host not bootstrapped");
-  }
-  assertInvocationConsistent(opts.invocation, undefined);
-  const ctx = await makeContext({
-    plugin,
-    infra: cachedInfra,
-    invocation: opts.invocation,
-    ...(opts.liveUrls ? { liveUrls: opts.liveUrls } : {}),
-  });
-  const out = await render(ctx as PluginContext, {
-    pageId: opts.pageId,
-    pageUrlStyle: opts.pageUrlStyle,
-    lang: opts.lang,
-  });
-  return typeof out === "string" ? out : "";
-}
-
-/**
- * P13 perf-pass — invoke the plugin's `metaSignatureBatch(...)` to
- * resolve N page signatures in ONE call. Returns a Map keyed
- * by pageId. Empty Map when the plugin doesn't declare the batch
- * variant — caller falls back to per-page `runPluginMetaSignature`.
- */
-export async function runPluginMetaSignatureBatch(opts: {
-  pluginSlug: string;
-  pageIds: ReadonlyArray<string>;
-  invocation: PluginInvocation;
-}): Promise<ReadonlyMap<string, string>> {
-  const plugin = loadedPlugins.bySlug(opts.pluginSlug);
-  if (!plugin) return new Map();
-  const sig = (plugin.definition as { metaSignatureBatch?: unknown }).metaSignatureBatch;
-  if (typeof sig !== "function") return new Map();
-  if (!cachedInfra || !makeContext) {
-    throw new Error("plugin host not bootstrapped");
-  }
-  assertInvocationConsistent(opts.invocation, undefined);
-  const ctx = await makeContext({ plugin, infra: cachedInfra, invocation: opts.invocation });
-  const out = await (
-    sig as (
-      c: unknown,
-      a: { pageIds: ReadonlyArray<string> },
-    ) => Promise<ReadonlyMap<string, string>> | ReadonlyMap<string, string>
-  )(ctx, { pageIds: opts.pageIds });
-  return out instanceof Map ? out : new Map();
-}
-
-/**
- * P13 audit fix #4 — invoke the plugin's `metaSignature(...)` to fold
- * its data-change signal into the static_bakes cache key. Returns the
- * plugin's own signature string (any shape — opaque to the cache).
- * Returns "" when the plugin doesn't declare metaSignature.
- */
-export async function runPluginMetaSignature(opts: {
-  pluginSlug: string;
-  pageId: string;
-  invocation: PluginInvocation;
-}): Promise<string> {
-  const plugin = loadedPlugins.bySlug(opts.pluginSlug);
-  if (!plugin) return "";
-  const sig = (plugin.definition as { metaSignature?: unknown }).metaSignature;
-  if (typeof sig !== "function") return "";
-  if (!cachedInfra || !makeContext) {
-    throw new Error("plugin host not bootstrapped");
-  }
-  assertInvocationConsistent(opts.invocation, undefined);
-  const ctx = await makeContext({ plugin, infra: cachedInfra, invocation: opts.invocation });
-  const out = await (sig as (c: unknown, a: { pageId: string }) => Promise<string> | string)(ctx, {
-    pageId: opts.pageId,
-  });
-  return typeof out === "string" ? out : "";
 }

@@ -42,13 +42,13 @@ describe("builtPageOutputPath", () => {
 });
 
 describe("notFoundPageBuildError", () => {
-  const base = { notFoundPageId: NOT_FOUND_ID, env: "production" as const, incremental: false };
+  const base = { notFoundPageId: NOT_FOUND_ID, env: "production" as const };
 
   it("passes when the designated page is in the build", () => {
     expect(notFoundPageBuildError({ ...base, builtPageIds: [OTHER_ID, NOT_FOUND_ID] })).toBeNull();
   });
 
-  it("fails a full staging/production build whose designated page is missing, naming the fix", () => {
+  it("fails a staging/production build whose designated page is missing, naming the fix", () => {
     for (const env of ["staging", "production"] as const) {
       const msg = notFoundPageBuildError({ ...base, env, builtPageIds: [OTHER_ID] });
       expect(msg).toContain("designated 404 page");
@@ -57,12 +57,11 @@ describe("notFoundPageBuildError", () => {
     }
   });
 
-  it("does not fire without a designation, on dev, or on incremental builds", () => {
+  it("does not fire without a designation, or on dev", () => {
     expect(
       notFoundPageBuildError({ ...base, notFoundPageId: null, builtPageIds: [OTHER_ID] }),
     ).toBeNull();
     expect(notFoundPageBuildError({ ...base, env: "dev", builtPageIds: [] })).toBeNull();
-    expect(notFoundPageBuildError({ ...base, incremental: true, builtPageIds: [] })).toBeNull();
   });
 });
 

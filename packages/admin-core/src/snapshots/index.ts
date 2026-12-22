@@ -13,12 +13,14 @@ export {
   loadModuleState,
   loadModuleStateWithBranchOverlay,
   loadPageLayoutState,
+  loadPageLayoutStatesWithBranchOverlay,
   loadPageLayoutStateWithBranchOverlay,
   loadPageState,
   loadPageStateWithBranchOverlay,
   loadTemplateState,
 } from "./load.js";
 
+export { type ModuleOriginColumns, moduleOriginOf, moduleOriginSet } from "./module-origin.js";
 export { classifySeverity, defaultTemplateBlockIsHeader } from "./severity.js";
 export {
   parseAndUpgradeListState,

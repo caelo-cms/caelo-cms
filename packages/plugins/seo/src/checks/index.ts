@@ -1,35 +1,39 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * The seo plugin's Stage-audit contribution (core's `auditFindingsOperation`
- * hook, epic #1751). Only objective rules are findings, and an `error`
+ * The seo plugin's Stage-audit contribution (epic #1751; on the content
+ * feed since #1843). Only objective rules are findings, and an `error`
  * blocks Publish live until it is fixed or accepted; rules of thumb are
  * write hints (`../hints/`), never findings (maintainer decision
  * 2026-11-26).
  *
- * Every rule family is one {@link SeoAuditRule} in {@link SEO_AUDIT_RULES},
- * each in a file of its own under `checks/`. The runner below is the I/O
- * contract with core, shared by all of them:
+ * Every rule family is one {@link SeoAuditRule} in {@link SEO_AUDIT_RULES}
+ * (and the families of the feature folders, `../rule-sets.ts`), each in a
+ * file of its own. A family has up to two parts:
  *
- * - The first call carries every staged page and no facts. Each rule's
- *   `site` part runs there, once per Stage: it reads site-wide data (the
- *   page types, the vocabularies) exactly once.
- * - When any rule has a `facts` part, the first answer asks for the facts
- *   of every page in batches of {@link MAX_AUDIT_FACT_BATCH_PAGES}, with
- *   `batchPages: "own"`: a batch call then carries only its own pages, so
- *   it costs the same on a site of 50 pages and one of 50,000 (#1721).
- *   Core makes up to four batch calls at once, so a `facts` part reads
- *   only what its batch's pages name.
+ * - `page` — the findings of ONE staged page from what the content feed
+ *   hands the plugin: the page's audit facts and output facts, and the
+ *   run's inputs (the schema mappings, the vocabularies' topic pages).
+ *   Pure, no reads: the feed handler (`../feed.ts`) runs it for every page
+ *   a Stage or a full pass delivers, core stores the findings per page,
+ *   and the audit reads them without calling the plugin. A page that did
+ *   not change keeps its findings.
+ * - `site` — findings that span pages or read site settings (titles two
+ *   pages share, robots.txt against noindex pages, author pages), in the
+ *   ONE whole-site call per Stage audit (`siteAuditOperation`), after the
+ *   feed has delivered every page: it reads the plugin's own rows the feed
+ *   keeps, or a site-wide read once.
  */
 
-import {
-  MAX_AUDIT_FACT_BATCH_PAGES,
-  type PluginAuditFinding,
-  type PluginAuditFindingsArgs,
-  type PluginAuditPageFacts,
-  type PluginContextTier1,
-  z,
+import type {
+  PageOutputFacts,
+  PluginAuditFinding,
+  PluginAuditPageFacts,
+  PluginContextTier1,
+  PluginSiteAuditArgs,
 } from "@caelo-cms/plugin-sdk";
+import { FEED_FINDINGS_PER_PAGE, z } from "@caelo-cms/plugin-sdk";
+import type { SchemaMapping } from "../schema/mapping.js";
 
 type Ctx = PluginContextTier1;
 
@@ -43,24 +47,44 @@ export interface StagedPage {
 export interface SiteAuditInput {
   readonly pages: readonly StagedPage[];
   /** The Stage's deploy run. */
-  readonly runId: string | undefined;
+  readonly runId: string;
+  /** How the build serves page URLs (a Disallow matches the served spelling). */
+  readonly pageUrlStyle: "directory" | "no-extension";
 }
 
-/** What a rule's `facts` part reads: one batch of staged pages and their facts. */
-export interface FactsAuditInput {
-  readonly facts: readonly PluginAuditPageFacts[];
-  /** The audit run, for `quality_audits.staged_pages` (a page outside the batch, by id or path). */
-  readonly auditRunId: string | undefined;
+/** One page as a rule's `page` part reads it. */
+export interface FeedAuditPage {
+  /** What the audit reads of its HTML. */
+  readonly audit: PluginAuditPageFacts;
+  /** Its output facts: page type, terms, noindex, links with their target pages. */
+  readonly output: PageOutputFacts;
+}
+
+/** A term with its topic page, as the vocabularies of the run name it. */
+export interface TopicLink {
+  readonly name: string;
+  /** The topic page's id (a page reference), or null for a path. */
+  readonly pageId: string | null;
+  /** The topic page's path, when known (a path link, or the page's own row). */
+  readonly path: string | null;
+}
+
+/** What a rule's `page` part reads of the run: read once per call by the feed handler. */
+export interface FeedRunContext {
+  /** Per page type slug, its schema mapping. */
+  readonly mappings: ReadonlyMap<string, SchemaMapping>;
+  /** Per `<vocabulary slug>/<term id>`, the term's topic page (terms without one are absent). */
+  readonly topics: ReadonlyMap<string, TopicLink>;
 }
 
 /** One family of objective rules. */
 export interface SeoAuditRule {
   /** Names the family in an error (`structured-data`, `topic-pages`). */
   readonly name: string;
-  /** Findings from site-wide data, on the first call. */
+  /** Findings across the site, in the one whole-site call per Stage audit. */
   readonly site?: (ctx: Ctx, input: SiteAuditInput) => Promise<readonly PluginAuditFinding[]>;
-  /** Findings from the rendered pages, once per fact batch. */
-  readonly facts?: (ctx: Ctx, input: FactsAuditInput) => Promise<readonly PluginAuditFinding[]>;
+  /** Findings of one page, from the content feed (pure; each names its page). */
+  readonly page?: (page: FeedAuditPage, run: FeedRunContext) => readonly PluginAuditFinding[];
 }
 
 /**
@@ -82,21 +106,18 @@ const MAX_MESSAGE_CHARS = 1000;
 const SEVERITY_ORDER = { error: 0, warning: 1, info: 2 } as const;
 
 /**
- * What core sends, key for key. Strict, so every key the SDK names is listed
- * here, read or not; `satisfies` stops the build when the SDK gains a key
- * this list lacks (a missing key once failed every Stage audit, #1651).
+ * What core sends to the whole-site call, key for key. Strict, so every
+ * key the SDK names is listed here, read or not; `satisfies` stops the
+ * build when the SDK gains a key this list lacks (a missing key once
+ * failed every Stage audit, #1651).
  */
-const auditArgShape = {
+const siteArgShape = {
   pages: z.array(z.object({ pageId: z.string(), path: z.string() }).strict()),
-  runId: z.string().optional(),
-  batchPages: z.literal("own").optional(),
-  auditRunId: z.string().optional(),
-  // Core builds the facts (admin-core quality/checks/page-facts.ts); the SDK
-  // type is the contract.
-  facts: z.array(z.object({ pageId: z.string(), path: z.string() }).passthrough()).optional(),
-} satisfies Record<keyof PluginAuditFindingsArgs, z.ZodType>;
+  runId: z.string(),
+  pageUrlStyle: z.enum(["directory", "no-extension"]),
+} satisfies Record<keyof PluginSiteAuditArgs, z.ZodType>;
 
-const auditArgs = z.object(auditArgShape).strict();
+const siteArgs = z.object(siteArgShape).strict();
 
 /** The findings to answer: errors first, at most what one answer holds. */
 function capped(findings: readonly PluginAuditFinding[]): PluginAuditFinding[] {
@@ -123,43 +144,34 @@ export function boundedMessage(message: string): string {
   return `${cut}…`;
 }
 
-/** The fact batches of the first answer: every page, in staged order. */
-function factBatchesOf(pages: readonly StagedPage[]): string[][] {
-  const batches: string[][] = [];
-  for (let at = 0; at < pages.length; at += MAX_AUDIT_FACT_BATCH_PAGES) {
-    batches.push(pages.slice(at, at + MAX_AUDIT_FACT_BATCH_PAGES).map((p) => p.pageId));
-  }
-  return batches;
-}
-
 /**
- * The `audit` operation: runs {@link SEO_AUDIT_RULES} (or `rules`, for a
- * test) against one call of core's audit.
+ * The `audit` operation (`siteAuditOperation`): every family's `site`
+ * part, once per Stage audit.
  */
-export async function seoAudit(
+export async function seoSiteAudit(
   ctx: Ctx,
   rawArgs: unknown,
   rules: readonly SeoAuditRule[] = SEO_AUDIT_RULES,
-): Promise<{
-  findings: PluginAuditFinding[];
-  factBatches?: string[][];
-  batchPages?: "own";
-}> {
-  const args = auditArgs.parse(rawArgs);
-  if (args.facts !== undefined) {
-    const input: FactsAuditInput = {
-      facts: args.facts as unknown as readonly PluginAuditPageFacts[],
-      auditRunId: args.auditRunId,
-    };
-    const findings: PluginAuditFinding[] = [];
-    for (const rule of rules) if (rule.facts) findings.push(...(await rule.facts(ctx, input)));
-    return { findings: capped(findings) };
-  }
+): Promise<{ findings: PluginAuditFinding[] }> {
+  const args = siteArgs.parse(rawArgs);
   const findings: PluginAuditFinding[] = [];
-  const input: SiteAuditInput = { pages: args.pages, runId: args.runId };
-  for (const rule of rules) if (rule.site) findings.push(...(await rule.site(ctx, input)));
-  const wantsFacts = rules.some((r) => r.facts !== undefined) && args.pages.length > 0;
-  return wantsFacts
-    ? { findings: capped(findings), factBatches: factBatchesOf(args.pages), batchPages: "own" }
-    : { findings: capped(findings) };
+  for (const rule of rules) if (rule.site) findings.push(...(await rule.site(ctx, args)));
+  return { findings: capped(findings) };
+}
+
+/**
+ * Every family's `page` part on one page, each finding naming the page, at
+ * most what one page may carry in a feed answer (errors first).
+ */
+export function pageAuditFindings(
+  page: FeedAuditPage,
+  run: FeedRunContext,
+  rules: readonly SeoAuditRule[],
+): PluginAuditFinding[] {
+  const out: PluginAuditFinding[] = [];
+  for (const rule of rules) if (rule.page) out.push(...rule.page(page, run));
+  return [...out]
+    .sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity])
+    .slice(0, FEED_FINDINGS_PER_PAGE)
+    .map((f) => ({ ...f, pageId: page.audit.pageId, message: boundedMessage(f.message) }));
 }

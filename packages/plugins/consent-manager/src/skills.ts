@@ -64,7 +64,7 @@ export const CONSENT_SKILLS: ReadonlyArray<PluginSkillSpec> = [
       "Then tell the operator what their privacy policy must contain, and offer to draft it: who is responsible (name, address, contact; a data protection officer if they have one); that a consent banner is used and how to change the choice; the proof-of-consent record — copy `consentLog.privacyPolicyText` from consent_status, it states exactly what is stored and for how long; each tool with recipient, purpose, legal basis, storage period and any transfer outside the EU and its basis (the declaration covers this); embedded third-party content; the visitor's rights (access, correction, deletion, restriction, objection, portability, withdrawal of consent, complaint to a supervisory authority). Point out that legal review is theirs to arrange — you prepare, you do not certify.",
       "",
       "## 7. Close the loop",
-      "Summarise in operator terms what visitors will now see and what runs after which choice. When they later ask how many visitors agree, use consent_stats; the individual consent records are personal data and stay in the admin's consent panel.",
+      "Summarise in operator terms what visitors will now see and what runs after which choice. When they later ask how many visitors agree, use consent_stats; the individual consent records are personal data and stay in the admin's consent panel. Choices made on the staging site are kept as test data for 7 days and never counted. A change that re-asks visitors (a new tag, a changed one) reaches them with the next Publish live, together with the banner that asks.",
     ].join("\n"),
     allowlistedTools: [
       "consent_status",

@@ -7,11 +7,17 @@ import {
   readFontOp,
   resolveFontOp,
 } from "@caelo-cms/font-service";
-// The gateway runs these too, so they live in plugin-host (gateway-ops.ts, #634).
-import { commentArchiveListForPageOp, registerImportRowOps } from "@caelo-cms/plugin-host";
+import {
+  registerImportRowOps,
+  registerTableImportOps,
+  setModuleTemplateValidator,
+} from "@caelo-cms/plugin-host";
 import type { OperationRegistry } from "@caelo-cms/query-api";
 import { COLLECTION_GC_OPS } from "./collections/gc.js";
 import { COLLECTION_INDEX_OPS } from "./collections/ops.js";
+import { readAdminShellOp, readEditorOpenOp, readEditorPartsOp } from "./editor/editor-reads.js";
+import { proposeApplySourceResultOp } from "./external-sources/held-proposals.js";
+import { PLUGIN_SOURCE_OPS } from "./external-sources/ops.js";
 import {
   bugClustersToRefreshOp,
   bugForwardingIdentityOp,
@@ -99,7 +105,6 @@ import {
   getChatBranchIdOp,
   getChatSessionOp,
   listActivePagesOp,
-  listBranchEditedEntitiesOp,
   listBranchEditedModulesOp,
   listChatSessionsOp,
   renameChatSessionOp,
@@ -127,6 +132,7 @@ import {
   releaseChatTurnLeaseOp,
   renewChatTurnLeaseOp,
 } from "./ops/chat/turn-leases.js";
+import { rebuildCheckVerdictsOp } from "./ops/check-verdicts.js";
 import { buildPageOp } from "./ops/content/build-page.js";
 import {
   listModulePeersOp,
@@ -169,7 +175,18 @@ import {
   updateLayoutOp,
 } from "./ops/content/layouts.js";
 import { canonicaliseLinkValuesOp } from "./ops/content/link-canonicalise.js";
-import { checkReferencesOp, publishNoticeOp } from "./ops/content/link-integrity.js";
+import {
+  checkReferencesOp,
+  publishNoticeOp,
+  rebuildReferenceRecordsOp,
+  stageReferencesOp,
+} from "./ops/content/link-integrity.js";
+import {
+  insertFromPluginTemplateOp,
+  listTemplateCopiesOp,
+  moduleTemplateValidator,
+  outdatedTemplateCopiesOp,
+} from "./ops/content/module-templates.js";
 import {
   createModuleOp,
   deleteModuleOp,
@@ -181,6 +198,7 @@ import {
   updateModulesManyOp,
 } from "./ops/content/modules.js";
 import { setNotFoundPageOp } from "./ops/content/not-found-page.js";
+import { listPagesModuleContentOp } from "./ops/content/page-content-bulk.js";
 import {
   getPageModuleContentOp,
   listPageModuleContentOp,
@@ -238,6 +256,7 @@ import {
   proposeUrlMigrationOp,
   rejectUrlMigrationOp,
 } from "./ops/content/url_migrations.js";
+import { CONTENT_FEED_OPS } from "./ops/content_feed.js";
 import { issueCredentialOp, listCredentialHandoffsOp } from "./ops/credential_handoffs.js";
 import { DATA_IMPORT_OPS } from "./ops/data-import-ops.js";
 import {
@@ -262,6 +281,7 @@ import { finishRollbackOp, rollbackDeployOp, startRollbackOp } from "./ops/deplo
 import {
   acquireLiveReleaseOp,
   acquireStagingPublicationOp,
+  acquireStagingSlotOp,
   failDeployRunOp,
   renewDeployRunLeaseOp,
 } from "./ops/deploy-run-lifecycle.js";
@@ -392,14 +412,8 @@ import {
 } from "./ops/links.js";
 import { resolveImportLinksOp } from "./ops/links-import.js";
 import { registerListOps } from "./ops/lists/index.js";
+import { registerMailOps } from "./ops/mail/register.js";
 import { getMailCapsOp, proposeSetMailCapsOp, setMailCapsOp } from "./ops/mail_caps.js";
-import {
-  claimMailOutboxOp,
-  completeMailOutboxOp,
-  finishMailDeliveriesOp,
-  mailLinkConfigOp,
-  reserveMailDeliveriesOp,
-} from "./ops/mail_outbox.js";
 import { listMcpApprovalHandoffsOp } from "./ops/mcp_approval_handoffs.js";
 import {
   executeMcpTokenProposalOp,
@@ -461,7 +475,6 @@ import {
 } from "./ops/owner_settings_staging.js";
 import { anyBootstrapTokenIssuedOp, insertBootstrapTokenOp } from "./ops/owner-bootstrap-tokens.js";
 import { appendPageLogOp, listPageLogOp } from "./ops/page_log.js";
-import { PAGE_OUTPUT_OPS } from "./ops/page_output.js";
 import { listPendingProposalsAcrossDomainsOp } from "./ops/pending_proposals.js";
 import { appliedAdminMigrationsOp, appliedPublicMigrationsOp } from "./ops/platform_health.js";
 import { platformUpdatesAgentStatusOp } from "./ops/platform-update-agent.js";
@@ -494,27 +507,21 @@ import {
   proposePluginConfigOp,
   rejectPluginConfigProposalOp,
 } from "./ops/plugin_config_pending.js";
-import { markPluginDataPagesOp } from "./ops/plugin-data.js";
 import { executePluginActivationOp, proposePluginActivationOp } from "./ops/plugins/activation.js";
 import {
   listPluginCapabilityGrantsOp,
   proposeRevokePluginCapabilityOp,
 } from "./ops/plugins/capability_proposals.js";
-import {
-  commentArchiveImportManyOp,
-  commentArchiveInsertOp,
-  commentArchivePostTeamOp,
-  commentArchiveRemoveImportOp,
-  commentArchiveStatsManyOp,
-} from "./ops/plugins/comment_archive.js";
 import { getDraftRowsOp, unseenDraftRowsOp } from "./ops/plugins/draft-rows.js";
 import {
   approvePluginInstallationOp,
   finalizePluginInstallationOp,
   getApprovedPluginInstallationOp,
   listPluginInstallationsOp,
+  recordInstallationCostOp,
   revokePluginCapabilityOp,
   stagePluginInstallationOp,
+  stagePluginInstallationVersionOp,
 } from "./ops/plugins/installations.js";
 import { listPluginPendingActionsOp, rejectPluginProposalOp } from "./ops/plugins/pending_queue.js";
 import {
@@ -534,6 +541,10 @@ import {
   previewApproveReleaseOp,
   proposeApproveReleaseOp,
 } from "./ops/plugins/release_approval.js";
+import {
+  offeredReleaseChangesOp,
+  preapproveReleasesOp,
+} from "./ops/plugins/release_preapproval.js";
 import { reloadPluginOp } from "./ops/plugins/reload.js";
 import { executeUninstallPluginOp, proposeUninstallPluginOp } from "./ops/plugins/uninstall.js";
 import {
@@ -543,6 +554,7 @@ import {
 } from "./ops/provisioning_outputs.js";
 import { revokeAcceptancesOp } from "./ops/quality/admin.js";
 import { classifyStageOp } from "./ops/quality/classify_stage.js";
+import { setAuditFeedWaitOp } from "./ops/quality/feed-wait.js";
 import {
   ackChatNotificationOp,
   chatStatusOp,
@@ -555,6 +567,14 @@ import {
 } from "./ops/quality/gate.js";
 import { claimAuditOp, enqueueAuditOp, sweepUnstartedAuditsOp } from "./ops/quality/lifecycle.js";
 import {
+  deleteUnusedFactPartsOp,
+  findUnusedFactPartsOp,
+  readFactPartsOp,
+  readPageFactsOp,
+  rebuildPageFactsOp,
+  writePageFactsOp,
+} from "./ops/quality/page-facts.js";
+import {
   beginExecuteQualityProposalOp,
   endExecuteQualityProposalOp,
   executeQualityProposalOp,
@@ -563,10 +583,15 @@ import {
   proposePublishAnywayOp,
   rejectQualityProposalOp,
 } from "./ops/quality/pending.js";
+import {
+  claimPluginCallOp,
+  finishPluginCallOp,
+  recordedPluginCallOp,
+  renewPluginCallOp,
+} from "./ops/quality/plugin-calls.js";
 import { getAuditOp, listAcceptancesOp, listAuditsOp } from "./ops/quality/read.js";
 import { recordAuditResultOp } from "./ops/quality/record-result.js";
 import { auditReferenceCheckOp } from "./ops/quality/reference-check.js";
-import { stagedPagesOp } from "./ops/quality/staged-pages.js";
 import { redirectSyncStatusOp, syncRedirectsProviderOp } from "./ops/redirect_sync.js";
 import {
   createRedirectOp,
@@ -610,7 +635,11 @@ import {
   rejectRoleProposalOp,
 } from "./ops/role_pending.js";
 import { createRoleOp, deleteRoleOp, listRolesOp, updateRolePermissionsOp } from "./ops/roles.js";
-import { scheduledTasksClaimOp, scheduledTasksFinishOp } from "./ops/scheduled_tasks.js";
+import {
+  scheduledTasksClaimOp,
+  scheduledTasksDueOp,
+  scheduledTasksFinishOp,
+} from "./ops/scheduled_tasks.js";
 import { planPluginDataSearchFeedOp } from "./ops/search-feed.js";
 import {
   claimSearchNotificationsOp,
@@ -642,6 +671,10 @@ import {
   setTranslationModelOp,
 } from "./ops/security/ai_providers.js";
 import { auditByRequestIdOp } from "./ops/security/audit_by_request.js";
+import {
+  getGoogleOrganisationOp,
+  recordGoogleOrganisationOp,
+} from "./ops/security/google_organisation.js";
 import {
   mcpExecuteToolOp,
   mcpGetApprovalOutcomeOp,
@@ -717,6 +750,7 @@ import {
   reviewSkillProposalOp,
 } from "./ops/skills/proposals.js";
 import { archiveSkillOp, getSkillOp, listSkillsOp, setSkillOp } from "./ops/skills/skills.js";
+import { skillsLoadedInChatsOp } from "./ops/skills/usage.js";
 import {
   executeSnapshotRevertProposalOp,
   listPendingSnapshotRevertProposalsOp,
@@ -730,7 +764,6 @@ import { archiveOlderThanOp } from "./ops/snapshots/archive.js";
 import { getSnapshotWithEntitiesOp } from "./ops/snapshots/get.js";
 import { moduleImpactOp } from "./ops/snapshots/impact.js";
 import { listSnapshotsOp } from "./ops/snapshots/list.js";
-import { publishImpactPagesOp } from "./ops/snapshots/publish_impact_pages.js";
 import { revertModuleOp } from "./ops/snapshots/revert_module.js";
 import { revertPageOp } from "./ops/snapshots/revert_page.js";
 import { revertSiteOp } from "./ops/snapshots/revert_site.js";
@@ -769,6 +802,7 @@ import {
   getSubagentRunOp,
   listSubagentRunsOp,
 } from "./ops/subagents/runs.js";
+import { rebuildContentFontTextsOp } from "./ops/theme-font-content-texts.js";
 import { themeFontDeliveryOp } from "./ops/theme-font-delivery.js";
 import {
   duplicateThemeOp,
@@ -838,6 +872,15 @@ import {
   finishPluginDataTickOp,
   startPluginDataOp,
 } from "./plugin-data/build.js";
+import { drainPageDataOp } from "./plugin-data/page-data-marks.js";
+import {
+  discardStageRunRecordOp,
+  drainAllStageChangesOp,
+  drainStageChangesOp,
+  noteRunPluginReadsOp,
+  rebuildReadKeyRowsOp,
+} from "./stage/build-record.js";
+import { laterChangesReachOp } from "./stage/later-changes.js";
 
 export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(importFontOp);
@@ -845,7 +888,9 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(inspectFontOp);
   registry.register(resolveFontOp);
   registry.register(readFontOp);
-  registry.register(stagePluginInstallationOp(registry));
+  registry.register(stagePluginInstallationOp);
+  registry.register(stagePluginInstallationVersionOp(registry));
+  registry.register(recordInstallationCostOp);
   registry.register(approvePluginInstallationOp(registry));
   registry.register(getApprovedPluginInstallationOp);
   registry.register(finalizePluginInstallationOp(registry));
@@ -951,6 +996,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // 0284 (#802) — the page the static build ships as /404.html.
   registry.register(setNotFoundPageOp);
   registry.register(listPageModuleContentOp);
+  registry.register(listPagesModuleContentOp);
   registry.register(refreshCurrentPathOp);
   registry.register(movePagesManyOp);
   registry.register(planPageMovesOp);
@@ -963,6 +1009,8 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // Epic #724 (rollout F) — reference integrity read (check_links, Publish-live check).
   registry.register(checkReferencesOp);
   registry.register(publishNoticeOp);
+  registry.register(stageReferencesOp);
+  registry.register(rebuildReferenceRecordsOp);
   registry.register(proposeUrlMigrationOp);
   registry.register(executeUrlMigrationOp);
   registry.register(listUrlMigrationPendingOp);
@@ -987,6 +1035,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(rebuildPageSearchWordsOp);
   registry.register(listModulePeersOp);
   registry.register(rebuildContentValueHashesOp);
+  registry.register(rebuildContentFontTextsOp);
   registry.register(getContentInstanceOp);
   registry.register(createContentInstanceOp);
   registry.register(createContentInstancesManyOp);
@@ -1012,9 +1061,20 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(claimAuditOp);
   registry.register(auditReferenceCheckOp);
   // #1721 — the pages a plugin's Stage-audit batch names, by the audit run.
-  registry.register(stagedPagesOp);
+  // #1839 — each plugin call of a running audit at most once at a time.
+  registry.register(claimPluginCallOp);
+  registry.register(renewPluginCallOp);
+  registry.register(finishPluginCallOp);
+  registry.register(recordedPluginCallOp);
   registry.register(sweepUnstartedAuditsOp);
+  registry.register(setAuditFeedWaitOp);
   registry.register(recordAuditResultOp);
+  registry.register(readPageFactsOp);
+  registry.register(writePageFactsOp);
+  registry.register(rebuildPageFactsOp);
+  registry.register(readFactPartsOp);
+  registry.register(findUnusedFactPartsOp);
+  registry.register(deleteUnusedFactPartsOp);
   registry.register(listAuditsOp);
   registry.register(getAuditOp);
   registry.register(listAcceptancesOp);
@@ -1039,7 +1099,6 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(listSnapshotsOp);
   registry.register(getSnapshotWithEntitiesOp);
   registry.register(moduleImpactOp);
-  registry.register(publishImpactPagesOp);
   registry.register(revertSiteOp);
   registry.register(revertModuleOp);
   registry.register(revertTemplateOp);
@@ -1154,6 +1213,10 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(setPluginAiCostCapOp);
   // Lightweight windowed spend total for the AppShell top-bar readout.
   registry.register(spendWindowOp);
+  // #1853 — the editor's loads as composed reads (editor/editor-reads.ts).
+  registry.register(readAdminShellOp);
+  registry.register(readEditorOpenOp);
+  registry.register(readEditorPartsOp);
   // v0.2.40 — per-domain AI activity attribution. Counts AI-attributed
   // audit_events per op-prefix so the operator can see where the AI
   // is spending its time (and which domains have high failure rates,
@@ -1183,6 +1246,10 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(clearOperatorOAuthClientOp);
   registry.register(operatorOAuthClientForSyncOp);
   registry.register(operatorOAuthRemovalAppliedOp);
+  // The organisation domain a verified IAP sign-in proved (migration 1191):
+  // the identity gate's source when the provisioner recorded none.
+  registry.register(getGoogleOrganisationOp);
+  registry.register(recordGoogleOrganisationOp);
   registry.register(mcpSendChatOp);
   registry.register(mcpAuthorizeUploadOp);
   registry.register(mcpGetVersionOp);
@@ -1242,13 +1309,22 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(finishPromoteOp);
   registry.register(recheckPublishAnywayOp);
   registry.register(acquireLiveReleaseOp);
+  // #1877 — the lease of one staging slot (a Stage fills it, a gcp Publish
+  // live copies it).
+  registry.register(acquireStagingSlotOp);
   registry.register(rollbackDeployOp);
   registry.register(startRollbackOp);
   registry.register(finishRollbackOp);
   registry.register(updateDeployProgressOp);
   // #969 — the keep-alive worker's refresh of the served staging preview.
   // #1155 — plugin data into the live HTML: stale marks + the plugin-data build.
-  registry.register(markPluginDataPagesOp);
+  registry.register(drainPageDataOp);
+  // Epic #1893 — module templates: the copy op, its reads, and the checks a
+  // plugin's templates must pass before it runs (the ones these ops run).
+  registry.register(insertFromPluginTemplateOp);
+  registry.register(listTemplateCopiesOp);
+  registry.register(outdatedTemplateCopiesOp);
+  setModuleTemplateValidator(moduleTemplateValidator);
   registry.register(buildPluginDataOp);
   // #1220 — deploy.build_plugin_data's steps (no transaction across the upload).
   registry.register(startPluginDataOp);
@@ -1423,6 +1499,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // Data imports (docs/data-imports.md): import runs and their uploads.
   for (const op of DATA_IMPORT_OPS) registry.register(op as never);
   registerImportRowOps(registry);
+  registerTableImportOps(registry);
   // Issue #1461 — static files on the site's domain, gated (§11.A).
   registry.register(listStaticFilesOp);
   registry.register(getSecurityHeadersOp);
@@ -1442,10 +1519,13 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(executePluginConfigProposalOp);
   registry.register(rejectPluginConfigProposalOp);
   registry.register(listPendingPluginConfigProposalsOp);
-  // Epic #1644 (#1647) — page output delivered to plugin observers at a Stage.
-  for (const op of PAGE_OUTPUT_OPS) registry.register(op as never);
+  // #1843 — the content feed's bookkeeping (Stage deliveries, full passes, status).
+  for (const op of CONTENT_FEED_OPS) registry.register(op as never);
   for (const op of AI_LEDGER_OPS) registry.register(op as never);
   for (const op of PLUGIN_BATCH_OPS) registry.register(op as never);
+  // #1990 — external data sources: status, runs on request, pause, held results.
+  for (const op of PLUGIN_SOURCE_OPS) registry.register(op as never);
+  registry.register(proposeApplySourceResultOp);
   for (const op of COLLECTION_GC_OPS) registry.register(op as never);
   // Epic #1644 (#1648) — a Stage's collection index.
   for (const op of COLLECTION_INDEX_OPS) registry.register(op as never);
@@ -1573,6 +1653,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(platformUpdatesSkipScheduledOp);
   // #1140 — the scheduler tick's due-table (system only).
   registry.register(scheduledTasksClaimOp);
+  registry.register(scheduledTasksDueOp);
   registry.register(scheduledTasksFinishOp);
   // #1359 — reporting jobs: long work in a container job that reports back.
   registry.register(beginReportingJobAttemptOp);
@@ -1607,15 +1688,12 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(giveUpBuildOrderOp);
   registry.register(listUnstartedBuildOrdersOp);
   registry.register(sweepBuildOrdersOp);
-  // #1337 — the public mail outboxes' drain (system-only).
-  registry.register(claimMailOutboxOp);
-  registry.register(completeMailOutboxOp);
-  registry.register(reserveMailDeliveriesOp);
-  registry.register(mailLinkConfigOp);
-  registry.register(finishMailDeliveriesOp);
+  // #1337 — the Owner's caps on the mails the admin sends.
   registry.register(getMailCapsOp);
   registry.register(setMailCapsOp);
   registry.register(proposeSetMailCapsOp);
+  // Epic #1893 part C — mail design, the admin's declared mails, gateway mail.
+  registerMailOps(registry);
   // #1654 — the visitor AI's settings, its key record and the gateway's ledger.
   registry.register(getVisitorAiOp);
   registry.register(setVisitorAiOp);
@@ -1634,8 +1712,14 @@ export function registerAdminOps(registry: OperationRegistry): void {
   // by the WHERE clause; doesn't grant cross-actor cancel rights.
   registry.register(cancelProposalOp);
   registry.register(collectJournalGarbageOp);
+  // #1878 — the Stage's change consumer (the build record's input).
+  registry.register(drainStageChangesOp);
+  registry.register(laterChangesReachOp);
+  registry.register(drainAllStageChangesOp);
+  registry.register(discardStageRunRecordOp);
+  registry.register(rebuildReadKeyRowsOp);
+  registry.register(noteRunPluginReadsOp);
   registry.register(listBranchEditedModulesOp);
-  registry.register(listBranchEditedEntitiesOp);
   registry.register(countBranchChangesOp);
   // v0.5.8 — per-page chat gate companion: list pages with an open chat.
   registry.register(listActivePagesOp);
@@ -1671,6 +1755,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(listDigestTargetsOp);
   registry.register(storeDigestsOp);
   registry.register(rebuildMediaDigestsOp);
+  registry.register(rebuildCheckVerdictsOp);
   registry.register(mediaListMissingFilesOp);
   // P7 optimizations — focal-point/crops, processing status, alt proposals.
   registry.register(setFocalPointOp);
@@ -1712,6 +1797,7 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(getSkillOp);
   registry.register(setSkillOp);
   registry.register(archiveSkillOp);
+  registry.register(skillsLoadedInChatsOp);
   registry.register(proposeSkillOp);
   registry.register(listSkillProposalsOp);
   registry.register(reviewSkillProposalOp);
@@ -1737,15 +1823,10 @@ export function registerAdminOps(registry: OperationRegistry): void {
   registry.register(listPluginApprovalsOp);
   registry.register(previewApproveReleaseOp);
   registry.register(proposeApproveReleaseOp);
+  // #1894 — approve a release's shipped-plugin changes before installing it.
+  registry.register(offeredReleaseChangesOp);
+  registry.register(preapproveReleasesOp);
   registry.register(rejectPluginOp);
   registry.register(revalidatePluginOp);
   registry.register(reloadPluginOp);
-  // v0.2.18 — comments long-term archive (cms_public is now ephemeral
-  // after moderation; long-term store + static-render reads land here).
-  registry.register(commentArchiveInsertOp);
-  registry.register(commentArchivePostTeamOp);
-  registry.register(commentArchiveListForPageOp);
-  registry.register(commentArchiveStatsManyOp);
-  registry.register(commentArchiveImportManyOp);
-  registry.register(commentArchiveRemoveImportOp);
 }

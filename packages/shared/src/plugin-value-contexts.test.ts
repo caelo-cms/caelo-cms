@@ -403,6 +403,35 @@ describe("a plugin's value where the module puts it (#1729, §4.5)", () => {
     expect(r.html).toContain(">a&lt;b</a>");
   });
 
+  it("formats a plugin source entry's date in the site's language (epic #1893)", () => {
+    const at = (iso: string | null) => ({
+      id: "c1",
+      plugin: "comments",
+      values: {
+        submitted_at: pluginValue(
+          { plugin: "comments", point: "approved_comments", address: "submitted_at", type: "date" },
+          iso,
+        ),
+      },
+    });
+    const html = `{{#approved_comments}}<time datetime="{{submitted_at}}">{{submitted_at.formatted}}</time>{{/approved_comments}}`;
+    const lists = createListRenderContext(fixtureData()).forPage(PAGE.home, {
+      pluginSources: { approved_comments: [at("2025-03-01T10:00:00.000Z")] },
+    });
+    const r = renderTemplate({ html, fields: [], lists });
+    expect(r.missingSlots).toEqual([]);
+    expect(r.html).toContain('datetime="2025-03-01T10:00:00.000Z"');
+    expect(r.html).not.toContain(">2025-03-01T10:00:00.000Z<");
+    expect(r.html).toMatch(/>[^<]*2025[^<]*<\/time>/);
+    // A row without a date shows nothing, never a raw marker.
+    const empty = createListRenderContext(fixtureData()).forPage(PAGE.home, {
+      pluginSources: { approved_comments: [at(null)] },
+    });
+    const e = renderTemplate({ html, fields: [], lists: empty });
+    expect(e.missingSlots).toEqual([]);
+    expect(e.html).toBe('<time datetime=""></time>');
+  });
+
   it("refuses a value a list section repeats inside one URL", () => {
     const entry = (id: string, label: string) => ({
       id,

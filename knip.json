@@ -38,7 +38,11 @@
       ]
     },
     "apps/admin": {
-      "entry": ["scripts/scan-media-alt.ts", "scripts/sign-tier1-manifest.ts"]
+      "entry": [
+        "scripts/scan-media-alt.ts",
+        "scripts/sign-tier1-manifest.ts",
+        "e2e/fixtures/hydration-mark/Root.svelte"
+      ]
     },
     "apps/api-gateway": {
       "entry": ["e2e/*.ts", "image.ts", "src/image-self-check.ts"]
@@ -53,6 +57,7 @@
         "src/quality/lighthouse-child.ts",
         "src/reporting-jobs/job-entry.ts",
         "scripts/lighthouse-smoke.ts",
+        "scripts/facts-code-smoke.ts",
         "src/__tests__/*.bench.ts",
         "src/__tests__/fixtures/change-journal-instance.ts"
       ]

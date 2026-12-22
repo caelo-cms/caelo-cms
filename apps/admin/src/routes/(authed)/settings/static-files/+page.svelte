@@ -31,6 +31,7 @@
   } from "#lib/components/ui/table/index.js";
   import { Textarea } from "#lib/components/ui/textarea/index.js";
   import { confirmSubmit } from "#lib/confirm.svelte.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 
@@ -169,7 +170,7 @@
                   >
                     <input type="hidden" name="_csrf" value={data.csrfToken} />
                     <input type="hidden" name="path" value={f.path} />
-                    <Button type="submit" size="sm" variant="ghost" aria-label={`Delete ${f.path}`}>
+                    <Button type="submit" disabled={untilHydrated()} size="sm" variant="ghost" aria-label={`Delete ${f.path}`}>
                       <Trash2 class="size-3.5" />
                     </Button>
                   </form>
@@ -229,6 +230,7 @@
           <Textarea id="body" name="body" rows={10} class="font-mono text-xs" bind:value={body} required />
           <input
             type="file"
+            disabled={untilHydrated()}
             aria-label="Load from a file"
             class="text-sm"
             onchange={loadFile}

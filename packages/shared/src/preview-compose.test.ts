@@ -961,3 +961,34 @@ describe("theme favicon in <head>", () => {
     expect(withLayout.html).toContain('src="data:text/javascript;base64,');
   });
 });
+
+describe("composePageWithLayout injects the head in one pass (#1875)", () => {
+  const layoutInput = (fontsCss: string) => ({
+    templateHtml: '<caelo-slot name="content"></caelo-slot>',
+    templateCss: "",
+    blocks: [],
+    layoutHtml:
+      '<html><head><title>t</title></head><body><caelo-slot name="content"></caelo-slot></body></html>',
+    layoutCss: "",
+    layoutBlocks: [],
+    fonts: { css: fontsCss, preloads: [] },
+  });
+
+  it("puts the site fragments and the module CSS before </head>, in order", () => {
+    const out = composePageWithLayout(layoutInput("@font-face{font-family:A}")).html;
+    const head = out.slice(0, out.indexOf("</head>"));
+    expect(head.indexOf('data-source="fonts"')).toBeLessThan(head.indexOf('data-source="base"'));
+    expect(out.indexOf("</head>")).toBe(out.lastIndexOf("</head>"));
+  });
+
+  it("injects every fragment whole before the layout's own </head>, also when one holds a </head> (#1929 review)", () => {
+    // The fonts' CSS holds `</head>` in a comment. The regex injection put
+    // the next fragment before that one, inside the fonts' <style>; the
+    // fragments now go in order at the layout's own end tag.
+    const out = composePageWithLayout(layoutInput("/* </head> */ @font-face{font-family:A}")).html;
+    expect(out).not.toContain('<style data-source="fonts">/* <style data-source="base">');
+    expect(out).toContain(
+      '/* </head> */ @font-face{font-family:A}</style><style data-source="base">',
+    );
+  });
+});

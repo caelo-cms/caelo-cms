@@ -28,6 +28,7 @@
     TableRow,
   } from "#lib/components/ui/table/index.js";
   import { confirmSubmit } from "#lib/confirm.svelte.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 
@@ -104,7 +105,7 @@
                     >
                       <input type="hidden" name="_csrf" value={data.csrfToken} />
                       <input type="hidden" name="importId" value={i.importId} />
-                      <Button type="submit" size="sm" variant="ghost">Undo</Button>
+                      <Button type="submit" disabled={untilHydrated()} size="sm" variant="ghost">Undo</Button>
                     </form>
                   {/if}
                 </TableCell>

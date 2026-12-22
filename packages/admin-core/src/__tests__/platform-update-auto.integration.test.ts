@@ -29,9 +29,10 @@ import {
   CAELO_VERSION,
   type ExecutionContext,
   type PlatformUpdateAgentStatus,
+  parseVersion,
 } from "@caelo-cms/shared";
 import { SQL } from "bun";
-import { runAutoUpdateTick } from "../platform-updates/scheduler.js";
+import { AUTO_UPDATE_LEASE_SECONDS, runAutoUpdateTick } from "../platform-updates/scheduler.js";
 import { registerAdminOps } from "../register.js";
 import { sessionHashOf } from "../security/step-up/gate.js";
 import { agentUpgraderTrigger } from "../security/upgrader/agent-trigger.js";
@@ -45,7 +46,8 @@ const P = "pu-auto";
 const OWNER_EMAIL = `${P}-owner@example.com`;
 const EDITOR_EMAIL = `${P}-editor@example.com`;
 
-const [MAJ, MIN, PAT] = CAELO_VERSION.split(".").map(Number) as [number, number, number];
+// A release candidate (`0.12.38-rc.1`) parses too: never split a version on ".".
+const { major: MAJ, minor: MIN, patch: PAT } = parseVersion(CAELO_VERSION);
 const NEXT_PATCH = `${MAJ}.${MIN}.${PAT + 1}`;
 const NEXT_MINOR = `${MAJ}.${MIN + 1}.0`;
 
@@ -60,7 +62,13 @@ const SYSTEM: ExecutionContext = {
   requestId: `${P}-sys`,
 };
 
-const FACTS = { security: false, advisories: [], contractMigrations: false, infraChange: false };
+const FACTS = {
+  security: false,
+  advisories: [],
+  contractMigrations: false,
+  infraChange: false,
+  withdrawn: [] as string[],
+};
 const SECURITY = { ...FACTS, security: true, advisories: ["GHSA-abcd-efgh-jkmp"] };
 
 let adapter: DatabaseAdapter;
@@ -156,8 +164,11 @@ async function setPolicy(over: Record<string, unknown> = {}): Promise<void> {
 
 async function setLatest(version: string | null, publishedHoursAgo = 48): Promise<void> {
   await admin(
+    // #1894 — the release check also read its plugins: it changes none here.
+    // #1910 — no list: the newest release is the only one weighed.
     (tx) => tx`UPDATE release_check_cache SET latest_version = ${version},
-      published_at = now() - make_interval(hours => ${publishedHoursAgo}) WHERE id = 1`,
+      published_at = now() - make_interval(hours => ${publishedHoursAgo}),
+      latest_plugins = '[]'::jsonb, recent_releases = NULL WHERE id = 1`,
   );
 }
 
@@ -165,13 +176,24 @@ async function setLatest(version: string | null, publishedHoursAgo = 48): Promis
 const expireLease = () =>
   admin((tx) => tx`UPDATE platform_update_scheduler SET last_run_at = NULL WHERE id = 1`);
 
+/**
+ * One tick as the scheduler runs it: `factsVersion` names the release the
+ * scheduler read (default: the cached newest one; null: none), and it
+ * changes no shipped plugin. `candidates` replaces the whole list (#1910).
+ */
 async function tick(
   facts: unknown = FACTS,
-  opts: { factsVersion?: string | null; convergeAvailable?: boolean } = {},
+  opts: {
+    factsVersion?: string | null;
+    convergeAvailable?: boolean;
+    candidates?: unknown[];
+    intervalSeconds?: number;
+  } = {},
 ) {
   const latest = (
     await admin((tx) => tx`SELECT latest_version FROM release_check_cache WHERE id = 1`)
   )[0] as { latest_version: string | null };
+  const version = opts.factsVersion === undefined ? latest.latest_version : opts.factsVersion;
   return okValue<{
     ran: boolean;
     action: string | null;
@@ -182,9 +204,8 @@ async function tick(
     notificationsQueued: number;
   }>(SYSTEM, "platform_updates.scheduler_tick", {
     holder: "test-instance",
-    intervalSeconds: 900,
-    factsVersion: opts.factsVersion === undefined ? latest.latest_version : opts.factsVersion,
-    facts,
+    intervalSeconds: opts.intervalSeconds ?? 900,
+    candidates: opts.candidates ?? (version === null ? [] : [{ version, facts, plugins: [] }]),
     upgraderAvailable: true,
     upgraderProblem: null,
     convergeAvailable: opts.convergeAvailable ?? true,
@@ -239,6 +260,9 @@ async function resetState(): Promise<void> {
       paused_by = NULL WHERE id = 1`;
     await tx`UPDATE email_config SET transport = 'none', from_address = '', config_json = '{}'
       WHERE id = 1`;
+    // The last check got an answer (#2021), whatever a test left behind.
+    await tx`UPDATE release_check_cache SET failed_at = NULL, failed_problem = NULL,
+      failed_message = NULL WHERE id = 1`;
   });
 }
 
@@ -379,8 +403,7 @@ describe("platform_updates.scheduler_tick", () => {
       const r = await run(ctx, "platform_updates.scheduler_tick", {
         holder: "x",
         intervalSeconds: 900,
-        factsVersion: null,
-        facts: FACTS,
+        candidates: [],
         upgraderAvailable: true,
         upgraderProblem: null,
         convergeAvailable: true,
@@ -432,6 +455,36 @@ describe("platform_updates.scheduler_tick", () => {
     expect(again.reason).toContain("under way");
     expect(await requests()).toHaveLength(1);
     expect(await notifications()).toHaveLength(1);
+  });
+
+  it("#2021: installs nothing by itself from a list a failed check left behind", async () => {
+    await setPolicy();
+    await setLatest(NEXT_PATCH, 48);
+    // The last check failed: the release stays known, for the Owner.
+    await admin(
+      (tx) => tx`
+        UPDATE release_check_cache
+           SET fetched_at = now(), failed_at = now(), failed_problem = 'rate_limited',
+               failed_message = 'GitHub is limiting how often this server may ask until 17:40 UTC.'
+         WHERE id = 1`,
+    );
+    // The scheduler reads no candidates from such a list (readCandidates).
+    const blind = await tick(FACTS, { candidates: [] });
+    expect(blind).toMatchObject({ ran: true, action: "none" });
+    expect(blind.reason).toContain("last check for new releases failed");
+    expect(blind.reason).toContain("17:40 UTC");
+    expect(await requests()).toHaveLength(0);
+
+    // A check that gets an answer: the release installs as before.
+    await admin(
+      (tx) => tx`
+        UPDATE release_check_cache
+           SET fetched_at = now(), failed_at = NULL, failed_problem = NULL, failed_message = NULL
+         WHERE id = 1`,
+    );
+    await expireLease();
+    expect(await tick()).toMatchObject({ ran: true, action: "install" });
+    expect(await requests()).toHaveLength(1);
   });
 
   it("never retries a release whose automatic attempt ended", async () => {
@@ -530,6 +583,96 @@ describe("platform_updates.scheduler_tick", () => {
     await expireLease();
     expect((await tick(FACTS, { factsVersion: null })).action).toBe("none");
     expect(await notifications()).toHaveLength(1);
+  });
+
+  it("installs the older release whose soak is over when a newer one is still soaking (#1910)", async () => {
+    await setPolicy();
+    const NEWER = `${MAJ}.${MIN}.${PAT + 2}`;
+    await setLatest(NEWER, 10);
+    await admin(
+      (tx) =>
+        tx`UPDATE release_check_cache SET recent_releases = (${JSON.stringify([
+          { version: NEWER, publishedAt: new Date(Date.now() - 10 * 3_600_000).toISOString() },
+          { version: NEXT_PATCH, publishedAt: new Date(Date.now() - 30 * 3_600_000).toISOString() },
+        ])}::text)::jsonb WHERE id = 1`,
+    );
+    const both = [
+      { version: NEWER, facts: FACTS, plugins: [] },
+      { version: NEXT_PATCH, facts: FACTS, plugins: [] },
+    ];
+    const r = await tick(FACTS, { candidates: both });
+    expect(r.action).toBe("install");
+    expect((await requests()).map((q) => q.target_version)).toEqual([NEXT_PATCH]);
+  });
+
+  it("leaves a release the newest one withdraws to the Owner (#1910)", async () => {
+    await setPolicy();
+    const NEWER = `${MAJ}.${MIN}.${PAT + 2}`;
+    await setLatest(NEWER, 10);
+    await admin(
+      (tx) =>
+        tx`UPDATE release_check_cache SET recent_releases = (${JSON.stringify([
+          { version: NEWER, publishedAt: new Date(Date.now() - 10 * 3_600_000).toISOString() },
+          { version: NEXT_PATCH, publishedAt: new Date(Date.now() - 30 * 3_600_000).toISOString() },
+        ])}::text)::jsonb WHERE id = 1`,
+    );
+    const r = await tick(FACTS, {
+      candidates: [
+        { version: NEWER, facts: { ...FACTS, withdrawn: [NEXT_PATCH] }, plugins: [] },
+        { version: NEXT_PATCH, facts: FACTS, plugins: [] },
+      ],
+    });
+    expect(r.action).toBe("wait");
+    expect(await requests()).toHaveLength(0);
+  });
+
+  it("refuses a queued automatic install of a release a later one withdraws (#1910)", async () => {
+    await setPolicy();
+    const NEWER = `${MAJ}.${MIN}.${PAT + 2}`;
+    await setLatest(NEWER, 10);
+    await admin(
+      (tx) =>
+        tx`UPDATE release_check_cache SET recent_releases = (${JSON.stringify([
+          { version: NEWER, publishedAt: new Date(Date.now() - 10 * 3_600_000).toISOString() },
+          { version: NEXT_PATCH, publishedAt: new Date(Date.now() - 30 * 3_600_000).toISOString() },
+        ])}::text)::jsonb WHERE id = 1`,
+    );
+    // Queued earlier; its start was lost, so the upgrader never claimed it.
+    await admin(
+      (tx) => tx`INSERT INTO platform_update_requests
+                   (target_version, from_version, trigger, auto_basis, route, requested_at)
+                 VALUES (${NEXT_PATCH}, ${CAELO_VERSION}, 'auto', 'patch', 'app_roll',
+                         now() - interval '1 hour')`,
+    );
+    const r = await tick(FACTS, {
+      candidates: [
+        { version: NEWER, facts: { ...FACTS, withdrawn: [NEXT_PATCH] }, plugins: [] },
+        { version: NEXT_PATCH, facts: FACTS, plugins: [] },
+      ],
+    });
+    // Not restarted, and the decision moves on to the newer release.
+    expect(r.restartRequestId).toBeNull();
+    expect(r.action).toBe("wait");
+    const [request] = (await admin(
+      (tx) => tx`SELECT status, refusal_codes, status_reason FROM platform_update_requests`,
+    )) as unknown as { status: string; refusal_codes: string[]; status_reason: string }[];
+    expect(request?.status).toBe("refused");
+    expect(request?.refusal_codes).toEqual(["withdrawn"]);
+    expect(request?.status_reason).toContain(`withdrew v${NEXT_PATCH}`);
+  });
+
+  it("decides again when the due-table lets the task run a few seconds early (#1911)", async () => {
+    await setPolicy();
+    await setLatest(NEXT_PATCH, 1);
+    // caelo-cms.com: decided at 07:50:12, the next run reached the op at 08:05:01.
+    const lastRunSecondsAgo = 15 * 60 - 11;
+    await admin(
+      (tx) => tx`UPDATE platform_update_scheduler
+                   SET last_run_at = now() - make_interval(secs => ${lastRunSecondsAgo}) WHERE id = 1`,
+    );
+    expect((await tick(FACTS, { intervalSeconds: AUTO_UPDATE_LEASE_SECONDS })).ran).toBe(true);
+    // A second run in the same interval still decides nothing.
+    expect((await tick(FACTS, { intervalSeconds: AUTO_UPDATE_LEASE_SECONDS })).ran).toBe(false);
   });
 
   it("decides nothing when the release moved on mid-tick", async () => {
@@ -634,6 +777,38 @@ describe("platform_updates.scheduler_tick", () => {
     const [req] = await requests();
     const r = await tick(FACTS, { factsVersion: null });
     expect(r.restartRequestId).toBe(req?.id as string);
+  });
+
+  it("#2021: does not start a pending automatic install again while the last check failed", async () => {
+    await setLatest(NEXT_PATCH, 48);
+    await admin(
+      (tx) => tx`INSERT INTO platform_update_requests
+                   (target_version, from_version, trigger, auto_basis, requested_at)
+                 VALUES (${NEXT_PATCH}, ${CAELO_VERSION}, 'auto', 'patch', now() - interval '20 minutes')
+                 RETURNING id`,
+    );
+    const [req] = await requests();
+    await admin(
+      (tx) => tx`
+        UPDATE release_check_cache
+           SET fetched_at = now(), failed_at = now(), failed_problem = 'unreachable',
+               failed_message = 'Could not reach GitHub from this server.'
+         WHERE id = 1`,
+    );
+    // A later release may have withdrawn it; the tick cannot tell.
+    const blind = await tick(FACTS, { candidates: [] });
+    expect(blind).toMatchObject({ ran: true, restartRequestId: null, startRoute: null });
+    expect((await requests())[0]).toMatchObject({ id: req?.id, status: "pending" });
+
+    // A check gets an answer: it is started again.
+    await admin(
+      (tx) => tx`
+        UPDATE release_check_cache
+           SET fetched_at = now(), failed_at = NULL, failed_problem = NULL, failed_message = NULL
+         WHERE id = 1`,
+    );
+    await expireLease();
+    expect((await tick()).restartRequestId).toBe(req?.id as string);
   });
 });
 
@@ -819,7 +994,12 @@ describe("runAutoUpdateTick (the loop's body)", () => {
         gateway: `sha256:${"b".repeat(64)}`,
         ops: `sha256:${"c".repeat(64)}`,
       },
-      minFromVersion: "0.1.0",
+      // At or below every installed version, the source tree's 0.0.0
+      // included: these releases apply directly. A floor above the install
+      // (the 0.1.0 these fixtures had) is a release the target's own job
+      // refuses (`min-from-version`), which the scheduler no longer queues
+      // when it cannot see a way (#1993; see the test below).
+      minFromVersion: "0.0.0",
       infraContractVersion,
       migrations: {
         contract: false,
@@ -828,6 +1008,8 @@ describe("runAutoUpdateTick (the loop's body)", () => {
       },
       security: false,
       advisories: [],
+      // #1894 — a release newer than this code names its plugins; none here.
+      plugins: [],
     },
   });
 
@@ -857,6 +1039,29 @@ describe("runAutoUpdateTick (the loop's body)", () => {
     const [n] = await notifications();
     expect(n).toMatchObject({ kind: "scheduled", delivery_status: "no_transport" });
     expect(lines.join("\n")).toContain("not sent");
+  });
+
+  it("#1993: queues nothing for a release above its direct floor when no release list is stored", async () => {
+    await setPolicy({ soakHours: 0, securitySoakHours: 0 });
+    // setLatest stores no release list (recent_releases NULL).
+    await setLatest(NEXT_PATCH, 1);
+    const above = async (v: string) => {
+      const m = manifest(v, 2);
+      return { ...m, manifest: { ...m.manifest, minFromVersion: NEXT_PATCH } };
+    };
+    const out = await runAutoUpdateTick({
+      adapter,
+      registry,
+      upgrader: () => ({ ok: true, trigger }),
+      converge: () => ({ ok: true, trigger: null }),
+      readManifest: above,
+      provider: "gcp",
+      holder: "test",
+      log: () => {},
+    });
+    expect(out).toMatchObject({ ran: true, requestId: null });
+    expect(out.action).not.toBe("install");
+    expect(await requests()).toHaveLength(0);
   });
 
   it("does not queue an infra-changing release; sends the email through the transport", async () => {
@@ -969,7 +1174,8 @@ describe("runAutoUpdateTick on self-hosted: through the update agent", () => {
         gateway: `sha256:${"b".repeat(64)}`,
         ops: `sha256:${"c".repeat(64)}`,
       },
-      minFromVersion: "0.1.0",
+      // At or below every installed version (see the gcp fixture above).
+      minFromVersion: "0.0.0",
       // Ignored on self-hosted: its Compose setup is rendered by the release itself.
       infraContractVersion: 9,
       migrations: {
@@ -979,6 +1185,8 @@ describe("runAutoUpdateTick on self-hosted: through the update agent", () => {
       },
       security: false,
       advisories: [],
+      // #1894 — a release newer than this code names its plugins; none here.
+      plugins: [],
     },
   });
   const readAgent = async (): Promise<PlatformUpdateAgentStatus | null> =>

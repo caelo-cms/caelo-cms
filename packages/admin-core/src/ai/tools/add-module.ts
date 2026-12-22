@@ -583,7 +583,8 @@ function refNotFound(target: string, ref: string): ToolResult {
   };
 }
 
-async function resolveLayoutSlug(
+/** A layout reference (slug or id) as its slug; also used by `insert_module_template`. */
+export async function resolveLayoutSlug(
   ctx: ExecutionContext,
   toolCtx: ToolContext,
   ref: string,
@@ -597,7 +598,8 @@ async function resolveLayoutSlug(
   );
 }
 
-async function resolveTemplateId(
+/** A template reference (slug or id) as its id, or null; also used by `insert_module_template`. */
+export async function resolveTemplateId(
   ctx: ExecutionContext,
   toolCtx: ToolContext,
   ref: string,

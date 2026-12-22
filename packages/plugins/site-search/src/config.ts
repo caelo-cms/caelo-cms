@@ -22,7 +22,7 @@ export const LIST_TYPES = {
 const mode = (what: string): ConfigFieldInput => ({
   type: "enum",
   label: "Search mode",
-  description: `How the text of this ${what} counts in the site search. auto: by how many pages it is on (Settings → Plugin settings → What counts); full: on every page; reduced: on every page, weighted down; home: only on its home page; never: not at all (its links still count as anchor text).`,
+  description: `How the text of this ${what} counts in the site search. auto: by how many pages it is on (Settings → Plugin settings → What counts); full: on every page; reduced: on every page, weighted down; home: only on its home page; never: not at all (its links still count as anchor text). A module in the layout (header, menu, footer) never counts as text, whatever its mode: its links count as anchor text.`,
   effect: "pages",
   options: [
     { value: "auto", label: "Automatic" },
@@ -241,9 +241,15 @@ export const SITE_SEARCH_CONFIG: Readonly<Record<string, ConfigFieldInput>> = {
     type: "bool",
     label: "Suggest what visitors search for",
     description:
-      "Counts submitted searches (text, language, day and number of results; no address, no visitor id, no cookie) and offers queries asked often (5 times on 3 days within 30 days, with results) once they are approved. Off: nothing is counted.",
+      "Counts submitted searches (text, language, day and number of results; no address, no visitor id, no cookie) and offers queries asked often (5 times on 3 days within 30 days, with results) once they are approved. Off: nothing is counted. A change reaches the staging site with the next Stage and the live site with the next Publish live.",
+    // Nothing the observer reads: the results page shows the switch through
+    // its page data, which every Stage builds anyway.
     effect: "none",
     gate: "approval",
+    // The gateway's `record` reads the released value (onlyIf), so counting
+    // starts and stops with the release each site serves.
+    scope: "release",
+    visitorVisible: true,
     default: false,
   },
   popular_moderation: {
@@ -268,7 +274,7 @@ export const SITE_SEARCH_ENTITY_CONFIG: NonNullable<PluginDefinition["entityConf
       type: "pageRef",
       label: "Home page",
       description:
-        "The page where a module on many pages counts (its products page for a product teaser, the contact page for an address footer).",
+        "The page where a module on many pages counts (its products page for a product teaser, the contact page for an address block). Not for a module in the layout (header, menu, footer): its text never counts.",
       effect: "pages",
       default: null,
     },

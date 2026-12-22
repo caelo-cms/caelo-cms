@@ -46,11 +46,17 @@ function manifestFor(slug: string) {
     slug,
     version: "1.0.0",
     tier: 2,
-    schema: {},
-    adminSchema: { notes: { body: "text" } },
+    manifestFormat: 2,
+    tables: {
+      notes: {
+        description: "notes.",
+        columns: { body: "text" },
+        direction: { adminOnly: { draft: true } },
+      },
+    },
     operations: ["save"],
-    requestedCapabilities: ["cms_admin_schema"],
-    capabilityReasons: { cms_admin_schema: "Keep unpublished authoring notes private" },
+    requestedCapabilities: ["private_files"],
+    capabilityReasons: { private_files: "Keep attachments of the notes" },
   };
 }
 const sourceFor = (slug: string) =>
@@ -79,7 +85,7 @@ async function owner(): Promise<ExecutionContext> {
 }
 
 /** Stage, approve and finalize a Tier 2 package: an `active` plugin whose
- *  running version holds one `cms_admin_schema` grant. */
+ *  running version holds one `private_files` grant. */
 async function runningPlugin(slug: string, approver: ExecutionContext) {
   const staged = (await call("plugins.stage_installation", {
     manifest: manifestFor(slug),
@@ -96,7 +102,7 @@ async function runningPlugin(slug: string, approver: ExecutionContext) {
       installationId: staged.installationId,
       artifactDigest: staged.artifactDigest,
       expectedStateDigest: review.currentStateDigest,
-      capabilities: ["cms_admin_schema"],
+      capabilities: ["private_files"],
     },
     approver,
   )) as { grantIds: string[] };
@@ -157,7 +163,7 @@ describe("#585 — plugin host state follows the commit", () => {
   it("direct revoke: a rollback keeps the plugin running, a commit stops it after the commit", async () => {
     const approver = await owner();
     const p = await runningPlugin("t585-direct", approver);
-    const input = { installationId: p.installationId, capability: "cms_admin_schema" as const };
+    const input = { installationId: p.installationId, capability: "private_files" as const };
 
     await rolledBack(revokePluginCapabilityOp, approver, input);
     expect(isPluginDisabled("t585-direct")).toBe(false);
@@ -180,7 +186,7 @@ describe("#585 — plugin host state follows the commit", () => {
     expect(
       await call(
         "plugins.revoke_capability",
-        { installationId: p.installationId, capability: "cms_admin_schema" },
+        { installationId: p.installationId, capability: "private_files" },
         approver,
       ),
     ).toEqual({ slug: "t585-execute", disabled: true });
@@ -192,7 +198,7 @@ describe("#585 — plugin host state follows the commit", () => {
     const p = await runningPlugin("t585-proposal", approver);
     const proposed = (await call(
       "plugins.propose_revoke_capability",
-      { slug: "t585-proposal", capability: "cms_admin_schema" },
+      { slug: "t585-proposal", capability: "private_files" },
       ai,
     )) as { proposalId: string; preview: { disablesPlugin: boolean } };
     expect(proposed.preview.disablesPlugin).toBe(true);
@@ -203,7 +209,7 @@ describe("#585 — plugin host state follows the commit", () => {
 
     expect(
       await call("plugins.execute_proposal", { proposalId: proposed.proposalId }, approver),
-    ).toEqual({ slug: "t585-proposal", revokedCapability: "cms_admin_schema", disabled: true });
+    ).toEqual({ slug: "t585-proposal", revokedCapability: "private_files", disabled: true });
     expect(isPluginDisabled("t585-proposal")).toBe(true);
     expect(await storedState(p.pluginId)).toEqual({ status: "disabled", activeGrants: 0 });
   });

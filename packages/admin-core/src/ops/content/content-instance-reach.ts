@@ -19,8 +19,9 @@
  * when anything in (2) or (3) still shows it. Every consumer that asks
  * "is this instance used, and where?" — the delete guard, `get` / `list`
  * usage, the `set_values` blast radius and its `page.updated` events, the
- * publish impact of a chat's edits — reads {@link loadContentInstanceReach}
- * so they agree with each other and with the renderer.
+ * Publish live review's part placement — reads
+ * {@link loadContentInstanceReach} so they agree with each other and with
+ * the renderer.
  */
 
 import { type TransactionRunner, textArray, uuidArray } from "@caelo-cms/query-api";
@@ -150,8 +151,12 @@ export async function listPlacementsInView(
         table: "page_layout_snapshots",
         branchId,
         ids: pageIds,
+        columns: sql`es.state, d.entity_id AS page_uuid`,
       })}) h
-      JOIN pages p ON p.id = h.entity_id::uuid
+      -- #1853 — joined on the uuid, not on a cast of the text id: a cast is
+      -- not leakproof, so under pages' row-level security Postgres could
+      -- not use it as an index condition and read pages whole.
+      JOIN pages p ON p.id = h.page_uuid
   `)) as unknown as {
           page_id: string;
           path: string;
@@ -469,7 +474,7 @@ export function isOrphan(r: ContentInstanceReach): boolean {
  *   for a caller that only needs to know whether an instance shows on one
  *   page or many (the change lists, part-placement.ts), so an instance
  *   synced on every page costs that many rows, not the site. The delete
- *   guard, the blast radius and the incremental Stage read everything.
+ *   guard and the blast radius read everything.
  */
 export async function loadContentInstanceReach(
   tx: Tx,

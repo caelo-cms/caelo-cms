@@ -419,6 +419,7 @@ export const giveUpBuildOrderOp = defineOperation({
 
 export const listUnstartedBuildOrdersOp = defineOperation({
   name: "build_orders.list_unstarted",
+  readOnly: true,
   readScope: "request",
   // Why system-only: the tick's backstop reads it to end the orders no
   // carrier works on: queued without a job (they are never started late),

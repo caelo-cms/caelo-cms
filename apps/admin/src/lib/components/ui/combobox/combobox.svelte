@@ -14,6 +14,7 @@
 
   import { Combobox as ComboboxPrimitive } from "bits-ui";
   import { Check, ChevronsUpDown } from "lucide-svelte";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { cn } from "#lib/utils.js";
 
   interface Item {
@@ -56,9 +57,11 @@
   );
 </script>
 
+<!-- Filtering and choosing need JavaScript: disabled until the page is hydrated (#1950). -->
 <ComboboxPrimitive.Root
   type="single"
   bind:value
+  disabled={untilHydrated()}
   onValueChange={(v) => onValueChange?.(typeof v === "string" ? v : "")}
 >
   <div class={cn("relative", className)}>

@@ -9,6 +9,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
+import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
@@ -114,6 +115,37 @@ describe("#1207 — pages.list_recently_edited", () => {
     expect(ids.indexOf(early)).toBeGreaterThan(ids.indexOf(late));
     // Each page once, at its latest edit.
     expect(ids.filter((id) => id === early)).toHaveLength(1);
+  });
+
+  it("finds the pages behind a long run of plugin writes (#1852)", async () => {
+    const { templateId } = await op<{ templateId: string }>("templates.create", {
+      pageType: "home",
+      slug: `i1852-tpl-${TS}`,
+      displayName: "T",
+      html: '<body><caelo-slot name="content">_</caelo-slot></body>',
+    });
+    const { pageId } = await op<{ pageId: string }>("pages.create", {
+      slug: `i1852-page-${TS}`,
+      title: "Edited before the plugin writes",
+      templateId,
+    });
+    // What a real site's main line looks like after a page edit: hundreds
+    // of headers of plugins writing their own rows (change consumers,
+    // Stage observers), more than the whole window the read looks through.
+    const sql = new SQL(ADMIN_URL as string);
+    try {
+      await sql.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+        await tx.unsafe(`
+          INSERT INTO site_snapshots (actor_id, op_kind, description, created_at)
+          SELECT '${SYSTEM.actorId}', 'plugin_storage.update', 'i1852 plugin write ' || i,
+                 clock_timestamp() + i * interval '1 millisecond'
+            FROM generate_series(1, 600) i`);
+      });
+    } finally {
+      await sql.end();
+    }
+    expect(await recentIds()).toContain(pageId);
   });
 
   it("is not open to the AI", async () => {

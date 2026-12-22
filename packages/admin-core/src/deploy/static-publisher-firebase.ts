@@ -59,16 +59,23 @@ import {
   chunkedFileStream,
   type DeployTarget,
   digestProfile,
-  hostingGzip,
-  readAssetReferences,
+  gzipHostingBytes,
+  hostingGzipOf,
 } from "@caelo-cms/static-generator";
 import { bytesOfUpload, CPU_PARALLELISM, readBuildFiles, uniqueAssets } from "./build-files.js";
+import { crc32cBase64 } from "./crc32c.js";
 import { readFirebaseBuiltFile } from "./firebase-channel-file.js";
 import {
   currentGatewayRewrite,
   hasCurrentGatewayRewrite,
   withCurrentGatewayRewrite,
 } from "./firebase-gateway-rewrite.js";
+import {
+  PARALLEL_POPULATES,
+  POPULATE_BATCH,
+  type PopulateFilesResponse,
+  populateVersionFiles,
+} from "./firebase-populate.js";
 import { servedChannelFiles, syncFirebaseRedirects } from "./firebase-redirect-sync.js";
 import { firebaseRedirectsFromFile } from "./firebase-redirects.js";
 import {
@@ -78,6 +85,7 @@ import {
   VERSION_CONFIG_HEADERS,
   withCurrentFixedHeaders,
 } from "./firebase-version-headers.js";
+import { retryingWrite } from "./provider-writes.js";
 import { GcsSlotSync, stagedSlotFiles, stagingBucket } from "./staging-slots.js";
 import { contentTypeFor } from "./static-file-policy.js";
 import type {
@@ -87,9 +95,17 @@ import type {
   PublishSummary,
   StaticPublisher,
 } from "./static-publisher.js";
+import { UploadLanes } from "./upload-lanes.js";
 
 const FIREBASE_HOSTING_API = "https://firebasehosting.googleapis.com/v1beta1";
-const PARALLEL_UPLOADS = 50;
+/**
+ * Uploads to Hosting in flight at once, across every batch of a build.
+ * #1877 — firebase-tools' number (50 before): after a header change every
+ * page is a new file, one POST each, so this is what bounds the upload.
+ */
+export const PARALLEL_UPLOADS = 200;
+/** Files of the live channel read at once (a plugin-data build). */
+const PARALLEL_LIVE_READS = 50;
 export function siteName(): string {
   const site = process.env.CAELO_FIREBASE_SITE;
   if (!site) {
@@ -211,32 +227,21 @@ function hasRobotsHeader(config: FirebaseVersionConfig): boolean {
 }
 
 /**
- * Gzip in-memory bytes the way Hosting stores them (the hosting gzip of the
- * stored media digests) and hash the result: Hosting keys every file by the
- * sha256 of its gzipped body. Every file of a build passes here (#1271), and
- * `releaseAsTarget` patches robots.txt with it.
+ * Gzip in-memory bytes the way Hosting stores them and hash the result:
+ * Hosting keys every file by the sha256 of its gzipped body. Every file of a
+ * build passes here (#1271), and `releaseAsTarget` patches robots.txt with
+ * it. #1875 — one call at the hosting level (`gzipHostingBytes`), whose one
+ * result is both hashed and uploaded.
  */
-async function gzipAndHashBytes(input: Buffer): Promise<{ body: Buffer; sha256: string }> {
-  return await new Promise((resolve, reject) => {
-    const gz = hostingGzip();
-    const chunks: Buffer[] = [];
-    gz.on("data", (c: Buffer) => chunks.push(c));
-    gz.on("end", () => {
-      const body = Buffer.concat(chunks);
-      const sha256 = createHash("sha256").update(body).digest("hex");
-      resolve({ body, sha256 });
-    });
-    gz.on("error", reject);
-    gz.end(input);
-  });
+function gzipAndHashBytes(input: Buffer): { body: Buffer; sha256: string } {
+  const gz = gzipHostingBytes(input);
+  const body = Buffer.from(gz.buffer, gz.byteOffset, gz.byteLength);
+  const sha256 = createHash("sha256").update(body).digest("hex");
+  return { body, sha256 };
 }
 
 interface CreateVersionResponse {
   name: string; // "sites/<site>/versions/<versionId>"
-}
-interface PopulateFilesResponse {
-  uploadRequiredHashes?: string[];
-  uploadUrl: string; // e.g. "https://upload-firebasehosting.googleapis.com/upload/sites/<site>/versions/<versionId>/files"
 }
 /**
  * A non-2xx answer from the Firebase Hosting REST API. Carries the HTTP
@@ -285,27 +290,34 @@ export async function firebaseFetch<T>(
 /**
  * Upload a single gzipped file to the version's signed upload URL.
  * Firebase Hosting's upload endpoint accepts the gzipped body
- * keyed by the sha256 hash returned from populateFiles.
+ * keyed by the sha256 hash returned from populateFiles. #1877 — retried
+ * when Hosting answers 429, 408 or 5xx or the connection drops
+ * (firebase-tools retries 5 times), with a token asked for per attempt.
  */
 async function uploadGzippedFile(
   uploadUrlBase: string,
   sha256: string,
   body: Buffer,
-  token: string,
+  token: AccessToken,
 ): Promise<void> {
-  const res = await fetch(`${uploadUrlBase}/${sha256}`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/octet-stream",
-    },
-    // Convert Buffer → Uint8Array to satisfy the fetch BodyInit shape.
-    body: new Uint8Array(body),
+  await retryingWrite(async () => {
+    const res = await fetch(`${uploadUrlBase}/${sha256}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${await token()}`,
+        "Content-Type": "application/octet-stream",
+      },
+      // Convert Buffer → Uint8Array to satisfy the fetch BodyInit shape.
+      body: new Uint8Array(body),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new FirebaseHostingHttpError(
+        res.status,
+        `firebase-hosting upload ${sha256} → ${res.status}: ${detail}`,
+      );
+    }
   });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    throw new Error(`firebase-hosting upload ${sha256} → ${res.status}: ${detail}`);
-  }
 }
 
 /** Every channel an older Stage created is named `runid-<runId>`; nothing else is. */
@@ -418,7 +430,7 @@ async function releasePluginDataVersion(args: {
         `firebase publisher: ${path} is not a file of the live version ${args.liveVersionName} — a plugin-data build only replaces files the build has`,
       );
     }
-    const { body: gzipped, sha256 } = await gzipAndHashBytes(body);
+    const { body: gzipped, sha256 } = gzipAndHashBytes(body);
     filesMap[key] = sha256;
     replaced.set(sha256, gzipped);
   }
@@ -433,14 +445,10 @@ async function releasePluginDataVersion(args: {
   });
   const versionName = created.name;
   const versionId = versionName.split("/").pop() ?? "";
-  const populate = await firebaseFetch<PopulateFilesResponse>(
-    `sites/${site}/versions/${versionId}:populateFiles`,
-    { method: "POST", body: JSON.stringify({ files: filesMap }), token: await token() },
-  );
-  const required = new Set(populate.uploadRequiredHashes ?? []);
-  const toUpload = [...replaced.entries()].filter(([hash]) => required.has(hash));
+  const populate = await populateAll(site, versionId, filesMap, token);
+  const toUpload = [...replaced.entries()].filter(([hash]) => populate.required.has(hash));
   await runBatched(toUpload, PARALLEL_UPLOADS, async ([hash, gzipped]) => {
-    await uploadGzippedFile(populate.uploadUrl, hash, gzipped, await token());
+    await uploadGzippedFile(populate.uploadUrl, hash, gzipped, token);
   });
   await firebaseFetch(`sites/${site}/versions/${versionId}?updateMask=status`, {
     method: "PATCH",
@@ -506,7 +514,7 @@ async function releaseAsTarget(args: {
     },
     args.robotsRules,
   );
-  const { body: robotsGzipped, sha256: robotsSha256 } = await gzipAndHashBytes(
+  const { body: robotsGzipped, sha256: robotsSha256 } = gzipAndHashBytes(
     Buffer.from(robotsBody, "utf-8"),
   );
   const filesMap: Record<string, string> = {};
@@ -530,13 +538,10 @@ async function releaseAsTarget(args: {
   // populateFiles — the server returns which hashes still need upload.
   // That is at most the patched robots.txt: every other file is already
   // content-addressed in the site's storage from the staging upload.
-  const populate = await firebaseFetch<PopulateFilesResponse>(
-    `sites/${site}/versions/${versionId}:populateFiles`,
-    { method: "POST", body: JSON.stringify({ files: filesMap }), token: await token() },
-  );
-  const required = new Set(populate.uploadRequiredHashes ?? []);
+  const populate = await populateAll(site, versionId, filesMap, token);
+  const required = populate.required;
   if (required.has(robotsSha256)) {
-    await uploadGzippedFile(populate.uploadUrl, robotsSha256, robotsGzipped, await token());
+    await uploadGzippedFile(populate.uploadUrl, robotsSha256, robotsGzipped, token);
   }
 
   await firebaseFetch(`sites/${site}/versions/${versionId}?updateMask=status`, {
@@ -557,26 +562,60 @@ async function releaseAsTarget(args: {
   };
 }
 
-/**
- * Files per `populateFiles` call. Hosting is told about the files of a
- * batch at once and the ones it lacks are uploaded before the batch is
- * dropped, so this many gzipped bodies are the most the upload holds.
- */
-const POPULATE_BATCH = 250;
+export { PARALLEL_POPULATES, POPULATE_BATCH };
 
 /**
  * Gzipped bytes a batch reaches before it is told to Hosting even with
- * fewer than {@link POPULATE_BATCH} files: 250 large pages would otherwise
- * sit in the admin at once (the generator's stream window does not see
- * them — a file is acknowledged once it is in the batch).
+ * fewer than {@link POPULATE_BATCH} files, so a batch of large pages starts
+ * uploading early instead of waiting for a thousand of them.
  */
-const POPULATE_BATCH_BYTES = 8 * 1024 * 1024;
+const POPULATE_BATCH_BYTES = 16 * 1024 * 1024;
+
+/**
+ * #1884 — tell Hosting every file of a new version that copies files it
+ * already stores (Publish live, rollback, a plugin-data release), in
+ * batches (see {@link populateVersionFiles}, which the redirect sync uses
+ * too). Returns the upload URL and every hash Hosting still needs.
+ */
+async function populateAll(
+  site: string,
+  versionId: string,
+  filesMap: Readonly<Record<string, string>>,
+  token: AccessToken,
+): Promise<{ uploadUrl: string; required: ReadonlySet<string> }> {
+  const { uploadUrl, required } = await populateVersionFiles({
+    call: async (path, init) => firebaseFetch(path, { ...init, token: await token() }),
+    site,
+    versionId,
+    files: Object.entries(filesMap),
+  });
+  if (uploadUrl === null) {
+    throw new Error(
+      `static-publisher-firebase: version ${versionId} was populated with no file. A build always has files: Stage again.`,
+    );
+  }
+  return { uploadUrl, required };
+}
+
+/**
+ * Gzipped bytes the upload holds at once: the batch being filled, the
+ * batches waiting for their `populateFiles` answer and the files waiting to
+ * be uploaded. `put` waits while the upload holds more, so its memory is
+ * bounded whatever the size of the site, and the generator (whose files the
+ * upload acknowledges once it holds them) composes ahead by at most this.
+ */
+const HELD_BYTES = 32 * 1024 * 1024;
 
 /** A built file gzipped and waiting for its batch's `populateFiles`. */
 interface PendingFile {
   readonly path: string;
   readonly sha256: string;
-  readonly gzipped: Buffer;
+  /**
+   * The gzipped bytes; null for a file kept from the build staging serves
+   * (#1881): Hosting knows it by its hash, and the bytes are read from the
+   * served slot only when Hosting says it lacks them.
+   */
+  readonly gzipped: Buffer | null;
 }
 
 /**
@@ -584,13 +623,20 @@ interface PendingFile {
  *
  * Created at the start without config (as firebase-tools does); every
  * served file is gzipped + hashed as it arrives and told to Hosting in
- * batches of {@link POPULATE_BATCH} (`populateFiles`), and the files of the
- * batch Hosting lacks are uploaded right away, {@link PARALLEL_UPLOADS} at a
- * time, before the batch is dropped. The media and fonts the build
- * references are named by their stored gzip hash and streamed from their
- * store only when Hosting lacks them. {@link finish} sets the site config —
- * the redirects need every served path — and finalizes the version.
- * Memory: a batch of gzipped files plus the paths, whatever the site's size.
+ * batches of up to {@link POPULATE_BATCH} (`populateFiles`). The files of a
+ * batch Hosting lacks are uploaded as soon as its answer is in. The media
+ * and fonts the build references are named by their stored gzip hash and
+ * streamed from their store only when Hosting lacks them. {@link finish}
+ * sets the site config — the redirects need every served path — and
+ * finalizes the version.
+ *
+ * #1877 — nothing waits for a batch. `put` returns once the file is in a
+ * batch; batches are told to Hosting {@link PARALLEL_POPULATES} at a time
+ * and their uploads run {@link PARALLEL_UPLOADS} at a time across all
+ * batches, while the generator composes the next pages. Memory: at most
+ * {@link HELD_BYTES} of gzipped files, plus the staging slot's writes in
+ * flight, whatever the site's size. The first failure fails the next `put`
+ * and {@link finish}.
  */
 class FirebaseBuildUpload implements BuildUpload {
   readonly #site: string;
@@ -599,29 +645,42 @@ class FirebaseBuildUpload implements BuildUpload {
   readonly #versionName: string;
   readonly #versionId: string;
   readonly #paths = new Set<string>();
-  /** Hashes this version uploaded or Hosting said it has. */
-  readonly #known = new Set<string>();
+  /** #1883 — files kept from a stopped Stage: their bytes are in the slot being filled. */
+  readonly #keptHere = new Set<string>();
+  /** Hashes this version uploads, uploaded, or Hosting said it has. */
+  readonly #claimed = new Set<string>();
   #batch: PendingFile[] = [];
-  /** Gzipped bytes of the waiting batch. */
+  /** Gzipped bytes of the batch being filled. */
   #batchBytes = 0;
-  /** Batches are told to Hosting one after another. */
-  #flushing: Promise<void> = Promise.resolve();
-  #uploadUrl: string | null = null;
+  /** Gzipped bytes held: see {@link HELD_BYTES}. */
+  #heldBytes = 0;
+  /** Callers of `put` waiting for held bytes to go. */
+  readonly #waitingForRoom: (() => void)[] = [];
+  /** Every batch told to Hosting and not yet uploaded. */
+  readonly #inFlight = new Set<Promise<void>>();
+  readonly #populates = new UploadLanes(PARALLEL_POPULATES);
+  readonly #uploads = new UploadLanes(PARALLEL_UPLOADS);
+  #failure: Error | null = null;
   #uploaded = 0;
   #redirectsFile: string | null = null;
   /** #1461 — the build's static files; their Content-Types ride the version config. */
   #staticFiles: readonly StaticFileManifestEntry[] | null = null;
   #siteHeaders: SiteHeaderSet | null = null;
+  #references: AssetReferences | null = null;
   #state: "open" | "finished" | "aborted" = "open";
   /** #1330 — a Stage's mirror into the staging slot it fills; null for other targets. */
   readonly #slot: GcsSlotSync | null;
+  /** #1883 — the run whose build this is: the slot's checkpoints name it for its files. */
+  readonly #runId: string;
 
   private constructor(
     site: string,
     token: AccessToken,
     versionName: string,
     slot: GcsSlotSync | null,
+    runId: string,
   ) {
+    this.#runId = runId;
     this.#site = site;
     this.#token = token;
     this.#versionName = versionName;
@@ -634,6 +693,7 @@ class FirebaseBuildUpload implements BuildUpload {
    * opens the sync of the staging slot `servedStagingLocation` does not name.
    */
   static async open(args: {
+    runId: string;
     target: DeployTarget;
     servedStagingLocation: string | null;
   }): Promise<FirebaseBuildUpload> {
@@ -648,11 +708,62 @@ class FirebaseBuildUpload implements BuildUpload {
       body: JSON.stringify({}),
       token: await token(),
     });
-    return new FirebaseBuildUpload(site, token, created.name, slot);
+    return new FirebaseBuildUpload(site, token, created.name, slot, args.runId);
+  }
+
+  describe(references: AssetReferences): void {
+    if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
+    this.#references = references;
+  }
+
+  /** #1881 — the build staging serves now: a kept file is named by its hash, its slot copy copied. */
+  get keepsFrom(): string | null {
+    return this.#slot?.servedRunId ?? null;
+  }
+
+  /**
+   * #1881 — take `relPath` over from the build staging serves: its slot
+   * copy server-side, and the version names it by the hash the served
+   * manifest holds (Hosting's own key, the SHA-256 of its gzip), so neither
+   * its bytes nor a gzip pass the admin unless Hosting lacks them.
+   */
+  /** #1883 — the served build's run and a stopped Stage's runs whose files the slot holds. */
+  get keepsFromRuns(): readonly string[] {
+    const served = this.#slot?.servedRunId;
+    return [...(served ? [served] : []), ...(this.#slot?.partialRuns ?? [])];
+  }
+
+  async checkpoint(opts: { readonly final: boolean }): Promise<void> {
+    if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
+    if (this.#failure) throw this.#failure;
+    await this.#slot?.checkpoint(opts);
+  }
+
+  async keep(relPath: string, runId?: string): Promise<void> {
+    if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
+    if (this.#failure) throw this.#failure;
+    const slot = this.#slot;
+    if (!slot) throw new Error("static-publisher-firebase: only a Stage keeps files");
+    if (this.#paths.has(relPath)) {
+      throw new Error(`static-publisher-firebase: ${relPath} was written twice`);
+    }
+    this.#paths.add(relPath);
+    // #1883 — a file of a stopped Stage is in the slot being filled already.
+    const fromStopped = runId !== undefined && runId !== slot.servedRunId;
+    if (fromStopped) this.#keptHere.add(relPath);
+    const entry =
+      fromStopped && runId !== undefined
+        ? await slot.keepTaken(relPath, runId)
+        : await slot.keep(relPath);
+    this.#batch.push({ path: relPath, sha256: entry.hash, gzipped: null });
+    if (this.#batch.length >= POPULATE_BATCH || this.#batchBytes >= POPULATE_BATCH_BYTES) {
+      this.#launch();
+    }
   }
 
   async put(file: BuildUploadFile): Promise<void> {
     if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
+    if (this.#failure) throw this.#failure;
     if (this.#paths.has(file.relPath)) {
       throw new Error(`static-publisher-firebase: ${file.relPath} was written twice`);
     }
@@ -666,74 +777,182 @@ class FirebaseBuildUpload implements BuildUpload {
     if (file.relPath === SECURITY_HEADERS_BUILD_FILE) {
       this.#siteHeaders = parseSiteHeaderSet(raw.toString("utf8"));
     }
-    const { body, sha256 } = await gzipAndHashBytes(raw);
+    const { body, sha256 } = gzipAndHashBytes(raw);
     // #1330 — the slot keeps the plain bytes; the gzip hash names them.
+    // #1877 — saved in one request with their CRC32C, which Cloud Storage
+    // checks; the storage library does not hash them a second time.
     const type = file.contentType ?? contentTypeFor(file.relPath);
-    await this.#slot?.take(file.relPath, { type, hash: sha256 }, (destination) =>
-      destination.save(raw, { contentType: type, resumable: false }),
+    await this.#slot?.take(
+      file.relPath,
+      { type, hash: sha256 },
+      (destination) =>
+        destination.save(raw, {
+          contentType: type,
+          resumable: false,
+          validation: false,
+          metadata: { crc32c: crc32cBase64(raw) },
+        }),
+      this.#runId,
     );
+    await this.#room(body.byteLength);
+    this.#heldBytes += body.byteLength;
     this.#batch.push({ path: file.relPath, sha256, gzipped: body });
     this.#batchBytes += body.byteLength;
     if (this.#batch.length >= POPULATE_BATCH || this.#batchBytes >= POPULATE_BATCH_BYTES) {
-      await this.#flush();
+      this.#launch();
     }
   }
 
-  /** Tell Hosting about the waiting files and upload the ones it lacks. */
-  #flush(): Promise<void> {
+  /**
+   * Wait until `size` more gzipped bytes fit in {@link HELD_BYTES}. The batch
+   * being filled is told to Hosting first when it is all that stands in
+   * the way: only a batch on its way frees bytes.
+   */
+  async #room(size: number): Promise<void> {
+    while (this.#failure === null && this.#heldBytes > 0 && this.#heldBytes + size > HELD_BYTES) {
+      if (this.#batch.length > 0) this.#launch();
+      await new Promise<void>((r) => this.#waitingForRoom.push(r));
+    }
+    if (this.#failure) throw this.#failure;
+  }
+
+  /** `size` gzipped bytes are no longer held. */
+  #release(size: number): void {
+    this.#heldBytes -= size;
+    for (const w of this.#waitingForRoom.splice(0)) w();
+  }
+
+  #fail(e: unknown): void {
+    this.#failure ??= e instanceof Error ? e : new Error(String(e));
+    for (const w of this.#waitingForRoom.splice(0)) w();
+  }
+
+  /** Tell Hosting about the batch being filled and upload what it lacks, without waiting. */
+  #launch(): void {
     const batch = this.#batch;
     this.#batch = [];
     this.#batchBytes = 0;
-    this.#flushing = this.#flushing.then(async () => {
-      if (batch.length === 0) return;
-      const required = await this.#populate(batch.map((f) => [f.path, f.sha256]));
-      const toUpload = new Map<string, PendingFile>();
-      for (const f of batch) {
-        if (required.has(f.sha256) && !toUpload.has(f.sha256)) toUpload.set(f.sha256, f);
-      }
-      await runBatched([...toUpload.values()], PARALLEL_UPLOADS, async (f) => {
-        await uploadGzippedFile(this.#url(), f.sha256, f.gzipped, await this.#token());
-      });
-      this.#uploaded += toUpload.size;
-    });
-    return this.#flushing;
+    if (batch.length === 0) return;
+    const job: Promise<void> = this.#sendBatch(batch)
+      .catch((e: unknown) => this.#fail(e))
+      .finally(() => this.#inFlight.delete(job));
+    this.#inFlight.add(job);
   }
 
-  /** One `populateFiles` call; returns the hashes Hosting still needs (not yet uploaded here). */
-  async #populate(files: readonly (readonly [string, string])[]): Promise<Set<string>> {
+  /**
+   * Tell Hosting about `batch` and upload what it lacks. This owns `batch`
+   * ({@link #launch} handed it over) and takes each file out of it when it
+   * releases the file's bytes, so {@link HELD_BYTES} counts every gzipped
+   * body still referenced, not only those still uploading.
+   */
+  async #sendBatch(batch: PendingFile[]): Promise<void> {
+    let populated: { required: Set<string>; uploadUrl: string };
+    try {
+      populated = await this.#populates.run(() =>
+        this.#populate(batch.map((f) => [f.path, f.sha256])),
+      );
+    } catch (e) {
+      // A failed batch lets its bytes go too: the upload is failed anyway.
+      for (const f of batch.splice(0)) this.#release(f.gzipped?.byteLength ?? 0);
+      throw e;
+    }
+    // One upload per distinct hash Hosting lacks (two pages can be the same
+    // bytes); every other file's bytes go now.
+    const toUpload = new Map<string, PendingFile>();
+    for (const f of batch.splice(0)) {
+      if (populated.required.has(f.sha256) && !toUpload.has(f.sha256)) {
+        toUpload.set(f.sha256, f);
+      } else this.#release(f.gzipped?.byteLength ?? 0);
+    }
+    await Promise.all(
+      [...toUpload.values()].map((f) =>
+        this.#uploads
+          .run(async () => {
+            if (this.#failure) throw this.#failure;
+            // #1881 — a kept file Hosting no longer has: its bytes from the
+            // served slot, gzipped as when it was built.
+            const gzipped = f.gzipped ?? (await this.#keptBytes(f));
+            await uploadGzippedFile(populated.uploadUrl, f.sha256, gzipped, this.#token);
+            this.#uploaded += 1;
+          })
+          .finally(() => this.#release(f.gzipped?.byteLength ?? 0)),
+      ),
+    );
+  }
+
+  /** #1881 — a kept file's gzipped bytes, read from the served slot; checked against its hash. */
+  async #keptBytes(f: PendingFile): Promise<Buffer> {
+    const slot = this.#slot;
+    if (!slot) throw new Error("static-publisher-firebase: only a Stage keeps files");
+    const { body, sha256 } = gzipAndHashBytes(
+      this.#keptHere.has(f.path) ? await slot.bytesHere(f.path) : await slot.servedBytes(f.path),
+    );
+    if (sha256 !== f.sha256) {
+      throw new Error(
+        `static-publisher-firebase: the served copy of ${f.path} no longer hashes to what its manifest says. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll).`,
+      );
+    }
+    return body;
+  }
+
+  /**
+   * One `populateFiles` call; returns the hashes Hosting still needs that
+   * no other batch of this version uploads, and the upload URL this call
+   * answered with (the batch's uploads go there). Calls run concurrently;
+   * each answer is claimed in one synchronous step after its await, so a
+   * hash two batches carry is uploaded by the first answer only.
+   */
+  async #populate(
+    files: readonly (readonly [string, string])[],
+  ): Promise<{ required: Set<string>; uploadUrl: string }> {
+    if (files.length > POPULATE_BATCH) {
+      throw new Error(
+        `static-publisher-firebase: a populateFiles call of ${files.length} files exceeds Hosting's ${POPULATE_BATCH}`,
+      );
+    }
     const filesMap: Record<string, string> = {};
     // Firebase expects paths to start with `/` (e.g. "/about").
     for (const [path, sha] of files) filesMap[`/${path}`] = sha;
-    const populate = await firebaseFetch<PopulateFilesResponse>(
-      `sites/${this.#site}/versions/${this.#versionId}:populateFiles`,
-      { method: "POST", body: JSON.stringify({ files: filesMap }), token: await this.#token() },
+    // #1877 — retried like an upload: Hosting answers 429 under load.
+    const populate = await retryingWrite(async () =>
+      firebaseFetch<PopulateFilesResponse>(
+        `sites/${this.#site}/versions/${this.#versionId}:populateFiles`,
+        { method: "POST", body: JSON.stringify({ files: filesMap }), token: await this.#token() },
+      ),
     );
-    this.#uploadUrl = populate.uploadUrl;
-    const required = new Set<string>();
-    for (const h of populate.uploadRequiredHashes ?? []) {
-      if (!this.#known.has(h)) required.add(h);
-    }
-    for (const [, sha] of files) this.#known.add(sha);
-    return required;
-  }
-
-  #url(): string {
-    if (this.#uploadUrl === null) {
+    if (!populate.uploadUrl) {
       throw new Error("static-publisher-firebase: populateFiles returned no upload URL");
     }
-    return this.#uploadUrl;
+    const required = new Set<string>();
+    for (const h of populate.uploadRequiredHashes ?? []) {
+      if (!this.#claimed.has(h)) required.add(h);
+    }
+    for (const [, sha] of files) this.#claimed.add(sha);
+    return { required, uploadUrl: populate.uploadUrl };
+  }
+
+  /** Every batch told to Hosting and uploaded; throws the first failure. */
+  async #drain(): Promise<void> {
+    this.#launch();
+    while (this.#inFlight.size > 0) await Promise.all(this.#inFlight);
+    if (this.#failure) throw this.#failure;
+  }
+
+  /** The build's description, from the stream or from the build on disk. */
+  #describedReferences(): AssetReferences {
+    if (this.#references === null) {
+      throw new Error(
+        "static-publisher-firebase: the build sent no asset references (it writes them on every build). Re-run the build instead of deploying a partial one.",
+      );
+    }
+    return this.#references;
   }
 
   /**
    * Put the referenced media and fonts, set the site config for `target`
    * and finalize the version. Laps `populate`, `upload-assets`, `finalize`.
    */
-  async finish(args: {
-    references: AssetReferences;
-    target: DeployTarget;
-    timer: PhaseTimer;
-    runId: string;
-  }): Promise<{
+  async finish(args: { target: DeployTarget; timer: PhaseTimer; runId: string }): Promise<{
     versionName: string;
     uploadedCount: number;
     skippedUnchangedCount: number;
@@ -741,8 +960,9 @@ class FirebaseBuildUpload implements BuildUpload {
     stagingLocation: string | null;
   }> {
     if (this.#state !== "open") throw new Error(`firebase upload is ${this.#state}`);
-    const { references, target, timer } = args;
-    await this.#flush();
+    const { target, timer } = args;
+    const references = this.#describedReferences();
+    await this.#drain();
     timer.lap("populate");
     const profile = await digestProfile();
     const assets = uniqueAssets(references);
@@ -759,27 +979,49 @@ class FirebaseBuildUpload implements BuildUpload {
       }
     }
     let assetUploads = 0;
+    const batches: AssetReference[][] = [];
     for (let at = 0; at < assets.length; at += POPULATE_BATCH) {
-      const batch = assets.slice(at, at + POPULATE_BATCH);
-      const required = await this.#populate(batch.map((a) => [a.path, a.gzipSha256]));
-      const toUpload = new Map<string, AssetReference>();
-      for (const a of batch) {
-        if (required.has(a.gzipSha256) && !toUpload.has(a.gzipSha256))
-          toUpload.set(a.gzipSha256, a);
-      }
-      await runBatched([...toUpload.values()], PARALLEL_UPLOADS, async (a) => {
-        await uploadAsset(this.#url(), a, assetSourcePath(references, a), await this.#token());
-      });
-      assetUploads += toUpload.size;
+      batches.push(assets.slice(at, at + POPULATE_BATCH));
     }
+    await Promise.all(
+      batches.map(async (batch) => {
+        const populated = await this.#populates.run(() =>
+          this.#populate(batch.map((a) => [a.path, a.gzipSha256])),
+        );
+        const toUpload = new Map<string, AssetReference>();
+        for (const a of batch) {
+          if (populated.required.has(a.gzipSha256) && !toUpload.has(a.gzipSha256)) {
+            toUpload.set(a.gzipSha256, a);
+          }
+        }
+        await Promise.all(
+          [...toUpload.values()].map((a) =>
+            this.#uploads.run(async () => {
+              // The stream is opened anew on every attempt.
+              await retryingWrite(async () =>
+                uploadAsset(
+                  populated.uploadUrl,
+                  a,
+                  assetSourcePath(references, a),
+                  await this.#token(),
+                ),
+              );
+            }),
+          ),
+        );
+        assetUploads += toUpload.size;
+      }),
+    );
     timer.lap("upload-assets");
     // #1330 — the slot gets every asset it lacks, streamed from its store.
     if (this.#slot) {
+      const slot = this.#slot;
       for (const asset of assets) {
         const type = contentTypeFor(asset.path);
-        await this.#slot.take(asset.path, { type, hash: asset.gzipSha256 }, (destination) =>
+        await slot.take(asset.path, { type, hash: asset.gzipSha256 }, (destination) =>
           pipeline(
             createReadStream(assetSourcePath(references, asset)),
+            // Streamed from the store: the library checks its CRC32C.
             destination.createWriteStream({ contentType: type, resumable: false }),
           ),
         );
@@ -839,9 +1081,19 @@ class FirebaseBuildUpload implements BuildUpload {
     };
   }
 
+  /**
+   * Give the upload up: no new request starts, and this resolves only once
+   * every request in flight ended, the staging slot's writes included. The
+   * Stage gives its staging publication lease up after this, and a later
+   * Stage refills the same slot: a write of this one landing after that
+   * would mix the two builds.
+   */
   async abort(): Promise<void> {
     if (this.#state !== "open") return;
     this.#state = "aborted";
+    this.#fail(new Error("the upload was given up"));
+    await this.#slot?.abort();
+    while (this.#inFlight.size > 0) await Promise.all(this.#inFlight);
     try {
       await firebaseFetch(`sites/${this.#site}/versions/${this.#versionId}`, {
         method: "DELETE",
@@ -915,7 +1167,7 @@ export function staticFileHeaderEntries(
 async function uploadOf(
   upload: BuildUpload | undefined,
   buildDir: string,
-  open: { target: DeployTarget; servedStagingLocation: string | null },
+  open: { runId: string; target: DeployTarget; servedStagingLocation: string | null },
 ): Promise<FirebaseBuildUpload> {
   if (upload !== undefined) {
     if (!(upload instanceof FirebaseBuildUpload)) {
@@ -929,6 +1181,7 @@ async function uploadOf(
     await runBatched([...build.built], CPU_PARALLELISM, async (f) => {
       await opened.put({ relPath: f.relativePath, body: await readFile(f.absolutePath) });
     });
+    opened.describe(build.references);
   } catch (e) {
     await opened.abort();
     throw e;
@@ -959,7 +1212,8 @@ async function uploadAsset(
     },
   });
   const source = chunkedFileStream(absolutePath);
-  const gzipped = source.pipe(hostingGzip()).pipe(tap);
+  // Re-cut to the chunks its stored digest was gzipped from (#1875 review).
+  const gzipped = hostingGzipOf(source).pipe(tap);
   let readError: NodeJS.ErrnoException | null = null;
   source.on("error", (e: NodeJS.ErrnoException) => {
     readError = e;
@@ -997,7 +1251,8 @@ async function uploadAsset(
   if (sent && hash.digest("hex") !== asset.gzipSha256) throw changedOutsideCaelo(asset);
   if (!res.ok) {
     const detail = await res.text().catch(() => "");
-    throw new Error(
+    throw new FirebaseHostingHttpError(
+      res.status,
       `firebase-hosting upload ${asset.path} (${asset.gzipSha256}) → ${res.status}: ${detail}`,
     );
   }
@@ -1067,22 +1322,17 @@ export async function retireLegacyPreviewChannels(): Promise<
 
 export const firebaseHostingPublisher: StaticPublisher = {
   servesCurrentDir: false,
-  openBuildUpload: ({ target, servedStagingLocation }) =>
-    FirebaseBuildUpload.open({ target, servedStagingLocation }),
+  openBuildUpload: ({ runId, target, servedStagingLocation }) =>
+    FirebaseBuildUpload.open({ runId, target, servedStagingLocation }),
 
   async publishStaging({ buildDir, runId, target, upload, servedStagingLocation }) {
     const timer = PhaseTimer.withMemory();
     try {
-      const filled = await uploadOf(upload, buildDir, { target, servedStagingLocation });
+      const filled = await uploadOf(upload, buildDir, { runId, target, servedStagingLocation });
       timer.lap("upload-files");
       // Finalized, never released: an unreleased version is served nowhere.
       // Publish live releases exactly this version (promoteToProduction).
-      const version = await filled.finish({
-        references: await readAssetReferences(buildDir),
-        target,
-        timer,
-        runId,
-      });
+      const version = await filled.finish({ target, timer, runId });
       // #1331 — no preview channel of an older release stays reachable.
       // A channel left behind is a public, ungated path to staged pages, so
       // the Stage does not succeed while one is still there.
@@ -1118,6 +1368,14 @@ export const firebaseHostingPublisher: StaticPublisher = {
     robotsRules,
     beforeRelease,
   }) {
+    // #1877 review — the release goes to the live channel, whatever the
+    // destination: only production may be one (deploy.start_promote
+    // refuses the rest first, cloudPromoteRefusal).
+    if (toTarget.env !== "production") {
+      throw new Error(
+        `firebase publisher promote: ${toTarget.name} is a ${toTarget.env} target, and a release goes to the live site. Publish live from staging to production instead.`,
+      );
+    }
     const site = siteName();
     const token = await googleAccessToken();
     // The Hosting version the Stage finalized — a copy of it goes live.
@@ -1204,7 +1462,7 @@ export const firebaseHostingPublisher: StaticPublisher = {
     await assertLiveIs(site, await googleAccessToken(), live.location);
     const origin = await firebaseLiveChannelUrl();
     const out = new Map<string, Buffer | null>();
-    await runBatched([...paths], PARALLEL_UPLOADS, async (path) => {
+    await runBatched([...paths], PARALLEL_LIVE_READS, async (path) => {
       const file = await readFirebaseBuiltFile(origin, path);
       // Only "not there" means absent (a 404, or the redirect Hosting
       // answers for a path the build lacks). Anything else — a 429, a 5xx —

@@ -26,7 +26,7 @@
     <h1 class="text-2xl font-semibold tracking-tight">Pending email config</h1>
     <p class="text-sm text-muted-foreground">
       AI-proposed email transport changes wait here. The AI never sends credential material —
-      enter the transport secret (SMTP password, Resend API key, or SES keys) when you approve. The
+      enter the transport secret (SMTP password or Resend API key) when you approve. The
       key only enters this server at click time and is never stored in the proposal.
     </p>
   </div>
@@ -84,30 +84,6 @@
                   <input
                     type="password"
                     name="resendApiKey"
-                    required
-                    autocomplete="off"
-                    class="mt-1 block w-full rounded-md border bg-background p-1.5 text-xs"
-                  />
-                </label>
-              {/if}
-              {#if needs.includes("sesAccessKeyId")}
-                <label class="block text-xs">
-                  SES access key ID
-                  <input
-                    type="text"
-                    name="sesAccessKeyId"
-                    required
-                    autocomplete="off"
-                    class="mt-1 block w-full rounded-md border bg-background p-1.5 text-xs"
-                  />
-                </label>
-              {/if}
-              {#if needs.includes("sesSecretAccessKey")}
-                <label class="block text-xs">
-                  SES secret access key
-                  <input
-                    type="password"
-                    name="sesSecretAccessKey"
                     required
                     autocomplete="off"
                     class="mt-1 block w-full rounded-md border bg-background p-1.5 text-xs"

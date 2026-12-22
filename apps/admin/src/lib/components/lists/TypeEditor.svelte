@@ -28,6 +28,7 @@
   import { Label } from "#lib/components/ui/label/index.js";
   import { Select } from "#lib/components/ui/select/index.js";
   import { Textarea } from "#lib/components/ui/textarea/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import type { FieldEditorContext } from "#lib/lists/field-context.js";
   import {
     listTypeIssues,
@@ -131,7 +132,7 @@
             <input
               type="checkbox"
               checked={def.root.allow.includes(k)}
-              disabled={ro}
+              disabled={untilHydrated(ro)}
               onchange={(e) => {
                 const on = (e.currentTarget as HTMLInputElement).checked;
                 edit({ ...def, root: { ...def.root, allow: on ? [...def.root.allow, k] : def.root.allow.filter((x) => x !== k) } });

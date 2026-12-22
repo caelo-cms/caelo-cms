@@ -16,10 +16,16 @@ import { join } from "node:path";
 import { localBuildPluginServices } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry, SYSTEM_ACTOR_ID } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
-import { type GenerateResult, generateSite } from "@caelo-cms/static-generator";
+import {
+  type GenerateResult,
+  generateSite,
+  parseAtomFeed,
+  updateAtomFeed,
+} from "@caelo-cms/static-generator";
 import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
-import { applyLiveChanges } from "../search-feed/live-versions.js";
+import { applyLiveChanges, applyPluginDataChanges } from "../search-feed/live-versions.js";
+import { wholeSitemap } from "./fixtures/sitemap.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -112,6 +118,21 @@ async function publishLive(result: GenerateResult, at: string): Promise<void> {
 }
 
 const pageUrl = () => `${BASE}/${PFX}-a/`;
+/** A moment just ahead: a build's start after every write before it. */
+const soon = () => new Date(Date.now() + 1000).toISOString();
+/** The page ids of a build's feed, in its order. */
+async function feedIds(dir: string): Promise<string[]> {
+  const xml = await readFile(join(dir, "feed.xml"), "utf8");
+  return [...xml.matchAll(/<id>urn:uuid:([0-9a-f-]+)<\/id>/g)].map((m) => m[1] as string);
+}
+/** The id of the page with `slug`. */
+async function idOf(slug: string): Promise<string> {
+  const [row] = (await asSystem(
+    (tx) => tx`SELECT id::text AS id FROM pages WHERE slug = ${slug}`,
+  )) as { id: string }[];
+  if (!row) throw new Error(`no page ${slug}`);
+  return row.id;
+}
 const mine = (result: GenerateResult) =>
   result.searchFeed.changes.filter((c) => c.pageId === pageId);
 
@@ -220,8 +241,54 @@ describe("a build with the feed and IndexNow on", () => {
     const { dir, result } = await build("2026-11-20T09:00:00.000Z");
     expect(await readFile(join(dir, `${PFX}-a`, "index.html"), "utf8")).toContain("Footer 2027");
     expect(mine(result)).toEqual([]);
-    const sitemap = await readFile(join(dir, "sitemap.xml"), "utf8");
+    const sitemap = (await wholeSitemap(dir)) ?? "";
     expect(sitemap).toContain(`<loc>${pageUrl()}</loc>\n    <lastmod>${first}</lastmod>`);
+  });
+
+  it("{{page.updated_at}} shows the date the page changed live, as the sitemap does (#1900)", async () => {
+    await asSystem(
+      (
+        tx,
+      ) => tx`UPDATE modules SET html = ${'<nav class="crumbs"><a href="/">Start</a></nav><div class="sfb"><p>{{body_text}}</p><p>Updated <time datetime="{{page.updated_at}}">{{page.updated_at.formatted}}</time></p></div>'}
+                 WHERE display_name = ${`${PFX} Body`}`,
+    );
+    const at = "2026-11-20T09:30:00.000Z";
+    const { dir, result } = await build(at);
+    // The new "Updated" line is a change of the body: the page is dated now.
+    expect(mine(result).map((c) => [c.kind, c.changedAt])).toEqual([["changed", at]]);
+    const html = await readFile(join(dir, `${PFX}-a`, "index.html"), "utf8");
+    expect(html).toContain(`Updated <time datetime="${at}">November 20, 2026</time>`);
+    await publishLive(result, at);
+  });
+
+  it("navigation in the body and a title moved under the same <title> leave the date alone (#1900)", async () => {
+    await asSystem(async (tx) => {
+      await tx`UPDATE modules SET html = replace(html, '>Start<', '>Home page<')
+               WHERE display_name = ${`${PFX} Body`}`;
+      // The page title becomes the heading text; the old one stays the <title>.
+      await tx`UPDATE pages SET title = ${`${PFX} A, the heading`} WHERE id = ${pageId}::uuid`;
+    });
+    const seo = await execute(registry, adapter, SYSTEM, "pages_seo.set", {
+      pageId,
+      seoTitle: `${PFX} A`,
+    });
+    expect(seo.ok).toBe(true);
+    const { dir, result } = await build("2026-11-20T09:45:00.000Z");
+    const html = await readFile(join(dir, `${PFX}-a`, "index.html"), "utf8");
+    expect(html).toContain(">Home page<");
+    expect(html).toContain(`<title>${PFX} A</title>`);
+    expect(mine(result)).toEqual([]);
+    // The date stays the live one: in the page, in the sitemap and in the feed.
+    const live = "2026-11-20T09:30:00.000Z";
+    expect(html).toContain(`Updated <time datetime="${live}">November 20, 2026</time>`);
+    const sitemap = (await wholeSitemap(dir)) ?? "";
+    expect(sitemap).toContain(`<loc>${pageUrl()}</loc>\n    <lastmod>${live}</lastmod>`);
+    // The editor preview shows the same: the date the page has live.
+    const preview = await execute(registry, adapter, SYSTEM, "pages.render_preview", { pageId });
+    if (!preview.ok) throw new Error(JSON.stringify(preview.error));
+    expect((preview.value as { html: string }).html).toContain(
+      `Updated <time datetime="${live}">November 20, 2026</time>`,
+    );
   });
 
   it("a text change in the page's own body moves its date in the feed and the sitemap", async () => {
@@ -237,7 +304,7 @@ describe("a build with the feed and IndexNow on", () => {
     ]);
     const xml = await readFile(join(dir, "feed.xml"), "utf8");
     expect(xml).toContain(`<updated>${third}</updated>`);
-    const sitemap = await readFile(join(dir, "sitemap.xml"), "utf8");
+    const sitemap = (await wholeSitemap(dir)) ?? "";
     expect(sitemap).toContain(`<loc>${pageUrl()}</loc>\n    <lastmod>${third}</lastmod>`);
   });
 
@@ -256,4 +323,200 @@ describe("a build with the feed and IndexNow on", () => {
     expect(result.searchFeed.feedUrl).toBeNull();
     expect(result.searchFeed.indexNowKey).toBeNull();
   });
+});
+
+describe("review of #1972 — a module edit that changes many live pages, whose own rows did not move", () => {
+  const COUNT = 150;
+
+  it("dates them by the module, keeps those dates at the next build, and leaves the build's new page in the feed", async () => {
+    await asSystem(
+      (tx) =>
+        tx`UPDATE site_defaults SET feed_enabled = true, indexnow_enabled = true WHERE id = 1`,
+    );
+    // 150 more pages showing the seeded page's module and content.
+    await asSystem(async (tx) => {
+      await tx`
+        INSERT INTO pages (slug, title, short_title, template_id, page_type_id, status, current_path)
+        SELECT ${`${PFX}-m`} || g, ${`${PFX} M `} || g, 'm' || g, p.template_id, p.page_type_id,
+               'published', ${`/${PFX}-m`} || g
+        FROM pages p, generate_series(1, ${COUNT}) g WHERE p.id = ${pageId}::uuid`;
+      await tx`
+        INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
+        SELECT n.id, pm.block_name, pm.position, pm.module_id, pm.content_instance_id, 'synced'
+        FROM page_modules pm, pages n
+        WHERE pm.page_id = ${pageId}::uuid AND n.slug LIKE ${`${PFX}-m%`}`;
+    });
+    const many = (result: GenerateResult) =>
+      result.searchFeed.changes.filter((c) => c.url?.startsWith(`${BASE}/${PFX}-m`));
+    const now = () => new Date(Date.now() + 1000).toISOString();
+    const live = now();
+    const first = await build(live);
+    expect(many(first.result)).toHaveLength(COUNT);
+    await publishLive(first.result, live);
+    await Bun.sleep(20);
+    // A page written now, published with the next build.
+    await asSystem(
+      (tx) => tx`
+        INSERT INTO pages (slug, title, short_title, template_id, page_type_id, status, current_path)
+        SELECT ${`${PFX}-new`}, ${`${PFX} New`}, 'new', template_id, page_type_id, 'published',
+               ${`/${PFX}-new`}
+        FROM pages WHERE id = ${pageId}::uuid`,
+    );
+    await asSystem(
+      (tx) => tx`
+        INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
+        SELECT n.id, pm.block_name, pm.position, pm.module_id, pm.content_instance_id, 'synced'
+        FROM page_modules pm, pages n
+        WHERE pm.page_id = ${pageId}::uuid AND n.slug = ${`${PFX}-new`}`,
+    );
+    await Bun.sleep(20);
+    // Then the module's markup changes: no page row moves.
+    const [edited] = (await asSystem(
+      (tx) => tx`UPDATE modules SET html = replace(html, '</div>', '<p>Since 2027</p></div>'),
+                   updated_at = clock_timestamp()
+                 WHERE display_name = ${`${PFX} Body`}
+                 RETURNING updated_at`,
+    )) as { updated_at: Date }[];
+    const moduleAt = new Date(edited?.updated_at as Date).toISOString();
+    const second = await build(now());
+    const changed = many(second.result);
+    expect(changed).toHaveLength(COUNT);
+    // Each is dated when its module changed, not with the build's start.
+    expect([...new Set(changed.map((c) => [c.kind, c.changedAt].join(" ")))]).toEqual([
+      `changed ${moduleAt}`,
+    ]);
+    // The new page leads the feed, though it was written before the edit.
+    const xml = await readFile(join(second.dir, "feed.xml"), "utf8");
+    const ids = [...xml.matchAll(/<id>urn:uuid:([0-9a-f-]+)<\/id>/g)].map((m) => m[1]);
+    const [newPage] = (await asSystem(
+      (tx) => tx`SELECT id::text AS id FROM pages WHERE slug = ${`${PFX}-new`}`,
+    )) as { id: string }[];
+    expect(ids).toHaveLength(100);
+    expect(ids[0]).toBe(newPage?.id);
+    // The next build dates them the same: they are no clock pages.
+    const third = await build(now());
+    expect([...new Set(many(third.result).map((c) => c.changedAt))]).toEqual([moduleAt]);
+
+    // The reviewer's case on a real build: the new page, written before the
+    // module edit, goes live with the 150 pages; a plugin-data release then
+    // changes five other live pages. The live feed it updates and the next
+    // build from the record keep the new page first among the pages that
+    // went live with it. A re-sort by content date dropped it (its date is
+    // older than the module's).
+    await publishLive(second.result, now());
+    const release = crypto.randomUUID();
+    runs.push(release);
+    await asSystem(
+      (tx) => tx`INSERT INTO deploy_runs (id, target_id, actor_id, status, started_at, build_kind)
+                 SELECT ${release}::uuid, id, ${SYSTEM_ACTOR_ID}::uuid, 'succeeded', now(),
+                        'plugin_data'
+                 FROM deploy_targets WHERE name = 'production'`,
+    );
+    const bakedIds = await Promise.all([1, 2, 3, 4, 5].map((i) => idOf(`${PFX}-m${i}`)));
+    const bakedAt = now();
+    await adapter.withAdminTransaction(SYSTEM, (tx) =>
+      applyPluginDataChanges(tx, {
+        runId: release,
+        digests: bakedIds.map((id) => ({ pageId: id, pluginFingerprint: "c".repeat(64) })),
+        changedAt: bakedAt,
+      }),
+    );
+    const shipped = second.result.searchFeed.changes;
+    const baked = bakedIds.map((id) => {
+      const c = shipped.find((x) => x.pageId === id);
+      if (!c?.url || c.title === null || c.summary === null) throw new Error(`no change of ${id}`);
+      return {
+        pageId: id,
+        url: c.url,
+        title: c.title,
+        summary: c.summary,
+        changedAt: bakedAt,
+        publishedAt: c.changedAt,
+      };
+    });
+    const liveFeed = await readFile(join(second.dir, "feed.xml"), "utf8");
+    const released = parseAtomFeed(updateAtomFeed(liveFeed, baked, bakedAt));
+    const bakedInOrder = [...baked].sort((a, b) => (a.url < b.url ? -1 : 1)).map((b) => b.pageId);
+    expect(released.entries.slice(0, 6).map((e) => e.pageId)).toEqual([
+      ...bakedInOrder,
+      newPage?.id as string,
+    ]);
+    expect(released.updated >= parseAtomFeed(liveFeed).updated).toBe(true);
+    // The next build: the five pages show no plugin content in a dev build,
+    // so it changes them again; the new page still leads the pages of its
+    // Publish live.
+    const fourth = await build(now());
+    const fourthIds = await feedIds(fourth.dir);
+    expect(fourthIds.slice(0, 6)).toEqual([...bakedInOrder, newPage?.id as string]);
+    await publishLive(fourth.result, now());
+  }, 300_000);
+});
+
+describe("review of #1972 — which rows date a change", () => {
+  it("an SEO title edited on a live page dates it by its SEO row: in the feed, with that <lastmod>", async () => {
+    const seo = await execute(registry, adapter, SYSTEM, "pages_seo.set", {
+      pageId,
+      seoTitle: `${PFX} A, retitled`,
+    });
+    expect(seo.ok).toBe(true);
+    const [row] = (await asSystem(
+      (tx) => tx`SELECT updated_at FROM pages_seo WHERE page_id = ${pageId}::uuid`,
+    )) as { updated_at: Date }[];
+    const seoAt = new Date(row?.updated_at as Date).toISOString();
+    const { dir, result } = await build(soon());
+    // Before, nothing dated the edit: it was the live date and 1 ms, out
+    // of the feed, with the old <lastmod>.
+    expect(mine(result).map((c) => [c.kind, c.changedAt])).toEqual([["changed", seoAt]]);
+    const sitemap = (await wholeSitemap(dir)) ?? "";
+    expect(sitemap).toContain(`<loc>${pageUrl()}</loc>\n    <lastmod>${seoAt}</lastmod>`);
+    expect((await feedIds(dir))[0]).toBe(pageId);
+    await publishLive(result, soon());
+  }, 300_000);
+
+  it("a change no dated row explains takes the run's start, at every build until Publish live: a link to a page that moved", async () => {
+    const [a] = (await asSystem(
+      (tx) => tx`SELECT template_id::text AS template_id FROM pages WHERE id = ${pageId}::uuid`,
+    )) as { template_id: string }[];
+    const target = await idOf(`${PFX}-new`);
+    const built = await execute(registry, adapter, SYSTEM, "pages.build_page", {
+      page: {
+        slug: `${PFX}-c`,
+        title: `${PFX} C`,
+        templateId: a?.template_id,
+        status: "published",
+      },
+      modules: [
+        {
+          blockName: "content",
+          displayName: `${PFX} Link`,
+          description: "A link to another page.",
+          kind: "content",
+          html: '<p><a href="{{more.href}}">The new page</a></p>',
+          fields: [{ name: "more", kind: "link", label: "More" }],
+          content: { source: "inline", values: { more: { href: `caelo:page/${target}` } } },
+        },
+      ],
+    });
+    if (!built.ok) throw new Error(`build_page: ${JSON.stringify(built.error)}`);
+    const c = await idOf(`${PFX}-c`);
+    const first = await build(soon());
+    await publishLive(first.result, soon());
+    // The linked page moves: none of C's rows does.
+    const moved = await execute(registry, adapter, SYSTEM, "pages.update", {
+      pageId: target,
+      slug: `${PFX}-new-moved`,
+    });
+    expect(moved.ok).toBe(true);
+    const changeOfC = (result: GenerateResult) =>
+      result.searchFeed.changes.filter((x) => x.pageId === c).map((x) => [x.kind, x.changedAt]);
+    const at = soon();
+    const second = await build(at);
+    const html = await readFile(join(second.dir, `${PFX}-c`, "index.html"), "utf8");
+    expect(html).toContain(`/${PFX}-new-moved`);
+    expect(changeOfC(second.result)).toEqual([["changed", at]]);
+    // A clock page until Publish live: the next build dates it with its start.
+    await Bun.sleep(5);
+    const later = soon();
+    expect(changeOfC((await build(later)).result)).toEqual([["changed", later]]);
+  }, 300_000);
 });

@@ -15,9 +15,13 @@
  * and render only what the model needs.
  */
 
+import { runningModuleTemplates } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
+import { describeFeedWait, type ExecutionContext, siteData } from "@caelo-cms/shared";
 import { z } from "zod";
 import type { listBugReportsOp } from "../../ops/ai/bug-reports.js";
+import { updateOffered } from "../../ops/content/module-templates.js";
+import type { contentFeedStatusOp } from "../../ops/content_feed_pass.js";
 import type { getEmailConfigOp } from "../../ops/email_config.js";
 import type {
   listGatewayAnalyticsOp,
@@ -25,14 +29,20 @@ import type {
   listRateLimitProfilesOp,
 } from "../../ops/gateway.js";
 import type { mediaGetSettingsOp } from "../../ops/media.js";
-import { awaitingApprovalReason } from "../../ops/plugins/health.js";
+import {
+  awaitingApprovalReason,
+  collectTableProblems,
+  externalSourceProblems,
+} from "../../ops/plugins/health.js";
+import { externalSourceLines } from "../../ops/plugins/manifest-changes.js";
 import type { getPluginOp } from "../../ops/plugins/registry.js";
 import type { aggregateAiCallsOp, aggregatePluginAiSpendOp } from "../../ops/security/ai_calls.js";
 import type { aggregateAuditByOpPrefixOp } from "../../ops/security/ai_calls_by_op.js";
 import { describeError, toolError } from "./_describe-error.js";
 import { makeListReadTool } from "./_list-read-tool.js";
 import { makeReadTool } from "./_make-read-tool.js";
-import type { ToolDefinitionWithHandler } from "./dispatch.js";
+import type { ToolContext, ToolDefinitionWithHandler } from "./dispatch.js";
+import { copiesLine, templateCopies, UPDATE_OFFER_STEPS } from "./list-module-templates.js";
 
 type OpValue<O extends { output: z.ZodType }> = z.infer<O["output"]>;
 
@@ -182,17 +192,28 @@ function consentPurposesLine(raw: unknown): string {
  * operations and its own storage, pool wait included). Facts for the
  * operator; nothing here switches the plugin off or slows it down.
  */
-export function pluginBackgroundLines(h: {
-  consumerBackoff: { consecutiveFailures: number; nextRetryAt: string; lastError: string } | null;
-  /** #1729 — a pending rebuild of its change consumer. */
-  consumerRebuild?: { resumable: boolean; since: string } | null;
-  callCost: {
-    since: string | null;
-    calls: number;
-    totalMs: number;
-    ops: ReadonlyArray<{ op: string; calls: number; totalMs: number; maxMs: number }>;
-  };
-}): string[] {
+export function pluginBackgroundLines(
+  h: {
+    consumerBackoff: { consecutiveFailures: number; nextRetryAt: string; lastError: string } | null;
+    /** #1729 — a pending rebuild of its change consumer; #1998: its pass's progress. */
+    consumerRebuild?: {
+      resumable: boolean;
+      since: string;
+      done?: number;
+      total?: number;
+      reason?: "new" | "version" | "settings" | "request" | null;
+      expectedEndAt?: string | null;
+    } | null;
+    callCost: {
+      since: string | null;
+      calls: number;
+      totalMs: number;
+      ops: ReadonlyArray<{ op: string; calls: number; totalMs: number; maxMs: number }>;
+    };
+  },
+  /** #1998 — the plugin, as its pass's line names it. */
+  slug = "the plugin",
+): string[] {
   const lines: string[] = [];
   const b = h.consumerBackoff;
   if (b) {
@@ -202,9 +223,29 @@ export function pluginBackgroundLines(h: {
   }
   const r = h.consumerRebuild;
   if (r) {
-    lines.push(
-      `change consumer rebuilding (last progress ${r.since}${r.resumable ? ", resumes from its stored cursor at the next drain" : ""}): no site change reaches it until the rebuild is done (other plugins unaffected)`,
-    );
+    const since = `last progress ${r.since}${r.resumable ? ", resumes from its stored cursor" : ""}`;
+    if (r.total !== undefined && r.total > 0 && r.reason) {
+      // #1998 — its draft feed's pass, in the words the Stage audit's wait
+      // uses: how far it is and when it is expected to end.
+      const progress =
+        describeFeedWait([
+          {
+            slug,
+            reason: r.reason,
+            done: r.done ?? 0,
+            total: r.total,
+            feed: "draft",
+            expectedEndAt: r.expectedEndAt ?? null,
+          },
+        ]) + (r.expectedEndAt ? "" : " (its end is estimated after its first chunk)");
+      lines.push(
+        `change consumer: ${progress} (${since}). It runs on every scheduler tick in the time the tick has left; no site change reaches the plugin and a Stage's quality check waits for it (it starts on its own when the pass ends, no second Stage needed). Other plugins are unaffected.`,
+      );
+    } else {
+      lines.push(
+        `change consumer rebuilding (${since}): no site change reaches it until the rebuild is done (other plugins unaffected)`,
+      );
+    }
   }
   const c = h.callCost;
   if (c.calls === 0) {
@@ -218,6 +259,13 @@ export function pluginBackgroundLines(h: {
     );
   }
   return lines;
+}
+
+/** #1990 — the external sources a plugin declares, as get_plugin lists them. */
+function externalSourceDeclarationLines(raw: unknown): string[] {
+  return externalSourceLines(raw).map(
+    (line) => `external source ${line} (list_plugin_sources: where it stands)`,
+  );
 }
 
 /** One plugin's detail + its last-24h AI spend against its cap. */
@@ -246,10 +294,87 @@ function batchesLine(raw: unknown): string {
     .join("; ");
 }
 
+/** #1843 — where a plugin stands in the content feed, for `get_plugin`. */
+function contentFeedLine(
+  s: OpValue<typeof contentFeedStatusOp>["plugins"][number] | undefined,
+): string {
+  if (!s) return "content feed: no state yet (the next scheduler tick starts its full pass)";
+  switch (s.state) {
+    case "caught_up":
+      return "content feed: caught up — every Stage delivers it the pages that changed";
+    case "catching_up":
+      return `content feed: catching up in the background (${s.reason ?? "new"}): ${s.done} of ${s.total} pages; a Stage built meanwhile waits for it: that Stage's quality check and search index finish when the pass ends, no second Stage needed`;
+    case "waiting_for_stage":
+      return "content feed: waiting for the next Stage to read the pages, then it catches up in the background";
+    case "failed":
+      return `content feed: its full pass stopped at ${s.done} of ${s.total} pages: ${s.error ?? "unknown error"} (the next scheduler tick retries from there)`;
+  }
+}
+
+/**
+ * Epic #1893 — a format-2 plugin's tables in one line: each with its
+ * direction (where its rows come from and when they reach visitors) and
+ * its daily cap of visitor inserts.
+ */
+function tablesLine(tables: object): string {
+  const entries = Object.entries(tables as Record<string, unknown>).sort(([a], [b]) =>
+    a.localeCompare(b),
+  );
+  const parts = entries.map(([name, raw]) => {
+    const t = (raw ?? {}) as {
+      direction?: Record<string, Record<string, unknown>>;
+      dailyCap?: unknown;
+    };
+    const [kind, args] = Object.entries(t.direction ?? {})[0] ?? ["unknown", {}];
+    const how =
+      kind === "collect" || kind === "both"
+        ? `${kind}: visitors write outside, collected within ${String(args.within)}`
+        : kind === "publish"
+          ? `publish: reaches visitors ${args.when === "release" ? "with Publish live" : "at once"}`
+          : kind === "adminOnly"
+            ? `admin only${args.draft ? ", with a draft" : ""}`
+            : kind;
+    return `${name} (${how}${typeof t.dailyCap === "number" ? `, at most ${t.dailyCap} visitor inserts a day` : ""})`;
+  });
+  return parts.join(", ") || "(none)";
+}
+
+/**
+ * Epic #1893 — one line per module template: its copies, and UPDATE
+ * OFFERED where a copy was made from another version than the running one.
+ * A plugin that does not run shows the names its manifest declares.
+ */
+async function moduleTemplateLines(
+  ctx: ExecutionContext,
+  toolCtx: ToolContext,
+  plugin: { readonly id: string; readonly slug: string },
+  declared: readonly unknown[],
+): Promise<string[]> {
+  const running = runningModuleTemplates(plugin.slug);
+  if (running.length === 0) {
+    return [`module templates (not running): ${names(declared).join(", ")}`];
+  }
+  const copies = await templateCopies(ctx, toolCtx, [plugin.id]);
+  if (!copies.ok) return [`module templates: copies unavailable (${copies.message})`];
+  const lines = running.map(
+    (t) =>
+      `module template ${t.template.name}: ${copiesLine(t, copies.value.get(`${t.pluginId}/${t.template.name}`) ?? [])}`,
+  );
+  const offered = running.some((t) =>
+    (copies.value.get(`${t.pluginId}/${t.template.name}`) ?? []).some((c) => updateOffered(c, t)),
+  );
+  if (offered) {
+    lines.push(
+      `update offered: list_module_templates shows the current template. ${UPDATE_OFFER_STEPS}`,
+    );
+  }
+  return lines;
+}
+
 export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
   name: "get_plugin",
   description:
-    "Read one plugin in detail: version, tier, status, signature, health (loaded on the running servers? why not), recent errors, change-consumer backoff, time of its broker calls (core ops + own storage), validator findings, declared tools/skills/capabilities, required plugins + active plugins requiring it, what it asks visitors to consent to (purpose, category, cookies), AI spend last 24h vs its cap. Never returns source.\n" +
+    "Read one plugin in detail: version, tier, status, signature, health (loaded on the running servers? why not), recent errors, change-consumer backoff, time of its broker calls (core ops + own storage), validator findings, declared tools/skills/capabilities, required plugins + active plugins requiring it, what it asks visitors to consent to (purpose, category, cookies), its content-feed catch-up, AI spend last 24h vs its cap. Never returns source.\n" +
     "USE FOR: when `list_plugins`' summary isn't enough: why it fails or a submission was rejected, what an inactive plugin adds before `activate_plugin`, whether it nears its AI cap.\n" +
     "Errors: `core` = Caelo's fault; its line says whether the bug report was only recorded on this site or sent to the Caelo team -> repeat exactly, never say the team knows unless it says sent | `plugin` = the plugin's own code | `transient` = retried. Errors never switch a plugin off.",
   schema: getPluginInput,
@@ -280,6 +405,12 @@ export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
           : "(none)"
       }${m.config ? "; has settings (get_plugin_config)" : ""}`,
     ];
+    // Epic #1893 — its tables, each with where its rows come from.
+    if (m.tables && typeof m.tables === "object") lines.push(`tables: ${tablesLine(m.tables)}`);
+    // Epic #1893 — its ready-made modules and the library's copies of them.
+    if (Array.isArray(m.moduleTemplates) && m.moduleTemplates.length > 0) {
+      lines.push(...(await moduleTemplateLines(ctx, toolCtx, plugin, m.moduleTemplates)));
+    }
     const h = plugin.health;
     lines.push(
       `health: ${h.state} (servers: ${h.servers.loaded} loaded, ${h.servers.failing} failing)`,
@@ -296,10 +427,32 @@ export const getPluginTool: ToolDefinitionWithHandler<GetPluginInput> = {
         `worker off the schedule: ${w.workerName} (cron "${w.cron}": ${w.reason}). The plugin's other workers run; this one runs only after a release of the plugin fixes its pattern.`,
       );
     }
+    // Epic #1893 — per collect or both table: last full collect, backlog, cap.
+    for (const t of h.collectTables) {
+      lines.push(
+        `table ${t.table} (${t.environment}): last collected to empty ${t.lastFull ?? "never"}, ${t.backlog} rows outside`,
+      );
+    }
+    for (const line of collectTableProblems(h.collectTables)) lines.push(`table problem: ${line}`);
+    // #1990 — its external sources: what each fetches, and one that fails, is held or paused.
+    lines.push(...externalSourceDeclarationLines(m.externalSources));
+    for (const line of externalSourceProblems(h.externalSources, siteData))
+      lines.push(`source problem: ${line}`);
     for (const e of h.recentErrors) lines.push(`recent error: ${formatPluginError(e)}`);
-    lines.push(...pluginBackgroundLines(h));
+    lines.push(...pluginBackgroundLines(h, plugin.slug));
     if (plugin.rejectionReason) lines.push(`rejected: ${plugin.rejectionReason}`);
     for (const f of plugin.validationErrors) lines.push(`validator: ${JSON.stringify(f)}`);
+    // #1843 — a plugin on the content feed catches up in the background.
+    if (m.contentFeed) {
+      const feed = await execute(toolCtx.registry, toolCtx.adapter, ctx, "content_feed.status", {
+        plugins: [{ pluginId: plugin.id, slug: plugin.slug }],
+      });
+      lines.push(
+        feed.ok
+          ? contentFeedLine((feed.value as OpValue<typeof contentFeedStatusOp>).plugins[0])
+          : `content feed: unavailable (${describeError(feed.error)})`,
+      );
+    }
     const spend = await execute(
       toolCtx.registry,
       toolCtx.adapter,

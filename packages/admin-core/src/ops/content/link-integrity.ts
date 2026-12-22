@@ -28,20 +28,14 @@
  *     tool (chat and Power-MCP).
  *   - `links.publish_notice`: what a publish click tells the operator.
  *
- * Each check reads its scope once (`loadReferences`) and scans that read
+ * Each check reads its scope once (`referencesOf`) and scans that read
  * per environment.
  */
 
-import {
-  hasLinkResolveContributors,
-  type ResolvedLinkVariants,
-  resolveLinkVariants,
-} from "@caelo-cms/plugin-host";
 import { defineOperation, type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
-import { createSiteLinkIndex, err, normaliseLinkPath, ok } from "@caelo-cms/shared";
+import { err, type LinkTargetLookup, normaliseLinkPath, ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { loadLinkTargetLookup } from "../../links/canonicalise.js";
 import { type ActiveImportTargets, loadActiveImportTargets } from "../../links/import-targets.js";
 import {
   buildLinkNotice,
@@ -49,45 +43,69 @@ import {
   linkNoticeSchema,
   type NoticePage,
 } from "../../links/link-notice.js";
+import type { LinkTargets } from "../../links/link-targets.js";
+import { scanMainReferences } from "../../links/reference-chunks.js";
 import { REFERENCE_PROBLEMS } from "../../links/reference-fix.js";
 import {
   type ReferenceCheckEnv,
+  type ReferenceFinding,
   type ReferenceIssue,
-  scanReferenceIntegrity,
+  referenceIssuesUnder,
 } from "../../links/reference-integrity.js";
-import { loadReferenceSources, type ReferenceSourceModel } from "../../links/reference-sources.js";
-import { loadPageRows } from "../../lists/pages-view.js";
+import {
+  loadBranchReferenceScope,
+  loadMainReferenceScope,
+  scanScopeChunked,
+} from "../../links/reference-page-scan.js";
+import {
+  findingsFromRecords,
+  pendingBranchKeys,
+  rebuildReferenceKeyRows,
+  updateReferenceRecords,
+} from "../../links/reference-records.js";
+import { jsonbParam } from "../../sql-helpers.js";
+import { undrainedStageKeys } from "../../stage/build-record.js";
 import { loadPublishPageUrlStyle } from "./public-urls.js";
 
 /** Thrown when the site has no default deploy target (no URL style). */
 export class ReferenceCheckUnavailable extends Error {}
 
 /**
- * One scope's link sources and link targets, read once. Every scan of the
- * scope (a gate's environment, the audit's Publish policy, the op's page
- * paths) runs over it, so a check that answers two questions does not read
- * the site twice (#1594).
+ * One scope's findings and its link targets, read once. Every policy the
+ * caller weighs them by (a gate's environment, the audit's Publish policy,
+ * the op's page paths) runs over them, so a check that answers two
+ * questions does not read the site twice (#1594). A link resolves to the
+ * same status under both gates (`createSiteLinkIndex`: only the editor
+ * preview treats a draft target as resolved), so the findings are the same
+ * for a Stage and for Publish live (`referenceIssuesUnder`, #1873).
  */
-interface LoadedReferences {
-  readonly model: ReferenceSourceModel;
-  readonly lookup: Awaited<ReturnType<typeof loadLinkTargetLookup>>;
-  readonly pageUrlStyle: NonNullable<Awaited<ReturnType<typeof loadPublishPageUrlStyle>>>;
-  readonly pageVariants: ResolvedLinkVariants | undefined;
+interface ScopeReferences {
+  readonly findings: ReferenceFinding[];
+  readonly lookup: LinkTargetLookup & { readonly targets: LinkTargets };
 }
 
 /**
- * Read every stored link of one scope and every page and file it can
- * point at. The pages are read once, for the targets and the sources.
+ * Read and scan every stored link of one scope and every page and file it
+ * can point at.
+ *
+ * The main line is scanned a chunk of pages at a time (#1882,
+ * `scanMainReferences`): the check before every build must fit the
+ * smallest admin at any site size. A chat branch is the draft as that
+ * chat's preview shows it (#1926): the Stage's per-page records, with the
+ * pages the branch's pending changes reach checked again in its view, or
+ * the whole branch a chunk of pages at a time when no record serves it.
  *
  * @param opts.branchId the scope (null = main line).
  * @param opts.pluginScopeBranchId the scope plugins answer in, when it
  *   differs (the Stage merge: main read in-transaction, plugins asked as
  *   the merged branch — see loadReferenceSources).
+ * @param env the index's environment; it changes no finding.
  */
-async function loadReferences(
+async function referencesOf(
   tx: TransactionRunner,
   opts: { readonly branchId: string | null; readonly pluginScopeBranchId?: string | null },
-): Promise<LoadedReferences> {
+  env: ReferenceCheckEnv,
+): Promise<ScopeReferences> {
   const pageUrlStyle = await loadPublishPageUrlStyle(tx);
   if (pageUrlStyle === null) {
     throw new ReferenceCheckUnavailable(
@@ -97,39 +115,44 @@ async function loadReferences(
   }
   const pluginScope =
     opts.pluginScopeBranchId === undefined ? opts.branchId : opts.pluginScopeBranchId;
-  const pageRows = await loadPageRows(tx, opts.branchId);
-  const lookup = await loadLinkTargetLookup(
-    tx,
-    opts.branchId,
-    [],
-    await activeImportTargets(tx, pluginScope),
-    { pageRows },
-  );
-  const model = await loadReferenceSources(tx, opts.branchId, {
-    pluginScopeBranchId: pluginScope,
-    pageRows,
-  });
-  const pageVariants =
-    lookup.targets.pages.length > 0 && hasLinkResolveContributors()
-      ? await resolveLinkVariants(
-          lookup.targets.pages.map((p) => p.id),
-          { chatBranchId: pluginScope },
-        )
-      : undefined;
-  return { model, lookup, pageUrlStyle, pageVariants };
-}
-
-/** The issues of a loaded scope under one environment's policy. */
-function scanReferences(loaded: LoadedReferences, env: ReferenceCheckEnv): ReferenceIssue[] {
-  const { model, lookup, pageUrlStyle, pageVariants } = loaded;
-  const index = createSiteLinkIndex({
-    pages: lookup.targets.pages,
-    media: lookup.targets.media,
+  const importTargets = await activeImportTargets(tx, pluginScope);
+  if (opts.branchId === null) {
+    return scanMainReferences(tx, {
+      env,
+      pageUrlStyle,
+      importTargets,
+      pluginScopeBranchId: pluginScope,
+    });
+  }
+  // #1926 — a chat branch: the Stage's per-page records with the pages its
+  // pending changes (and the main line's since the last Stage) reach checked
+  // again in its view; the whole branch, a chunk of pages at a time, when
+  // the records cannot serve it.
+  const scope = await loadBranchReferenceScope(tx, opts.branchId, {
     env,
     pageUrlStyle,
-    ...(pageVariants ? { pageVariants } : {}),
+    importTargets,
   });
-  return scanReferenceIntegrity({ model, lookup, targets: lookup.targets, index, env });
+  const target = await stagingTargetId(tx);
+  let findings: ReferenceFinding[] | null = null;
+  // Review of #1926 — the draft head before the main line's undrained
+  // changes: a change that leaves the head for the main line in between is
+  // in one of the two.
+  const pending = target === null ? null : await pendingBranchKeys(tx, opts.branchId);
+  const undrained =
+    target === null || pending === null ? null : await undrainedStageKeys(tx, target);
+  if (target !== null && pending !== null && undrained !== null) {
+    findings = await findingsFromRecords(tx, target, scope, [...pending, ...undrained]);
+  }
+  return { findings: findings ?? (await scanScopeChunked(tx, scope)), lookup: scope.lookup };
+}
+
+/** The staging target a Stage builds (`stage_changes`: the target named `staging`). */
+async function stagingTargetId(tx: TransactionRunner): Promise<string | null> {
+  const rows = (await tx.execute(sql`
+    SELECT id::text AS id FROM deploy_targets WHERE name = 'staging'
+  `)) as unknown as { id: string }[];
+  return rows[0]?.id ?? null;
 }
 
 /**
@@ -148,7 +171,7 @@ export async function checkReferences(
     readonly pluginScopeBranchId?: string | null;
   },
 ): Promise<ReferenceIssue[]> {
-  return scanReferences(await loadReferences(tx, opts), opts.env);
+  return referenceIssuesUnder((await referencesOf(tx, opts, opts.env)).findings, opts.env);
 }
 
 /**
@@ -342,14 +365,16 @@ export async function buildReferenceGate(
   tx: TransactionRunner,
   env: ReferenceCheckEnv,
 ): Promise<BuildReferenceGate> {
-  let loaded: LoadedReferences;
+  let loaded: ScopeReferences;
   try {
-    loaded = await loadReferences(tx, { branchId: null });
+    loaded = await referencesOf(tx, { branchId: null }, env);
   } catch (e) {
     if (e instanceof ReferenceCheckUnavailable) return { ok: false, message: e.message };
     throw e;
   }
-  const issues = scanReferences(loaded, env);
+  // One scan for both policies: the Stage's and, for its audit, Publish live's.
+  const { findings } = loaded;
+  const issues = referenceIssuesUnder(findings, env);
   const blocking = issues.filter(
     (i) => i.severity === "block" && i.problem !== "unpublished-target",
   );
@@ -371,7 +396,7 @@ export async function buildReferenceGate(
     notice: buildLinkNotice(language, await noticePages(tx, language)),
     audit:
       env === "staging"
-        ? recordForAudit(scanReferences(loaded, "production"), pathsOf(loaded))
+        ? recordForAudit(referenceIssuesUnder(findings, "production"), pathsOf(loaded))
         : null,
   };
 }
@@ -402,7 +427,7 @@ const issueSchema = z.object({
 type IssueView = z.infer<typeof issueSchema>;
 
 /** Page id → path in the loaded scope. */
-function pathsOf(loaded: LoadedReferences): ReadonlyMap<string, string> {
+function pathsOf(loaded: ScopeReferences): ReadonlyMap<string, string> {
   return new Map(loaded.lookup.targets.pages.map((p) => [p.id, p.path]));
 }
 
@@ -504,9 +529,9 @@ export const checkReferencesOp = defineOperation({
   handler: async (ctx, input, tx) => {
     const branchId = ctx.chatBranchId ?? null;
     const env: ReferenceCheckEnv = input.for === "stage" ? "staging" : "production";
-    let loaded: LoadedReferences;
+    let loaded: ScopeReferences;
     try {
-      loaded = await loadReferences(tx, { branchId });
+      loaded = await referencesOf(tx, { branchId }, env);
     } catch (e) {
       if (e instanceof ReferenceCheckUnavailable) {
         return err({
@@ -517,7 +542,7 @@ export const checkReferencesOp = defineOperation({
       }
       throw e;
     }
-    const issues = scanReferences(loaded, env);
+    const issues = referenceIssuesUnder(loaded.findings, env);
     const { lookup } = loaded;
     const paths = pathsOf(loaded);
     let pageFilter: string | null = input.pageId ?? null;
@@ -551,6 +576,134 @@ export const checkReferencesOp = defineOperation({
       issues: matching.slice(0, input.limit).map((i) => issueView(i, paths)),
       truncated: matching.length > input.limit,
     });
+  },
+});
+
+/**
+ * #1926 — a Stage's link check, after its drain: the target's per-page
+ * records brought up to date for the pages a change reached (every page,
+ * in chunks, when the records cannot be planned from;
+ * `links/reference-records.ts`). Records the run's check under the Publish
+ * policy for its audit and Publish live (`deploy_runs.reference_check`), and
+ * answers the Stage's warnings and language-link notice. It refuses only
+ * when the check cannot run (no default deploy target).
+ */
+export const stageReferencesOp = defineOperation({
+  name: "links.stage_references",
+  // Why site-wide: the Stage's link check; it reads every page only when its
+  // records cannot be planned from (the first Stage, a change it does not
+  // follow page by page), otherwise the pages a change reached.
+  readScope: "site",
+  // Why system-only: a step of deploy.trigger's Stage, which runs it after its drain.
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z
+    .object({
+      targetId: z.string().uuid(),
+      runId: z.string().uuid(),
+      /** The Stage's drain mark: the changed keys up to it. */
+      keysThrough: z.string().regex(/^\d+$/).nullable(),
+      /** Why the Stage builds every page (it checks every page too); null: it plans. */
+      force: z.string().min(1).max(2000).nullable(),
+    })
+    .strict(),
+  output: z.object({
+    warnings: z.array(z.string()),
+    notice: linkNoticeSchema.nullable(),
+    everyPage: z.string().nullable(),
+    checked: z.number().int().nonnegative(),
+  }),
+  handler: async (_ctx, input, tx) => {
+    const pageUrlStyle = await loadPublishPageUrlStyle(tx);
+    if (pageUrlStyle === null) {
+      return err({
+        kind: "HandlerError",
+        operation: "links.stage_references",
+        message:
+          "no default deploy target — the link check needs the page URL style of the target Publish serves. " +
+          "Next step: run the cms_admin migrations (they seed the production target) or mark a deploy target as default under Ops → Deploy.",
+      });
+    }
+    const scope = await loadMainReferenceScope(tx, {
+      env: "staging",
+      pageUrlStyle,
+      importTargets: await activeImportTargets(tx, null),
+      pluginScopeBranchId: null,
+    });
+    const update = await updateReferenceRecords(tx, {
+      targetId: input.targetId,
+      runId: input.runId,
+      keysThrough: input.keysThrough,
+      force: input.force,
+      scope,
+    });
+    const issues = referenceIssuesUnder(update.findings, "staging");
+    const language = issues.filter(shipsAcrossLanguages);
+    const paths = new Map(scope.targets.pages.map((p) => [p.id, p.path]));
+    await tx.execute(sql`
+      UPDATE deploy_runs
+      SET reference_check = ${jsonbParam(
+        recordForAudit(referenceIssuesUnder(update.findings, "production"), paths),
+      )}
+      WHERE id = ${input.runId}::uuid
+    `);
+    return ok({
+      warnings: stageWarnings(issues),
+      notice: buildLinkNotice(language, await noticePages(tx, language)),
+      everyPage: update.everyPage,
+      checked: update.checked,
+    });
+  },
+});
+
+/**
+ * #1926, review — CLAUDE.md §2 (derived state is rebuildable): the staging
+ * target's reference records written anew from the main line, every page in
+ * chunks, as a Stage does when it cannot plan from them. The records it
+ * leaves equal the ones the Stages maintained (`reference-records`
+ * integration test). It records no run's check: a Stage does that.
+ */
+export const rebuildReferenceRecordsOp = defineOperation({
+  name: "links.rebuild_reference_records",
+  // Why site-wide: a rebuild of derived state from its source reads every page by purpose.
+  readScope: "site",
+  // Why system-only: maintenance of the Stage's derived state; nobody decides it.
+  actorScope: ["system"],
+  database: "cms_admin",
+  input: z.object({ targetId: z.string().uuid() }).strict(),
+  output: z.object({ checked: z.number().int().nonnegative() }),
+  handler: async (_ctx, input, tx) => {
+    const pageUrlStyle = await loadPublishPageUrlStyle(tx);
+    if (pageUrlStyle === null) {
+      return err({
+        kind: "HandlerError",
+        operation: "links.rebuild_reference_records",
+        message:
+          "no default deploy target — the link check needs the page URL style of the target Publish serves. " +
+          "Next step: run the cms_admin migrations (they seed the production target) or mark a deploy target as default under Ops → Deploy.",
+      });
+    }
+    const scope = await loadMainReferenceScope(tx, {
+      env: "staging",
+      pageUrlStyle,
+      importTargets: await activeImportTargets(tx, null),
+      pluginScopeBranchId: null,
+    });
+    // #1964 — the keys as rows from their arrays, then the records anew.
+    await rebuildReferenceKeyRows(tx, input.targetId);
+    // The changed keys stay for the next Stage, which reads them as before.
+    const marked = (await tx.execute(sql`
+      SELECT keys_through::text AS through FROM stage_reference_state
+      WHERE target_id = ${input.targetId}::uuid
+    `)) as unknown as { through: string | null }[];
+    const update = await updateReferenceRecords(tx, {
+      targetId: input.targetId,
+      runId: null,
+      keysThrough: marked[0]?.through ?? "0",
+      force: "a rebuild of the link check's records",
+      scope,
+    });
+    return ok({ checked: update.checked });
   },
 });
 

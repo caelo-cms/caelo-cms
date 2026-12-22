@@ -12,9 +12,10 @@
  * `scheduler.tick`, the 5-minute HMAC token of
  * apps/admin/src/lib/server/internal-jwt.ts). It does no work itself and
  * reaches no database: the admin runs the tick inside that request, the
- * same handlers as on every provider. Calls never overlap; a failed call
- * is logged and the next one comes on schedule (the due-table keeps what
- * was not done).
+ * same handlers as on every provider. Calls never overlap, so each call
+ * says when the next one comes (`nextTickInSeconds`) and the tick ends
+ * before it (#1998); a failed call is logged and the next one comes on
+ * schedule (the due-table keeps what was not done).
  *
  * Deliberately dependency-free (node built-ins only), so the container
  * loads nothing of the admin it does not need.
@@ -89,7 +90,10 @@ export async function callTick(
   const res = await doFetch(config.tickUrl, {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: "{}",
+    // #1998 — this clock waits for each tick, so the tick ends before the
+    // next one is due (tickBudgetFor): a long task (the draft feed's
+    // passes) then leaves a per-minute worker its cadence.
+    body: JSON.stringify({ nextTickInSeconds: config.intervalMinutes * 60 }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const text = await res.text();

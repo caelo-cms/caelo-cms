@@ -11,6 +11,7 @@
 
 import { describe, expect, it } from "bun:test";
 import type { PluginContext, PluginManifest } from "@caelo-cms/plugin-sdk";
+import { MAIN_RENDER, ownPass } from "./dispatch.js";
 import { sandboxKindOf } from "./external-plugin.js";
 import { SANDBOX_KIND, type SandboxKind } from "./sandbox-kind.js";
 import {
@@ -26,9 +27,9 @@ const manifest: PluginManifest = {
   slug: "pool-probe",
   version: "1.0.0",
   tier: 2,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: ["run"],
-  hasStaticRender: false,
   hasBuildData: false,
   hasDeferrals: false,
   hasContentVariants: false,
@@ -120,7 +121,7 @@ describe("sandbox pools (#1729 Q10)", () => {
   it("every kind runs under the same Deno permissions (adversarial)", async () => {
     // Past the validator (which refuses these spellings): the child's own
     // --deny-* flags must hold for every kind on their own.
-    for (const kind of ["worker", "journal", "rebuild", "preview", "batch"] as const) {
+    for (const kind of ["worker", "journal", "rebuild", "preview", "batch", "source"] as const) {
       for (const attempt of [
         'try { await globalThis["fetch"]("https://example.com"); return "escaped"; } catch { return "denied"; }',
         'try { return globalThis["De"+"no"].readTextFileSync("/etc/passwd"); } catch { return "denied"; }',
@@ -158,6 +159,23 @@ describe("sandbox pools (#1729 Q10)", () => {
   });
 });
 
+describe("ownPass (#1843)", () => {
+  it("gives a render a pass of its own that keeps its kind", () => {
+    // Any render but a preview: a build's pass id, never a `renderId`,
+    // which would give a runtime-installed plugin the preview's 5 s.
+    const build = ownPass({ ...MAIN_RENDER, buildPassId: "the build" });
+    expect(build.renderId).toBeUndefined();
+    expect(build.buildPassId).not.toBe("the build");
+    expect(ownPass(MAIN_RENDER).renderId).toBeUndefined();
+    expect(ownPass(MAIN_RENDER).buildPassId).toBeString();
+    // An editor preview: a new `renderId`.
+    const preview = ownPass({ chatBranchId: null, renderId: "the preview" });
+    expect(preview.renderId).toBeString();
+    expect(preview.renderId).not.toBe("the preview");
+    expect(preview.buildPassId).toBeUndefined();
+  });
+});
+
 describe("sandboxKindOf", () => {
   const at = (invocation: PluginContext["invocation"], extra = {}) =>
     sandboxKindOf({ ...context, ...extra, invocation });
@@ -166,6 +184,8 @@ describe("sandboxKindOf", () => {
     expect(at({ origin: "batch", actorId: "a", batchRunId: "r" })).toBe("batch");
     expect(at({ origin: "render", actorId: "a", renderId: "pass" })).toBe("preview");
     expect(at({ origin: "render", actorId: "a" })).toBe("build");
+    // #1843 — a build that names its pass is still a build.
+    expect(at({ origin: "render", actorId: "a", buildPassId: "pass" })).toBe("build");
     expect(at({ origin: "chat", actorId: "a", chatBranchId: "b" })).toBe("interactive");
     expect(at({ origin: "system", actorId: "a" }, { [SANDBOX_KIND]: "journal" })).toBe("journal");
   });

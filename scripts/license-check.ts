@@ -96,6 +96,12 @@ export const LICENSE_EXCEPTIONS: readonly LicenseException[] = [
       "zlib port used by the font tooling (@pdf-lib/fontkit, woff2sfnt-sfnt2woff). The Zlib licence is permissive and MPL-2.0-compatible.",
   },
   {
+    name: "nodemailer",
+    license: "MIT-0",
+    reason:
+      "SMTP client of the mail transports (plugin-host mail/transports): the admin's (#1836) and the API gateway's, which sends visitor mail (#1896); no dependencies. MIT-0 is MIT without the attribution clause, so strictly more permissive than MIT and MPL-2.0-compatible; kept per package like every licence outside the allow-list (CLAUDE.md §3).",
+  },
+  {
     name: "@logdna/tail-file",
     license: "Custom: LICENSE",
     versions: ["2.2.0"],

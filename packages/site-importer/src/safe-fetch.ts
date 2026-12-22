@@ -268,6 +268,8 @@ export interface SafeFetchBinaryResponse {
   readonly bodyBytes: Uint8Array;
   /** URL after redirects — callers enforce their own same-host policies on it. */
   readonly finalUrl: string;
+  /** The response's `ETag` header, when the server sent one (#1990: conditional requests). */
+  readonly etag?: string;
 }
 
 const DEFAULT_MAX_REDIRECTS = 3;
@@ -444,6 +446,7 @@ async function fetchWithRedirects(
       contentType: res.contentType,
       bodyBytes: res.bodyBytes,
       finalUrl: current,
+      ...(res.etag !== undefined ? { etag: res.etag } : {}),
     };
   }
   throw new ExternalUrlBlockedError(rawUrl, `more than ${maxRedirects} redirects`);
@@ -460,6 +463,7 @@ function requestOnce(
   contentType: string;
   bodyBytes: Uint8Array;
   redirectTo: string | null;
+  etag?: string;
 }> {
   return new Promise((resolve, reject) => {
     const requestFn = u.protocol === "https:" ? httpsRequest : httpRequest;
@@ -518,6 +522,7 @@ function requestOnce(
             contentType: res.headers["content-type"] ?? "",
             bodyBytes: new Uint8Array(Buffer.concat(chunks)),
             redirectTo: null,
+            ...(typeof res.headers.etag === "string" ? { etag: res.headers.etag } : {}),
           });
         });
         res.on("error", reject);

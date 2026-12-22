@@ -14,6 +14,7 @@ import type { GcloudRunner } from "../gcloud-retry.js";
 import {
   findServingImage,
   findTemplateImageDigest,
+  listSqlInstanceNames,
   lookupFailure,
   resolveGcpResourceName,
   servingImageDigests,
@@ -27,6 +28,35 @@ const ok = (stdout: string): GcloudResult => ({ ok: true, stdout, stderr: "", ex
 const fail = (stderr: string): GcloudResult => ({ ok: false, stdout: "", stderr, exitCode: 1 });
 const REAUTH =
   "ERROR: (gcloud.run.services.list) There was a problem refreshing your current auth tokens: Reauthentication failed. cannot prompt during non-interactive execution.";
+
+describe("listSqlInstanceNames (#1772)", () => {
+  it("returns every instance the prefix matches, for a caller that must not guess", async () => {
+    const calls: string[] = [];
+    const run: GcloudRunner = async (args) => {
+      calls.push(args.join(" "));
+      return ok("\ncaelo-production-pg-abc\n caelo-production-pg-clone \n");
+    };
+    expect(await listSqlInstanceNames(run, "caelo-production-pg", "acme")).toEqual({
+      status: "listed",
+      names: ["caelo-production-pg-abc", "caelo-production-pg-clone"],
+    });
+    expect(calls).toEqual([
+      "sql instances list --project acme --filter name~^caelo-production-pg --format=value(name)",
+    ]);
+    expect(await listSqlInstanceNames(async () => ok(""), "p", "acme")).toEqual({
+      status: "listed",
+      names: [],
+    });
+  });
+
+  it("a failed listing is an error, never an empty list", async () => {
+    expect(await listSqlInstanceNames(async () => fail(REAUTH), "p", "acme")).toEqual({
+      status: "error",
+      stderr: REAUTH,
+      authExpired: true,
+    });
+  });
+});
 
 describe("resolveGcpResourceName (#630)", () => {
   const lookup = (r: GcloudResult) =>

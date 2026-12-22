@@ -25,8 +25,9 @@
       Visitor authentication
     </h1>
     <p class="text-sm text-muted-foreground">
-      Owner-only config for the visitor auth plugin. Edits below apply immediately. AI proposals
-      land in the <a href="/settings/auth/pending" class="underline">pending queue</a> for review.
+      Owner-only config for the visitor auth plugin. Saved settings reach visitors with the next
+      Publish live (a Stage for the staging site). AI proposals land in the
+      <a href="/settings/auth/pending" class="underline">pending queue</a> for review.
     </p>
   </div>
 

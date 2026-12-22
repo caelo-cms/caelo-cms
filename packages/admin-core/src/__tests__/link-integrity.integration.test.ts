@@ -277,9 +277,11 @@ describe("one read per check (#1594)", () => {
       buildReferenceGate(recording(tx, statements), "staging"),
     );
     if (!gate.ok) throw new Error(`the gate refused: ${gate.message}`);
-    // One statement selects the site's pages: the targets and the sources
-    // share it, and the audit's scan reuses it (the placements only join).
-    expect(statements.filter((q) => /\bFROM pages p\b/.test(q))).toHaveLength(1);
+    // One statement selects the site's pages, as link targets, and the
+    // audit's scan reuses it (the placements only join). Each chunk of
+    // pages reads its own pages' properties and terms by id (#1882).
+    const pageReads = statements.filter((q) => /\bFROM pages p\b/.test(q));
+    expect(pageReads.filter((q) => !/\bp\.id = ANY\(/.test(q))).toHaveLength(1);
 
     // The audit's record is the Publish policy of that same read: what the
     // check reports for Publish live, with the scope's paths.

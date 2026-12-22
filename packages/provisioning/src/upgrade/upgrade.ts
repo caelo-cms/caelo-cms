@@ -40,11 +40,13 @@ import { SERVICE_IMAGE } from "../stack-contract.js";
 import { liveContainerEnv } from "../stack-converge.js";
 import {
   type AppRollPlan,
+  BUDGET_REFUSED,
   describeLiveService,
   executeAppRoll,
   planAppRoll,
   type ReleaseImage,
   type RollSlug,
+  readBudgetServer,
   reportPlan,
 } from "./app-roll.js";
 import { backupFailureHelp, restoreCommand, type SqlBackup, takeSqlBackup } from "./backup.js";
@@ -219,8 +221,8 @@ export async function upgradeGcpInstallOutcome(
   }
   // #1682 — the gateway's account and every CLI-generated secret first:
   // the services set up next are granted the secrets they read, a secret
-  // this release adds included (#1654's visitor-AI keys). A secret the
-  // admin still runs as a plain env var keeps that value.
+  // a release adds included (#1654's visitor-AI keys, #1896's gateway mail
+  // keys). A secret the admin still runs as a plain env var keeps that value.
   const install = {
     provider: target.provider,
     projectId,
@@ -234,6 +236,17 @@ export async function upgradeGcpInstallOutcome(
   if (!admin.ok) {
     sPre.failed("Pre-flight failed");
     r.error(admin.error);
+    return failed;
+  }
+  // #1772 — the database server, before the first write below: one whose
+  // settings cannot size the pools, or that holds not even one admin
+  // instance, stops the update with nothing set up.
+  const server = await readBudgetServer(install, run, {
+    liveEnv: liveContainerEnv(admin.json),
+  });
+  if (!server.ok) {
+    sPre.failed("Pre-flight failed. Nothing was changed.");
+    r.error(`${BUDGET_REFUSED}: ${server.error}`);
     return failed;
   }
   const identities = await ensureRuntimeIdentities(install, liveContainerEnv(admin.json), {
@@ -262,13 +275,16 @@ export async function upgradeGcpInstallOutcome(
   for (const o of ensured.filter((o) => o.status === "applied")) {
     r.info(`  created: ${o.id}${o.detail ? ` (${o.detail})` : ""}`);
   }
-  const planned = await planAppRoll(install, images.images, run, { secretVolumes: true });
+  const planned = await planAppRoll(install, images.images, run, {
+    secretVolumes: true,
+    database: server.database,
+  });
   if (!planned.ok) {
     sPre.failed("Pre-flight failed");
     r.error(planned.error);
     return failed;
   }
-  const plan = withPriorRevisions(planned.plan, deps, r);
+  const plan = withPriorRevisions(planned.plan, deps.resume, deps.onCheckpoint, r);
   sPre.done(`Pre-flight ok — ${plan.services.length} services planned`);
   reportPlan(plan, r);
 
@@ -396,18 +412,19 @@ export async function upgradeGcpInstallOutcome(
  * may have rolled a service already, so the revision serving NOW would be
  * the new release's. A fresh run records the planned ones instead.
  */
-function withPriorRevisions(
+export function withPriorRevisions(
   plan: AppRollPlan,
-  deps: GcpUpgradeDeps,
+  resume: UpgradeCheckpoint | undefined,
+  onCheckpoint: ((checkpoint: UpgradeCheckpoint) => void) | undefined,
   r: UpgradeReporter,
 ): AppRollPlan {
-  const recorded = deps.resume?.priorRevisions;
+  const recorded = resume?.priorRevisions;
   if (!recorded) {
     const prior = Object.fromEntries(plan.services.map((s) => [s.slug, s.priorRevision])) as Record<
       RollSlug,
       string
     >;
-    deps.onCheckpoint?.({ priorRevisions: prior });
+    onCheckpoint?.({ priorRevisions: prior });
     return plan;
   }
   return {

@@ -81,12 +81,20 @@ const manifest = {
   slug: SLUG,
   version: "1.0.0",
   tier: 2,
-  schema: {},
-  adminSchema: {
-    page_markets: { page_id: "uuid", market: "text" },
-    markets: { code: "text", segment: "text", host: "text" },
+  manifestFormat: 2,
+  tables: {
+    page_markets: {
+      description: "page markets.",
+      columns: { page_id: "uuid", market: "text" },
+      direction: { adminOnly: { draft: true } },
+      indexes: [["page_id"], ["market"]],
+    },
+    markets: {
+      description: "markets.",
+      columns: { code: "text", segment: "text", host: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
   },
-  indexes: { adminSchema: { page_markets: [["page_id"], ["market"]] } },
   operations: ["set_market", "assign_page", "assign_draft", "try_set"],
   urlTables: URL_TABLES,
   urlContributions: [{ slot: "host" }, { slot: "path-prefix" }],
@@ -112,9 +120,8 @@ const manifest = {
     // The same write without the approval: what the host handle refuses.
     ungated(tool("try_set", "try_set", { code: { type: "string", maxLength: 64 } })),
   ],
-  requestedCapabilities: ["cms_admin_schema", "url_slots", "chat_runner_tools"],
+  requestedCapabilities: ["url_slots", "chat_runner_tools"],
   capabilityReasons: {
-    cms_admin_schema: "Keep the markets",
     url_slots: "Prefix each market's pages",
     chat_runner_tools: "Let the AI propose market changes",
   },
@@ -492,12 +499,11 @@ it("refuses an update whose URL slot another running plugin holds, and keeps the
     slug: UPDATE_SLUG,
     version: "1.0.0",
     tier: 2,
-    schema: {},
-    adminSchema: manifest.adminSchema,
-    indexes: manifest.indexes,
+    manifestFormat: 2,
+    tables: manifest.tables,
     operations: ["ping"],
-    requestedCapabilities: ["cms_admin_schema"],
-    capabilityReasons: { cms_admin_schema: "Keep the markets" },
+    requestedCapabilities: [],
+    capabilityReasons: {},
   };
   const firstSource = (version: string) =>
     `export default {slug:"${UPDATE_SLUG}",version:"${version}",tier:2,operations:{ping:async()=>({version:"${version}"})}};`;
@@ -509,7 +515,7 @@ it("refuses an update whose URL slot another running plugin holds, and keeps the
     version: "1.1.0",
     urlTables: URL_TABLES,
     urlContributions: [{ slot: "host" }, { slot: "path-prefix" }],
-    requestedCapabilities: ["cms_admin_schema", "url_slots"],
+    requestedCapabilities: ["url_slots"],
     capabilityReasons: { ...first.capabilityReasons, url_slots: "Prefix each market's pages" },
   };
   const refused = await activateApprovedExternalPlugin(

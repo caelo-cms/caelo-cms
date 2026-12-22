@@ -441,10 +441,10 @@ export async function ensureGeneratedSecrets(
  *
  * Upgrade runs this first, in its pre-flight, before it sets up the services
  * an older install lacks (#1682): those grant each service the secrets it
- * reads, and a release that adds a secret (#1654's visitor-AI keys) would
- * otherwise be granted on a secret that does not exist yet. Additive: a new
- * secret holds its first value, and nothing reads it until a revision mounts
- * it.
+ * reads, and a release that adds a secret (#1654's visitor-AI keys, #1896's
+ * gateway mail keys) would otherwise be granted on a secret that does not
+ * exist yet. Additive: a new secret holds its first value, and nothing reads
+ * it until a revision mounts it.
  *
  * @param adminLiveEnv the admin service's env as it is deployed
  *   (`liveContainerEnv`)
@@ -524,6 +524,9 @@ export function rotationRefusal(name: string): string | null {
   }
   if (name === "visitor-ai-key" || name === "visitor-ai-staging-key") {
     return `${name} holds the visitor AI's provider key, which the Owner sets: rotate it under Settings → Visitor AI (create a new key at the provider first, then revoke the old one there).`;
+  }
+  if (name === "gateway-mail-key" || name === "gateway-mail-staging-key") {
+    return `${name} holds a gateway's send-only mail key, which the Owner sets: rotate it under Settings → Email (create a new send-only key at the mail provider first, then revoke the old one there).`;
   }
   if (name === "secret-kek") {
     return "secret-kek encrypts the AI provider keys and other at-rest secrets in cms_admin; a new KEK would make them unreadable. Rotating it needs a re-encryption step that does not exist yet.";

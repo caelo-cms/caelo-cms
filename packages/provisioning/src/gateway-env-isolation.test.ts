@@ -46,6 +46,7 @@ import {
   runtimeSecretBindings,
   SERVICE_SECRET_ENV,
   SERVICE_SECRET_FILES,
+  serviceSecrets,
   stackIamInvariants,
   stagingGatewayEnvContract,
 } from "./stack-contract.js";
@@ -73,6 +74,9 @@ const GCP_GATEWAY_SECRETS = [
   // #1654 — the live site's visitor-AI key: a provider key of its own, never
   // the admin's AI key and no database credential.
   "visitor-ai-key",
+  // #1896 — the live site's mail key: a send-only key of its own, never the
+  // admin's mail key and no database credential.
+  "gateway-mail-key",
 ];
 
 /** The source of a stack program. */
@@ -184,6 +188,9 @@ describe("gcp + gcp-firebase: the visitor-AI keys (#1654)", () => {
         .filter((i) => i.role === "roles/secretmanager.secretVersionAdder")
         .map((i) => (i.target.kind === "secret" ? `${i.member} ${i.target.name}` : "project-wide"));
       expect(adders.sort()).toEqual([
+        // #1896 — the gateway mail keys get the same add-version-only grant.
+        "run-sa gateway-mail-key",
+        "run-sa gateway-mail-staging-key",
         "run-sa operator-oauth-client",
         "run-sa visitor-ai-key",
         "run-sa visitor-ai-staging-key",
@@ -205,11 +212,126 @@ describe("gcp + gcp-firebase: the visitor-AI keys (#1654)", () => {
       env.find((v) => v.name === "CAELO_VISITOR_AI_KEY_FILE")?.value;
     expect(file(gatewayEnvContract(inputs) as never)).toBe("/secrets/visitor-ai/key.json");
     expect(file(stagingGatewayEnvContract(inputs) as never)).toBe("/secrets/visitor-ai/key.json");
-    expect(SERVICE_SECRET_FILES.gateway.map((f) => f.secret)).toEqual(["visitor-ai-key"]);
+    // #1896 — next to each gateway's mail key.
+    expect(SERVICE_SECRET_FILES.gateway.map((f) => f.secret)).toEqual([
+      "visitor-ai-key",
+      "gateway-mail-key",
+    ]);
     expect(SERVICE_SECRET_FILES["staging-gateway"].map((f) => f.secret)).toEqual([
       "visitor-ai-staging-key",
+      "gateway-mail-staging-key",
     ]);
     expect(SERVICE_SECRET_FILES.admin).toEqual([]);
+  });
+});
+
+describe("gcp + gcp-firebase: the gateway mail keys (#1896)", () => {
+  for (const provider of ["gcp", "gcp-firebase"] as const) {
+    it(`${provider}: each gateway reads only its own environment's mail key, and the admin none`, () => {
+      const inv = stackIamInvariants(provider);
+      const readers = (secret: string) =>
+        inv
+          .filter(
+            (i) =>
+              i.role === "roles/secretmanager.secretAccessor" &&
+              i.target.kind === "secret" &&
+              i.target.name === secret,
+          )
+          .map((i) => i.member);
+      expect(readers("gateway-mail-key")).toEqual(["gateway-sa"]);
+      expect(readers("gateway-mail-staging-key")).toEqual(["staging-gateway-sa"]);
+      // The admin may only add a version (store or remove a key), on each.
+      const adders = (secret: string) =>
+        inv
+          .filter(
+            (i) =>
+              i.role === "roles/secretmanager.secretVersionAdder" &&
+              i.target.kind === "secret" &&
+              i.target.name === secret,
+          )
+          .map((i) => i.member);
+      expect(adders("gateway-mail-key")).toEqual(["run-sa"]);
+      expect(adders("gateway-mail-staging-key")).toEqual(["run-sa"]);
+      // No other role reaches either secret: no project-wide accessor, no
+      // version manager, no IAM admin.
+      for (const i of inv) {
+        if (i.target.kind !== "secret" || !i.target.name.startsWith("gateway-mail")) continue;
+        expect([
+          "roles/secretmanager.secretAccessor",
+          "roles/secretmanager.secretVersionAdder",
+        ]).toContain(i.role);
+      }
+      expect(
+        inv.some((i) => i.target.kind === "project" && i.role.startsWith("roles/secretmanager.")),
+      ).toBe(false);
+    });
+  }
+
+  it("each gateway's env names its own mail key file, mounted from its own secret", () => {
+    const inputs = {
+      provider: "gcp" as const,
+      projectId: "acme",
+      env: "production",
+      domain: "example.com",
+      region: "europe-west1",
+      stagingHost: "staging.example.com",
+      databaseUrls: databaseUrls("db1.p-label.europe-west1.sql-psa.goog"),
+    };
+    const file = (env: readonly { name: string; value?: unknown }[]) =>
+      env.find((v) => v.name === "CAELO_GATEWAY_MAIL_KEY_FILE")?.value;
+    expect(file(gatewayEnvContract(inputs) as never)).toBe("/secrets/gateway-mail/key.json");
+    expect(file(stagingGatewayEnvContract(inputs) as never)).toBe("/secrets/gateway-mail/key.json");
+    const mailFiles = (service: "gateway" | "staging-gateway") =>
+      SERVICE_SECRET_FILES[service]
+        .filter((f) => f.mountDir === "/secrets/gateway-mail")
+        .map((f) => f.secret);
+    expect(mailFiles("gateway")).toEqual(["gateway-mail-key"]);
+    expect(mailFiles("staging-gateway")).toEqual(["gateway-mail-staging-key"]);
+    // The admin mounts no key: it stores keys by adding versions only.
+    expect(SERVICE_SECRET_FILES.admin).toEqual([]);
+    expect(serviceSecrets("admin")).not.toContain("gateway-mail-key");
+    expect(serviceSecrets("admin")).not.toContain("gateway-mail-staging-key");
+  });
+
+  it("self-hosted: each gateway mounts only its own mail key directory, read-only; the admin both", () => {
+    const out = generateDockerCompose({
+      domain: "example.com",
+      postgresPassword: "superpw",
+      rolePasswords: { admin: "adminpw", public: "publicpw", publicStaging: "stagingpw" },
+      caeloSecretKek: "0".repeat(64),
+      dbTlsServerCertSha256: "ab".repeat(32),
+      internalSecret: "i".repeat(48),
+      stagingHost: "staging.example.com",
+      stagingGateSecret: "g".repeat(64),
+      diskSize: "20Gi",
+      images: {
+        mode: "release" as const,
+        admin: `ghcr.io/caelo-cms/admin@sha256:${"a".repeat(64)}`,
+        gateway: `ghcr.io/caelo-cms/gateway@sha256:${"b".repeat(64)}`,
+      },
+      ports: { http: 80, https: 443 },
+      project: "caelo-example-com",
+    });
+    const service = (name: string) => {
+      const start = out.indexOf(`  ${name}:`);
+      const end = out.indexOf("\n  caelo-", start + 1);
+      return out.slice(start, end === -1 ? undefined : end);
+    };
+    const live = service("caelo-gateway");
+    const staging = service("caelo-staging-gateway");
+    expect(live).toContain("- ./gateway-mail/live:/secrets/gateway-mail:ro");
+    expect(live).toContain('CAELO_GATEWAY_MAIL_KEY_FILE: "/secrets/gateway-mail/key.json"');
+    expect(live).not.toContain("gateway-mail/staging");
+    expect(staging).toContain("- ./gateway-mail/staging:/secrets/gateway-mail:ro");
+    expect(staging).toContain('CAELO_GATEWAY_MAIL_KEY_FILE: "/secrets/gateway-mail/key.json"');
+    expect(staging).not.toContain("gateway-mail/live");
+    // The admin writes both files (it stores or removes a key) and reads none.
+    const admin = service("caelo-admin");
+    expect(admin).toContain("- ./gateway-mail:/data/gateway-mail\n");
+    expect(admin).toContain('CAELO_GATEWAY_MAIL_KEY_FILE: "/data/gateway-mail/live/key.json"');
+    expect(admin).toContain(
+      'CAELO_GATEWAY_MAIL_STAGING_KEY_FILE: "/data/gateway-mail/staging/key.json"',
+    );
   });
 });
 
@@ -241,13 +363,14 @@ describe("self-hosted: the generated compose gateway service (#635)", () => {
     expect(gateway).not.toMatch(STAGING_ACCESS);
     expect(gateway).not.toMatch(/superpw|adminpw|gatewaypw|stagingpw/);
     expect(gateway).toContain('CAELO_GATEWAY_ENVIRONMENT: "live"');
-    // No other way in: no Compose secrets, no env file, and three read-only
+    // No other way in: no Compose secrets, no env file, and four read-only
     // mounts — the database CA certificate (#1338), public, no credential,
     // the live collection store (epic #1644), never the staging one, and
-    // (#1654) the live site's visitor-AI key directory, never staging's.
+    // the live site's visitor-AI (#1654) and mail key (#1896) directories,
+    // never staging's.
     expect(gateway).not.toMatch(/^ {4}(secrets|env_file):/m);
     expect(gateway).toContain(
-      "    volumes:\n      - ./postgres-tls/ca.crt:/etc/caelo/db-ca/self-hosted-ca.pem:ro\n      - ./collections/live:/srv/collections/live:ro\n      - ./visitor-ai/live:/secrets/visitor-ai:ro\n    restart:",
+      "    volumes:\n      - ./postgres-tls/ca.crt:/etc/caelo/db-ca/self-hosted-ca.pem:ro\n      - ./collections/live:/srv/collections/live:ro\n      - ./visitor-ai/live:/secrets/visitor-ai:ro\n      - ./gateway-mail/live:/secrets/gateway-mail:ro\n    restart:",
     );
     const env = gateway.slice(gateway.indexOf("    environment:"));
     const keys = [...env.matchAll(/^ {6}([A-Z_][A-Z0-9_]*):/gm)].map((m) => m[1]);
@@ -257,6 +380,8 @@ describe("self-hosted: the generated compose gateway service (#635)", () => {
       "CAELO_DB_PUBLIC_POOL_MAX",
       // #1329 — the live site's gateway.
       "CAELO_GATEWAY_ENVIRONMENT",
+      // #1896 — the live site's mail key file (its own directory, read-only).
+      "CAELO_GATEWAY_MAIL_KEY_FILE",
       "CAELO_TRUSTED_PROXY_HOPS",
       // #1654 — the live site's visitor-AI key file (its own directory, read-only).
       "CAELO_VISITOR_AI_KEY_FILE",

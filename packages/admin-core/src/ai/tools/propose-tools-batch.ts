@@ -401,10 +401,10 @@ export const proposeEmailConfigSetTool = makeProposeTool({
   toolName: "propose_set_email_config",
   opName: "email_config.propose_set",
   pendingQueuePath: "/settings/email/pending",
-  when: "Propose changing the site's email transport. NEVER put credentials in `config` (secret-shaped fields are rejected); the Owner pastes the SMTP password / Resend key / SES keys at approval. Verify afterwards with `send_test_email`.",
+  when: "Propose changing the site's email transport. smtp `config`: { host, port, secure, auth?: { user } }, port 465 with secure true or 587 with secure false (STARTTLS); resend `config`: {}. NEVER put credentials in `config` (secret-shaped fields are rejected): the Owner enters the SMTP password / Resend key on the approval form at /settings/email/pending, which an in-chat Approve cannot do. Verify afterwards with `send_test_email`.",
   schema: z
     .object({
-      transport: z.enum(["none", "smtp", "resend", "ses"]),
+      transport: z.enum(["none", "smtp", "resend"]),
       fromAddress: z.string().max(254),
       config: z.record(z.string(), z.unknown()),
     })
@@ -414,7 +414,7 @@ export const proposeEmailConfigSetTool = makeProposeTool({
     additionalProperties: false,
     required: ["transport", "fromAddress", "config"],
     properties: {
-      transport: { type: "string", enum: ["none", "smtp", "resend", "ses"] },
+      transport: { type: "string", enum: ["none", "smtp", "resend"] },
       fromAddress: { type: "string", maxLength: 254 },
       config: { type: "object", additionalProperties: true },
     },

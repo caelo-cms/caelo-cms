@@ -8,22 +8,31 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { ROLL_CONFIG_VERSION } from "@caelo-cms/shared";
 import type { GcloudResult } from "../gcloud.js";
 import type { GcloudRunner } from "../gcloud-retry.js";
+import { resolveRemoteMcpIdentity } from "../remote-mcp.js";
 import { MCP_ARMOR_RULE } from "../remote-mcp-edge.js";
 import type { HttpFetch } from "../runtime-secrets.js";
+import { remoteMcpIdentityEnv } from "../stack-contract.js";
+import { serviceRollArgs } from "../stack-converge.js";
+import { adminImageJobs } from "./admin-image-jobs.js";
 import {
   type AppRollInstall,
   type AppRollPlan,
+  adjustingEnv,
   executeAppRoll,
   planAppRoll,
   type ReleaseImage,
   type RollSlug,
+  rollServiceAccount,
 } from "./app-roll.js";
 import { restoreCommand, takeSqlBackup } from "./backup.js";
 import { needsConverge, startConverge } from "./converge.js";
 import { createIapHealthProbe, type HealthOutcome, type HealthProbe } from "./health.js";
 import type { UpgradeReporter } from "./reporter.js";
+import { rollStoneKeepingConfiguration, type StoneRollDeps } from "./stone-roll.js";
 import {
   type GcpUpgradeDeps,
   type GcpUpgradeTarget,
@@ -148,6 +157,23 @@ const PROXY_JSON = serviceJson("registry/gateway@sha256:old", [
 /** gcp: the MCP-Auth-Proxy the converge deployed (no VPC, no database). */
 const GCP_PROXY_JSON = serviceJson("registry/mcp-auth-proxy@sha256:old", [], "all", false);
 
+/**
+ * #1772 — the install's Cloud SQL instance as `gcloud sql instances describe
+ * --format=json` returns it: the tier and flags both stacks deploy by default.
+ */
+const sqlInstanceJson = (tier: string, flags: Record<string, string>) =>
+  JSON.stringify({
+    name: SQL,
+    settings: {
+      tier,
+      databaseFlags: Object.entries(flags).map(([name, value]) => ({ name, value })),
+    },
+  });
+const SQL_INSTANCE_JSON = sqlInstanceJson("db-f1-micro", {
+  max_connections: "100",
+  "cloudsql.iam_authentication": "on",
+});
+
 type Answer = GcloudResult | ((line: string) => GcloudResult);
 
 /**
@@ -197,6 +223,7 @@ function fakeInstall(events: string[], overrides: [RegExp, Answer][] = []) {
       ok(`${OLD_ADMIN_IMAGE}\n`),
     ],
     [/^sql instances list/, ok(`${SQL}\n`)],
+    [/^sql instances describe /, ok(SQL_INSTANCE_JSON)],
     [/^sql backups list/, ok(`${BACKUP_ID}\n`)],
     [
       /^secrets describe caelo-production-postgres-password .*json/,
@@ -341,12 +368,12 @@ const ANY_WRITE =
  * #1328 — the only writes allowed before the backup: the gateway's account
  * and the CLI-generated secrets an older install lacks (#1682), the
  * MCP-Auth-Proxy's account, its secretAccessor on its two secrets, and the
- * services an older install lacks (mcp-auth-proxy-setup.ts), with (#1654)
- * the staging gateway's read of its own visitor-AI key. Additive; nothing
- * serves on them.
+ * services an older install lacks (mcp-auth-proxy-setup.ts), with the
+ * staging gateway's read of its own visitor-AI (#1654) and mail key (#1896).
+ * Additive; nothing serves on them.
  */
 const PRE_PLAN_WRITE =
-  /^(iam service-accounts create caelo-production-(gateway-sa|mcp-proxy-sa|stg-gw-sa) |secrets (create|versions add) caelo-production-\S+ |secrets add-iam-policy-binding caelo-production-(mcp-oauth-seal-key|operator-oauth-client) .*--member=serviceAccount:caelo-production-mcp-proxy-sa@|secrets add-iam-policy-binding caelo-production-(public-staging-role-password|visitor-ai-staging-key) .*--member=serviceAccount:caelo-production-stg-gw-sa@|storage buckets (create|add-iam-policy-binding) gs:\/\/acme-caelo-production-staging |run services replace |run deploy caelo-production-(mcp-auth-proxy|staging-gateway) |run services add-iam-policy-binding caelo-production-staging-gateway .*--member=allUsers )/;
+  /^(iam service-accounts create caelo-production-(gateway-sa|mcp-proxy-sa|stg-gw-sa) |secrets (create|versions add) caelo-production-\S+ |secrets add-iam-policy-binding caelo-production-(mcp-oauth-seal-key|operator-oauth-client) .*--member=serviceAccount:caelo-production-mcp-proxy-sa@|secrets add-iam-policy-binding caelo-production-(public-staging-role-password|visitor-ai-staging-key|gateway-mail-staging-key) .*--member=serviceAccount:caelo-production-stg-gw-sa@|storage buckets (create|add-iam-policy-binding) gs:\/\/acme-caelo-production-staging |run services replace |run deploy caelo-production-(mcp-auth-proxy|staging-gateway) |run services add-iam-policy-binding caelo-production-staging-gateway .*--member=allUsers )/;
 
 const indexOf = (events: string[], pattern: RegExp): number => {
   const i = events.findIndex((e) => pattern.test(e));
@@ -425,8 +452,14 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
   it("an install without the secrets a release adds gets them before anything is granted on them (#1682)", async () => {
     // caelo-cms.com updating 0.12.6 → 0.12.11: the staging gateway's grant
     // on its visitor-AI key ran in the pre-flight, the key was created after
-    // the backup, and every update stopped on a 404.
-    const added = ["visitor-ai-key", "visitor-ai-staging-key"];
+    // the backup, and every update stopped on a 404. #1896's gateway mail
+    // keys are added the same way.
+    const added = [
+      "visitor-ai-key",
+      "visitor-ai-staging-key",
+      "gateway-mail-key",
+      "gateway-mail-staging-key",
+    ];
     for (const target of [TARGET, GCP_TARGET]) {
       const events: string[] = [];
       const { deps } = upgradeDeps(events, { overrides: secretsMissing(added) });
@@ -1065,6 +1098,11 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
       overrides: [
         [new RegExp(`describe ${GATEWAY} .*--format=json`), before(GATEWAY_JSON)],
         [new RegExp(`describe ${STAGING} .*--format=json`), before(STAGING_JSON)],
+        // A server with room: only the logins' CONNECTION LIMIT bounds them.
+        [
+          /^sql instances describe /,
+          ok(sqlInstanceJson("db-custom-2-7680", { max_connections: "100" })),
+        ],
       ],
     });
     expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
@@ -1076,16 +1114,495 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
     expect(roll(STAGING)).toContain("--image registry/gateway@");
     expect(roll(STAGING)).toContain("--max-instances=1");
     expect(roll(STAGING)).toContain("CAELO_DB_PUBLIC_POOL_MAX=2");
-    // Neither reaches the services the budget does not size this way.
-    expect(roll(ADMIN)).not.toContain("--max-instances");
+    // The proxy opens no database connection: the budget does not size it.
+    expect(roll(PROXY)).not.toContain("--max-instances");
     expect(roll(PROXY)).not.toContain("CAELO_DB_PUBLIC_POOL_MAX");
+  });
+
+  describe("#1772 — an existing install's admin reaches the budget in the revision that rolls its image", () => {
+    /** A service as an install runs it: scaling annotations, extra env and labels set on it. */
+    const serviceWith = (
+      base: string,
+      set: {
+        readonly maxScale?: number;
+        readonly minScale?: number;
+        readonly serviceMinScale?: number;
+        readonly env?: { name: string; value: string }[];
+        readonly labels?: Record<string, string>;
+      },
+    ) => {
+      const svc = JSON.parse(base);
+      const annotations = svc.spec.template.metadata.annotations;
+      if (set.maxScale !== undefined) {
+        annotations["autoscaling.knative.dev/maxScale"] = String(set.maxScale);
+      }
+      if (set.minScale !== undefined) {
+        annotations["autoscaling.knative.dev/minScale"] = String(set.minScale);
+      }
+      if (set.serviceMinScale !== undefined) {
+        svc.metadata.annotations["run.googleapis.com/minScale"] = String(set.serviceMinScale);
+      }
+      svc.spec.template.spec.containers[0].env.push(...(set.env ?? []));
+      if (set.labels) svc.metadata.labels = set.labels;
+      return ok(JSON.stringify(svc));
+    };
+    const adminWith = (maxScale: number | null, env: { name: string; value: string }[] = []) =>
+      serviceWith(ADMIN_JSON, { ...(maxScale === null ? {} : { maxScale }), env });
+    const pools = (pool: number, publicPool = 4) => [
+      { name: "CAELO_DB_POOL_MAX", value: String(pool) },
+      { name: "CAELO_DB_PUBLIC_POOL_MAX", value: String(publicPool) },
+    ];
+    const describeAdmin = new RegExp(`describe ${ADMIN} .*--format=json`);
+    const describeGateway = new RegExp(`describe ${GATEWAY} .*--format=json`);
+    const sqlIs = (tier: string) =>
+      [/^sql instances describe /, ok(sqlInstanceJson(tier, STACK_FLAGS))] as const;
+    const rollOf = (events: string[], service: string) =>
+      events.find((e) => e.startsWith(`gcloud run services update ${service} `)) ?? "";
+    const STACK_FLAGS = { max_connections: "100", "cloudsql.iam_authentication": "on" };
+    /** What an update leaves on a db-f1-micro: the values and their records. */
+    const F1_MICRO_ADMIN = {
+      maxScale: 1,
+      env: pools(4),
+      labels: {
+        "caelo-budget-max-instances": "1",
+        "caelo-budget-pool": "4",
+        "caelo-budget-public-pool": "4",
+      },
+    } as const;
+    const F1_MICRO_GATEWAY = {
+      maxScale: 6,
+      labels: { "caelo-budget-max-instances": "6" },
+    } as const;
+
+    it("an install from before #1254 on a db-f1-micro: one instance, pools of 4 and 4", async () => {
+      // searchVIU, 2026-12-01: no pool env (Bun's 10 per pool), maxScale 5.
+      // 32 cms_admin connections were open; the database swapped.
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, { overrides: [[describeAdmin, adminWith(5)]] });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const admin = rollOf(events, ADMIN);
+      expect(admin).toContain("--image registry/admin@");
+      expect(admin).toContain("--max-instances=1");
+      expect(admin).toMatch(/--update-env-vars=\S*CAELO_DB_POOL_MAX=4,CAELO_DB_PUBLIC_POOL_MAX=4/);
+      // The same revision records what Caelo set, for the next update.
+      expect(admin).toContain(
+        "--update-labels=caelo-budget-max-instances=1,caelo-budget-pool=4,caelo-budget-public-pool=4",
+      );
+      // It read the server the budget is for, and changed nothing on it.
+      expect(events).toContain(`gcloud sql instances describe ${SQL} --project acme --format=json`);
+      expect(events.some((e) => /^gcloud sql instances patch/.test(e))).toBe(false);
+      // The plan says why.
+      expect(lines).toContain(
+        "info: admin resources: max instances: 5 → 1 (what db-f1-micro with max_connections 100 holds)",
+      );
+      expect(lines).toContain("info: admin env CAELO_DB_POOL_MAX: (unset) → 4");
+      expect(lines).toContain("info: admin env CAELO_DB_PUBLIC_POOL_MAX: (unset) → 4");
+      // … and as the note Settings → Updates shows.
+      expect(lines).toContain(
+        "warn: this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the admin's maximum: 1 instance (5 before); the admin's cms_admin pool: 4 (none set before, which is 10); the admin's cms_public pool: 4 (none set before, which is 10); the visitor gateway's maximum: 6 instances (none set before, which is Cloud Run's 100). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859).",
+      );
+      // … and six of the gateways' ten instances next to that one.
+      const gateway = rollOf(events, GATEWAY);
+      expect(gateway).toContain("--max-instances=6");
+      expect(gateway).toContain("--update-labels=caelo-budget-max-instances=6");
+      expect(lines).toContain(
+        "info: gateway resources: max instances: (default 100) → 6 (what db-f1-micro with max_connections 100 holds next to the admin)",
+      );
+      expect(rollOf(events, STAGING)).toContain("--max-instances=1");
+      expect(rollOf(events, STAGING)).not.toContain("--update-labels");
+    });
+
+    it("a larger tier keeps four instances with pools of 5 (five before #1329 become four)", async () => {
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [[describeAdmin, adminWith(5)], sqlIs("db-custom-2-7680")],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const admin = rollOf(events, ADMIN);
+      expect(admin).toContain("--max-instances=4");
+      expect(admin).toMatch(/CAELO_DB_POOL_MAX=5,CAELO_DB_PUBLIC_POOL_MAX=4/);
+      // #10 of the review: ten gateway instances are the login's limit, not the tier's.
+      expect(lines).toContain(
+        "info: gateway resources: max instances: (default 100) → 10 (what the gateway's database login has room for: public_role's CONNECTION LIMIT is 30)",
+      );
+      // Connections are the limit here: a larger machine type would bring no more.
+      expect(lines.some((l) => l.includes("a larger machine type"))).toBe(false);
+    });
+
+    it("an install already inside the budget rolls without touching either", async () => {
+      // What an earlier update left on a db-f1-micro, records included.
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [
+          [describeAdmin, serviceWith(ADMIN_JSON, F1_MICRO_ADMIN)],
+          [describeGateway, serviceWith(GATEWAY_JSON, F1_MICRO_GATEWAY)],
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const admin = rollOf(events, ADMIN);
+      expect(admin).toContain("--image registry/admin@");
+      expect(admin).not.toContain("--max-instances");
+      expect(admin).not.toContain("CAELO_DB_POOL_MAX");
+      expect(admin).not.toContain("--update-labels");
+      expect(rollOf(events, GATEWAY)).not.toContain("--max-instances");
+      expect(rollOf(events, GATEWAY)).not.toContain("--update-labels");
+      expect(lines.some((l) => l.includes("resources: max instances: 1 →"))).toBe(false);
+      expect(lines.some((l) => l.includes("connection budget"))).toBe(false);
+    });
+
+    it("an install an update lowered comes back up once its database is on a larger machine type", async () => {
+      // The review's scenario: lowered to one instance on a db-f1-micro; the
+      // Owner then moves the instance to a db-custom-1-3840 and updates.
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [
+          [describeAdmin, serviceWith(ADMIN_JSON, F1_MICRO_ADMIN)],
+          [describeGateway, serviceWith(GATEWAY_JSON, F1_MICRO_GATEWAY)],
+          sqlIs("db-custom-1-3840"),
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const admin = rollOf(events, ADMIN);
+      expect(admin).toContain("--max-instances=4");
+      // The pool of four instances, not what one could have had alone.
+      expect(admin).toMatch(/CAELO_DB_POOL_MAX=5\b/);
+      expect(admin).toContain("--update-labels=caelo-budget-max-instances=4,caelo-budget-pool=5");
+      expect(rollOf(events, GATEWAY)).toContain("--max-instances=10");
+      expect(lines).toContain(
+        "warn: this update brings the services to the connection budget of their database server (db-custom-1-3840, 3840 MB, max_connections 100): the admin's maximum: 4 instances (1 before); the admin's cms_admin pool: 5 (4 before); the visitor gateway's maximum: 10 instances (6 before).",
+      );
+    });
+
+    it("one instance someone set stays one on a larger machine type, with the tier's pool and not all the rest", async () => {
+      // After the update lowered it to one, a person keeps one by hand on
+      // the larger server (the label says so, or no longer matches).
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [
+          [
+            describeAdmin,
+            serviceWith(ADMIN_JSON, {
+              ...F1_MICRO_ADMIN,
+              labels: { ...F1_MICRO_ADMIN.labels, "caelo-budget-max-instances": "operator" },
+            }),
+          ],
+          [describeGateway, serviceWith(GATEWAY_JSON, F1_MICRO_GATEWAY)],
+          sqlIs("db-custom-1-3840"),
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const admin = rollOf(events, ADMIN);
+      expect(admin).not.toContain("--max-instances");
+      // 38 connections would fit the one instance (41 by the connections
+      // alone). It gets 5.
+      expect(admin).toMatch(/CAELO_DB_POOL_MAX=5\b/);
+      expect(admin).not.toContain("CAELO_DB_POOL_MAX=41");
+      expect(lines).toContain(
+        "warn: this update brings the services to the connection budget of their database server (db-custom-1-3840, 3840 MB, max_connections 100): the admin's cms_admin pool: 5 (4 before); the visitor gateway's maximum: 10 instances (6 before). A value set outside Caelo that the server holds stays as it is.",
+      );
+    });
+
+    it("says when only the gateway's maximum comes down", async () => {
+      // The admin already runs inside the budget; the gateway still has ten.
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [
+          [describeAdmin, serviceWith(ADMIN_JSON, F1_MICRO_ADMIN)],
+          [describeGateway, serviceWith(GATEWAY_JSON, { maxScale: 10 })],
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      expect(rollOf(events, GATEWAY)).toContain("--max-instances=6");
+      expect(lines).toContain(
+        "warn: this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the visitor gateway's maximum: 6 instances (10 before). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859).",
+      );
+    });
+
+    it("brings the eight gateway instances an earlier release left on a db-f1-micro down to six", async () => {
+      // Maintainer decision 2026-12-04: what a pooled cms_admin connection is
+      // counted at rose from 32 to 36 MB, so the tier holds two gateway
+      // instances fewer. The eight an earlier update set are recorded as
+      // Caelo's, so they follow the server at the next update.
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [
+          [describeAdmin, serviceWith(ADMIN_JSON, F1_MICRO_ADMIN)],
+          [
+            describeGateway,
+            serviceWith(GATEWAY_JSON, {
+              maxScale: 8,
+              labels: { "caelo-budget-max-instances": "8" },
+            }),
+          ],
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const gateway = rollOf(events, GATEWAY);
+      expect(gateway).toContain("--max-instances=6");
+      expect(gateway).toContain("--update-labels=caelo-budget-max-instances=6");
+      expect(rollOf(events, ADMIN)).not.toContain("--max-instances");
+      expect(lines).toContain(
+        "warn: this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the visitor gateway's maximum: 6 instances (8 before). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859).",
+      );
+    });
+
+    it("the operator's own values stay: a smaller count, and a pool set by hand that the server holds", async () => {
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [
+          [
+            describeAdmin,
+            serviceWith(ADMIN_JSON, {
+              maxScale: 2,
+              env: pools(10),
+              labels: {
+                "caelo-budget-max-instances": "4",
+                "caelo-budget-pool": "5",
+                "caelo-budget-public-pool": "4",
+              },
+            }),
+          ],
+          sqlIs("db-custom-2-7680"),
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const admin = rollOf(events, ADMIN);
+      expect(admin).not.toContain("--max-instances");
+      expect(admin).not.toContain("CAELO_DB_POOL_MAX");
+      // Both are recorded as chosen, so no later update takes them for Caelo's.
+      expect(admin).toContain(
+        "--update-labels=caelo-budget-max-instances=operator,caelo-budget-pool=operator",
+      );
+      expect(lines.some((l) => l.includes("the admin's maximum"))).toBe(false);
+    });
+
+    it("a pool set by hand to more than the server holds is replaced, and the note says so", async () => {
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [
+          [
+            describeAdmin,
+            serviceWith(ADMIN_JSON, {
+              maxScale: 4,
+              env: pools(12),
+              labels: {
+                "caelo-budget-max-instances": "4",
+                "caelo-budget-pool": "5",
+                "caelo-budget-public-pool": "4",
+              },
+            }),
+          ],
+          [
+            describeGateway,
+            serviceWith(GATEWAY_JSON, {
+              maxScale: 10,
+              labels: { "caelo-budget-max-instances": "10" },
+            }),
+          ],
+          sqlIs("db-custom-2-7680"),
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      expect(rollOf(events, ADMIN)).toMatch(/CAELO_DB_POOL_MAX=5\b/);
+      expect(lines).toContain(
+        "warn: this update brings the services to the connection budget of their database server (db-custom-2-7680, 7680 MB, max_connections 100): the admin's cms_admin pool was set outside Caelo to 12, more than the database server holds: now 5.",
+      );
+    });
+
+    it("lowers an always-on count above the new maximum with it, so the roll is not refused", async () => {
+      // adminMinInstances 2 on a db-f1-micro: Cloud Run takes no maximum below the minimum.
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [[describeAdmin, serviceWith(ADMIN_JSON, { maxScale: 5, minScale: 2 })]],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const admin = rollOf(events, ADMIN);
+      expect(admin).toContain("--max-instances=1");
+      expect(admin).toContain("--min-instances=1");
+      expect(lines).toContain(
+        "info: admin resources: min instances: 2 → 1 (no more than the maximum)",
+      );
+    });
+
+    it("leaves a service-level minimum set in the console alone", async () => {
+      // `gcloud run services update --min` and the console's service scaling
+      // write the service's own annotation. Cloud Run caps it at the
+      // revision's maximum by itself, so the roll does not lower it: it
+      // would stay lowered after the database grew again, and after a rollback.
+      const events: string[] = [];
+      const { deps, lines } = upgradeDeps(events, {
+        overrides: [[describeAdmin, serviceWith(ADMIN_JSON, { maxScale: 5, serviceMinScale: 3 })]],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      const admin = rollOf(events, ADMIN);
+      expect(admin).toContain("--max-instances=1");
+      expect(admin).not.toMatch(/--min(-instances)?=/);
+      expect(lines.some((l) => l.includes("min instances"))).toBe(false);
+    });
+
+    it("after a rollback, the retry finds its settings in place and only moves traffic", async () => {
+      // A roll that fails its health check pins traffic back to the old
+      // revisions. The service's template and labels stay at the new
+      // values; the old revision serves with its old env and maximum.
+      const failedRun: string[] = [];
+      const first = upgradeDeps(failedRun, {
+        overrides: [[describeAdmin, adminWith(5)]],
+        deep: { ok: false, error: "unhealthy" },
+      });
+      expect(await upgradeGcpInstall(TARGET, first.deps)).toBe(false);
+      const rolled = rollOf(failedRun, ADMIN);
+      expect(rolled).toContain("--max-instances=1");
+      expect(rolled).toContain("--update-labels=caelo-budget-max-instances=1");
+      expect(
+        failedRun.some(
+          (e) => e.includes(`update-traffic ${ADMIN} `) && e.includes("--to-revisions"),
+        ),
+      ).toBe(true);
+
+      // The retry reads the services as that run left them.
+      const retry: string[] = [];
+      const second = upgradeDeps(retry, {
+        overrides: [
+          [describeAdmin, serviceWith(ADMIN_JSON, F1_MICRO_ADMIN)],
+          [describeGateway, serviceWith(GATEWAY_JSON, F1_MICRO_GATEWAY)],
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, second.deps)).toBe(true);
+      const again = rollOf(retry, ADMIN);
+      // Nothing of the budget is set twice …
+      expect(again).toContain("--image registry/admin@");
+      expect(again).not.toContain("--max-instances");
+      expect(again).not.toContain("CAELO_DB_POOL_MAX");
+      expect(again).not.toContain("--update-labels");
+      expect(second.lines.some((l) => l.includes("connection budget"))).toBe(false);
+      // … and traffic leaves the pinned old revision for the latest one.
+      expect(retry).toContain(
+        `gcloud run services update-traffic ${ADMIN} --region europe-west1 --project acme --to-latest --quiet`,
+      );
+      expect(retry.some((e) => e.includes("--to-revisions"))).toBe(false);
+    });
+
+    it("refuses before anything is set up when the server's settings cannot size the pools", async () => {
+      for (const [json, message] of [
+        [
+          // An install of the gcp stack from before v0.2.49.
+          sqlInstanceJson("db-f1-micro", { "cloudsql.iam_authentication": "on" }),
+          `the connection budget can't be applied: the Cloud SQL instance ${SQL} sets no max_connections flag, so it allows the number Cloud SQL picks for its machine type, which this release cannot read. The connection pools are sized from that number. Set the flag max_connections to 100, the value Caelo's installer sets: Google Cloud console → SQL → ${SQL} → Edit → Flags.`,
+        ],
+        [
+          sqlInstanceJson("db-zz-standard-4", STACK_FLAGS),
+          `the connection budget can't be applied: this release does not know how much memory the Cloud SQL machine type "db-zz-standard-4" of ${SQL} has, so it cannot size the database connections for it. Nothing is wrong with the database, and nothing was changed. Report the machine type at https://github.com/caelo-cms/caelo-cms/issues`,
+        ],
+      ] as const) {
+        const events: string[] = [];
+        // An install that lacks a secret this release adds: the upgrade
+        // creates it before it plans. Not before it knows the server.
+        const { deps, lines, calls } = upgradeDeps(events, {
+          overrides: [
+            [/^sql instances describe /, ok(json)],
+            ...secretsMissing(["visitor-ai-key"]),
+          ],
+        });
+        expect(await upgradeGcpInstall(TARGET, deps)).toBe(false);
+        expect(lines.some((l) => l.includes(message))).toBe(true);
+        expect(lines).toContain("failed: Pre-flight failed. Nothing was changed.");
+        expect(calls.filter((c) => ANY_WRITE.test(c))).toEqual([]);
+        expect(events.some((e) => e.startsWith("migrate "))).toBe(false);
+      }
+    });
+
+    it("refuses a server that cannot hold the smallest install: the flag that is the cause, and where to change it", async () => {
+      const refusalFor = async (flags: Record<string, string>) => {
+        const events: string[] = [];
+        const { deps, lines, calls } = upgradeDeps(events, {
+          overrides: [
+            [/^sql instances describe /, ok(sqlInstanceJson("db-f1-micro", flags))],
+            ...secretsMissing(["visitor-ai-key"]),
+          ],
+        });
+        expect(await upgradeGcpInstall(TARGET, deps)).toBe(false);
+        // Nothing was set up, backed up or rolled.
+        expect(calls.filter((c) => ANY_WRITE.test(c))).toEqual([]);
+        return lines.find((l) => l.includes("the connection budget can't be applied")) ?? "";
+      };
+      // max_connections too low: the number the smallest install needs (36,
+      // not the 63 of ten gateway instances), and the flag, not a stack knob.
+      const connections = await refusalFor({ max_connections: "30" });
+      expect(connections).toContain(
+        `the connection budget can't be applied: the Cloud SQL instance ${SQL} (db-f1-micro) allows 30 connections (its max_connections flag), and the smallest Caelo install, one admin instance next to one visitor gateway instance, needs 36: 4 for the admin's pool and 32 set aside (maintenance 5, migrations 2, jobs 4, generator 8, gateway 2, listen 1, gateway-listen 1, admin-public 4, staging-gateway 3, admin-public-staging 2). Set the flag max_connections to 100, the value Caelo's installer sets: Google Cloud console → SQL → ${SQL} → Edit → Flags. Saving restarts the database, so the admin and the site's forms do not answer until it is back. Then start the update again.`,
+      );
+      expect(connections).not.toMatch(/maxConnections|adminMaxInstances|gatewayMaxInstances/);
+      // A shared_buffers flag that takes the memory the connections need:
+      // the flag is named, not a larger tier.
+      const buffers = await refusalFor({ max_connections: "100", shared_buffers: "256MB" });
+      expect(buffers).toContain(
+        `the connection budget can't be applied: the Cloud SQL instance ${SQL} (db-f1-micro, 614 MB) sets its shared_buffers flag to 256 MB. After shared_buffers (256 MB) and the headroom for the server itself (154 MB), 204 MB are left for connections, and those of the smallest Caelo install, one admin instance next to one visitor gateway instance, hold 280 MB (37 MB for each of the admin's 4 pooled connections). With the value Cloud SQL picks for this machine type by itself the install fits: remove the shared_buffers flag. Google Cloud console → SQL → ${SQL} → Edit → Flags.`,
+      );
+      expect(buffers).not.toContain("machine type with at least");
+    });
+
+    it("a read replica next to the instance does not stop the update", async () => {
+      // `<primary>-replica` keeps the name prefix. The replica is on a
+      // larger machine type; the pools follow the primary.
+      const replica = JSON.stringify({
+        ...JSON.parse(sqlInstanceJson("db-custom-2-7680", STACK_FLAGS)),
+        instanceType: "READ_REPLICA_INSTANCE",
+        masterInstanceName: `acme:${SQL}`,
+      });
+      const events: string[] = [];
+      const { deps } = upgradeDeps(events, {
+        overrides: [
+          [describeAdmin, adminWith(5)],
+          [/^sql instances list /, ok(`${SQL}\n${SQL}-replica\n`)],
+          [new RegExp(`^sql instances describe ${SQL}-replica `), ok(replica)],
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      // db-f1-micro's budget, not the replica's.
+      expect(rollOf(events, ADMIN)).toContain("--max-instances=1");
+    });
+
+    it("refuses when two instances carry the install's name and the admin's address tells neither", async () => {
+      const events: string[] = [];
+      const { deps, lines, calls } = upgradeDeps(events, {
+        overrides: [
+          [/^sql instances list /, ok(`${SQL}\ncaelo-production-pg-clone\n`)],
+          ...secretsMissing(["visitor-ai-key"]),
+        ],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(false);
+      expect(
+        lines.some((l) =>
+          l.includes(
+            `the connection budget can't be applied: project acme has 2 Cloud SQL instances named caelo-production-pg* (${SQL}; caelo-production-pg-clone), and the admin connects to db1.p-label.europe-west1.sql-psa.goog, which is none of their addresses. The update sized no connection pool and changed nothing. The live one is the instance whose address the admin service's ADMIN_DATABASE_URL names`,
+          ),
+        ),
+      ).toBe(true);
+      expect(calls.filter((c) => ANY_WRITE.test(c))).toEqual([]);
+    });
+
+    it("reads the database server once, before the first write", async () => {
+      const events: string[] = [];
+      const { deps, calls } = upgradeDeps(events, {
+        overrides: [[describeAdmin, adminWith(5)], ...secretsMissing(["visitor-ai-key"])],
+      });
+      expect(await upgradeGcpInstall(TARGET, deps)).toBe(true);
+      // The budget's own read (the TLS step describes the instance too).
+      const reads = calls.filter(
+        (c) => c === `sql instances describe ${SQL} --project acme --format=json`,
+      );
+      expect(reads).toHaveLength(1);
+      const firstWrite = calls.findIndex((c) => ANY_WRITE.test(c));
+      expect(calls.indexOf(reads[0] as string)).toBeLessThan(firstWrite);
+    });
   });
 
   it("#1455 — names the records and keeps the old route while the staging host's DNS has not moved", async () => {
     const events: string[] = [];
     const { deps, lines, recorded } = upgradeDeps(events, {
       overrides: [
-        [/^beta run domain-mappings describe/, ok("staging.acme.com\n")],
+        // The mapping leads to the service that is now the MCP-Auth-Proxy.
+        [/^beta run domain-mappings describe/, ok(`${PROXY}\n`)],
         // Nothing else keeps this converge incomplete.
         [/^compute firewall-rules list/, ok("[]")],
       ],
@@ -1115,6 +1632,18 @@ describe("upgradeGcpInstall — converge, then app-roll", () => {
     expect(events.some((e) => e.includes("domain-mappings delete"))).toBe(false);
     expect(lines.some((l) => l.includes("staging.acme.com  A  199.36.158.100"))).toBe(true);
     expect(lines.some((l) => l.includes("keeps that route"))).toBe(true);
+    // v0.12.29 — the old route sends visitors on to the staging site instead
+    // of the MCP-Auth-Proxy's 404 (staging.caelo-cms.com answered JSON).
+    expect(lines.some((l) => l.includes("sends visitors on to the staging site"))).toBe(true);
+    expect(
+      events.some(
+        (e) =>
+          e.startsWith(`gcloud run services update ${PROXY} `) &&
+          e.includes(
+            "--update-env-vars=CAELO_STAGING_OLD_ROUTE=staging.acme.com https://caelo-production-stg-",
+          ),
+      ),
+    ).toBe(true);
     // The Owner's DNS change must not hold every later update back.
     expect(recorded.contract).toEqual([TARGET.infraContractVersion]);
   });
@@ -2009,3 +2538,588 @@ describe("takeSqlBackup", () => {
     expect(job.error).not.toContain("gcloud auth login");
   });
 });
+
+/**
+ * #1993 — a stepping stone whose infrastructure contract is the one the
+ * services were configured for (stone-roll.ts): its images, its migrations,
+ * the deep health check, and nothing of this code's own contract.
+ */
+describe("rollStoneKeepingConfiguration (#1993)", () => {
+  const stone = { version: "0.12.28", images: IMAGES, migrationsContract: false };
+  const deps = (
+    events: string[],
+    run: GcloudRunner,
+    over: Partial<StoneRollDeps> = {},
+  ): StoneRollDeps & { checkpoints: unknown[]; recorded: unknown[] } => {
+    const checkpoints: unknown[] = [];
+    const recorded: unknown[] = [];
+    return {
+      run,
+      sleep: noSleep,
+      reporter: recordingReporter().reporter,
+      verifyImages: async (images) => {
+        events.push(`verify ${images.map((i) => i.slug).join(",")}`);
+        return true;
+      },
+      migrate: async (imageRef) => {
+        events.push(`migrate ${imageRef}`);
+        return { ok: true };
+      },
+      healthProbe: async () => ({ ok: true, probe: fakeHealth(events) }),
+      recordDigests: async (d) => {
+        recorded.push(d);
+      },
+      onCheckpoint: (c) => checkpoints.push(c),
+      checkpoints,
+      recorded,
+      ...over,
+    };
+  };
+
+  it("rolls the images with the connection budget: no other env, secret, volume, resource or IAM change", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events);
+    const d = deps(events, run);
+    const r = await rollStoneKeepingConfiguration(INSTALL, stone, d);
+    expect(r).toEqual({ ok: true });
+    const rolls = calls.filter((c) => c.startsWith("run services update "));
+    expect(rolls).toHaveLength(4);
+    for (const roll of rolls) {
+      expect(roll).not.toMatch(
+        /--memory|--cpu|--timeout|--update-secrets|--remove-secrets|--remove-env-vars|--set-env-vars|--add-volume|--remove-volume|--vpc|--network|--cpu-throttling/,
+      );
+      for (const env of roll.match(/--update-env-vars=(\S+)/g) ?? []) {
+        expect(env).toMatch(
+          /^--update-env-vars=CAELO_DB_(PUBLIC_)?POOL_MAX=\d+(,CAELO_DB_(PUBLIC_)?POOL_MAX=\d+)*$/,
+        );
+      }
+    }
+    // The budget of the database server as it runs (#1854): the admin's pools
+    // and maximum instances, which a release's own roll sets since v0.12.26.
+    const admin = rolls.find((c) => c.includes(ADMIN)) ?? "";
+    expect(admin).toMatch(/--update-env-vars=CAELO_DB_POOL_MAX=\d+,CAELO_DB_PUBLIC_POOL_MAX=\d+/);
+    expect(admin).toMatch(/--max-instances=\d+/);
+    expect(calls.filter((c) => CONVERGE_WRITE.test(c))).toEqual([]);
+    // Verified first, then the backup, then its own migrations.
+    expect(indexOf(events, /^verify /)).toBeLessThan(indexOf(events, /sql backups create/));
+    expect(indexOf(events, /sql backups create/)).toBeLessThan(
+      indexOf(events, /^migrate registry\/admin@/),
+    );
+    expect(events).toContain("health deep 0.12.28");
+    expect(d.recorded).toEqual([
+      { admin: DIGEST.admin, gateway: DIGEST.gateway, "mcp-auth-proxy": DIGEST["mcp-auth-proxy"] },
+    ]);
+    // The rollback targets, then the backup, for a run killed half-way.
+    expect(d.checkpoints.map((c) => Object.keys(c as object)[0])).toEqual([
+      "priorRevisions",
+      "backup",
+    ]);
+  });
+
+  it("a resumed run keeps the interrupted run's backup and rollback targets", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events);
+    const priorRevisions = {
+      admin: "admin-before",
+      gateway: "gateway-before",
+      "staging-gateway": "staging-before",
+      "mcp-auth-proxy": "proxy-before",
+    };
+    const d = deps(events, run, { resume: { backup: BACKUP, priorRevisions } });
+    expect(await rollStoneKeepingConfiguration(INSTALL, stone, d)).toEqual({ ok: true });
+    expect(calls.some((c) => c.startsWith("sql backups create"))).toBe(false);
+    expect(d.checkpoints).toEqual([]);
+  });
+
+  it("unsigned images change nothing", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events);
+    const d = deps(events, run, { verifyImages: async () => false });
+    expect(await rollStoneKeepingConfiguration(INSTALL, stone, d)).toEqual({
+      ok: false,
+      rolledBack: false,
+    });
+    expect(calls.filter((c) => ANY_WRITE.test(c))).toEqual([]);
+  });
+
+  it("a failed deep health check puts the services back on what served before", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events);
+    const d = deps(events, run, {
+      healthProbe: async () => ({
+        ok: true,
+        probe: fakeHealth(events, { ok: false, error: "admin answered 503" }),
+      }),
+    });
+    expect(await rollStoneKeepingConfiguration(INSTALL, stone, d)).toEqual({
+      ok: false,
+      rolledBack: true,
+    });
+    expect(calls.some((c) => /update-traffic \S+ .*--to-revisions/.test(c))).toBe(true);
+    expect(d.recorded).toEqual([]);
+  });
+});
+
+describe("rollStoneKeepingConfiguration pre-flights (#1993 review)", () => {
+  it("refuses with nothing changed when the database server cannot be budgeted", async () => {
+    const events: string[] = [];
+    const { run, calls } = fakeInstall(events, [
+      [/^sql instances describe /, ok(sqlInstanceJson("db-f1-micro", { max_connections: "6" }))],
+    ]);
+    const r = await rollStoneKeepingConfiguration(
+      INSTALL,
+      { version: "0.12.28", images: IMAGES, migrationsContract: false },
+      {
+        run,
+        sleep: noSleep,
+        reporter: recordingReporter().reporter,
+        verifyImages: async () => true,
+        migrate: async () => ({ ok: true }),
+        healthProbe: async () => ({ ok: true, probe: fakeHealth(events) }),
+        recordDigests: async () => {},
+      },
+    );
+    expect(r).toEqual({ ok: false, rolledBack: false });
+    expect(calls.filter((c) => ANY_WRITE.test(c))).toEqual([]);
+  });
+});
+
+/**
+ * #1993 — the roll golden: the exact arguments app-roll produces for fixed
+ * installs, recorded with the roll configuration they belong to. Any
+ * difference fails here. Changing what a roll applies therefore means
+ * re-recording the golden (CAELO_UPDATE_ROLL_GOLDEN=1 bun test
+ * packages/provisioning/src/upgrade/upgrade.test.ts), which only passes with
+ * ROLL_CONFIG_VERSION raised to the golden's number, and CI
+ * (scripts/roll-config-check.ts) refuses a changed golden without a raise
+ * against the main it lands on. A refactor leaves the golden alone and
+ * raises nothing (RELEASING.md, "Roll configuration").
+ *
+ * The installs cover what a roll can change:
+ *   - never budgeted (services as an older install left them: only the env
+ *     a roll needs to find the database and the site, no pool env, no
+ *     budget labels, no secret files), on both Google Cloud providers and
+ *     three database tiers, so every var and setting a roll would add
+ *     shows;
+ *   - converged on the current release: the live state is the first
+ *     install's roll applied to its services (labels, pool env, secrets),
+ *     with what an operator or an older contract left — the admin's memory
+ *     raised above the floor and its maximum instances raised outside
+ *     Caelo, the visitor gateway still mounting a retired secret file — so
+ *     the logic that only runs on live values shows too;
+ *   - the converge route: the converge's hooks (upgrade/converge.ts
+ *     `afterMigrations`) feed adjustingEnv the remote-MCP identity env
+ *     (resolveRemoteMcpIdentity) and the database's DNS host, here for an
+ *     install whose services still dial the instance's private IP.
+ *
+ * The golden also keeps the gcloud answers each install was recorded with
+ * (`answers`) and replays them, so an edit to this file's shared fixtures
+ * for another test cannot change it. Those answers are frozen: CI counts a
+ * changed or dropped answer of a recorded install like a changed argument
+ * (it could make a changed roll look the same). A call the recording does
+ * not have is answered by the fixtures and added at the next re-recording,
+ * which CI takes as coverage; new live state goes in a new install.
+ */
+describe("the roll golden (#1993)", () => {
+  const GOLDEN = new URL("./__tests__/roll-config.golden.json", import.meta.url);
+
+  type Recorded = Record<string, { readonly stdout: string; readonly exitCode: number }>;
+  interface Golden {
+    readonly rollConfigVersion: number;
+    readonly installs: Record<string, Record<string, readonly string[]>>;
+    readonly answers: Record<string, Recorded>;
+  }
+  interface GoldenInstall {
+    readonly install: AppRollInstall;
+    /** Fixture answers before the shared ones, built only when a call is not recorded. */
+    readonly overrides?: () => Promise<[RegExp, Answer][]>;
+    /** The converge route: what the converge's hooks hand adjustingEnv. */
+    readonly converge?: { readonly databaseHost: string };
+  }
+
+  const tier =
+    (name: string): (() => Promise<[RegExp, Answer][]>) =>
+    async () => [
+      [/^sql instances describe /, ok(sqlInstanceJson(name, { max_connections: "100" }))],
+    ];
+
+  const installs: Record<string, GoldenInstall> = {
+    "gcp-firebase on db-f1-micro": { install: INSTALL },
+    "gcp-firebase on db-custom-1-3840": { install: INSTALL, overrides: tier("db-custom-1-3840") },
+    "gcp-firebase on db-custom-2-7680": { install: INSTALL, overrides: tier("db-custom-2-7680") },
+    "gcp on db-f1-micro": { install: { ...INSTALL, provider: "gcp" } },
+    "gcp-firebase on db-f1-micro, converged on the current release": {
+      install: INSTALL,
+      overrides: convergedInstall,
+    },
+    "gcp-firebase on db-f1-micro, converge route, services on the private IP": {
+      install: INSTALL,
+      overrides: async () => [
+        [
+          new RegExp(`describe ${ADMIN} .*--format=json`),
+          ok(ADMIN_JSON.replaceAll("db1.p-label.europe-west1.sql-psa.goog", "10.20.0.3")),
+        ],
+        [
+          new RegExp(`describe ${GATEWAY} .*--format=json`),
+          ok(GATEWAY_JSON.replaceAll("db1.p-label.europe-west1.sql-psa.goog", "10.20.0.3")),
+        ],
+        [
+          new RegExp(`describe ${STAGING} .*--format=json`),
+          ok(STAGING_JSON.replaceAll("db1.p-label.europe-west1.sql-psa.goog", "10.20.0.3")),
+        ],
+      ],
+      converge: { databaseHost: "db1.p-label.europe-west1.sql-psa.goog" },
+    },
+  };
+
+  /**
+   * The live services after the first install's roll ran: its arguments
+   * applied to the fixture services (applyRollArgs), plus what an operator
+   * or an older contract left.
+   */
+  async function convergedInstall(): Promise<[RegExp, Answer][]> {
+    const { run } = fakeInstall([]);
+    const planned = await planAppRoll(INSTALL, IMAGES, run, { secretVolumes: true });
+    if (!planned.ok) throw new Error(planned.error);
+    const live: Record<string, string> = {
+      [ADMIN]: ADMIN_JSON,
+      [GATEWAY]: GATEWAY_JSON,
+      [STAGING]: STAGING_JSON,
+      [PROXY]: PROXY_JSON,
+    };
+    const out: [RegExp, Answer][] = [];
+    for (const p of planned.plan.services) {
+      const args = [...p.envFlags, ...p.resourceFlags, ...p.volumeFlags];
+      let json = applyRollArgs(live[p.serviceName] as string, ["--image", p.imageRef, ...args]);
+      if (p.slug === "admin") {
+        // Raised by the operator: above the floor, and set outside Caelo.
+        json = patchService(json, (svc) => {
+          svc.spec.template.spec.containers[0].resources = { limits: { memory: "4Gi" } };
+          svc.spec.template.metadata.annotations["autoscaling.knative.dev/maxScale"] = "3";
+        });
+      }
+      if (p.slug === "gateway") {
+        // An older contract's mount nothing reads any more (#1328).
+        json = patchService(json, (svc) => {
+          svc.spec.template.spec.volumes.push({
+            name: "operator-oauth-client",
+            secret: {
+              secretName: "caelo-production-operator-oauth-client",
+              items: [{ key: "latest", path: "client.json" }],
+            },
+          });
+          svc.spec.template.spec.containers[0].volumeMounts.push({
+            name: "operator-oauth-client",
+            mountPath: "/secrets/operator-oauth-client",
+          });
+        });
+      }
+      out.push([new RegExp(`describe ${p.serviceName} .*--format=json`), ok(json)]);
+    }
+    return out;
+  }
+
+  /** The arguments of every install, replaying `answers` first; returns what it was answered. */
+  async function rollArguments(
+    answers: Golden["answers"],
+  ): Promise<Pick<Golden, "installs" | "answers">> {
+    const out: Golden["installs"] = {};
+    const used: Golden["answers"] = {};
+    for (const [name, { install, overrides, converge }] of Object.entries(installs)) {
+      let fixtures: GcloudRunner | null = null;
+      const recorded = answers[name] ?? {};
+      const seen: Recorded = {};
+      const run: GcloudRunner = async (args) => {
+        const line = args.join(" ");
+        const replay = recorded[line];
+        if (!replay) fixtures ??= fakeInstall([], overrides ? await overrides() : []).run;
+        const answer = replay
+          ? {
+              ok: replay.exitCode === 0,
+              stdout: replay.stdout,
+              stderr: "",
+              exitCode: replay.exitCode,
+            }
+          : await (fixtures as GcloudRunner)(args);
+        seen[line] = { stdout: answer.stdout, exitCode: answer.exitCode };
+        return answer;
+      };
+      const planned = await planAppRoll(install, IMAGES, run, { secretVolumes: true });
+      if (!planned.ok) throw new Error(`${name}: ${planned.error}`);
+      let plan = planned.plan;
+      if (converge) {
+        const services = Object.fromEntries(
+          plan.services.map((p) => [p.slug, p.serviceName]),
+        ) as Record<RollSlug, string>;
+        const identity = await resolveRemoteMcpIdentity({ ...install, services }, { run });
+        if (!identity.ok) throw new Error(`${name}: ${identity.error}`);
+        plan = adjustingEnv(plan, {
+          leaveUntouched: [],
+          extraEnv: remoteMcpIdentityEnv(identity.identity),
+          databaseHost: converge.databaseHost,
+        });
+      }
+      const services: Record<string, readonly string[]> = {};
+      for (const p of plan.services) {
+        services[p.slug] = serviceRollArgs({
+          serviceName: p.serviceName,
+          region: install.region,
+          projectId: install.projectId,
+          imageRef: p.imageRef,
+          serviceAccount: rollServiceAccount(p.slug, install.projectId, install.env),
+          envFlags: p.envFlags,
+          resourceFlags: p.resourceFlags,
+          volumeFlags: p.volumeFlags,
+        });
+      }
+      services["jobs moved onto the admin's image"] = adminImageJobs(install.env).map(
+        (j) => j.name,
+      );
+      out[name] = services;
+      used[name] = Object.fromEntries(Object.entries(seen).sort(([a], [b]) => a.localeCompare(b)));
+    }
+    return { installs: out, answers: used };
+  }
+
+  it("app-roll applies exactly what the golden records, for the roll configuration it names", async () => {
+    const record = process.env.CAELO_UPDATE_ROLL_GOLDEN === "1";
+    const golden = (
+      record && !existsSync(GOLDEN) ? { answers: {} } : JSON.parse(readFileSync(GOLDEN, "utf8"))
+    ) as Golden;
+    const actual = await rollArguments(golden.answers ?? {});
+    if (record) {
+      const next: Golden = { rollConfigVersion: ROLL_CONFIG_VERSION, ...actual };
+      writeFileSync(GOLDEN, `${JSON.stringify(next, null, 2)}\n`);
+      return;
+    }
+    // A roll that applies something else is a new roll configuration: raise
+    // ROLL_CONFIG_VERSION with its step, then re-record (see above).
+    expect(actual.installs).toEqual(golden.installs);
+    expect(golden.rollConfigVersion).toBe(ROLL_CONFIG_VERSION);
+  });
+
+  it("the converged install rolls what only live values decide", async () => {
+    const golden = JSON.parse(readFileSync(GOLDEN, "utf8")) as Golden;
+    const converged = golden.installs[
+      "gcp-firebase on db-f1-micro, converged on the current release"
+    ] as Record<string, readonly string[]>;
+    const admin = (converged.admin ?? []).join(" ");
+    // Never lowers the memory the operator raised; no contract var to add.
+    expect(admin).not.toContain("--memory=");
+    expect(admin).not.toContain("--update-env-vars=");
+    // The retired secret file goes with its volume (#954).
+    expect((converged.gateway ?? []).join(" ")).toContain("--remove-volume=operator-oauth-client");
+    const route = golden.installs[
+      "gcp-firebase on db-f1-micro, converge route, services on the private IP"
+    ] as Record<string, readonly string[]>;
+    const routeAdmin = (route.admin ?? []).join(" ");
+    expect(routeAdmin).toContain("CAELO_ADMIN_URL=");
+    expect(routeAdmin).toContain("db1.p-label.europe-west1.sql-psa.goog");
+    expect(routeAdmin).not.toContain("10.20.0.3");
+  });
+});
+
+interface ServiceEnv {
+  name: string;
+  value?: string;
+  valueFrom?: { secretKeyRef: { name: string; key: string } };
+}
+interface ServiceContainer {
+  image?: string;
+  env: ServiceEnv[];
+  volumeMounts: { name: string; mountPath: string }[];
+  resources?: { limits: Record<string, string> };
+}
+interface ServiceVolume {
+  name: string;
+  secret?: { secretName: string; items: { key: string; path: string }[] };
+  csi?: { driver: string; volumeAttributes: { bucketName: string } };
+}
+/** The parts of a described Cloud Run service the golden's live states touch. */
+interface ServiceDoc {
+  metadata: { labels?: Record<string, string> };
+  spec: {
+    template: {
+      metadata: { annotations: Record<string, string> };
+      spec: {
+        timeoutSeconds?: number;
+        volumes: ServiceVolume[];
+        containers: [ServiceContainer, ...ServiceContainer[]];
+      };
+    };
+  };
+}
+
+/** `json` with `edit` applied to its parsed service (missing parts filled in). */
+function patchService(json: string, edit: (svc: ServiceDoc) => void): string {
+  const raw = JSON.parse(json) as {
+    metadata?: ServiceDoc["metadata"];
+    spec: {
+      template: {
+        metadata?: { annotations?: Record<string, string> };
+        spec: {
+          timeoutSeconds?: number;
+          volumes?: ServiceVolume[];
+          containers: Partial<ServiceContainer>[];
+        };
+      };
+    };
+  };
+  const [first = {}, ...rest] = raw.spec.template.spec.containers;
+  const svc: ServiceDoc = {
+    ...raw,
+    metadata: raw.metadata ?? {},
+    spec: {
+      ...raw.spec,
+      template: {
+        ...raw.spec.template,
+        metadata: { annotations: raw.spec.template.metadata?.annotations ?? {} },
+        spec: {
+          ...raw.spec.template.spec,
+          volumes: raw.spec.template.spec.volumes ?? [],
+          containers: [
+            { ...first, env: first.env ?? [], volumeMounts: first.volumeMounts ?? [] },
+            ...rest.map((c) => ({ ...c, env: c.env ?? [], volumeMounts: c.volumeMounts ?? [] })),
+          ],
+        },
+      },
+    },
+  };
+  edit(svc);
+  return JSON.stringify(svc);
+}
+
+/** gcloud's list value: `a,b` or the `^<d>^a<d>b` escape (stack-converge.ts `listFlag`). */
+function listValue(raw: string): string[] {
+  const escaped = /^\^(.)\^(.*)$/s.exec(raw);
+  return escaped ? (escaped[2] as string).split(escaped[1] as string) : raw.split(",");
+}
+
+/** `k=v` pairs of a list value. */
+function listPairs(raw: string): Record<string, string> {
+  return Object.fromEntries(
+    listValue(raw).map((pair) => {
+      const at = pair.indexOf("=");
+      return [pair.slice(0, at), pair.slice(at + 1)];
+    }),
+  );
+}
+
+/** `name=value` split at the first `=`. */
+function splitPair(pair: string): [string, string] {
+  const at = pair.indexOf("=");
+  return [pair.slice(0, at), pair.slice(at + 1)];
+}
+
+/**
+ * A described service after `gcloud run services update` ran with `args`:
+ * the subset of flags app-roll emits. An unknown flag throws, so a roll
+ * that learns a new one extends this before the golden can record it.
+ */
+function applyRollArgs(json: string, args: readonly string[]): string {
+  return patchService(json, (svc) => {
+    const template = svc.spec.template;
+    const container = template.spec.containers[0];
+    const annotations = template.metadata.annotations;
+    const setEnv = (name: string, entry: Omit<ServiceEnv, "name">) => {
+      container.env = [...container.env.filter((e) => e.name !== name), { name, ...entry }];
+    };
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i] as string;
+      const [flag, value] = arg.includes("=") ? splitPair(arg) : [arg, ""];
+      switch (flag) {
+        case "--image":
+          container.image = args[++i];
+          break;
+        case "--update-env-vars":
+          for (const [name, v] of Object.entries(listPairs(value))) setEnv(name, { value: v });
+          break;
+        case "--remove-env-vars":
+        case "--remove-secrets":
+          for (const name of listValue(value)) {
+            if (name.startsWith("/")) {
+              const dir = name.slice(0, name.lastIndexOf("/"));
+              container.volumeMounts = container.volumeMounts.filter((m) => m.mountPath !== dir);
+            } else {
+              container.env = container.env.filter((e) => e.name !== name);
+            }
+          }
+          break;
+        case "--update-secrets":
+          for (const [target, ref] of Object.entries(listPairs(value))) {
+            const [secretName = "", key = ""] = ref.split(":");
+            if (target.startsWith("/")) {
+              const dir = target.slice(0, target.lastIndexOf("/"));
+              const volume = `secret-${template.spec.volumes.length}`;
+              template.spec.volumes.push({
+                name: volume,
+                secret: { secretName, items: [{ key, path: target.slice(dir.length + 1) }] },
+              });
+              container.volumeMounts.push({ name: volume, mountPath: dir });
+            } else {
+              setEnv(target, { valueFrom: { secretKeyRef: { name: secretName, key } } });
+            }
+          }
+          break;
+        case "--memory":
+          container.resources = { limits: { ...container.resources?.limits, memory: value } };
+          break;
+        case "--cpu":
+          container.resources = { limits: { ...container.resources?.limits, cpu: value } };
+          break;
+        case "--cpu-throttling":
+          annotations["run.googleapis.com/cpu-throttling"] = "true";
+          break;
+        case "--max-instances":
+          annotations["autoscaling.knative.dev/maxScale"] = value;
+          break;
+        case "--min-instances":
+          annotations["autoscaling.knative.dev/minScale"] = value;
+          break;
+        case "--timeout":
+          template.spec.timeoutSeconds = Number(value);
+          break;
+        case "--execution-environment":
+          annotations["run.googleapis.com/execution-environment"] = value;
+          break;
+        case "--clear-network":
+          delete annotations["run.googleapis.com/network-interfaces"];
+          break;
+        case "--update-labels":
+          svc.metadata.labels = { ...svc.metadata.labels, ...listPairs(value) };
+          break;
+        case "--add-volume": {
+          const opts = listPairs(value);
+          if (opts.type !== "cloud-storage")
+            throw new Error(`applyRollArgs: volume type ${opts.type}`);
+          template.spec.volumes.push({
+            name: opts.name ?? "",
+            csi: {
+              driver: "gcsfuse.run.googleapis.com",
+              volumeAttributes: { bucketName: opts.bucket ?? "" },
+            },
+          });
+          break;
+        }
+        case "--add-volume-mount": {
+          const opts = listPairs(value);
+          container.volumeMounts.push({
+            name: opts.volume ?? "",
+            mountPath: opts["mount-path"] ?? "",
+          });
+          break;
+        }
+        case "--remove-volume":
+          template.spec.volumes = template.spec.volumes.filter((v) => v.name !== value);
+          break;
+        case "--remove-volume-mount":
+          container.volumeMounts = container.volumeMounts.filter((m) => m.mountPath !== value);
+          break;
+        default:
+          throw new Error(
+            `applyRollArgs does not know ${arg}: teach it before recording the golden`,
+          );
+      }
+    }
+  });
+}

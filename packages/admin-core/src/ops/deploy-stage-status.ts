@@ -116,18 +116,26 @@ export const stageStatusOp = defineOperation({
         ? []
         : ((await tx.execute(sql`
             SELECT c.run_id::text AS run_id, p.slug AS plugin, c.collection, c.state, c.error,
-                   c.progress, now() AS now
+                   c.progress, now() AS now, f.pass_digest, f.pass_reason, f.pass_done, f.pass_total,
+                   f.pass_error, (SELECT page_count FROM stage_page_store WHERE id = true) AS pages
               FROM collection_releases c JOIN plugins p ON p.id = c.plugin_id
+              LEFT JOIN plugin_feed_states f ON f.plugin_id = c.plugin_id
              WHERE c.run_id = ANY(${uuidArray(succeeded)})
              ORDER BY p.slug, c.collection
           `)) as unknown as {
             run_id: string;
             plugin: string;
             collection: string;
-            state: "pending" | "ready" | "failed";
+            state: "pending" | "ready" | "failed" | "waiting";
             error: string | null;
             progress: unknown;
             now: string | Date;
+            pass_digest: string | null;
+            pass_reason: "new" | "version" | "settings" | "request" | "stage" | null;
+            pass_done: number | null;
+            pass_total: number | null;
+            pass_error: string | null;
+            pages: number | null;
           }[]);
     // #1776 — a run whose index job still waits for CPU says why.
     const waiting = indexes.some((i) => i.state === "pending")
@@ -158,6 +166,21 @@ export const stageStatusOp = defineOperation({
                   error: i.error,
                   ...(i.state === "pending" && waitsForCpu ? { waitingForCpu: waitsForCpu } : {}),
                   ...(progress ? { progress } : {}),
+                  // #1843 — the plugin's full pass this index waits for.
+                  ...(i.state === "waiting"
+                    ? {
+                        waitsFor: {
+                          slug: i.plugin,
+                          reason: i.pass_reason,
+                          done: i.pass_digest === null ? 0 : Number(i.pass_done ?? 0),
+                          total:
+                            i.pass_digest === null
+                              ? Number(i.pages ?? 0)
+                              : Number(i.pass_total ?? 0),
+                          error: i.pass_error,
+                        },
+                      }
+                    : {}),
                 };
               }),
             };

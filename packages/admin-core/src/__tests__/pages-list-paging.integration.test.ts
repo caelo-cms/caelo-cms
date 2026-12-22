@@ -216,6 +216,44 @@ describe("#1269 — pages.list pages with limit + cursor", () => {
     expect(onBranch).toHaveLength(6);
   });
 
+  it("content_instances.list: the unpaged list is in the pages' order when instances share a creation time (#1852)", async () => {
+    // One transaction, one created_at: the id alone orders them. The
+    // unpaged read is put in order by the handler (Postgres sorted every
+    // instance of the site to disk for it), so its order must be the
+    // keyset's, which Postgres compares.
+    const { moduleId } = await ok<{ moduleId: string }>(SYSTEM, "modules.create", {
+      slug: `${PFX}-tied`,
+      displayName: `${PFX} tied`,
+      html: "<p>{{title}}</p>",
+      fields: [{ name: "title", kind: "text", label: "Title" }],
+    });
+    await ok(SYSTEM, "content_instances.create_many", {
+      instances: Array.from({ length: 9 }, (_, i) => ({
+        moduleId,
+        displayName: `${PFX} tied ${i}`,
+        purpose: "paging test",
+        values: { title: `Tied ${i}` },
+      })),
+    });
+    type Row = { id: string; createdAt: string };
+    const unpaged = (await ok<{ instances: Row[] }>(SYSTEM, "content_instances.list", { moduleId }))
+      .instances;
+    expect(unpaged).toHaveLength(9);
+    expect(new Set(unpaged.map((r) => r.createdAt)).size).toBe(1);
+    const paged: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const r: { instances: Row[]; nextCursor: string | null } = await ok(
+        SYSTEM,
+        "content_instances.list",
+        { moduleId, limit: 2, ...(cursor ? { cursor } : {}) },
+      );
+      paged.push(...r.instances.map((x) => x.id));
+      cursor = r.nextCursor;
+    } while (cursor !== null);
+    expect(unpaged.map((r) => r.id)).toEqual(paged);
+  });
+
   it("refuses a cursor without limit and a cursor it did not issue", async () => {
     const noLimit = await execute(registry, adapter, SYSTEM, "pages.list", { cursor: "abc" });
     expect(noLimit.ok).toBe(false);

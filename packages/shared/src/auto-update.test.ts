@@ -2,7 +2,10 @@
 
 import { describe, expect, it } from "bun:test";
 import {
+  AUTO_UPDATE_MAX_CANDIDATES,
+  type AutoUpdateCandidate,
   type AutoUpdateInput,
+  autoUpdateCandidates,
   decideAutoUpdate,
   isPausedAt,
   isSecurityRelease,
@@ -39,6 +42,7 @@ const FACTS: ReleaseFacts = {
   advisories: [],
   contractMigrations: false,
   infraChange: false,
+  withdrawn: [],
 };
 const SECURITY: ReleaseFacts = {
   ...FACTS,
@@ -47,15 +51,58 @@ const SECURITY: ReleaseFacts = {
 };
 
 const INSTALLED = "0.10.47";
+const NO_PLUGIN_CHANGES = { known: true, awaitingApproval: [], unapprovable: [] } as const;
+const awaiting = (...slugs: string[]) => ({ ...NO_PLUGIN_CHANGES, awaitingApproval: slugs });
 const VERSIONS = { patch: "0.10.48", minor: "0.11.0", major: "1.0.0" } as const;
 
-function input(over: Partial<AutoUpdateInput> & { version?: string; publishedHoursAgo?: number }) {
-  const { version = VERSIONS.patch, publishedHoursAgo = 48, ...rest } = over;
+/** One candidate release (#1910); defaults: a patch release out for 48 h, nothing changed. */
+function candidate(over: Partial<AutoUpdateCandidate> & { publishedHoursAgo?: number } = {}) {
+  const { publishedHoursAgo = 48, ...rest } = over;
+  return {
+    version: VERSIONS.patch,
+    publishedAt: hoursAgo(publishedHoursAgo),
+    facts: FACTS,
+    pluginChanges: NO_PLUGIN_CHANGES,
+    priorAttempt: null,
+    ...rest,
+  } satisfies AutoUpdateCandidate;
+}
+
+/**
+ * The input for one newest release (the tests before #1910): the release's
+ * own fields go into its candidate, `older` adds older candidates behind it.
+ */
+function input(
+  over: Partial<Omit<AutoUpdateInput, "candidates" | "latestVersion">> &
+    Partial<Omit<AutoUpdateCandidate, "version">> & {
+      version?: string;
+      publishedHoursAgo?: number;
+      older?: AutoUpdateCandidate[];
+    },
+) {
+  const {
+    version = VERSIONS.patch,
+    publishedHoursAgo = 48,
+    publishedAt,
+    facts,
+    pluginChanges,
+    priorAttempt,
+    older = [],
+    ...rest
+  } = over;
+  const newest = candidate({
+    version,
+    publishedHoursAgo,
+    ...(publishedAt !== undefined ? { publishedAt } : {}),
+    ...(facts !== undefined ? { facts } : {}),
+    ...(pluginChanges !== undefined ? { pluginChanges } : {}),
+    ...(priorAttempt !== undefined ? { priorAttempt } : {}),
+  });
   return {
     policy: POLICY,
     installedVersion: INSTALLED,
-    release: { version, publishedAt: hoursAgo(publishedHoursAgo) },
-    facts: FACTS,
+    latestVersion: version,
+    candidates: [newest, ...older],
     upgraderAvailable: true,
     convergeAvailable: true,
     skippedVersion: null,
@@ -141,10 +188,7 @@ describe("decideAutoUpdate — soak period", () => {
   });
 
   it("a release without a publish date is blocked, not guessed", () => {
-    const d = decideAutoUpdate({
-      ...input({}),
-      release: { version: VERSIONS.patch, publishedAt: null },
-    });
+    const d = decideAutoUpdate(input({ publishedAt: null }));
     expect(d.action).toBe("blocked");
     expect(d.reason).toContain("publish date");
   });
@@ -246,7 +290,7 @@ describe("decideAutoUpdate — pause", () => {
 });
 
 describe("decideAutoUpdate — releases that never install automatically", () => {
-  const cases: [string, Partial<AutoUpdateInput>, string][] = [
+  const cases: [string, Parameters<typeof input>[0], string][] = [
     // autoConverge is off by default: the Owner installs it (#819).
     ["infra change", { facts: { ...FACTS, infraChange: true } }, "manual"],
     ["infra change on a security fix", { facts: { ...SECURITY, infraChange: true } }, "manual"],
@@ -261,7 +305,7 @@ describe("decideAutoUpdate — releases that never install automatically", () =>
     ["no upgrader", { upgraderAvailable: false }, "blocked"],
   ];
   it.each(cases)("%s → %s", (_name, over, action) => {
-    expect(decideAutoUpdate({ ...input({}), ...over }).action).toBe(action);
+    expect(decideAutoUpdate(input(over)).action).toBe(action);
   });
 
   it("auto_converge on installs a cloud-setup change through the converge job (#819)", () => {
@@ -373,7 +417,9 @@ describe("decideAutoUpdate — modes and versions", () => {
   });
 
   it("no release known yet → none", () => {
-    expect(decideAutoUpdate({ ...input({}), release: null }).action).toBe("none");
+    expect(decideAutoUpdate({ ...input({}), latestVersion: null, candidates: [] }).action).toBe(
+      "none",
+    );
   });
 });
 
@@ -398,6 +444,238 @@ describe("decideAutoUpdate — the Owner skipped a scheduled install (#868)", ()
       input({ skippedVersion: VERSIONS.patch, facts: { ...FACTS, contractMigrations: true } }),
     );
     expect(d.action).toBe("manual");
+  });
+});
+
+describe("decideAutoUpdate — plugin changes the Owner has not approved (#1894)", () => {
+  it("waits for the approval and names the plugins and where to approve", () => {
+    const d = decideAutoUpdate(input({ pluginChanges: awaiting("forms", "seo") }));
+    expect(d.action).toBe("wait");
+    if (d.action !== "wait") return;
+    expect(d.pluginApproval).toBe(true);
+    expect(d.paused).toBe(false);
+    // Waits for the Owner, not for a time.
+    expect(d.until).toBeNull();
+    expect(d.reason).toContain("forms, seo");
+    expect(d.reason).toContain("Settings → Updates");
+    expect(d.reason).toContain("would stop on the live site");
+  });
+
+  it("installs once every change is approved", () => {
+    const d = decideAutoUpdate(input({ pluginChanges: NO_PLUGIN_CHANGES }));
+    expect(d.action).toBe("install");
+  });
+
+  it("asks for the approval during the soak too, so the Owner can give it early", () => {
+    const d = decideAutoUpdate(input({ publishedHoursAgo: 2, pluginChanges: awaiting("forms") }));
+    expect(d.action === "wait" && d.pluginApproval).toBe(true);
+  });
+
+  it("leaves the decisions that never install automatically as they are", () => {
+    const manual = decideAutoUpdate(
+      input({ pluginChanges: awaiting("forms"), facts: { ...FACTS, contractMigrations: true } }),
+    );
+    expect(manual.action).toBe("manual");
+    const notify = decideAutoUpdate(
+      input({
+        pluginChanges: awaiting("forms"),
+        policy: { ...POLICY, mode: "notify" as const },
+      }),
+    );
+    expect(notify.action).toBe("notify");
+    const paused = decideAutoUpdate(
+      input({ pluginChanges: awaiting("forms"), policy: { ...POLICY, paused: true } }),
+    );
+    expect(paused.action === "wait" && paused.paused && !paused.pluginApproval).toBe(true);
+  });
+
+  it("waits while the release's plugin changes are not read yet", () => {
+    const d = decideAutoUpdate(input({ pluginChanges: { ...NO_PLUGIN_CHANGES, known: false } }));
+    expect(d.action).toBe("wait");
+    if (d.action !== "wait") return;
+    expect(d.pluginApproval).toBe(false);
+    expect(d.until).toBeNull();
+    expect(d.reason).toContain("once Caelo has read which of the site's plugins it changes");
+  });
+
+  it("leaves a change that cannot be approved ahead to the Owner's install", () => {
+    const d = decideAutoUpdate(
+      input({ pluginChanges: { ...awaiting("forms"), unapprovable: ["comments"] } }),
+    );
+    expect(d.action).toBe("notify");
+    expect(d.reason).toContain("comments");
+    expect(d.reason).toContain("approves the plugin afterwards");
+  });
+});
+
+describe("decideAutoUpdate — the newest release whose soak is over (#1910)", () => {
+  // caelo-cms.com on 2026-12-02: v0.12.22 out 30 h, v0.12.24 out 10 h.
+  const OLDER = "0.10.48";
+  const NEWER = "0.10.50";
+  const older = (over: Partial<AutoUpdateCandidate> & { publishedHoursAgo?: number } = {}) =>
+    candidate({ version: OLDER, publishedHoursAgo: 30, ...over });
+
+  it("installs the older release whose soak is over instead of waiting for the newest", () => {
+    const d = decideAutoUpdate(input({ version: NEWER, publishedHoursAgo: 10, older: [older()] }));
+    expect(d.action).toBe("install");
+    expect(d.action === "install" && d.version).toBe(OLDER);
+  });
+
+  it("prefers the newest release that installs now", () => {
+    const d = decideAutoUpdate(
+      input({ version: NEWER, publishedHoursAgo: 26, older: [older({ publishedHoursAgo: 40 })] }),
+    );
+    expect(d.action === "install" && d.version).toBe(NEWER);
+  });
+
+  it("names the wait that ends first while none has soaked", () => {
+    const d = decideAutoUpdate(
+      input({ version: NEWER, publishedHoursAgo: 2, older: [older({ publishedHoursAgo: 20 })] }),
+    );
+    expect(d.action).toBe("wait");
+    if (d.action !== "wait") return;
+    expect(d.version).toBe(OLDER);
+    expect(d.until?.toISOString()).toBe(new Date(NOW.getTime() + 4 * 3_600_000).toISOString());
+  });
+
+  it("leaves out a release the newest one withdraws", () => {
+    const d = decideAutoUpdate(
+      input({
+        version: NEWER,
+        publishedHoursAgo: 10,
+        facts: { ...FACTS, withdrawn: [OLDER] },
+        older: [older()],
+      }),
+    );
+    expect(d.action).toBe("wait");
+    expect(d.action === "wait" && d.version).toBe(NEWER);
+  });
+
+  it("chooses nothing older while the newest release's manifest is unreadable", () => {
+    const d = decideAutoUpdate(
+      input({
+        version: NEWER,
+        publishedHoursAgo: 10,
+        facts: { unavailable: "HTTP 404" },
+        older: [older()],
+      }),
+    );
+    expect(d.action).toBe("blocked");
+    expect(d.action === "blocked" && d.version).toBe(NEWER);
+  });
+
+  it("installs an allowed older patch when the newest is a minor the policy leaves to the Owner", () => {
+    const d = decideAutoUpdate(input({ version: VERSIONS.minor, older: [older()] }));
+    expect(d.action === "install" && d.version).toBe(OLDER);
+  });
+
+  it("installs an older release without destructive migrations when the newest has them", () => {
+    const d = decideAutoUpdate(
+      input({
+        version: NEWER,
+        facts: { ...FACTS, contractMigrations: true },
+        older: [older()],
+      }),
+    );
+    expect(d.action === "install" && d.version).toBe(OLDER);
+  });
+
+  it("reports the newest release's decision when no candidate installs or waits", () => {
+    const d = decideAutoUpdate(
+      input({
+        version: NEWER,
+        facts: { ...FACTS, contractMigrations: true },
+        older: [older({ facts: { ...FACTS, contractMigrations: true } })],
+      }),
+    );
+    expect(d.action).toBe("manual");
+    expect(d.action === "manual" && d.version).toBe(NEWER);
+  });
+
+  it("never chooses the skipped release or an older one, but a newer one", () => {
+    const skippedNewest = decideAutoUpdate(
+      input({ version: NEWER, older: [older()], skippedVersion: NEWER }),
+    );
+    expect(skippedNewest.action).toBe("notify");
+    expect(skippedNewest.reason).toContain(`skipped the automatic install of v${NEWER}`);
+    const skippedOlder = decideAutoUpdate(
+      input({ version: NEWER, publishedHoursAgo: 10, older: [older()], skippedVersion: OLDER }),
+    );
+    expect(skippedOlder.action === "wait" && skippedOlder.version).toBe(NEWER);
+  });
+
+  it("waits for an automatic install under way, whichever release it is", () => {
+    const d = decideAutoUpdate(
+      input({ version: NEWER, older: [older({ priorAttempt: "running" })] }),
+    );
+    expect(d.action).toBe("wait");
+    if (d.action !== "wait") return;
+    expect(d.version).toBe(OLDER);
+    expect(d.reason).toContain("under way");
+  });
+
+  it("does not repeat an attempt that ended, and moves on to the next release", () => {
+    const d = decideAutoUpdate(
+      input({ version: NEWER, older: [older({ priorAttempt: "failed" })] }),
+    );
+    expect(d.action === "install" && d.version).toBe(NEWER);
+    const only = decideAutoUpdate(input({ version: NEWER, priorAttempt: "refused" }));
+    expect(only.action).toBe("notify");
+    expect(only.reason).toContain("already tried (refused)");
+  });
+
+  it("does not install an older release whose plugin changes wait for an approval the page cannot give", () => {
+    const d = decideAutoUpdate(
+      input({
+        version: NEWER,
+        publishedHoursAgo: 10,
+        older: [older({ pluginChanges: awaiting("forms") })],
+      }),
+    );
+    expect(d.action === "wait" && d.version).toBe(NEWER);
+  });
+
+  it("a paused policy pauses every release", () => {
+    const d = decideAutoUpdate(
+      input({ version: NEWER, older: [older()], policy: { ...POLICY, paused: true } }),
+    );
+    expect(d.action === "wait" && d.paused && d.version).toBe(NEWER);
+  });
+
+  it("refuses inputs whose first candidate is not the newest release", () => {
+    const d = decideAutoUpdate({ ...input({ version: NEWER }), latestVersion: "0.10.51" });
+    expect(d.action).toBe("blocked");
+  });
+});
+
+describe("autoUpdateCandidates (#1910)", () => {
+  const at = (version: string) => ({ version, publishedAt: hoursAgo(1) });
+
+  it("lists the stable releases newer than the installed one, newest first, the newest first of all", () => {
+    const list = autoUpdateCandidates(
+      at("0.10.50"),
+      [at("0.10.49"), at("0.10.50"), at("0.10.51-rc.1"), at("0.10.47"), at("0.10.48")],
+      INSTALLED,
+    );
+    expect(list.map((r) => r.version)).toEqual(["0.10.50", "0.10.49", "0.10.48"]);
+  });
+
+  it("ignores listed releases newer than the newest one", () => {
+    const list = autoUpdateCandidates(at("0.10.49"), [at("0.10.50"), at("0.10.48")], INSTALLED);
+    expect(list.map((r) => r.version)).toEqual(["0.10.49", "0.10.48"]);
+  });
+
+  it("is the newest release alone without a list, and empty when nothing is newer", () => {
+    expect(autoUpdateCandidates(at("0.10.48"), null, INSTALLED)).toHaveLength(1);
+    expect(autoUpdateCandidates(at(INSTALLED), [at("0.10.48")], INSTALLED)).toHaveLength(0);
+    expect(autoUpdateCandidates(null, [at("0.10.48")], INSTALLED)).toHaveLength(0);
+  });
+
+  it("weighs at most AUTO_UPDATE_MAX_CANDIDATES releases", () => {
+    const many = Array.from({ length: 20 }, (_, i) => at(`0.10.${48 + i}`));
+    const list = autoUpdateCandidates(at("0.10.67"), many, INSTALLED);
+    expect(list).toHaveLength(AUTO_UPDATE_MAX_CANDIDATES);
+    expect(list[0]?.version).toBe("0.10.67");
   });
 });
 

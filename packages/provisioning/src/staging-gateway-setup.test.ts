@@ -68,6 +68,12 @@ describe("the staging gateway service", () => {
     );
     expect(args).not.toContain("STAGING_GATE_SECRET");
     expect(args).not.toContain("public_role@");
+    // #1896 — its own mail key as a file at `latest`, never the live one's.
+    expect(args).toContain("CAELO_GATEWAY_MAIL_KEY_FILE=/secrets/gateway-mail/key.json");
+    expect(args).toContain(
+      "/secrets/gateway-mail/key.json=caelo-production-gateway-mail-staging-key:latest",
+    );
+    expect(args).not.toContain("caelo-production-gateway-mail-key:");
     expect(args).not.toContain("MEDIA_STORAGE_URL");
     expect(args).toContain("--network=caelo-production-vpc");
     // Firebase rewrites stop at 60 s; Hosting arrives from Google's edge.
@@ -103,6 +109,10 @@ describe("the staging gateway service", () => {
       expect.stringMatching(
         /^secrets add-iam-policy-binding caelo-production-visitor-ai-staging-key .*secretAccessor/,
       ),
+      // #1896 — and its own mail key, never the live one's.
+      expect.stringMatching(
+        /^secrets add-iam-policy-binding caelo-production-gateway-mail-staging-key .*secretAccessor/,
+      ),
       expect.stringMatching(
         /^storage buckets add-iam-policy-binding gs:\/\/acme-caelo-production-staging .*--role=roles\/storage\.objectViewer/,
       ),
@@ -130,6 +140,40 @@ describe("the staging gateway service", () => {
 describe("the gcp-firebase edge: a second Hosting site", () => {
   const LIVE_SITE = "caelo-production-site-abc123";
   const SITE = firebaseStagingSiteId("production", LIVE_SITE);
+  /** The service the old mapping leads to: the old gateway, now the MCP-Auth-Proxy. */
+  const OLD_ROUTE = "caelo-production-gateway-eed8d4c";
+  const FIREBASE_TARGET = {
+    provider: "gcp-firebase" as const,
+    projectId: "acme",
+    region: "europe-west1",
+    env: "production",
+    domain: "acme.com",
+    stagingHost: "staging.acme.com",
+  };
+  const serviceWithEnv = (env: { name: string; value: string }[]) =>
+    JSON.stringify({ spec: { template: { spec: { containers: [{ env }] } } } });
+  /** Hosting: the site exists and serves, the host's DNS has not moved yet. */
+  const hostNotMoved: HttpFetch = async (url) => ({
+    ok: true,
+    status: 200,
+    text: async () =>
+      JSON.stringify(
+        url.includes("/customDomains/")
+          ? {
+              hostState: "HOST_UNHOSTED",
+              requiredDnsUpdates: {
+                desired: [
+                  {
+                    records: [
+                      { domainName: "staging.acme.com.", type: "A", rdata: "199.36.158.100" },
+                    ],
+                  },
+                ],
+              },
+            }
+          : { name: `sites/${SITE}/versions/v1` },
+      ),
+  });
 
   function adminWith(site: string) {
     return {
@@ -158,8 +202,10 @@ describe("the gcp-firebase edge: a second Hosting site", () => {
     const { run, calls } = fakeGcloud({
       ...adminWith(LIVE_SITE),
       "auth print-access-token": ok("tok\n"),
-      // An existing Cloud Run domain mapping (#650) to the old gateway service.
-      "beta run domain-mappings describe": ok("staging.acme.com\n"),
+      // An existing Cloud Run domain mapping (#650) to the old gateway
+      // service, which is the MCP-Auth-Proxy now.
+      "beta run domain-mappings describe": ok(`${OLD_ROUTE}\n`),
+      [`run services describe ${OLD_ROUTE}`]: ok(serviceWithEnv([])),
     });
     const requests: { method: string; url: string; body?: string }[] = [];
     const http: HttpFetch = async (url, init) => {
@@ -231,6 +277,47 @@ describe("the gcp-firebase edge: a second Hosting site", () => {
     ).toBe(true);
     // #1455 — the mapping holds the host's certificate until the DNS moved.
     expect(calls.some((c) => c.startsWith("beta run domain-mappings delete"))).toBe(false);
+    // v0.12.29 — and it keeps serving the staging site: the proxy it leads
+    // to sends the host on to the staging site (staging.caelo-cms.com had
+    // answered the proxy's JSON 404 for a month).
+    expect(calls).toContainEqual(
+      `run services update ${OLD_ROUTE} --region=europe-west1 --project=acme --update-env-vars=CAELO_STAGING_OLD_ROUTE=staging.acme.com https://${SITE}.web.app --quiet`,
+    );
+    expect(r.done).toContainEqual(
+      `the old route of staging.acme.com (${OLD_ROUTE}) now sends its visitors to https://${SITE}.web.app until its DNS moves`,
+    );
+  });
+
+  it("v0.12.29 — sets the old route's redirect only when it differs (no revision for nothing)", async () => {
+    const { run, calls } = fakeGcloud({
+      ...adminWith(LIVE_SITE),
+      "auth print-access-token": ok("tok\n"),
+      "beta run domain-mappings describe": ok(`${OLD_ROUTE}\n`),
+      [`run services describe ${OLD_ROUTE}`]: ok(
+        serviceWithEnv([
+          { name: "CAELO_STAGING_OLD_ROUTE", value: `staging.acme.com https://${SITE}.web.app` },
+        ]),
+      ),
+    });
+    const r = await ensureStagingGatewayEdge(FIREBASE_TARGET, { run, http: hostNotMoved });
+    expect(r.ok && r.domainMappingKept).toBe(true);
+    expect(calls.some((c) => c.startsWith(`run services update ${OLD_ROUTE}`))).toBe(false);
+  });
+
+  it("v0.12.29 — a redirect it cannot set fails the step loudly, keeping the mapping", async () => {
+    const { run, calls } = fakeGcloud({
+      ...adminWith(LIVE_SITE),
+      "auth print-access-token": ok("tok\n"),
+      "beta run domain-mappings describe": ok(`${OLD_ROUTE}\n`),
+      [`run services describe ${OLD_ROUTE}`]: ok(serviceWithEnv([])),
+      [`run services update ${OLD_ROUTE}`]: fail("PERMISSION_DENIED: run.services.update"),
+    });
+    const r = await ensureStagingGatewayEdge(FIREBASE_TARGET, { run, http: hostNotMoved });
+    expect(r.ok).toBe(false);
+    if (r.ok) return;
+    expect(r.error).toContain("send the staging host's old route to the staging site on");
+    expect(r.error).toContain("PERMISSION_DENIED");
+    expect(calls.some((c) => c.startsWith("beta run domain-mappings delete"))).toBe(false);
   });
 
   it.each([
@@ -243,7 +330,16 @@ describe("the gcp-firebase edge: a second Hosting site", () => {
       const { run, calls } = fakeGcloud({
         ...adminWith(LIVE_SITE),
         "auth print-access-token": ok("tok\n"),
-        "beta run domain-mappings describe": ok("staging.acme.com\n"),
+        "beta run domain-mappings describe": ok(`${OLD_ROUTE}\n`),
+        // An earlier converge set the redirect while the DNS had not moved.
+        [`run services describe ${OLD_ROUTE}`]: ok(
+          serviceWithEnv([
+            {
+              name: "CAELO_STAGING_OLD_ROUTE",
+              value: `staging.acme.com https://${SITE}.web.app`,
+            },
+          ]),
+        ),
         "beta run domain-mappings delete": ok(),
       });
       const http: HttpFetch = async (url) => ({
@@ -278,6 +374,19 @@ describe("the gcp-firebase edge: a second Hosting site", () => {
       );
       expect(r.ok && r.domainMappingKept).toBe(!gone);
       expect(calls.some((c) => c.startsWith("beta run domain-mappings delete"))).toBe(gone);
+      // The redirect comes off before the mapping goes: the old route goes
+      // only once Hosting serves the host.
+      const removed = calls.findIndex((c) =>
+        c.startsWith(
+          `run services update ${OLD_ROUTE} --region=europe-west1 --project=acme --remove-env-vars=CAELO_STAGING_OLD_ROUTE`,
+        ),
+      );
+      expect(removed >= 0).toBe(gone);
+      if (gone) {
+        expect(removed).toBeLessThan(
+          calls.findIndex((c) => c.startsWith("beta run domain-mappings delete")),
+        );
+      }
     },
   );
 

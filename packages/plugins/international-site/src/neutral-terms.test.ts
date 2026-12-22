@@ -21,7 +21,7 @@ function store(tables: Record<string, Record<string, unknown>[]> = {}): PluginAd
     return tables[table];
   };
   // The host's read rule in front of list() (#1536).
-  return indexCheckedQuery(plugin, "adminSchema", {
+  return indexCheckedQuery(plugin, "tables", {
     list: async (table: string, filter: Record<string, unknown> = {}) =>
       rows(table).filter((row) => {
         const anyOf = filter.anyOf as Record<string, string[]> | undefined;

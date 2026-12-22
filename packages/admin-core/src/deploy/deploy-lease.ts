@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * Named publish leases (`deploy_leases`, migrations 0393 / 0402) — the
- * row operations both leases share. What each lease orders, and how it
+ * Named publish leases (`deploy_leases`, migrations 0393 / 0402 / 1120) —
+ * the row operations every lease shares. What each lease orders, and how it
  * honours the previous release's advisory lock during a rolling update,
- * lives with the lease: staging-publication-lock.ts, live-release-lock.ts.
+ * lives with the lease: staging-publication-lock.ts, live-release-lock.ts,
+ * staging-slot-pin.ts.
  *
  * Two kinds of holder share one row:
  *
@@ -33,8 +34,12 @@ import { type TransactionRunner, textArray } from "@caelo-cms/query-api";
 import { sql } from "drizzle-orm";
 import { DEPLOY_RUN_LOCK_PREFIX } from "./deploy-run-lock.js";
 
-/** The leases migration 0402's CHECK admits. */
-export type DeployLeaseName = "staging-publication" | "live-release";
+/** The leases migration 1120's CHECK admits. */
+export type DeployLeaseName =
+  | "staging-publication"
+  | "live-release"
+  | "staging-slot-a"
+  | "staging-slot-b";
 
 /** The run holding a lease. */
 export interface DeployLeaseHolder {

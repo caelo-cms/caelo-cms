@@ -52,12 +52,13 @@ import {
   isPluginDisabled,
   type LoadedPlugin,
   loadedPlugins,
+  ownPass,
   type RenderScope,
-  renderInvocation,
   runPluginOperation,
 } from "./dispatch.js";
 import { readLinkResolveDelta } from "./link-resolve-delta.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
+import { runRenderCall } from "./render-own-rows.js";
 import { assertAnswerSize, chunkPageIds, type RenderPointCall } from "./render-points.js";
 
 /**
@@ -268,10 +269,11 @@ async function answersOf(
     kept = { mark, answers };
     toAsk = pageIds.filter((id) => !kept?.answers.has(id));
   }
-  // A refill that is kept must be read after its mark: the render pass's
-  // memo (renderId) may hold the plugin's rows from an earlier hook of
-  // this pass, read before the mark — so a kept read gets a pass of its own.
-  const askScope = kept ? { ...scope, renderId: crypto.randomUUID() } : scope;
+  // A refill that is kept must be read after its mark: the pass's memo
+  // (an editor preview's `renderId`, a build's `buildPassId`) may hold the
+  // plugin's rows from an earlier hook of this pass, read before the mark
+  // — so a kept read gets a pass of its own, of the same kind.
+  const askScope = kept ? ownPass(scope) : scope;
   const flightKey = `${lp.pluginId}:${scopeKey}`;
   const running = kept && toAsk.length > 0 ? asksInFlight.get(flightKey) : undefined;
   if (running && !waited) {
@@ -339,13 +341,24 @@ async function askPlugin(
   const label = `link-resolve: ${lp.slug}.${operationName}`;
   const pages: Record<string, unknown> = {};
   for (const chunk of chunkPageIds(pageIds, { maxIds: LINK_RESOLVE_PAGES_PER_CALL })) {
-    const r = await runPluginOperation({
-      invocation: renderInvocation(scope),
-      pluginSlug: lp.slug,
-      operationName,
-      args: { pageIds: chunk },
-      maxAnswerBytes: LINK_RESOLVE_ANSWER_MAX_BYTES,
-    });
+    // #1880 — under the point's declared reads, when it declares them. Its
+    // answer is part of every page's face, which a Stage compares for every
+    // page: nothing of it is recorded page by page.
+    const r = await runRenderCall(
+      lp,
+      "linkResolve",
+      chunk,
+      scope,
+      (call) =>
+        runPluginOperation({
+          invocation: call.invocation,
+          pluginSlug: lp.slug,
+          operationName,
+          args: { pageIds: chunk, ...call.args },
+          maxAnswerBytes: LINK_RESOLVE_ANSWER_MAX_BYTES,
+        }),
+      { callArgs: { pageIds: chunk } },
+    );
     if (!r.ok) {
       const reason = `${label} failed: ${r.error.kind}: ${r.error.message}`;
       // #1087 — a preview renders without this plugin's partition (links

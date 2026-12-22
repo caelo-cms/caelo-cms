@@ -42,6 +42,7 @@
     TableRow,
   } from "#lib/components/ui/table/index.js";
   import { cn } from "#lib/utils.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 
@@ -363,7 +364,7 @@
                               type="submit"
                               size="sm"
                               variant="outline"
-                              disabled={refusal !== null}
+                              disabled={untilHydrated(refusal !== null)}
                               title={refusal ?? undefined}
                               data-testid="redirect-go-live">Go live now</Button
                             >
@@ -378,7 +379,7 @@
                         <form method="post" action="?/delete" use:confirmSubmit={{ title: `Delete the redirect from ${r.fromPath}?`, description: `Staging stops forwarding ${r.fromPath} to ${r.toPath} now, your live site with the next Publish live.`, confirmLabel: "Delete redirect" }}>
                           <input type="hidden" name="_csrf" value={data.csrfToken} />
                           <input type="hidden" name="redirectId" value={r.id} />
-                          <Button type="submit" size="sm" variant="ghost" aria-label="Delete">
+                          <Button type="submit" disabled={untilHydrated()} size="sm" variant="ghost" aria-label="Delete">
                             <Trash2 class="size-3.5" />
                           </Button>
                         </form>

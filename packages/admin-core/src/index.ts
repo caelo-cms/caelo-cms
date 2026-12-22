@@ -11,6 +11,7 @@ export {
   resolveThemeFonts,
 } from "@caelo-cms/static-generator";
 export * from "./ai/chat-runner.js";
+export { drainAfterMainLineWrites, drainsAfterCommit } from "./ai/consumer-hold.js";
 // issue #298 — the calls×context import cost model + calibration helpers.
 export * from "./ai/import-cost-model.js";
 export * from "./ai/model-catalog.js";
@@ -58,6 +59,7 @@ export {
   type ScreenshotViewportSource,
 } from "./ai/screenshot-orchestrator.js";
 export * from "./ai/system-prompt.js";
+export type { ClippedTextResult } from "./ai/tools/_clipped-text-report.js";
 // v0.2.77 — describeError reused by SvelteKit form actions to surface
 // the underlying QueryError reason (e.g. "Staging build failed: ...").
 export { describeError } from "./ai/tools/_describe-error.js";
@@ -88,12 +90,8 @@ export {
   describeStagedPluginProblems,
 } from "./deploy/plugin-problems.js";
 export type { RenderReport } from "./deploy/render-failures.js";
-// #842 — reading a staged GCS run (admin staging preview).
-export {
-  readStagedBuildFiles,
-  readStagedObject,
-  StagedRunError,
-} from "./deploy/staged-build-files.js";
+// #842 — a staged run that cannot be read as the build it claims to be.
+export { StagedRunError } from "./deploy/staged-build-files.js";
 // #650 — which installs serve staging at a protected staging.<domain>.
 export { stagingServedByGateway } from "./deploy/staging-domain.js";
 // #1330 — the staging host's DNS records, for Settings → Updates.
@@ -112,18 +110,38 @@ export {
   describeUnpublishedLinks,
   type UnpublishedLinkTarget,
 } from "./deploy/unpublished-links.js";
+export * from "./editor/active-page.js";
+export * from "./editor/editor-reads.js";
+export * from "./editor/plugin-workflows.js";
+// Epic #1893 part C — the declared mails the admin sends itself.
+export {
+  ADMIN_MAIL_SEND_BOUND_MS,
+  type AdminMailSenderDeps,
+  createAdminMailSender,
+} from "./email/declared-send.js";
+export {
+  type GatewayMailKeyResult,
+  removeGatewayMailKey,
+  storeGatewayMailKey,
+} from "./email/gateway-mail-key.js";
 export {
   type DeliverResetEmailArgs,
   deliverPasswordResetEmail,
   passwordResetEmailProblem,
   type ResetEmailContext,
 } from "./email/password-reset.js";
-// P12 review pass — email transport factory (consumed by hooks.server.ts).
+// #1990 — external data sources of plugins.
+export { createSourceFetcher } from "./external-sources/fetch.js";
 export {
-  buildEmailTransport,
-  type EmailConfigRow,
-  emailDeliveryProblem,
-} from "./email/transport.js";
+  PLUGIN_SOURCE_OPS,
+  type PluginSourceView,
+  pluginSourceView,
+} from "./external-sources/ops.js";
+export {
+  confirmHeldSource,
+  describeSourceRun,
+  runSourceNow,
+} from "./external-sources/run-now.js";
 export {
   createGatewayRefresher,
   GATEWAY_REFRESH_TIMEOUT_MS,
@@ -171,6 +189,8 @@ export { approverPermissionsOf } from "./ops/_approver-permission.js";
 export * from "./ops/auth.js";
 // The Draft changes panel: one conversation's changes in the operator's words.
 export type { DraftSummary, DraftSummaryRow } from "./ops/chat/draft-summary.js";
+// Epic #1893 — module templates: the library's copies of plugin templates.
+export type { TemplateCopy } from "./ops/content/module-templates.js";
 // #971 — credentials an approval produced, collected by the approver in the admin.
 export {
   type CredentialHandoffRef,
@@ -189,6 +209,8 @@ export {
   microcentsToMajorUnits,
 } from "./ops/imports-cost.js";
 export type { CapacityBooking } from "./ops/job_capacity.js";
+// #1735 — each plugin's daily mail caps, as Settings → Plugins shows them.
+export type { PluginMailCapEntry } from "./ops/mail/plugin-caps.js";
 export {
   type PlatformUpdateEvent,
   type PlatformUpdateRequest,
@@ -200,6 +222,9 @@ export type {
 } from "./ops/platform-update-scheduler.js";
 // #696 — installed vs newest release; Settings → Updates reads it.
 export { type PlatformUpdateStatus, UPDATES_PATH } from "./ops/platform-updates.js";
+// #2047 — what an update declares differently from the running version, for
+// Settings → Plugins → Installations (the #1420 dialog's words).
+export { describeManifestChanges, type ManifestChange } from "./ops/plugins/manifest-changes.js";
 export {
   configurePluginUninstallFinalizer,
   type PluginUninstallFinalizer,
@@ -266,6 +291,9 @@ export {
   checkReleasesNow,
   RELEASE_CHECK_COOLDOWN_MS,
   type ReleaseFetch,
+  type ReleaseListReader,
+  type ReleaseListSource,
+  registryReleaseListReader,
 } from "./platform-updates/release-check.js";
 export {
   type ManifestReader,
@@ -308,7 +336,6 @@ export {
 } from "./preview-document.js";
 export * from "./public-projection.js";
 // #1359 — a queued quality audit's job (the audit runs in it, not in the admin).
-export { collectPluginFindings } from "./quality/checks/plugin-findings.js";
 export { startQualityAuditJob } from "./quality/start-audit-job.js";
 export * from "./rate-limit.js";
 // #1157 — the live redirects on the hosting: the boot refresh of a stale live release.
@@ -347,12 +374,18 @@ export {
 // workers, and the tick that runs what is due.
 export { mintTickToken } from "./scheduler/clock.js";
 export { type CoreTaskDeps, coreScheduledTasks } from "./scheduler/core-tasks.js";
-export { pluginChangeConsumersTask, pluginWorkerTasks } from "./scheduler/plugin-workers.js";
+export { PLUGIN_SOURCES_TASK_KEY, pluginSourcesTask } from "./scheduler/plugin-sources.js";
+export {
+  draftFeedPassesTask,
+  pluginChangeConsumersTask,
+  pluginWorkerTasks,
+} from "./scheduler/plugin-workers.js";
 export type { ScheduledTask, TaskCadence } from "./scheduler/task.js";
 export {
   runSchedulerTick,
   type SchedulerTickReport,
   type TaskRunReport,
+  tickBudgetFor,
 } from "./scheduler/tick.js";
 // #914 — Settings → Google sign-in: the install's one Google OAuth client
 // (IAP browser login, IAP programmatic access, remote-MCP broker).
@@ -401,8 +434,15 @@ export {
   GOOGLE_SIGN_IN_SETTINGS_PATH,
   googleIapGate,
   type IdentityGate,
+  isNonOrganisationEmailDomain,
+  provenOrganisationDomain,
   setIdentityGateEnvForTests,
 } from "./security/identity-gate.js";
+export {
+  GOOGLE_MANAGED_IAP_CLIENT_IDS,
+  offerOrganisationConfirmation,
+  organisationProofEnabled,
+} from "./security/managed-iap-clients.js";
 export type { OperatorAccessTrigger } from "./security/operator-access/gcp-job-trigger.js";
 // #970 — the sync job's per-run report (refused members = done with warnings).
 export {
@@ -411,6 +451,12 @@ export {
   refusedMembersMessage,
   type SyncRunReport,
 } from "./security/operator-access/run-report.js";
+export {
+  type OrganisationProof,
+  type OrganisationProofDeps,
+  proveOrganisation,
+  proveOrganisationFromRequest,
+} from "./security/organisation-proof.js";
 export {
   ensureOwnerBootstrapToken,
   type OwnerBootstrapDeps,

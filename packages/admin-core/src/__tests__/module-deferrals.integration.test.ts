@@ -135,7 +135,8 @@ beforeAll(async () => {
     slug: "t450-gate",
     version: "0.1.0",
     tier: 1,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     requestedCapabilities: ["client_assets"],
     deferralsOperation: "deferrals",
     deferralPlaceholders: {

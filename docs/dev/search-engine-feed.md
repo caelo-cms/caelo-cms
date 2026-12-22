@@ -13,6 +13,7 @@ it shows changed live.
 | What a build changes | `ContentStates` (`apps/static-generator/src/content-states.ts`), fingerprint in `content-fingerprint.ts` |
 | `/feed.xml` (Atom 1.0) | `apps/static-generator/src/atom-feed.ts`, written by `generate.ts` |
 | Sitemap `<lastmod>` | `seo-pass.ts`, from the same record |
+| `{{page.updated_at}}` in the page | token from shared `lists/page-updated.ts`; dated by `seo-pass.ts` (build) and `search-feed/live-dates.ts` (preview) |
 | IndexNow key file `/<key>.txt` | `generate.ts`; key in `site_defaults.indexnow_key` |
 | Queueing the pings | `search-feed/notifications.ts`, in the transaction that records the run |
 | Sending them | `search-feed/notify.ts`, ops `search_notify.claim` / `search_notify.record` |
@@ -22,15 +23,67 @@ it shows changed live.
 
 ## When a page changed
 
-A page's date moves when what the page itself shows changes: its title (the
-`<title>` a search result shows, which a title template may make, #1752), its
-meta description, and the visible text, link targets, image sources and
-alternative texts of its own body. The body is the template with the page's
-modules, as it fills the layout's `content` slot (`composePageWithLayout`
-returns it as `contentHtml`). The layout's header and footer are not part of
-it: a footer edit on a 5,000-page site is not 5,000 changed pages, and a date
-that moves on every Publish live is soon ignored. Markup, classes, styles and
-scripts do not count either.
+A page's date moves when what the page itself shows changes: the `<title>` a
+search result shows (the page title, an own SEO title or what a title template
+makes of them, #1752), its meta description, and the visible text, link
+targets, image sources and alternative texts of its own body. The body is the
+template with the page's modules, as it fills the layout's `content` slot
+(`composePageWithLayout` returns it as `contentHtml`). The layout's header and
+footer are not part of it: a footer edit on a 5,000-page site is not 5,000
+changed pages, and a date that moves on every Publish live is soon ignored.
+Markup, classes, styles and scripts do not count either, and neither does
+navigation inside the body (`<nav>`: the breadcrumb trail, an in-page menu):
+renaming the home page's label in the trail is not a change of every page
+that shows it (#1900). The page title counts only where the page shows it,
+in the `<title>` or as text in the body, so moving it into the SEO title
+under the same `<title>` changes nothing.
+
+The fingerprint's formula is versioned (`FINGERPRINT_VERSION` in
+`packages/shared/src/search-feed.ts`; every row stores its
+`fingerprint_version`, migration 1080). A new formula never dates a page on
+its own: a build compares a page whose live row has an older version under
+that version once more (`pageContentFingerprintV1`), and records the same
+content as `rehashed` with its live date, never announced. When the record
+itself compares two states of different versions (a Publish live after the
+record moved, a rollback), the same date stands for the same content, since
+a change would have dated the page anew. Version 1 hashed the page title and
+the whole body; version 2 the `<title>` and the body without navigation.
+
+The comparison under version 1 has the limit of version 1: a page whose live
+row is still of version 1 and whose navigation or page title changed in the
+same Publish live is dated once more. Telling that apart would need the
+version-2 fingerprint of what is live, and nothing holds it: the live files
+are not read back, and the build only knows what it renders now. After that
+Publish live every row it wrote is of version 2.
+
+## The date in the page
+
+`{{page.updated_at}}` (and `{{page.updated_at.formatted}}`, a long date in
+the site language) is this date: what a "Last updated" line shows matches
+the sitemap's `<lastmod>`, the page's `dateModified` and its feed entry. A
+render cannot know it yet (the build dates the page after comparing it), so
+it writes a token per page and form (`lists/page-updated.ts` in shared), and:
+
+- the build (`seo-pass.ts`, `recordStates`) replaces it with the date it
+  gives the rendering page, and for any other page the page shows (a teaser
+  list, a breadcrumb trail) the date that page had live when the build
+  started; a page outside the record (noindex, the 404 page, one that goes
+  live with this build) shows its first publication (for a page never live:
+  its last content change, below);
+- the editor preview and `preview_list_source` show the dates live now
+  (`admin-core/src/search-feed/live-dates.ts`).
+
+The token keeps the date out of the fingerprint: a date that moved the
+fingerprint would date the page again on every Publish live.
+
+A plugin-data release (below) moves a page's date in the record, the sitemap,
+the feed and `article:modified_time`, but not yet the date the page shows:
+the build wrote it as plain text, so the release cannot find it. The page
+shows the new date with the next Publish live; the editor preview, which
+reads the record, shows it at once. #1905 records the places a build writes
+dates so the release can update them too. A page that
+never went live and does not go live with the build has no date (an empty
+value, `{{^page.updated_at}}` is true).
 
 `pages.updated_at`, which the sitemap used before, moves on a draft edit of
 the page row only. A text edit inside a module never moved it, and it is not
@@ -46,8 +99,34 @@ append, in the transaction that records the run:
 - **Stage.** The build compares every indexable page with the record (the
   same set the sitemap lists: not noindex, not the 404 page, not excluded by
   a plugin). Unchanged pages keep their date. A changed, moved or new page is
-  dated with the run's start (`publishAt`, the instant `first_published_at`
-  uses), so the HTML, the feed, the sitemap and the database agree. A full
+  dated with its last content change (#1954, `notLiveDate` in shared
+  `search-feed.ts`): `pages.updated_at`, never later than the run's start
+  (`publishAt`; a page edited while the build runs shows the run's start).
+  The same date is a never-live page's first publication everywhere the
+  build shows one (`article:published_time`, JSON-LD `datePublished`, the
+  news sitemap's publication date, the structured data plugins get, list
+  data's `first_published_at`), and Publish live stores it as the page's
+  `first_published_at` (`stampFirstPublished`: the `changed_at` of its
+  `added` change, for a page the build did not record `least(updated_at,
+  run start)`, which differs from what the build showed only for a noindex
+  page edited between the Stage and Publish live). So the HTML, the feed, the
+  sitemap and the database agree, and the date does not move from one Stage
+  to the next: a page that is not live yet is built again only when it
+  changes (epic #1872). A changed live page is dated with its content time
+  (review of #1972, static-generator `content-times.ts`): the latest
+  `updated_at` of the rows its render read that make up what it shows (its
+  row, its SEO row and page type, its template and layout, the modules it
+  renders with nested and override modules, their content instances, the
+  lists it renders, the images it shows), never later than the run's
+  start. So a change made in a content instance, a module, an SEO title or
+  an alt text is dated when it was made, the same at every Stage. When no
+  such row moved since the date the page has live (a linked page's
+  address, a plugin's data: docs/dev/build-record.md lists what is not
+  dated), Caelo cannot tell when it changed: the page is dated with the
+  run's start, as before #1954, and moves with every Stage until Publish
+  live (a clock page). A page's date in the feed and the sitemap is
+  therefore its edit time, not the time it went live (maintainer decision
+  on #1954). A full
   build also knows which live pages it no longer ships (`removed`). The Stage
   keeps this delta in `staged_page_changes`, with the record's head it was
   computed against (`deploy_runs.live_versions_base`). The two newest Stages
@@ -79,20 +158,21 @@ that was live already, dated as the sitemap dated it until then
 announced, because IndexNow asks not to submit changes from before it was set
 up.
 
-What plugins bake into a page (`staticRender`: approved comments, the
-language switcher) is a second fingerprint next to it, `plugin_fingerprint`:
-the visible content of every plugin region of the finished page. A plugin
-renders one region per page wherever its placeholder sits, so all of them
-count, header and footer included. Either fingerprint moving is a change.
+What plugins show on a page (approved comments, declared page data,
+docs/plugin-page-data.md) is a second fingerprint next to it,
+`plugin_fingerprint`: the visible content of every page-data region of the
+finished page, header and footer included. Either fingerprint moving is a
+change.
 
-Plugin content takes a second road live. A Stage bakes it like everything
-else. Between Publish lives the plugin-data build (#1155) re-bakes the
-regions of the pages a plugin names (a newly approved comment) into the live
-files on the scheduler tick. It follows the same rule: it takes the plugin
-fingerprint of each re-baked page from its live file, appends a `changed`
+Plugin content takes a second road live. A Stage renders it like everything
+else. Between Publish lives the plugin-data build (#1155) renders the
+regions of the pages whose rows changed (a newly approved comment) into the
+live files on the scheduler tick. It follows the same rule: it takes the plugin
+fingerprint of each re-rendered page from its live file, appends a `changed`
 row dated when the content went live for every page that moved, brings that
-page's `<lastmod>` and feed entry up to date in the live `sitemap.xml` and
-`feed.xml` (and, on an article page, its `article:modified_time`,
+page's `<lastmod>` and feed entry up to date in the live sitemap (the part
+that holds the page and that part's date in the index `sitemap.xml`, #1879)
+and `feed.xml` (and, on an article page, its `article:modified_time`,
 docs/dev/seo-head.md), and announces it like a Publish live, inside the
 tick's request.
 The entry's title and summary are the published ones the record holds,
@@ -100,19 +180,40 @@ never page rows nobody published. When several production targets serve
 the same build, each target's copy gets the same entries. Those are the only bytes it writes besides the
 regions (`search_feed.plan_plugin_data`, `applyPluginDataChanges`).
 
-An incremental build renders only the pages a change reached. It records
-their changes and takes the other pages' dates, titles and summaries from
-the record (each row stores the title and meta description the page was
-published with), never from page rows that may hold unpublished edits. It cannot
-tell which pages were removed.
+A build renders every published page (#1812), so it knows every page's
+change, the removed pages included.
 
 ## The feed
 
-`/feed.xml` lists the 100 pages that changed last, newest first. Each entry
+`/feed.xml` lists up to 100 pages: those whose version went live last,
+newest first, whatever their content dates say (review of #1972). An
+entry's `updated` is its content date, but the feed is chosen and ordered
+by when that version went live: the time its run began recording in the
+live record (`live_page_versions.recorded_at`, the first of the run's rows,
+so one run's pages share it), and a baseline's date. A page that goes live
+today is in the feed today, though it was drafted last week and a hundred
+pages edited since went live with it. Among the pages of one go-live, a
+page first published then comes first (its publication and change dates
+are one, #1954), so a run that changes more pages than the feed holds never
+leaves its new pages out (#1900); then the newest content date; then the
+URL.
+
+Every writer keeps that order. A Stage ranks the pages it changes as going
+live with it, after every run the record holds (its start, or just after
+the record's newest run if that recorded after the Stage began), and the
+rest by the record. A plugin-data release puts the pages it changes first
+and leaves every other entry where it was (`updateAtomFeed`); the next
+Stage, reading the record that release wrote, gives the same order. The
+feed's own `<updated>` is the latest go-live it reflects: the Stage's when
+it changes anything (a removal too), else the record's newest run, and the
+release's when that is later. So it never goes back from one Publish live
+or release to the next; a rollback serves the restored build's feed as it
+was. Each entry
 carries `urn:uuid:<page id>` (permanent across URL changes), the canonical URL
 (made absolute against the site address when an override is relative),
-`published` (first publication) and `updated` (the change date), and the meta
-description as the summary. The feed is titled with the site's host. A build
+`published` (first publication) and `updated` (the change date), the `<title>`
+the page is published with as its title, and the meta description as the
+summary. The feed is titled with the site's host. A build
 always knows the host, so the feed never waits for authoring data. It names
 Google's hub (`https://pubsubhubbub.appspot.com/`) as `rel="hub"`.
 

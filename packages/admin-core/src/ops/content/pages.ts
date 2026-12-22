@@ -288,6 +288,7 @@ export const PAGE_LIST_MAX_LIMIT = 1000;
 
 export const listPagesOp = defineOperation({
   name: "pages.list",
+  readOnly: true,
   pluginAccess: "read",
   readScope: "request",
   // P6.7.3 — AI lists pages from add_module_to_template to fan a new
@@ -595,6 +596,7 @@ export const getPageOp = defineOperation({
 export const getPageWithModulesOp = withHumanisedLinks(
   defineOperation({
     name: "pages.get_with_modules",
+    readOnly: true,
     readScope: "request",
     // P6.7.3 — AI reads the page's modules to compose Current-page system
     // context and to splice via add_module_to_page. Read-only.

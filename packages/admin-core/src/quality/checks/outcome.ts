@@ -18,13 +18,19 @@ export const checkSourceSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("plugin"), slug: z.string().min(1).max(100) }).strict(),
 ]);
 
-/** A findings check that ran in this audit. */
+/** A check that ran in this audit: a findings check, or a rendered one. */
 export const ranCheckSchema = z
   .object({
     id: checkIdSchema,
     title: z.string().min(1).max(200),
-    scope: z.enum(["page", "site"]),
+    scope: z.enum(["page", "site", "rendered"]),
     source: checkSourceSchema,
+    /**
+     * A rendered check (`scope: "rendered"`) measured only these pages, the
+     * ones the audit browser loaded; a findings check reads every page and
+     * leaves it out.
+     */
+    pageIds: z.array(z.string().uuid()).max(1000).optional(),
   })
   .strict();
 
@@ -94,3 +100,34 @@ export const runChecksSummarySchema = z
   .strict();
 
 export type RunChecksSummary = z.infer<typeof runChecksSummarySchema>;
+
+type RanCheck = z.infer<typeof ranCheckSchema>;
+
+/**
+ * A ran entry as `quality_audit_runs.checks` stores it: in the shape the
+ * release before the rendered checks reads (`scope` page or site, no
+ * `pageIds`; its `ranCheckSchema` is strict), so its `quality_audits.get`
+ * still reads this release's audits after a rollback. A rendered check is
+ * stored as a page check; `pageIds` only steers the ratchet while the audit
+ * is recorded, so nothing reads it back. {@link readStoredRan} restores the
+ * scope.
+ */
+export function storedRan(ran: RanCheck): RanCheck {
+  return {
+    id: ran.id,
+    title: ran.title,
+    scope: ran.scope === "rendered" ? "page" : ran.scope,
+    source: ran.source,
+  };
+}
+
+/**
+ * A stored ran entry as the read surfaces show it: core's rendered checks
+ * (their ids, `RENDERED_CHECK_IDS`) get their scope back. Plugins register
+ * no rendered check, so only a core entry is one.
+ */
+export function readStoredRan(ran: RanCheck, renderedCheckIds: readonly string[]): RanCheck {
+  return ran.source.kind === "core" && renderedCheckIds.includes(ran.id)
+    ? { ...ran, scope: "rendered" }
+    : ran;
+}

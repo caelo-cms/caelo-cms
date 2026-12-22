@@ -129,8 +129,8 @@ describe("static build — nested pages sharing a slug", () => {
   it("emits each at its own path with its own content and canonical", async () => {
     const a = await buildPage(`${PFX}-a`, "Section A");
     const b = await buildPage(`${PFX}-b`, "Section B");
-    const underA = await buildPage(`${PFX}-x`, "Child of A", a);
-    const underB = await buildPage(`${PFX}-x`, "Child of B", b);
+    await buildPage(`${PFX}-x`, "Child of A", a);
+    await buildPage(`${PFX}-x`, "Child of B", b);
 
     const root = mkdtempSync(join(tmpdir(), "caelo-nested-pages-build-"));
     const runId = `${PFX}-run`;
@@ -149,7 +149,6 @@ describe("static build — nested pages sharing a slug", () => {
         },
         runId,
         repoRoot: root,
-        changedPageIds: [underA, underB],
       }),
     );
     const buildDir = join(root, "out", "builds", runId);

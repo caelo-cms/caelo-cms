@@ -99,4 +99,4 @@ Unit tests pin each host's config. Caddy was run for real (the compose stack's `
 
 - **Firebase:** that a header of up to 6 KiB is accepted and served.
 - **`gcp`:** that `backendBuckets.patch` accepts the list, including a 6 KiB value, that the headers survive Cloud CDN's cache, and that contract 24's grants are enough. Contract 23's role alone was not: a v0.12.1 install's Publish live failed with `GCS_BUCKET_ACCESS_DENIED` (`gcp-site-headers-access.test.ts` now ties every call of the writer to its permission).
-- **Browsers:** that a real tracked page raises no violation with the derived policy, also after consent. A plugin-data build re-renders bake regions without a new CSP, so an inline script a plugin's `staticRender` adds later would need a new Stage; no shipped plugin renders one.
+- **Browsers:** that a real tracked page raises no violation with the derived policy, also after consent. A plugin-data build re-renders page-data regions from the template the live build stored, without a new CSP; that template is the module HTML the Stage audited, so a region adds no script the build did not have.

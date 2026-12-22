@@ -2,24 +2,35 @@
 
 /**
  * Issue #1391 — `updateMany`: one patch on many rows of a plugin's own
- * table, in both zones. Every row or none, one change (in the private
- * zone one snapshot header for all rows), and the same refusals as a
+ * table. Every row or none, one change (one snapshot header for all
+ * rows), and the same refusals as a
  * single `update`. Another plugin's rows are out of reach (RLS).
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { definePlugin, type PluginContextTier1, type PluginQuery } from "@caelo-cms/plugin-sdk";
+import {
+  definePlugin,
+  type PluginContextTier1,
+  type PluginQuery,
+  type PluginTables,
+} from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
 import { SQL } from "bun";
 import { makePluginContext } from "./capabilities.js";
 import { bootstrap, loadedPlugins, resetPluginHost } from "./index.js";
 
 const actorId = "00000000-0000-0000-0000-00000000ffff";
-const schema = { items: { id: "uuid", status: "text", note: "text" } };
+const TABLES = {
+  items: {
+    description: "Items.",
+    columns: { status: "text", note: "text" },
+    direction: { adminOnly: { draft: true } },
+  },
+} satisfies PluginTables;
 let adapter: DatabaseAdapter;
 const registry = new OperationRegistry();
 const handles = new Map<string, PluginQuery>();
-const names = ["bulk-public-a", "bulk-public-b", "bulk-private-a", "bulk-private-b"];
+const names = ["bulk-private-a", "bulk-private-b"];
 
 beforeAll(async () => {
   if (!process.env.ADMIN_DATABASE_URL || !process.env.PUBLIC_ADMIN_DATABASE_URL)
@@ -33,11 +44,8 @@ beforeAll(async () => {
       slug,
       tier: 1,
       version: "1.0.0",
-      schema: slug.includes("public") ? schema : {},
-      tableKinds: slug.includes("public") ? { items: "visitor-state" as const } : {},
-      ...(slug.includes("private")
-        ? { adminSchema: schema, requestedCapabilities: ["cms_admin_schema" as const] }
-        : {}),
+      manifestFormat: 2,
+      tables: TABLES,
       operations: { probe: async () => true },
     }),
   );
@@ -56,7 +64,7 @@ beforeAll(async () => {
       infra: { adapter, registry },
       invocation: { origin: "system", actorId },
     })) as PluginContextTier1;
-    const query = name.includes("private") ? context.adminQuery : context.query;
+    const query = context.adminQuery;
     if (!query) throw new Error(`No query for ${name}`);
     handles.set(name, query);
   }
@@ -78,7 +86,8 @@ async function statusOf(query: PluginQuery, ids: readonly string[]): Promise<unk
   return ids.map((id) => byId.get(id));
 }
 
-for (const pool of ["public", "private"]) {
+{
+  const pool = "private";
   describe(`updateMany in ${pool} plugin storage (#1391)`, () => {
     it("sets the patch on every listed row and on no other", async () => {
       const query = handles.get(`bulk-${pool}-a`)!;

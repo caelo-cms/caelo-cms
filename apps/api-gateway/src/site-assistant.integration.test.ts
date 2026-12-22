@@ -12,6 +12,10 @@
  * - feedback is a declaration: kept only while the released setting is on,
  *   with the same answer when it is off, for a honeypot, and for personal
  *   data in the question or the note; without a proof it is refused.
+ * - every question is kept by default (epic #1893): the gateway stores it
+ *   outside during the turn, the collect moves it into the admin; one that
+ *   looks like personal data is not stored, and nothing is while the
+ *   Owner's switch is off.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -191,5 +195,35 @@ describe("the site assistant's feedback (#1655)", () => {
     expect((await feedback(rating, false)).status).toBe(403);
     expect((await feedback({ ...rating, answer: "the whole answer" })).status).toBe(400);
     expect((await site.feedback()).length).toBe(before);
+  });
+});
+
+describe("the questions visitors ask (#1893)", () => {
+  it("keeps every question by default, outside until the collect moves it into the admin", async () => {
+    const scripted = scriptedVisitorModel();
+    setVisitorAiModelFactoryForTests(() => scripted.model);
+    const before = (await site.questions()).length;
+    expect((await ask("Gibt es einen Rabatt für Vereine?")).status).toBe(200);
+    expect((await site.questions()).slice(before)).toEqual([
+      { question: "Gibt es einen Rabatt für Vereine?", lang: "de" },
+    ]);
+    await site.collect();
+    expect(await site.questions()).toEqual([]);
+    expect(await site.collectedQuestions()).toContainEqual({
+      question: "Gibt es einen Rabatt für Vereine?",
+      lang: "de",
+      environment: "live",
+    });
+  });
+
+  it("keeps no question that looks like personal data, and none while the switch is off", async () => {
+    const scripted = scriptedVisitorModel();
+    setVisitorAiModelFactoryForTests(() => scripted.model);
+    expect((await ask("Schreibt mir an max@example.com, was es kostet?")).status).toBe(200);
+    expect(await site.questions()).toEqual([]);
+    await site.setQuestions(false);
+    expect((await ask("Was kostet das Starter-Paket?")).status).toBe(200);
+    expect(await site.questions()).toEqual([]);
+    await site.setQuestions(true);
   });
 });

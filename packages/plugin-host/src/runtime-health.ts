@@ -85,9 +85,10 @@ export class PluginNotInReleaseError extends Error {
 /** True when `error` or one of its causes is a {@link PluginNotInReleaseError}. */
 /**
  * #1737 — an installed plugin's approved artifact declares something this
- * release refuses to run for an installed plugin (a static render). The
- * artifact's state, not a Caelo defect: recorded for the Owner, never sent
- * to the bug intake, and the message names the next step.
+ * release refuses to run for an installed plugin, or (#1895) a field this
+ * release removed. The artifact's state, not a Caelo defect: recorded for
+ * the Owner, never sent to the bug intake, and the message names the next
+ * step.
  */
 export class ExternalDeclarationUnavailableError extends Error {
   constructor(refusal: string) {

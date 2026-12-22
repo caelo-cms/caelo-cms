@@ -62,3 +62,33 @@ describe("the content-instance stamp (epic #1644)", () => {
     expect(stripContentInstances("<p>none</p>")).toBe("<p>none</p>");
   });
 });
+
+describe("stripContentInstances removes what the stamp's regex removes (#1875)", () => {
+  it("on random texts made of stamp fragments", () => {
+    const regex = / data-caelo-content-instance="[0-9a-f-]{36}"/g;
+    const id = "0f0e0d0c-0b0a-4090-8070-605040302010";
+    const parts = [
+      ` ${CONTENT_INSTANCE_ATTRIBUTE}="`,
+      id,
+      id.slice(0, 35),
+      id.toUpperCase(),
+      '"',
+      " ",
+      "<p>",
+      "x",
+      CONTENT_INSTANCE_ATTRIBUTE,
+      "-",
+      "a",
+    ];
+    let seed = 1875;
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % n;
+    };
+    for (let run = 0; run < 3000; run += 1) {
+      let text = "";
+      for (let i = rand(14); i > 0; i -= 1) text += parts[rand(parts.length)];
+      expect(stripContentInstances(text)).toBe(text.replace(regex, ""));
+    }
+  });
+});

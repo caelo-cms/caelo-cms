@@ -20,6 +20,7 @@ import { realSleep } from "../gcloud-retry.js";
 import { GCP_STACK_ENV } from "../gcp-names.js";
 import { googleSignInTarget, ownerSignInStep } from "../google-sign-in.js";
 import { onTerminal, terminalSignInPrompts } from "../google-sign-in-prompts.js";
+import { adminHostLines, catchAllLines, stagingHostLines } from "../install-hosts.js";
 import {
   acquireLaunchLock,
   claimInstallJobStatus,
@@ -44,6 +45,7 @@ import {
   forgetCachedState,
   type InstallMetadata,
   installRoot,
+  installStagingHost,
   readLocalMetadata,
   readMetadata,
 } from "../install-state.js";
@@ -327,10 +329,29 @@ async function showResult(meta: InstallMetadata, interactive: boolean): Promise<
           ),
         ]
       : [];
+  // The staging host is not in the stack's outputs: the job recorded its
+  // records, or why it could not set it up, in its status document.
+  const status = readInstallJobStatus(opsBucketName(projectId), realSyncGcloud);
+  const hostLines = [
+    "",
+    ...stagingHostLines(
+      {
+        host: installStagingHost(meta),
+        records: status?.dnsRecords ?? [],
+        problem: status?.stagingProblem ?? null,
+      },
+      projectId,
+    ),
+    "",
+    ...adminHostLines({ provider: meta.provider, domain: meta.domain, adminUrl: adminBase }),
+    "",
+    ...catchAllLines(meta.domain),
+  ];
   note(
     [
       green(`✓ ${meta.domain} is installed.`),
       ...dnsLines,
+      ...hostLines,
       "",
       bold("Next steps:"),
       `  1. Owner setup — open in your browser (sign in with ${meta.ownerEmail}):`,

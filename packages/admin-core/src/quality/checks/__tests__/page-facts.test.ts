@@ -4,11 +4,12 @@
  * The page facts plugins check (plugin SDK `PluginAuditPageFacts`): read
  * from the rendered HTML like the core checks read it — real attributes
  * only, URLs resolved like a browser, every text attributed to the
- * module, list entry or plugin output it sits in.
+ * module, list entry and plugin page data (a `caelo-src` region) it sits in.
  */
 
 import { describe, expect, it } from "bun:test";
 import { AUDIT_FACT_LIMITS } from "@caelo-cms/plugin-sdk";
+import { sourceRegionStart, wrapSourceRegion } from "@caelo-cms/shared";
 import type { StagedPage } from "../check.js";
 import { siteHostsOf } from "../links-analysis.js";
 import { extractPageFacts, parseSitemapAlternates } from "../page-facts.js";
@@ -74,6 +75,7 @@ describe("extractPageFacts", () => {
         moduleId: MOD,
         listItem: "local/items/a",
         pluginSlug: null,
+        pluginSource: null,
       },
       {
         href: "mailto:hi@example.com",
@@ -83,6 +85,7 @@ describe("extractPageFacts", () => {
         moduleId: MOD,
         listItem: null,
         pluginSlug: null,
+        pluginSource: null,
       },
       {
         href: "/kontakt",
@@ -92,6 +95,7 @@ describe("extractPageFacts", () => {
         moduleId: MOD,
         listItem: null,
         pluginSlug: null,
+        pluginSource: null,
       },
     ]);
     const texts = f.texts.map((t) => [t.text, t.source, t.moduleId]);
@@ -105,6 +109,41 @@ describe("extractPageFacts", () => {
     expect(f.texts.some((t) => t.text === "Preise | Caelo")).toBe(false);
     expect(f.truncated).toBe(false);
     expect(f.truncatedFacts).toEqual([]);
+  });
+
+  it("attributes a page-data region's facts to its plugin and source (epic #1893)", () => {
+    const pageId = "0b9d6a3e-6f1c-4e21-9a55-3c1f2a7b8d90";
+    const tplHash = "0123456789abcdef";
+    const region = wrapSourceRegion(
+      { slug: "comments", source: "approved_comments", pageId, tplHash },
+      `<li><h3>Ann</h3><p>Zauberwort</p><img src="/a.png" alt="Avatar"><a href="/blog">Blog</a></li>`,
+    );
+    const f = extractPageFacts(
+      page(`<html lang="de"><head><title>Post</title>
+<script defer src="/c.js" data-caelo-plugin="comments"></script></head><body>
+<section data-caelo-module-id="${MOD}"><h2>Kommentare</h2><ul>${region}</ul>
+<div data-caelo-plugin="comments"><p>Alter Platzhalter</p></div>
+<ul>${sourceRegionStart({ slug: "ratings", source: "stars", pageId, tplHash })}<li>Ohne Ende</li></ul>
+</section></body></html>`),
+      HOSTS,
+      "no-sitemap",
+    );
+    const inRegion = { moduleId: MOD, pluginSlug: "comments", pluginSource: "approved_comments" };
+    const outside = { moduleId: MOD, pluginSlug: null, pluginSource: null };
+    const text = (t: string) => f.texts.find((x) => x.text === t);
+    for (const t of ["Ann", "Zauberwort", "Avatar", "Blog"])
+      expect(text(t)).toMatchObject(inRegion);
+    // A 1.x placeholder is its module's markup; a start marker without its end is no region.
+    for (const t of ["Kommentare", "Alter Platzhalter", "Ohne Ende"])
+      expect(text(t)).toMatchObject(outside);
+    expect(f.links).toEqual([
+      { href: "/blog", path: "/blog", hreflang: null, text: "Blog", listItem: null, ...inRegion },
+    ]);
+    expect(f.headings.map((h) => [h.text, h.pluginSlug, h.pluginSource])).toEqual([
+      ["Kommentare", null, null],
+      ["Ann", "comments", "approved_comments"],
+    ]);
+    expect(f.images[0]).toMatchObject({ alt: "Avatar", ...inRegion });
   });
 
   it("names an image link by its image's alt when it shows no text (epic #1751)", () => {

@@ -18,20 +18,14 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import {
   CSP_SOURCE_KINDS,
   type CspBlocker,
   type CspSourceKind,
-  cspBlockerSchema,
   type PluginCspSources,
-  parseSiteHeaderSet,
-  SECURITY_HEADERS_BUILD_FILE,
   type SiteCspFacts,
 } from "@caelo-cms/shared";
 import { Parser } from "htmlparser2";
-import { z } from "zod";
 
 /** Distinct blockers kept per build. */
 const MAX_BLOCKERS = 50;
@@ -44,17 +38,10 @@ const MAX_BLOCKERS = 50;
  */
 const SCANNED_ORIGIN_RE =
   /^https?:\/\/[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:\d{1,5})?$/;
-/** Pages named per blocker in the facts; all of them are in the sidecar. */
+/** Pages named per blocker in the facts (`pageCount` counts every one). */
 const MAX_BLOCKER_PAGES = 5;
 /** Inline scripts holding the site's origin kept for the staging gateway. */
 const MAX_ORIGIN_BOUND_SCRIPTS = 50;
-
-/**
- * Which pages each blocker is on, beside the build (`outDir`) and never
- * served: an incremental build rescans only its changed pages, and a page
- * whose handler was removed must lose its blocker.
- */
-const BLOCKER_PAGES_FILE = "_security-blockers.json";
 
 /** A blocker with every page it is on. */
 interface BlockerPages {
@@ -63,17 +50,35 @@ interface BlockerPages {
   readonly pages: Set<string>;
 }
 
-const blockerPagesSchema = z.array(
-  z.object({
-    kind: cspBlockerSchema.shape.kind,
-    detail: z.string(),
-    pages: z.array(z.string()),
-  }),
-);
-
 const URL_IN_CSS_RE = /url\(\s*['"]?((?:https?:)?\/\/[^'")\s]+)/gi;
 const IMPORT_IN_CSS_RE = /@import\s+(?:url\(\s*)?['"]?((?:https?:)?\/\/[^'")\s;]+)/gi;
-const FONT_FACE_RE = /@font-face\s*\{[^}]*\}/gi;
+const FONT_FACE_OPEN_RE = /@font-face\s*\{/gi;
+
+/**
+ * The `@font-face { … }` blocks of `css` and the CSS around them. A block
+ * ends at its first `}`: a font face nests nothing.
+ *
+ * The `}` is found by index, not by a pattern over the whole block: such a
+ * pattern reads on to the end of the sheet from every `@font-face {` that
+ * is never closed, which is quadratic in the sheet's size.
+ */
+function splitFontFaces(css: string): { readonly faces: readonly string[]; readonly rest: string } {
+  const faces: string[] = [];
+  const around: string[] = [];
+  let cursor = 0;
+  FONT_FACE_OPEN_RE.lastIndex = 0;
+  for (let open = FONT_FACE_OPEN_RE.exec(css); open !== null; open = FONT_FACE_OPEN_RE.exec(css)) {
+    const close = css.indexOf("}", FONT_FACE_OPEN_RE.lastIndex);
+    // No `}` after this block's `{` means none after a later block's either.
+    if (close === -1) break;
+    faces.push(css.slice(open.index, close + 1));
+    around.push(css.slice(cursor, open.index));
+    cursor = close + 1;
+    FONT_FACE_OPEN_RE.lastIndex = cursor;
+  }
+  around.push(css.slice(cursor));
+  return { faces, rest: around.join("") };
+}
 
 const EXECUTABLE_SCRIPT_TYPES: ReadonlySet<string> = new Set([
   "",
@@ -85,6 +90,21 @@ const EXECUTABLE_SCRIPT_TYPES: ReadonlySet<string> = new Set([
 /** `sha256` CSP source of an inline script's exact text. */
 export function inlineScriptHash(body: string): string {
   return `'sha256-${createHash("sha256").update(body, "utf8").digest("base64")}'`;
+}
+
+/**
+ * Epic #1872 (#1879) — what one page adds to the site's CSP, as the build
+ * record keeps it: a Stage that keeps the page's file merges these facts
+ * instead of reading the page again.
+ */
+export interface CspPageFacts {
+  /** Origins by source kind. */
+  readonly o: Readonly<Record<string, readonly string[]>>;
+  readonly obj: readonly string[];
+  readonly h: readonly string[];
+  readonly ob: readonly string[];
+  /** Blockers: kind and detail (the page is the one the facts belong to). */
+  readonly b: readonly { readonly k: CspBlocker["kind"]; readonly d: string }[];
 }
 
 /** Scans the pages of one build. */
@@ -138,11 +158,13 @@ export class CspScanner {
   #css(css: string): void {
     if (!css.includes("url(") && !css.includes("@import")) return;
     for (const m of css.matchAll(IMPORT_IN_CSS_RE)) this.#source("style", m[1]);
-    for (const face of css.matchAll(FONT_FACE_RE)) {
-      for (const m of face[0].matchAll(URL_IN_CSS_RE)) this.#source("font", m[1]);
+    const { faces, rest } = splitFontFaces(css);
+    for (const face of faces) {
+      for (const m of face.matchAll(URL_IN_CSS_RE)) this.#source("font", m[1]);
     }
-    const rest = css.replace(FONT_FACE_RE, "").replace(IMPORT_IN_CSS_RE, "");
-    for (const m of rest.matchAll(URL_IN_CSS_RE)) this.#source("img", m[1]);
+    for (const m of rest.replace(IMPORT_IN_CSS_RE, "").matchAll(URL_IN_CSS_RE)) {
+      this.#source("img", m[1]);
+    }
   }
 
   #blocker(kind: CspBlocker["kind"], detail: string, page: string): void {
@@ -250,8 +272,6 @@ export class CspScanner {
 
   /** Read one finished page. */
   scanPage(html: string, path: string): void {
-    // An incremental build's previous blockers: this page says anew.
-    for (const entry of this.#blockers.values()) entry.pages.delete(path);
     let raw: { tag: string; attribs: Record<string, string>; text: string } | null = null;
     let mediaDepth = 0;
     const parser = new Parser(
@@ -302,6 +322,36 @@ export class CspScanner {
     if (EXECUTABLE_SCRIPT_TYPES.has(type)) this.#noteInlineScript(el.text);
   }
 
+  /** What this scanner saw, as one page's facts (the scanner scanned one page). */
+  pageFacts(): CspPageFacts {
+    const o: Record<string, string[]> = {};
+    for (const [kind, set] of this.#origins) o[kind] = [...set].sort();
+    return {
+      o,
+      obj: [...this.#objects].sort(),
+      h: [...this.#hashes].sort(),
+      ob: [...this.#originBound],
+      b: [...this.#blockers.values()].map((b) => ({ k: b.kind, d: b.detail })),
+    };
+  }
+
+  /**
+   * Take in one page's facts ({@link pageFacts}), as if this scanner had read
+   * the page at `path`. A build merges every page's facts in path order, so
+   * the capped lists are the same whichever pages it rendered.
+   */
+  mergePage(facts: CspPageFacts, path: string): void {
+    for (const [kind, origins] of Object.entries(facts.o)) {
+      for (const origin of origins) this.#note(kind as CspSourceKind, origin);
+    }
+    for (const origin of facts.obj) this.#objects.add(origin);
+    for (const hash of facts.h) this.#hashes.add(hash);
+    for (const body of facts.ob) {
+      if (this.#originBound.size < MAX_ORIGIN_BOUND_SCRIPTS) this.#originBound.add(body);
+    }
+    for (const b of facts.b) this.#blocker(b.k, b.d, path);
+  }
+
   /** Take in what a plugin says its client code reaches. */
   addPlugin(slug: string, sources: PluginCspSources): void {
     const origins = new Set<string>();
@@ -317,29 +367,6 @@ export class CspScanner {
       origins: [...origins].sort(),
       inlineScripts: sources.inlineScripts?.length ?? 0,
     });
-  }
-
-  /** Take in the facts of a previous build: an incremental build sees only its changed pages. */
-  addPrevious({ facts, blockers }: PreviousCspScan): void {
-    for (const kind of CSP_SOURCE_KINDS) {
-      for (const origin of facts.origins[kind] ?? []) this.#note(kind, origin);
-    }
-    for (const origin of facts.objectOrigins) this.#objects.add(origin);
-    for (const hash of facts.inlineScriptHashes) this.#hashes.add(hash);
-    for (const body of facts.originBoundScripts) this.#originBound.add(body);
-    for (const blocker of blockers) {
-      this.#blockers.set(`${blocker.kind}:${blocker.detail}`, {
-        ...blocker,
-        pages: new Set(blocker.pages),
-      });
-    }
-  }
-
-  /** Every blocker with all its pages, for the next incremental build. */
-  blockerPages(): z.infer<typeof blockerPagesSchema> {
-    return [...this.#blockers.values()]
-      .filter((b) => b.pages.size > 0)
-      .map((b) => ({ ...b, pages: [...b.pages] }));
   }
 
   /** What the build ships. */
@@ -362,40 +389,4 @@ export class CspScanner {
       plugins: this.#plugins,
     };
   }
-}
-
-/** What the last build for an `outDir` found. */
-export interface PreviousCspScan {
-  readonly facts: SiteCspFacts;
-  readonly blockers: z.infer<typeof blockerPagesSchema>;
-}
-
-async function readIfPresent(path: string): Promise<string | null> {
-  try {
-    return await readFile(path, "utf8");
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw e;
-  }
-}
-
-/** What the last build for `outDir` left, or null when it left no complete scan. */
-export async function readPreviousCspScan(outDir: string): Promise<PreviousCspScan | null> {
-  const set = await readIfPresent(join(outDir, SECURITY_HEADERS_BUILD_FILE));
-  const blockers = await readIfPresent(join(outDir, BLOCKER_PAGES_FILE));
-  if (set === null || blockers === null) return null;
-  return {
-    facts: parseSiteHeaderSet(set).facts,
-    blockers: blockerPagesSchema.parse(JSON.parse(blockers)),
-  };
-}
-
-/** Leave this build's scan for the next incremental build. */
-export async function writeCspScan(
-  outDir: string,
-  setJson: string,
-  scanner: CspScanner,
-): Promise<void> {
-  await writeFile(join(outDir, SECURITY_HEADERS_BUILD_FILE), setJson, "utf8");
-  await writeFile(join(outDir, BLOCKER_PAGES_FILE), JSON.stringify(scanner.blockerPages()), "utf8");
 }

@@ -13,34 +13,13 @@
 export type ActorKind = "human" | "ai" | "plugin" | "system";
 
 /**
- * #1495 — the public page URLs of the build that is live, for a plugin
- * render that republishes into it (a plugin-data build). Host-side only:
- * it never crosses into plugin code.
+ * Which imported rows a plugin call a build makes shows
+ * (docs/data-imports.md): the ones the build of run `runId` carries. No
+ * plugin call shows the live release: the plugin-data build renders its
+ * regions with core's page-data reader (view `live`) and runs no plugin
+ * code.
  */
-export interface LiveBuildUrls {
-  /** pageId → the URL the live build shipped (its routing manifest). */
-  readonly urls: ReadonlyMap<string, string>;
-  /** Filled as the render asks for pages the live build does not ship. */
-  readonly unknownPageIds: Set<string>;
-  /**
-   * The errors the host threw for those refusals. Identity tells a refusal
-   * from any other error the render throws: `ctx.cms` runs in the host's
-   * process (the sandbox has no `ctx.cms`), and plugin code has no handle
-   * on this set.
-   */
-  readonly refusals: WeakSet<Error>;
-}
-
-/** Starts the message of a {@link LiveBuildUrls} refusal; the host marks those errors by it. */
-export const LIVE_BUILD_REFUSAL = "LiveBuildPageRefused:";
-
-/**
- * Which imported rows a render shows (docs/data-imports.md): the ones the
- * build of run `runId` carries, or the ones the live release shows.
- */
-export type RenderImportView =
-  | { readonly kind: "build"; readonly runId: string }
-  | { readonly kind: "live" };
+export type RenderImportView = { readonly kind: "build"; readonly runId: string };
 
 export interface ExecutionContext {
   readonly actorId: string;
@@ -75,19 +54,6 @@ export interface ExecutionContext {
    * the render invocation only.
    */
   readonly renderSiteBaseUrl?: string;
-  /**
-   * #1495 — set on a plugin-data build's render: `pages.resolve_public_urls`
-   * answers from these URLs instead of main, because a tick publishes
-   * nothing a human did not. Set by the plugin host only.
-   */
-  readonly renderLiveUrls?: LiveBuildUrls;
-  /**
-   * Set on a build's render: which imported rows core operations show
-   * (docs/data-imports.md). A build shows what its own run carries; a
-   * plugin-data build what the live release shows. Unset: the editors'
-   * draft. Set by the plugin host only.
-   */
-  readonly renderImportView?: RenderImportView;
   /**
    * #1705 — whom a plugin's private-storage snapshot names when that is
    * not the caller (`actorId`, the plugin's own actor): the host system

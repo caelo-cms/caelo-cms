@@ -17,6 +17,7 @@
  * than any other untrusted data.
  */
 
+import { clippedTextMeasurementSchema } from "@caelo-cms/shared";
 import { SAMPLE_ROLES } from "@caelo-cms/site-importer";
 import { z } from "zod";
 
@@ -121,6 +122,8 @@ export const captureOpSchema = z.discriminatedUnion("kind", [
       height: sizeSchema,
       fullPage: z.boolean(),
       selector: z.string().min(1).max(300).optional(),
+      /** Also measure text cut off in its box (`measureClippedText`) in the same render. */
+      measureClippedText: z.boolean().optional(),
     })
     .strict(),
 ]);
@@ -190,6 +193,8 @@ export const captureResultSchema = z.discriminatedUnion("kind", [
       renderedHtml: htmlSchema.optional(),
       visibleHtml: htmlSchema.optional(),
       hiddenRemoved: z.number().int().min(0).optional(),
+      /** The preview capture's clipped-text measurement, when the op asked for it. */
+      clippedText: clippedTextMeasurementSchema.optional(),
     })
     .strict(),
   z

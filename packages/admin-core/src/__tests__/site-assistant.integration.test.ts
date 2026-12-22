@@ -39,6 +39,7 @@ import { stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
 import { inProcessJobLauncher } from "../reporting-jobs/in-process.js";
 import { setInProcessJobLauncher } from "../reporting-jobs/launcher.js";
+import { wipePluginTableRows } from "./fixtures/plugin-table-rows.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL as string;
@@ -179,6 +180,8 @@ beforeAll(async () => {
     testPlugins: PLUGINS.map((definition) => ({ definition })),
   });
   expect(report.failed).toEqual([]);
+  // Epic #1893 — its tables outlive a run in every database: start from none.
+  await wipePluginTableRows([ADMIN_URL, PUBLIC_URL, STAGING_URL], "site-assistant");
   ({ prices: pricesId, contact: contactId } = await pages());
 
   // A Stage's site-search index: its run and its ready release in the staging store.
@@ -249,6 +252,7 @@ afterAll(async () => {
       await tx`DELETE FROM collection_releases WHERE run_id = ${runId}::uuid`;
       await tx`DELETE FROM deploy_runs WHERE id = ${runId}::uuid`;
     });
+  await wipePluginTableRows([ADMIN_URL, PUBLIC_URL, STAGING_URL], "site-assistant");
   await removeSite();
   for (const r of restore.reverse()) await r();
   for (const [k, v] of Object.entries(envBefore)) {
@@ -425,7 +429,10 @@ describe("the site assistant on the admin side (#1655)", () => {
       await tx.unsafe("SET LOCAL caelo.actor_kind = 'plugin'");
       await tx`SELECT set_config('caelo.plugin_id', ${id}, true)`;
       await tx`DELETE FROM plugin_site_assistant.gaps`;
+      await tx`DELETE FROM plugin_site_assistant.feedback`;
     });
+    // Epic #1893 — visitors' ratings wait outside, in the public database;
+    // the batch collects them into the admin before it reads them.
     await onDb(PUBLIC_URL, async (tx) => {
       await tx.unsafe("SET LOCAL caelo.actor_kind = 'plugin'");
       await tx`SELECT set_config('caelo.plugin_id', ${id}, true)`;
@@ -463,6 +470,11 @@ describe("the site assistant on the admin side (#1655)", () => {
     expect(gaps.gaps).toHaveLength(1);
     expect(gaps.gaps[0]?.words).toContain("schweiz");
     expect(gaps.gaps[0]?.samples.length).toBeGreaterThan(0);
+    await onDb(ADMIN_URL, async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'plugin'");
+      await tx`SELECT set_config('caelo.plugin_id', ${id}, true)`;
+      await tx`DELETE FROM plugin_site_assistant.feedback`;
+    });
     await onDb(PUBLIC_URL, async (tx) => {
       await tx.unsafe("SET LOCAL caelo.actor_kind = 'plugin'");
       await tx`SELECT set_config('caelo.plugin_id', ${id}, true)`;

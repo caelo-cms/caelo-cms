@@ -46,6 +46,8 @@ describe("staticFilePathIssue", () => {
     ["robots.txt", "/robots.txt"],
     ["robots.txt, other case", "/ROBOTS.txt"],
     ["the sitemap", "/sitemap.xml"],
+    ["a part of the sitemap", "/sitemap-pages-ab.xml"],
+    ["the one part of a small sitemap", "/sitemap-pages.xml"],
     ["the routing manifest", "/routing-manifest.json"],
     ["a hidden file", "/.env"],
     ["a hidden folder", "/.git/config"],

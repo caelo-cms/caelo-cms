@@ -76,7 +76,11 @@ import { findServiceUrl, lookupFailure, resolveGcpResourceName } from "./upgrade
 import { createIapHealthProbe, type HealthProbe } from "./upgrade/health.js";
 import { createReleaseImageForms, platformDigestsOf } from "./upgrade/image-forms.js";
 import { httpsLoadBalancerGet } from "./upgrade/load-balancer-get.js";
-import { recordRolledDigests } from "./upgrade/record-rolled.js";
+import {
+  type RecordRolledOutcome,
+  recordRolledDigests,
+  unrecordedRecords,
+} from "./upgrade/record-rolled.js";
 import {
   canonicalReleaseTag,
   ensureCosignAvailable,
@@ -661,7 +665,7 @@ async function upgradeLockedInstall(
   const run: GcloudRunner = gcloud;
   const http = fetch as unknown as HttpFetch;
   // #860 — a roll whose records could not be written is a failed upgrade.
-  let recorded = true;
+  let unrecorded: readonly string[] = [];
   const rolled = await upgradeGcpInstall(
     {
       provider,
@@ -690,28 +694,27 @@ async function upgradeLockedInstall(
         runMigrationsViaCloudRunJob({ projectId, region, imageOverride: imageRef }, { run }),
       healthProbe: (plan, context) => gcpHealthProbe(run, http, plan, context),
       recordDigests: async (digests) => {
-        recorded = await recordRolledRelease(
+        const records = await recordRolledRelease(
           installId,
           provider,
           digests,
           // #696 — the version the upgrader job judges later updates by.
           canonicalReleaseTag(targetTag)?.replace(/^v/, "") ??
             (await releaseVersionForDigest(run, "admin", digests.admin)),
+          // This machine's install dir and stack work dir persist.
+          { runsIn: "operator-machine" },
         );
+        unrecorded = unrecordedRecords(records);
       },
       resolveOpsImage: resolveOpsImageRef,
       recordInfraContractVersion: (version) => recordInfraContractVersion(installId, version),
       provisionerIdentity: () => upgradeKeylessProvisioner(installId, projectId),
     },
   );
-  if (rolled && !recorded) {
-    log.error(
-      red(
-        "The new release serves, but the upgrade could not record it (see above). Apply the fixes above; until then this upgrade counts as failed.",
-      ),
-    );
+  if (rolled && unrecorded.length > 0) {
+    log.error(red(unrecordedUpgradeMessage(unrecorded)));
   }
-  const ok = rolled && recorded;
+  const ok = rolled && unrecorded.length === 0;
   // #696 — upgrade never moves Pulumi state; it says how to.
   const stateNotice = localStateNotice(meta);
   if (stateNotice) note(stateNotice, "Pulumi state is on this machine");
@@ -767,21 +770,37 @@ async function gcpHealthProbe(
 }
 
 /**
+ * The terminal upgrade's last line when the release serves but `unrecorded`
+ * (upgrade/record-rolled.ts `unrecordedRecords`) could not be written: it
+ * names each record, so the operator applies the fix printed for that one.
+ */
+function unrecordedUpgradeMessage(unrecorded: readonly string[]): string {
+  return `The new release serves, but the upgrade could not record it in ${unrecorded.join(" and ")}. Apply the fix printed above for each; until then this upgrade counts as failed.`;
+}
+
+/**
  * Record the digests just rolled (upgrade/record-rolled.ts), wired to this
- * install's install.json and Pulumi stack. The converge job (#819,
- * converge-job-gcp.ts) records through the same function as the terminal.
+ * install's install.json and, on the operator's machine, its Pulumi stack
+ * config in that machine's work dir. The converge job (#819,
+ * converge-job-gcp.ts) records through the same function from its
+ * container (`runsIn: "job-container"`): no stack pin, since its work dir
+ * dies with the container, and no local path in a message, since nobody
+ * can open it.
  *
- * @param manifest - the verified manifest of the rolled release, when the
- *   caller holds it: its signed platform digests save the index lookup
- * @returns whether every record was written; false fails the upgrade.
+ * @param opts.manifest - the verified manifest of the rolled release, when
+ *   the caller holds it: its signed platform digests save the index lookup
+ * @returns each record's result; `rolledRecordsOk` false fails the upgrade.
  */
 export async function recordRolledRelease(
   installId: string,
   provider: "gcp" | "gcp-firebase",
   digests: ImageDigests,
   releaseVersion: string | null,
-  manifest?: ReleaseManifest | null,
-): Promise<boolean> {
+  opts: {
+    readonly runsIn: "operator-machine" | "job-container";
+    readonly manifest?: ReleaseManifest | null;
+  },
+): Promise<RecordRolledOutcome> {
   // The local copy always names where the state lives (install-state.ts
   // stateStoreFor), and reading it cannot fail on bucket access.
   const local = readLocalMetadata(installId);
@@ -789,7 +808,7 @@ export async function recordRolledRelease(
   // #1025 — record the linux/amd64 forms Cloud Run reports next to the
   // indexes. Not knowing them is no failed upgrade: the upgrader job then
   // reads the index from the release registry itself.
-  const platform = await platformDigestsOf(digests, createReleaseImageForms(), manifest);
+  const platform = await platformDigestsOf(digests, createReleaseImageForms(), opts.manifest);
   if (!platform.ok) {
     log.warn(
       yellow(
@@ -800,24 +819,29 @@ export async function recordRolledRelease(
   return recordRolledDigests(digests, releaseVersion, {
     recordInstall: (d, v) =>
       recordImageDigests(installId, d, v, platform.ok ? platform.platformDigests : null),
-    pinStack: async (d) => {
-      const meta = readMetadata(installId);
-      if (!meta) throw new Error(`no install.json for '${installId}'`);
-      const backend: ResolvedBackend = resolveBackend(meta, {
-        installRoot: installRoot(installId),
-        readPassphrase: () => readSecret(installId, "pulumi-passphrase"),
-      });
-      const { writeImageDigestsToStack } = await import("./wizards/gcp-pulumi.js");
-      return writeImageDigestsToStack({
-        installRoot: installRoot(installId),
-        backend,
-        provider,
-        digests: d,
-      });
-    },
-    stackRecovery: (d) => stackConfigRecovery(installId, local ?? {}, provider, d),
+    stack:
+      opts.runsIn === "job-container"
+        ? null
+        : {
+            pin: async (d) => {
+              const meta = readMetadata(installId);
+              if (!meta) throw new Error(`no install.json for '${installId}'`);
+              const backend: ResolvedBackend = resolveBackend(meta, {
+                installRoot: installRoot(installId),
+                readPassphrase: () => readSecret(installId, "pulumi-passphrase"),
+              });
+              const { writeImageDigestsToStack } = await import("./wizards/gcp-pulumi.js");
+              return writeImageDigestsToStack({
+                installRoot: installRoot(installId),
+                backend,
+                provider,
+                digests: d,
+              });
+            },
+            recovery: (d) => stackConfigRecovery(installId, local ?? {}, provider, d),
+          },
     installJsonLocation: bucket
-      ? `gs://${bucket}/${OPS_INSTALL_PREFIX}/install.json (and ${join(installRoot(installId), "install.json")})`
+      ? `gs://${bucket}/${OPS_INSTALL_PREFIX}/install.json${opts.runsIn === "job-container" ? "" : ` (and ${join(installRoot(installId), "install.json")})`}`
       : join(installRoot(installId), "install.json"),
     log: {
       info: (m) => log.info(dim(m)),

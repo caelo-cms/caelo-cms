@@ -91,6 +91,8 @@ export interface DeployRunBeat {
   readonly publication: "renewed" | "lost" | "not-held";
   /** The live-release lease (live-release-lock.ts), when the run holds (or held) it. */
   readonly liveRelease: "renewed" | "lost" | "not-held";
+  /** #1877 — the lease of a staging slot (staging-slot-pin.ts), when the run holds (or held) one. */
+  readonly slotPin: "renewed" | "lost" | "not-held";
 }
 
 /**
@@ -105,6 +107,7 @@ export class DeployRunHeartbeat {
   readonly #timer: ReturnType<typeof setInterval>;
   #expectsPublication = false;
   #expectsLiveRelease = false;
+  #expectsSlotPin = false;
   #inFlight: Promise<void> | null = null;
 
   /**
@@ -119,6 +122,7 @@ export class DeployRunHeartbeat {
       // "not-held" after the acquisition, and says nothing about the lease.
       const expectsPublication = this.#expectsPublication;
       const expectsLiveRelease = this.#expectsLiveRelease;
+      const expectsSlotPin = this.#expectsSlotPin;
       this.#inFlight = beat()
         .then((r) => {
           if (r === null) return;
@@ -127,6 +131,8 @@ export class DeployRunHeartbeat {
             this.#lose("its staging-publication lease lapsed");
           } else if (expectsLiveRelease && r.liveRelease !== "renewed") {
             this.#lose("its live-release lease lapsed");
+          } else if (expectsSlotPin && r.slotPin !== "renewed") {
+            this.#lose("its staging-slot lease lapsed");
           }
         })
         .catch((e: unknown) => {
@@ -153,6 +159,11 @@ export class DeployRunHeartbeat {
   /** From now on (or no longer) a beat must also keep the live-release lease. */
   expectLiveRelease(held: boolean): void {
     this.#expectsLiveRelease = held;
+  }
+
+  /** #1877 — from now on (or no longer) a beat must also keep the staging-slot lease. */
+  expectSlotPin(held: boolean): void {
+    this.#expectsSlotPin = held;
   }
 
   #lose(reason: string): void {

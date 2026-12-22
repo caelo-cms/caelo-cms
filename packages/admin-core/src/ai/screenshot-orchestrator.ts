@@ -26,6 +26,8 @@
  * holds in practice.
  */
 
+import type { ClippedTextResult } from "./tools/_clipped-text-report.js";
+
 /**
  * Capture formats the browser-side ChatPanel may upload. JPEG became
  * the default in the run #9 CI fix (issue #262): a full-viewport PNG
@@ -74,6 +76,12 @@ export interface ScreenshotImage {
   base64: string;
   mediaType: ScreenshotMediaType;
   meta?: ScreenshotCaptureMeta;
+  /**
+   * Text cut off in its box, measured by the operator's browser on the
+   * capture frame (`measureClippedText`), or why it is missing. Absent for
+   * a tab still running a client from before the measurement.
+   */
+  clippedText?: ClippedTextResult;
 }
 
 interface PendingCapture {

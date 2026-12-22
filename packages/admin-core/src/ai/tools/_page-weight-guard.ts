@@ -20,6 +20,8 @@
  * Pure: the caller reads the catalog once for every write guard.
  */
 
+import { listRenderCount } from "@caelo-cms/shared";
+
 /** A module as the guard reads it from `modules.list`. */
 export interface WeightGuardModule {
   readonly id: string;
@@ -50,12 +52,6 @@ function listFields(m: WeightGuardModule): ListField[] {
   return out;
 }
 
-/** How often the template opens a section over `field` (`{{#field}}`). */
-function sectionCount(html: string, field: string): number {
-  const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return [...html.matchAll(new RegExp(`\\{\\{\\s*#\\s*${escaped}\\s*\\}\\}`, "g"))].length;
-}
-
 /**
  * Hints for the written modules.
  *
@@ -73,7 +69,8 @@ export function pageWeightHints(
   const said = new Set<string>();
   for (const m of catalog.filter((x) => moduleIds.includes(x.id))) {
     for (const field of listFields(m)) {
-      const loops = sectionCount(m.html, field.name);
+      // A loop inside a window (`{{#field.after_10}}`) writes only the window's entries.
+      const loops = listRenderCount(m.html, field.name);
       if (loops >= 2) {
         hints.push(
           `the html of "${m.displayName}" iterates the list field \`${field.name}\` ${loops} times — every entry is written into each page ${loops} times. Iterate it ONCE: one <nav> serves desktop and mobile; collapse it with data-caelo-ui="mobile-nav" and CSS instead of a second {{#${field.name}}} loop (Stage blocks this: structure/repeated-render)`,

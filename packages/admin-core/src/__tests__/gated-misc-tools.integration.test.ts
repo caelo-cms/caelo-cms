@@ -6,7 +6,6 @@
  *   - tune_rate_limit       → queues a gateway rate-limit proposal
  *   - cancel_proposal       → withdraws a proposal the same actor queued
  *   - revert_chat_changes   → clean refusal for an unknown chat session
- *   - add_plugin_to_page    → clean refusal for an unloaded plugin
  *   - submit_plugin         → Tier-2 submit lands `awaiting_activation`
  *   - add_import_page_notes → records notes on a staged import page
  * Real Postgres (§6).
@@ -16,7 +15,6 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
-import { addPluginToPageTool } from "../ai/tools/add-plugin-to-page.js";
 import { cancelProposalTool } from "../ai/tools/cancel-proposal.js";
 import type { ToolContext } from "../ai/tools/dispatch.js";
 import { addImportPageNotesTool } from "../ai/tools/import-run-report.js";
@@ -69,18 +67,15 @@ const helloManifest = {
   slug: PLUGIN_SLUG,
   version: "0.0.1",
   tier: 2,
-  schema: {
+  manifestFormat: 2,
+  tables: {
     greetings: {
-      id: "uuid",
-      page_id: "string",
-      locale: "string",
-      message: "string",
-      created_at: "timestamp",
+      description: "Greetings.",
+      columns: { page_id: "string", locale: "string", message: "string" },
+      direction: { adminOnly: { draft: true } },
     },
   },
-  tableKinds: { greetings: "visitor-state" },
   operations: ["submit", "list"],
-  hasStaticRender: false,
 };
 const helloSource = `
 import { definePlugin } from "@caelo-cms/plugin-sdk";
@@ -88,19 +83,17 @@ export default definePlugin({
   slug: "${PLUGIN_SLUG}",
   version: "0.0.1",
   tier: 2,
-  schema: {
+  manifestFormat: 2,
+  tables: {
     greetings: {
-      id: "uuid",
-      page_id: "string",
-      locale: "string",
-      message: "string",
-      created_at: "timestamp",
+      description: "Greetings.",
+      columns: { page_id: "string", locale: "string", message: "string" },
+      direction: { adminOnly: { draft: true } },
     },
   },
-  tableKinds: { greetings: "visitor-state" },
   operations: {
-    submit: async ({ query }, data) => query.insert("greetings", data),
-    list: async ({ query }, args) => query.list("greetings", args),
+    submit: async ({ adminQuery }, data) => adminQuery.insert("greetings", data),
+    list: async ({ adminQuery }, args) => adminQuery.list("greetings", args),
   },
 });
 `;
@@ -225,23 +218,6 @@ describe("revert_chat_changes", () => {
     );
     expect(r.ok).toBe(false);
     expect(r.content).toContain("revert_chat_changes");
-  });
-});
-
-describe("add_plugin_to_page", () => {
-  it("refuses cleanly when the plugin is not loaded", async () => {
-    const r = await addPluginToPageTool.handler(
-      SYSTEM,
-      {
-        pageId: "cccc1111-2222-4333-8444-555566667777",
-        pluginSlug: "no-such-plugin-zzz",
-        blockName: "content",
-        position: "bottom",
-      },
-      toolCtx(),
-    );
-    expect(r.ok).toBe(false);
-    expect(r.content).toContain("not loaded");
   });
 });
 

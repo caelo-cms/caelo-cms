@@ -9,7 +9,12 @@ import {
 } from "@caelo-cms/shared";
 import { referenceFindings } from "../quality/checks/references.js";
 import type { LinkTargets } from "./link-targets.js";
-import { type ReferenceCheckEnv, scanReferenceIntegrity } from "./reference-integrity.js";
+import {
+  findReferenceIssues,
+  type ReferenceCheckEnv,
+  referenceIssuesUnder,
+  scanReferenceIntegrity,
+} from "./reference-integrity.js";
 import type {
   ReferenceSourceModel,
   SourceListType,
@@ -957,5 +962,56 @@ describe("list references (epic #1107)", () => {
     expect(findings.map((f) => [f.ruleId, f.severity, f.pageId])).toEqual([
       ["references/missing-term", "error", ABOUT],
     ]);
+  });
+});
+
+describe("one scan answers both gates (#1873)", () => {
+  const variants = new Map([
+    [HOME, { variant: "en", group: "home" }],
+    [DE_HOME, { variant: "de", group: "home" }],
+    [ABOUT, { variant: "en", group: "about" }],
+    [DRAFT, { variant: "en", group: "soon" }],
+  ]);
+  const mixed = (): ReferenceSourceModel => {
+    const a = placed(ABOUT, `caelo:page/${GONE}`, 1);
+    const b = placed(DE_HOME, `caelo:page/${ABOUT}`, 2);
+    const c = placed(HOME, `caelo:page/${DRAFT}#x`, 3);
+    const d = placed(DRAFT, "/about", 4);
+    const e = placed(HOME, "/nowhere-at-all", 5);
+    const all = [a, b, c, d, e];
+    return model({
+      modules: new Map(all.flatMap((x) => [...(x.modules ?? new Map())])),
+      instances: new Map(all.flatMap((x) => [...(x.instances ?? new Map())])),
+      placements: all.flatMap((x) => x.placements ?? []),
+    });
+  };
+
+  it("the Stage's findings under Publish live's policy are exactly Publish live's own scan", () => {
+    for (const pageVariants of [undefined, variants]) {
+      const index = (env: ReferenceCheckEnv) =>
+        createSiteLinkIndex({
+          pages: targets.pages,
+          media: [],
+          env,
+          pageUrlStyle: "directory",
+          ...(pageVariants ? { pageVariants } : {}),
+        });
+      const m = mixed();
+      const findings = findReferenceIssues({ model: m, lookup, targets, index: index("staging") });
+      for (const env of ["staging", "production"] as const) {
+        const own = scanReferenceIntegrity({ model: m, lookup, targets, index: index(env), env });
+        // Same issues, same order, same fields in the same order.
+        expect(JSON.stringify(referenceIssuesUnder(findings, env))).toBe(JSON.stringify(own));
+      }
+      // The mix covers every policy difference between the two gates.
+      const severities = (env: ReferenceCheckEnv) =>
+        referenceIssuesUnder(findings, env).map((i) => `${i.problem}:${i.severity}`);
+      expect(severities("staging")).toContain("unpublished-target:warning");
+      expect(severities("production")).toContain("unpublished-target:block");
+      if (pageVariants) {
+        expect(severities("staging")).toContain("variant-missing:warning");
+        expect(severities("production")).toContain("variant-missing:block");
+      }
+    }
   });
 });

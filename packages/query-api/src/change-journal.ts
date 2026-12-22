@@ -223,6 +223,8 @@ function filterSql(filter: JournalFilter, alias = "ec") {
 
 /** The bounds of a `pg_snapshot` that decide which journal rows it has not seen. */
 interface SnapshotBounds {
+  /** Oldest xid still in flight when it was taken (xid8, as text). */
+  readonly xmin: string;
   /** First xid the snapshot has not seen started (xid8, as text). */
   readonly xmax: string;
   /** Xids in flight when it was taken, all below xmax (xid8, as text). */
@@ -238,8 +240,9 @@ const SNAPSHOT_TEXT = /^(\d{1,20}):(\d{1,20}):((?:\d{1,20})(?:,\d{1,20})*)?$/;
  */
 function snapshotBounds(snapshot: string): SnapshotBounds {
   const m = SNAPSHOT_TEXT.exec(snapshot);
-  if (!m?.[2]) throw new Error(`change journal: not a pg_snapshot: ${JSON.stringify(snapshot)}`);
-  return { xmax: m[2], xip: m[3] ? m[3].split(",") : [] };
+  if (!m?.[1] || !m[2])
+    throw new Error(`change journal: not a pg_snapshot: ${JSON.stringify(snapshot)}`);
+  return { xmin: m[1], xmax: m[2], xip: m[3] ? m[3].split(",") : [] };
 }
 
 /**
@@ -276,11 +279,48 @@ export function snapshotFollows(
 }
 
 /**
+ * #1843 — the newest journal row the reader sees: its transaction id as
+ * text, null for an empty journal. A subquery to put in a statement that
+ * runs anyway: it reads backwards through the primary key, the same plan
+ * whatever the journal holds, so it needs no parameters and no custom plan.
+ */
+export const journalHeadSql: SQL = sql`(SELECT ec.xid::text FROM entity_changes ec ORDER BY ec.xid DESC LIMIT 1)`;
+
+/**
+ * #1843 — the newest transaction id garbage collection deleted journal rows
+ * up to ({@link collectJournalGarbage}), as text, null when it deleted none.
+ * A subquery like {@link journalHeadSql}, through the horizon's index.
+ */
+export const journalHorizonSql: SQL = sql`(SELECT h.horizon::text FROM entity_change_horizons h ORDER BY h.horizon DESC LIMIT 1)`;
+
+/**
+ * Whether `snapshot` has seen every journal row there is, and none was
+ * deleted unseen: it had no transaction in flight, the newest row (`head`,
+ * {@link journalHeadSql}) is older than its xmax, and garbage collection
+ * deleted nothing at or after its xmin (`horizon`, {@link journalHorizonSql}:
+ * a row deleted since would no longer show at the head). False when it had
+ * a transaction in flight, whose rows may lie below the head: ask
+ * {@link journalSeenBy} then, or treat it as not caught up.
+ */
+export function snapshotCoversJournal(
+  snapshot: string,
+  journal: { readonly head: string | null; readonly horizon: string | null },
+): boolean {
+  const s = snapshotBounds(snapshot);
+  return (
+    s.xip.length === 0 &&
+    (journal.head === null || BigInt(journal.head) < BigInt(s.xmax)) &&
+    (journal.horizon === null || BigInt(journal.horizon) < BigInt(s.xmin))
+  );
+}
+
+/**
  * The journal rows a snapshot has not seen, as a FROM item: those of a
  * transaction at or after its xmax, or of one in flight when it was taken
  * (its xip list, all below xmax), plus `ownXid`'s when given. That is
  * exactly `NOT pg_visible_in_snapshot` for the rows a reader can see, read
- * through the primary key as at most three index ranges.
+ * through the primary key as index ranges: one from xmax, one per
+ * in-flight xid, and the own xid's.
  *
  * The bounds are statement parameters, never values the statement derives
  * from the snapshot (a CTE column, a scalar subquery over it): a custom
@@ -302,10 +342,15 @@ export function snapshotFollows(
  */
 function unseenRows(bounds: SnapshotBounds, ownXid: string | null = null) {
   const ranges = [sql`SELECT * FROM entity_changes WHERE xid >= ${bounds.xmax}::xid8`];
-  if (bounds.xip.length > 0) {
-    ranges.push(
-      sql`SELECT * FROM entity_changes WHERE xid = ANY(${arrayLiteral(bounds.xip)}::xid8[])`,
-    );
+  // One equality per in-flight xid, never `xid = ANY(…)`: under the
+  // caller's kind filter (`kind = ANY(…)`), Postgres 16 may scan
+  // `(kind, xid)` by the kind alone and test an xid list as a filter,
+  // reading every row of the kind back to the GC horizon whenever its
+  // statistics hold few rows of that kind (#2043; 17 makes both index
+  // conditions). An equality on the second column is an index condition
+  // on every major, beside the kinds on the first.
+  for (const xid of bounds.xip) {
+    ranges.push(sql`SELECT * FROM entity_changes WHERE xid = ${xid}::xid8`);
   }
   // The marked transaction's own rows: Postgres counts its own xid as
   // visible in its snapshots, but a later write by it must still
@@ -328,13 +373,17 @@ function unseenRows(bounds: SnapshotBounds, ownXid: string | null = null) {
  * result on every freshness check: three sequential scans, 16,947 buffers
  * per call over 315,000 rows, on a database already at its CPU share.
  *
+ * The same holds for any statement whose right plan depends on how many
+ * values an array parameter carries (the Stage's read of the entities
+ * under its pending headers, `draft.ts`): the generic plan assumes ten.
+ *
  * `SET LOCAL` keeps the switch inside the caller's transaction. It goes
  * back to the server's setting after the statement, so the caller's later
  * statements keep their cached plans. If the statement fails, the
  * transaction is aborted and the setting ends with it, so it is not
  * restored then (a restore would fail too and hide the error).
  */
-async function executeWithCustomPlan(
+export async function executeWithCustomPlan(
   tx: TransactionRunner,
   statement: SQL,
 ): Promise<Awaited<ReturnType<TransactionRunner["execute"]>>> {
@@ -443,6 +492,78 @@ export async function checkJournalMark(
   };
 }
 
+/**
+ * #1843 — has each cursor of `cursors` taken in every journal row `mark`
+ * saw? It has when no journal row of a transaction visible in `mark` lies
+ * among the rows it has not seen ({@link unseenRows}); a transaction that
+ * journaled nothing holds nothing. The Stage audit holds until each draft
+ * subscriber's cursor has processed the journal up to the audit's mark. A
+ * cursor garbage collection passed (`horizon` at or after its xmin,
+ * {@link journalHorizonSql}) has not: rows it never saw may be gone, and
+ * its consumer rebuilds first (`needsRebuild`).
+ *
+ * One statement for all of them, and none when each has seen every
+ * transaction the mark saw. The rows are looked up through the primary
+ * key, with both snapshots' bounds as statement parameters under a custom
+ * plan ({@link executeWithCustomPlan}): the audit's hold took them from
+ * the cursor and mark columns inside its statement, and its check of the
+ * cursor's in-flight ids could not use the index, so it read the whole
+ * journal on every audit wait, 631,000 rows and 13,000 buffers per call
+ * at 3,620 pages (#1845's flow budget).
+ *
+ * @returns per cursor, in order, whether it has
+ */
+export async function journalSeenBy(
+  tx: TransactionRunner,
+  cursors: readonly string[],
+  mark: string,
+  horizon: string | null,
+): Promise<boolean[]> {
+  const until = snapshotBounds(mark);
+  const untilXmax = BigInt(until.xmax);
+  const untilInFlight = new Set(until.xip);
+  const out: boolean[] = [];
+  const checks: { readonly at: number; readonly unseen: SQL }[] = [];
+  for (const cursor of cursors) {
+    const s = snapshotBounds(cursor);
+    if (horizon !== null && BigInt(horizon) >= BigInt(s.xmin)) {
+      out.push(false);
+      continue;
+    }
+    const ranges: SQL[] = [];
+    // At or past its xmax, below the mark's and not in flight for it.
+    if (BigInt(s.xmax) < untilXmax) {
+      ranges.push(sql`SELECT 1 FROM entity_changes
+        WHERE xid >= ${s.xmax}::xid8 AND xid < ${until.xmax}::xid8
+          AND pg_visible_in_snapshot(xid, ${mark}::pg_snapshot)`);
+    }
+    // In flight for it: only those the mark saw committed hold a row it saw.
+    const inFlight = s.xip.filter((x) => BigInt(x) < untilXmax && !untilInFlight.has(x));
+    if (inFlight.length > 0) {
+      ranges.push(
+        sql`SELECT 1 FROM entity_changes WHERE xid = ANY(${arrayLiteral(inFlight)}::xid8[])`,
+      );
+    }
+    out.push(ranges.length === 0);
+    if (ranges.length > 0)
+      checks.push({ at: out.length - 1, unseen: sql.join(ranges, sql` UNION ALL `) });
+  }
+  if (checks.length === 0) return out;
+  const rows = (await executeWithCustomPlan(
+    tx,
+    sql`SELECT ${sql.join(
+      checks.map((c, i) => sql`NOT EXISTS (${c.unseen}) AS ${sql.raw(`s${i}`)}`),
+      sql`, `,
+    )}`,
+  )) as unknown as Record<string, boolean>[];
+  const row = rows[0];
+  if (!row) throw new Error("journalSeenBy: the journal query returned no row");
+  checks.forEach((c, i) => {
+    out[c.at] = row[`s${i}`] === true;
+  });
+  return out;
+}
+
 /** What a consumer read returned, plus the token that commits it. */
 export interface ChangeBatch {
   readonly changes: readonly JournalChange[];
@@ -544,6 +665,21 @@ export async function finishConsumerRebuild(
     RETURNING 1
   `)) as unknown as unknown[];
   if (rows.length === 0) throw unknownConsumer(name);
+}
+
+/**
+ * Epic #1872 (#1878) — whether a consumer's rebuild is pending, and its
+ * cursor; null when the consumer does not exist.
+ */
+export async function consumerRebuildState(
+  tx: TransactionRunner,
+  name: string,
+): Promise<{ readonly rebuildPending: boolean; readonly cursor: string } | null> {
+  const rows = (await tx.execute(sql`
+    SELECT rebuild_pending, cursor_snapshot::text AS cursor FROM change_consumers WHERE name = ${name}
+  `)) as unknown as { rebuild_pending: boolean; cursor: string }[];
+  const r = rows[0];
+  return r ? { rebuildPending: r.rebuild_pending, cursor: r.cursor } : null;
 }
 
 /**

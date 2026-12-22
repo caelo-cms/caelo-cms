@@ -107,6 +107,39 @@ export async function resolveGcpResourceName(
   return lookupFromListing(await run(args));
 }
 
+/**
+ * Every Cloud SQL instance of the project whose name starts with `prefix`,
+ * for a caller that must not act on a guess when there is more than one
+ * ({@link resolveGcpResourceName} takes the first).
+ */
+export async function listSqlInstanceNames(
+  run: GcloudRunner,
+  prefix: string,
+  projectId: string,
+): Promise<
+  | { readonly status: "listed"; readonly names: readonly string[] }
+  | Extract<GcpLookup, { readonly status: "error" }>
+> {
+  const r = await run([
+    "sql",
+    "instances",
+    "list",
+    "--project",
+    projectId,
+    "--filter",
+    `name~^${prefix}`,
+    "--format=value(name)",
+  ]);
+  if (!r.ok) {
+    return { status: "error", stderr: r.stderr, authExpired: isGcloudAuthError(r.stderr) };
+  }
+  const names = r.stdout
+    .split("\n")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return { status: "listed", names };
+}
+
 /** A Cloud Run lookup is regional; there is no default region to guess. */
 function requiredRegion(region: string | undefined): string {
   if (!region) throw new Error("a Cloud Run lookup needs the install region (install.json)");

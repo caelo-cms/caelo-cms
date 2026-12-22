@@ -12,8 +12,11 @@
  *      also the ratings plugin, which declares the `visitor_id` purpose
  *      (`functional`) and so is what makes the gateway store a visitor
  *      id at all — seed one published page whose
- *      module is a consent banner, and run the real static generator on it
- *      — the plugin's runtime is injected exactly as on a live build.
+ *      module is a consent banner, and run the real static generator — the
+ *      plugin's runtime is injected exactly as on a live build. A build
+ *      renders every page of the site (#1812), so it builds the pages other
+ *      specs left too; the browser spec runs in its own Playwright project
+ *      after the others, and `MEDIA_ROOT_DIR` names the admin's media store.
  *   2. Gateway side (public_role only, no cms_admin login, #635): the
  *      dispatch-only plugin host and `handleRequest`.
  *   3. Serve both on one port and print `READY <port> <pagePath>`. With
@@ -43,7 +46,6 @@ import {
   bootstrap,
   bootstrapDispatchOnly,
   localBuildPluginServices,
-  registerGatewayOperations,
   resetPluginHost,
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
@@ -60,6 +62,7 @@ import {
   invalidateGatewaySettings,
   setGatewayAdapter,
 } from "../src/server.js";
+import { requireAttached } from "./attached.js";
 
 function required(name: string): string {
   const v = process.env[name];
@@ -152,8 +155,18 @@ const before = await asSystem(async (tx) => {
   };
 });
 
+/**
+ * The build's run. The generator records the page-data region templates of
+ * every page it builds under its run (ratings' summary here), so the build
+ * needs a real `deploy_runs` row, as every build has; deleting the run
+ * deletes what it recorded.
+ */
+const build = { targetId: "", runId: "" };
+
 async function restore(): Promise<void> {
   await asSystem(async (tx) => {
+    if (build.runId) await tx`DELETE FROM deploy_runs WHERE id = ${build.runId}::uuid`;
+    if (build.targetId) await tx`DELETE FROM deploy_targets WHERE id = ${build.targetId}::uuid`;
     await tx`DELETE FROM page_modules WHERE page_id IN (SELECT id FROM pages WHERE slug LIKE ${`${PFX}%`})`;
     await tx`DELETE FROM pages WHERE slug LIKE ${`${PFX}%`}`;
     await tx`DELETE FROM content_instances WHERE module_id IN (SELECT id FROM modules WHERE display_name LIKE ${`${PFX}%`})`;
@@ -239,9 +252,20 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
     ],
   });
   if (!page.ok) throw new Error(`page: ${JSON.stringify(page.error)}`);
-  const pageId = (page.value as { pageId: string }).pageId;
 
-  const runId = `${PFX}-run`;
+  Object.assign(
+    build,
+    await asSystem(async (tx) => {
+      const [t] = (await tx`
+        INSERT INTO deploy_targets (env, name, out_dir) VALUES ('staging', ${`${PFX}-target`}, '/tmp/e2e-677')
+        RETURNING id::text AS id`) as { id: string }[];
+      const [r] = (await tx`
+        INSERT INTO deploy_runs (target_id, actor_id, status, started_at)
+        VALUES (${t?.id}::uuid, ${SYSTEM.actorId}::uuid, 'running', now())
+        RETURNING id::text AS id`) as { id: string }[];
+      return { targetId: t?.id ?? "", runId: r?.id ?? "" };
+    }),
+  );
   // The build gets an adapter (a pool) of its own, as in production: there
   // the generator subprocess holds its build transaction on its own pool
   // while the plugins answer in the admin's process on the admin's pool.
@@ -267,9 +291,8 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
             baseUrl: "http://localhost",
             robotsDefault: "noindex",
           },
-          runId,
+          runId: build.runId,
           repoRoot: root,
-          changedPageIds: [pageId],
           syncCurrent: false,
         }),
       // Same holder as the generator CLI (pool-guard.ts long-transaction
@@ -277,6 +300,10 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
       { holder: "static-generator.build" },
     )
     .finally(() => buildAdapter.close());
+  // What the whole-site build cost, for the Playwright job's log (#1812).
+  console.error(
+    `[consent-site] built ${built.pageCount} page(s), ${built.fileCount} file(s) in ${built.durationMs} ms`,
+  );
   // The admin publishes what the gateway serves from (#635). The plugin
   // registry is a release section (#1329): the live gateway attaches the
   // plugins of the state the live pointer names, which the admin's boot
@@ -301,7 +328,6 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
   });
   await gatewayAdapter.verifyRoles();
   const gatewayRegistry = new OperationRegistry();
-  registerGatewayOperations(gatewayRegistry);
   setGatewayAdapter(gatewayAdapter);
   invalidateGatewaySettings();
   const gatewayReport = await bootstrapDispatchOnly({
@@ -310,11 +336,7 @@ async function prepare(): Promise<{ buildDir: string; gatewayAdapter: DatabaseAd
     systemActorId: SYSTEM.actorId,
     testPlugins: PLUGINS.map((definition) => ({ definition })),
   });
-  if (gatewayReport.loaded.length !== PLUGINS.length) {
-    throw new Error(
-      `gateway did not attach ${SLUGS.join(" + ")}: ${JSON.stringify(gatewayReport)}`,
-    );
-  }
+  requireAttached(gatewayReport, SLUGS);
   return { buildDir: built.buildDir, gatewayAdapter };
 }
 
@@ -390,9 +412,7 @@ try {
     adminDatabaseUrl: ADMIN_URL,
     publicDatabaseUrl: PUBLIC_ADMIN_URL,
   });
-  await publishProjectionOnce(publisher, STAGING_ADAPTER, { comments: false }).finally(() =>
-    publisher.close(),
-  );
+  await publishProjectionOnce(publisher, STAGING_ADAPTER).finally(() => publisher.close());
   invalidateGatewaySettings();
 } catch (e) {
   server.stop(true);

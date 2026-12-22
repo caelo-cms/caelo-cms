@@ -651,7 +651,10 @@ smoke` of `ci.yml` finished on the PR's head commit (the newest attempt of
 each counts). If one is red, the paid job **fails** at once with "CI is red
 on this commit" instead of running — a skip would pass the required check
 and a later CI re-run to green would leave the suite unrun. Re-run this
-workflow (Re-run all jobs) after fixing CI. `workflow_run` was not used:
+workflow (Re-run all jobs) after fixing CI. A commit a newer push
+superseded is the exception: `ci.yml` cancels its CI run, and its plan
+reads those cancelled checks as "superseded" and skips, since the newer
+commit's run covers the PR. `workflow_run` was not used:
 it reports no check on the PR, and the required check name must stay.
 
 A paid run in flight is never cancelled by a new push — a cancelled run

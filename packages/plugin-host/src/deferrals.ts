@@ -46,11 +46,11 @@ import {
   isPluginDisabled,
   loadedPlugins,
   type RenderScope,
-  renderInvocation,
   runPluginOperation,
 } from "./dispatch.js";
 import { escapePluginText } from "./plugin-values.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
+import { type PreparedRenderCall, prepareRenderCall } from "./render-own-rows.js";
 import { assertAnswerSize, type RenderPointCall } from "./render-points.js";
 
 /**
@@ -120,13 +120,31 @@ export async function resolveModuleDeferrals(
     const label = `deferrals: ${lp.slug}.${operationName}`;
     let skipped = false;
     for (const chunk of chunks) {
-      const r = await runPluginOperation({
-        invocation: renderInvocation(scope),
-        pluginSlug: lp.slug,
-        operationName,
-        args: { moduleIds: chunk.map((m) => m.moduleId), modules: chunk },
-        maxAnswerBytes: DEFERRALS_CALL.maxAnswerBytes,
-      });
+      const moduleIds = chunk.map((m) => m.moduleId);
+      // #1843, #1880 — the plugin's declared rows for these modules, read
+      // once per chunk; the call reads nothing else.
+      let call: PreparedRenderCall;
+      try {
+        call = await prepareRenderCall(lp, "deferrals", moduleIds, scope, {
+          callArgs: { moduleIds, modules: chunk },
+        });
+      } catch (e) {
+        const reason = `${label}: its own rows could not be read: ${e instanceof Error ? e.message : String(e)}`;
+        if (reportPluginRenderFailure(scope, { slug: lp.slug, point: "deferrals", reason })) {
+          skipped = true;
+          break;
+        }
+        throw new Error(reason);
+      }
+      const r = call.outcome(
+        await runPluginOperation({
+          invocation: call.invocation,
+          pluginSlug: lp.slug,
+          operationName,
+          args: { moduleIds, modules: chunk, ...call.args },
+          maxAnswerBytes: DEFERRALS_CALL.maxAnswerBytes,
+        }),
+      );
       if (!r.ok) {
         const reason = `${label} failed: ${r.error.kind}: ${r.error.message}`;
         // #1087 — a preview shows the modules ungated and flags it; a build

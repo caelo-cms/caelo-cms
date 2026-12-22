@@ -135,8 +135,12 @@ async function sessionRow(sessionHash: string) {
   );
 }
 
+/** The release the last answered check found (a check that got an answer: no failure stored). */
 async function setLatest(version: string | null): Promise<void> {
-  await admin((tx) => tx`UPDATE release_check_cache SET latest_version = ${version} WHERE id = 1`);
+  await admin(
+    (tx) => tx`UPDATE release_check_cache SET latest_version = ${version}, failed_at = NULL,
+      failed_problem = NULL, failed_message = NULL WHERE id = 1`,
+  );
 }
 
 async function wipe(): Promise<void> {
@@ -342,6 +346,23 @@ describe("platform_updates.request rules", () => {
     expect(message(unknown)).toContain("not known yet");
   });
 
+  it("#2021: the Owner installs the known release while the last check failed", async () => {
+    // GitHub refused the last check; the release an earlier one found stays.
+    await admin(
+      (tx) => tx`
+        UPDATE release_check_cache
+           SET fetched_at = now(), failed_at = now(), failed_problem = 'rate_limited',
+               failed_message = 'GitHub is limiting how often this server may ask.'
+         WHERE id = 1`,
+    );
+    await stepUp(owner, ownerSession);
+    const r = await okValue<{ requestId: string }>(owner, "platform_updates.request", {
+      targetVersion: NEWEST,
+      sessionHash: ownerSession,
+    });
+    expect(r.requestId).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
   it("allows one request at a time; cancel works only while pending", async () => {
     await stepUp(owner, ownerSession);
     const { requestId } = await okValue<{ requestId: string }>(owner, "platform_updates.request", {
@@ -405,6 +426,83 @@ describe("platform_updates.request rules", () => {
       outcome: { started: true, execution: "x" },
     });
     expect(message(other)).toContain("No such update request of yours");
+  });
+});
+
+describe("the way to the newest release (#1993)", () => {
+  /** The release check's answer about the way, as checked from this release. */
+  async function setPath(path: unknown, from: string | null = CAELO_VERSION): Promise<void> {
+    await admin(
+      (tx) => tx`UPDATE release_check_cache
+        SET latest_update_path = (${path === null ? null : JSON.stringify(path)}::text)::jsonb,
+            infra_change_from = ${from}
+        WHERE id = 1`,
+    );
+  }
+
+  afterAll(async () => {
+    await setPath(null, null);
+  });
+
+  it("the status shows the stepping stones; the request's first line names them", async () => {
+    await setPath({ via: ["99.0.5"] });
+    const status = await okValue<{ updatePath: unknown }>(AI, "platform_updates.status", {});
+    expect(status.updatePath).toEqual({ via: ["99.0.5"] });
+    await stepUp(owner, ownerSession);
+    const { requestId } = await okValue<{ requestId: string }>(owner, "platform_updates.request", {
+      targetVersion: NEWEST,
+      sessionHash: ownerSession,
+      route: "converge",
+    });
+    const got = await okValue<{ events: { phase: string; message: string }[] }>(
+      AI,
+      "platform_updates.get",
+      { requestId },
+    );
+    expect(got.events[0]?.message).toContain(`It installs v99.0.5 first, then v${NEWEST}.`);
+  });
+
+  it("a way that stops at the stone for plugin approvals says so in the first line", async () => {
+    await setPath({ via: ["99.0.5"], holdForPlugins: ["forms"] });
+    const status = await okValue<{ updatePath: unknown }>(AI, "platform_updates.status", {});
+    expect(status.updatePath).toEqual({ via: ["99.0.5"], holdForPlugins: ["forms"] });
+    await stepUp(owner, ownerSession);
+    const { requestId } = await okValue<{ requestId: string }>(owner, "platform_updates.request", {
+      targetVersion: NEWEST,
+      sessionHash: ownerSession,
+    });
+    const got = await okValue<{ events: { phase: string; message: string }[] }>(
+      AI,
+      "platform_updates.get",
+      { requestId },
+    );
+    expect(got.events[0]?.message).toContain(
+      `It installs v99.0.5, then asks to approve the changes ${NEWEST} makes to shipped plugins (forms); Update installs ${NEWEST} after that.`,
+    );
+  });
+
+  it("a way judged from another release is not shown: not known for this one", async () => {
+    await setPath({ via: ["99.0.5"] }, "0.0.1");
+    const status = await okValue<{ updatePath: unknown }>(AI, "platform_updates.status", {});
+    expect(status.updatePath).toBeNull();
+  });
+
+  it("no way from here: the request is refused with the reason, the password kept", async () => {
+    const blocked = `v${NEWEST} applies directly only over v99.0.5 or newer, and no release applies over this one. Caelo has to publish a release that bridges the gap; the next release check offers it here.`;
+    await setPath({ blocked });
+    await stepUp(owner, ownerSession);
+    const r = await run(owner, "platform_updates.request", {
+      targetVersion: NEWEST,
+      sessionHash: ownerSession,
+    });
+    expect(message(r)).toBe(blocked);
+    expect((await sessionRow(ownerSession))?.step_up_at).not.toBeNull();
+    const rows = await admin((tx) => tx`SELECT count(*)::int AS n FROM platform_update_requests`);
+    expect((rows as unknown as { n: number }[])[0]?.n).toBe(0);
+  });
+
+  it("a path the table cannot hold is refused by the table", async () => {
+    await expect(setPath(["99.0.5"])).rejects.toThrow();
   });
 });
 

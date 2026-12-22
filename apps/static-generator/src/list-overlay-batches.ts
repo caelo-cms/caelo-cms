@@ -22,11 +22,12 @@
  * and the batch's own pages — is asked per batch and dropped with it, so
  * the build's memory does not grow with the site (#1271, #1301).
  *
- * All calls of one build share one pass id (`RenderScope.renderId`): a
+ * All calls of one build share one pass id (`RenderScope.buildPassId`): a
  * plugin reads what no scope changes (its list types, every list, the
  * page types) once per build, not once per batch.
  */
 
+import { createHash } from "node:crypto";
 import type {
   BuildPluginServices,
   PluginListOverlays,
@@ -39,8 +40,10 @@ import {
   type ListRenderData,
   type PluginMediaFacts,
   pageListOverlayScope,
+  readKey,
   type ScopedModule,
 } from "@caelo-cms/shared";
+import { stableJson } from "./build-record/faces.js";
 
 /** One page of a batch, as far as its overlay scope goes. */
 export interface OverlayBatchPage {
@@ -59,6 +62,14 @@ export interface OverlayBatchPage {
  */
 export const KEPT_PAGES_PER_CALL = 1_000;
 
+/** One batch's overlays, and where its render notes the entries it refused. */
+export interface BatchListOverlays {
+  /** The answers the batch renders with; undefined when its pages need none. */
+  readonly overlays: ResolvedListOverlays | undefined;
+  /** Note entries this batch's render refused, attributed against this batch's own answers. */
+  noteIssues(issues: readonly ListOverlayIssue[]): void;
+}
+
 /** One variant's overlay as plain JSON (the shape `PluginListOverlays` carries). */
 interface VariantOverlay {
   values: Record<string, unknown>;
@@ -76,6 +87,8 @@ interface VariantAsk {
 }
 
 const PAGE_PROPS_RE = /^page\/([^/]+)\/props\//;
+/** The list a shared list's overlay address names (`list/<id>/…`). */
+const LIST_ADDRESS_RE = /^list\/([^/]+)\//;
 
 /** The build's per-batch `list-resolve` overlays (see the file header). */
 export class BuildListOverlays {
@@ -90,8 +103,6 @@ export class BuildListOverlays {
   readonly #kept = new Map<string, Map<string, VariantOverlay>>();
   /** #1729 — what the media table says of the media the answers name (§4.5). */
   readonly #media = new Map<string, PluginMediaFacts>();
-  /** The answers of the batch being rendered (issue attribution). */
-  #current: ResolvedListOverlays | undefined;
   readonly #issues: ListOverlayIssue[] = [];
   /** Per plugin, per variant: the refused addresses (what `reportListOverlayIssues` attributes by). */
   readonly #issueOwners = new Map<string, Map<string, VariantOverlay>>();
@@ -107,15 +118,18 @@ export class BuildListOverlays {
   }
 
   /**
-   * The overlays the batch's pages need, or undefined when none of them
-   * shows anything an overlay can change (no plugin is asked then).
+   * The overlays the batch's pages need (`overlays` undefined when none of
+   * them shows anything an overlay can change: no plugin is asked then),
+   * with the batch's own handle for the entries its render refuses.
+   *
+   * #1876 S3 — the next batch is asked while this one still renders
+   * (read ahead in generate.ts), so the answers of "the current batch" are
+   * not one slot of the build: each batch notes its refused entries
+   * against its own answers, through the handle this returns.
    */
-  async forBatch(pages: readonly OverlayBatchPage[]): Promise<ResolvedListOverlays | undefined> {
+  async forBatch(pages: readonly OverlayBatchPage[]): Promise<BatchListOverlays> {
     const asks = this.#asksOf(pages);
-    if (asks.size === 0) {
-      this.#current = undefined;
-      return undefined;
-    }
+    if (asks.size === 0) return this.#batchOf(undefined);
     const batch = new Map<string, Map<string, VariantOverlay>>();
     // In variant order, so a build asks the same calls every time.
     for (const [variant, ask] of [...asks].sort(([a], [b]) => a.localeCompare(b))) {
@@ -125,22 +139,86 @@ export class BuildListOverlays {
       }
       this.#listsAsked.add(variant);
     }
-    this.#current = this.#merge(new Set(asks.keys()), batch);
-    return this.#current;
+    return this.#batchOf(this.#merge(new Set(asks.keys()), batch));
+  }
+
+  /** A batch's overlays and the handle that notes its refused entries against them. */
+  #batchOf(overlays: ResolvedListOverlays | undefined): BatchListOverlays {
+    return {
+      overlays,
+      noteIssues: (issues) => this.#note(overlays, issues),
+    };
   }
 
   /**
-   * Note overlay entries the render of the current batch refused, for
-   * {@link issueReport}. Repeats (every batch re-prepares the kept list
-   * overlays) are folded.
+   * #1880 — the shared lists' overlays of `variants`, asked before the build
+   * plans and kept for its batches (they then ask only their own contents
+   * and pages), as one digest per list that has overlay entries: the build
+   * record's facts (`list:<id>`). A Stage compares them with the last
+   * build's, so a list whose translations, hidden entries or linked
+   * versions changed builds the pages that show it, whatever of the
+   * plugin's or core's data it came from.
    */
-  noteIssues(issues: readonly ListOverlayIssue[]): void {
+  async listFacts(variants: Iterable<string>): Promise<Record<string, string>> {
+    const listIds = [...this.#data.lists.keys()].sort();
+    for (const variant of [...new Set(variants)].sort()) {
+      if (this.#listsAsked.has(variant) || listIds.length === 0) continue;
+      const answer = await this.#plugins.resolveListOverlays(
+        [variant],
+        { listIds, contentInstanceIds: [], pageIds: [] },
+        this.#passId,
+      );
+      this.#take(variant, answer, new Set(), new Map());
+      this.#listsAsked.add(variant);
+    }
+    // Null-prototype records: a plugin slug or a variant token is data,
+    // even one named like an object property ("__proto__", "constructor").
+    const record = <V>(): Record<string, V> => Object.create(null) as Record<string, V>;
+    const perList = new Map<string, Record<string, Record<string, VariantOverlay>>>();
+    const of = (address: string, slug: string, variant: string): VariantOverlay | null => {
+      const id = LIST_ADDRESS_RE.exec(address)?.[1];
+      if (id === undefined) return null;
+      const byPlugin = perList.get(id) ?? record<Record<string, VariantOverlay>>();
+      perList.set(id, byPlugin);
+      const byVariant = byPlugin[slug] ?? record<VariantOverlay>();
+      byPlugin[slug] = byVariant;
+      const o = byVariant[variant] ?? { values: record<unknown>(), hidden: [] };
+      byVariant[variant] = o;
+      return o;
+    };
+    for (const [slug, byVariant] of this.#kept) {
+      for (const [variant, o] of byVariant) {
+        for (const [address, value] of Object.entries(o.values)) {
+          const into = of(address, slug, variant);
+          if (into) into.values[address] = value;
+        }
+        for (const address of o.hidden) of(address, slug, variant)?.hidden.push(address);
+      }
+    }
+    const out: Record<string, string> = {};
+    for (const [id, byPlugin] of perList) {
+      for (const byVariant of Object.values(byPlugin))
+        for (const o of Object.values(byVariant)) o.hidden.sort();
+      out[readKey.list(id)] = createHash("sha256")
+        .update(stableJson(byPlugin))
+        .digest("base64url")
+        .slice(0, 32);
+    }
+    return out;
+  }
+
+  /**
+   * Note overlay entries a batch's render refused, for {@link issueReport},
+   * each attributed to the plugin whose answer to that batch sent it.
+   * Repeats (every batch re-prepares the kept list overlays) are folded.
+   */
+  #note(answers: ResolvedListOverlays | undefined, issues: readonly ListOverlayIssue[]): void {
     for (const issue of issues) {
       if (this.#issues.some((i) => i.address === issue.address && i.variant === issue.variant)) {
         continue;
       }
       this.#issues.push(issue);
-      const owner = this.#current ? overlayIssueOwner(this.#current, issue) : null;
+      const owner = answers ? overlayIssueOwner(answers, issue) : null;
       if (owner === null) continue;
       const byVariant = this.#issueOwners.get(owner) ?? new Map<string, VariantOverlay>();
       const o = byVariant.get(issue.variant) ?? { values: {}, hidden: [] };

@@ -2,6 +2,7 @@
 
 import type { z } from "zod";
 import type { ErrorDetail } from "./error-details.js";
+import type { PoolPressure } from "./pool-pressure.js";
 
 /**
  * Tagged error union returned from `execute()`. Each case is the app-level response
@@ -58,9 +59,12 @@ export type QueryError =
        * exhausted (`PoolAcquireTimeoutError`): a load condition, not a
        * defect and not the caller's mistake. The same call, sent again
        * unchanged after `retryAfterMs`, may succeed. Surfaces that speak
-       * HTTP answer it as 429 with `Retry-After`.
+       * HTTP answer it as 429 with `Retry-After`. `pressure` is the pool
+       * as the adapter counted it when the wait ran out (#1772), so such a
+       * surface can say what the pool looked like instead of assuming it
+       * was full.
        */
-      readonly busy?: { readonly retryAfterMs: number };
+      readonly busy?: { readonly retryAfterMs: number; readonly pressure: PoolPressure };
       /**
        * v0.5.17 — when the throw originated from a SQL driver (Bun.SQL,
        * drizzle, pg-postgres), the adapter walks `.cause` and lifts the

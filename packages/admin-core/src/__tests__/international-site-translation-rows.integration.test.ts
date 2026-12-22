@@ -147,10 +147,17 @@ async function op<T>(invocation: PluginInvocation, operationName: string, args: 
   return r.value as T;
 }
 
-/** What an instance woken by the change journal does: run the consumers to the end. */
+/**
+ * What an instance woken by the change journal does: run the consumers to
+ * the end, a full pass of the draft feed a change asked for included.
+ */
 async function tick(): Promise<void> {
-  const reports = await drainChangeConsumers({ adapter, registry });
-  for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
+  for (let round = 0; round < 40; round++) {
+    const reports = await drainChangeConsumers({ adapter, registry });
+    for (const r of reports) if (r.error) throw new Error(`${r.slug}: ${r.error}`);
+    if (reports.every((r) => !r.more && !r.rebuilding)) return;
+  }
+  throw new Error("the change consumers did not settle in 40 drains");
 }
 
 /** A new chat on the site's shared draft, as the AI acting in it. */
@@ -381,12 +388,15 @@ describe("international-site — one stored translation per key (#1659)", () => 
     );
     expect(await propRows("reading")).toHaveLength(2);
     expect(await propStatus(MAIN)).toMatchObject({ translated: 2, missing: 1 });
-    // The consumer's reconcile reads them the same way: nothing to insert.
-    const rebuilt = await op<{ lists: { inserted: number } }>(
-      MAIN,
-      "rebuild_translation_staleness",
+    // The draft feed's reconcile reads them the same way: a full pass of
+    // every list inserts nothing beside them (#1843).
+    await sqlAsPlugin(
+      (tx) => tx`
+        UPDATE plugin_draft_feed_states SET pass_requested_at = now()
+         WHERE plugin_id = (SELECT id FROM plugins WHERE slug = 'international-site')`,
     );
-    expect(rebuilt.lists.inserted).toBe(0);
+    await tick();
+    expect(await propRows("reading")).toHaveLength(2);
     expect(await propStatus(MAIN)).toMatchObject({ translated: 2, missing: 1 });
 
     // A chat's write of the key goes through and leaves one row.

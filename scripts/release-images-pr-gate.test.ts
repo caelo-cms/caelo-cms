@@ -85,6 +85,8 @@ const GATED_STEP_NAMES = [
   "Authenticate to GCP via Workload Identity Federation",
   "Configure docker for GCP AR push",
   "Mirror image (+ signatures) to GCP public AR",
+  "Write the signed digest for the tag job",
+  "Hand the signed digest to the tag job",
 ] as const;
 
 /**
@@ -339,6 +341,8 @@ const GHCR_STEP_NAMES = [
   "Install cosign",
   "Sign image with cosign (keyless / OIDC)",
   "Verify the signed image (sanity check)",
+  "Write the signed digest for the tag job",
+  "Hand the signed digest to the tag job",
 ] as const;
 
 describe("release-images.yml — releases only reach the AR mirror (#1558)", () => {

@@ -11,8 +11,25 @@ import { dirname, join } from "node:path";
 import {
   ASSET_REFERENCES_FILE,
   type AssetReference,
+  type AssetReferences,
   digestBytes,
 } from "@caelo-cms/static-generator";
+
+/**
+ * The references of a hand-made build (no references by default), as a
+ * streamed build hands them to its upload (#1877: `BuildUpload.describe`).
+ */
+export function assetReferences(
+  buildDir: string,
+  args: { mediaRoot?: string; fontsCacheDir?: string; assets?: readonly AssetReference[] } = {},
+): AssetReferences {
+  return {
+    version: 1,
+    mediaRoot: args.mediaRoot ?? join(buildDir, "..", "media"),
+    fontsCacheDir: args.fontsCacheDir ?? join(buildDir, "..", "fonts"),
+    assets: [...(args.assets ?? [])],
+  };
+}
 
 /** Write the references file of a hand-made build (no references by default). */
 export async function writeAssetReferences(
@@ -21,12 +38,7 @@ export async function writeAssetReferences(
 ): Promise<void> {
   await writeFile(
     join(buildDir, ASSET_REFERENCES_FILE),
-    JSON.stringify({
-      version: 1,
-      mediaRoot: args.mediaRoot ?? join(buildDir, "..", "media"),
-      fontsCacheDir: args.fontsCacheDir ?? join(buildDir, "..", "fonts"),
-      assets: args.assets ?? [],
-    }),
+    JSON.stringify(assetReferences(buildDir, args)),
     "utf8",
   );
 }

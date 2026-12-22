@@ -16,6 +16,7 @@
   import { Select } from "#lib/components/ui/select/index.js";
   import { GOOGLE_IMAGE_MODELS, MODEL_HELPER_TEXT, modelsForProvider } from "#lib/ai-models.js";
   import { MCP_ONLY_LEAVES_OFF } from "@caelo-cms/shared";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 </script>
@@ -201,7 +202,7 @@
                 type="checkbox"
                 name="isActive"
                 value="1"
-                checked={p.isActive}
+                defaultChecked={p.isActive}
                 disabled={p.apiKeySource === null}
               />
               Activate (only one provider can be active at a time)
@@ -246,7 +247,7 @@
           <form method="post" action="?/clear_key" class="mt-3" use:confirmSubmit={{ title: `Clear the stored ${p.displayName} key?`, description: "AI features that use this provider stop working until a new key is entered.", confirmLabel: "Clear key" }}>
             <input type="hidden" name="_csrf" value={data.csrfToken} />
             <input type="hidden" name="name" value={p.name} />
-            <Button type="submit" variant="outline" size="sm">Clear stored key</Button>
+            <Button type="submit" disabled={untilHydrated()} variant="outline" size="sm">Clear stored key</Button>
           </form>
         {/if}
       </CardContent>

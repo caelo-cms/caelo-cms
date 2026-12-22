@@ -794,3 +794,15 @@ describe("renderRepairOf — a form's target (#1817)", () => {
     for (const h of [r.hint, value.hint]) expect(h.length).toBeLessThan(500);
   });
 });
+
+describe("an unparseable module template's repair (#1875)", () => {
+  it("names the module's HTML and update_modules_many", () => {
+    const repair = renderRepairOf({
+      reason: 'template-unparseable:Unclosed section "items" at 25',
+      moduleSlug: "site-header",
+    });
+    expect(repair.tool).toBe("update_modules_many");
+    expect(repair.hint).toContain('module "site-header"');
+    expect(repair.hint).toContain('Unclosed section "items" at 25');
+  });
+});

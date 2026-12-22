@@ -58,7 +58,9 @@ export async function signMailUnsubscribeToken(
 ): Promise<string> {
   const token = `${recipientId}_${signature(await linkKey(infra), plugin, recipientId)}`;
   if (!MAIL_UNSUBSCRIBE_TOKEN_RE.test(token)) {
-    throw new Error("ctx.email.unsubscribeLink: recipientId must be a lower-case UUID");
+    throw new Error(
+      "ctx.email.send: unsubscribeRecipientId must be a lower-case UUID (the recipient's row id)",
+    );
   }
   return token;
 }

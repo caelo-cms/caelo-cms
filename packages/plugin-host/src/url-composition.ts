@@ -41,10 +41,12 @@ import type {
 import { trimSlashes } from "@caelo-cms/shared";
 import {
   isPluginDisabled,
+  loadedPlugins,
   type RenderScope,
-  renderInvocation,
   runPluginOperation,
 } from "./dispatch.js";
+import { reportPluginRenderFailure } from "./render-failures.js";
+import { runRenderCall } from "./render-own-rows.js";
 import {
   type DeclaredUrlValue,
   declaredUrlContributions,
@@ -418,16 +420,30 @@ export async function collectUrlAnnotations(
   for (const [pluginSlug, operationName] of urlContributionsRegistry.annotationOps()) {
     if (isPluginDisabled(pluginSlug)) continue;
     if (view?.without === pluginSlug) continue;
-    const r = await runPluginOperation({
-      invocation: renderInvocation(scope),
-      pluginSlug,
-      operationName,
-      args: { pageIds: [...pageIds] },
-    });
+    // #1880 — under the point's declared reads, when it declares them.
+    const r = await runRenderCall(
+      loadedPlugins.bySlug(pluginSlug),
+      "urlAnnotations",
+      pageIds,
+      scope,
+      (call) =>
+        runPluginOperation({
+          invocation: call.invocation,
+          pluginSlug,
+          operationName,
+          args: { pageIds: [...pageIds], ...call.args },
+        }),
+      { callArgs: { pageIds } },
+    );
     if (!r.ok) {
-      throw new Error(
-        `url-composition: annotation op ${pluginSlug}.${operationName} failed: ${r.error.kind}: ${r.error.message}`,
-      );
+      const reason = `url-composition: annotation op ${pluginSlug}.${operationName} failed: ${r.error.kind}: ${r.error.message}`;
+      // #1087, #1880 — as at every other point: a render that shows a
+      // degraded page (the preview) composes without this plugin's
+      // annotations and names the plugin; anything else stops with the
+      // plugin named (a path composed without them would be stored wrong).
+      if (reportPluginRenderFailure(scope, { slug: pluginSlug, point: "url-annotations", reason }))
+        continue;
+      throw new Error(reason);
     }
     const annotations = (r.value as { annotations?: Record<string, Record<string, unknown>> })
       .annotations;

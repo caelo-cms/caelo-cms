@@ -2,16 +2,18 @@
 
 /**
  * #1340 — the host runs public operations from their declarations, and the
- * manifest lint refuses a declaration that reaches beyond the plugin:
+ * manifest lint refuses a declaration that reaches beyond the plugin
+ * (epic #1893: each table's direction decides what a run may touch):
  *
  * - insert: values from input, visitor, constants and the clock; checks
- *   against published and published-admin data; a honeypot that stores
- *   nothing or a marked row; drop patterns for personal data;
+ *   against published rows (the outside twin of a publish-now table, the
+ *   released rows of a publish-release one); a honeypot that stores nothing
+ *   or a marked row; drop patterns for personal data;
  * - list: filter by input (optional), order, bound, only named columns;
- * - lint (adversarial): another plugin's table, an undeclared column, a
- *   private or admin table, a read that inserts, a block without its
- *   tables or capability, a public operation that is also code, reads and
- *   writes that do not cover the run.
+ * - lint (adversarial): another plugin's table, a column visitors do not
+ *   insert, a published or admin-only table as a target, a read that
+ *   inserts, a block without its tables, a public operation that is also
+ *   code, reads and writes that do not cover the run.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -22,12 +24,13 @@ import {
   isPublicOperationError,
   manifestFromDefinition,
   matchesDropPattern,
-  type PluginContextTier1,
+  type PluginTables,
   type PublicOperationDef,
   pluginManifest,
   publicOperationManifestOf,
   z,
 } from "@caelo-cms/plugin-sdk";
+import type { PublicRunContext } from "./public-run-context.js";
 import { runDeclaredPublicOperation } from "./public-run-host.js";
 
 type Row = Record<string, unknown>;
@@ -59,9 +62,51 @@ function fakeCtx(
     adminQuery: q(admin),
     visitor: { id: visitorId, publicUserId: null, ipHash: "", sessionToken: null },
     invocation: { origin: "visitor", actorId: "anonymous-visitor" },
-  } as unknown as PluginContextTier1;
+  } as unknown as PublicRunContext;
   return { ctx, inserted, lists };
 }
+
+/** The tables the runs below write and read. */
+const TABLES = {
+  notes: {
+    description: "What visitors sent.",
+    columns: {
+      text: "text",
+      page: "string",
+      who: "string",
+      kind: "string",
+      day: "string",
+      tags: { list: "string", max: 10 },
+    },
+    direction: { collect: { within: "1h" } },
+    visitors: { insert: ["text", "page", "who", "kind", "day", "tags"] },
+    retention: { live: "30d" },
+    dailyCap: 1000,
+  },
+  settings: {
+    description: "The current version, published at once.",
+    columns: { version: "int" },
+    direction: { publish: { when: "now", columns: ["version"] } },
+  },
+  cats: {
+    description: "Categories, released with the site.",
+    columns: { key: "string" },
+    direction: { publish: { when: "release", columns: ["key"] } },
+  },
+  published_rows: {
+    description: "Rows visitors list.",
+    columns: { page_id: "string", n: "int", secret: "string" },
+    direction: { publish: { when: "now", columns: ["page_id", "n"] } },
+  },
+} satisfies PluginTables;
+
+/** Run `op` as a visitor's call on {@link TABLES}. */
+const run = (
+  op: PublicOperationDef,
+  ctx: PublicRunContext,
+  args: unknown,
+  tables: PluginTables = TABLES,
+) => runDeclaredPublicOperation(op, ctx, args, undefined, undefined, tables);
 
 const inboxOp: PublicOperationDef = {
   name: "send",
@@ -85,14 +130,14 @@ const inboxOp: PublicOperationDef = {
       {
         check: "equals-row",
         field: "v",
-        source: { table: "settings", of: "schema" },
+        source: { table: "settings" },
         column: "version",
         refusal: "old version",
       },
       {
         check: "all-in",
         field: "cats",
-        source: { table: "cats", of: "adminSchema" },
+        source: { table: "cats" },
         column: "key",
         refusal: "unknown category",
       },
@@ -109,7 +154,7 @@ describe("insert runs", () => {
 
   it("stores the resolved row and answers with the inserted id", async () => {
     const f = fakeCtx(data, admin, "vis-1");
-    const r = await runDeclaredPublicOperation(inboxOp, f.ctx, {
+    const r = await run(inboxOp, f.ctx, {
       text: "  hello  ",
       v: 3,
       cats: ["a"],
@@ -129,7 +174,7 @@ describe("insert runs", () => {
 
   it("leaves an optional absent field out", async () => {
     const f = fakeCtx(data, admin);
-    await runDeclaredPublicOperation(inboxOp, f.ctx, { text: "hi", v: 3, cats: [] });
+    await run(inboxOp, f.ctx, { text: "hi", v: 3, cats: [] });
     expect(Object.keys(f.inserted[0]?.row ?? {})).not.toContain("tags");
   });
 
@@ -140,7 +185,7 @@ describe("insert runs", () => {
       [{ text: "hi", v: 3, cats: ["zzz"] }, "unknown category"],
     ] as const) {
       const f = fakeCtx(data, admin);
-      const e = await runDeclaredPublicOperation(inboxOp, f.ctx, args).catch((x) => x as Error);
+      const e = await run(inboxOp, f.ctx, args).catch((x) => x as Error);
       expect(isPublicOperationError(e)).toBe(true);
       expect((e as Error).message).toBe(words);
       expect(f.inserted).toEqual([]);
@@ -149,9 +194,9 @@ describe("insert runs", () => {
 
   it("answers a filled honeypot like success and stores nothing", async () => {
     const f = fakeCtx(data, admin);
-    expect(
-      await runDeclaredPublicOperation(inboxOp, f.ctx, { text: "hi", v: 3, cats: [], hp: "bot" }),
-    ).toEqual({ ok: true });
+    expect(await run(inboxOp, f.ctx, { text: "hi", v: 3, cats: [], hp: "bot" })).toEqual({
+      ok: true,
+    });
     expect(f.inserted).toEqual([]);
   });
 
@@ -163,7 +208,7 @@ describe("insert runs", () => {
       "4111 1111 1111 1111",
     ]) {
       const f = fakeCtx(data, admin);
-      expect(await runDeclaredPublicOperation(inboxOp, f.ctx, { text, v: 3, cats: [] })).toEqual({
+      expect(await run(inboxOp, f.ctx, { text, v: 3, cats: [] })).toEqual({
         ok: true,
       });
       expect(f.inserted).toEqual([]);
@@ -252,11 +297,11 @@ describe("list runs", () => {
   };
   it("filters by present input, bounds, orders and returns only the named columns", async () => {
     const f = fakeCtx({ published_rows: [{ id: "1", page_id: "p", n: 2, secret: "x" }] });
-    expect(await runDeclaredPublicOperation(op, f.ctx, { pageId: "p" })).toEqual({
+    expect(await run(op, f.ctx, { pageId: "p" })).toEqual({
       rows: [{ page_id: "p", n: 2 }],
     });
     expect(f.lists[0]?.filter).toEqual({ page_id: "p", limit: 50, orderBy: "n", orderDir: "desc" });
-    await runDeclaredPublicOperation(op, f.ctx, {});
+    await run(op, f.ctx, {});
     expect(f.lists[1]?.filter).toEqual({ limit: 50, orderBy: "n", orderDir: "desc" });
   });
 });
@@ -270,12 +315,27 @@ function lint(
     slug: "lint-probe",
     version: "1.0.0",
     tier: 1,
-    schema: {
-      notes: { id: "uuid", text: "text" },
-      settings: { id: "uuid", version: "int" },
-      secrets: { id: "uuid", value: "text" },
+    manifestFormat: 2,
+    tables: {
+      notes: {
+        description: "What visitors sent.",
+        columns: { text: "text" },
+        direction: { collect: { within: "1h" } },
+        visitors: { insert: ["text"] },
+        retention: { live: "30d" },
+        dailyCap: 1000,
+      },
+      settings: {
+        description: "The current version.",
+        columns: { version: "int" },
+        direction: { publish: { when: "now", columns: ["version"] } },
+      },
+      secrets: {
+        description: "The team's notes.",
+        columns: { value: "text" },
+        direction: { adminOnly: { draft: false } },
+      },
     },
-    tableKinds: { notes: "inbox", settings: "published", secrets: "private" },
     operations: { admin_only: async () => ({}) },
     publicOperations,
     ...extra,
@@ -309,23 +369,24 @@ describe("the lint refuses declarations beyond the plugin (adversarial)", () => 
   it("another plugin's table, or a core table", () => {
     for (const table of ["plugin_comments_comments", "pages", "users"])
       expect(lint([insert(table, { text: { from: "input", field: "text" } })]).join(" ")).toContain(
-        "not a table of this plugin's schema",
+        `names "${table}", which tables does not declare`,
       );
   });
-  it("a column the table does not declare", () => {
+  it("a column visitors do not insert", () => {
     expect(
       lint([insert("notes", { visitor_ip: { from: "input", field: "text" } })]).join(" "),
-    ).toContain('column "visitor_ip"');
+    ).toContain('"notes.visitor_ip", which visitors.insert does not name');
   });
-  it("a private or published table as an insert target", () => {
-    expect(
-      lint([insert("secrets", { value: { from: "input", field: "text" } })]).join(" "),
-    ).toContain("private table");
-    expect(
-      lint([insert("settings", { version: { from: "const", value: 1 } })]).join(" "),
-    ).toContain("published table");
+  it("a published or admin-only table as an insert target", () => {
+    for (const [table, column] of [
+      ["secrets", "value"],
+      ["settings", "version"],
+    ] as const)
+      expect(
+        lint([insert(table, { [column]: { from: "input", field: "text" } })]).join(" "),
+      ).toContain("visitors insert only into collect and both tables");
   });
-  it("a check reading an admin table the plugin does not publish", () => {
+  it("a check reading a table the plugin does not declare", () => {
     const op = insert("notes", { text: { from: "input", field: "text" } });
     const run = {
       ...(op.run as object),
@@ -333,14 +394,14 @@ describe("the lint refuses declarations beyond the plugin (adversarial)", () => 
         {
           check: "all-in",
           field: "text",
-          source: { table: "users", of: "adminSchema" },
+          source: { table: "users" },
           column: "email",
           refusal: "x",
         },
       ],
     };
     expect(lint([{ ...op, run: run as never }]).join(" ")).toContain(
-      "visitorProjection does not publish",
+      'names "users", which tables does not declare',
     );
   });
   it("a read that inserts, and reads/writes that do not cover the run", () => {
@@ -353,17 +414,21 @@ describe("the lint refuses declarations beyond the plugin (adversarial)", () => 
       lint([insert("notes", { text: { from: "input", field: "text" } }, { writes: [] })]).join(" "),
     ).toContain("list it in writes");
   });
-  it("a block whose tables, capability or mail template the plugin lacks", () => {
+  it("a block whose tables the plugin lacks", () => {
     const op: PublicOperationDef = {
-      name: "login",
+      name: "unsubscribe",
       kind: "write",
-      input: z.object({}).strict(),
-      writes: ["login_throttle", "public_users", "visitor_sessions"],
-      run: { action: "block", block: "visitor-auth.login" },
+      input: z.object({ token: z.string() }).strict(),
+      reads: ["subscribers"],
+      writes: ["subscribers"],
+      run: {
+        action: "block",
+        block: "mail.unsubscribe",
+        options: { table: "subscribers", column: "unsubscribed_at" },
+      },
     };
-    const messages = lint([op]).join(" ");
-    expect(messages).toContain('"login_throttle", which is not a table of this plugin\'s schema');
-    expect(messages).toContain('needs the "email" capability');
+    expect(lint([op]).join(" ")).toContain("subscribers");
+    expect(lint([op]).length).toBeGreaterThan(0);
   });
   it("a public operation that is also a code operation", () => {
     const op = {
@@ -388,8 +453,17 @@ describe("checkPublicSurface over a manifest without a run", () => {
         slug: "no-run",
         version: "1.0.0",
         tier: 1,
-        schema: { notes: { id: "uuid", text: "text" } },
-        tableKinds: { notes: "inbox" },
+        manifestFormat: 2,
+        tables: {
+          notes: {
+            description: "What visitors sent.",
+            columns: { text: "text" },
+            direction: { collect: { within: "1h" } },
+            visitors: { insert: ["text"] },
+            retention: { live: "30d" },
+            dailyCap: 1000,
+          },
+        },
         operations: {},
       }),
     );
@@ -418,6 +492,31 @@ describe("checkPublicSurface over a manifest without a run", () => {
  * Owner's projected `public_settings.counting` switch is on.
  */
 describe("a privacy-preserving inbox (site-search record)", () => {
+  const SEARCH_TABLES = {
+    search_events: {
+      description: "What visitors searched.",
+      columns: {
+        kind: "string",
+        text: "string",
+        lang: "string",
+        day: "string",
+        results: "int",
+        target: "string",
+        previous: "string",
+      },
+      direction: { collect: { within: "1h" } },
+      visitors: {
+        insert: ["kind", "text", "lang", "day", "results", "target", "previous"],
+      },
+      retention: { live: "30d" },
+      dailyCap: 1000,
+    },
+    public_settings: {
+      description: "public settings.",
+      columns: { counting: "bool" },
+      direction: { publish: { when: "release", columns: ["counting"] } },
+    },
+  } satisfies PluginTables;
   const record: PublicOperationDef = {
     name: "record",
     kind: "write",
@@ -449,7 +548,7 @@ describe("a privacy-preserving inbox (site-search record)", () => {
       },
       honeypot: { field: "website", store: "nothing", answer: { recorded: true } },
       onlyIf: {
-        source: { table: "public_settings", of: "adminSchema" },
+        source: { table: "public_settings" },
         column: "counting",
         equals: true,
         answer: { recorded: true },
@@ -468,22 +567,9 @@ describe("a privacy-preserving inbox (site-search record)", () => {
       slug: "search-probe",
       version: "1.0.0",
       tier: 1,
-      schema: {
-        search_events: {
-          id: "uuid",
-          kind: "string",
-          text: "string",
-          lang: "string",
-          day: "string",
-          results: "int",
-          target: "string",
-          previous: "string",
-        },
-      },
-      tableKinds: { search_events: "inbox" },
-      adminSchema: { public_settings: { counting: "bool" } },
-      visitorProjection: { public_settings: ["counting"] },
-      requestedCapabilities: ["cms_admin_schema"],
+      manifestFormat: 2,
+      tables: SEARCH_TABLES,
+      requestedCapabilities: [],
       operations: {},
       publicOperations: [record],
     } as never);
@@ -492,12 +578,17 @@ describe("a privacy-preserving inbox (site-search record)", () => {
 
   it("stores while counting is on; answers alike and stores nothing when off, for personal data and for bots", async () => {
     const on = fakeCtx({}, { public_settings: [{ counting: true }] });
-    await runDeclaredPublicOperation(record, on.ctx, {
-      kind: "search",
-      text: " preise ",
-      lang: "de",
-      results: 3,
-    });
+    await run(
+      record,
+      on.ctx,
+      {
+        kind: "search",
+        text: " preise ",
+        lang: "de",
+        results: 3,
+      },
+      SEARCH_TABLES,
+    );
     expect(on.inserted[0]?.row).toMatchObject({
       kind: "search",
       text: "preise",
@@ -520,7 +611,7 @@ describe("a privacy-preserving inbox (site-search record)", () => {
       ],
     ] as const) {
       const f = fakeCtx({}, admin as never);
-      expect(await runDeclaredPublicOperation(record, f.ctx, args)).toEqual({ recorded: true });
+      expect(await run(record, f.ctx, args, SEARCH_TABLES)).toEqual({ recorded: true });
       expect(f.inserted).toEqual([]);
     }
   });

@@ -59,16 +59,18 @@ const PLUGIN_RUNTIME = [
   "packages/plugin-sandbox/**",
   "packages/plugin-component-kit/**",
   `${A}/ops/plugins/**`,
-  `${A}/ops/plugin-data.ts`,
   `${A}/plugin-data/**`,
   `${A}/ai/plugin-*.ts`,
   `${A}/ai/tools/activate-plugin.ts`,
-  `${A}/ai/tools/add-plugin-to-page.ts`,
   `${A}/ai/tools/list-plugins.ts`,
   `${A}/ai/tools/plugin-lifecycle-tools.ts`,
   `${A}/ai/tools/_plugin-write-hints.ts`,
   `${ADMIN}/lib/server/plugin-*.ts`,
   `${SHARED}/plugin-preview.ts`,
+  // Epic #1893 — a plugin's tables (constants, region grammar) and the
+  // renderer of its page-data regions.
+  `${SHARED}/plugin-tables.ts`,
+  `${SHARED}/page-data-regions.ts`,
 ] as const;
 
 /** Lists, list types and page types (epic #1107). */
@@ -120,12 +122,20 @@ const MODULES = [
   `${SHARED}/html-tokens.ts`,
   `${SHARED}/nested-module-render.ts`,
   `${SHARED}/preview-compose.ts`,
+  // #1876 S3 — the marks the composer puts around the page's own body and its layout parts.
+  `${SHARED}/page-parts.ts`,
+  // #1875 — a layout module's render kept for the pages that render it alike.
+  `${SHARED}/chrome-renders.ts`,
+  // #1878 — what a render read, which the list resolver and the composer report.
+  `${SHARED}/build-record/*.ts`,
   // #1729 — where the page puts each module, for its plugins' values.
   `${SHARED}/page-reading.ts`,
   // #1822 — a module's rendered HTML read as a browser reads it, for the verification.
   `${SHARED}/rendered-reading.ts`,
   // #1748 — the structure rule for core values, its texts and write walks.
   `${SHARED}/core-value-*.ts`,
+  // #1875 D2 — the stored verdicts the checks above consult in a build.
+  `${SHARED}/verdict-store.ts`,
 ] as const;
 
 /**
@@ -152,6 +162,9 @@ export const SCENARIOS: readonly ScenarioCoverage[] = [
       // on the CI install; the GCP job shares the protocol and preview hand-over).
       `${A}/capture/**`,
       `${A}/preview-document.ts`,
+      // #1853 — Live Edit's loads as composed reads: every scenario opens
+      // the editor through them.
+      `${A}/editor/**`,
       // What a homepage build → Stage → Publish → re-edit writes and reads.
       `${A}/ops/chat/**`,
       `${A}/ops/content/**`,
@@ -180,6 +193,12 @@ export const SCENARIOS: readonly ScenarioCoverage[] = [
       `${A}/ops/links*.ts`,
       `${A}/stage/**`,
       `${A}/quality/**`,
+      // #1843 — what the Stage's check and Publish live say while it waits
+      // for a plugin re-checking every page.
+      `${SHARED}/feed-wait.ts`,
+      // The layout check's measurement: the Stage's audit and every
+      // screenshot_page result run it (the scenario that found the clipped pill).
+      `${SHARED}/clipped-text.ts`,
       // #1359 — the Stage's audit runs as a reporting job (in-process on the
       // CI install; the GCP job shares the protocol, dispatch and lease).
       `${A}/reporting-jobs/**`,
@@ -192,12 +211,13 @@ export const SCENARIOS: readonly ScenarioCoverage[] = [
       // the request a build carrier holds open (in-process on the CI install).
       `${A}/build-carrier/**`,
       `${A}/ops/build_orders.ts`,
-      // Epic #1644 — every Stage plans the plugins' search indexes and page
-      // output, starts their Stage batches, and Publish live promotes the
-      // releases; each step runs on every Stage, a plugin using it or not.
+      // Epic #1644 — every Stage plans the plugins' search indexes and their
+      // content feed (#1843), starts their Stage batches, and Publish live
+      // promotes the releases; each step runs on every Stage, a plugin using
+      // it or not.
       `${A}/collections/stage.ts`,
       `${A}/collections/promote.ts`,
-      `${A}/ops/page_output.ts`,
+      `${A}/ops/content_feed*.ts`,
       `${A}/plugin-batches/triggers.ts`,
       // #1654 — the pricing every AI call is reserved and settled with.
       `${SHARED}/ai-cost.ts`,
@@ -480,6 +500,9 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${A}/ops/imports*.ts`,
   `${A}/ops/import_media.ts`,
   "packages/site-importer/**",
+  // The staging host's old route (#1979): the converge sets it on the
+  // MCP-Auth-Proxy, which redirects with it. No AI path reads or writes it.
+  `${SHARED}/staging-old-route.ts`,
   // No scenario reaches these ops: redirects, provider setup, theme import,
   // revert proposals, proposal cancel, background GC loops.
   `${A}/ops/redirects.ts`,
@@ -500,6 +523,9 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${A}/ops/snapshot_pending.ts`,
   `${A}/ops/cancel_proposal.ts`,
   `${A}/*-gc-worker.ts`,
+  // The rebuild of the build's stored check verdicts (#1875 D2): a
+  // system-only repair op no chat reaches.
+  `${A}/ops/check-verdicts.ts`,
   // The scheduler tick (#1140): a system-only endpoint the chat never
   // reaches; it runs the background work above on its cadences.
   `${A}/scheduler/**`,
@@ -509,20 +535,28 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${A}/ops/security_headers.ts`,
   `${SHARED}/site-security-headers.ts`,
   // Owner-only and install-time surfaces.
+  // The way to a release through stepping stones (#1993) and the roll
+  // configuration history it judges stones by: read by the update jobs
+  // and Settings → Updates, never by the AI's tools.
+  `${SHARED}/update-path.ts`,
+  `${SHARED}/roll-config.ts`,
   `${A}/platform-updates/**`,
   `${A}/ops/platform-update*.ts`,
   `${A}/ops/platform_health.ts`,
   `${A}/email/**`,
   `${A}/ops/email_config*.ts`,
-  // The public mail outboxes' drain (#1337): system-only ops on the
-  // scheduler tick, which no chat reaches.
-  `${A}/ops/mail_outbox.ts`,
+  // Epic #1893 (#1896) — declared mails: the site's frame and templates,
+  // the gateways' mail settings and deliveries. No scenario sends a mail.
+  `${A}/ops/mail/**`,
+  `${SHARED}/mail-html.ts`,
+  `${SHARED}/mail-release.ts`,
   `${A}/release-check-worker.ts`,
   `${A}/password.ts`,
   `${A}/csrf.ts`,
   `${A}/healthcheck.ts`,
-  // Install-time connection budget, read by provisioning (#1254).
-  `${SHARED}/pool-budget.ts`,
+  // Install-time connection budget, read by provisioning (#1254), with its
+  // memory half and the scale-out fit (#1772).
+  `${SHARED}/pool-budget*.ts`,
   // The gateway's measured memory, read by provisioning and the gateway's
   // index cache (#1745): no AI path.
   `${SHARED}/gateway-memory.ts`,
@@ -558,6 +592,13 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${A}/ops/data_uploads.ts`,
   `${A}/ops/data-import-ops.ts`,
   `${SHARED}/data-import/**`,
+  // External data sources of plugins (#1990): the host's request to another
+  // website, the operations on a source and the proposal to apply a held
+  // result. No scenario installs a plugin with a source, and a real-AI run
+  // must not depend on what another website answers. The runs, the tools
+  // and the proposal are integration tested against Postgres with a
+  // controlled fetcher (plugin-sources.integration.test.ts).
+  `${A}/external-sources/**`,
   // #1461 — an Owner-approved file store, no module or page reasoning.
   `${A}/ops/static_files*.ts`,
   `${A}/ai/tools/static-file-tools.ts`,
@@ -597,6 +638,7 @@ export const NO_REAL_AI_COVERAGE: readonly string[] = [
   `${SHARED}/platform-updates.ts`,
   `${SHARED}/provisioning-command.ts`,
   `${SHARED}/release-manifest.ts`,
+  `${SHARED}/release-list.ts`,
   `${SHARED}/google-oauth.ts`,
   `${SHARED}/auth-forms.ts`,
   `${SHARED}/bug-intake.ts`,

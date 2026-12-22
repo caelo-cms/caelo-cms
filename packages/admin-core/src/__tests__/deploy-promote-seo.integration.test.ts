@@ -46,6 +46,7 @@ import { seedLiveRedirects } from "./fixtures/redirects.js";
 import { ensureRoleUser } from "./fixtures/role-user.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
+import { wholeSitemap } from "./fixtures/sitemap.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -253,7 +254,7 @@ describe("deploy.promote ships production SEO semantics", () => {
       '<meta name="robots" content="noindex, max-image-preview:large" />',
     );
 
-    const sitemap = await readFile(join(production, "sitemap.xml"), "utf8");
+    const sitemap = (await wholeSitemap(production)) ?? "";
     expect(sitemap).toContain(PAGE_SLUG);
     expect(sitemap).not.toContain(HIDDEN_SLUG);
 

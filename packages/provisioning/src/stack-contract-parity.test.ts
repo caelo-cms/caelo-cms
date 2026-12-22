@@ -200,7 +200,11 @@ describe.each(["gcp", "gcp-firebase"] as const)("%s stack ↔ upgrade parity", (
     expect(src).toMatch(
       /new gcp\.cloudrunv2\.Service\([\s\S]*?\.\.\.opts,\s*\/\/[^\n]*\n\s*ignoreChanges: \[\.\.\.CLOUD_RUN_IGNORE_CHANGES\],/,
     );
-    expect(CLOUD_RUN_IGNORE_CHANGES).toEqual(["client", "clientVersion"]);
+    // #1772 — and the revision template's labels: gcloud copies the labels
+    // a roll records on the service onto the template, which the stacks do
+    // not set, so an installer run after a roll would otherwise plan a new
+    // revision only to drop the copies.
+    expect(CLOUD_RUN_IGNORE_CHANGES).toEqual(["client", "clientVersion", "template.labels"]);
   });
 
   it("#1328 E13 a — the proxy keeps the gateway's logical resource names, so its service and URL stay", () => {

@@ -64,15 +64,16 @@
  *     garbage-collects it itself;
  *   - what it needs from authoring state (its settings, the staging gate,
  *     rate-limit overrides, the active-plugin registry, each plugin's
- *     declared `visitorProjection`, approved comments) the admin PUBLISHES
+ *     released rows) the admin PUBLISHES
  *     into cms_public (`@caelo-cms/migrations/public-projection`), one way,
  *     and NOTIFYs `caelo_gateway_settings` there.
  *
  * Its plugin host only attaches what the admin published as active
  * (plugin-host gateway-attach.ts); it never registers, provisions or
- * activates anything itself. Its OperationRegistry holds only the core
- * operations visitor paths call, all on cms_public (plugin-host
- * gateway-ops.ts).
+ * activates anything itself. Its OperationRegistry holds no core operation:
+ * a visitor call runs a plugin's declared public operation with core code
+ * (#1340), which reads cms_public directly (#1895 retired the last one,
+ * the published comment thread).
  *
  * The gateway runs on request-billed CPU (#1141, #1361): it does nothing
  * between requests, and a request that starts after an idle stretch
@@ -88,7 +89,7 @@ import {
   loadedPlugins,
   markDispatchRegistryStale,
   pluginDeclaresConsentPurpose,
-  registerGatewayOperations,
+  registerVisitorWriteHook,
   runPluginOperation,
   servesVisitorOperations,
   setPublishedVisitorConfigReader,
@@ -134,6 +135,7 @@ import {
 import { gatewayStateGc } from "./gc.js";
 import { GATEWAY_HEALTH_PATH, gatewayHealth } from "./health.js";
 import { type IpHashKeys, ipHashKeys } from "./ip-hash-key.js";
+import { createGatewayMailHook } from "./mail/sender.js";
 import {
   isOneClickBody,
   MAIL_ONE_CLICK_MAX_BYTES,
@@ -756,12 +758,18 @@ export function setGatewayAdapter(adapter: DatabaseAdapter): void {
 }
 
 /**
- * What the plugin host needs to check an unsubscribe link here: the key as
- * the admin published it. No origin, because a gateway never makes a link.
+ * What the plugin host needs to check a mail link here: the key as the
+ * admin published it, and this gateway's environment.
  */
-export async function gatewayMailLinks(): Promise<{ origin: null; key: string | null }> {
+export async function gatewayMailLinks(): Promise<{
+  key: string | null;
+  environment: "live" | "staging";
+}> {
   if (!cachedAdapter) throw new Error("gateway not bootstrapped");
-  return { origin: null, key: (await loadSettings(cachedAdapter)).mailLinkKey };
+  return {
+    key: (await loadSettings(cachedAdapter)).mailLinkKey,
+    environment: gatewayEnvironment(),
+  };
 }
 
 /**
@@ -1579,6 +1587,9 @@ function pluginErrorStatus(kind: string): number {
       return 403;
     case "Rejected":
       return 422;
+    // Epic #1893 (amendment 2) — the table's daily door limit is reached.
+    case "TooManyToday":
+      return 429;
     default:
       return 500;
   }
@@ -1969,9 +1980,8 @@ if (import.meta.main) {
       `the API gateway's database login is not isolated from cms_admin (CLAUDE.md §2):\n${lines}\nRun the migrations (their role audit names the fix) or \`cms-provision upgrade\`.`,
     );
   }
-  // Exactly the core operations visitor paths need (#634), all on cms_public.
+  // No core operation (#1895): declared public operations run as core code.
   const registry = new OperationRegistry();
-  registerGatewayOperations(registry);
   setGatewayAdapter(adapter);
   // #1330 — the staging gateway serves the staged site from staging storage,
   // behind the gate; the live gateway has none.
@@ -2016,6 +2026,19 @@ if (import.meta.main) {
   // generates (the gateway never imports a dist, so it signs nothing).
   // Dispatch-only: verify what this image ships, attach what the admin's
   // registry marks active, write nothing (#613).
+  // Epic #1893 part C — the mails a visitor's write triggers (its declared
+  // mails and the ones a core block names) are sent by this hook, inside
+  // the request, with this environment's own key (mail/sender.ts). It is
+  // the gateway's only way to mail: no `mailSender`, so nothing here
+  // answers `ctx.email.send`.
+  registerVisitorWriteHook(
+    "mail",
+    createGatewayMailHook({
+      adapter,
+      environment: urls.environment,
+      pluginOf: (slug) => loadedPlugins.bySlug(slug),
+    }),
+  );
   const report = await bootstrapDispatchOnly({
     infra: { adapter, registry, mailLinks: gatewayMailLinks },
     pluginsRoot: PLUGINS_ROOT,

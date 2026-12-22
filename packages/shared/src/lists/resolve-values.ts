@@ -67,13 +67,12 @@ export interface ValueEnv {
   formatDate(iso: string): string;
   /**
    * Resolve term references to vocabulary entries. `field` names the
-   * field for markers; the vocabulary lists are recorded as deps.
+   * field for markers.
    */
   termEntries(refs: readonly string[], field: string): ScopeValue;
   /**
    * #1754 — resolve a `page` field's references to page-shaped entries,
-   * in stored order. `field` names the field for markers; the pages are
-   * recorded as deps.
+   * in stored order. `field` names the field for markers.
    */
   pageRefEntries(refs: readonly string[], field: string): ScopeValue;
 }
@@ -132,18 +131,29 @@ export function linkValue(
   plugin?: PluginValueOrigin,
 ): ScopeValue {
   const ref = v.href.length > 0 ? parseLinkRef(v.href) : null;
-  const title =
-    ref?.kind === "page" && data !== null ? (data.pages.get(ref.pageId)?.title ?? "") : "";
-  return record(
-    v.href,
-    v.href.length > 0,
-    {
-      href: text(v.href, plugin),
-      target: text(v.target ?? "", plugin),
-      title: text(title),
+  const parts: Readonly<Record<string, ScopeValue>> = {
+    href: text(v.href, plugin),
+    target: text(v.target ?? "", plugin),
+  };
+  // Read only when a template shows it (#1878): a link that renders its
+  // address only does not read the target page's title, so the build
+  // record does not name it as a page whose title the link shows.
+  let title: ScopeValue | undefined;
+  return {
+    kind: "record",
+    text: v.href,
+    present: v.href.length > 0,
+    ...(plugin ? { plugin } : {}),
+    get: (key) => {
+      if (key === "title") {
+        title ??= text(
+          ref?.kind === "page" && data !== null ? (data.pages.get(ref.pageId)?.title ?? "") : "",
+        );
+        return title;
+      }
+      return Object.hasOwn(parts, key) ? parts[key] : undefined;
     },
-    plugin,
-  );
+  };
 }
 
 /**

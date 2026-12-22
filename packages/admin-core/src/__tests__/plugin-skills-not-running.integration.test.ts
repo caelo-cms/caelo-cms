@@ -55,7 +55,8 @@ const plugin = definePlugin({
   slug: PLUGIN,
   version: "0.1.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["chat_runner_tools"],
   operations: { status: async () => ({}) },
   tools: [

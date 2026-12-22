@@ -25,12 +25,14 @@ export interface TranscriptPage {
   hasMore: boolean;
 }
 
-type StoredMessage = ChatMessage & {
+/** A stored message as `chat.get_session` returns it. */
+export type StoredMessage = ChatMessage & {
   thinkingBlocks?: { thinking: string; signature: string }[] | null;
 };
 
 /** Flatten thinking blocks to display text and drop the signed blocks. */
-function forDisplay(m: StoredMessage): ChatMessage {
+/** A stored message as the transcript shows it: its thinking as text. */
+export function forDisplay(m: StoredMessage): ChatMessage {
   const { thinkingBlocks, ...rest } = m;
   const thinkingText =
     Array.isArray(thinkingBlocks) && thinkingBlocks.length > 0

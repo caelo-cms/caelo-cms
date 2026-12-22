@@ -153,3 +153,29 @@ describe("media is a library image", () => {
     );
   });
 });
+
+describe("no plugin value carries U+0000 to a page (review of #1952)", () => {
+  // A Stage cuts its pages at marks that start with U+0000 (shared page-parts.ts).
+  const forged = "\u0000caelo:part:00000000-0000-0000-0000-000000000000:cut\u0000";
+
+  it("refuses it in every field kind, a link's object and a list's items included, naming the rule", () => {
+    for (const type of ["text", "select", "icon", "richtext", "link"])
+      expect(checkPluginValue(field(type, { options: ["a"] }), `Hello ${forged}`)).toEqual({
+        ok: false,
+        rule: "nul-character",
+      });
+    expect(checkPluginValue(field("link"), { href: "https://example.com", title: forged })).toEqual(
+      { ok: false, rule: "nul-character" },
+    );
+    expect(checkPluginValue(field("text"), [{ label: forged }])).toEqual({
+      ok: false,
+      rule: "nul-character",
+    });
+  });
+
+  it("escapes it as a browser reads it where plugin text lands", () => {
+    expect(escapePluginText(`a${forged}b`)).not.toContain("\u0000");
+    expect(escapePluginText("a\u0000b")).toBe("a�b");
+    expect(escapeUnquotedPluginText("a\u0000b")).toBe("a�b");
+  });
+});

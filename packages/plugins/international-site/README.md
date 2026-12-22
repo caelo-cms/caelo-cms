@@ -6,7 +6,10 @@ page variant groups, URL prefixes / hosts, hreflang, the language
 switcher source, chrome variants and — since epic #1107 — the
 translation of lists. Everything lives in its private schema
 `plugin_international_site` (branch-aware, #508: a write from a chat
-lands on the chat's branch and goes live with its Stage).
+lands on the chat's branch and goes live with its Stage). The plugin's
+manifest is format 2 (epic #1893): each table is declared once in
+`tables`, admin-only with a draft (`direction: { adminOnly: { draft: true } }`),
+with its indexes on the table ([docs/plugin-tables.md](../../../docs/plugin-tables.md)).
 
 This file documents the list translation (epic #1107 part G), what a
 page translation covers, and the plugin's own checks of a staged build.
@@ -49,7 +52,7 @@ page deleted for good are dropped.
 
 Each table holds one row per language and address (or entry, or page
 property). Every write goes through `ctx.adminQuery.upsert`, so two chats
-translating the same text at once, or a chat and the change consumer's
+translating the same text at once, or a chat and the draft feed's
 `missing` placeholder, leave one row: in the shared draft the later
 write meets the earlier one as a draft conflict, clears it with the read
 the conflict names, and wins (#1659,
@@ -104,10 +107,9 @@ the site default.
 
 Statuses (`translated | needs_update | missing | orphaned`) are computed
 from the source and the stored `source_hash` on every render, so a
-chat's preview, the build and the worker agree; the worker
-(`translation_staleness_tick`, the plugin's change consumer of the entity
-change journal — list / page / module changes of
-the main line) persists them.
+chat's preview, the build and the draft feed agree; the draft feed's
+handler (`src/draft-feed.ts`: list, instance, module and page changes of
+the main line, handed over by the content feed, #1843) persists them.
 
 | change | what happens |
 |---|---|
@@ -167,25 +169,28 @@ may decide on such a text, so the rules are stricter than a menu label's:
   `automatic`, `own` or `untranslated`, and `sourceChanged` (#1819).
   `pagePropertyMoves` counts the page property translations still
   waiting for the move (`translate_all_stale` does it).
-- `audit_findings` (core's `auditFindingsOperation`) contributes the
-  checks below to the Stage audit, including the list warnings
-  `plugin.international-site/list-translation-missing`,
+- The checks below reach the Stage audit two ways (#1843,
+  docs/content-feed.md "international-site's Stage audit on the
+  feed"): `content_feed` (the plugin's `contentFeed` handler,
+  `src/feed.ts`) answers each staged page's findings from what Caelo hands
+  it, whole language groups per call, and reads nothing; `site_audit`
+  (core's `siteAuditOperation`, `src/site-audit.ts`) answers once per
+  audit what needs the whole site: the site rules, the language links and
+  the list warnings `plugin.international-site/list-translation-missing`,
   `…/list-link-target-missing` and `…/page-property-translations-not-moved`.
 - `write_hints` (core's `writeHintsOperation`) tells the AI in the tool
   result when a module or content write hardcodes a link into another
   language (`src/write-hints.ts`).
 - Skill `international-qa` says how to fix each finding.
-- `language_links` is a list source (`listSources`): entries
-  `{ href: link, label, locale, is_current: boolean }`, id = locale code.
+- `language_links` is the language switcher's list source; see
+  [The language switcher](#the-language-switcher).
 - hreflang and sitemap alternates name each version by its page id;
   core builds their URLs with the builder that makes the page's
-  canonical (#1729), so the plugin writes no URL into a head. Every
-  switcher link it emits is absolute and comes from core's
-  `pages.resolve_public_urls`.
-  Inside a static build that op builds on the build's origin
-  (`PluginInvocation.siteBaseUrl`), so a Stage on its own staging host
-  links staging, exactly like its canonical (#650). A host-strategy
-  locale keeps its configured `url_host` on staging too.
+  canonical (#1729), so the plugin writes no URL into a head.
+  Inside a static build that builder uses the build's origin, so a Stage
+  on its own staging host links staging, exactly like its canonical
+  (#650). A host-strategy locale keeps its configured `url_host` on
+  staging too.
 - `editor_languages` answers the plugin's place in the live editor's
   toolbar (`editorToolbar`, `docs/plugin-editor-toolbar.md`): the shown
   page's language code, its other versions (each opens in the editor),
@@ -195,6 +200,40 @@ may decide on such a text, so the rules are stricter than a menu label's:
 
 Without the plugin running there are no variants: lists render their
 stored values everywhere.
+
+## The language switcher
+
+The switcher is data, not plugin code (epic #1893, `src/switcher.ts`,
+[docs/plugin-page-data.md](../../../docs/plugin-page-data.md)):
+
+- `language_links` is a declared list source over `page_variants`, keyed
+  by the page's variant group (`key: { group: "group_id", page: "page_id" }`).
+  Each entry: `href` (a page link to the version), `label` (its
+  language's display name), `locale` (the language code), `is_current`.
+  Entries come in the order the versions joined the group, the source
+  first: the order of hreflang. A page in no group has none.
+- Core reads it when it builds a page and drops a page link to a page the
+  build does not ship, so the switcher on the published site lists only
+  published versions. The editor preview shows the draft and links every
+  version the chat sees.
+- `page_variants` has a draft, so the switcher on the live site changes
+  only with Publish live, like the pages it links: a new version, an
+  unlinked one or a renamed language shows after the next Stage and
+  Publish live. There is no region and no plugin-data tick for it.
+- The module template `language-switcher` (kind `chrome`) shows the
+  source; the AI copies it with `insert_module_template`, target layout,
+  once per layout, and adapts the copy to the site's design (skill
+  `add-language`, step 6). Its CSS hides the switch on a page with fewer
+  than two entries (`.language-switcher:not(:has(li + li))`).
+- Each variant row carries its language's display name in `label`
+  (`src/variant-labels.ts`): a new row takes it, `set_locales` relabels a
+  renamed language's rows on the same branch, the draft feed relabels on
+  main what a rename on another branch could not see, and `onActivate`
+  fills, once, the rows written before the column existed. A built page
+  whose row still shows no name, or an older one, is the finding
+  `variant-label-stale`.
+- Links are root-relative paths (core's page links). Links between hosts
+  of the `subdomain` / `domain` strategies are not covered yet.
 
 ## What a page translation covers
 
@@ -280,37 +319,44 @@ text in its own section.
 
 ## Checks of the staged build
 
-`src/audit-rules.ts` (pure), `src/audit.ts` (I/O). The first call
-answers the rules from the plugin's data and asks for the page facts in
-batches that keep each language group together; each batch is checked
-against the facts core extracted from the rendered pages
-(`docs/quality-checks.md`, "Page facts").
+`src/audit-rules.ts` (the rules, pure), `src/feed.ts` (the content-feed
+handler, pure), `src/site-audit.ts` (the whole-site call). Since #1843 the
+checks come two ways (docs/content-feed.md, "international-site's
+Stage audit on the feed"):
 
-Each call reads what its own rules need (#1632). The first call is
-site-wide by nature and reads each site-wide source once: every variant
-row, the site's shared content (`pages.list_shared_content`) and, for the
-list findings, only the instances of modules that hold a local list. A
-batch call costs what its pages name: the shared content placed on its
-pages (`onPageIds`), the variant rows of its pages and of the pages their
-links, hreflang and canonical name (the whole table once that is more
-than one read of ids), and the site's term lists. A batch model that read
-only some variant rows refuses to answer for any other page instead of
-calling it "no group".
+- **Per language group, from the content feed.** Caelo hands the handler
+  the staged pages with the facts core extracted from the rendered pages
+  (`docs/quality-checks.md`, "Page facts"), whole language groups per
+  call: each page with its variant row and its group's, and the other
+  pages of the group the build ships. Page language, hreflang, canonical,
+  untranslated text, glossary and number format are judged from the call
+  alone and stored per page; a page whose group did not change keeps its
+  findings, and a group is judged again whenever one of its pages changes.
+  The handler reads nothing: the languages, the glossary, the neutral
+  terms and the settings come with the run. The glossary has an allowance
+  of its own there (16 MB; the 256 KB a run's inputs share hold about
+  1,360 terms), and a page's words are looked up in an index of the
+  terms, so a glossary of 20,000 terms costs a page no more than one of
+  twenty.
+- **Once per audit, for the whole site** (`site_audit`). It reads every
+  variant row, the site's shared content and the handler's notes of the
+  pages that have any (`page_audit`: a page's links into another language
+  or to an address no page answers yet, hreflang alternates outside its
+  group, findings about shared markup) once, whatever the number of
+  pages, and answers the site rules, the list findings, the language-link
+  rules and `hreflang-target-broken` for an alternate outside the group.
+  Every staged page's row also keeps the language the page was judged in:
+  a page that comes with another language (it became another page's
+  version and kept its address) asks for every page again, because links
+  on other pages were judged by the language it had.
 
-The page list crosses once per audit, with the first call (#1721): its
-answer says `batchPages: "own"`, so a batch call carries only its own
-pages and the audit run's id. It reads the other pages its rules name by
-that id (`quality_audits.staged_pages`): first the pages at the paths its
-links, hreflang and canonical name (and the site home), then the language
-versions of those pages that no path named. A batch model then knows only
-those pages and paths, and refuses a lookup of any other path or page the
-same way. Core makes up to four batch calls at once; each depends on its
-own facts only. A module is shared content on a page when it sits
-in a layout, or when the page places it synced; placed unsynced, its text
-is the page's own and is judged with the page. What core's `links` and
-`references` checks report is not repeated; these rules name the
-language cause. A finding about shared markup (a module, the page
-template) names no page and is filed once.
+A module is shared content on a page when it sits in a layout, when the
+page shows content that more than one published page shows, or when it
+ships a language's version of such content; a page's own placement is
+judged with the page. What core's `links` and `references` checks report
+is not repeated; these rules name the language cause. A finding about
+shared markup (a module, the page template) names no page and is filed
+once.
 
 `error` blocks Publish live (a visitor or a search engine gets something
 broken or wrong), `warning` and `info` are reported. A missing
@@ -328,7 +374,7 @@ which indexed page to show readers of another language; pointing it at
 a page it must not index is what search engines discard and SEO tools
 report. Some versions are noindex on purpose: site-search requires its
 results page to be (`/de/suche`, `/en/search`). Such a page stays in
-its language group, in `language_links` and the selector, and keeps its
+its language group and in `language_links`, and keeps its
 variant links; it only gets no hreflang and no sitemap alternates, and
 no other page names it. A page with no other indexable version gets
 none, and x-default names the default language's version only while
@@ -342,6 +388,7 @@ from each rendered page's robots meta.
 | `hardcoded-language-link` | error | a language link (hreflang attribute, language name as text, or a language's home) that does not lead to the current page's version: fixed markup instead of `language_links` |
 | `switcher-to-home` | warning | a language link to the other language's home although the page has a version there |
 | `switcher-missing` | warning | pages with several published versions offer no link to them |
+| `variant-label-stale` | error / warning | the switcher shows no language name (error) or an older one (warning) for a built page's version |
 | `cross-locale-content-link` | warning | a content link into another language although the target exists in the page's own |
 | `hreflang-self-missing` | error | the page is missing from its own hreflang set |
 | `hreflang-missing-version` | error | a published, indexable version is missing from the set |

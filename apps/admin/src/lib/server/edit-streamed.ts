@@ -11,29 +11,31 @@
  * streams in, and a part that fails says so where it would show
  * (`Streamed`, CLAUDE.md §2).
  *
- * The reads run in three lanes, each step after the previous one:
+ * #1853 — the reads run as one composed operation in one transaction
+ * (`editor.read_parts`), not as some fifteen transactions in three lanes:
  *   - toolbar: the change count, deploy state, "View live" and the page's
  *     SEO;
  *   - picker: recently edited pages, the site's first pages, the root
  *     page, the modules (the search box searches the rest on the server,
  *     #1269 — the editor never reads every page);
  *   - drafts: the operator's own conversations with draft changes, for the
- *     Draft changes panel. They grow with the draft and must not hold up
- *     the toolbar.
- * A load then holds at most three pooled connections, not ten.
+ *     Draft changes panel.
+ * Every read there is bounded (#1856, #1860), so the parts arrive together
+ * and a load holds one pooled connection for them. A part whose read
+ * failed says so where it shows; a failed statement fails them all.
  */
 
-import { stagingServedByGateway } from "@caelo-cms/admin-core";
-import { execute } from "@caelo-cms/query-api";
-import type { ExecutionContext } from "@caelo-cms/shared";
+import { type EditorPartsRead, stagingServedByGateway } from "@caelo-cms/admin-core";
+import { execute, type QueryError } from "@caelo-cms/query-api";
+import type { ExecutionContext, Result } from "@caelo-cms/shared";
 import type { ChatModule } from "#lib/components/chat/types.js";
 import type { DraftChat } from "#lib/components/edit/draft-chats.js";
-import { createLane, type Streamed, settle } from "#lib/streamed.js";
+import { type Streamed, settle } from "#lib/streamed.js";
 import { type EditPage, toEditPage } from "./edit-active-page.js";
-import { type LiveLinks, loadLiveLinks } from "./live-links.js";
+import { type LiveLinks, liveLinksFrom } from "./live-links.js";
 import { opErrorMessage } from "./op-error.js";
-import { readOwnDraftChats } from "./own-drafts.js";
-import { loadPageSeoInfo, type PageSeoInfo } from "./page-seo-info.js";
+import { ownDraftChatsFrom } from "./own-drafts.js";
+import { type PageSeoInfo, pageSeoInfoFrom } from "./page-seo-info.js";
 import { getQueryContext } from "./query.js";
 import { SLOW_STEP_MS } from "./server-timing.js";
 import { openStagingHref } from "./staging-link.js";
@@ -91,90 +93,104 @@ export interface EditorStreamInput {
   readonly mainCandidates: readonly EditPage[];
 }
 
-/** Starts every streamed read of the Live Edit load; returns their promises. */
+/**
+ * Starts the streamed read of the Live Edit load and returns a promise per
+ * part. #1853 — the parts' reads run as one composed operation in one
+ * transaction (`editor.read_parts`); each part is derived from its raw
+ * answers and fails on its own when its read failed. They arrive together.
+ */
 export function streamEditorParts(input: EditorStreamInput): EditorStream {
   const { ctx, branchCtx, chatSessionId, activePage } = input;
-  const toolbar = createLane();
-  const picker = createLane();
-  const drafts = createLane();
-  const run = <T>(lane: ReturnType<typeof createLane>, what: string, step: () => Promise<T>) =>
-    settle(what, () => lane(step), logSlowStep);
+  const known = activePage ? input.mainCandidates.find((p) => p.id === activePage.id) : undefined;
+  const parts = readParts(ctx, {
+    chatSessionId,
+    chatBranchId: branchCtx.chatBranchId ?? "",
+    pageId: activePage?.id ?? null,
+    readMainPage: activePage !== null && known === undefined,
+  });
+  // The share images ask plugins, which answer only outside a held
+  // transaction (`pages_seo.share_images` is a read operation): read on
+  // their own, alongside the composed read.
+  const { adapter, registry } = getQueryContext();
+  const shareImages = activePage
+    ? execute(registry, adapter, branchCtx, "pages_seo.share_images", {
+        pageIds: [activePage.id],
+      })
+    : null;
+  // Awaited by the SEO part after `editor.read_parts`: a throw before then
+  // reaches it there, not as an unhandled rejection.
+  shareImages?.catch(() => undefined);
+  const run = <T>(what: string, derive: (p: EditorPartsRead) => T | Promise<T>) =>
+    settle(what, async () => derive(await parts), logSlowStep);
 
   // Main's version of the shown page: its title tells the SEO info whether
   // the draft changed it, its path where it is live. Absent = created in
   // the draft.
-  let mainPage: Promise<EditPage | null> | null = null;
-  const loadMainPage = (): Promise<EditPage | null> => {
-    if (!activePage) return Promise.resolve(null);
-    const known = input.mainCandidates.find((p) => p.id === activePage.id);
-    if (known) return Promise.resolve(known);
-    mainPage ??= read<{ pages: EditPage[] }>(ctx, "pages.list", {
-      pageIds: [activePage.id],
-    }).then((v) => v.pages[0] ?? null);
-    return mainPage;
+  const mainPageOf = (p: EditorPartsRead): EditPage | null => {
+    if (!activePage) return null;
+    if (known) return known;
+    const v = partValue<{ pages: EditPage[] }>(p.mainPage, "pages.list");
+    return v.pages[0] ? toEditPage(v.pages[0]) : null;
   };
 
-  const branchChangeCount = run(toolbar, "The change count", async () => {
-    const v = await read<{ count: number }>(ctx, "chat.branch_change_count", { chatSessionId });
-    return v.count;
-  });
-  const deployState = run(toolbar, "The deploy state", () => loadDeployState(ctx));
-  const live = run(toolbar, "The live links", async () => {
+  const branchChangeCount = run(
+    "The change count",
+    (p) => partValue<{ count: number }>(p.changeCount, "chat.branch_change_count").count,
+  );
+  const deployState = run("The deploy state", (p) =>
+    deployStateFromRuns(
+      partValue<{ runs: DeployRunRow[] }>(p.deployRuns, "deploy.list_runs").runs,
+      stagingServedByGateway(process.env.CAELO_PROVIDER),
+    ),
+  );
+  const live = run("The live links", async (p) => {
     const deploy = await deployState;
     if (!deploy.ok) throw new Error("the deploy state is missing");
-    return loadLiveLinks(ctx, await loadMainPage(), deploy.value.productionMatchesStaging);
+    return liveLinksFrom(
+      p.siteSeo,
+      p.deployTargets,
+      mainPageOf(p),
+      deploy.value.productionMatchesStaging,
+    );
   });
-  const pageSeo = run(toolbar, "The page's SEO", async () =>
-    activePage
-      ? loadPageSeoInfo(branchCtx, activePage, (await loadMainPage())?.title ?? null)
+  const pageSeo = run("The page's SEO", async (p) =>
+    activePage && p.pageSeo && shareImages
+      ? pageSeoInfoFrom(p.pageSeo, await shareImages, activePage, mainPageOf(p)?.title ?? null)
       : null,
   );
-
-  const recentPages = run(picker, "Recently edited pages", async () => {
-    const v = await read<{ pages: { pageId: string }[] }>(branchCtx, "pages.list_recently_edited", {
-      limit: 8,
-    });
-    const ids = v.pages.map((p) => p.pageId);
-    if (ids.length === 0) return [];
-    const listed = await read<{ pages: EditPage[] }>(branchCtx, "pages.list", { pageIds: ids });
-    const byId = new Map(listed.pages.map((p) => [p.id, toEditPage(p)]));
-    // Newest first, as edited; a page deleted since is skipped.
-    return ids.flatMap((id) => byId.get(id) ?? []);
-  });
-  const firstPages = run(picker, "The page list", async () => {
-    const v = await read<{ pages: EditPage[]; nextCursor: string | null }>(
-      branchCtx,
+  const recentPages = run("Recently edited pages", (p) =>
+    partValue<EditPage[]>(p.recentPages, "pages.list").map(toEditPage),
+  );
+  const firstPages = run("The page list", (p) => {
+    const v = partValue<{ pages: EditPage[]; nextCursor: string | null }>(
+      p.firstPages,
       "pages.list",
-      {
-        limit: FIRST_PAGES,
-      },
     );
     return { pages: v.pages.map(toEditPage), more: v.nextCursor !== null };
   });
-  const rootPage = run(picker, "The home page", async () => {
-    const v = await read<{ defaults: { rootPageId: string | null } | null }>(
-      branchCtx,
+  const rootPage = run("The home page", (p) => {
+    const v = partValue<{ defaults: { rootPageId: string | null } | null }>(
+      p.siteDefaults,
       "site_defaults.get",
-      {},
     );
     // No site defaults yet (an install before its first layout): nothing composes at "/".
     return { pageId: v.defaults === null ? null : v.defaults.rootPageId };
   });
-  const modules = run(picker, "The modules", async () => {
-    const v = await read<{ modules: ChatModule[] }>(branchCtx, "modules.list", {});
-    return v.modules;
-  });
-  const branchEditedModuleIds = run(picker, "The changed modules", async () => {
-    const v = await read<{ moduleIds: string[] }>(ctx, "chat.branch_edited_modules", {
-      chatSessionId,
-    });
-    return v.moduleIds;
-  });
-
+  const modules = run(
+    "The modules",
+    (p) => partValue<{ modules: ChatModule[] }>(p.modules, "modules.list").modules,
+  );
+  const branchEditedModuleIds = run(
+    "The changed modules",
+    (p) =>
+      partValue<{ moduleIds: string[] }>(p.editedModules, "chat.branch_edited_modules").moduleIds,
+  );
   // The operator's own chats only: the panel stages them, and another
   // editor's work is theirs to stage (decision 2026-11-17). A chat that only
   // holds locks has nothing to stage.
-  const draftChats = run(drafts, "Your draft changes", () => readOwnDraftChats(ctx));
+  const draftChats = run("Your draft changes", (p) =>
+    ownDraftChatsFrom(partValue<DraftChat[]>(p.openChanges, "chat.list_open_changes")),
+  );
 
   return {
     firstPages,
@@ -190,13 +206,28 @@ export function streamEditorParts(input: EditorStreamInput): EditorStream {
   };
 }
 
-/** How many pages the search box lists before anything is typed. */
-const FIRST_PAGES = 50;
-
-/** Runs one op; a refusal throws with the op's operator-readable reason, and is logged. */
-async function read<T>(ctx: ExecutionContext, op: string, input: unknown): Promise<T> {
+/** The streamed reads in one transaction; a refused read fails every part with its reason. */
+async function readParts(
+  ctx: ExecutionContext,
+  input: {
+    chatSessionId: string;
+    chatBranchId: string;
+    pageId: string | null;
+    readMainPage: boolean;
+  },
+): Promise<EditorPartsRead> {
   const { adapter, registry } = getQueryContext();
-  const r = await execute(registry, adapter, ctx, op, input);
+  const r = await execute(registry, adapter, ctx, "editor.read_parts", input);
+  if (!r.ok) {
+    console.error("[edit] editor.read_parts failed", { error: r.error });
+    throw new Error(opErrorMessage(r.error, "editor.read_parts failed"));
+  }
+  return r.value as EditorPartsRead;
+}
+
+/** One part's raw answer; a failed read throws with the op's operator-readable reason, and is logged. */
+function partValue<T>(r: Result<unknown, QueryError> | null, op: string): T {
+  if (r === null) throw new Error(`${op} was not read`);
   if (!r.ok) {
     console.error(`[edit] ${op} failed`, { error: r.error });
     throw new Error(opErrorMessage(r.error, `${op} failed`));
@@ -218,17 +249,6 @@ interface DeployRunRow {
   buildId: string | null;
   errorMessage: string | null;
   publishSummary?: { previewUrl?: string };
-}
-
-/** Reads the recent site builds and derives where staging and live stand. */
-async function loadDeployState(ctx: ExecutionContext): Promise<DeployState> {
-  // #1155 — site builds only: plugin-data builds run every tick and would
-  // push the last Stage and Publish live out of the window.
-  const { runs } = await read<{ runs: DeployRunRow[] }>(ctx, "deploy.list_runs", {
-    limit: 20,
-    buildKind: "site",
-  });
-  return deployStateFromRuns(runs, stagingServedByGateway(process.env.CAELO_PROVIDER));
 }
 
 /**

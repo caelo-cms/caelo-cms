@@ -7,10 +7,11 @@
  * A write is not visible at once. It becomes a change file in the staging
  * collection store and a `collection_changes` row; the next Stage's index
  * job applies every change of the plugin's collection in order and writes
- * the new release. A write from a page-output observer belongs to that
- * observer's Stage; every other write waits for the next Stage.
+ * the new release. A write from a content-feed call a Stage's build makes
+ * belongs to that Stage; every other write (a full pass, a batch, a
+ * worker) waits for the next Stage.
  *
- * Who may write: the observer, batch jobs, workers, the Owner panel, an
+ * Who may write: the content feed, batch jobs, workers, the Owner panel, an
  * approved action and the system (all on main). A chat may not: a
  * collection is derived from what the site publishes, so a chat changes
  * the pages or the plugin's settings, and the next Stage re-derives it.
@@ -540,7 +541,7 @@ export function registerCollectionOps(
 }
 
 const WRITING_ORIGINS: ReadonlySet<string> = new Set([
-  "observer",
+  "feed",
   "batch",
   "worker",
   "owner-panel",
@@ -717,6 +718,14 @@ export function makePluginCollections(
     return r.value as T;
   };
   const assertWriting = (method: string): void => {
+    // #1843 — a draft-feed call sees unstaged changes (a chat's, on its
+    // branch): what it wrote would reach the next Stage's index although
+    // that chat was never staged. A search index is built with a Stage, by
+    // the stage feed (CLAUDE.md §2), so only a stage-feed call writes one.
+    if (invocation.origin === "feed" && invocation.feed !== "stage")
+      throw new Error(
+        `ctx.collections.${method}: plugin "${plugin.slug}" cannot write its collections from a draft-feed call — its search index is built with a Stage: write the entries from the handler of its stage-feed subscription (in its answer's \`collections\` or through ctx.collections there), and keep draft-feed calls to private storage`,
+      );
     if (WRITING_ORIGINS.has(invocation.origin)) return;
     throw new Error(
       invocation.origin === "chat"

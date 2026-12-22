@@ -16,9 +16,11 @@
  *    submission. Google does not take part. The site proves the host with a
  *    key file every build serves at `/<key>.txt`.
  *
- * A page's "change" is a change of what the page itself shows: its title,
- * its description and the text, links and images of its body. A header or
- * footer edit shown on every page is not a change of every page.
+ * A page's "change" is a change of what the page itself shows: the
+ * `<title>` search results show, its description and the text, links and
+ * images of its body. A header or footer edit shown on every page is not a
+ * change of every page, and neither is navigation inside the body (a
+ * breadcrumb trail) or a date (#1900).
  */
 
 import { z } from "zod";
@@ -82,6 +84,9 @@ export function siteFeedLink(
  *  - `redated` — the same content is served with another date: a rollback
  *    or a Publish live put back files that show it (log only, never
  *    announced: nothing changed live).
+ *  - `rehashed` — the same content, fingerprinted by a newer
+ *    {@link FINGERPRINT_VERSION}: the page keeps its date (log only, never
+ *    announced: nothing changed live, #1900).
  */
 export const PAGE_VERSION_KINDS = [
   "baseline",
@@ -91,17 +96,69 @@ export const PAGE_VERSION_KINDS = [
   "removed",
   "restored",
   "redated",
+  "rehashed",
 ] as const;
 export type PageVersionKind = (typeof PAGE_VERSION_KINDS)[number];
 
-/** The kinds a build reports; `restored` is written by a rollback only. */
-export const BUILD_CHANGE_KINDS = ["baseline", "added", "changed", "moved", "removed"] as const;
+/** The kinds a build reports; `restored` and `redated` are written by the record itself. */
+export const BUILD_CHANGE_KINDS = [
+  "baseline",
+  "added",
+  "changed",
+  "moved",
+  "removed",
+  "rehashed",
+] as const;
 export type BuildChangeKind = (typeof BUILD_CHANGE_KINDS)[number];
+
+/**
+ * #1954 — the date a page shows for content that is not live yet: a page
+ * that was never published (its first publication, `dateModified`, list
+ * data, the news sitemap, the structured data plugins get) and a live page
+ * whose staged content differs from what is live (its `dateModified` and
+ * `<lastmod>`). It is the page's last content change, `pages.updated_at`,
+ * never later than the build's run start (a page edited while the build
+ * runs shows the run's start, as a build that read it earlier would). It
+ * moves only when the page changes, so the page is not built again at
+ * every Stage (epic #1872); Publish live stamps this date as the page's
+ * first publication (`stampFirstPublished`), so the shipped HTML and the
+ * database agree. The one helper every such place uses.
+ *
+ * @param updatedAt the page's `updated_at` as the build read it
+ * @param runStart the build's run start (`publishAt`)
+ * @returns an ISO timestamp
+ */
+export function notLiveDate(updatedAt: string | Date, runStart: string | Date): string {
+  const updated = new Date(updatedAt).getTime();
+  const start = new Date(runStart).getTime();
+  if (Number.isNaN(updated) || Number.isNaN(start)) {
+    throw new Error(
+      `notLiveDate: not a date (updated_at ${String(updatedAt)}, run start ${String(runStart)})`,
+    );
+  }
+  return new Date(Math.min(updated, start)).toISOString();
+}
 
 /** Kinds announced to search engines: a change of what is live, not the baseline or a new date. */
 export function isAnnouncedKind(kind: PageVersionKind): boolean {
-  return kind !== "baseline" && kind !== "redated";
+  return kind !== "baseline" && kind !== "redated" && kind !== "rehashed";
 }
+
+/**
+ * The formula of the fingerprints a build computes (`content-fingerprint.ts`
+ * in the static generator), recorded with every row
+ * (`live_page_versions.fingerprint_version`). Two fingerprints compare only
+ * when the same formula made them; a page whose live row has an older one
+ * is compared with that formula once more, so a formula change never
+ * dates a page whose content stayed the same (`rehashed`).
+ *
+ *  - 1 — the page title, the description, the body with everything it
+ *    shows, and the `<title>` when it differs from the page title (#1660,
+ *    #1752).
+ *  - 2 — the `<title>`, the description, and the body without navigation
+ *    (`<nav>`) and without dates (`{{page.updated_at}}`, #1900).
+ */
+export const FINGERPRINT_VERSION = 2;
 
 /** One page whose live state a build changes (or records as the baseline). */
 export const pageChangeSchema = z
@@ -115,6 +172,8 @@ export const pageChangeSchema = z
       .string()
       .regex(/^[0-9a-f]{64}$/)
       .nullable(),
+    /** The formula of both fingerprints ({@link FINGERPRINT_VERSION}). */
+    fingerprintVersion: z.number().int().min(1).max(FINGERPRINT_VERSION),
     /**
      * sha256 hex of what the plugins baked into the page show (approved
      * comments, say); null when none bakes into it, or the page is removed.

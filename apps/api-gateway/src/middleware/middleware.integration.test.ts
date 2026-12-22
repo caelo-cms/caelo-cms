@@ -288,6 +288,30 @@ describe("captcha (PoW)", () => {
     }
   }
 
+  it("solves the default target within a browser's budget and accepts it (#1840)", async () => {
+    // The shipped default, as a browser solver meets it: the first digits at
+    // most the target. As a prefix it needed ~16.7M hashes and failed.
+    const target = "000fff";
+    const issued = await issuePowChallenge(adapter, {
+      config: { provider: "pow", powTargetPrefix: target },
+    });
+    let tries = 0;
+    let nonce = "";
+    for (; ; tries++) {
+      const hex = new Bun.CryptoHasher("sha256")
+        .update(powPreimage(issued.challenge, SCOPE, String(tries)))
+        .digest("hex");
+      if (hex.slice(0, target.length) <= target) {
+        nonce = String(tries);
+        break;
+      }
+    }
+    expect(tries).toBeLessThan(5_000_000);
+    expect(await verifyPowProof(adapter, { challenge: issued.challenge, nonce }, SCOPE)).toEqual({
+      ok: true,
+    });
+  });
+
   it("binds a challenge to nothing: whichever request presents it first claims it, once", async () => {
     // No visitor binding (the cookie could be dropped at will, so it
     // protected nothing): the work and the single use are the protection.

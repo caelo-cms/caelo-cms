@@ -9,7 +9,6 @@
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { localBuildPluginServices } from "@caelo-cms/plugin-host";
@@ -18,6 +17,7 @@ import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
 import { runSeoPass } from "./fixtures/seo-pass.js";
+import { wholeSitemap } from "./fixtures/sitemap.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -108,7 +108,7 @@ async function sitemapOf(pages: { slug: string; body: string }[]): Promise<strin
       notFoundPageId: null,
     });
   });
-  return readFile(join(buildDir, "sitemap.xml"), "utf8");
+  return (await wholeSitemap(buildDir)) ?? "";
 }
 
 describe("sitemap image entries", () => {

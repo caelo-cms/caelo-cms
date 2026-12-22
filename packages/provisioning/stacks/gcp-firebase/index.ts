@@ -42,6 +42,7 @@ import * as gcp from "@pulumi/gcp";
 import * as pulumi from "@pulumi/pulumi";
 import * as random from "@pulumi/random";
 import type { CloudAdapterOutputs, DnsRecord } from "../../dist/adapter.js";
+import { cloudSqlMemory, requireDatabaseMemory } from "../../dist/database-memory.js";
 import {
   firebaseStagingSiteId,
   gatewayServiceAccountId,
@@ -53,11 +54,11 @@ import {
   stagingGatewayServiceAccountId,
 } from "../../dist/gcp-names.js";
 import {
-  DEFAULT_ADMIN_MAX_INSTANCES,
-  DEFAULT_GATEWAY_MAX_INSTANCES,
+  assertMinInstancesFit,
+  configuredInstanceCount,
   DEFAULT_MAX_CONNECTIONS,
   DEFAULT_STAGING_GATEWAY_MAX_INSTANCES,
-  stackPoolBudget,
+  stackScaleOut,
 } from "../../dist/pool-budget-stack.js";
 import {
   ADMIN_MEMORY_DEFAULT,
@@ -124,28 +125,27 @@ const adminMinInstances = Number.parseInt(cfg.get("adminMinInstances") ?? "0", 1
 // #553 — the admin also runs the Lighthouse quality audit; same knob and
 // default on every adapter (stack-contract.ts ADMIN_MEMORY_DEFAULT).
 const adminMemory = cfg.get("adminMemory") ?? ADMIN_MEMORY_DEFAULT;
-const adminMaxInstances = Number.parseInt(
-  cfg.get("adminMaxInstances") ?? String(DEFAULT_ADMIN_MAX_INSTANCES),
-  10,
-);
 const gatewayMinInstances = Number.parseInt(cfg.get("gatewayMinInstances") ?? "0", 10);
-// #1254 — part of the connection budget (stacks/gcp has the long comment).
-const gatewayMaxInstances = Number.parseInt(
-  cfg.get("gatewayMaxInstances") ?? String(DEFAULT_GATEWAY_MAX_INSTANCES),
-  10,
-);
 const maxConnections = Number.parseInt(
   cfg.get("maxConnections") ?? String(DEFAULT_MAX_CONNECTIONS["gcp-firebase"]),
   10,
 );
-// #1254 — every service's pool sizes, from the server's max_connections.
-const poolBudget = stackPoolBudget("gcp-firebase", {
+// #1254, #1772 — every service's pool sizes and scale-out, from the
+// server's max_connections and its tier's memory (stacks/gcp has the long
+// comment): unset, `adminMaxInstances` / `gatewayMaxInstances` are the most
+// the tier holds.
+const poolBudget = stackScaleOut("gcp-firebase", {
   maxConnections,
-  adminMaxInstances,
-  gatewayMaxInstances,
+  database: requireDatabaseMemory(cloudSqlMemory(cloudSqlTier)),
+  adminMaxInstances: configuredInstanceCount(cfg.get("adminMaxInstances")),
+  gatewayMaxInstances: configuredInstanceCount(cfg.get("gatewayMaxInstances")),
   // #1329 — the staging gateway (P3b-2) is budgeted from this release on.
   stagingGatewayMaxInstances: DEFAULT_STAGING_GATEWAY_MAX_INSTANCES,
 });
+const { adminMaxInstances, gatewayMaxInstances } = poolBudget;
+// Refused here, at preview: Cloud Run would refuse it only at deploy.
+assertMinInstancesFit("adminMinInstances", adminMinInstances, adminMaxInstances);
+assertMinInstancesFit("gatewayMinInstances", gatewayMinInstances, gatewayMaxInstances);
 const backupRetentionDays = Number.parseInt(cfg.get("backupRetentionDays") ?? "7", 10);
 const iapAllowlistRaw = cfg.get("iapAllowlist");
 const iapAllowlist =
@@ -291,6 +291,9 @@ const runtimeSecretIds: Record<RuntimeSecret, pulumi.Input<string>> = {
   // #1654 — the visitor AI's key per environment, CLI-generated as `{}`.
   "visitor-ai-key": gcpSecretId(env, "visitor-ai-key"),
   "visitor-ai-staging-key": gcpSecretId(env, "visitor-ai-staging-key"),
+  // #1896 — the gateways' mail key per environment, CLI-generated as `{}`.
+  "gateway-mail-key": gcpSecretId(env, "gateway-mail-key"),
+  "gateway-mail-staging-key": gcpSecretId(env, "gateway-mail-staging-key"),
   "mcp-oauth-seal-key": gcpSecretId(env, "mcp-oauth-seal-key"),
 };
 
@@ -578,6 +581,28 @@ new gcp.secretmanager.SecretIamMember(
   opts,
 );
 
+// #1896 — the Owner's gateway mail keys, one secret per environment, the
+// same add-version-only grant: the admin stores or removes a key, never
+// reads one; each gateway reads only its own (stack-contract.ts GCP_COMMON).
+new gcp.secretmanager.SecretIamMember(
+  `${namePrefix}-admin-gateway-mail-key-version-adder`,
+  {
+    secretId: runtimeSecretIds["gateway-mail-key"],
+    role: "roles/secretmanager.secretVersionAdder",
+    member: pulumi.interpolate`serviceAccount:${runSa.email}`,
+  },
+  opts,
+);
+new gcp.secretmanager.SecretIamMember(
+  `${namePrefix}-admin-gateway-mail-staging-key-version-adder`,
+  {
+    secretId: runtimeSecretIds["gateway-mail-staging-key"],
+    role: "roles/secretmanager.secretVersionAdder",
+    member: pulumi.interpolate`serviceAccount:${runSa.email}`,
+  },
+  opts,
+);
+
 new gcp.storage.BucketIAMMember(
   `${namePrefix}-media-rw`,
   {
@@ -735,6 +760,13 @@ interface CloudRunArgs {
   readonly resourceName?: string;
   readonly minInstances: number;
   readonly maxInstances: number;
+  /**
+   * #1772 — the labels recording which of the service's budgeted settings
+   * this stack set from the database tier's size (pool-budget-stack.ts
+   * BUDGET_RECORD_LABELS). `upgrade` reads them to tell Caelo's values,
+   * which follow the database, from the operator's, which stay.
+   */
+  readonly budgetLabels?: Readonly<Record<string, string>>;
   readonly memory: string;
   readonly timeout: string;
   /**
@@ -792,6 +824,8 @@ function cloudRunService(args: CloudRunArgs): gcp.cloudrunv2.Service {
       // others get a 403 from IAP's login challenge.
       iapEnabled: args.iapEnabled ?? false,
       deletionProtection,
+      // Labels another writer adds stay (the provider manages only these).
+      ...(args.budgetLabels ? { labels: { ...args.budgetLabels } } : {}),
       template: {
         serviceAccount: serviceSa[args.serviceName].email,
         scaling: {
@@ -898,6 +932,7 @@ const gatewaySvc = deployGateways
       resourceName: `${namePrefix}-data-gateway`,
       minInstances: gatewayMinInstances,
       maxInstances: gatewayMaxInstances,
+      budgetLabels: poolBudget.recordLabels.gateway,
       // Epic #1644 — collection index files are cached in memory.
       memory: GATEWAY_MEMORY_DEFAULT,
       // Firebase Hosting cuts a rewritten request at 60 s anyway.
@@ -940,6 +975,7 @@ const adminSvc = cloudRunService({
   serviceName: "admin",
   minInstances: adminMinInstances,
   maxInstances: adminMaxInstances,
+  budgetLabels: poolBudget.recordLabels.admin,
   memory: adminMemory,
   timeout: "3600s",
   // v0.3.1 — admin is internet-reachable but gated by Cloud Run

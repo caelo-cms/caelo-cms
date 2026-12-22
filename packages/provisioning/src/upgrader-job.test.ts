@@ -195,6 +195,18 @@ function fakeGcloud(events: string[], overrides: [RegExp, Answer][] = []) {
         ),
     ],
     [/^sql instances list/, ok("caelo-production-pg-abc\n")],
+    // #1772 — the tier and flags the connection budget is computed from.
+    [
+      /^sql instances describe /,
+      ok(
+        JSON.stringify({
+          settings: {
+            tier: "db-f1-micro",
+            databaseFlags: [{ name: "max_connections", value: "100" }],
+          },
+        }),
+      ),
+    ],
     [/^sql backups list/, ok("1760000000000\n")],
   ];
   const run: GcloudRunner = async (args) => {
@@ -289,6 +301,8 @@ function setup(
     pointError?: string;
     startError?: string;
     executionState?: "running" | "ended" | "unreadable";
+    /** #1993 — the stable releases the registry lists; empty by default. */
+    releases?: readonly string[] | "down";
   } = {},
 ) {
   const order: string[] = [];
@@ -339,6 +353,12 @@ function setup(
         return { ok: false, error: { code: "registry", message: `no release manifest for v${v}` } };
       }
       return opts.manifest ?? { ok: true, manifest: MANIFEST };
+    },
+    listReleases: async () => {
+      order.push("list releases");
+      return opts.releases === "down"
+        ? { ok: false, error: { code: "registry", message: "HTTP 503", transient: true } }
+        : { ok: true, versions: opts.releases ?? [] };
     },
     imageForms:
       typeof opts.imageForms === "object"
@@ -466,6 +486,64 @@ describe("runUpgraderJob", () => {
       "record",
       "finish",
     ]);
+  });
+
+  it("#1772: an update from Settings → Updates brings the admin's pools and max instances to the budget", async () => {
+    // An install from before #1254: no pool env, no maximum on the admin
+    // (the fake's services carry none), on the default db-f1-micro. The
+    // upgrader reads the instance with the rights its backup role holds.
+    const { deps, order, q } = setup();
+    const r = await runUpgraderJob(deps);
+    expect(r).toMatchObject({ exitCode: 0, status: "succeeded" });
+    // The timeline on Settings → Updates says what changed for the admin.
+    expect(q.events).toContainEqual(
+      expect.objectContaining({
+        level: "warn",
+        message:
+          "this update brings the services to the connection budget of their database server (db-f1-micro, 614 MB, max_connections 100): the admin's maximum: 1 instance (none set before, which is Cloud Run's 100); the admin's cms_admin pool: 4 (none set before, which is 10); the admin's cms_public pool: 4 (none set before, which is 10); the visitor gateway's maximum: 6 instances (none set before, which is Cloud Run's 100). Caelo sets these from the database server's size at every update, so a larger machine type brings more at the next one. A machine type changed in the Google Cloud console stays through every update; running the installer again would plan to move it back (#1859).",
+      }),
+    );
+    const describe = step(
+      order,
+      /^gcloud sql instances describe caelo-production-pg-abc --project acme --format=json$/,
+    );
+    const backup = step(order, /^gcloud sql backups create/);
+    expect(describe).toBeGreaterThanOrEqual(0);
+    // Planned read-only, before the backup, the first write.
+    expect(describe).toBeLessThan(backup);
+    const roll = order.find((l) =>
+      /^gcloud run services update caelo-production-admin-aaa/.test(l),
+    );
+    expect(roll).toContain("--image ");
+    expect(roll).toContain("--max-instances=1");
+    expect(roll).toMatch(/CAELO_DB_POOL_MAX=4,CAELO_DB_PUBLIC_POOL_MAX=4/);
+    // What it set is recorded on the service in the same revision, with
+    // the right the job holds to update that service: the next update
+    // tells Caelo's values, which follow the database, from the Owner's.
+    expect(roll).toContain(
+      "--update-labels=caelo-budget-max-instances=1,caelo-budget-pool=4,caelo-budget-public-pool=4",
+    );
+    // The upgrader changes nothing on the database server.
+    expect(order.some((l) => /^gcloud sql instances patch/.test(l))).toBe(false);
+  });
+
+  it("#1772: a database server whose settings cannot size the pools stops the run; nothing changed", async () => {
+    const { deps, order, q, written } = setup({
+      gcloud: [
+        [
+          /^sql instances describe /,
+          ok(JSON.stringify({ settings: { tier: "db-f1-micro", databaseFlags: [] } })),
+        ],
+      ],
+    });
+    const r = await runUpgraderJob(deps);
+    expect(r).toMatchObject({ exitCode: 1, status: "failed" });
+    expect(q.end()?.codes).toEqual(["plan"]);
+    expect(q.end()?.reason).toContain(
+      "Nothing was changed: the connection budget can't be applied: the Cloud SQL instance caelo-production-pg-abc sets no max_connections flag",
+    );
+    expect(order.some((l) => /backups create|services update|^migrate/.test(l))).toBe(false);
+    expect(written).toEqual([]);
   });
 
   it("#1328: a target manifest without an MCP-Auth-Proxy image stops before anything changes", async () => {
@@ -1587,5 +1665,262 @@ describe("runUpgraderJob — a run that died (#1029)", () => {
     const r = await runUpgraderJob({ ...deps, execution: null });
     expect(r).toMatchObject({ exitCode: 0, status: null });
     expect(q.handovers).toEqual([]);
+  });
+});
+
+/**
+ * #1993 — the v0.12.29 dead end: an install on v0.12.22 asks for v0.12.33,
+ * which applies directly only over v0.12.25. The target's upgrader installs
+ * v0.12.28 first (keeping the services' configuration: same contract as
+ * v0.12.22's) and then v0.12.33, in one run.
+ */
+/** What a stone's roll must never change: everything of the contract but the budget. */
+const STONE_FORBIDDEN_FLAGS =
+  /--memory|--cpu|--timeout|--update-secrets|--remove-secrets|--remove-env-vars|--set-env-vars|--add-volume|--remove-volume|--vpc|--network|--clear-network|--no-cpu-throttling|--cpu-throttling/;
+
+describe("runUpgraderJob — stepping stones (#1993)", () => {
+  const release = (
+    version: string,
+    digests: { admin: string; gateway: string; proxy: string },
+    over: Partial<ReleaseManifest> = {},
+  ): ReleaseManifestResult => ({
+    ok: true,
+    manifest: {
+      ...MANIFEST,
+      version,
+      security: false,
+      advisories: [],
+      digests: {
+        admin: digests.admin,
+        gateway: digests.gateway,
+        ops: version === "0.12.33" ? D("c") : D("9"),
+        "mcp-auth-proxy": digests.proxy,
+      },
+      minFromVersion: "0.10.0",
+      infraContractVersion: 2,
+      ...over,
+    },
+  });
+  const MANIFESTS: Record<string, ReleaseManifestResult> = {
+    "0.12.22": release("0.12.22", { admin: D("1"), gateway: D("2"), proxy: D("3") }),
+    "0.12.28": release("0.12.28", { admin: D("4"), gateway: D("5"), proxy: D("6") }),
+    "0.12.29": release(
+      "0.12.29",
+      { admin: D("7"), gateway: D("8"), proxy: D("0") },
+      { minFromVersion: "0.12.25" },
+    ),
+    "0.12.33": release(
+      "0.12.33",
+      { admin: D("a"), gateway: D("b"), proxy: D("d") },
+      // Signed, as every release after the legacy record signs it.
+      { directFromVersion: "0.12.25", rollConfigVersion: 4 },
+    ),
+  };
+  const RELEASES = ["0.12.20", "0.12.22", "0.12.28", "0.12.29", "0.12.33"];
+  const ON_22: InstallMetadata = { ...META, releaseVersion: "0.12.22" };
+  const hop = (over: Parameters<typeof setup>[0] = {}) =>
+    setup({
+      request: { targetVersion: "0.12.33" },
+      manifests: MANIFESTS,
+      meta: ON_22,
+      releases: RELEASES,
+      ...over,
+    });
+  const ref = (slug: string, digest: string) =>
+    `europe-west1-docker.pkg.dev/caelo-website/caelo-cms-images/${slug}@${digest}`;
+
+  it("installs the stepping stone, then the target: one click, one run", async () => {
+    const { deps, order, q, written } = hop();
+    const r = await runUpgraderJob(deps);
+    expect(r.status).toBe("succeeded");
+    expect(q.end()?.status).toBe("succeeded");
+    // Each step: its own backup, its own admin image running its migrations.
+    const steps = order.filter(
+      (l) => l.startsWith("migrate ") || l.startsWith("gcloud sql backups create"),
+    );
+    expect(steps).toEqual([
+      expect.stringContaining("gcloud sql backups create"),
+      `migrate ${ref("admin", D("4"))}`,
+      expect.stringContaining("gcloud sql backups create"),
+      `migrate ${ref("admin", D("a"))}`,
+    ]);
+    // install.json moves through the stone: a killed run continues from it.
+    expect(written.map((w) => w.releaseVersion)).toEqual(["0.12.28", "0.12.33"]);
+    const messages = q.events.map((e) => e.message);
+    expect(messages).toContainEqual(expect.stringContaining("v0.12.28 first, then v0.12.33"));
+    expect(messages).toContainEqual(
+      expect.stringContaining("Step 1 of 2: installing Caelo 0.12.28"),
+    );
+    expect(messages).toContainEqual(
+      expect.stringContaining("Step 2 of 2: installing Caelo 0.12.33"),
+    );
+    expect(messages).toContainEqual(
+      "Caelo 0.12.28 is installed and healthy; continuing with 0.12.33.",
+    );
+    // Taken once, before the first write; held through both steps.
+    expect(order.filter((l) => l === "lock")).toHaveLength(1);
+  });
+
+  it("rolls the stone's images with the connection budget, and nothing else of this code's contract", async () => {
+    const { deps, order } = hop();
+    await runUpgraderJob(deps);
+    const stoneRolls = order.filter(
+      (l) =>
+        l.startsWith("gcloud run services update ") && (l.includes(D("4")) || l.includes(D("5"))),
+    );
+    // admin (D4), gateway and staging gateway (D5); the proxy rolls D6.
+    expect(stoneRolls).toHaveLength(3);
+    for (const roll of stoneRolls) {
+      expect(roll).not.toMatch(STONE_FORBIDDEN_FLAGS);
+      for (const env of roll.match(/--update-env-vars=(\S+)/g) ?? []) {
+        expect(env).toMatch(
+          /^--update-env-vars=CAELO_DB_(PUBLIC_)?POOL_MAX=\d+(,CAELO_DB_(PUBLIC_)?POOL_MAX=\d+)*$/,
+        );
+      }
+    }
+    // #1854's budget on a db-f1-micro: the stone does not run on the pools
+    // of the release before it (B1 of the #1993 review).
+    const admin = stoneRolls.find((l) => l.includes(D("4"))) ?? "";
+    expect(admin).toContain("--update-env-vars=CAELO_DB_POOL_MAX=4,CAELO_DB_PUBLIC_POOL_MAX=4");
+    expect(admin).toContain("--max-instances=1");
+  });
+
+  it("failure in the middle: the target rolls back onto the stone, which keeps serving", async () => {
+    const { deps, q, written } = hop();
+    // The probe of each step answers in turn: the stone's passes, the target's not.
+    let deepChecks = 0;
+    const probeFor = async () => ({
+      ok: true as const,
+      probe: {
+        baseline: async () => ({ ok: true as const, detail: "reachable" }),
+        deep: async () =>
+          ++deepChecks === 1
+            ? { ok: true as const, detail: "fine" }
+            : { ok: false as const, error: "admin answered 503" },
+      },
+    });
+    const r = await runUpgraderJob({ ...deps, healthProbe: probeFor });
+    expect(r.status).toBe("rolled_back");
+    expect(written.map((w) => w.releaseVersion)).toEqual(["0.12.28"]);
+    const reason = q.end()?.reason ?? "";
+    expect(reason).toContain("Caelo 0.12.33 did not pass its checks");
+    expect(reason).toContain("Caelo 0.12.28 (installed on the way) serves again");
+    expect(reason).toContain("Start the update again from Settings → Updates");
+  });
+
+  it("resume: a run after the stone was recorded installs only the target", async () => {
+    const { deps, order, written } = hop({ meta: { ...META, releaseVersion: "0.12.28" } });
+    const r = await runUpgraderJob(deps);
+    expect(r.status).toBe("succeeded");
+    expect(order).not.toContain("list releases");
+    expect(order.filter((l) => l.startsWith("migrate "))).toEqual([
+      `migrate ${ref("admin", D("a"))}`,
+    ]);
+    expect(written.map((w) => w.releaseVersion)).toEqual(["0.12.33"]);
+  });
+
+  it("a release list it cannot read changes nothing and can be retried", async () => {
+    const { deps, order, q } = hop({ releases: "down" });
+    const r = await runUpgraderJob(deps);
+    expect(r.status).toBe("failed");
+    expect(q.end()?.codes).toEqual(["registry"]);
+    expect(order.some((l) => l.includes("sql backups create"))).toBe(false);
+  });
+
+  it("no stepping stone: refused before any change, without a step the Owner has no button for", async () => {
+    const { deps, order, q } = hop({ releases: ["0.12.29", "0.12.33"] });
+    const r = await runUpgraderJob(deps);
+    expect(r.status).toBe("refused");
+    expect(q.end()?.codes).toEqual(["min-from-version"]);
+    expect(q.end()?.reason).not.toMatch(/Install v\d+\.\d+\.\d+ first/);
+    expect(order.some((l) => l.includes("sql backups create"))).toBe(false);
+  });
+
+  it("stops after the stone when the target changes shipped plugins, and says so", async () => {
+    const plugin = (digest: string) => ({
+      slug: "search",
+      version: "2.0.0",
+      manifestDigest: digest.repeat(64),
+      manifest: { slug: "search" },
+    });
+    const withPlugins = (r: ReleaseManifestResult, digest: string): ReleaseManifestResult =>
+      r.ok ? { ok: true, manifest: { ...r.manifest, plugins: [plugin(digest)] } } : r;
+    const { deps, order, q, written } = hop({
+      manifests: {
+        ...MANIFESTS,
+        "0.12.28": withPlugins(MANIFESTS["0.12.28"] as ReleaseManifestResult, "a"),
+        "0.12.33": withPlugins(MANIFESTS["0.12.33"] as ReleaseManifestResult, "b"),
+      },
+    });
+    const r = await runUpgraderJob(deps);
+    expect(r.status).toBe("refused");
+    expect(written.map((w) => w.releaseVersion)).toEqual(["0.12.28"]);
+    expect(order.filter((l) => l.startsWith("migrate "))).toEqual([
+      `migrate ${ref("admin", D("4"))}`,
+    ]);
+    expect(q.end()?.codes).toEqual(["plugin-approval"]);
+    expect(q.end()?.reason).toContain("Caelo 0.12.28 is installed and serves");
+    expect(q.events.some((e) => e.message.includes("Step 1 of 1: installing Caelo 0.12.28"))).toBe(
+      true,
+    );
+    expect(q.events.filter((e) => e.level === "error")).toEqual([]);
+  });
+
+  it("continuing a request that already installed the stone stops there again (Codex review)", async () => {
+    const plugin = (digest: string) => ({
+      slug: "search",
+      version: "2.0.0",
+      manifestDigest: digest.repeat(64),
+      manifest: { slug: "search" },
+    });
+    const withPlugins = (r: ReleaseManifestResult, digest: string): ReleaseManifestResult =>
+      r.ok ? { ok: true, manifest: { ...r.manifest, plugins: [plugin(digest)] } } : r;
+    const manifests = {
+      ...MANIFESTS,
+      "0.12.28": withPlugins(MANIFESTS["0.12.28"] as ReleaseManifestResult, "a"),
+      "0.12.33": withPlugins(MANIFESTS["0.12.33"] as ReleaseManifestResult, "b"),
+    };
+    // The run died after install.json named the stone: the request was made
+    // from 0.12.22, the install runs 0.12.28.
+    const continued = hop({
+      request: { targetVersion: "0.12.33", fromVersion: "0.12.22" },
+      meta: { ...META, releaseVersion: "0.12.28" },
+      manifests,
+    });
+    const r = await runUpgraderJob(continued.deps);
+    expect(r.status).toBe("refused");
+    expect(continued.q.end()?.codes).toEqual(["plugin-approval"]);
+    expect(continued.order.some((l) => l.startsWith("migrate "))).toBe(false);
+    expect(continued.written).toEqual([]);
+    // The Owner's new request from the stone's admin, after the approvals.
+    const fresh = hop({
+      request: { targetVersion: "0.12.33", fromVersion: "0.12.28" },
+      meta: { ...META, releaseVersion: "0.12.28" },
+      manifests,
+    });
+    expect((await runUpgraderJob(fresh.deps)).status).toBe("succeeded");
+  });
+
+  it("an automatic run judges each step against the policy", async () => {
+    const auto = { ...POLICY, mode: "auto" as const, autoPatch: false, autoSecurity: true };
+    const { deps, q } = hop({
+      request: { targetVersion: "0.12.33", trigger: "auto", policy: auto },
+      manifests: {
+        ...MANIFESTS,
+        "0.12.33": release(
+          "0.12.33",
+          { admin: D("a"), gateway: D("b"), proxy: D("d") },
+          {
+            directFromVersion: "0.12.25",
+            rollConfigVersion: 4,
+            security: true,
+            advisories: ["GHSA-abcd-efgh-ijkm"],
+          },
+        ),
+      },
+    });
+    const r = await runUpgraderJob(deps);
+    expect(r.status).toBe("refused");
+    expect(q.end()?.reason).toContain("0.12.28, which this update installs on the way");
   });
 });

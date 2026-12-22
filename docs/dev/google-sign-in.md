@@ -9,7 +9,7 @@ Who gets through Google IAP into the admin of a Google Cloud install (`gcp`, `gc
 | **Who** may pass IAP? | Every Caelo user with a role, plus the install's Owner email | The operator-access sync job, from the user list (IAM bindings) |
 | **With which sign-in** do they pass? | Google's built-in client, or the install's own Google sign-in client | The same job, from what is set up in Caelo (IAP OAuth settings) |
 
-The second question is the one that locks people out. IAP's built-in (Google-managed) client admits only accounts of the project's own Google organisation. A Gmail address, an account of another company's Workspace, or any account at all when the project belongs to no organisation, is refused with "You don't have access", whatever the IAM binding says. The install's own sign-in client lifts that: any Google account that is a user here gets in. The same client serves IAP's programmatic access and the remote-MCP broker (`docs/dev/mcp-access.md`).
+The second question is the one that locks people out. IAP's built-in (Google-managed) client admits only accounts of the project's own Google organisation. A Gmail address, an account of another company's Workspace, or any account at all when the project belongs to no organisation, is refused with "You don't have access", whatever the IAM binding says. In a project that belongs to no organisation there may be no built-in client at all, and IAP answers "Empty Google Account OAuth client ID(s)/secret(s)" instead (0.12.37, 2026-12-22). The install's own sign-in client lifts that: any Google account that is a user here gets in. The same client serves IAP's programmatic access and the remote-MCP broker (`docs/dev/mcp-access.md`).
 
 Local MCP (`gcloud auth application-default login` plus a token) needs no sign-in client: it passes IAP with a JWT signed as the install's `caelo-mcp` service account, which IAP accepts whichever client it has (`packages/mcp-server/src/ingress-auth.ts`).
 
@@ -22,7 +22,7 @@ Both run the same steps (`packages/admin-core/src/security/google-sign-in/config
 
   Every request of the command carries that token, and two carry the client secret, so it checks where they go first (`adminHostProblem`). On `gcp` the admin's host is `admin.<domain>` with the domain from install.json, which a `--project` run reads from a bucket the update job can write to; the request goes out only when a managed certificate of the project's own load balancer is active for that host. On `gcp-firebase` the address is read from the admin's Cloud Run service. A record that names another project is refused before that (`readProjectInstall`).
 
-The **installer** runs the same guided setup as its last step when the Owner's address cannot pass the built-in sign-in (`ownerSignInStep`): in the operator's terminal on a local run, in the launcher's terminal for the install job. A run that may not ask prints the command instead. An Owner whose address is in the organisation sees nothing of this.
+The **installer** runs the same guided setup as its last step when the Owner's address cannot pass the built-in sign-in (`ownerSignInStep`): in the operator's terminal on a local run, in the launcher's terminal for the install job. A run that may not ask prints the command instead. `status --project` names it beside the setup link too, for an operator who closed the terminal while the job ran. An Owner whose address is in the organisation sees nothing of this.
 
 Google has no API to create the OAuth client or publish the consent screen, so those two steps stay in Google's console; the command and the page name the exact pages and values.
 
@@ -36,7 +36,7 @@ Google has no API to create the OAuth client or publish the consent screen, so t
 | None is set up, a removal is on record | Takes exactly the removed client out of IAP, on the project and on the resource, then drops the record. |
 | None is set up | Changes nothing. |
 
-In the last two rows a client Caelo did not set stays where it is. It is how an Owner outside the organisation got in before the terminal path existed, and clearing it every hour locked them out of the page that would have set it up properly. The job reports the client people sign in with (`unmanagedSignInClientId` in its run report, migration 0960), and Settings → Google sign-in names it with one click to take its ID into the form. Until it is taken over, remote MCP cannot use it and Caelo cannot check it. A client left only among IAP's programmatic clients is named in the job's log.
+In the last two rows a client Caelo did not set stays where it is. It is how an Owner outside the organisation got in before the terminal path existed, and clearing it every hour locked them out of the page that would have set it up properly. The job reports the client people sign in with (`unmanagedSignInClientId` in its run report, migration 1235), and Settings → Google sign-in names it with one click to take its ID into the form. Until it is taken over, remote MCP cannot use it and Caelo cannot check it. A client left only among IAP's programmatic clients is named in the job's log.
 
 **The removal record** (`operator_oauth_removed_client`, at most one row) is what makes "Remove" reach IAP without the job clearing everything:
 

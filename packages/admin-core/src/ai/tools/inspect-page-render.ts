@@ -39,9 +39,11 @@ import {
 } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
 import {
+  isTemplateUnparseableMarker,
   type MarkupLeftOpen,
   markupLeavingContent,
   parseNestedModuleWithheldMarker,
+  TEMPLATE_UNPARSEABLE,
   VALUE_BREAKS_MARKUP,
   valueBreaksMarkupRepair,
 } from "@caelo-cms/shared";
@@ -546,6 +548,21 @@ function valueBreaksMarkupNextStep(marker: string): string | undefined {
 }
 
 /**
+ * #1875 — next step for a module whose template Mustache cannot parse
+ * (`template-unparseable:<what Mustache says>`): it renders as nothing on
+ * the page, as on the Stage, which reports it; Publish live refuses it.
+ */
+function templateUnparseableNextStep(marker: string): string | undefined {
+  if (!isTemplateUnparseableMarker(marker)) return undefined;
+  const why = marker.slice(`${TEMPLATE_UNPARSEABLE}:`.length);
+  return (
+    `A module's HTML cannot be read as a template (${why}), so it shows nothing on this page. ` +
+    'Find it with inspect_page_render search: "template-unparseable" (its spot is a caelo:missing comment), ' +
+    "then close the section or tag in its HTML with update_modules_many. Publishing is blocked until it is fixed."
+  );
+}
+
+/**
  * #1708 — next step for a module a plugin withholds that sits in another
  * module's field (`nested-module-withheld:<id>/<plugin>/<reason>`): the
  * preview leaves it out as the build does. Same text as the Stage's report.
@@ -573,6 +590,7 @@ function siteSettingNextSteps(
         pluginRenderFailedNextStep(m, pluginFailures) ??
         pluginValueRefusedNextStep(m, leftOpen) ??
         valueBreaksMarkupNextStep(m) ??
+        templateUnparseableNextStep(m) ??
         pageMarkerNextStep(m) ??
         withheldNestedNextStep(m);
       return step ? [[m, step]] : [];

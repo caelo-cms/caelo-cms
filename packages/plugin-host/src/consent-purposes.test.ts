@@ -32,7 +32,8 @@ function load(slug: string, consentPurposes?: PluginConsentPurpose[]): void {
     slug,
     version: "1.0.0",
     tier: 1,
-    schema: {},
+    manifestFormat: 2,
+    tables: {},
     operations: {},
     ...(consentPurposes ? { consentPurposes } : {}),
   };

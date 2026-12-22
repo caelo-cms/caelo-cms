@@ -37,19 +37,22 @@ import {
 import { z } from "zod";
 import {
   isPluginDisabled,
+  loadedPlugins,
   type RenderScope,
-  renderInvocation,
   runPluginOperation,
 } from "./dispatch.js";
 import { overlayListSources } from "./list-source-overlays.js";
 import { pluginListSourcesRegistry } from "./list-sources.js";
+import { resolvePreviewPageData } from "./page-data/preview.js";
 import {
   checkPluginMedia,
   checkPluginValue,
   describePluginMedia,
+  holdsNul,
   pluginMediaId,
 } from "./plugin-values.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
+import { type PreparedRenderCall, prepareRenderCall } from "./render-own-rows.js";
 import { assertAnswerSize, chunkPageIds } from "./render-points.js";
 
 /** pageId → source name → entries. A missing page or name means "not offered". */
@@ -138,6 +141,9 @@ export function checkListSourceEntries(
  * @param pageIds pages being rendered in this pass.
  * @param pageUrlStyle the serving target's page URL style, handed to the
  *   plugin so the page links it lists equal the canonical URLs (#590).
+ * @param pageData "read": the editor preview, which also reads the
+ *   declared sources (epic #1893, page-data/preview.ts); "skip": a build,
+ *   which reads them in its own transaction (page-batch.ts).
  * @returns the entries each page may iterate, in the page's variant
  *   (#1323, `list-source-overlays.ts`), their values checked for the page
  *   (#1729, `plugin-values.ts`). Empty when no active plugin offers any —
@@ -147,10 +153,20 @@ export async function resolveListSources(
   pageIds: ReadonlyArray<string>,
   scope: RenderScope,
   pageUrlStyle: PageUrlStyle,
+  pageData: "read" | "skip",
 ): Promise<ResolvedListSources> {
-  return checkSourceValues(
+  const answered = await checkSourceValues(
     await overlayListSources(await sourceEntriesOf(pageIds, scope, pageUrlStyle), scope),
   );
+  if (pageData === "skip") return answered;
+  // Epic #1893 — declared sources are data: read, never answered by code.
+  const declared = await resolvePreviewPageData(pageIds, scope, pageUrlStyle);
+  if (declared.size === 0) return answered;
+  const out = new Map<string, Readonly<Record<string, PluginSourceEntry[]>>>(answered);
+  for (const [pageId, bySource] of declared) {
+    out.set(pageId, { ...(out.get(pageId) ?? {}), ...bySource });
+  }
+  return out;
 }
 
 /**
@@ -202,7 +218,13 @@ async function checkSourceValues(resolved: ResolvedListSources): Promise<Resolve
         for (const [key, value] of Object.entries(entry.values)) {
           const field = fields.get(key);
           if (!field) {
-            values[key] = value;
+            // A value its source does not declare is not substituted as the
+            // plugin's, so it is checked for what no page text holds here.
+            values[key] = holdsNul(value)
+              ? refusedPluginValue(
+                  pluginValueRefusedMarker(owner.pluginSlug, name, key, "nul-character"),
+                )
+              : value;
             continue;
           }
           const mediaRule = field.type === "media" ? checkPluginMedia(value, facts) : null;
@@ -215,7 +237,13 @@ async function checkSourceValues(resolved: ResolvedListSources): Promise<Resolve
                 checked.value,
               )
             : refusedPluginValue(
-                pluginValueRefusedMarker(owner.pluginSlug, name, key, checked.rule),
+                pluginValueRefusedMarker(
+                  owner.pluginSlug,
+                  name,
+                  key,
+                  checked.rule,
+                  pluginMediaId(value),
+                ),
               );
         }
         return { id: entry.id, plugin: owner.pluginSlug, values };
@@ -260,13 +288,30 @@ export async function sourceEntriesOf(
     chunk: string[],
   ): Promise<boolean> {
     const label = `list-sources: ${source.pluginSlug}.${source.operationName}`;
-    const r = await runPluginOperation({
-      invocation: renderInvocation(scope),
-      pluginSlug: source.pluginSlug,
-      operationName: source.operationName,
-      args: { pageIds: chunk, pageUrlStyle },
-      maxAnswerBytes: LIST_SOURCE_ANSWER_MAX_BYTES,
-    });
+    // #1843, #1880 — the plugin's declared rows for these pages, read once
+    // per chunk; the call reads nothing else.
+    const plugin = loadedPlugins.bySlug(source.pluginSlug);
+    let call: PreparedRenderCall | null = null;
+    let ownError: string | null = null;
+    try {
+      call = await prepareRenderCall(plugin, "listSources", chunk, scope, {
+        callArgs: { pageIds: chunk, pageUrlStyle },
+      });
+    } catch (e) {
+      ownError = e instanceof Error ? e.message : String(e);
+    }
+    const r =
+      ownError !== null || call === null
+        ? ({ ok: false, error: { kind: "OwnRowsFailed", message: ownError ?? "" } } as const)
+        : call.outcome(
+            await runPluginOperation({
+              invocation: call.invocation,
+              pluginSlug: source.pluginSlug,
+              operationName: source.operationName,
+              args: { pageIds: chunk, pageUrlStyle, ...call.args },
+              maxAnswerBytes: LIST_SOURCE_ANSWER_MAX_BYTES,
+            }),
+          );
     if (!r.ok) {
       const reason = `${label} failed: ${r.error.kind}: ${r.error.message}`;
       // #1087 — a preview renders this plugin's sources as not offered and

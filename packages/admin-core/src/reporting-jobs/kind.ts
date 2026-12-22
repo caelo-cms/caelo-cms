@@ -60,6 +60,18 @@ export class ActionRefusal extends Error {
   }
 }
 
+/**
+ * #1839 — the work the report belongs to has ended (a newer Stage
+ * superseded the audit): the admin finishes the job's row and answers 409,
+ * so the job stops at this report instead of doing more work nobody reads.
+ */
+export class ActionStop extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ActionStop";
+  }
+}
+
 /** What a report handler knows about the request it answers. */
 export interface ActionRequest {
   /**

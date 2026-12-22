@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * The consent-manager's Stage-audit findings (core's
- * `auditFindingsOperation`).
+ * The consent-manager's Stage-audit findings (its whole-site call,
+ * `siteAuditOperation`).
  *
  * A module whose vendor nobody has classified is left out of the built
  * page (see `consent_deferrals`), so without a finding a header that

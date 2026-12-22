@@ -72,6 +72,30 @@ describe("parseAndUpgradeModuleState", () => {
     );
   });
 
+  it("carries a template copy's origin (#1893), null for the site's own, absent on older snapshots", () => {
+    const base = {
+      schemaVersion: 1,
+      slug: "comments",
+      displayName: "Comments",
+      html: "<section></section>",
+      css: "",
+      js: "",
+      deletedAt: null,
+    };
+    const origin = {
+      pluginId: "18930b00-0000-4000-8000-0000000000c1",
+      template: "comment-list",
+      version: "1.0.0",
+      digest: "a".repeat(64),
+    };
+    expect(parseAndUpgradeModuleState({ ...base, origin }).origin).toEqual(origin);
+    expect(parseAndUpgradeModuleState({ ...base, origin: null }).origin).toBeNull();
+    expect(parseAndUpgradeModuleState(base).origin).toBeUndefined();
+    expect(() =>
+      parseAndUpgradeModuleState({ ...base, origin: { ...origin, version: undefined } }),
+    ).toThrow(SnapshotSchemaError);
+  });
+
   it("throws SnapshotSchemaError when a required field is missing", () => {
     expect(() =>
       parseAndUpgradeModuleState({

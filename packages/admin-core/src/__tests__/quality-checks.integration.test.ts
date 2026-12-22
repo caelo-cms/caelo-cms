@@ -113,6 +113,7 @@ const cleanLighthouse = async (job: AuditJob): Promise<AuditJobResult> => ({
       metrics: sampleMetrics(),
     },
     performanceRuns: [100, 100, 100],
+    renderedText: { ok: true as const, differences: [] },
   })),
   pageErrors: [],
 });
@@ -335,6 +336,7 @@ describe("the per-rule ratchet", () => {
   /** Stage outside a chat and record hand-made check findings for it. */
   async function recordFindings(
     findings: { ruleId: string; pageId?: string; severity?: "error" | "warning" }[],
+    errors: { checkId: string | null; code: string; message: string }[] = [],
   ): Promise<string> {
     // #1319 — the build queues its own audit (outside a chat).
     await op<{ runId: string }>(SYS, "deploy.trigger", {
@@ -366,7 +368,7 @@ describe("the per-rule ratchet", () => {
             message: `Broken: ${f.ruleId}`,
             fix: { tool: "update_modules_many", hint: "fix it" },
           })),
-          errors: [],
+          errors,
         },
       },
     });
@@ -456,6 +458,39 @@ describe("the per-rule ratchet", () => {
     await recordFindings(img(2));
     expect((await gate()).state).toBe("problems");
   });
+
+  it("pages the checks never reached fail the audit, and a check across pages moves no acceptance", async () => {
+    // #1885 review — the deadline's one error for every page not read names
+    // no page, so a page deleted meanwhile cannot drop it and pass the audit.
+    const proposal = await op<{ proposalId: string }>(AI, "quality_audits.propose_accept", {
+      auditRunId: await recordFindings([...img(2), { ruleId: "robots/blocked" }]),
+      items: [{ ruleId: "robots/blocked" }],
+      reason: "robots handled by the CDN",
+    });
+    await op(HUMAN, "quality_audits.execute_proposal", { proposalId: proposal.proposalId });
+    const id = await recordFindings(
+      [],
+      [
+        {
+          checkId: null,
+          code: "page-fetch-deadline",
+          message: "1 of 2 pages were not fetched (the first: /about/): the time ran out",
+        },
+      ],
+    );
+    const got = await op<AuditRead>(AI, "quality_audits.get", { auditRunId: id });
+    expect(got.run).toMatchObject({ status: "errored", errorCode: "check-failed" });
+    expect(got.run.errorMessage).toContain("were not fetched");
+    // The site-wide check judged the site without a page: its acceptance
+    // stays; the page check measured the page it read and tightens there.
+    const rows = await acceptances();
+    expect(rows.find((a) => a.auditId === "robots/blocked" && a.revokedAt === null)).toBeDefined();
+    expect(
+      rows.find((a) => a.auditId === "imgs/alt-missing" && a.revokedAt === null),
+    ).toBeUndefined();
+    // Leave a clean audit behind: the next Stage then needs no Lighthouse.
+    await recordFindings([]);
+  });
 });
 
 describe("a broken check", () => {
@@ -507,5 +542,182 @@ describe("a broken check", () => {
         }[],
     );
     expect(after[0]?.n).toBe(before[0]?.n);
+  });
+});
+
+describe("#1885 review — a check that did not run", () => {
+  const RULE_X = "factsflaky/x";
+
+  async function liveCounts(): Promise<{ page: string | null; count: number }[]> {
+    return withSql(
+      async (tx) =>
+        (await tx`SELECT page_id::text AS page, accepted_count AS count FROM quality_acceptances
+                   WHERE audit_id = ${RULE_X} AND revoked_at IS NULL
+                   ORDER BY page_id NULLS LAST`) as unknown as {
+          page: string | null;
+          count: number;
+        }[],
+    );
+  }
+
+  it("a facts step that throws on one page keeps every acceptance of that check", async () => {
+    // The Stage before ended errored, so this one runs Lighthouse too.
+    const core = coreChecksOverOps({ registry, adapter }, SYS, cleanLighthouse);
+    const checks = (reporter: JobReporter) => {
+      const registered = core(reporter);
+      registered.register(
+        {
+          id: "factsflaky",
+          title: "A plugin check whose facts step throws on one page",
+          scope: "site",
+          facts: {
+            prepare: async () => ({
+              extract: (page) => {
+                if (page.path.includes("about")) throw new Error("boom");
+                return null;
+              },
+              digest: () => "",
+            }),
+          },
+          run: () => [],
+        },
+        { kind: "plugin", slug: "factsflaky-plugin" },
+      );
+      return registered;
+    };
+    const lastRun = await withSql(
+      async (tx) =>
+        (await tx`SELECT id::text AS id FROM quality_audit_runs ORDER BY created_at DESC LIMIT 1`) as unknown as {
+          id: string;
+        }[],
+    );
+    // Accepted on the page the step did not fail on, and site-wide.
+    await withSql(async (tx) => {
+      await tx`
+        INSERT INTO quality_acceptances (page_id, kind, audit_id, accepted_count, reason, accepted_by, audit_run_id)
+        VALUES (${homeId}::uuid, 'check', ${RULE_X}, 2, 'accepted on the page', ${SYSTEM_ID}::uuid, ${lastRun[0]?.id}::uuid),
+               (NULL, 'check', ${RULE_X}, 1, 'accepted site-wide', ${SYSTEM_ID}::uuid, ${lastRun[0]?.id}::uuid)`;
+    });
+    const before = await liveCounts();
+    expect(before).toHaveLength(2);
+
+    const chatSessionId = await newChat("factsflaky");
+    const built = await op<{ runId: string }>(SYS, "deploy.trigger", {
+      targetName: "staging",
+      repoRoot: testRoot,
+      qualityAudit: {
+        chatSessionId,
+        branch: {
+          classification: { auditNeeded: false, reasons: [], skipped: ["field values: x"] },
+          touchedPageIds: [],
+        },
+      },
+    });
+    await audit(cleanLighthouse, checks);
+    const got = await op<AuditRead>(AI, "quality_audits.get", { deployRunId: built.runId });
+    expect(got.run).toMatchObject({ status: "errored", errorCode: "check-failed" });
+    expect(got.run.errorMessage).toContain("check 'factsflaky' on /");
+    // The check did not run: it measured nothing on the home page or
+    // site-wide, and nothing moves (its error names no page).
+    expect(await liveCounts()).toEqual(before);
+    expect(got.checks?.errors).toEqual([
+      expect.not.objectContaining({ pageId: expect.anything() }),
+    ]);
+    await withSql(async (tx) => {
+      await tx`DELETE FROM quality_acceptances WHERE audit_id = ${RULE_X}`;
+    });
+  });
+});
+
+describe("#1886 — the text the audit browser measured", () => {
+  const BOARD = "18861886-1886-4886-8886-188618861886";
+  const RENDERED = "structure/rendered-text-differs";
+
+  /** Lighthouse that finds the board's text changed on `pageId`. */
+  const boardChangedOn =
+    (pageId: string) =>
+    async (job: AuditJob): Promise<AuditJobResult> => {
+      const clean = await cleanLighthouse(job);
+      if (!clean.ok) return clean;
+      return {
+        ...clean,
+        pages: clean.pages.map((p) =>
+          p.pageId === pageId
+            ? {
+                ...p,
+                renderedText: {
+                  ok: true as const,
+                  differences: [
+                    {
+                      moduleId: BOARD,
+                      added: ["flight"],
+                      addedCount: 1,
+                      lost: ["about"],
+                      lostCount: 1,
+                    },
+                  ],
+                },
+              }
+            : p,
+        ),
+      };
+    };
+
+  /** A chat Stage whose own changes need no Lighthouse (content only). */
+  async function contentOnlyStage(): Promise<{ runId: string; reasons: string[] }> {
+    const built = await op<{ runId: string }>(SYS, "deploy.trigger", {
+      targetName: "staging",
+      repoRoot: testRoot,
+      qualityAudit: {
+        chatSessionId: await newChat("rendered-text"),
+        branch: {
+          classification: { auditNeeded: false, reasons: [], skipped: ["field values: x"] },
+          touchedPageIds: [],
+        },
+      },
+    });
+    const rows = await withSql(
+      async (tx) =>
+        (await tx`SELECT classification FROM quality_audit_runs WHERE deploy_run_id = ${built.runId}::uuid`) as unknown as {
+          classification: { reasons: { rule: string }[] };
+        }[],
+    );
+    return {
+      runId: built.runId,
+      reasons: (rows[0]?.classification.reasons ?? []).map((r) => r.rule),
+    };
+  }
+
+  it("blocks Publish live, and the next Stage measures the page again until the text is fixed", async () => {
+    // A Stage outside a chat always runs Lighthouse, on the homepage first.
+    const first = await op<{ runId: string }>(SYS, "deploy.trigger", {
+      targetName: "staging",
+      repoRoot: testRoot,
+    });
+    await audit(boardChangedOn(homeId));
+    const measured = await op<AuditRead>(AI, "quality_audits.get", { deployRunId: first.runId });
+    expect(measured.run.status).toBe("problems");
+    const home = measured.pages.find((p) => p.pageId === homeId);
+    expect(home?.problems).toEqual([
+      expect.objectContaining({ kind: "check_rule", ruleId: RENDERED, count: 1 }),
+    ]);
+    expect(await gate()).toMatchObject({ open: false, state: "problems" });
+
+    // Nothing in the next Stage renders differently, but only the browser
+    // sees the board again: its problem makes Lighthouse run on the page.
+    const again = await contentOnlyStage();
+    expect(again.reasons).toEqual(["previous_not_clean"]);
+    const audited: string[] = [];
+    await audit(async (job) => {
+      audited.push(...job.pages.map((p) => p.pageId));
+      return cleanLighthouse(job);
+    });
+    expect(audited).toContain(homeId);
+    const fixed = await op<AuditRead>(AI, "quality_audits.get", { deployRunId: again.runId });
+    expect(fixed.run).toMatchObject({ status: "passed", problemCount: 0 });
+
+    // Clean now: the Stage after that needs no browser.
+    expect((await contentOnlyStage()).reasons).toEqual([]);
+    await audit(noLighthouse);
   });
 });

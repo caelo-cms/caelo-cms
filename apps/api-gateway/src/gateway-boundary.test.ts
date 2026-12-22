@@ -7,8 +7,9 @@
  * Walks the static import graph from the gateway's entry point and from
  * every shipped plugin it may load (their public operations run inside the
  * gateway), following workspace sources only, and fails when any module of
- * an admin-only package is reachable. Then checks the gateway's operation
- * registry: every core operation it can run must target cms_public.
+ * an admin-only package is reachable. The gateway registers no core
+ * operation at all (#1895): a visitor call runs its plugin's declared
+ * public operation as core code against cms_public.
  *
  * A failure here means a change pulled authoring code into the public
  * process. Fix the import, do not widen the list: the gateway reads what
@@ -18,8 +19,6 @@
 import { describe, expect, it } from "bun:test";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
-import { registerGatewayOperations } from "@caelo-cms/plugin-host";
-import { OperationRegistry } from "@caelo-cms/query-api";
 
 const REPO = resolve(import.meta.dir, "../../..");
 
@@ -96,17 +95,5 @@ describe("the gateway's import graph reaches no admin-only code (#635)", () => {
       .filter(([file]) => ADMIN_ONLY.some((dir) => file.startsWith(dir)))
       .map(([file, from]) => `${relative(REPO, file)} (imported by ${from})`);
     expect(leaks).toEqual([]);
-  });
-});
-
-describe("the gateway's operation registry (#635)", () => {
-  it("holds only operations on cms_public", () => {
-    const registry = new OperationRegistry();
-    registerGatewayOperations(registry);
-    const onAdmin = [...registry.names()].filter((name) => {
-      const op = registry.lookup(name);
-      return !op.ok || op.value.database !== "cms_public";
-    });
-    expect(onAdmin).toEqual([]);
   });
 });

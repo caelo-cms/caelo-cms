@@ -319,6 +319,7 @@ async function buildAttribution(
  */
 export const spendWindowOp = defineOperation({
   name: "ai_calls.spend_window",
+  readOnly: true,
   readScope: "request",
   // Why human-only: header spend badge read on every authed page load; not an agent action (spend
   // questions belong to ai_calls.aggregate).

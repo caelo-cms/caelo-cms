@@ -12,7 +12,7 @@
  */
 
 import { Parser } from "htmlparser2";
-import type { PageCheck, StagedBuild } from "../../check.js";
+import { factsOf, type PageCheck, type StagedBuild } from "../../check.js";
 import { CheckRegistry, type LighthouseRunner } from "../../registry.js";
 
 export const PLACEHOLDER_RULE = "test-meta/placeholder-description";
@@ -52,8 +52,15 @@ export const placeholderDescriptionCheck: PageCheck = {
   id: "test-meta",
   title: "Placeholder descriptions (test)",
   scope: "page",
+  // #1885: what the check reads of a page is taken once, as facts.
+  facts: {
+    prepare: async () => ({
+      extract: (page) => metaDescriptions(page.html).some((c) => c?.includes("TODO")),
+      digest: () => "",
+    }),
+  },
   run: ({ page }) =>
-    metaDescriptions(page.html).some((c) => c?.includes("TODO"))
+    factsOf<boolean>(page, "test-meta")
       ? [
           {
             ruleId: PLACEHOLDER_RULE,

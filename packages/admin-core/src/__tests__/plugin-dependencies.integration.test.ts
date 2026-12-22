@@ -41,7 +41,8 @@ const depPlugin = definePlugin({
   slug: DEP,
   version: "1.0.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: { noop: async () => ({}) },
 });
 
@@ -49,7 +50,8 @@ const needPlugin = definePlugin({
   slug: NEED,
   version: "1.0.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: { noop: async () => ({}) },
   requiresPlugins: [DEP],
   consentPurposes: [

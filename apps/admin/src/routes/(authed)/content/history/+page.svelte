@@ -11,6 +11,7 @@
     CardHeader,
     CardTitle,
   } from "#lib/components/ui/card/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 </script>
@@ -61,7 +62,7 @@
               >
                 <input type="hidden" name="_csrf" value={data.csrfToken} />
                 <input type="hidden" name="snapshotId" value={s.id} />
-                <Button type="submit" variant="destructive" size="sm">Revert site to here</Button>
+                <Button type="submit" disabled={untilHydrated()} variant="destructive" size="sm">Revert site to here</Button>
               </form>
             {/if}
           </CardContent>

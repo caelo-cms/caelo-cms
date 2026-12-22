@@ -5,6 +5,7 @@
   import { Badge } from "#lib/components/ui/badge/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import { Card, CardContent } from "#lib/components/ui/card/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
 
   let { data, form } = $props();
 </script>
@@ -49,7 +50,7 @@
               >
                 <input type="hidden" name="_csrf" value={data.csrfToken} />
                 <input type="hidden" name="snapshotId" value={s.id} />
-                <Button type="submit" variant="outline" size="sm">Revert this page to here</Button>
+                <Button type="submit" disabled={untilHydrated()} variant="outline" size="sm">Revert this page to here</Button>
               </form>
             </CardContent>
           </Card>

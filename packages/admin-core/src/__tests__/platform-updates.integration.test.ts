@@ -49,6 +49,8 @@ async function setCache(
     infraChangeFrom?: string | null;
     /** #868 — the release manifest's ownerAction. */
     ownerAction?: string | null;
+    /** #1910 — the recent stable releases the check listed. */
+    recentReleases?: { version: string; publishedAt: string | null }[] | null;
   } | null,
 ): Promise<void> {
   const sql = new SQL(ADMIN_URL!);
@@ -60,7 +62,9 @@ async function setCache(
           UPDATE release_check_cache
              SET latest_version = NULL, release_url = NULL, release_notes = NULL,
                  published_at = NULL, latest_infra_change = NULL, infra_change_from = NULL,
-                 latest_owner_action = NULL, fetched_at = '1970-01-01T00:00:00Z'
+                 latest_owner_action = NULL, recent_releases = NULL,
+                 listed_at = NULL, failed_at = NULL, failed_problem = NULL, failed_message = NULL,
+                 fetched_at = '1970-01-01T00:00:00Z'
            WHERE id = 1`;
       } else {
         await tx`
@@ -70,6 +74,9 @@ async function setCache(
                  latest_infra_change = ${row.infraChange ?? null},
                  infra_change_from = ${row.infraChangeFrom ?? null},
                  latest_owner_action = ${row.ownerAction ?? null},
+                 recent_releases = (${row.recentReleases ? JSON.stringify(row.recentReleases) : null}::text)::jsonb,
+                 listed_at = '2026-10-13T10:00:00Z',
+                 failed_at = NULL, failed_problem = NULL, failed_message = NULL,
                  fetched_at = '2026-10-13T10:00:00Z'
            WHERE id = 1`;
       }
@@ -103,6 +110,10 @@ describe("platform_updates.status", () => {
       url: "https://github.com/caelo-cms/caelo-cms/releases/tag/v99.0.0",
       notes: "## Highlights\n\nFaster everything.",
       publishedAt: "2026-10-12T09:00:00Z",
+      recentReleases: [
+        { version: "99.0.0", publishedAt: "2026-10-12T09:00:00Z" },
+        { version: "98.9.0", publishedAt: null },
+      ],
     });
     expect(await status(AI)).toEqual({
       installedVersion: CAELO_VERSION,
@@ -112,8 +123,16 @@ describe("platform_updates.status", () => {
       releaseNotes: "## Highlights\n\nFaster everything.",
       publishedAt: "2026-10-12T09:00:00Z",
       checkedAt: "2026-10-13T10:00:00Z",
+      // #2021 — read by that check, which got an answer.
+      listedAt: "2026-10-13T10:00:00Z",
+      checkFailure: null,
+      recentReleases: [
+        { version: "99.0.0", publishedAt: "2026-10-12T09:00:00Z" },
+        { version: "98.9.0", publishedAt: null },
+      ],
       infraChange: null,
       ownerAction: null,
+      updatePath: null,
       updatesPath: "/settings/updates",
     });
   });

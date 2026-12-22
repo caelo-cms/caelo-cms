@@ -1,6 +1,6 @@
 # Visitor cookies, consent and the API gateway
 
-What a site visitor's browser stores for Caelo, what it sends to the API gateway, and how consent decides what the gateway may store. Read this before you add a cookie, change what the gateway reads from a request, or change the consent-manager runtime. The rules come from CMS_REQUIREMENTS §14 (consent purposes) and issues #677 (visitor id only with consent) and #1343 (one cookie on every provider).
+What a site visitor's browser stores for Caelo, what it sends to the API gateway, how consent decides what the gateway may store, and what the site keeps of what visitors send. Read this before you add a cookie, change what the gateway reads from a request, change the consent-manager runtime, or declare a table visitors write. The rules come from CMS_REQUIREMENTS §14 (consent purposes) and issues #677 (visitor id only with consent) and #1343 (one cookie on every provider).
 
 ## The two things that reach the gateway
 
@@ -51,7 +51,27 @@ Everything that is not an unambiguous yes is a no (#677). The gateway stores, re
 
 Otherwise it neither uses the id nor keeps it: it removes the `vid` entry in the same response. That is how a withdrawal reaches the HttpOnly cookie, which the page's script cannot change. A call without the header counts as no decision too. The id reaches only the plugin that declared the purpose, never every plugin on the site. Rate limits and captcha proofs never use it.
 
+A plugin that declares a purpose has its page script parked until the visitor grants the purpose's category (CMS_REQUIREMENTS §14.10). For ratings that means the stars to vote with appear only after the visitor allows functional cookies; the page's rating itself is in the HTML for everyone, because it is page data the build renders, not something the script fetches.
+
 For the banner and the privacy policy a plugin names the cookie its purpose uses: the `visitor_id` purpose must name `__session` (plugin SDK `VISITOR_ID_COOKIE`). `caelo_*` cookies and `__session` are host-owned, so no other purpose may name them.
+
+## What the site keeps of what visitors send
+
+Since epic #1893 the public databases hold what visitors send only in transit: the admin collects each row into the plugin's own table in cms_admin within the table's window (one hour for every shipped plugin, at most 24 hours) and deletes it outside ([plugin-tables.md](./plugin-tables.md)). Only check values stay outside while they are valid (password and token hashes, expiry times, flags); an account's e-mail address lives only in the admin. Rows sent on the staging site are kept as test data and deleted after 7 days. Each table declares how long live rows are kept:
+
+| What | Plugin | Kept |
+|---|---|---|
+| Form submissions (the fields the form asks for) | forms | without limit; the admin has no delete for them yet |
+| Comments (name and text, no address) | comments | until the team deletes them |
+| Consent decisions (the random consent id, the categories, the policy version, the time) | consent-manager | the Owner's retention, at most 3650 days |
+| Votes (page, stars, the visitor id only with functional consent) | ratings | until the team deletes them; a consented visitor's older vote on a page goes at the next recount |
+| Searches and clicks (text, language, day, number of results; no address, no visitor id, no cookie) | site-search | 30 days, only while popular suggestions are on |
+| Questions to the site assistant (question and language; no answer, no address, no visitor id, no cookie) | site-assistant | 30 days; kept by default, the Owner turns it off with the setting `questions.enabled` |
+| Feedback on the assistant's answers | site-assistant | 30 days, only while the Owner's feedback switch is on |
+| Accounts (e-mail address, sign-up time) and their sessions and tokens | auth | accounts until the team deletes them; sessions and tokens 30 days |
+| Newsletter subscribers (e-mail address, confirmation, unsubscribe time) | newsletter | until the team deletes them; an unsubscribe keeps the row, marked |
+
+A question or search that looks like it holds an e-mail address, a phone number or a long number is dropped before it is stored. The privacy page the AI drafts must say what the site keeps: the plugins' skills tell it to (the site-assistant skill: say that questions are kept, or propose turning `questions.enabled` off when the operator wants none kept; the consent-manager skill: the proof-of-consent text from `consent_status`).
 
 ## Cookies from before #1343
 

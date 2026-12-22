@@ -28,6 +28,7 @@
 
 import { type ErrorDetail, execute, formatErrorDetails } from "@caelo-cms/query-api";
 import { z } from "zod";
+import { runToolCallHeld } from "../consumer-hold.js";
 import { keptCallArgs, RETRY_TOOL_NAME, withKeptCallNotice } from "./_retry-keep.js";
 import { applyRetryPatch } from "./_retry-patch.js";
 import type { ToolDefinitionWithHandler, ToolResult } from "./dispatch.js";
@@ -201,7 +202,10 @@ export const retryToolCallTool: ToolDefinitionWithHandler<RetryToolCallInput> = 
     const toolName = liveToolNameFor(claimed.claimed.toolName);
     let result: ToolResult;
     try {
-      result = await tools.dispatch(toolName, patched.args, ctx, toolCtx);
+      // #1853 — under the retried tool's own hold rule: a kept Stage is a Stage.
+      result = await runToolCallHeld(toolName, () =>
+        tools.dispatch(toolName, patched.args, ctx, toolCtx),
+      );
     } catch (thrown) {
       await release();
       throw thrown;

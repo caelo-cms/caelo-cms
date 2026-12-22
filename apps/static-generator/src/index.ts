@@ -8,20 +8,51 @@ export {
   type AssetReferences,
   assetSourcePath,
   BUILD_INTERNAL_FILES,
+  parseAssetReferences,
   readAssetReferences,
 } from "./asset-references.js";
-// #1155 — the marked plugin bake regions a plugin-data build rewrites.
+// #1877 — where a build's files go, and a bounded window of files in flight.
 export {
-  type BakeRegion,
-  bakeRegion,
-  findBakeRegions,
-  neutralizeBakeMarkers,
-  replaceBakeRegions,
-} from "./bake-regions.js";
+  type BuildFileWrite,
+  type BuildOutput,
+  FilesInFlight,
+} from "./build-output.js";
+// Epic #1872 (#1878–#1881) — the Stage's build record: the site files
+// assembled from every built page's entries, and how a Stage plans.
+export type { PageEntries } from "./build-record/entries.js";
+export {
+  applyKeyRows,
+  dropKeyRowsOf,
+  holdsKeyRows,
+  holdsKeys,
+  type KeySource,
+  type KeyState,
+  keyStatesOf,
+  prepareKeyRows,
+  readerPairsOf,
+  readersOf,
+  rebuildKeyRows,
+  wipeKeyRows,
+} from "./build-record/key-rows.js";
+export type { PlanReason, StagePlan } from "./build-record/plan.js";
+export {
+  loadChanges,
+  loadRunPluginReads,
+  mergeReads,
+  runsKeptKeyRows,
+  stageConsumerName,
+} from "./build-record/record-io.js";
+export { SiteFiles } from "./build-record/site-files.js";
+export { RENDER_EPOCH } from "./build-record/site-key.js";
+// #1875 D2 — the check verdicts a build leaves, stored after its transaction.
+export { storeVerdicts, type VerdictWrites } from "./check-verdicts.js";
+export { withChunkTransactions } from "./chunk-transactions.js";
 // docs/dev/search-engine-feed.md — what a build changes live per page.
 export {
-  bodyContentDigest,
+  type BodyDigests,
+  bodyContentDigests,
   pageContentFingerprint,
+  pageContentFingerprintV1,
   pluginRegionsDigest,
 } from "./content-fingerprint.js";
 export { ContentStates, type FeedEntry } from "./content-states.js";
@@ -41,7 +72,9 @@ export {
   type ResolveThemeFontsArgs,
   resolveThemeFonts,
 } from "./fonts-resolver.js";
+export type { BuildRecordSummary } from "./generate.js";
 export {
+  BuildStopped,
   buildRobotsTxt,
   type DeployTarget,
   envNoindexBuildError,
@@ -70,6 +103,11 @@ export {
 } from "./live-search-files.js";
 // #1271 — the build's media pass (references by stored digest).
 export { type MediaDelivery, MediaPass } from "./media-pass.js";
+// SEO fill-once at the build: the admin's start gate and a Stage by reach (#1882).
+export {
+  type MissingMetaDescriptions,
+  pagesMissingMetaDescription,
+} from "./missing-meta-descriptions.js";
 // #802 — the file the designated 404 page ships as (the quality audit
 // loads it there, not at the page's own path).
 export { NOT_FOUND_PAGE_FILE } from "./not-found-page.js";
@@ -85,7 +123,11 @@ export {
   digestFile,
   digestProfile,
   digestStream,
+  gzipHostingBytes,
+  HOSTING_GZIP_LEVEL,
+  hostingChunks,
   hostingGzip,
+  hostingGzipOf,
   type PublishedDigest,
 } from "./published-digest.js";
 // #1454 — the CSP a build derives from its pages and plugin sources, for a
@@ -98,3 +140,17 @@ export {
   prepareSeoPass,
   readSeoSettings,
 } from "./seo-pass.js";
+// #1879 — the sitemap index and its parts, for every reader of the sitemap.
+export {
+  isSitemapPart,
+  patchIndexLastmod,
+  readWholeSitemap,
+  SITEMAP_INDEX_FILE,
+  SITEMAP_PART_URLS,
+  sitemapPartFiles,
+  sitemapPartIn,
+} from "./sitemap-index.js";
+export { ExtraSitemaps } from "./structured-data-pass.js";
+// #1877 — the mirror into `current/` by hard links; the self-hosted
+// publisher's promote, rollback and plugin-data releases use it too.
+export { type SyncSummary, syncContents } from "./sync-contents.js";

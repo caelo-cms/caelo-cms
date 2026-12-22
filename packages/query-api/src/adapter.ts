@@ -22,9 +22,14 @@ type SQL = SQLType;
 interface PoolOptions {
   readonly max?: number;
   /** Omitted only for the LISTEN connection, which must never idle out. */
-  readonly idleTimeout?: number /** The LISTEN connection only: tells its subscribers the stream had a gap (#1267). */;
+  readonly idleTimeout?: number;
+  /** Seconds a pooled connection lives ({@link POOL_MAX_LIFETIME_SECONDS}); never set on the LISTEN connection. */
+  readonly maxLifetime?: number;
+  /** The LISTEN connection only: tells its subscribers the stream had a gap (#1267). */
   readonly onclose?: (cause: Error | null) => void;
   readonly tls?: DatabaseTlsOptions;
+  /** Run-time parameters Bun sends in the connection's startup message ({@link CONNECTION_SETTINGS}). */
+  readonly connection?: Readonly<Record<string, string | number>>;
 }
 const SQL = (globalThis as { Bun?: { SQL: new (url: string, options?: PoolOptions) => SQLType } })
   .Bun?.SQL as unknown as new (
@@ -41,6 +46,7 @@ import {
   namedBranches,
   rememberedFirstInvisible,
 } from "./branch-access.js";
+import { currentCancellation, OperationCancelledError, QUERY_CANCELED } from "./cancellation.js";
 import { classifyDatabaseTrouble, type DatabaseTroubleListener } from "./database-trouble.js";
 import { extractPgFields, isRlsDenial, OperationAbortError, type QueryError } from "./errors.js";
 import {
@@ -75,7 +81,7 @@ import {
   type PostCommitFailure,
   runPostCommitEffects,
 } from "./post-commit.js";
-import { transactionTag } from "./statement-tag.js";
+import { cancellableTransactionTag, transactionTag } from "./statement-tag.js";
 
 /**
  * Two connection pools per process — one per PostgreSQL role. Application code
@@ -161,6 +167,11 @@ export interface AdapterConfig {
    */
   readonly poolIdleTimeoutSeconds?: number;
   /**
+   * Overrides {@link POOL_MAX_LIFETIME_SECONDS}. Only for the tests that
+   * prove a pooled connection is replaced once its lifetime is over.
+   */
+  readonly poolMaxLifetimeSeconds?: number;
+  /**
    * Overrides {@link POOL_ACQUIRE_TIMEOUT_MS}. Only for the tests that prove
    * an exhausted pool answers in time instead of queueing forever.
    */
@@ -229,8 +240,112 @@ export interface TransactionOptions {
  * silence on a checked-out connection too and killed a transaction that
  * waited on an advisory lock while another one published the site
  * (live-release-lock.ts, deploy.promote). {@link MIN_BUN_VERSION} guards it.
+ *
+ * #1772 — why not shorter, to hand an idle connection's memory back to the
+ * database sooner (a warm cms_admin connection holds 26–65 MB of it). A
+ * pool does not shrink to what its load needs: every transaction reserves
+ * the NEXT connection of the pool, opening one until the pool is at its cap
+ * (pool-guard.integration.test.ts pins it), so a pool is at its cap
+ * whenever its process does anything and any trickle of work touches every
+ * connection again. The idle time only decides what happens after a pause
+ * longer than itself, and then each of the next transactions, one per
+ * connection, opens a new one and rebuilds its caches: 5–35 ms to connect,
+ * 3.5 ms for each table's first read, 0.14 ms per statement parsed again
+ * (measured locally; several times that on a db-f1-micro's fifth of a
+ * core). A shorter idle time would charge that at every short pause and
+ * save memory only while nothing runs — when a request-billed instance has
+ * no CPU to run the timer anyway. What bounds the memory is the pool's
+ * size, which the connection budget sets (shared pool-budget.ts,
+ * docs/dev/connection-budget.md), and the connections' lifetime
+ * ({@link POOL_MAX_LIFETIME_SECONDS}).
+ *
+ * #1971 — while the lifetime is on, this timer never fires first. Bun's
+ * lifetime closes an unused connection by itself once it is over, as this
+ * timer does (pool-guard.integration.test.ts pins both), and a connection
+ * that sat unused for 300 s is at least 300 s old, so its lifetime ended
+ * no later than its idle time. The protection against GCP's ten-minute
+ * idle drop then comes from the lifetime for the work pools; this timer is
+ * what keeps it where the lifetime is off
+ * (`CAELO_DB_POOL_MAX_LIFETIME_SECONDS=0`, the per-flow budget's admin)
+ * and on the adapter's one-connection cancel pool, which has no lifetime.
+ * Keep it, so turning the lifetime off never brings back connections the
+ * network has forgotten.
  */
 export const POOL_IDLE_TIMEOUT_SECONDS = 300;
+
+/**
+ * #1971 — the longest a pooled connection lives, in seconds, plus the
+ * transaction running when it ends. Bun.SQL closes a connection once its
+ * lifetime is over: an unused one at once, a busy one when its
+ * transaction or reservation ends (it closes on release; the running work
+ * is never cut short). pool-guard.integration.test.ts pins both. The next
+ * checkout opens a new connection. It holds for the two work pools of
+ * every {@link DatabaseAdapter} (its cms_admin pool and its public one):
+ * the admin's, the gateways', the staging adapter's, the static
+ * generator's and the jobs'. Not for the LISTEN connection and the
+ * one-connection cancel pool (#1843), which run no work of their own and
+ * keep the idle timeout. Since no work connection lives past it, it is
+ * also what keeps them younger than GCP's ten-minute idle drop (see
+ * {@link POOL_IDLE_TIMEOUT_SECONDS}).
+ *
+ * What a connection holds grows with everything it has run, and the pool
+ * hands every connection every kind of work in turn: the catalog entries
+ * of each table it read, a compiled copy with its plans of each trigger it
+ * fired, and up to 1,024 prepared statements (about 65 MB in all). On a
+ * seeded site of 362 pages, one admin's four pooled connections held 31 to
+ * 34 MB after eight minutes of editor loads, previews, agent turns, ticks
+ * and Stages, and kept growing; with this lifetime, at most 23 MB after any
+ * flow of the same run, with the same statements and buffers
+ * (docs/dev/connection-budget.md, "What a pooled connection holds at
+ * work").
+ *
+ * The price is a cold connection once per lifetime per connection while
+ * the instance works: connecting and reading the catalog again, the price
+ * {@link POOL_IDLE_TIMEOUT_SECONDS} already charges after every pause. The
+ * LISTEN connection has no lifetime: it must not drop its subscriptions.
+ *
+ * A pool's connections are replaced together: Bun adds no jitter (one
+ * `maxLifetime` per pool; `onconnect` gets no connection), and a busy pool
+ * opens and refills its connections within milliseconds. On a database of a
+ * db-f1-micro's size (0.2 CPU) each such replacement of four cms_admin
+ * connections cost about 0.8 s of its CPU, about 1.4 % of it at 300 s,
+ * and slowed the next few editor page loads from 0.7 s to 1.1–2.0 s.
+ * Spreading them would not save that CPU, only split the bump
+ * (docs/dev/connection-budget.md, "The pool's connections are replaced
+ * together").
+ */
+export const POOL_MAX_LIFETIME_SECONDS = 300;
+
+/**
+ * Issue #1852 — planner settings every pooled connection of an adapter
+ * starts with, whatever the server's own defaults are. Bun sends them as
+ * run-time parameters in the connection's startup message (`connection`
+ * of `SQL`'s options), so they need no privilege (both are user-settable),
+ * leave no state in the database, and hold for every statement of the
+ * connection: an operation's transaction and a raw-pool query alike.
+ *
+ * - `jit = off`: Caelo's statements are short. Postgres compiles a plan
+ *   whose estimated cost passes `jit_above_cost` (100,000), and what
+ *   passes it here is a misestimate or a site-wide read of a Stage: on
+ *   searchVIU (2026-12-01) the planner took the shared draft for 12,087
+ *   pending snapshot headers where 52 were pending, priced the read at
+ *   506,001 and compiled it with inlining at every Stage, on a fifth of a
+ *   core.
+ * - `max_parallel_workers_per_gather = 0`: the smallest database tier has
+ *   a fifth of one core. A parallel worker is a second process with its
+ *   own memory and no CPU to gain; production planned the unbounded
+ *   content-instance list with one.
+ *
+ * A connection through a pooler that refuses startup parameters it does
+ * not know (PgBouncer without `ignore_startup_parameters`) fails loudly
+ * with that parameter's name. Caelo connects to Postgres directly on
+ * every provider it provisions, and needs to for LISTEN
+ * (docs/dev/state-and-changes.md, section 5).
+ */
+export const CONNECTION_SETTINGS: Readonly<Record<string, string | number>> = Object.freeze({
+  jit: "off",
+  max_parallel_workers_per_gather: 0,
+});
 
 /** Bun.SQL's error code when Postgres answered COMMIT on an aborted transaction with a rollback. */
 const COMMIT_ROLLED_BACK = "ERR_POSTGRES_COMMIT_ROLLED_BACK";
@@ -305,6 +420,35 @@ export function resolvePoolMax(explicit?: number): number | undefined {
   const raw = process.env[DB_POOL_MAX_ENV];
   if (raw === undefined || raw === "") return undefined;
   return validatePoolMax(Number(raw), DB_POOL_MAX_ENV);
+}
+
+/**
+ * #1971 — the env that overrides {@link POOL_MAX_LIFETIME_SECONDS}, in
+ * seconds; 0 lets a pooled connection live as long as the process. No
+ * provisioned service sets it: only the per-flow budget's admin does
+ * (ci.yml `flow-budget`), which measures each flow on warm connections. A
+ * lifetime ends at a time, not at a flow, and a fresh connection plans a
+ * statement for its parameters on its first five runs, so the same code
+ * measured some flows a tenth higher or lower depending on where the five
+ * minutes ended (docs/dev/scale-gate.md, "Determinism").
+ */
+export const DB_POOL_MAX_LIFETIME_ENV = "CAELO_DB_POOL_MAX_LIFETIME_SECONDS";
+
+/**
+ * The lifetime of the adapter's pooled connections in seconds: `explicit`
+ * > {@link DB_POOL_MAX_LIFETIME_ENV} > {@link POOL_MAX_LIFETIME_SECONDS}.
+ * A present but malformed value throws, as the pool caps do.
+ */
+export function resolvePoolMaxLifetime(explicit?: number): number {
+  const raw = explicit ?? process.env[DB_POOL_MAX_LIFETIME_ENV];
+  if (raw === undefined || raw === "") return POOL_MAX_LIFETIME_SECONDS;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(
+      `${explicit === undefined ? DB_POOL_MAX_LIFETIME_ENV : "poolMaxLifetimeSeconds option"} must be a whole number of seconds, 0 for no lifetime (got ${JSON.stringify(raw)})`,
+    );
+  }
+  return value;
 }
 
 /**
@@ -405,6 +549,43 @@ export interface PluginSchemaProvisionOutcome {
   readonly droppedColumns: readonly string[];
 }
 
+/** How a reserved connection goes back to its pool or is dropped. */
+const ENDS_A_RESERVATION: ReadonlySet<string | symbol> = new Set([
+  "release",
+  "close",
+  // `using reserved = await sql.reserve()` releases through these.
+  Symbol.dispose,
+  Symbol.asyncDispose,
+]);
+
+/**
+ * #1772 — a connection reserved from the raw pool, with `endHold` called
+ * once when it goes back (`release()`, or leaving a `using` block) or is
+ * dropped (`close()`), so the pool's in-use count covers it for exactly as
+ * long as it is held.
+ */
+function countedReservation<T extends object>(reserved: T, endHold: () => void): T {
+  let held = true;
+  const end = () => {
+    if (!held) return;
+    held = false;
+    endHold();
+  };
+  return new Proxy(reserved, {
+    get(target, property) {
+      // Read on the connection itself, never on the proxy: an accessor of
+      // the driver's object must see its own state.
+      const value = Reflect.get(target, property, target);
+      if (typeof value !== "function") return value;
+      if (!ENDS_A_RESERVATION.has(property)) return value.bind(target);
+      return (...args: unknown[]) => {
+        end();
+        return value.apply(target, args);
+      };
+    },
+  });
+}
+
 export class DatabaseAdapter {
   readonly #admin: BunSQLDatabase | null;
   readonly #public: BunSQLDatabase;
@@ -449,10 +630,17 @@ export class DatabaseAdapter {
     const poolMax = resolvePoolMax(config.poolMax);
     const publicPoolMax = resolvePublicPoolMax(config.publicPoolMax, config.poolMax);
     const idleTimeout = config.poolIdleTimeoutSeconds ?? POOL_IDLE_TIMEOUT_SECONDS;
+    const maxLifetime = resolvePoolMaxLifetime(config.poolMaxLifetimeSeconds);
     this.#tls = config.tls ?? null;
     const tls = this.#tls ? { tls: this.#tls } : {};
+    const connection = { ...CONNECTION_SETTINGS };
     const open = (url: string, max: number | undefined): SQL =>
-      new SQL(url, max === undefined ? { idleTimeout, ...tls } : { max, idleTimeout, ...tls });
+      new SQL(
+        url,
+        max === undefined
+          ? { idleTimeout, maxLifetime, connection, ...tls }
+          : { max, idleTimeout, maxLifetime, connection, ...tls },
+      );
     this.#adminRaw =
       config.adminDatabaseUrl === null ? null : open(config.adminDatabaseUrl, poolMax);
     this.#publicRaw = open(config.publicDatabaseUrl, publicPoolMax);
@@ -555,8 +743,22 @@ export class DatabaseAdapter {
     marker: HeldTransaction,
     fn: (tx: TransactionRunner, joined: boolean) => Promise<T>,
   ): Promise<T> {
+    // #1843 — work of a caller that stopped waiting takes no connection.
+    const cancel = currentCancellation();
+    if (cancel?.aborted) throw new OperationCancelledError(holder, cancel.reason);
     const reserved = await this.#reserve(pool, raw, holder);
+    // The caller may have stopped waiting while the checkout waited: an
+    // abort before the listener below exists would not reach it.
+    if (cancel?.aborted) {
+      reserved.release();
+      throw new OperationCancelledError(holder, cancel.reason);
+    }
     const endHold = this.#demand[pool].beginHold(holder);
+    // A cancellable transaction names itself, so an abort cancels exactly
+    // its backend's statement (cancellation.ts).
+    let onAbort: (() => void) | null = null;
+    const tag = cancel ? cancellableTransactionTag(holder) : null;
+    if (tag !== null) marker.cancelTag = tag;
     try {
       // drizzle's transaction() is `client.begin()`, which on a reserved
       // connection runs on exactly that connection.
@@ -565,16 +767,67 @@ export class DatabaseAdapter {
       const out = await db.transaction((tx) =>
         this.#guard.run(pool, marker, async () => {
           marker.tx = tx;
+          if (cancel && tag !== null) {
+            // #1843 review (X15) — the tag reaches the backend BEFORE the
+            // abort listener exists: an abort from then on finds the
+            // backend by it (an earlier one would have matched nothing and
+            // let the whole transaction run), and one that came first is
+            // seen here.
+            await tx.execute(sql`SELECT set_config('application_name', ${tag}, true)`);
+            onAbort = () => void this.#cancelBackend(pool, tag);
+            cancel.addEventListener("abort", onAbort, { once: true });
+            if (cancel.aborted) throw new OperationCancelledError(holder, cancel.reason);
+          }
           if (exemptFromSessionTimeouts(holder)) await liftSessionTimeouts(tx);
           return fn(tx, false);
         }),
       );
       this.#onStatement?.("COMMIT");
       return out;
+    } catch (thrown) {
+      if (cancel?.aborted && extractPgFields(thrown)?.code === QUERY_CANCELED) {
+        throw new OperationCancelledError(holder, cancel.reason);
+      }
+      throw thrown;
     } finally {
+      // Before the connection goes back: a late abort must not reach the
+      // next transaction on it.
+      if (onAbort) cancel?.removeEventListener("abort", onAbort);
+      marker.cancelTag = null;
       reserved.release();
       endHold();
       await this.#runAfterEnd(marker);
+    }
+  }
+
+  /** #1843 — one connection per pool for cancels only, opened on the first cancel. */
+  readonly #cancellers: Partial<Record<PoolName, SQL>> = {};
+
+  /**
+   * #1843 — cancel the statement of the transaction tagged `tag`, from a
+   * connection of its own outside the work pool (the same role may cancel
+   * its own backends): a saturated pool, its connections held by the very
+   * statements to cancel, must not make the cancel wait for one of them.
+   * Matches nothing once the transaction ended: its tag was LOCAL. A
+   * failure is logged; the caller has stopped waiting already.
+   */
+  async #cancelBackend(pool: PoolName, tag: string): Promise<void> {
+    try {
+      const url = pool === "admin" ? this.#adminUrl : this.#publicUrl;
+      if (url === null) return;
+      this.#cancellers[pool] ??= new SQL(url, {
+        max: 1,
+        idleTimeout: POOL_IDLE_TIMEOUT_SECONDS,
+        ...(this.#tls ? { tls: this.#tls } : {}),
+      });
+      const canceller = this.#cancellers[pool] as SQL;
+      await canceller`SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+                       WHERE application_name = ${tag} AND pid <> pg_backend_pid()`;
+    } catch (thrown) {
+      console.error("[query-api] could not cancel an abandoned statement", {
+        tag,
+        error: thrown instanceof Error ? thrown.message : String(thrown),
+      });
     }
   }
 
@@ -668,7 +921,14 @@ export class DatabaseAdapter {
       return await raw.reserve({ signal: deadline.signal });
     } catch (e) {
       if (deadline.signal.aborted) {
-        throw new PoolAcquireTimeoutError(pool, requester, this.#acquireTimeoutMs);
+        // #1772 — taken while this caller still counts as waiting: what the
+        // pool looked like when its wait ran out.
+        throw new PoolAcquireTimeoutError(
+          pool,
+          requester,
+          this.#acquireTimeoutMs,
+          this.#demand[pool].snapshot(),
+        );
       }
       throw e;
     } finally {
@@ -704,12 +964,46 @@ export class DatabaseAdapter {
     this.#projectionPublisher = publish;
   }
 
-  /** Whether this transaction changed published state (see {@link setProjectionPublisher}). */
-  async #projectionDirty(tx: TransactionRunner): Promise<boolean> {
+  /**
+   * #1853 — subscribe to operations whose transaction wrote nothing and
+   * that are not declared `readOnly`: each could open read-only and skip
+   * the dirty check below. The flow budget's profile collects them
+   * (docs/dev/scale-gate.md). Known only where the dirty check runs (an
+   * admin with the projection publisher). The listener runs synchronously
+   * and must not throw.
+   *
+   * @returns a function that unsubscribes.
+   */
+  onUndeclaredRead(listener: (operation: string) => void): () => void {
+    this.#undeclaredReadListeners.add(listener);
+    return () => {
+      this.#undeclaredReadListeners.delete(listener);
+    };
+  }
+
+  readonly #undeclaredReadListeners = new Set<(operation: string) => void>();
+
+  /**
+   * Whether this transaction changed published state (see
+   * {@link setProjectionPublisher}). The same statement says whether the
+   * transaction wrote at all (it has a transaction id once it did), for
+   * {@link onUndeclaredRead}: no statement more.
+   */
+  async #projectionDirty(tx: TransactionRunner, operation?: string): Promise<boolean> {
     if (this.#projectionPublisher === null) return false;
     const found = (await tx.execute(
-      sql`SELECT current_setting('caelo.projection_dirty', true) AS v`,
-    )) as unknown as { v: string | null }[];
+      sql`SELECT current_setting('caelo.projection_dirty', true) AS v,
+                 pg_current_xact_id_if_assigned() IS NULL AS wrote_nothing`,
+    )) as unknown as { v: string | null; wrote_nothing: boolean }[];
+    if (operation !== undefined && found[0]?.wrote_nothing === true) {
+      for (const listener of this.#undeclaredReadListeners) {
+        try {
+          listener(operation);
+        } catch (e) {
+          console.error("[query-api] an undeclared-read listener failed", e);
+        }
+      }
+    }
     return found[0]?.v === "on";
   }
 
@@ -760,9 +1054,24 @@ export class DatabaseAdapter {
   }
 
   async #verifyRolesOnce(): Promise<void> {
-    if (this.#adminRaw !== null)
-      this.#assertIdentity("admin", await this.#identity(this.#adminRaw));
-    this.#assertIdentity("public", await this.#identity(this.#publicRaw));
+    if (this.#adminRaw !== null) {
+      this.#assertIdentity("admin", await this.#countedProbe("admin", this.#adminRaw));
+    }
+    this.#assertIdentity("public", await this.#countedProbe("public", this.#publicRaw));
+  }
+
+  /**
+   * #1772 — the identity probe on a connection of `pool`, counted in
+   * {@link poolPressure} like every other checkout the adapter makes, so an
+   * exhausted pool's error can say how many connections were really in use.
+   */
+  async #countedProbe(pool: PoolName, raw: SQL): Promise<ConnectionIdentity> {
+    const endHold = this.#demand[pool].beginHold("verifyRoles");
+    try {
+      return await this.#identity(raw);
+    } finally {
+      endHold();
+    }
   }
 
   #assertIdentity(pool: "admin" | "public", id: ConnectionIdentity): void {
@@ -809,19 +1118,28 @@ export class DatabaseAdapter {
     await Promise.all(
       pools.map(async ([name, pool]) => {
         const unresponsive = () => new DatabaseUnresponsiveError(name, deadlineMs);
+        // #1772 — a probe is a checkout like any other: counted, so the
+        // pool's in-use number is the whole truth during an outage, when
+        // health probes are the calls that keep coming.
+        const endWait = this.#demand[name].beginWait();
         let reserved: Awaited<ReturnType<SQL["reserve"]>>;
         try {
           reserved = await pool.reserve({ signal: deadline });
         } catch (e) {
           if (deadline.aborted) throw unresponsive();
           throw e;
+        } finally {
+          endWait();
         }
+        const endHold = this.#demand[name].beginHold("ping");
         let identity: ConnectionIdentity;
         try {
           identity = await withDeadline(this.#identity(reserved), deadline, unresponsive);
         } catch (e) {
           await reserved.close().catch(() => undefined);
           throw e;
+        } finally {
+          endHold();
         }
         reserved.release();
         this.#assertIdentity(name, identity);
@@ -858,6 +1176,7 @@ export class DatabaseAdapter {
     // Filled by handlers via `afterCommit(tx, …)`; only read once the
     // transaction below committed (a throw skips it along with the tx).
     let postCommit: PostCommitEffect[] = [];
+    const readOnly = op.readOnly === true;
 
     let result: Result<O, QueryError>;
     // The handler's own error Result, kept for the COMMIT_ROLLED_BACK case below.
@@ -869,7 +1188,9 @@ export class DatabaseAdapter {
       result = await this.#transaction(pool, op.name, async (tx, joined) => {
         joinedHolder = joined;
         if (!joined) postCommit = collectPostCommitEffects(tx);
-        await this.#setIdentity(tx, ctx, op.name);
+        // #1853 — a joined call is a savepoint of the holder's
+        // transaction: setting read-only there would outlive the savepoint.
+        await this.#setIdentity(tx, ctx, op.name, readOnly && !joined);
 
         // Issue #569 — a branch the caller may not see is answered as
         // "not found" before the handler runs, so no op can read or write
@@ -882,8 +1203,10 @@ export class DatabaseAdapter {
 
         const out = await op.handler(ctx, validatedInput, tx);
         if (!out.ok) handlerError = out;
-        if (out.ok && op.database === "cms_admin") {
-          if (!joined) publishAfterCommit = await this.#projectionDirty(tx);
+        // A read-only operation changed nothing: no projection to publish,
+        // no change to announce.
+        if (out.ok && op.database === "cms_admin" && !readOnly) {
+          if (!joined) publishAfterCommit = await this.#projectionDirty(tx, op.name);
           // #1267 — other instances hear the op's live topics when (and
           // only if) this transaction commits. A joined call's NOTIFY
           // waits for the holder's commit; a rolled-back savepoint drops it.
@@ -918,6 +1241,9 @@ export class DatabaseAdapter {
       if (pgDetail?.code === COMMIT_ROLLED_BACK && handlerError !== null) {
         return handlerError;
       }
+      if (thrown instanceof OperationCancelledError) {
+        return err({ kind: "HandlerError", operation: op.name, message: thrown.message });
+      }
       return err(thrownToQueryError(op.name, thrown, "write"));
     }
     // #585 — the commit happened, so both follow-ups run whatever the
@@ -934,7 +1260,7 @@ export class DatabaseAdapter {
     // #1215 — change hints (the editor's live refresh) hear a handler that
     // answered ok: its change is committed even when a follow-up below
     // failed. A handler's own error left nothing a reader should re-read.
-    if (result.ok && !joinedHolder) notifyOperationCommitted(op.name);
+    if (result.ok && !joinedHolder && !readOnly) notifyOperationCommitted(op.name);
     if (effectFailures.length > 0) {
       const effects = postCommitFailureMessage(effectFailures);
       return err({
@@ -982,6 +1308,9 @@ export class DatabaseAdapter {
     } catch (thrown) {
       if (thrown instanceof NestedPoolCheckoutError) throw thrown;
       if (thrown instanceof OperationAbortError) return err(thrown.queryError);
+      if (thrown instanceof OperationCancelledError) {
+        return err({ kind: "HandlerError", operation: op.name, message: thrown.message });
+      }
       return err(thrownToQueryError(op.name, thrown, "write"));
     }
   }
@@ -995,6 +1324,7 @@ export class DatabaseAdapter {
     tx: TransactionRunner,
     ctx: ExecutionContext,
     opName: string | null = null,
+    readOnly = false,
   ): Promise<void> {
     // P5: the chat-branch / chat-task identity is optional. Snapshot
     // writes read these via ctx.chatBranchId / ctx.chatTaskId; the
@@ -1009,7 +1339,12 @@ export class DatabaseAdapter {
       set_config('caelo.chat_branch_id', ${ctx.chatBranchId ?? ""}, true),
       set_config('caelo.chat_task_id', ${ctx.chatTaskId ?? ""}, true),
       set_config('caelo.op_name', ${opName ?? ""}, true),
-      set_config('application_name', ${this.#tagOf(tx)}, true)`);
+      set_config('application_name', ${this.#tagOf(tx)}, true)${
+        // #1853 — `SET TRANSACTION READ ONLY` in the same statement: going
+        // read-only is allowed at any point of a transaction, and it ends
+        // with the transaction.
+        readOnly ? sql`, set_config('transaction_read_only', 'on', true)` : sql``
+      }`);
     this.#recordIdentity(tx, ctx, opName);
   }
 
@@ -1032,7 +1367,11 @@ export class DatabaseAdapter {
   #tagOf(tx: TransactionRunner): string {
     for (const pool of ["admin", "public"] as const) {
       const marker = this.#guard.held(pool);
-      if (marker !== null && marker.tx === tx) return transactionTag(marker.holder);
+      if (marker !== null && marker.tx === tx) {
+        // #1843 — a cancellable transaction keeps its own tag, also while a
+        // joined savepoint runs on its connection.
+        return (marker.root ?? marker).cancelTag ?? transactionTag(marker.holder);
+      }
     }
     return transactionTag("adapter");
   }
@@ -1080,6 +1419,8 @@ export class DatabaseAdapter {
     const lostSet = lost;
     let conn = this.#listeners.get(pool);
     if (!conn) {
+      // No CONNECTION_SETTINGS here: this connection only LISTENs, it
+      // plans no query.
       conn = new SQL(url, {
         max: LISTEN_CONNECTIONS_PER_INSTANCE,
         ...(this.#tls ? { tls: this.#tls } : {}),
@@ -1144,6 +1485,9 @@ export class DatabaseAdapter {
       // #1210 — a nested checkout is a bug in the code, not an outcome.
       if (thrown instanceof NestedPoolCheckoutError) throw thrown;
       if (thrown instanceof OperationAbortError) return err(thrown.queryError);
+      if (thrown instanceof OperationCancelledError) {
+        return err({ kind: "HandlerError", operation: op.name, message: thrown.message });
+      }
       return err(thrownToQueryError(op.name, thrown, "read"));
     }
   }
@@ -1230,6 +1574,8 @@ export class DatabaseAdapter {
     await Promise.all([
       this.#adminRaw?.end(),
       this.#publicRaw.end(),
+      this.#cancellers.admin?.end(),
+      this.#cancellers.public?.end(),
       ...listeners.map((l) => l.close()),
     ]);
   }
@@ -1319,47 +1665,65 @@ export class DatabaseAdapter {
   }
 
   /**
-   * #1375 — the raw pool with its `begin()` counted in {@link poolPressure}
-   * (a waiter until the transaction starts, then a holder named
-   * `raw.begin` until it ends), so workers that open their own transaction
-   * on the raw pool (rate limiter, provider resolver, GC workers) show up
-   * in the back-pressure decision and its log. Everything else passes
-   * through unchanged.
+   * #1375 — the raw pool with its checkouts counted in {@link poolPressure}:
+   * `begin()` (a waiter until the transaction starts, then a holder named
+   * `raw.begin` until it ends) and, #1772, `reserve()` (`raw.reserve` until
+   * the connection is released or closed). Workers that open their own
+   * transaction on the raw pool (rate limiter, provider resolver, GC
+   * workers) therefore show up in the back-pressure decision, its log and
+   * an exhausted pool's error. A query sent straight to the handle holds a
+   * connection for that one statement and is not counted: it is for
+   * fixtures and one-off probes, and `scripts/raw-pool-counted.test.ts`
+   * fails on a production caller that does it.
    */
   #trackedRaw(pool: PoolName, raw: SQL): SQL {
     const demand = this.#demand[pool];
     return new Proxy(raw, {
       get(target, property, receiver) {
         const value = Reflect.get(target, property, receiver);
-        if (property !== "begin" || typeof value !== "function") {
-          return typeof value === "function" ? value.bind(target) : value;
-        }
-        return (...args: unknown[]) => {
-          const last = args.length - 1;
-          const fn = args[last];
-          if (typeof fn !== "function") return value.apply(target, args);
-          const endWait = demand.beginWait();
-          const counted = async (tx: unknown) => {
-            endWait();
-            const endHold = demand.beginHold("raw.begin");
-            try {
-              return await (fn as (tx: unknown) => unknown)(tx);
-            } finally {
-              endHold();
-            }
+        if (typeof value !== "function") return value;
+        if (property === "begin") {
+          return (...args: unknown[]) => {
+            const last = args.length - 1;
+            const fn = args[last];
+            if (typeof fn !== "function") return value.apply(target, args);
+            const endWait = demand.beginWait();
+            const counted = async (tx: unknown) => {
+              endWait();
+              const endHold = demand.beginHold("raw.begin");
+              try {
+                return await (fn as (tx: unknown) => unknown)(tx);
+              } finally {
+                endHold();
+              }
+            };
+            const out = value.apply(target, [...args.slice(0, last), counted]) as Promise<unknown>;
+            return out.finally(endWait);
           };
-          const out = value.apply(target, [...args.slice(0, last), counted]) as Promise<unknown>;
-          return out.finally(endWait);
-        };
+        }
+        if (property === "reserve") {
+          return async (...args: unknown[]) => {
+            const endWait = demand.beginWait();
+            let reserved: object;
+            try {
+              reserved = (await value.apply(target, args)) as object;
+            } finally {
+              endWait();
+            }
+            return countedReservation(reserved, demand.beginHold("raw.reserve"));
+          };
+        }
+        return value.bind(target);
       },
     });
   }
 
   /**
-   * Provision a plugin's cms_public schema by running emitted DDL
-   * (CREATE SCHEMA / CREATE TABLE / RLS) inside one transaction. The
-   * SQL is produced by `@caelo-cms/plugin-sandbox/schema.schemaFromSpec`,
-   * which is itself fed from the plugin's validated manifest.
+   * Provision a plugin's schema in a public database (the outside twins of
+   * its tables) by running emitted DDL (CREATE SCHEMA / CREATE TABLE / RLS)
+   * inside one transaction. The SQL is produced by
+   * `@caelo-cms/plugin-sandbox/tables-schema.outsideTablesFromSpec`, which
+   * is itself fed from the plugin's validated manifest.
    *
    * Runs as `system` actor so RLS doesn't gate DDL grants. Idempotent
    * (every CREATE uses IF NOT EXISTS); safe to retry on partial failure.
@@ -1422,14 +1786,13 @@ export class DatabaseAdapter {
    * cms_public DDL succeeded — without this, the cms_public side
    * would leak (`plugin_<slug>` schema exists with no owning row).
    *
-   * Validates the schemaName against the same regex schemaFromSpec
-   * uses — accepts only `plugin_<slug>` shapes (lowercase + underscores)
+   * Validates the schemaName against the same regex the emitters use — accepts only `plugin_<slug>` shapes (lowercase + underscores)
    * to keep the DROP boundary watertight.
    */
   /**
-   * #389 — provision a release-signed plugin's OWN cms_admin schema
-   * (`plugin_<slug>`) from DDL emitted by
-   * `plugin-sandbox/schema.adminSchemaFromSpec`. Same trust reasoning as
+   * #389 — provision a plugin's OWN cms_admin schema (`plugin_<slug>`)
+   * from DDL emitted by `plugin-sandbox` (`hostTablesFromSpec`, then
+   * `adminTablesFromSpec`). Same trust reasoning as
    * the cms_public variant above: identifiers are regex-validated at
    * emission, the plugin id is a cms_admin UUID, all statements are
    * IF-NOT-EXISTS/ADD-IF-NOT-EXISTS guarded (idempotent + additive
@@ -1543,7 +1906,7 @@ export function thrownToQueryError(
       kind: "HandlerError",
       operation,
       message: raw,
-      busy: { retryAfterMs: POOL_BUSY_RETRY_AFTER_MS },
+      busy: { retryAfterMs: POOL_BUSY_RETRY_AFTER_MS, pressure: thrown.pressure },
     };
   }
   if (isRlsDenial(thrown)) {

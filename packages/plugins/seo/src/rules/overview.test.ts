@@ -90,7 +90,11 @@ describe("duplicate titles and descriptions", () => {
       },
     } as unknown as PluginContextTier1;
     const pages = Array.from({ length: 2500 }, (_, i) => ({ pageId: id(i), path: `/p${i}` }));
-    const found = await DUPLICATES_AUDIT_RULE.site?.(ctx, { pages, runId: undefined });
+    const found = await DUPLICATES_AUDIT_RULE.site?.(ctx, {
+      pages,
+      runId: "00000000-0000-4000-8000-0000000000aa",
+      pageUrlStyle: "directory",
+    });
     expect(calls).toEqual([1000, 1000, 500]);
     expect(found?.filter((f) => f.rule === "duplicate-title")).toHaveLength(2500);
   });

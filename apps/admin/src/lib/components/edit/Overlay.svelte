@@ -22,7 +22,12 @@
     Minimize2,
   } from "lucide-svelte";
   import { onDestroy, onMount, tick } from "svelte";
-  import type { ChatMessage, ChatModule, ChatSession } from "#lib/components/chat/types.js";
+  import type {
+    ChatMessage,
+    ChatModule,
+    ChatSession,
+    ChatSuggestion,
+  } from "#lib/components/chat/types.js";
   import ChatPanel from "#lib/components/chat/ChatPanel.svelte";
   import MediaPicker from "#lib/components/MediaPicker.svelte";
   import { Button } from "#lib/components/ui/button/index.js";
@@ -34,6 +39,7 @@
     DropdownMenuSeparator,
     DropdownMenuTrigger,
   } from "#lib/components/ui/dropdown-menu/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { cn } from "#lib/utils.js";
   import { floatingRect, isCompactOverlay, overlayPositionStyle } from "./overlay-position.js";
   import {
@@ -69,7 +75,7 @@
     previewSelection?: PluginPreviewSelection | null;
     onClearPreviewSelection?: () => void;
     /** Onboarding quick replies forwarded to ChatPanel. */
-    firstRunSuggestions?: { label: string; message: string }[];
+    firstRunSuggestions?: ChatSuggestion[];
     session: ChatSession;
     initialMessages: ChatMessage[];
     /** #1216 — passed to ChatPanel: older transcript pages exist. */
@@ -345,6 +351,7 @@
 {#if layout.collapsed && !docked}
   <button
     type="button"
+    disabled={untilHydrated()}
     class="fixed z-40 inline-flex items-center justify-center rounded-full bg-primary text-primary-foreground shadow-lg hover:scale-105"
     style={positionStyle}
     aria-label="Open live-edit chat overlay"
@@ -368,6 +375,7 @@
     {#if !docked && !compact && layout.pin === "pinned-bottom"}
       <button
         type="button"
+        disabled={untilHydrated()}
         aria-label="Resize chat strip height"
         title="Drag to resize"
         class="absolute left-0 right-0 top-0 z-10 h-1.5 cursor-ns-resize bg-transparent hover:bg-primary/20"
@@ -383,6 +391,7 @@
     {#if !docked && !compact && layout.pin === "pinned-right"}
       <button
         type="button"
+        disabled={untilHydrated()}
         aria-label="Resize chat strip width"
         title="Drag to resize"
         class="absolute bottom-0 left-0 top-0 z-10 w-1.5 cursor-ew-resize bg-transparent hover:bg-primary/20"
@@ -677,6 +686,7 @@
     {#if !docked && !compact && layout.pin === "floating"}
       <button
         type="button"
+        disabled={untilHydrated()}
         aria-label="Resize overlay"
         title="Drag to resize"
         class="absolute bottom-0 right-0 size-3 cursor-se-resize bg-transparent"

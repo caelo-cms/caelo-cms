@@ -38,6 +38,10 @@ import { bootstrap, runPluginOperation } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import {
+  addNestedContent,
+  seedHistoryShape,
+} from "../../packages/admin-core/src/__tests__/rows-read/history-shape.ts";
 import { registerAdminOps } from "../../packages/admin-core/src/register.ts";
 import { COMPONENT_PLUGIN_SLUGS, SHIPPED_PLUGINS } from "./plugins.ts";
 
@@ -75,6 +79,16 @@ const CATEGORIES = 10;
 const VIDEO_EVERY = 20;
 /** Pages (of the ones editors open) that carry each plugin component. */
 const COMPONENT_PAGES_PER_PLUGIN = 20;
+/** The snapshot tables the searchVIU shape bulk-loads (journal trigger off while it does). */
+const SHAPE_HISTORY_TABLES = [
+  "site_snapshots",
+  "page_snapshots",
+  "content_instance_snapshots",
+  "page_layout_snapshots",
+  "module_snapshots",
+  "list_snapshots",
+  "plugin_row_snapshots",
+] as const;
 
 function requireEnv(name: string): string {
   const v = process.env[name];
@@ -99,6 +113,23 @@ async function main(): Promise<void> {
   if (!Number.isInteger(n) || n < 100)
     throw new Error("SCALE_GATE_PAGES must be an integer >= 100");
   const out = argValue("--out", "scale-gate-fixture.json");
+  // The history's shape: the gate's own (page edits on the draft), or a
+  // real install's (rows-read/history-shape.ts), at `--history-factor` times its
+  // history per page.
+  const historyShape = argValue("--history", "pages");
+  if (historyShape !== "pages" && historyShape !== "searchviu")
+    throw new Error("--history must be pages or searchviu");
+  // With the searchVIU shape: scale what is pending by this page count
+  // instead of the site's. The per-flow budget compares two site sizes
+  // that hold the same open work.
+  const pendingPagesArg = argValue("--pending-pages", "");
+  const pendingPages = pendingPagesArg === "" ? undefined : Number.parseInt(pendingPagesArg, 10);
+  if (pendingPages !== undefined && (!Number.isInteger(pendingPages) || pendingPages < 1)) {
+    throw new Error("--pending-pages must be a positive integer");
+  }
+  const historyFactor = Number.parseFloat(argValue("--history-factor", "1"));
+  if (!Number.isFinite(historyFactor) || historyFactor <= 0)
+    throw new Error("--history-factor must be a positive number");
   const sources = Math.round(n * 0.7);
   const variants = n - sources;
   const started = Date.now();
@@ -177,7 +208,7 @@ async function main(): Promise<void> {
     await op(SYS, "email_config.set", {
       transport: "smtp",
       fromAddress: "news@scale-gate.example",
-      config: { host: "127.0.0.1", port: 2525 },
+      config: { host: "127.0.0.1", port: 2525, secure: false },
     });
     const report = await bootstrap({
       infra: { adapter, registry },
@@ -199,22 +230,23 @@ async function main(): Promise<void> {
       },
     });
     if (!locales.ok) throw new Error(`set_locales: ${locales.error.message}`);
+    // #1829 — a form is a module; save_forms registers the fields it sends.
+    const formModule = await op<{ moduleId: string }>(SYS, "modules.create", {
+      slug: "sg-contact-form",
+      displayName: "Contact form",
+      html:
+        '<form data-caelo-form="sg-contact" data-page-id="{{page.id}}" hidden>' +
+        '<input type="email" name="email" required><textarea name="message" required></textarea>' +
+        '<button type="submit"></button><p data-form-status><span data-form-sent hidden></span>' +
+        "<span data-form-error hidden></span></p></form>",
+    });
     const form = await runPluginOperation({
       invocation: { origin: "system", actorId: SYSTEM_ACTOR_ID },
       pluginSlug: "forms",
-      operationName: "create_form",
-      args: {
-        slug: "sg-contact",
-        displayName: "Contact",
-        schemaJson: {
-          fields: [
-            { name: "email", label: "Your email", type: "email", required: true },
-            { name: "message", label: "Message", type: "textarea", required: true },
-          ],
-        },
-      },
+      operationName: "save_forms",
+      args: { moduleIds: [formModule.moduleId] },
     });
-    if (!form.ok) throw new Error(`create_form: ${form.error.message}`);
+    if (!form.ok) throw new Error(`save_forms: ${form.error.message}`);
     step(`plugins (${report.loaded.map((p) => p.slug).join(", ")}) + locales + form`);
 
     // --- Structure: categories, a news page type, modules, a mega menu.
@@ -387,11 +419,15 @@ async function main(): Promise<void> {
         INSERT INTO page_modules (page_id, block_name, position, module_id, content_instance_id, sync_mode)
         SELECT p.id, 'content', 1, '${feed.moduleId}', ci.id, 'synced'
         FROM pages p, ci WHERE p.slug ~ '^news-[0-9]+$' AND (substring(p.slug from 6)::int % 50) = 0`);
-      // About every 20th page embeds the video, with its own content instance.
+      // About every 20th page embeds the video, with its own content
+      // instance. Which pages, and each page's category below, follow the
+      // slug, not the random id: every run of a size seeds the same site,
+      // so a flow that previews a page measures the same modules each time
+      // (the flow budget, #1853).
       await tx.unsafe(`
         WITH p AS MATERIALIZED (
                SELECT id, title, gen_random_uuid() AS ci_id FROM pages
-               WHERE deleted_at IS NULL AND (abs(hashtext(id::text)) % ${VIDEO_EVERY}) = 0),
+               WHERE deleted_at IS NULL AND (abs(hashtext(slug)) % ${VIDEO_EVERY}) = 0),
              ci AS (
                INSERT INTO content_instances (id, module_id, "values")
                SELECT p.ci_id, '${video.moduleId}',
@@ -402,7 +438,7 @@ async function main(): Promise<void> {
         FROM p WHERE EXISTS (SELECT 1 FROM ci WHERE ci.id = p.ci_id)`);
       await tx.unsafe(`
         INSERT INTO page_terms (page_id, list_id, item_id)
-        SELECT p.id, '${vocabId}', (ARRAY['${catItems.join("','")}']::uuid[])[1 + (abs(hashtext(p.id::text)) % ${catItems.length})]
+        SELECT p.id, '${vocabId}', (ARRAY['${catItems.join("','")}']::uuid[])[1 + (abs(hashtext(p.slug)) % ${catItems.length})]
         FROM pages p`);
       await tx.unsafe(`
         INSERT INTO pages_seo (page_id, meta_description)
@@ -416,16 +452,16 @@ async function main(): Promise<void> {
           JOIN pages en ON en.slug = 'news-' || i
           JOIN pages de ON de.slug = 'nachricht-' || i)
         INSERT INTO plugin_international_site.page_variants
-          (group_id, page_id, locale_code, translation_status, created_at)
-        SELECT g, en, 'en', 'source', now() - interval '1 second' FROM pairs
+          (group_id, page_id, locale_code, translation_status, label, created_at)
+        SELECT g, en, 'en', 'source', 'English', now() - interval '1 second' FROM pairs
         UNION ALL
-        SELECT g, de, 'de', 'up_to_date', now() FROM pairs`);
+        SELECT g, de, 'de', 'up_to_date', 'Deutsch', now() FROM pairs`);
     });
     step(`pages: ${sources} en + ${variants} de`);
 
-    // --- Plugin components on pages the editors open (#1390), placed the
-    // way add_plugin_to_page places them: one placeholder module per page
-    // and plugin (the placeholder names its page), the placements in bulk.
+    // --- Plugin components on pages the editors open (#1390): one
+    // placeholder module per page and plugin (the placeholder names its
+    // page), the placements in bulk.
     const editorPages = (await asSystem(
       (tx) => tx`SELECT id::text AS id, current_path AS path FROM pages
                  WHERE slug ~ '^news-[0-9]+$' ORDER BY substring(slug from 6)::int LIMIT 500`,
@@ -459,26 +495,52 @@ async function main(): Promise<void> {
         SELECT p.page_id, 'content', 3, p.module_id, p.ci_id, 'unsynced'
         FROM p WHERE EXISTS (SELECT 1 FROM ci WHERE ci.id = p.ci_id)`);
     });
+    // Epic #1893 — comments and ratings show their page data through a
+    // module copied from the plugin's template (no component placeholder):
+    // one copy each, placed in one call on pages the editors open.
+    const templateCopies: ReadonlyArray<readonly [string, string]> = [
+      ["comments", "comment-section"],
+      ["ratings", "page-rating"],
+    ];
+    for (const [k, [plugin, template]] of templateCopies.entries()) {
+      const pageIds = [
+        ...new Set(
+          Array.from({ length: COMPONENT_PAGES_PER_PLUGIN }, (_, j) => {
+            const slot = (COMPONENT_PLUGIN_SLUGS.length + k) * COMPONENT_PAGES_PER_PLUGIN + j;
+            return editorPages[(slot * 7) % editorPages.length]?.id;
+          }).filter((id): id is string => id !== undefined),
+        ),
+      ];
+      await op(SYS, "modules.insert_from_plugin_template", {
+        plugin,
+        template,
+        displayName: `${plugin} section`,
+        place: { target: { kind: "pages", pageIds }, blockName: "content", position: "bottom" },
+      });
+    }
     // Ratings on a tenth of the English pages, three each: the ratings
-    // worker's aggregation has rows to read (visitor data, cms_public).
+    // worker's recount has visitor rows to collect (the outside twin).
     const ratingsRows = (await asSystem(
       (tx) => tx`SELECT id::text AS id FROM plugins WHERE slug = 'ratings'`,
     )) as unknown as { id: string }[];
     const ratingsId = ratingsRows[0]?.id ?? "";
     if (!ratingsId) throw new Error("ratings plugin row missing");
     const rated = (await asSystem(
-      (tx) => tx`SELECT id::text AS id FROM pages
+      (tx) => tx`SELECT id::text AS id, slug FROM pages
                  WHERE slug ~ '^news-[0-9]+$' AND substring(slug from 6)::int % 10 = 3`,
-    )) as unknown as { id: string }[];
+    )) as unknown as { id: string; slug: string }[];
     await rawPublic.begin(async (tx) => {
       await tx.unsafe(`SELECT set_config('caelo.plugin_id', '${ratingsId}', true)`);
       await tx.unsafe(`
         INSERT INTO plugin_ratings.ratings (page_id, visitor_id, score, created_at)
-        SELECT p.id, 'sg-visitor-' || v, 1 + (abs(hashtext(p.id || v::text)) % 5), now()
-        FROM unnest(ARRAY['${rated.map((p) => p.id).join("','")}']::text[]) AS p(id),
+        SELECT p.id::uuid, 'sg-visitor-' || v, 1 + (abs(hashtext(p.slug || v::text)) % 5), now()
+        FROM unnest(ARRAY['${rated.map((p) => p.id).join("','")}']::text[],
+                    ARRAY['${rated.map((p) => p.slug).join("','")}']::text[]) AS p(id, slug),
              generate_series(1, 3) v`);
     });
-    step(`plugin data: ${placeholders.length} component placements, ${rated.length * 3} ratings`);
+    step(
+      `plugin data: ${placeholders.length} component placements, ${templateCopies.length} template copies, ${rated.length * 3} ratings`,
+    );
 
     // --- Chats: twenty open chats on the shared draft, one per editor.
     const chats: string[] = [];
@@ -512,60 +574,158 @@ async function main(): Promise<void> {
     if (!draftBranchId) throw new Error("site_draft row missing");
     step("chats");
 
-    // --- History: ≈4·N staged snapshots, ≈0.4·N pending on the draft.
-    const staged = 4 * n;
-    const pending = Math.round(0.4 * n);
-    await asSystem(async (tx) => {
-      // #1267 — the history is loaded without change-journal rows, inside
-      // this transaction only: in production snapshots this old are past
-      // the journal's retention, so their rows would be gone already.
-      // The previous release's site-view trigger (0394) is a DEFERRED
-      // constraint trigger, kept until 0442: its events would be pending
-      // at the ALTER TABLE below ("pending trigger events"). Firing it per
-      // statement in this transaction keeps it running, just not deferred.
-      await tx.unsafe("SET CONSTRAINTS ALL IMMEDIATE");
-      for (const t of ["site_snapshots", "page_snapshots"]) {
-        await tx.unsafe(`ALTER TABLE ${t} DISABLE TRIGGER caelo_journal_insert`);
-      }
-      const pageState = (title: string) => `jsonb_build_object(
-          'schemaVersion', 1, 'slug', p.slug, 'title', ${title}, 'shortTitle', p.short_title,
-          'templateId', p.template_id, 'status', p.status, 'version', p.version, 'deletedAt', null,
-          'parentPageId', p.parent_page_id, 'pageTypeId', p.page_type_id, 'pageTypeConfirmed', p.page_type_confirmed, 'properties', p.properties,
-          'terms', '[]'::jsonb)`;
-      await tx.unsafe(`
-        WITH pg AS (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM pages),
-             cnt AS (SELECT count(*) AS c FROM pg),
-             h AS (
-               INSERT INTO site_snapshots (actor_id, op_kind, description, chat_task_id, chat_branch_id,
-                                           created_at, staged_at)
-               SELECT '${owner.id}', 'pages.update', 'history ' || i,
-                      (ARRAY['${chats.join("','")}']::uuid[])[1 + i % ${chats.length}],
-                      '${draftBranchId}', now() - ((${staged} - i) || ' seconds')::interval - interval '2 days',
-                      now() - ((${staged} - i) || ' seconds')::interval - interval '1 day'
-               FROM generate_series(1, ${staged}) i
-               RETURNING id, (substring(description from 9))::int AS i)
-        INSERT INTO page_snapshots (site_snapshot_id, page_id, state)
-        SELECT h.id, p.id, ${pageState("p.title")}
-        FROM h CROSS JOIN cnt
-        JOIN pg ON pg.rn = 1 + (h.i % cnt.c)
-        JOIN pages p ON p.id = pg.id`);
-      await tx.unsafe(`
-        WITH pg AS (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM pages),
-             h AS (
-               INSERT INTO site_snapshots (actor_id, op_kind, description, chat_task_id, chat_branch_id, created_at)
-               SELECT '${owner.id}', 'pages.update', 'pending ' || i,
-                      (ARRAY['${chats.join("','")}']::uuid[])[1 + i % ${chats.length}],
-                      '${draftBranchId}', now() - ((${pending} - i) || ' seconds')::interval
-               FROM generate_series(1, ${pending}) i
-               RETURNING id, (substring(description from 9))::int AS i)
-        INSERT INTO page_snapshots (site_snapshot_id, page_id, state)
-        SELECT h.id, p.id, ${pageState("p.title || ' (edited)'")}
-        FROM h JOIN pg ON pg.rn = h.i JOIN pages p ON p.id = pg.id`);
-      for (const t of ["site_snapshots", "page_snapshots"]) {
-        await tx.unsafe(`ALTER TABLE ${t} ENABLE TRIGGER caelo_journal_insert`);
-      }
-    });
-    step(`history: ${staged} staged + ${pending} pending snapshots`);
+    /** The page the site's root serves (the searchVIU shape only), left out of the lists below. */
+    let homePageId: string | null = null;
+    if (historyShape === "searchviu") {
+      // This shape is staged (profile-flows.ts): a staging build refuses a
+      // site without a language and one whose root serves no page.
+      const home = editorPages[1];
+      if (!home) throw new Error("no page to make the home page");
+      await asSystem((tx) => tx`UPDATE site_defaults SET site_language = 'en' WHERE id = 1`);
+      await op(SYS, "pages.set_home_page", { pageId: home.id });
+      homePageId = home.id;
+      // --- A real install's content shape and history (rows-read/history-shape.ts).
+      const section = await op<{ moduleId: string }>(SYS, "modules.create", {
+        slug: "sg-section",
+        displayName: "Section",
+        description: "A titled section listing cards.",
+        html: '<section><h2>{{section_title}}</h2><div class="cards">{{#cards}}{{>.}}{{/cards}}</div></section>',
+        fields: [
+          { name: "section_title", kind: "text", label: "Title", default: "Section" },
+          { name: "cards", kind: "module-list", label: "Cards" },
+        ],
+      });
+      const card = await op<{ moduleId: string }>(SYS, "modules.create", {
+        slug: "sg-card",
+        displayName: "Card",
+        description: "One card of a section: a title and a short text.",
+        html: '<article class="card"><h3>{{card_title}}</h3><p>{{card_text}}</p></article>',
+        fields: [
+          { name: "card_title", kind: "text", label: "Title", default: "Card" },
+          { name: "card_text", kind: "text", label: "Text", default: "Text" },
+        ],
+      });
+      const isolated = await op<{ chatBranchId: string }>(ownerCtx, "chat.create_session", {
+        title: "Experiment with pending plugin rows",
+        isolation: "experiment",
+      });
+      const pluginIds = (await asSystem(
+        (tx) => tx`SELECT slug, id::text AS id FROM plugins
+                   WHERE slug IN ('consent-manager', 'international-site')`,
+      )) as unknown as { slug: string; id: string }[];
+      const pluginIdOf = (slug: string): string => {
+        const id = pluginIds.find((p) => p.slug === slug)?.id;
+        if (!id) throw new Error(`searchVIU shape: plugin ${slug} is not active`);
+        return id;
+      };
+      const seeded = await asSystem(async (tx) => {
+        // Loaded without change-journal rows, like the history below.
+        await tx.unsafe("SET CONSTRAINTS ALL IMMEDIATE");
+        for (const t of SHAPE_HISTORY_TABLES) {
+          await tx.unsafe(`ALTER TABLE ${t} DISABLE TRIGGER caelo_journal_insert`);
+        }
+        await addNestedContent(tx, {
+          sectionModuleId: section.moduleId,
+          cardModuleId: card.moduleId,
+        });
+        const report = await seedHistoryShape({
+          tx,
+          pages: n,
+          factor: historyFactor,
+          ...(pendingPages === undefined ? {} : { pendingPages }),
+          generation: "sg",
+          pending: true,
+          actorId: owner.id,
+          chats,
+          draftBranchId,
+          isolatedBranchId: isolated.chatBranchId,
+          // searchVIU's mix of draft plugin rows: consent-manager's hosts per
+          // instance and international-site's translations, in the ratio
+          // they had there (23 : 12). Site-search's module report, two
+          // thirds of it then, has no draft since manifest format 2 (epic
+          // #1893): a Stage rewrites it without row snapshots.
+          pluginTables: [
+            {
+              pluginId: pluginIdOf("consent-manager"),
+              schema: "plugin_consent_manager",
+              table: "value_hosts",
+              rows: Math.max(50, Math.round(13.9 * n)),
+              share: 66,
+            },
+            {
+              pluginId: pluginIdOf("international-site"),
+              schema: "plugin_international_site",
+              table: "page_prop_translations",
+              rows: Math.max(20, Math.round(1.3 * n)),
+              share: 34,
+            },
+          ],
+        });
+        for (const t of SHAPE_HISTORY_TABLES) {
+          await tx.unsafe(`ALTER TABLE ${t} ENABLE TRIGGER caelo_journal_insert`);
+        }
+        return report;
+      });
+      step(
+        `searchVIU shape x${historyFactor}: ${seeded.headers} headers, ` +
+          `${seeded.instanceSnapshots} instance states, ${seeded.pluginRowSnapshots} plugin row states`,
+      );
+    } else {
+      // --- History: ≈4·N staged snapshots, ≈0.4·N pending on the draft.
+      const staged = 4 * n;
+      const pending = Math.round(0.4 * n);
+      await asSystem(async (tx) => {
+        // #1267 — the history is loaded without change-journal rows, inside
+        // this transaction only: in production snapshots this old are past
+        // the journal's retention, so their rows would be gone already.
+        // The previous release's site-view trigger (0394) is a DEFERRED
+        // constraint trigger, kept until 0442: its events would be pending
+        // at the ALTER TABLE below ("pending trigger events"). Firing it per
+        // statement in this transaction keeps it running, just not deferred.
+        await tx.unsafe("SET CONSTRAINTS ALL IMMEDIATE");
+        for (const t of ["site_snapshots", "page_snapshots"]) {
+          await tx.unsafe(`ALTER TABLE ${t} DISABLE TRIGGER caelo_journal_insert`);
+        }
+        const pageState = (title: string) => `jsonb_build_object(
+            'schemaVersion', 1, 'slug', p.slug, 'title', ${title}, 'shortTitle', p.short_title,
+            'templateId', p.template_id, 'status', p.status, 'version', p.version, 'deletedAt', null,
+            'parentPageId', p.parent_page_id, 'pageTypeId', p.page_type_id, 'pageTypeConfirmed', p.page_type_confirmed, 'properties', p.properties,
+            'terms', '[]'::jsonb)`;
+        await tx.unsafe(`
+          WITH pg AS (SELECT id, row_number() OVER (ORDER BY slug, id) AS rn FROM pages),
+               cnt AS (SELECT count(*) AS c FROM pg),
+               h AS (
+                 INSERT INTO site_snapshots (actor_id, op_kind, description, chat_task_id, chat_branch_id,
+                                             created_at, staged_at)
+                 SELECT '${owner.id}', 'pages.update', 'history ' || i,
+                        (ARRAY['${chats.join("','")}']::uuid[])[1 + i % ${chats.length}],
+                        '${draftBranchId}', now() - ((${staged} - i) || ' seconds')::interval - interval '2 days',
+                        now() - ((${staged} - i) || ' seconds')::interval - interval '1 day'
+                 FROM generate_series(1, ${staged}) i
+                 RETURNING id, (substring(description from 9))::int AS i)
+          INSERT INTO page_snapshots (site_snapshot_id, page_id, state)
+          SELECT h.id, p.id, ${pageState("p.title")}
+          FROM h CROSS JOIN cnt
+          JOIN pg ON pg.rn = 1 + (h.i % cnt.c)
+          JOIN pages p ON p.id = pg.id`);
+        await tx.unsafe(`
+          WITH pg AS (SELECT id, row_number() OVER (ORDER BY slug, id) AS rn FROM pages),
+               h AS (
+                 INSERT INTO site_snapshots (actor_id, op_kind, description, chat_task_id, chat_branch_id, created_at)
+                 SELECT '${owner.id}', 'pages.update', 'pending ' || i,
+                        (ARRAY['${chats.join("','")}']::uuid[])[1 + i % ${chats.length}],
+                        '${draftBranchId}', now() - ((${pending} - i) || ' seconds')::interval
+                 FROM generate_series(1, ${pending}) i
+                 RETURNING id, (substring(description from 9))::int AS i)
+          INSERT INTO page_snapshots (site_snapshot_id, page_id, state)
+          SELECT h.id, p.id, ${pageState("p.title || ' (edited)'")}
+          FROM h JOIN pg ON pg.rn = h.i JOIN pages p ON p.id = pg.id`);
+        for (const t of ["site_snapshots", "page_snapshots"]) {
+          await tx.unsafe(`ALTER TABLE ${t} ENABLE TRIGGER caelo_journal_insert`);
+        }
+      });
+      step(`history: ${staged} staged + ${pending} pending snapshots`);
+    }
 
     // --- MCP tokens for the agents (scope `power`: Power-MCP tool calls).
     const mcpTokens: string[] = [];
@@ -591,8 +751,9 @@ async function main(): Promise<void> {
       draftBranchId,
       editors,
       mcpTokens,
-      untranslated,
-      editorPages,
+      // The home page's path changed when it became the home page.
+      untranslated: untranslated.filter((p) => p.id !== homePageId),
+      editorPages: editorPages.filter((p) => p.id !== homePageId),
     };
     await Bun.write(out, JSON.stringify(fixture, null, 2));
     step(`wrote ${out}`);

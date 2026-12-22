@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { carryStage, describeError, executeBuild } from "@caelo-cms/admin-core";
+import {
+  carryStage,
+  describeError,
+  type EditorOpenRead,
+  editorQueryParam,
+  executeBuild,
+} from "@caelo-cms/admin-core";
 import { loadedPlugins } from "@caelo-cms/plugin-host";
 import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { error, fail, redirect } from "@sveltejs/kit";
 import { groupAgentChats } from "#lib/agent-chat-groups.js";
-import type { ChatMessage, ChatSession } from "#lib/components/chat/types.js";
+import type { ChatMessage, ChatSession, ChatSuggestion } from "#lib/components/chat/types.js";
 import {
   DEFAULT_LAYOUT,
   type OverlayLayout,
 } from "#lib/components/edit/use-overlay-layout.svelte.js";
-import { loadTranscriptPage } from "#lib/server/chat-transcript.js";
+import { forDisplay, loadTranscriptPage, type StoredMessage } from "#lib/server/chat-transcript.js";
 import { assertCsrfToken } from "#lib/server/csrf.js";
-import {
-  activePageScope,
-  branchPageScope,
-  type EditPage,
-  pickScopedPage,
-  toEditPage,
-} from "#lib/server/edit-active-page.js";
+import type { EditPage } from "#lib/server/edit-active-page.js";
 import { streamEditorParts } from "#lib/server/edit-streamed.js";
 import { requirePermission, requireUser } from "#lib/server/guards.js";
 import {
@@ -30,8 +30,6 @@ import {
 } from "#lib/server/link-notice.js";
 import { opErrorMessage } from "#lib/server/op-error.js";
 import { loadEditorToolbar } from "#lib/server/plugin-toolbar.js";
-import { pluginWorkflowSuggestions } from "#lib/server/plugin-workflows.js";
-import { publishChangedPages } from "#lib/server/publish-changed-pages.js";
 import { publishLiveFailure } from "#lib/server/publish-live-failure.js";
 import { getQueryContext } from "#lib/server/query.js";
 import { ServerTiming } from "#lib/server/server-timing.js";
@@ -61,16 +59,19 @@ const FIRST_RUN_WELCOME = [
  * first user turn. Clicking SENDS the message — the entry-point
  * choice costs one click, not a typed paragraph (CLAUDE.md §1A).
  */
-const FIRST_RUN_SUGGESTIONS = [
+const FIRST_RUN_SUGGESTIONS: ChatSuggestion[] = [
   {
+    kind: "start",
     label: "I already have a website",
     message: "I have an existing website that I'd like to migrate to Caelo.",
   },
   {
+    kind: "start",
     label: "Start from scratch",
     message: "I'm starting from scratch — let's design a brand-new site.",
   },
   {
+    kind: "start",
     label: "I already have a design",
     message: "I already have a design (mockup or HTML) that the site should be built on.",
   },
@@ -79,23 +80,16 @@ const FIRST_RUN_SUGGESTIONS = [
 /**
  * #1102 — the notice for a `?chat=` Live Edit could not open: the chat was
  * archived (a discard archives too) or is not one this operator can open.
- * Names the chat that was opened instead.
+ * Names the chat that was opened instead. `queried` is that chat as
+ * `editor.read_open` read it, null when it is not this operator's.
  */
-async function describeUnopenedChat(
-  chatSessionId: string,
+function describeUnopenedChat(
+  queried: { title: string; archivedAt: string | null } | null,
   openedTitle: string,
-  ctx: ExecutionContext,
-): Promise<string> {
-  const { adapter, registry } = getQueryContext();
-  const asked = UUID_RE.test(chatSessionId)
-    ? await execute(registry, adapter, ctx, "chat.resolve_session", { chatSessionId })
-    : null;
-  const session = asked?.ok
-    ? (asked.value as { session: { title: string; archivedAt: string | null } }).session
-    : null;
+): string {
   const opened = `opened “${openedTitle}” instead`;
-  if (session?.archivedAt) {
-    return `The chat “${session.title}” was closed, so it can take no more changes; Live Edit ${opened}. Continue here, or pick or start another chat in the chat list.`;
+  if (queried?.archivedAt) {
+    return `The chat “${queried.title}” was closed, so it can take no more changes; Live Edit ${opened}. Continue here, or pick or start another chat in the chat list.`;
   }
   return `The chat in this link was not found; Live Edit ${opened}. Continue here, or pick or start another chat in the chat list.`;
 }
@@ -122,67 +116,57 @@ async function resumeOpenPageChat(
   return session.ok ? (session.value as { session: ChatSession }).session : null;
 }
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/** Runs one first-paint op; a refusal fails the load with the op's reason (CLAUDE.md §2). */
-async function readOrFail<T>(ctx: ExecutionContext, op: string, input: unknown): Promise<T> {
-  const { adapter, registry } = getQueryContext();
-  const r = await execute(registry, adapter, ctx, op, input);
-  if (!r.ok) {
-    console.error(`[edit] ${op} failed`, { error: r.error });
-    throw error(500, `Live Edit could not open: ${opErrorMessage(r.error, `${op} failed`)}.`);
-  }
-  return r.value as T;
+/** The skills of the loaded plugins, for the workflow chips (#519). */
+function loadedPluginSkills(): { slug: string; plugin: string }[] {
+  return loadedPlugins
+    .all()
+    .flatMap((plugin) =>
+      (plugin.definition.skills ?? []).map((skill) => ({ slug: skill.slug, plugin: plugin.slug })),
+    );
 }
 
 /**
- * The page to open as `ctx` sees it, from a bounded lookup of the `?page=`
- * and home candidates (`scope`). When neither is found, the page composed
- * at "/" in this view (`site_defaults.get`'s `rootPageId`: a chat may have
- * renamed another page to home), else the site's first page — never the
- * whole page list (#1269).
+ * #1853 — Live Edit's first paint in one read-only transaction
+ * (`editor.read_open`); a refusal fails the load with the op's reason
+ * (CLAUDE.md §2).
  */
-async function resolveActivePage(
+async function readOpen(
   ctx: ExecutionContext,
   queryPage: string | null,
-  scope: { pageIds?: string[]; paths?: string[] } | null,
-): Promise<{ page: EditPage | null; candidates: EditPage[] }> {
-  const candidates = scope
-    ? (await readOrFail<{ pages: EditPage[] }>(ctx, "pages.list", scope)).pages.map(toEditPage)
-    : [];
-  const page = pickScopedPage(candidates, queryPage);
-  if (page) return { page, candidates };
-  const defaults = await readOrFail<{ defaults: { rootPageId: string | null } | null }>(
-    ctx,
-    "site_defaults.get",
-    {},
-  );
-  const rootPageId = defaults.defaults === null ? null : defaults.defaults.rootPageId;
-  if (rootPageId) {
-    const root = await readOrFail<{ pages: EditPage[] }>(ctx, "pages.list", {
-      pageIds: [rootPageId],
-    });
-    const page = root.pages.map(toEditPage)[0];
-    if (page) return { page, candidates };
-  }
-  // `pages.list` applies its limit before the chat's pending deletes, so a
-  // page can come back empty with more to follow: page on until one shows.
-  let cursor: string | null = null;
-  do {
-    const next: { pages: EditPage[]; nextCursor: string | null } = await readOrFail(
-      ctx,
-      "pages.list",
-      { limit: FIRST_PAGE_BATCH, ...(cursor ? { cursor } : {}) },
+  queryChat: string | null,
+  resumeChat: string | null = null,
+): Promise<EditorOpenRead> {
+  const { adapter, registry } = getQueryContext();
+  const r = await execute(registry, adapter, ctx, "editor.read_open", {
+    // A value longer than any id names nothing: ignored, never a refusal.
+    queryPage: editorQueryParam(queryPage),
+    queryChat: editorQueryParam(queryChat),
+    resumeChat,
+    pluginSkills: loadedPluginSkills(),
+    now: new Date().toISOString(),
+  });
+  if (!r.ok) {
+    console.error("[edit] editor.read_open failed", { error: r.error });
+    throw error(
+      500,
+      `Live Edit could not open: ${opErrorMessage(r.error, "editor.read_open failed")}.`,
     );
-    const page = next.pages.map(toEditPage)[0];
-    if (page) return { page, candidates };
-    cursor = next.nextCursor;
-  } while (cursor !== null);
-  return { page: null, candidates };
+  }
+  return r.value as EditorOpenRead;
 }
 
-/** Pages read per step when the editor looks for the site's first page. */
-const FIRST_PAGE_BATCH = 10;
+/** The value of a read that may have failed: logged, and an empty list. */
+function listedOrLogged<T>(
+  r: { ok: true; value: T[] } | { ok: false; error: unknown },
+  what: string,
+  details: Record<string, unknown> = {},
+): T[] {
+  if (r.ok) return r.value;
+  // v0.2.56 — the reason is logged, never swallowed: the auto-create below
+  // would otherwise mask it.
+  console.error(`[edit] chat.list_sessions (${what}) failed`, { ...details, error: r.error });
+  return [];
+}
 
 /**
  * #1268 — first paint awaits only what it shows: the page, the chat and the
@@ -199,135 +183,45 @@ export const load: PageServerLoad = async ({ locals, url, setHeaders }) => {
   const { adapter, registry } = getQueryContext();
   const timing = new ServerTiming();
   const queryPage = url.searchParams.get("page");
-
-  // The page in main's view first: the chats to resume are scoped by it.
-  // The overlay layout preference is read alongside.
-  const [main, prefsR] = await timing.time("page-main", () =>
-    Promise.all([
-      resolveActivePage(locals.ctx, queryPage, activePageScope(queryPage)),
-      execute(registry, adapter, locals.ctx, "user_preferences.get", {
-        key: "edit_overlay_layout",
-      }),
-    ]),
-  );
-  let activePage = main.page;
-  let activePageId = activePage?.id ?? null;
-
-  // P6.7.4 / v0.2.14 — chats are scoped two ways:
-  //   - page-bound (`pageId = <activePageId>`): "this page's chats",
-  //     auto-resume on revisit, used for content edits scoped to one
-  //     page.
-  //   - global (`pageId IS NULL`): cross-cutting work like layout /
-  //     menu / footer changes that aren't tied to one page.
-  // Both buckets are loaded in parallel and surfaced in the overlay's
-  // chat picker. Form action `?/newChat` accepts an empty `pageId` to
-  // create a global chat.
-  // #1253 — the operator's own chats only: an external agent works in a
-  // chat of its own, which Live Edit never picks as the operator's. The
-  // agents' chats are listed apart, grouped per client.
-  const [sessionsR, globalSessionsR, agentSessionsR] = await timing.time("chats", () =>
-    Promise.all([
-      execute(registry, adapter, locals.ctx, "chat.list_sessions", {
-        includeArchived: false,
-        pageId: activePageId,
-        agentChats: "exclude",
-      }),
-      execute(registry, adapter, locals.ctx, "chat.list_sessions", {
-        includeArchived: false,
-        pageId: null,
-        agentChats: "exclude",
-      }),
-      execute(registry, adapter, locals.ctx, "chat.list_sessions", {
-        includeArchived: false,
-        agentChats: "only",
-      }),
-    ]),
-  );
-  // v0.2.56 — log the actual failure reason when an op returns ok:false.
-  // Pre-v0.2.56 these were silently swallowed (`?? []`), the
-  // downstream auto-create masked the symptom, and /edit eventually
-  // redirected to /content/chat with no breadcrumb naming WHICH op
-  // failed. Operators saw "Live edit takes me to chat" with no path
-  // to diagnose. The console.error surfaces in Cloud Run stderr.
-  if (!sessionsR.ok) {
-    console.error("[edit] chat.list_sessions (page-bound) failed", {
-      activePageId,
-      error: sessionsR.error,
-    });
-  }
-  if (!globalSessionsR.ok) {
-    console.error("[edit] chat.list_sessions (global) failed", {
-      error: globalSessionsR.error,
-    });
-  }
-  const sessions = sessionsR.ok ? (sessionsR.value as { sessions: ChatSession[] }).sessions : [];
-  const globalSessions = globalSessionsR.ok
-    ? (globalSessionsR.value as { sessions: ChatSession[] }).sessions
-    : [];
-  if (!agentSessionsR.ok) {
-    console.error("[edit] chat.list_sessions (agents) failed", { error: agentSessionsR.error });
-  }
-  const agentSessions = agentSessionsR.ok
-    ? (agentSessionsR.value as { sessions: ChatSession[] }).sessions
-    : [];
-
   const queryChat = url.searchParams.get("chat");
-  // Active chat: explicit ?chat= wins (can be page-bound OR global) →
-  // most-recent unpublished page-bound chat → most-recent unpublished
-  // GLOBAL chat (v0.3.23) → auto-create page-bound. Picking a global
-  // chat here is fine; the page iframe stays loaded so the user can
-  // edit globally while looking at any page.
-  //
-  // v0.3.23 — fallback extended to globalSessions. On fresh installs
-  // the AI's first chat is global (pageId=null, no pages yet). After
-  // the AI creates the home page and the user reloads, the page-bound
-  // fallback misses the AI's chat (it's global, not bound to home),
-  // and a NEW session was auto-created with a fresh branch — losing
-  // every uncommitted change. The 4th fallback line resumes the AI's
-  // global session so its branch (and Stage button) come back.
-  let activeChat: ChatSession | null =
-    sessions.find((s) => s.id === queryChat) ??
-    globalSessions.find((s) => s.id === queryChat) ??
-    // #1253 — an agent's chat opens only when named explicitly.
-    agentSessions.find((s) => s.id === queryChat) ??
-    sessions.find((s) => !s.publishedAt) ??
-    globalSessions.find((s) => !s.publishedAt) ??
-    null;
+
+  // #1853 — the page in main's view, the overlay preference, the
+  // operator's chats (P6.7.4: page-bound and global; #1253: an agent's
+  // chats apart), the chat to open, the page in that chat's view, its
+  // newest transcript page, the AI mode and the first-run reads: one
+  // read-only transaction (editor.read_open) instead of one per read.
+  let read = await timing.time("open", () => readOpen(locals.ctx, queryPage, queryChat));
+  const sessions = listedOrLogged(read.sessions, "page-bound", {
+    activePageId: read.main.page?.id ?? null,
+  });
+  const globalSessions = listedOrLogged(read.globalSessions, "global");
+  const agentSessions = listedOrLogged(read.agentSessions, "agents");
+  const prefsR = read.layoutPreference;
+
+  // No chat to resume (P6.7.4 / v0.3.23: an explicit `?chat=`, else the
+  // newest unpublished chat of the page, else the newest unpublished global
+  // chat — editor.read_open picks it): create a page-bound one, then read
+  // again with it named.
   // #1201 — why the auto-create below was refused, when the op refused it
   // (a HandlerError carries an operator-readable reason). Turns the dead end
   // into a 409 that says what to do instead of a bare 500.
   let createRefusal: string | null = null;
-  if (!activeChat) {
+  if (!read.activeChat) {
+    const mainPage = read.main.page;
     const created = await timing.time("chat-create", () =>
       execute(registry, adapter, locals.ctx, "chat.create_session", {
-        title: activePage ? `Live edit · ${activePage.slug}` : "Live edit",
-        ...(activePageId ? { pageId: activePageId } : {}),
+        title: mainPage ? `Live edit · ${mainPage.slug}` : "Live edit",
+        ...(mainPage ? { pageId: mainPage.id } : {}),
       }),
     );
+    let resume: string | null = null;
     if (created.ok) {
-      const id = (created.value as { chatSessionId: string; chatBranchId: string }).chatSessionId;
-      const fresh = await execute(registry, adapter, locals.ctx, "chat.resolve_session", {
-        chatSessionId: id,
-      });
-      if (fresh.ok) {
-        activeChat = (fresh.value as { session: ChatSession }).session;
-      } else {
-        // v0.2.56 — the auto-create succeeded but the read-back failed.
-        // Without this log, the only symptom was a 303 to /content/chat
-        // with no breadcrumb. Almost always points to a schema-shape
-        // mismatch (op output validator rejecting a row that the SQL
-        // returned) — exactly the regression class introduced by
-        // v0.2.54's session-row schema additions.
-        console.error("[edit] chat.resolve_session failed after auto-create", {
-          createdSessionId: id,
-          error: fresh.error,
-        });
-      }
+      resume = (created.value as { chatSessionId: string }).chatSessionId;
     } else {
       // v0.2.56 — auto-create failed. Surfaces RLS rejections, FK
       // violations, missing columns post-migration, etc.
       console.error("[edit] chat.create_session failed", {
-        activePageId,
+        activePageId: mainPage?.id ?? null,
         error: created.error,
       });
       if (created.error.kind === "HandlerError") {
@@ -338,59 +232,70 @@ export const load: PageServerLoad = async ({ locals, url, setHeaders }) => {
         // created it in between, or newer published chats on the page
         // filled the list's 100 rows — so resume it from there instead of
         // failing.
-        if (activePageId) activeChat = await resumeOpenPageChat(activePageId, locals.ctx);
+        if (mainPage) resume = (await resumeOpenPageChat(mainPage.id, locals.ctx))?.id ?? null;
+      }
+    }
+    if (resume !== null) {
+      read = await timing.time("open-created", () =>
+        readOpen(locals.ctx, queryPage, queryChat, resume),
+      );
+      if (!read.activeChat) {
+        // v0.2.56 — the chat exists but the read-back did not find it:
+        // almost always a schema-shape mismatch of the session rows.
+        console.error("[edit] the chat to open was not found after its creation", {
+          createdSessionId: resume,
+        });
       }
     }
   }
-  if (!activeChat && createRefusal) {
+  if (!read.activeChat && createRefusal) {
     // #1201 — a refusal is not a server fault: say why and where to go on.
     throw error(
       409,
       `Live Edit could not open a chat for this page: ${createRefusal}. Pick a chat in the chat list, or open Content → Changes to see every open chat with unstaged changes.`,
     );
   }
-  if (!activeChat) {
+  const chat = read.activeChat;
+  const opened = read.opened;
+  if (!chat || !opened) {
     // v0.2.56 — was a silent 303 redirect to /content/chat (matching
     // the user's "clicking on live edit gets me to chat" report).
     // Replaced with a 500 that names the symptom + points the
     // operator at /settings/audit. Cloud Run stderr now has a
     // breadcrumb naming the failing op above.
     console.error("[edit] no active chat available — could not load OR create one", {
-      sessionsLoaded: sessionsR.ok,
-      globalSessionsLoaded: globalSessionsR.ok,
-      activePageId,
+      sessionsLoaded: read.sessions.ok,
+      globalSessionsLoaded: read.globalSessions.ok,
+      activePageId: read.main.page?.id ?? null,
     });
     throw error(
       500,
       "Could not start a live-edit session — the chat ops returned no usable row. Check Cloud Run logs for `[edit]` stderr lines, or visit /settings/audit.",
     );
   }
-  const chat = activeChat;
 
   // v0.9.3 — branch-aware ctx so every downstream entity read (pages,
   // modules, translation-source lookup) includes rows the AI created on
-  // this chat's branch. v0.9.0 added `branchVisibilityFilter(ctx)` to
-  // every list/get op; without `chatBranchId` set, the filter hides
-  // branched rows.
+  // this chat's branch.
   const ctxWithBranch: ExecutionContext = { ...locals.ctx, chatBranchId: chat.chatBranchId };
 
-  // The page again in the chat's view — on a fresh install the AI's new
-  // home exists only on the branch — next to the chat's newest transcript
-  // page (#1216: ChatPanel loads older pages on demand). #1102 — an
-  // explicit `?chat=` that names no open chat (archived, discarded, or not
-  // this operator's) is not resumed; the notice says so instead of silently
-  // showing another chat's branch (CLAUDE.md §2).
-  const [branch, transcript, chatNotice] = await timing.time("page-branch+transcript", () =>
-    Promise.all([
-      resolveActivePage(ctxWithBranch, queryPage, branchPageScope(queryPage, main.candidates)),
-      loadTranscriptPage(locals.ctx, chat.id),
-      queryChat && queryChat !== chat.id
-        ? describeUnopenedChat(queryChat, chat.title, locals.ctx)
-        : Promise.resolve(null),
-    ]),
-  );
-  activePage = branch.page;
-  activePageId = activePage?.id ?? null;
+  // The page in the chat's view — on a fresh install the AI's new home
+  // exists only on the branch. #1102 — an explicit `?chat=` that names no
+  // open chat (archived, discarded, or not this operator's) is not
+  // resumed; the notice says so instead of silently showing another
+  // chat's branch (CLAUDE.md §2).
+  const activePage: EditPage | null = opened.branch.page;
+  const activePageId = activePage?.id ?? null;
+  const chatNotice =
+    queryChat && queryChat !== chat.id
+      ? describeUnopenedChat(opened.queriedChat, chat.title)
+      : null;
+  const transcript = opened.transcript
+    ? {
+        messages: opened.transcript.messages.map((m) => forDisplay(m as StoredMessage)),
+        hasMore: opened.transcript.hasMore,
+      }
+    : null;
   let messages: ChatMessage[] = transcript?.messages ?? [];
   let hasMoreMessages = transcript?.hasMore ?? false;
 
@@ -401,42 +306,25 @@ export const load: PageServerLoad = async ({ locals, url, setHeaders }) => {
   // survives reloads, and lands in the AI's own transcript context.
   // The `messages.length === 0` guard makes the seed idempotent per
   // chat; once identity or pages exist the branch never fires again.
-  let firstRunSuggestions: typeof FIRST_RUN_SUGGESTIONS = [];
-  let pluginSuggestions: typeof FIRST_RUN_SUGGESTIONS = [];
   // #1460 — no AI key, no chat: a welcome that asks the operator to type
   // into it would be a dead end, and its chips would have nowhere to go.
-  const modeResult = await execute(registry, adapter, locals.ctx, "ai_providers.get_mode", {});
-  const chatOff = modeResult.ok && (modeResult.value as { mode: string }).mode === "mcp_only";
-  if (!chatOff && !messages.some((m) => m.role === "user")) {
-    const visible = await timing.time("suggestions", () =>
-      execute(registry, adapter, locals.ctx, "skills.list", { status: "active" }),
-    );
-    if (visible.ok) {
-      const skills = (
-        visible.value as {
-          skills: { slug: string; displayName: string; activatedAt: string | null }[];
-        }
-      ).skills;
-      const slugs = new Set(
-        loadedPlugins
-          .all()
-          .flatMap((plugin) => (plugin.definition.skills ?? []).map((skill) => skill.slug)),
-      );
-      pluginSuggestions = pluginWorkflowSuggestions(skills, slugs);
-      firstRunSuggestions = pluginSuggestions;
-    }
+  const chatOff = opened.aiMode === "mcp_only";
+  let firstRunSuggestions: ChatSuggestion[] = [];
+  let pluginSuggestions: ChatSuggestion[] = [];
+  if (opened.workflowSuggestions?.ok) {
+    // Only a new plugin's workflows are offered, and only until a chat
+    // used the plugin (plugin-workflows.ts).
+    pluginSuggestions = [...opened.workflowSuggestions.value];
+    firstRunSuggestions = pluginSuggestions;
+  } else if (opened.workflowSuggestions) {
+    // Without the answer every new workflow would read as unused; the
+    // chat opens without chips instead, and the log says why.
+    console.error("[edit] workflow usage read failed", { error: opened.workflowSuggestions.error });
   }
   // No page in the chat's view at all: neither the lookup, the root nor
   // the first page of the site found one.
   if (activePage === null && !chatOff) {
-    const defaultsR = await execute(registry, adapter, locals.ctx, "site_defaults.get", {});
-    const identity = defaultsR.ok
-      ? (
-          defaultsR.value as {
-            defaults: { siteName: string | null; sitePurpose: string | null } | null;
-          }
-        ).defaults
-      : null;
+    const identity = opened.identity;
     const untouched = !identity?.siteName && !identity?.sitePurpose;
     // Chips render until the FIRST user turn (also across reloads).
     // Not gated on `untouched`: an install can carry identity but zero
@@ -494,7 +382,7 @@ export const load: PageServerLoad = async ({ locals, url, setHeaders }) => {
     branchCtx: ctxWithBranch,
     chatSessionId: chat.id,
     activePage,
-    mainCandidates: main.candidates,
+    mainCandidates: read.main.candidates,
   });
 
   setHeaders({ "server-timing": timing.header() });
@@ -550,12 +438,10 @@ export const load: PageServerLoad = async ({ locals, url, setHeaders }) => {
 };
 
 /**
- * /edit form actions. v0.7.1 dropped the legacy per-page `?/stage`
- * + `?/confirmPublish` chain in favor of the chat-branch-aware
- * `?/stageAndDeployStaging` + `?/publishToProduction` pair below —
- * the toolbar Stage / Confirm-publish buttons were retired alongside
- * those actions since the overlay's StageDeployButton is now the
- * single Stage/Publish surface.
+ * /edit form actions. Stage (`?/stageAndDeployStaging`) builds the whole
+ * site for staging; Publish live (`?/promoteToProduction`) ships that
+ * staged build. Neither tells the build which pages changed (#1812): a
+ * build always renders every page.
  */
 export const actions: Actions = {
   /**
@@ -770,14 +656,8 @@ export const actions: Actions = {
    *      #262 — lifetime replay bumped updated_at on every entity the
    *      chat ever touched).
    *   2. deploy.trigger(staging) — full-site rebuild against the now-
-   *      merged main state. Filtering staging deploys to changedPageIds
-   *      would defeat the "1:1 preview" promise: chrome (header/footer)
-   *      lives in layouts, and a module-only re-bake misses pages whose
-   *      template references the changed module indirectly. The Stage
-   *      gesture says "make staging match main"; full rebuild does that
-   *      with the fewest gotchas. Selective filtering is the production
-   *      Publish path (?/publishToProduction) where minutes matter more
-   *      than precision.
+   *      merged main state: the Stage gesture says "make staging match
+   *      main".
    *   3. chat.finalize_stage — ONLY when the build succeeded: stamp
    *      last_staged_at (to the merge timestamp) + release locks, which
    *      is what resets the pending counter and swaps Stage for the
@@ -836,7 +716,17 @@ export const actions: Actions = {
     // Content → Changes (issue #620). #1574 — it runs inside the request a
     // carrier job holds open: a closed tab does not stop it, and this
     // request waits for it as before.
-    const staged = await carryStage({ adapter, registry }, locals.ctx, selection.chatSessionIds);
+    // #1881 — "Build everything again": every page, not only what the changes reach.
+    const rebuildAll =
+      form.get("rebuildAll") === "1"
+        ? { rebuildAll: { reason: "the operator chose Build everything again" } }
+        : {};
+    const staged = await carryStage(
+      { adapter, registry },
+      locals.ctx,
+      selection.chatSessionIds,
+      rebuildAll,
+    );
     if (!staged.ok) return fail(500, { error: staged.error.message });
     const described = await describeStagedBuild(locals.ctx, staged.value, pageId || null);
     return {
@@ -849,152 +739,8 @@ export const actions: Actions = {
     };
   },
   /**
-   * v0.7.0 — production publish from the split-button dropdown. The
-   * operator picks which entity kinds graduate to production via
-   * checkboxes; we resolve those kinds to a precise page-id set and
-   * pass it to deploy.trigger so the static-generator re-bakes only
-   * the affected routes. Unchecked-kind pages keep their existing
-   * production HTML.
-   *
-   * Kind options surfaced in the picker:
-   *   - "pages"     — page metadata (slug, title, status) + per-page
-   *                   layout + per-placement and content-instance edits
-   *                   (the pages each instance renders on, #627)
-   *   - "modules"   — module HTML/CSS/JS/fields edits
-   *   - "templates" — template body / block layout changes
-   *   - "lists"     — shared lists, list types and page types
-   *
-   * The "lists" kind fans out to a full-site rebuild: a list renders
-   * wherever a module binds it or a page query reaches it (per the
-   * snapshots.publish_impact_pages fast-path).
-   *
-   * Resolution path:
-   *   chat.branch_edited_entities (entity ids the chat touched)
-   *   → filter to ids whose kind is in the operator's checked set
-   *   → snapshots.publish_impact_pages (module/template/layout → pages)
-   *   → union with direct page edits (page + pageLayout snapshot rows)
-   *   → pass to deploy.trigger as changedPageIds.
-   *
-   * If every kind is checked OR no kinds are checked, the deploy runs
-   * unfiltered (full rebuild) so the operator can't accidentally ship
-   * an empty diff.
-   */
-  publishToProduction: async ({ request, locals }) => {
-    requirePermission(locals, "deploy.trigger");
-    const { adapter, registry } = getQueryContext();
-    const form = await request.formData();
-    await assertCsrfToken(form, locals);
-    const chatSessionId = String(form.get("chatSessionId") ?? "") || null;
-    const rawKinds = form.getAll("kind").map((k) => String(k));
-    type KindGroup = "pages" | "modules" | "templates" | "lists" | "layoutChrome";
-    const allowed: ReadonlyArray<KindGroup> = [
-      "pages",
-      "modules",
-      "templates",
-      "lists",
-      "layoutChrome",
-    ];
-    const checked = new Set<KindGroup>(
-      rawKinds.filter((k): k is KindGroup => (allowed as ReadonlyArray<string>).includes(k)),
-    );
-
-    let changedPageIds: string[] | undefined;
-    // v0.8.0 — layoutChrome edits affect every page using the layout
-    // (header/footer/nav cascade through templates), so checking it
-    // forces a full-site rebuild the same as the existing lists path.
-    const fullRebuild =
-      checked.size === 0 ||
-      checked.size === allowed.length ||
-      checked.has("lists") ||
-      checked.has("layoutChrome");
-
-    if (!fullRebuild && chatSessionId) {
-      const entitiesR = await execute(
-        registry,
-        adapter,
-        locals.ctx,
-        "chat.branch_edited_entities",
-        { chatSessionId },
-      );
-      if (entitiesR.ok) {
-        const entities = entitiesR.value as {
-          moduleIds: string[];
-          pageIds: string[];
-          templateIds: string[];
-          pageLayoutPageIds: string[];
-          contentInstanceIds: string[];
-        };
-        const impactR = await execute(
-          registry,
-          adapter,
-          locals.ctx,
-          "snapshots.publish_impact_pages",
-          {
-            moduleIds: checked.has("modules") ? entities.moduleIds : [],
-            templateIds: checked.has("templates") ? entities.templateIds : [],
-            layoutIds: [],
-            // #627 — "pages" covers per-placement content edits: a content
-            // instance re-bakes every page it renders on, through its
-            // parents too (a nested-only child has no placement of its own).
-            contentInstanceIds: checked.has("pages") ? entities.contentInstanceIds : [],
-          },
-        );
-        changedPageIds = publishChangedPages({
-          impact: impactR.ok ? (impactR.value as { pageIds: string[]; fullSite: boolean }) : null,
-          pagesChecked: checked.has("pages"),
-          editedPageIds: entities.pageIds,
-          editedPageLayoutPageIds: entities.pageLayoutPageIds,
-        });
-      }
-    }
-
-    // #1574 — inside the request a carrier job holds open (a closed tab does not stop it).
-    const productionDeploy = await executeBuild(
-      { adapter, registry },
-      locals.ctx,
-      "deploy.trigger",
-      {
-        targetName: "production",
-        ...(changedPageIds && changedPageIds.length > 0 ? { changedPageIds } : {}),
-      },
-    );
-    if (!productionDeploy.ok) {
-      // run #10 D6 — stderr breadcrumb on the publish path (same
-      // rationale as stageAndDeployStaging/#267): the inline alert and
-      // toast show describeError()'s stripped text; the full structured
-      // error only survives here.
-      console.error("[publishToProduction] deploy.trigger failed", {
-        chatSessionId,
-        changedPageIds: changedPageIds ?? null,
-        error: productionDeploy.error,
-      });
-      return fail(500, {
-        error: `Production build failed: ${describeError(productionDeploy.error)}`,
-      });
-    }
-
-    const summary = productionDeploy.value as {
-      pageCount: number;
-      fileCount: number;
-      buildId: string;
-      runId: string;
-    };
-    return {
-      published: {
-        targetName: "production",
-        pageCount: summary.pageCount,
-        fileCount: summary.fileCount,
-        buildId: summary.buildId,
-        kinds: [...checked],
-        ...(changedPageIds ? { changedPageCount: changedPageIds.length } : {}),
-      },
-      ...(productionDeploy.warning ? { carrierWarning: productionDeploy.warning } : {}),
-    };
-  },
-  /**
-   * v0.9.0 — atomic staging → production promote. Replaces the v0.8
-   * `?/publishToProduction` re-bake-with-kind-filter path: a Promote is
-   * a sync, not a build. `deploy.promote(staging, production)` swaps
+   * v0.9.0 — atomic staging → production promote: a Promote is a sync,
+   * not a build. `deploy.promote(staging, production)` swaps
    * the production target's symlink (self-hosted) or copies the staging
    * tree (cloud) to point at the last-staged build. Atomic; production
    * gets byte-identical HTML to what the operator reviewed on staging.

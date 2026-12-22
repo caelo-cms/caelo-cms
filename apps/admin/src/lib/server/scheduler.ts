@@ -30,20 +30,23 @@ import {
   BugIntakeClient,
   bugIntakeUrl,
   coreScheduledTasks,
+  draftFeedPassesTask,
   IAP_ASSERTION_HEADER,
   iapVerifier,
   type PublicProjectionPublisher,
   pluginBatchTasks,
   pluginChangeConsumersTask,
+  pluginSourcesTask,
   pluginWorkerTasks,
   runSchedulerTick,
   type SchedulerTickReport,
+  tickBudgetFor,
 } from "@caelo-cms/admin-core";
 import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext, PlatformUpdateAgentStatus } from "@caelo-cms/shared";
 import { internalAuthRefusal } from "#lib/server/internal-jwt.js";
 import { getQueryContext } from "#lib/server/query.js";
-import { releaseManifestReader } from "#lib/server/release-check.js";
+import { releaseListReader, releaseManifestReader } from "#lib/server/release-check.js";
 import { convergeTrigger, upgraderTrigger } from "#lib/server/upgrader.js";
 import { updatesProvider } from "#lib/upgrade-path.js";
 
@@ -104,6 +107,8 @@ let ticks = 0;
  */
 export async function runAdminSchedulerTick(
   env: Record<string, string | undefined> = process.env,
+  /** #1998 — when the caller's next tick comes, if it waits for this one (the self-hosted clock). */
+  nextTickInMs?: number,
 ): Promise<SchedulerTickReport> {
   const { adapter, registry } = getQueryContext();
   const provider = updatesProvider(env);
@@ -125,7 +130,10 @@ export async function runAdminSchedulerTick(
     // #696 — `off` for test runs: the Playwright suite seeds
     // release_check_cache itself, and a live check racing it would overwrite
     // the seeded release (and spend the runner's GitHub API quota).
-    releaseCheck: env.CAELO_RELEASE_CHECK === "off" ? null : { readManifest, provider },
+    releaseCheck:
+      env.CAELO_RELEASE_CHECK === "off"
+        ? null
+        : { readManifest, provider, readReleaseList: releaseListReader() },
     // #696 Phase 5 — `off` for test runs: a live run would read the real
     // registry and write update emails into the suite's database.
     autoUpdate:
@@ -151,7 +159,12 @@ export async function runAdminSchedulerTick(
       ...pluginWorkerTasks(),
       // #1646 — scheduled plugin batches queue a run when their cron is due.
       ...pluginBatchTasks({ adapter, registry }),
+      // #1990 — the external sources of plugins that are due, one after the other.
+      pluginSourcesTask(),
+      // #1998 — last: the draft feed's passes get what the tick has left.
+      draftFeedPassesTask({ adapter, registry }),
     ],
     holder: `${instance}/${ticks++}`.slice(0, 200),
+    budgetMs: tickBudgetFor(nextTickInMs),
   });
 }

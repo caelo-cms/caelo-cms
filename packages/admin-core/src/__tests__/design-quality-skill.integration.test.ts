@@ -70,6 +70,20 @@ describe("design-quality skill (issue #154)", () => {
     expect(skill?.body).toContain("var(--color-surface-alt)");
   });
 
+  it("teaches that text fits its box, and how to confirm a fix (layout/clipped-text, migration 1101)", async () => {
+    const skill = await skillRow("design-quality");
+    expect(skill?.body).toContain("TEXT FITS ITS BOX");
+    expect(skill?.body).toContain("white-space: normal; overflow-wrap: anywhere");
+    expect(skill?.body).toContain("Only a multi-line `<pre>` listing may scroll sideways.");
+    // A fixed height hides the second line once the text wraps.
+    expect(skill?.body).toContain("no fixed `height` the wrapped text outgrows");
+    expect(skill?.body).toContain(
+      "re-screenshot the changed section by `selector` at BOTH desktop and mobile",
+    );
+    // Once, however often the migration runs: the guard skips a body that has it.
+    expect(skill?.body.split("TEXT FITS ITS BOX").length).toBe(2);
+  });
+
   it("carries the self-review loop with its cap and skip rules (issue #155)", async () => {
     const skill = await skillRow("design-quality");
     expect(skill?.body).toContain("SELF-REVIEW LOOP");

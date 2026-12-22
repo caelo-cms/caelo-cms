@@ -42,6 +42,22 @@ const SHA3 = `${TEST_PREFIX}${"c".repeat(56)}`;
 const MOD_SLUG_A = "p7-media-test-a";
 const MOD_SLUG_B = "p7-media-test-b";
 
+/** Review of #1972 — `media_assets.updated_at` (migration 1193), as a Stage dates a page by it. */
+async function updatedAtOf(assetId: string): Promise<string | null> {
+  const sql = new SQL(ADMIN_URL!);
+  try {
+    return await sql.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      const [row] = (await tx`SELECT updated_at FROM media_assets WHERE id = ${assetId}::uuid`) as {
+        updated_at: Date | null;
+      }[];
+      return row?.updated_at ? row.updated_at.toISOString() : null;
+    });
+  } finally {
+    await sql.end();
+  }
+}
+
 async function wipe(): Promise<void> {
   const sql = new SQL(ADMIN_URL!);
   try {
@@ -196,11 +212,16 @@ describe("P7 media ops", () => {
     expect(target).toBeDefined();
     if (!target) return;
 
+    const created = await updatedAtOf(target.id);
+    expect(created).not.toBeNull();
+    await Bun.sleep(5);
     const r = await execute(registry, adapter, systemCtx, "media.update_alt", {
       assetId: target.id,
       alt: "new alt text",
     });
     expect(r.ok).toBe(true);
+    // Review of #1972 — an alt text is what pages show of the image: it dates them.
+    expect(((await updatedAtOf(target.id)) as string) > (created as string)).toBe(true);
     const get = await execute(registry, adapter, systemCtx, "media.get", { assetId: target.id });
     expect(get.ok).toBe(true);
     if (!get.ok) return;
@@ -232,6 +253,7 @@ describe("P7 media ops", () => {
     const before = await execute(registry, adapter, systemCtx, "media.get", { assetId });
     if (!before.ok) throw new Error("before get failed");
     const beforeCount = (before.value as { asset: { usageCount: number } }).asset.usageCount;
+    const datedBefore = await updatedAtOf(assetId);
 
     // Add a media URL via update.
     const upd = await execute(registry, adapter, systemCtx, "modules.update", {
@@ -255,6 +277,8 @@ describe("P7 media ops", () => {
     if (!after2.ok) throw new Error("after2 get failed");
     const after2Count = (after2.value as { asset: { usageCount: number } }).asset.usageCount;
     expect(after2Count).toBe(beforeCount);
+    // Review of #1972 — no page shows the use counter: it dates nothing.
+    expect(await updatedAtOf(assetId)).toBe(datedBefore);
   });
 
   it("media.delete blocks without force when usage_count > 0; succeeds with force", async () => {

@@ -96,7 +96,13 @@ import { type CustomRoleSpec, customRoleName, ensureCustomRole } from "./operato
 import { REPORTING_JOB_CATALOG, reportingJobServiceAccountEmail } from "./reporting-job-catalog.js";
 import { OPS_INSTALL_PREFIX, opsBucketName } from "./state-backend.js";
 
-/** Cloud SQL backups for the pre-upgrade backup — nothing else on the instance. */
+/**
+ * Cloud SQL backups for the pre-upgrade backup — nothing else on the
+ * instance. #1772: `cloudsql.instances.get` is also what the app-roll reads
+ * the instance's tier and `max_connections` with, for the connection budget
+ * (upgrade/live-database.ts); the role has held it since contract 2, so that
+ * read needs no converge.
+ */
 export const UPGRADER_SQL_BACKUP_ROLE: CustomRoleSpec = {
   roleId: "caeloUpgraderSqlBackup",
   title: "Caelo upgrader: Cloud SQL backups",

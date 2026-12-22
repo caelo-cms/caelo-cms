@@ -124,6 +124,7 @@ export async function captureServedPreview(
         height: args.height,
         fullPage: args.fullPage,
         ...(args.selector ? { selector: args.selector } : {}),
+        measureClippedText: true,
       };
     },
     { text: JSON.stringify(input) },

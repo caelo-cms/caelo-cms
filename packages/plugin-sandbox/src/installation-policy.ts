@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import {
+  columnKind,
   externalCapabilityRefusal,
   externalDeclarationRefusals,
   externalUrlSlotRefusal,
@@ -27,15 +28,14 @@ export function validateInstallationPolicy(manifest: PluginManifest): void {
     if (present && !requested.has(capability))
       throw new Error(`Missing required capability request: ${capability}`);
   };
-  requireCapability(Object.keys(manifest.adminSchema ?? {}).length > 0, "cms_admin_schema");
   // A foreign key into core data would let an installed plugin block core
   // deletes (a page it references cannot be removed) and probe which core
   // ids exist — FK checks bypass row-level security. Store ids as `uuid`.
-  for (const [table, columns] of Object.entries(manifest.adminSchema ?? {})) {
-    for (const [column, type] of Object.entries(columns)) {
-      if (type.startsWith("ref:")) {
+  for (const [table, decl] of Object.entries(manifest.tables)) {
+    for (const [column, spec] of Object.entries(decl.columns)) {
+      if (columnKind(spec) === "ref") {
         throw new Error(
-          `adminSchema.${table}.${column}: installed plugins cannot reference core tables — declare it as "uuid"`,
+          `tables.${table}.columns.${column}: installed plugins cannot reference core tables — declare it as "uuid"`,
         );
       }
     }
@@ -74,6 +74,7 @@ export function validateInstallationPolicy(manifest: PluginManifest): void {
   requireCapability(manifest.hasShareImages, "head_contributions");
   requireCapability(manifest.hasStructuredData === true, "structured_data");
   requireCapability(manifest.hasSitemapEntries === true, "sitemap_entries");
+  requireCapability(Boolean(manifest.externalSources?.length), "external_data");
   requireCapability(Boolean(manifest.skills?.length), "companion_skills");
   for (const capability of requested) {
     if (!manifest.capabilityReasons?.[capability])

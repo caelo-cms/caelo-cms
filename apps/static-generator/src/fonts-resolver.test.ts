@@ -7,7 +7,7 @@
  */
 
 import { afterAll, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { link, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThemeDocument } from "@caelo-cms/shared";
@@ -196,5 +196,30 @@ describe("resolveThemeFonts (issue #150)", () => {
     });
     expect(res).toEqual({ css: "", preloads: [], files: [], unresolved: [] });
     expect(calls).toEqual([]);
+  });
+
+  it("#1877 a refetched font file replaces the cached one, never rewrites it in place", async () => {
+    // A self-hosted build and its `current/` mirror link the cached file:
+    // a refetch must leave what they link as it was.
+    const args = {
+      tokens: tokensWith({ body: "Poppins" }),
+      cacheDir,
+      publicBasePath: "/_assets/fonts",
+      preloadLanguage: null,
+      loadFontUsage: noUsageScan,
+      fetcher: fakeFetcher([]),
+    };
+    await resolveThemeFonts(args);
+    const dir = join(cacheDir, "poppins");
+    const woff2 = (await readdir(dir)).find((f) => f.endsWith(".woff2")) ?? "";
+    const linked = join(cacheDir, "linked-by-a-build.woff2");
+    await link(join(dir, woff2), linked);
+    // The manifest gone: the next resolve fetches the family again.
+    for (const f of await readdir(dir)) if (f.startsWith("manifest-")) await rm(join(dir, f));
+    clearFontResolverMemo();
+    await writeFile(linked, "what the build shipped");
+    await resolveThemeFonts(args);
+    expect(await readFile(linked, "utf8")).toBe("what the build shipped");
+    expect(await readFile(join(dir, woff2), "utf8")).toBe("fake-woff2-bytes");
   });
 });

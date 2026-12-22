@@ -6,7 +6,7 @@
 # block merges". Three ecosystem entries:
 #   - bun            workspace JS (one root entry covers every workspace)
 #   - github-actions .github/workflows/* + .github/actions/*/action.yml
-#   - docker         apps/{admin,api-gateway,mcp-auth-proxy,bug-intake}/Dockerfile + root docker-compose.yml
+#   - docker         apps/{admin,api-gateway,mcp-auth-proxy,bug-intake}/Dockerfile + packages/provisioning/Dockerfile.ops + root docker-compose.yml
 #
 # Notes for future contributors:
 #
@@ -122,7 +122,8 @@ updates:
   # ────────────────────────────────────────────────────────────────────
   # 3. Docker base images
   #
-  # Every Dockerfile pins its bases by digest. The root docker-compose.yml
+  # The runtime base of every published image (release-images.yml,
+  # bug-intake-image.yml) is pinned by digest. The root docker-compose.yml
   # pins `postgres:17-alpine` and Caddy images on the dev path; covering
   # `/` here makes sure security advisories on those images surface too.
   #
@@ -131,6 +132,12 @@ updates:
   # `distroless` group bumps their Dockerfiles in one PR: a digest bump of
   # one alone always fails that test. It comes before `minor-and-patch`, because an update
   # joins the first group it matches.
+  #
+  # The admin and the ops image (`packages/provisioning/Dockerfile.ops`)
+  # run on `oven/bun:<version>-slim`, pinned by digest. In the ops file the
+  # runtime FROM is written out so this entry sees it; when a bump moves its
+  # tag, set `ARG BUN_VERSION` (the builder's tag) to the same version
+  # (scripts/admin-ops-images.test.ts fails until it matches).
   # ────────────────────────────────────────────────────────────────────
   - package-ecosystem: "docker"
     directories:
@@ -138,6 +145,7 @@ updates:
       - "/apps/api-gateway"
       - "/apps/mcp-auth-proxy"
       - "/apps/bug-intake"
+      - "/packages/provisioning"
       - "/"
     schedule:
       interval: "weekly"

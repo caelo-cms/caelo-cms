@@ -12,6 +12,7 @@
     "./installation-policy": "./src/installation-policy.ts",
     "./manifest": "./src/manifest.ts",
     "./schema": "./src/schema.ts",
+    "./tables-schema": "./src/tables-schema.ts",
     "./client-assets": "./src/client-assets.ts"
   },
   "scripts": {
@@ -21,6 +22,6 @@
     "@caelo-cms/plugin-sdk": "workspace:*",
     "@caelo-cms/shared": "workspace:*",
     "croner": "11.0.1",
-    "oxc-parser": "0.160.0"
+    "oxc-parser": "0.161.0"
   }
 }

@@ -3,14 +3,18 @@
 /**
  * @caelo-cms/plugin-newsletter — Tier-1 plugin: subscriber list + campaign sends.
  *
- * P12 PR2.4 — first real ctx.email user. Worker drains the sends queue every
- * minute. Owner drafts a campaign via AI; visitor double-opt-in confirms;
- * worker dispatches per-recipient emails.
+ * Visitors subscribe with double opt-in; the Owner drafts a campaign (the
+ * AI writes it) and approves its send; a worker mails it to every
+ * confirmed live subscriber as the declared `campaign` mail.
  *
- * Schema (cms_public.plugin_newsletter.*):
- *   subscribers   — email_hash, confirm_token, confirmed_at, unsub_token, unsubscribed_at
- *   campaigns     — slug, subject, body_html, status (draft/queued/sending/sent), sent_at
- *   sends         — campaign_id, subscriber_id, sent_at, status (pending/sent/failed)
+ * Manifest format 2 (epic #1893, docs/plugin-tables.md):
+ *   subscribers — both: the address is collected into the admin; outside
+ *                 stay its hash, the confirmation token's hash and expiry,
+ *                 confirmed_at and unsubscribed_at
+ *   campaigns   — admin only: slug, subject, body_html, status, sent_at
+ *   send_runs   — admin only: one approved send each (send-runs.ts)
+ *   sends       — admin only: the outcome per recipient of a run
+ *   send_progress — admin only: the cursor of runs approved before format 2
  *
  * AI tools (the agent's path to everything the owner panel does):
  *   list_newsletter_campaigns — campaigns + confirmed-subscriber count. Read.
@@ -40,28 +44,34 @@ import {
   definePlugin,
   isAiDelegated,
   type PluginContextTier1,
+  type PluginTables,
+  type PublicOperationDef,
+  runTablesOf,
   z,
 } from "@caelo-cms/plugin-sdk";
+import { newsletterMails } from "./mails.js";
 import {
-  adminQueryOf,
+  assertMailableBody,
   drainSends,
   eligibleRecipients,
-  SEND_PROGRESS_TABLE,
-  SEND_RUNS_TABLE,
+  liveSubscribers,
+  type SubscriberRow,
+  tablesOf,
 } from "./send-runs.js";
 
 /**
- * Longest campaign body an agent may hand in. `body_html` is an unbounded
- * `text` column, so the cap is an email limit, not a storage one: Gmail
- * clips a message body past ~102 KB, and every send appends the
- * unsubscribe footer — 100 000 characters keeps the whole campaign visible.
+ * Longest campaign body an agent may hand in: the `campaign` mail's body
+ * slot (mails.ts). Gmail clips a message body past ~102 KB, and every
+ * send adds the frame and the unsubscribe footer.
  */
-const MAX_BODY_HTML_LENGTH = 100_000;
+const MAX_BODY_HTML_LENGTH = newsletterMails.campaign.values.body.maxLength;
+/** Longest subject: the `campaign` mail's subject slot. */
+const MAX_SUBJECT_LENGTH = newsletterMails.campaign.values.subject.maxLength;
 
 const draftCampaignArgs = z
   .object({
     slug: z.string().min(1).max(120),
-    subject: z.string().min(1).max(300),
+    subject: z.string().min(1).max(MAX_SUBJECT_LENGTH),
     brief: z.string().min(1).max(8000),
     /** Issue #741 — the campaign HTML a Power-MCP agent wrote itself
      *  from this tool's work item; absent on the install-side path. */
@@ -70,7 +80,8 @@ const draftCampaignArgs = z
   .strict();
 
 const DRAFT_SYSTEM_PROMPT =
-  "Write a single newsletter campaign in clean HTML — header, 1-3 sections, CTA. Plain HTML only, no markdown, no extra commentary.";
+  "Write a single newsletter campaign in clean HTML — header, 1-3 sections, CTA. Plain HTML only, no markdown, no extra commentary. " +
+  'It is an e-mail: styles only inline (style="…"), no <style>, <script>, <form> or <iframe>, images only over https, links over https or as site paths (/pricing).';
 
 /**
  * The approval of a send. The operator approves exactly these values on
@@ -80,7 +91,7 @@ const DRAFT_SYSTEM_PROMPT =
 const sendCampaignArgs = z
   .object({
     campaignId: z.string().uuid(),
-    subject: z.string().min(1).max(300),
+    subject: z.string().min(1).max(MAX_SUBJECT_LENGTH),
     bodyHtml: z.string().min(1).max(MAX_BODY_HTML_LENGTH),
     /** The most subscribers this approval may reach. */
     recipientCount: z.number().int().nonnegative().max(1000),
@@ -115,118 +126,148 @@ const tokenInput = z
   })
   .strict();
 
-/** Most rows one `ctx.query.list` returns (the SDK's cap). */
-const SUBSCRIBER_LIST_CAP = 1000;
+const subscriberArgs = z.object({ subscriberId: z.string().uuid() }).strict();
+const listSubscribersArgs = z
+  .object({
+    environment: z.enum(["live", "staging"]).optional(),
+    /** The page's cursor: subscribers who signed up before this time. */
+    before: z.string().datetime({ offset: true }).optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+  })
+  .strict();
 
-interface SubscriberRow {
-  id: string;
-  email: string;
-  unsub_token: string;
-  confirmed_at: string | null;
-  unsubscribed_at: string | null;
-}
+/** Visitor sign-ups a day per environment: far above a real site's. */
+const DAILY_CAP = 5000;
 
-/** Every subscriber row, or a loud refusal when the list exceeds one read. */
-async function allSubscribers(ctx: PluginContextTier1, op: string): Promise<SubscriberRow[]> {
-  const subs = await ctx.query.list<"subscribers", SubscriberRow>("subscribers", {
-    limit: SUBSCRIBER_LIST_CAP,
-  });
-  if (subs.length >= SUBSCRIBER_LIST_CAP) {
-    throw new Error(
-      `${op}: ${SUBSCRIBER_LIST_CAP}+ subscriber rows — this sender cannot reach all of them yet, so nothing was queued`,
-    );
-  }
-  return subs;
-}
-
-export default definePlugin<PluginContextTier1>({
-  slug: "newsletter",
-  version: "1.1.0",
-  tier: 1,
-  schema: {
-    subscribers: {
-      id: "uuid",
-      email: "string",
-      email_hash: "string",
-      confirm_token: "string",
-      /** #1337 — the double opt-in link expires; a new subscribe sends a new one. */
+/**
+ * The tables. `subscribers` is exactly what the double opt-in and the
+ * unsubscribe blocks need (`PUBLIC_BLOCK_TABLE_CONTRACTS`); the rest is
+ * the Owner's and never leaves the admin.
+ */
+const TABLES = {
+  subscribers: {
+    description:
+      "Newsletter subscribers: the address (only in the admin), and outside only its hash, the hash of the open confirmation link, when it was confirmed and when it unsubscribed.",
+    columns: {
+      email: "email",
+      email_hash: "hash",
+      confirm_token_hash: "hash",
       confirm_expires_at: "timestamp_nullable",
       confirmed_at: "timestamp_nullable",
-      unsub_token: "string",
       unsubscribed_at: "timestamp_nullable",
-      created_at: "timestamp",
     },
-    campaigns: {
-      id: "uuid",
+    direction: {
+      both: {
+        within: "1h",
+        checks: {
+          email_hash: "row",
+          confirm_token_hash: "row",
+          confirm_expires_at: "row",
+          confirmed_at: "row",
+          unsubscribed_at: "row",
+        },
+      },
+    },
+    visitors: {
+      insert: ["email", "email_hash", "confirm_token_hash", "confirm_expires_at"],
+      update: ["confirm_token_hash", "confirm_expires_at", "confirmed_at", "unsubscribed_at"],
+    },
+    team: { update: ["unsubscribed_at"], delete: true },
+    retention: { live: "forever" },
+    dailyCap: DAILY_CAP,
+    // Outside: the blocks find a row by address or link hash. Admin: the
+    // Subscribers panel pages all environments by age.
+    indexes: [
+      { columns: ["email_hash"], unique: true, outside: true },
+      { columns: ["confirm_token_hash"], outside: true },
+      ["created_at"],
+    ],
+  },
+  campaigns: {
+    description: "Newsletter campaigns: subject, HTML body and whether they went out.",
+    columns: {
       slug: "string",
       subject: "string",
       body_html: "text",
       status: "enum:draft,queued,sending,sent",
-      created_at: "timestamp",
       sent_at: "timestamp_nullable",
     },
-    /** Outcome log the worker writes per recipient of a run — not a queue. */
-    sends: {
-      id: "uuid",
+    // Operational: a draft from a chat is in the Owner's list at once.
+    direction: { adminOnly: { draft: false } },
+    indexes: [["created_at"]],
+  },
+  /** #635 — approved sends: the worker sends only what a run holds (send-runs.ts). */
+  send_runs: {
+    description:
+      "Approved sends: the exact subject, body and recipients the Owner approved, and how far the send got.",
+    columns: {
+      campaign_id: "string",
+      subject: "string",
+      body_html: "text",
+      recipients: "jsonb",
+      recipient_count: "int",
+      status: "enum:approved,done,superseded",
+      approved_by: "string",
+      cursor: "int",
+    },
+    direction: { adminOnly: { draft: false } },
+    indexes: [["campaign_id", "created_at"], ["status", "created_at"], ["created_at"]],
+  },
+  /**
+   * The cursor of a run approved before manifest format 2, under the run's
+   * id; read once when such a run is taken over (send-runs.ts), never
+   * written for a new run.
+   */
+  send_progress: {
+    description:
+      "How far sends approved before the format-2 update got (read once, never written).",
+    columns: { cursor: "int" },
+    direction: { adminOnly: { draft: false } },
+  },
+  /** The outcome log the worker writes per recipient of a run — not a queue. */
+  sends: {
+    description: "What happened to each recipient of a send: sent, or failed and why.",
+    columns: {
       run_id: "string",
       campaign_id: "string",
       subscriber_id: "string",
+      // `pending` only in rows from before format 2, which forged it.
       status: "enum:pending,sent,failed",
       error: "text",
-      created_at: "timestamp",
       sent_at: "timestamp_nullable",
     },
+    direction: { adminOnly: { draft: false } },
   },
-  /**
-   * #635 — approved sends, out of the public side's reach: the worker
-   * sends only what a `send_runs` row holds (send-runs.ts).
-   */
-  adminSchema: {
-    send_runs: SEND_RUNS_TABLE,
-    send_progress: SEND_PROGRESS_TABLE,
-  },
-  /** #1292 — the visitor links look subscribers up by hash or token; the worker reads runs oldest first. */
-  indexes: {
-    schema: {
-      subscribers: [["email_hash"], ["confirm_token"], ["unsub_token"]],
-      campaigns: [["created_at"]],
-      sends: [["status", "created_at"]],
-    },
-    adminSchema: {
-      send_runs: [["campaign_id", "created_at"], ["status", "created_at"], ["created_at"]],
-      send_progress: [["created_at"]],
-    },
-  },
-  requestedCapabilities: [
-    "ai_provider",
-    "email",
-    "background_workers",
-    "chat_runner_tools",
-    "cms_admin_schema",
-  ],
+} as const satisfies PluginTables;
+
+/** A visitor operation run by a core block; its reads and writes are the block's tables. */
+function blockOperation(op: Omit<PublicOperationDef, "reads" | "writes">): PublicOperationDef {
+  const used = runTablesOf(op.run, TABLES);
+  return { ...op, reads: [...used.reads], writes: [...used.writes] };
+}
+
+/** The Subscribers panel's status of a row. */
+function subscriberStatus(s: SubscriberRow): "unsubscribed" | "confirmed" | "unconfirmed" {
+  if (s.unsubscribed_at) return "unsubscribed";
+  return s.confirmed_at ? "confirmed" : "unconfirmed";
+}
+
+export default definePlugin<PluginContextTier1>({
+  slug: "newsletter",
+  version: "2.0.0",
+  tier: 1,
+  manifestFormat: 2,
+  tables: TABLES,
+  requestedCapabilities: ["ai_provider", "email", "background_workers", "chat_runner_tools"],
   /**
    * #1332 (E12) — a newsletter without mail cannot confirm a single
    * subscriber, so activation needs a configured mail transport first.
    */
   requires: ["email"],
-  /**
-   * #1337 — the double opt-in mail. Queued by `subscribe` into the public
-   * outbox; the admin sends it with the link on this environment's host.
-   */
-  mailTemplates: {
-    confirm_subscription: {
-      subject: "Confirm your newsletter subscription",
-      body: [
-        "Please confirm that you want to receive this site's newsletter.",
-        "If you did not sign up, ignore this mail: without your confirmation you will not get any newsletter.",
-      ],
-      link: {
-        operation: "confirm",
-        label: "Confirm subscription",
-        done: "Thank you, your subscription is confirmed.",
-      },
-    },
-  },
+  /** Confirmations plus campaigns: a send reaches at most 1000 subscribers. */
+  capabilityConstraints: { email: { maxDailySends: 5000 } },
+  /** The double opt-in confirmation and the campaign (mails.ts). */
+  mails: newsletterMails,
   /**
    * #1432 — the unsubscribe link of a campaign mail. The host signs the
    * token per subscriber and refuses any other, so opening the page changes
@@ -238,70 +279,51 @@ export default definePlugin<PluginContextTier1>({
     label: "Unsubscribe",
     done: "You are unsubscribed and will get no more of this newsletter.",
   },
-  /**
-   * #1332 — subscribers are visitor state: a visitor's own confirm and
-   * unsubscribe links find their row by token. Campaigns and the per-
-   * recipient send log are the admin's; no visitor reaches them.
-   */
-  tableKinds: { subscribers: "visitor-state", campaigns: "private", sends: "private" },
   /** Visitor-facing surface (default deny — everything else is
    *  refused a visitor-context dispatch). */
   publicOperations: [
-    {
+    blockOperation({
       name: "subscribe",
       kind: "write",
       input: subscribeInput,
       rateLimit: { max: 5, windowSeconds: 60 },
-      reads: ["subscribers"],
-      writes: ["subscribers"],
       // #1340 — core's double opt-in: one answer for every address, a
-      // confirmation link valid for 48 hours (#1337), a repeated sign-up
-      // mails the link still valid; a filled honeypot stores nothing.
+      // confirmation link valid for 48 hours (#1337); a repeated sign-up
+      // mails a new link; a filled honeypot stores nothing.
       run: {
         action: "block",
         block: "double-opt-in.subscribe",
-        options: { table: "subscribers", template: "confirm_subscription", hours: 48 },
+        options: { table: "subscribers", mail: "confirm_subscription", hours: 48 },
       },
-    },
-    {
+    }),
+    blockOperation({
       name: "confirm",
       kind: "write",
       input: tokenInput,
       rateLimit: { max: 10, windowSeconds: 60 },
-      reads: ["subscribers"],
-      writes: ["subscribers"],
       run: { action: "block", block: "double-opt-in.confirm", options: { table: "subscribers" } },
-    },
-    {
+    }),
+    blockOperation({
       name: "unsubscribe",
       kind: "write",
       input: tokenInput,
       rateLimit: { max: 10, windowSeconds: 60 },
-      reads: ["subscribers"],
-      writes: ["subscribers"],
       // #1432 — the host signed the token per recipient and checks it first.
       run: {
         action: "block",
         block: "mail.unsubscribe",
         options: { table: "subscribers", column: "unsubscribed_at" },
       },
-    },
+    }),
   ],
   operations: {
     /**
-     * P6 (#1336, M5) — one answer for every address: new, waiting for
-     * confirmation, already confirmed, or a honeypot hit. No id and no
-     * status crosses back, so nobody can learn whether an address is on
-     * the list by subscribing it.
-     */
-    /**
-     * Campaigns (newest first) + how many subscribers a send reaches. A
-     * campaign's send state comes from the approved runs in private
-     * storage, not from the public row, which anyone on the public side
-     * could rewrite.
+     * Campaigns (newest first) + how many subscribers a send reaches, with
+     * the progress of each campaign's approved send.
      */
     list_campaigns: async (ctx, _args) => {
-      const campaigns = await ctx.query.list<
+      const q = tablesOf(ctx, "list_campaigns");
+      const campaigns = await q.list<
         "campaigns",
         {
           id: string;
@@ -312,27 +334,21 @@ export default definePlugin<PluginContextTier1>({
           sent_at: string | null;
         }
       >("campaigns", { orderBy: "created_at", orderDir: "desc", limit: 100 });
-      const subs = await ctx.query.list<"subscribers", SubscriberRow>("subscribers", {
-        limit: SUBSCRIBER_LIST_CAP,
-      });
-      const admin = adminQueryOf(ctx);
-      const runs = await admin.list<
+      const runs = await q.list<
         "send_runs",
-        { id: string; campaign_id: string; status: string; recipient_count: number }
+        {
+          id: string;
+          campaign_id: string;
+          status: string;
+          recipient_count: number;
+          cursor: number | null;
+        }
       >("send_runs", { orderBy: "created_at", orderDir: "desc", limit: 1000 });
-      const progress = await admin.list<"send_progress", { id: string; cursor: number }>(
-        "send_progress",
-        { orderBy: "created_at", orderDir: "desc", limit: 1000 },
-      );
-      const claimedByRun = new Map(progress.map((p) => [p.id, p.cursor]));
       // The oldest run of a campaign is the one that sends (send-runs.ts):
       // newest first, so an older run overwrites a newer one.
       const runByCampaign = new Map<string, (typeof runs)[number]>();
       for (const run of runs) runByCampaign.set(run.campaign_id, run);
       return {
-        // The query handle reads at most SUBSCRIBER_LIST_CAP rows; at the
-        // cap the count is a lower bound and send_campaign refuses.
-        subscriberListTruncated: subs.length >= SUBSCRIBER_LIST_CAP,
         campaigns: campaigns.map(({ id, slug, subject, status, created_at, sent_at }) => {
           const run = runByCampaign.get(id);
           return {
@@ -346,33 +362,89 @@ export default definePlugin<PluginContextTier1>({
               ? {
                   status: run.status,
                   recipientCount: run.recipient_count,
-                  processed: claimedByRun.get(run.id) ?? 0,
+                  processed: run.cursor ?? 0,
                 }
               : null,
           };
         }),
-        subscriberCount: eligibleRecipients(subs).recipients.length,
+        subscriberCount: eligibleRecipients(await liveSubscribers(q)).recipients.length,
       };
     },
 
     /** One campaign as the send approval needs it: subject, body, reach. */
     get_campaign: async (ctx, args) => {
       const input = getCampaignArgs.parse(args);
-      const rows = await ctx.query.list<
+      const q = tablesOf(ctx, "get_campaign");
+      const rows = await q.readByKeys<
         "campaigns",
         { id: string; slug: string; subject: string; body_html: string; status: string }
-      >("campaigns", { id: input.campaignId, limit: 1 });
+      >("campaigns", "id", [input.campaignId]);
       const campaign = rows[0];
       if (!campaign) throw new Error("get_campaign: campaign not found");
-      const subs = await allSubscribers(ctx, "get_campaign");
       return {
         id: campaign.id,
         slug: campaign.slug,
         status: campaign.status,
         subject: campaign.subject,
         bodyHtml: campaign.body_html,
-        recipientCount: eligibleRecipients(subs).recipients.length,
+        recipientCount: eligibleRecipients(await liveSubscribers(q)).recipients.length,
       };
+    },
+
+    /**
+     * The Subscribers panel: every subscriber, newest first, after the
+     * rows still outside were collected. The address lives only here.
+     */
+    list_subscribers: async (ctx, args) => {
+      const input = listSubscribersArgs.parse(args);
+      const q = tablesOf(ctx, "list_subscribers");
+      await q.collectNow("subscribers");
+      const limit = input.limit ?? 50;
+      const rows = await q.list<"subscribers", SubscriberRow & { created_at: string }>(
+        "subscribers",
+        {
+          ...(input.environment ? { environment: input.environment } : {}),
+          ...(input.before ? { before: input.before } : {}),
+          orderBy: "created_at",
+          orderDir: "desc",
+          limit: limit + 1,
+        },
+      );
+      return {
+        subscribers: rows.slice(0, limit).map((s) => ({
+          id: s.id,
+          email: s.email,
+          environment: s.environment,
+          created_at: s.created_at,
+          status: subscriberStatus(s),
+        })),
+        hasMore: rows.length > limit,
+      };
+    },
+
+    /** Unsubscribe one subscriber for them (they asked by mail, say); no later campaign reaches them. */
+    unsubscribe_subscriber: async (ctx, args) => {
+      const { subscriberId } = subscriberArgs.parse(args);
+      const q = tablesOf(ctx, "unsubscribe_subscriber");
+      const row = (
+        await q.readByKeys<"subscribers", SubscriberRow>("subscribers", "id", [subscriberId])
+      )[0];
+      if (!row) throw new Error("unsubscribe_subscriber: no such subscriber — list them again");
+      if (!row.unsubscribed_at)
+        await q.update("subscribers", row.id, { unsubscribed_at: new Date().toISOString() });
+      return { email: row.email ?? row.id };
+    },
+
+    /** Delete a subscriber's row, here and outside (a request to erase the address). */
+    delete_subscriber: async (ctx, args) => {
+      const { subscriberId } = subscriberArgs.parse(args);
+      const q = tablesOf(ctx, "delete_subscriber");
+      const row = (
+        await q.readByKeys<"subscribers", SubscriberRow>("subscribers", "id", [subscriberId])
+      )[0];
+      if (!row) throw new Error("delete_subscriber: no such subscriber — list them again");
+      await q.delete("subscribers", row.id);
+      return { email: row.email ?? row.id };
     },
 
     /**
@@ -388,7 +460,8 @@ export default definePlugin<PluginContextTier1>({
     draft_campaign: async (ctx, args) => {
       const input = draftCampaignArgs.parse(args);
       if (input.bodyHtml !== undefined) {
-        const r = await ctx.query.insert("campaigns", {
+        assertMailableBody("draft_campaign", input.bodyHtml);
+        const r = await tablesOf(ctx, "draft_campaign").insert("campaigns", {
           slug: input.slug,
           subject: input.subject,
           body_html: input.bodyHtml,
@@ -418,7 +491,8 @@ export default definePlugin<PluginContextTier1>({
         messages: [{ role: "user", content: input.brief }],
         maxTokens: 800,
       });
-      const r = await ctx.query.insert("campaigns", {
+      assertMailableBody("draft_campaign", completion.text);
+      const r = await tablesOf(ctx, "draft_campaign").insert("campaigns", {
         slug: input.slug,
         subject: input.subject,
         body_html: completion.text,
@@ -430,18 +504,16 @@ export default definePlugin<PluginContextTier1>({
     /**
      * Apply an approved send. The arguments are what the operator approved
      * (send-runs.ts): this records them, with the recipients as of now, as
-     * one `send_runs` row in private storage — the only write, so the
-     * approval exists completely or not at all. The worker sends it.
+     * one `send_runs` row — the only write, so the approval exists
+     * completely or not at all. The worker sends it.
      */
     send_campaign: async (ctx, args) => {
       const input = sendCampaignArgs.parse(args);
-      // Before anything is read or written: without private storage there
-      // is nowhere to record the approval.
-      const admin = adminQueryOf(ctx);
-      const rows = await ctx.query.list<
+      const q = tablesOf(ctx, "send_campaign");
+      const rows = await q.readByKeys<
         "campaigns",
         { id: string; status: string; subject: string; body_html: string }
-      >("campaigns", { id: input.campaignId, limit: 1 });
+      >("campaigns", "id", [input.campaignId]);
       const campaign = rows[0];
       if (!campaign) throw new Error("send_campaign: campaign not found");
       // Only a draft is sendable: re-sending would email every subscriber
@@ -456,7 +528,9 @@ export default definePlugin<PluginContextTier1>({
           "send_campaign: the draft changed after it was shown for approval — nothing was queued. Read it again with get_newsletter_campaign and ask the operator to approve the current version.",
         );
       }
-      const earlier = await admin.list<"send_runs", { status: string }>("send_runs", {
+      // A draft saved before the mail rules existed must not reach the queue.
+      assertMailableBody("send_campaign", input.bodyHtml);
+      const earlier = await q.list<"send_runs", { status: string }>("send_runs", {
         campaign_id: input.campaignId,
         limit: 1,
       });
@@ -465,15 +539,13 @@ export default definePlugin<PluginContextTier1>({
           `send_campaign: this campaign already has an approved send ('${earlier[0].status}') — an approval is used once; draft a new campaign to send again`,
         );
       }
-      const { recipients, invalid } = eligibleRecipients(
-        await allSubscribers(ctx, "send_campaign"),
-      );
+      const { recipients, invalid } = eligibleRecipients(await liveSubscribers(q));
       if (recipients.length > input.recipientCount) {
         throw new Error(
           `send_campaign: ${recipients.length} subscribers would receive it, but the approval covers at most ${input.recipientCount} — nothing was queued. Ask the operator to approve the current count.`,
         );
       }
-      const run = await admin.insert("send_runs", {
+      const run = await q.insert("send_runs", {
         campaign_id: input.campaignId,
         subject: input.subject,
         body_html: input.bodyHtml,
@@ -481,6 +553,7 @@ export default definePlugin<PluginContextTier1>({
         recipient_count: recipients.length,
         status: "approved",
         approved_by: ctx.invocation.actorId,
+        cursor: 0,
       });
       return { queued: recipients.length, skippedInvalidAddresses: invalid, runId: run.id };
     },
@@ -527,7 +600,7 @@ export default definePlugin<PluginContextTier1>({
               input: "text",
               required: true,
               placeholder: "Our spring lineup is here",
-              maxLength: 300,
+              maxLength: MAX_SUBJECT_LENGTH,
             },
             {
               arg: "brief",
@@ -608,6 +681,73 @@ export default definePlugin<PluginContextTier1>({
         },
       ],
     },
+    {
+      slug: "subscribers",
+      title: "Subscribers",
+      description:
+        "Who signed up for the newsletter: unsubscribe or delete a subscriber, for example when they ask by mail.",
+      icon: "users",
+      permission: "settings.write",
+      sections: [
+        {
+          kind: "table",
+          id: "subscribers",
+          title: "Subscribers",
+          description:
+            "Newest first. Only confirmed subscribers of the live site get campaigns; sign-ups on the staging site are test data.",
+          operation: "list_subscribers",
+          rowsKey: "subscribers",
+          rowKey: "id",
+          environments: { arg: "environment" },
+          paging: {
+            pageSize: 50,
+            limitArg: "limit",
+            cursor: { arg: "before", key: "created_at" },
+            hasMoreKey: "hasMore",
+          },
+          columns: [
+            { key: "email", label: "E-mail address", format: "text" },
+            {
+              key: "status",
+              label: "Status",
+              format: "badge",
+              badgeVariants: {
+                confirmed: "default",
+                unconfirmed: "secondary",
+                unsubscribed: "outline",
+              },
+            },
+            { key: "created_at", label: "Signed up", format: "datetime" },
+          ],
+          rowActions: [
+            {
+              id: "unsubscribe",
+              label: "Unsubscribe",
+              operation: "unsubscribe_subscriber",
+              rowArgs: { subscriberId: "id" },
+              variant: "outline",
+              when: [{ key: "status", notIn: ["unsubscribed"] }],
+              successMessage: "Unsubscribed {email}: no campaign reaches them any more.",
+            },
+            {
+              id: "delete",
+              label: "Delete",
+              operation: "delete_subscriber",
+              rowArgs: { subscriberId: "id" },
+              variant: "destructive",
+              confirm: {
+                title: "Delete this subscriber?",
+                description:
+                  "The address is removed from the list. This cannot be undone; they can sign up again.",
+                confirmLabel: "Delete",
+              },
+              successMessage: "Deleted {email}.",
+            },
+          ],
+          emptyMessage: "Nobody has signed up yet.",
+        },
+      ],
+    },
   ],
   tools: [
     {
@@ -636,7 +776,7 @@ export default definePlugin<PluginContextTier1>({
         required: ["slug", "subject", "brief"],
         properties: {
           slug: { type: "string", minLength: 1, maxLength: 120 },
-          subject: { type: "string", minLength: 1, maxLength: 300 },
+          subject: { type: "string", minLength: 1, maxLength: MAX_SUBJECT_LENGTH },
           brief: { type: "string", minLength: 1, maxLength: 8000 },
           bodyHtml: {
             type: "string",
@@ -679,7 +819,7 @@ export default definePlugin<PluginContextTier1>({
         required: ["campaignId", "subject", "bodyHtml", "recipientCount"],
         properties: {
           campaignId: { type: "string", format: "uuid" },
-          subject: { type: "string", minLength: 1, maxLength: 300 },
+          subject: { type: "string", minLength: 1, maxLength: MAX_SUBJECT_LENGTH },
           bodyHtml: { type: "string", minLength: 1, maxLength: MAX_BODY_HTML_LENGTH },
           recipientCount: { type: "integer", minimum: 0, maximum: 1000 },
         },

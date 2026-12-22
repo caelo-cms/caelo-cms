@@ -38,6 +38,7 @@ const memoryRowSchema = z.object({
 
 export const listAiMemoryOp = defineOperation({
   name: "ai_memory.list",
+  readOnly: true,
   readScope: "request",
   // Read for any in-scope actor — the chat send_message op needs to read
   // memory to compose the system prompt, even when running as the AI actor.

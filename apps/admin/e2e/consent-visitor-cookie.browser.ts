@@ -71,6 +71,10 @@ async function startFixture(opts: {
       PUBLIC_STAGING_ADMIN_DATABASE_URL: process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL,
       // The browser talks to the fixture directly: no proxy in front.
       CAELO_TRUSTED_PROXY_HOPS: "0",
+      // #1812 — the fixture builds the whole site, the media other specs
+      // uploaded included: the admin server's media root (`MEDIA_ROOT_DIR`,
+      // else `data/media` under apps/admin).
+      MEDIA_ROOT_DIR: resolve(REPO_ROOT, "apps/admin", process.env.MEDIA_ROOT_DIR ?? "data/media"),
       CONSENT_SITE_RATINGS: opts.withRatings ? "1" : "0",
       CONSENT_SITE_FIREBASE_REWRITE: opts.firebaseRewrite ? "1" : "0",
     },
@@ -152,6 +156,23 @@ async function decide(page: Page, control: string): Promise<void> {
   await recorded;
 }
 
+/**
+ * Withdraw consent with a banner control on a page where something the
+ * consent allowed already runs (the ratings script after functional
+ * consent): the runtime records the decision with a keepalive call and
+ * reloads the page at once (runtime.ts), so the call's answer never
+ * reaches the page. Waits for the call to go out and for the reload.
+ */
+async function withdraw(page: Page, control: string): Promise<void> {
+  const sent = page.waitForRequest((r) =>
+    r.url().endsWith("/api/plugin/consent-manager/record_consent"),
+  );
+  const reloaded = page.waitForEvent("load");
+  await page.locator(`[data-consent-banner] ${control}`).click();
+  await sent;
+  await reloaded;
+}
+
 /** Tick exactly `categories` in the banner and save, waiting for the record call. */
 async function grantOnly(page: Page, categories: string[]): Promise<void> {
   for (const key of ["functional", "analytics"]) {
@@ -200,6 +221,11 @@ for (const firebaseRewrite of [false, true]) {
     let pageUrl = "";
 
     test.beforeAll(async () => {
+      // #1812 — the fixture builds the whole site: the pages every earlier
+      // spec left, not only its own. In CI that took 2–3 s for 20 pages
+      // (the build itself 0.17–0.25 s); the fixture's own readiness timer
+      // allows 120 s, so the hook may run past the 30 s default up to that.
+      test.setTimeout(150_000);
       const started = await startFixture({ withRatings: true, firebaseRewrite });
       fixture = started.proc;
       pageUrl = started.url;
@@ -272,7 +298,8 @@ for (const firebaseRewrite of [false, true]) {
 
       await page.locator("[data-consent-open]").click();
       await expect(page.locator("[data-consent-banner]")).toBeVisible();
-      await decide(page, "[data-consent-reject-all]");
+      // The ratings script runs now: the withdrawal reloads the page.
+      await withdraw(page, "[data-consent-reject-all]");
       await expect.poll(async () => await visitorCookie(context)).toBeUndefined();
     });
   });
@@ -283,6 +310,11 @@ test.describe("without a plugin that declares the visitor-id purpose", () => {
   let pageUrl = "";
 
   test.beforeAll(async () => {
+    // #1812 — the fixture builds the whole site: the pages every earlier
+    // spec left, not only its own. In CI that took 2–3 s for 20 pages
+    // (the build itself 0.17–0.25 s); the fixture's own readiness timer
+    // allows 120 s, so the hook may run past the 30 s default up to that.
+    test.setTimeout(150_000);
     const started = await startFixture({ withRatings: false, firebaseRewrite: false });
     fixture = started.proc;
     pageUrl = started.url;

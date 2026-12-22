@@ -13,6 +13,7 @@
  */
 
 import { z } from "zod";
+import { describeFeedWait } from "./feed-wait.js";
 
 /** Where a Stage run is: waiting, its three steps, or its end. */
 export const stagePhaseSchema = z.enum([
@@ -71,8 +72,22 @@ export const stageStatusRunSchema = z.object({
       z.object({
         plugin: z.string(),
         collection: z.string(),
-        state: z.enum(["pending", "ready", "failed"]),
+        state: z.enum(["pending", "ready", "failed", "waiting"]),
         error: z.string().nullable(),
+        /**
+         * #1843 — a waiting index: the plugin re-reading every page (its
+         * full pass) it waits for, with its progress, or the error its
+         * pass failed with (it retries on every scheduler tick).
+         */
+        waitsFor: z
+          .object({
+            slug: z.string(),
+            reason: z.enum(["new", "version", "settings", "request", "stage"]).nullable(),
+            done: z.number().int().nonnegative(),
+            total: z.number().int().nonnegative(),
+            error: z.string().nullable(),
+          })
+          .optional(),
         /**
          * #1776 — a pending index whose job waits for CPU (the capacity
          * ledger's reason, "waits for 2 vCPU: …"). Absent once it runs.
@@ -185,16 +200,29 @@ function describeSearchIndexes(run: StageStatusRun): string {
   if (indexes.length === 0) return "";
   const failed = indexes.filter((i) => i.state === "failed");
   const pending = indexes.filter((i) => i.state === "pending");
+  const waiting = indexes.filter((i) => i.state === "waiting");
   if (failed.length > 0)
     return `; search index FAILED (${failed.map((i) => `${i.plugin}/${i.collection}: ${i.error ?? "no reason recorded"}`).join("; ")}) — Publish live is refused until a Stage builds it`;
+  if (waiting.length > 0)
+    return `; search index waits (${waiting.map(describeWaitingSearchIndex).join("; ")}) — it is built when that is done, and Publish live waits for it; no new Stage is needed`;
   if (pending.length > 0)
     return `; search index still building (${pending.map(describePendingSearchIndex).join("; ")}) — Publish live waits for it`;
   return "; search index ready";
 }
 
+/** One waiting index: "site-search/pages: site-search is re-checking 331 pages …". */
+export function describeWaitingSearchIndex(i: SearchIndexStatus): string {
+  const name = `${i.plugin}/${i.collection}`;
+  const w = i.waitsFor;
+  if (!w) return `${name}: waits for ${i.plugin} to re-check every page`;
+  if (w.error)
+    return `${name}: waits for ${w.slug}, whose re-check of every page failed (${w.error}) and retries on every scheduler tick — get_plugin shows its health`;
+  return `${name}: waits for ${describeFeedWait([w])}`;
+}
+
 /** Whether a succeeded Stage still waits for a search index (Publish live is closed until then). */
 export function searchIndexPending(run: StageStatusRun): boolean {
-  return (run.searchIndexes ?? []).some((i) => i.state === "pending");
+  return (run.searchIndexes ?? []).some((i) => i.state === "pending" || i.state === "waiting");
 }
 
 export function describeStageRun(run: StageStatusRun): string {

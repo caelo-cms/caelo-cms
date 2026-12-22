@@ -40,11 +40,17 @@ const manifestFor = (slug: string) => ({
   slug,
   version: "1.0.0",
   tier: 2,
-  schema: {},
-  adminSchema: { notes: { body: "text" } },
+  manifestFormat: 2,
+  tables: {
+    notes: {
+      description: "notes.",
+      columns: { body: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
   operations: ["save"],
-  requestedCapabilities: ["cms_admin_schema"],
-  capabilityReasons: { cms_admin_schema: "Keep unpublished authoring notes private" },
+  requestedCapabilities: ["private_files"],
+  capabilityReasons: { private_files: "Keep attachments of the notes" },
 });
 const sourceFor = (slug: string) =>
   `export default {slug:"${slug}",version:"1.0.0",tier:2,operations:{save:async()=>null}};`;
@@ -84,7 +90,7 @@ async function user(role: string): Promise<ExecutionContext> {
   return { ...system, actorId: id, actorKind: "human" };
 }
 
-/** A runtime-installed plugin whose `cms_admin_schema` grant is on the running version. */
+/** A runtime-installed plugin whose `private_files` grant is on the running version. */
 async function runningInstallation(label: string) {
   const slug = `owner-tools-${label}-${RUN}`;
   const staged = await call<{ installationId: string; pluginId: string; artifactDigest: string }>(
@@ -105,7 +111,7 @@ async function runningInstallation(label: string) {
       installationId: staged.installationId,
       artifactDigest: staged.artifactDigest,
       expectedStateDigest,
-      capabilities: ["cms_admin_schema"],
+      capabilities: ["private_files"],
     },
     owner,
   );
@@ -138,12 +144,12 @@ describe("propose_revoke_plugin_capability", () => {
       ai,
     );
     expect(grants.grants).toEqual([
-      expect.objectContaining({ capability: "cms_admin_schema", installationStatus: "active" }),
+      expect.objectContaining({ capability: "private_files", installationStatus: "active" }),
     ]);
 
     const proposed = await call<{ proposalId: string; preview: { disablesPlugin: boolean } }>(
       "plugins.propose_revoke_capability",
-      { slug: inst.slug, capability: "cms_admin_schema" },
+      { slug: inst.slug, capability: "private_files" },
       ai,
     );
     expect(proposed.preview.disablesPlugin).toBe(true);
@@ -174,7 +180,7 @@ describe("propose_revoke_plugin_capability", () => {
     );
     expect(applied).toEqual({
       slug: inst.slug,
-      revokedCapability: "cms_admin_schema",
+      revokedCapability: "private_files",
       disabled: true,
     });
     expect(await pluginStatus(inst.slug)).toBe("disabled");
@@ -205,13 +211,13 @@ describe("propose_revoke_plugin_capability", () => {
         artifactDigest: update.artifactDigest,
         expectedStateDigest: list.installations.find((i) => i.id === update.installationId)
           ?.currentStateDigest,
-        capabilities: ["cms_admin_schema"],
+        capabilities: ["private_files"],
       },
       inst.owner,
     );
     const proposed = await call<{ proposalId: string; preview: { disablesPlugin: boolean } }>(
       "plugins.propose_revoke_capability",
-      { slug: inst.slug, capability: "cms_admin_schema", target: "pending_update" },
+      { slug: inst.slug, capability: "private_files", target: "pending_update" },
       ai,
     );
     expect(proposed.preview.disablesPlugin).toBe(false);
@@ -251,7 +257,7 @@ describe("propose_revoke_plugin_capability", () => {
     });
     if (!tool) throw new Error("tool not registered");
     const gated = attachGatedExecute(tool, registry, adapter, ai, inst.owner);
-    const out = (await gated.execute?.({ slug: inst.slug, capability: "cms_admin_schema" })) as {
+    const out = (await gated.execute?.({ slug: inst.slug, capability: "private_files" })) as {
       ok: boolean;
       value?: { disabled: boolean };
     };
@@ -263,14 +269,14 @@ describe("propose_revoke_plugin_capability", () => {
     const inst = await runningInstallation("queue");
     const a = await call<{ proposalId: string }>(
       "plugins.propose_revoke_capability",
-      { slug: inst.slug, capability: "cms_admin_schema", reason: "first" },
+      { slug: inst.slug, capability: "private_files", reason: "first" },
       ai,
     );
     await call("plugins.reject_proposal", { proposalId: a.proposalId, reason: "no" }, inst.owner);
     expect(await rowStatus(a.proposalId)).toBe("rejected");
     const b = await call<{ proposalId: string }>(
       "plugins.propose_revoke_capability",
-      { slug: inst.slug, capability: "cms_admin_schema", reason: "second" },
+      { slug: inst.slug, capability: "private_files", reason: "second" },
       ai,
     );
     const cancelled = await call<{ domain: string }>(
@@ -309,7 +315,7 @@ describe("plugins.execute_proposal kind guard", () => {
 describe("reject_plugin / revalidate_plugin for the AI", () => {
   it("rejects a submission, re-files it, and refuses to revalidate a running or disabled plugin", async () => {
     const slug = `owner-tools-submit-${RUN}`;
-    const { adminSchema: _a, capabilityReasons: _c, ...manifest } = manifestFor(slug);
+    const { requestedCapabilities: _r, capabilityReasons: _c, ...manifest } = manifestFor(slug);
     await call(
       "plugins.submit",
       {

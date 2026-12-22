@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ALLOWED } from "./allowlist.js";
 import {
@@ -12,6 +14,8 @@ import {
   parsePlanLog,
   policyTermsOf,
   renderReport,
+  serverLogBytes,
+  unitePlanLogs,
 } from "./analyze.js";
 
 /** Plan entries as seqscan-filter.ts prints them (tabs as Postgres logs them). */
@@ -87,6 +91,108 @@ describe("query index gate analyzer (#1293)", () => {
       leadingColumns: new Map([["public.chat_sessions", ["kind"]]]),
     });
     expect(withIndex.some((f) => f.relation === "public.chat_sessions")).toBe(false);
+  });
+
+  it("#1853: reads a bitmap scan of a partial index without an Index Cond as a whole read, gated", () => {
+    const policy =
+      "(NULLIF(current_setting('caelo.actor_kind'::text, true), ''::text) IS NOT NULL)";
+    const plan = (holder: string, scan: string[]) =>
+      [
+        `@@caelo/${holder}@@ LOG:  plan:`,
+        "\tQuery Text: SELECT r.id FROM content_instances r WHERE r.deleted_at IS NULL AND r.values::text ~* 'font|--'",
+        ...scan,
+        "@@END",
+      ].join("\n");
+    // The font-text rebuild (#1918) as head plans it: the partial shared-first
+    // index (#1853) stands in for `deleted_at IS NULL`, so its Bitmap Index
+    // Scan has no Index Cond, and the filter shows only on the heap scan.
+    const bitmap = parsePlanLog(
+      plan("themes.rebuild_content_font_texts", [
+        "\tBitmap Heap Scan on public.content_instances r",
+        "\t  Recheck Cond: (r.deleted_at IS NULL)",
+        `\t  Filter: (${policy} AND ((r."values")::text ~* 'font|--'::text))`,
+        "\t  ->  Bitmap Index Scan on content_instances_shared_first_idx",
+      ]),
+    );
+    // The same read as main planned it, before the index.
+    const seq = parsePlanLog(
+      plan("themes.rebuild_content_font_texts", [
+        "\tSeq Scan on public.content_instances r",
+        `\t  Filter: ((r.deleted_at IS NULL) AND ${policy} AND ((r."values")::text ~* 'font|--'::text))`,
+      ]),
+    );
+    // The core table is in the catalog dump; no index leads with a filter column.
+    const catalog = {
+      policies: new Map(),
+      leadingColumns: new Map([["public.content_instances", ["id", "module_id"]]]),
+    };
+    const found = distinctFindings(bitmap, catalog);
+    expect(found.map((f) => [f.relation, f.filter, f.scan])).toEqual([
+      ["public.content_instances", '(deleted_at IS NULL) AND (("values")~* ?)', "bitmap"],
+    ]);
+    // The same finding, so one allowlist entry holds for either plan.
+    expect(distinctFindings(seq, catalog).map((f) => f.filter)).toEqual([found[0]?.filter]);
+    // Gated like a Seq Scan, not advisory like an index walk.
+    expect(evaluate(found, []).violations.map((f) => f.relation)).toEqual([
+      "public.content_instances",
+    ]);
+    const restored = ALLOWED.filter(
+      (r) => r.table === "public.content_instances" && r.op === "themes.rebuild_content_font_texts",
+    );
+    expect(evaluate(found, restored).violations).toEqual([]);
+    // With an Index Cond the bitmap is a lookup: nothing to report.
+    const lookup = parsePlanLog(
+      plan("content_instances.get", [
+        "\tBitmap Heap Scan on public.content_instances r",
+        "\t  Recheck Cond: (r.id = $1)",
+        `\t  Filter: (${policy} AND ((r."values")::text ~* 'font|--'::text))`,
+        "\t  ->  Bitmap Index Scan on content_instances_pkey",
+        "\t        Index Cond: (r.id = $1)",
+      ]),
+    );
+    expect(distinctFindings(lookup, catalog)).toEqual([]);
+    // A selective partial index (#1918's synced placements) serves its
+    // predicate without an Index Cond: an indexed read, not a whole one.
+    const selective = parsePlanLog(
+      plan("pages.list_shared_content", [
+        "\tBitmap Heap Scan on public.page_modules pm",
+        "\t  Recheck Cond: (pm.sync_mode = 'synced'::text)",
+        `\t  Filter: ${policy}`,
+        "\t  ->  Bitmap Index Scan on page_modules_synced_idx",
+      ]),
+    );
+    expect(distinctFindings(selective, catalog)).toEqual([]);
+  });
+
+  it("#1853: a whole read without a filter is no finding; a bitmap tie on an uncatalogued table is advisory", () => {
+    // `count(*) … WHERE deleted_at IS NULL`: no filter of its own (the
+    // flow budget's whole-read rule measures it, not this gate).
+    const whole = parsePlanLog(
+      [
+        "@@caelo/pages.count@@ LOG:  plan:",
+        "\tQuery Text: SELECT count(*) FROM content_instances WHERE deleted_at IS NULL",
+        "\tAggregate",
+        "\t  ->  Index Only Scan using content_instances_shared_first_idx on public.content_instances",
+        "@@END",
+      ].join("\n"),
+    );
+    expect(distinctFindings(whole, { policies: new Map(), leadingColumns: new Map() })).toEqual([]);
+    // A plugin table the catalog dump lacks: the read by group_id may be a
+    // tie with its group_id index, so it is reported, not gated.
+    const plugin = parsePlanLog(
+      [
+        "@@caelo/plugin_storage.read_by_keys@@ LOG:  plan:",
+        "\tQuery Text: SELECT t.id FROM plugin_international_site.page_variants t WHERE t.group_id IN ($1)",
+        "\tBitmap Heap Scan on plugin_international_site.page_variants t",
+        "\t  Recheck Cond: ((t.caelo_deleted_at IS NULL) AND (t.caelo_chat_branch_id IS NULL))",
+        "\t  Filter: (t.group_id = ANY ($1))",
+        "\t  ->  Bitmap Index Scan on caelo_ix_page_variants_live",
+        "@@END",
+      ].join("\n"),
+    );
+    const found = distinctFindings(plugin, { policies: new Map(), leadingColumns: new Map() });
+    expect(found.map((f) => f.scan)).toEqual(["index"]);
+    expect(evaluate(found, []).violations).toEqual([]);
   });
 
   it("fails unexplained findings and leaves core FK checks to the FK lint", () => {
@@ -207,6 +313,64 @@ describe("query index gate analyzer (#1293)", () => {
     expect(v.stale).toEqual([{ table: "public.gone", reason: "test" }]);
   });
 
+  it("#1966: one entry covers a query in both plan shapes, and stays in use in either", () => {
+    // media.list's search as two shard splits planned it: a walk of the
+    // recent index (its partial predicate leaves `deleted_at IS NULL` out of
+    // the Filter) and a bitmap read of a partial live-row index (whose
+    // Recheck Cond the finding keeps).
+    const plan = (shape: string[]) =>
+      [
+        "@@caelo/media.list@@ LOG:  plan:",
+        "\tQuery Text: SELECT id FROM media_assets WHERE deleted_at IS NULL AND (alt ILIKE $1 OR original_name ILIKE $2) ORDER BY created_at DESC, id LIMIT $3",
+        "\tLimit",
+        ...shape,
+        "@@END",
+        "",
+      ].join("\n");
+    const search =
+      "((media_assets.alt ~~* '%deadbeef%'::text) OR (media_assets.original_name ~~* '%deadbeef%'::text))";
+    const walk = plan([
+      "\t  ->  Index Scan using media_assets_recent_idx on public.media_assets",
+      `\t        Filter: ${search}`,
+    ]);
+    const bitmap = plan([
+      "\t  ->  Sort",
+      "\t        ->  Bitmap Heap Scan on public.media_assets",
+      "\t              Recheck Cond: (media_assets.deleted_at IS NULL)",
+      `\t              Filter: ${search}`,
+      "\t              ->  Bitmap Index Scan on media_assets_sha256_live_unique",
+    ]);
+    const catalog = {
+      policies: new Map(),
+      leadingColumns: new Map([["public.media_assets", ["created_at", "id", "sha256"]]]),
+    };
+    const walked = distinctFindings(parsePlanLog(walk), catalog);
+    const read = distinctFindings(parsePlanLog(bitmap), catalog);
+    expect(walked.map((f) => [f.scan, f.filter])).toEqual([
+      ["index", "((alt ~~* ?) OR (original_name ~~* ?))"],
+    ]);
+    expect(read.map((f) => [f.scan, f.filter])).toEqual([
+      ["bitmap", "(deleted_at IS NULL) AND ((alt ~~* ?) OR (original_name ~~* ?))"],
+    ]);
+    // Without an entry the bitmap read fails the gate and the walk is advisory.
+    expect(evaluate(read, []).violations).toHaveLength(1);
+    expect(evaluate(walked, []).advisory).toHaveLength(1);
+    const entry = ALLOWED.find((r) => r.table === "public.media_assets" && r.op === "media.list");
+    expect(entry).toBeDefined();
+    for (const findings of [walked, read, [...walked, ...read]]) {
+      const v = evaluate(findings, [entry as (typeof ALLOWED)[number]]);
+      expect({ violations: v.violations, advisory: v.advisory, stale: v.stale }).toEqual({
+        violations: [],
+        advisory: [],
+        stale: [],
+      });
+      expect(v.allowed).toBe(findings.length);
+    }
+    // Another filter of the same op is not covered.
+    const other = read.map((f) => ({ ...f, filter: "(deleted_at IS NULL) AND ((slug ~~* ?))" }));
+    expect(evaluate(other, [entry as (typeof ALLOWED)[number]]).violations).toHaveLength(1);
+  });
+
   it("drops the relation's RLS policy terms, also OR-ed permissive ones", () => {
     const quals = parseCatalogTsv(
       [
@@ -230,10 +394,10 @@ describe("query index gate analyzer (#1293)", () => {
   });
 
   it("a policy's literal does not exempt an op's predicate with another value", () => {
-    const own = ["comment_archive"];
+    const own = ["form_submissions"];
     const terms = policyTermsOf(["(status = 'approved'::text)"], own);
-    expect(normaliseFilter("(comment_archive.status = 'approved'::text)", own, terms)).toBe("");
-    expect(normaliseFilter("(comment_archive.status = 'rejected'::text)", own, terms)).toBe(
+    expect(normaliseFilter("(form_submissions.status = 'approved'::text)", own, terms)).toBe("");
+    expect(normaliseFilter("(form_submissions.status = 'rejected'::text)", own, terms)).toBe(
       "(status = ?)",
     );
     // A literal holding " AND " or "::" is not split or cast-stripped.
@@ -291,6 +455,19 @@ describe("query index gate analyzer (#1293)", () => {
       "\tQuery Text: SELECT 1 FROM t WHERE id = $1",
       "\tIndex Scan using t_pkey on public.t  (cost=0.00..1.00 rows=1 width=4)",
       "\t  Index Cond: (t.id = $1)",
+      // #1853 — a whole bitmap read is kept; a bitmap lookup is not.
+      "@@caelo/a.d@@ LOG:  duration: 0.010 ms  plan:",
+      "\tQuery Text: SELECT 1 FROM t WHERE deleted_at IS NULL AND x ~* 'y'",
+      "\tBitmap Heap Scan on public.t  (cost=0.00..1.00 rows=1 width=4)",
+      "\t  Recheck Cond: (t.deleted_at IS NULL)",
+      "\t  Filter: (t.x ~* 'y'::text)",
+      "\t  ->  Bitmap Index Scan on t_live_idx  (cost=0.00..1.00 rows=1 width=0)",
+      "@@caelo/a.e@@ LOG:  duration: 0.010 ms  plan:",
+      "\tQuery Text: SELECT 1 FROM t WHERE id = $1",
+      "\tBitmap Heap Scan on public.t  (cost=0.00..1.00 rows=1 width=4)",
+      "\t  Recheck Cond: (t.id = $1)",
+      "\t  ->  Bitmap Index Scan on t_pkey  (cost=0.00..1.00 rows=1 width=0)",
+      "\t        Index Cond: (t.id = $1)",
       "@@@@ LOG:  duration: 0.010 ms  plan:",
       "\tQuery Text: DELETE FROM t WHERE x LIKE 'fixture%'",
       "\tSeq Scan on public.t  (cost=0.00..1.00 rows=1 width=4)",
@@ -305,7 +482,7 @@ describe("query index gate analyzer (#1293)", () => {
     const out = await new Response(proc.stdout).text();
     expect(await proc.exited).toBe(0);
     const kept = parsePlanLog(out);
-    expect(kept.map((e) => e.holder)).toEqual(["a.b"]);
+    expect(kept.map((e) => e.holder)).toEqual(["a.b", "a.d"]);
     expect(out).not.toContain("cost=");
     expect(out).not.toContain("Output:");
   });
@@ -333,6 +510,81 @@ describe("query index gate analyzer (#1293)", () => {
     const [entry] = parsePlanLog(out);
     expect(entry?.query).toStartWith("INSERT INTO t");
     expect(distinctFindings(parsePlanLog(out)).map((f) => f.filter)).toEqual(["(x = ?)"]);
+  });
+
+  // CI runs the tier in shards; LOG's five entries split in two, the
+  // media.delete_many entry logged by both.
+  const ENTRIES = LOG.split("@@END\n")
+    .filter((e) => e !== "")
+    .map((e) => `${e}@@END\n`);
+  const SHARD_A = ENTRIES.slice(0, 3).join("");
+  const SHARD_B = ENTRIES.slice(2).join("");
+
+  it("judges the shards' plan logs as one run: each plan once, stale only when no shard matched", () => {
+    const united = unitePlanLogs([SHARD_A, SHARD_B]);
+    expect(united.map((e) => e.holder)).toEqual(entries.map((e) => e.holder));
+    const allowed = [
+      { table: "public.redirects", reason: "test" }, // logged by shard A only
+      { table: "plugin_forms.*", reason: "test" }, // logged by shard B only
+      { table: "public.gone", reason: "test" },
+    ];
+    const v = evaluate(distinctFindings(united), allowed);
+    expect(v.allowed).toBe(2);
+    expect(v.stale).toEqual([{ table: "public.gone", reason: "test" }]);
+    // One shard alone would call the other shard's entry stale.
+    expect(evaluate(distinctFindings(parsePlanLog(SHARD_A)), allowed).stale).toHaveLength(2);
+  });
+
+  it("reads how much server log a shard's stream filter counted", () => {
+    const stats = "50000000 bytes of server log read\n912345678 bytes of server log read (end)\n";
+    expect(serverLogBytes(stats)).toBe(912_345_678);
+    expect(serverLogBytes("")).toBe(0);
+  });
+
+  it("takes one log, catalog dump pair and stats file per shard, and fails an unobserved shard", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "query-index-gate-"));
+    const shard = (name: string, log: string, bytes: number): string[] => {
+      const at = (file: string) => join(dir, `${name}-${file}`);
+      writeFileSync(at("seq.log"), log);
+      writeFileSync(at("policies.tsv"), "public.pages\t(true)\n");
+      writeFileSync(at("indexes.tsv"), "public.pages\tid\n");
+      writeFileSync(at("stats.txt"), `${bytes} bytes of server log read (end)\n`);
+      return [
+        at("seq.log"),
+        "--policies",
+        at("policies.tsv"),
+        "--indexes",
+        at("indexes.tsv"),
+        "--stats",
+        at("stats.txt"),
+      ];
+    };
+    const run = async (args: string[]) => {
+      const proc = Bun.spawn(["bun", join(import.meta.dir, "analyze.ts"), ...args], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, GITHUB_STEP_SUMMARY: "" },
+      });
+      const [stdout, stderr] = [
+        await new Response(proc.stdout).text(),
+        await new Response(proc.stderr).text(),
+      ];
+      return { code: await proc.exited, stdout, stderr };
+    };
+    const a = shard("a", SHARD_A, 900_000_000);
+    const b = shard("b", SHARD_B, 900_000_000);
+
+    const both = await run([...a, ...b]);
+    expect(both.stdout).toContain(`${entries.length} distinct Seq Scan plans`);
+    expect(both.stdout).toContain("public.redirects");
+    expect(both.stdout).toContain("plugin_forms.submissions");
+
+    const unobserved = await run([...a, ...shard("c", SHARD_B, 1_000)]);
+    expect(unobserved.code).toBe(1);
+    expect(unobserved.stderr).toContain("c-stats.txt");
+
+    const missingStats = await run([...a, ...b.slice(0, -2)]);
+    expect(missingStats.code).toBe(2);
   });
 
   it("every allowlist entry has a reason", () => {

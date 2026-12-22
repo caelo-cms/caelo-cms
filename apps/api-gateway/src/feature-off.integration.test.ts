@@ -58,15 +58,24 @@ const fixture = definePlugin({
   slug: SLUG,
   version: "1.0.0",
   tier: 1,
-  schema: { notes: { id: "uuid", message: "string" } },
-  tableKinds: { notes: "visitor-state" },
+  manifestFormat: 2,
+  tables: {
+    notes: {
+      description: "What visitors save.",
+      columns: { message: "string" },
+      direction: { collect: { within: "1h" } },
+      visitors: { insert: ["message"] },
+      retention: { live: "30d" },
+      dailyCap: 1000,
+    },
+  },
   publicOperations: [
     {
       name: "save",
       kind: "write" as const,
       captcha: "none" as const,
       input: z.looseObject({}),
-      reads: ["notes"],
+      reads: [],
       writes: ["notes"],
       run: {
         action: "insert" as const,

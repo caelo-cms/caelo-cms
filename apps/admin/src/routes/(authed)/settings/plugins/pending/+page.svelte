@@ -16,6 +16,7 @@
     activate: "Activate",
     uninstall: "Uninstall",
     revoke_capability: "Revoke capability",
+    apply_source_result: "Apply held data",
   };
 </script>
 

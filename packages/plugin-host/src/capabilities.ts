@@ -15,30 +15,28 @@
  */
 
 import type {
-  PluginAdminQuery,
+  PluginBulkFilter,
   PluginCapability,
   PluginCaptcha,
-  PluginChanges,
   PluginCms,
+  PluginConfigReader,
   PluginContext,
   PluginContextTier1,
+  PluginFeed,
   PluginImports,
   PluginInvocation,
   PluginQuery,
   PluginQueryFilter,
+  PluginTables,
   PluginTheme,
+  PluginUpsertOptions,
   PluginUpsertResult,
   PluginVisitor,
   PublicOperationDef,
 } from "@caelo-cms/plugin-sdk";
-import {
-  admitsPlugins,
-  type DatabaseAdapter,
-  execute,
-  joinHeldTransaction,
-  pluginAccessOf,
-} from "@caelo-cms/query-api";
-import { LIVE_BUILD_REFUSAL, type LiveBuildUrls } from "@caelo-cms/shared";
+import { admitsPlugins, execute, joinHeldTransaction, pluginAccessOf } from "@caelo-cms/query-api";
+import { RENDER_CORE_READS } from "@caelo-cms/shared";
+import { BULK_KEYS_MAX, BULK_STORAGE_OPS, BULK_WRITE_MAX } from "./bulk-storage.js";
 import { registerPluginChangeOps } from "./change-consumers.js";
 import { makePluginChatTools, makePluginCollections } from "./collections-host.js";
 import { hasConfig, makePluginConfigReader } from "./config-handle.js";
@@ -49,19 +47,47 @@ import {
   type PluginHostInfra,
   type VisitorCaptchaVerdict,
 } from "./dispatch.js";
+import { makePluginEmail } from "./email-handle.js";
 import { operatorCanAuthor } from "./external-authorization.js";
 import { makePluginFonts } from "./fonts.js";
+import type { HostAdminQuery } from "./host-admin-query.js";
 import { makePluginImages } from "./images.js";
-import { type ImportView, importViewOf, makePluginImports } from "./import-rows.js";
-import { makePluginEmail } from "./mail-queue.js";
+import {
+  type ImportView,
+  importViewOf,
+  importViewOfTableRead,
+  makePluginImports,
+} from "./import-rows.js";
+import { sendTeamInsertMails } from "./mail/team-insert.js";
 import { makePluginAi } from "./plugin-ai.js";
 import { timedPluginOpCall } from "./plugin-runtime-stats.js";
 import { makePluginPrivateFiles } from "./private-files.js";
 import { validatePublicRows } from "./public-row-schema.js";
+import type { PublicRunContext } from "./public-run-context.js";
 import { isPublicSideHost, makeProjectedAdminQuery } from "./published-state.js";
+import { type RenderGate, renderGateOf } from "./render-gate.js";
+import { passCoreRead } from "./render-pass.js";
+import { invocationReads } from "./render-reads.js";
 import type { SandboxKind } from "./sandbox-kind.js";
 import { makePluginSiteMedia } from "./site-media.js";
+import { type FetchedSourceDocument, makeSourceDocument } from "./source-document.js";
+import { upsertKeyOf } from "./storage-columns.js";
 import { registerPluginStorageOps, STORAGE_OPS, UPDATE_MANY_MAX } from "./storage-ops.js";
+import { STORAGE_READ_OPS, storageReadOf } from "./storage-read-notes.js";
+import { approvedWriteRefusal } from "./tables/approved-writes.js";
+import {
+  collectBeforeRead,
+  collectNow as collectNowFromBroker,
+  publishAfterWrite,
+  type TableRules,
+  tableRulesOf,
+} from "./tables/broker.js";
+import {
+  outsideReadableColumns,
+  outsideSchemaMapOf,
+  releaseProjectionOf,
+} from "./tables/definition.js";
+import { TooManyTodayError } from "./tables/door.js";
 import { checkUrlTableWrite, type UrlTableWrite, urlTableRole } from "./url-tables.js";
 
 export interface MakePluginContextOpts {
@@ -70,26 +96,20 @@ export interface MakePluginContextOpts {
   readonly visitorContext?: VisitorContext;
   readonly invocation: PluginInvocation;
   /** #1332 — the visitor operation being served, whose `reads` / `writes`
-   *  are the only public tables `ctx.query` may touch on that call. */
+   *  are the only outside twins the run may touch on that call. */
   readonly publicOperation?: PublicOperationDef;
   /**
-   * #1333 — which public database `ctx.query` works on (admin side only).
-   * `"staging"` binds it to cms_public_staging and attaches nothing else:
-   * a worker declared `publicDatabases: "each"` recomputing the staging
-   * site's derived rows from the staging site's own visitors.
-   */
-  readonly publicTarget?: "live" | "staging";
-  /**
-   * #1495 — a plugin-data build's render: page URLs come from the live
-   * build. Kept off `invocation`, which is handed to plugin code.
-   */
-  readonly liveUrls?: LiveBuildUrls;
-  /**
    * #1729 — what the call is for when its origin does not say it (a
-   * change-journal batch or a rebuild chunk, dispatch.ts). Host-only, like
-   * `liveUrls`: it decides what the handles allow.
+   * change-journal batch or a rebuild chunk, dispatch.ts). Kept off
+   * `invocation`, which is handed to plugin code: it decides what the
+   * handles allow.
    */
   readonly sandboxKind?: SandboxKind;
+  /**
+   * #1990 — the document of an external-source call (origin `source`):
+   * what the host fetched for the source the invocation names.
+   */
+  readonly sourceDocument?: FetchedSourceDocument;
 }
 
 /**
@@ -115,10 +135,12 @@ export type SessionMutation =
  * runtime-authored plugins and an extended PluginContextTier1 for
  * release-signed plugins (with only the requested capability handles
  * attached) — provenance is the ceiling, the capability set the grant.
+ * On the API gateway the context also carries the outside-twin handle the
+ * declared runs use (`PublicRunContext`).
  */
 export async function makePluginContext(
   opts: MakePluginContextOpts,
-): Promise<PluginContext | PluginContextTier1> {
+): Promise<PluginContext | PluginContextTier1 | PublicRunContext> {
   const { plugin, infra, visitorContext, invocation } = opts;
   const requested = new Set<PluginCapability>(plugin.definition.requestedCapabilities ?? []);
   if (invocation.origin === "visitor" && !opts.publicOperation) {
@@ -127,30 +149,41 @@ export async function makePluginContext(
     throw new Error("a visitor call needs its declared public operation");
   }
 
-  if (opts.publicTarget === "staging") {
-    if (isPublicSideHost(infra) || !infra.stagingAdapter) {
-      throw new Error(
-        `plugin "${plugin.slug}": a staging-database run needs the admin's adapter on cms_public_staging (PluginHostInfra.stagingAdapter)`,
-      );
-    }
-    const stagingAdapter = infra.stagingAdapter;
-    return {
-      query: makePluginQuery(plugin, infra, invocation, undefined, stagingAdapter),
-      api: makePluginApi(plugin, infra),
-      theme: makePluginTheme(),
-      visitor: makePluginVisitor(undefined),
-      captcha: makePluginCaptcha(undefined),
-      invocation: Object.freeze({ ...invocation }),
-      ...importsHandle(plugin, infra, "staging"),
-    };
-  }
-
   // #1645 — the plugin's own configuration, on every admin-side origin. The
   // gateway has no cms_admin login and visitors' calls never read it.
   const configHandle =
     hasConfig(plugin) && !isPublicSideHost(infra) && invocation.origin !== "visitor"
       ? { config: makePluginConfigReader(plugin, infra, invocation) }
       : {};
+  // #1990 — a source call turns a document from outside into rows. It gets
+  // the document and the plugin's configuration and no other handle: no
+  // storage, no core content, no AI, no mail, whatever the plugin is
+  // granted elsewhere. What the document says can then reach the site only
+  // as the rows the host checks (external-sources/run.ts).
+  if (invocation.origin === "source") {
+    const granted =
+      plugin.provenance === "runtime-authored"
+        ? (plugin.externalApproval?.capabilities.includes("external_data") ?? false)
+        : requested.has("external_data");
+    const document = opts.sourceDocument;
+    if (!granted || isPublicSideHost(infra) || !document || document.name !== invocation.source)
+      throw new Error(
+        `a source call of plugin "${plugin.slug}" needs the external_data grant and the document of the source it names, on the admin side`,
+      );
+    return {
+      api: makePluginApi(plugin, infra),
+      theme: makePluginTheme(),
+      visitor: makePluginVisitor(undefined),
+      captcha: makePluginCaptcha(undefined),
+      invocation: Object.freeze({ ...invocation }),
+      // The plugin's own settings as the run read them once (the snapshot
+      // its reader identity was computed from, external-sources/run.ts),
+      // and no per-page or per-module ones: a call reads nothing the run
+      // does not compare and confirm by.
+      ...(document.settings !== null ? { config: sourceSettings(document.settings) } : {}),
+      source: makeSourceDocument(document),
+    };
+  }
   // #1648 — collections need their grant; the gateway reads them only
   // through declared collection operations, never through plugin code.
   const collectionsGranted =
@@ -179,39 +212,40 @@ export async function makePluginContext(
     invocation.origin !== "visitor"
       ? { chatTools: makePluginChatTools(plugin, infra) }
       : {};
-  // #1729 — the plugin's own change consumer: its cursor state needs only
-  // the change_journal grant, never cms_admin, and no visitor call asks it.
-  const changeJournalGranted =
+  // #1843 — the plugin's own place in the content feed. Not on a render (it
+  // only reads) and not in a feed call (a pass asking for a pass would
+  // never end).
+  const pageOutputGranted =
     plugin.provenance === "runtime-authored"
-      ? (plugin.externalApproval?.capabilities.includes("change_journal") ?? false)
-      : requested.has("change_journal");
-  const changesHandle =
-    changeJournalGranted &&
-    plugin.definition.changeConsumer &&
+      ? (plugin.externalApproval?.capabilities.includes("page_output") ?? false)
+      : requested.has("page_output");
+  const feedHandle =
+    pageOutputGranted &&
+    plugin.definition.contentFeed &&
     !isPublicSideHost(infra) &&
-    invocation.origin !== "visitor"
-      ? { changes: makePluginChanges(plugin, infra) }
+    invocation.origin !== "visitor" &&
+    invocation.origin !== "render" &&
+    invocation.origin !== "feed"
+      ? { feed: makePluginFeed(plugin, infra) }
       : {};
+  // #1880 — a render call of a point that declares its reads reads only
+  // what it declares: a collection's index, a conversation's tools and an
+  // import's rows are none of it, so no key of its pages would follow them.
+  const gate = renderGateOf(invocation);
+  const inRender = <T extends object>(handle: T): T =>
+    gate ? refusedInDeclaredRender(handle, gate) : handle;
   const baseCtx: PluginContext = {
-    query: makePluginQuery(
-      plugin,
-      infra,
-      invocation,
-      opts.publicOperation,
-      undefined,
-      opts.sandboxKind,
-    ),
     api: makePluginApi(plugin, infra),
     theme: makePluginTheme(),
     visitor: makePluginVisitor(visitorContext),
     captcha: makePluginCaptcha(visitorContext),
     invocation: Object.freeze({ ...invocation }),
     ...configHandle,
-    ...collectionsHandle,
-    ...chatToolsHandle,
-    ...changesHandle,
+    ...inRender(collectionsHandle),
+    ...inRender(chatToolsHandle),
+    ...feedHandle,
     ...(!isPublicSideHost(infra) && invocation.origin !== "visitor"
-      ? importsHandle(plugin, infra, importViewOf(invocation, opts.publicTarget))
+      ? inRender(importsHandle(plugin, infra, importViewOf(invocation)))
       : {}),
   };
 
@@ -219,6 +253,9 @@ export async function makePluginContext(
   // Owner approved for this exact artifact (§14.5): author handles never on
   // a render or visitor call, for a human only when they may author
   // content, and private storage on main in the calls that act for nobody.
+  // Epic #1893 — a plugin's own `tables` are its base: its storage handle
+  // needs no grant (docs/plugin-tables.md).
+  const released = Object.keys(releaseProjectionOf(plugin.definition.tables)).length > 0;
   if (plugin.provenance === "runtime-authored") {
     const approval = plugin.externalApproval;
     if (!approval) return baseCtx;
@@ -230,26 +267,16 @@ export async function makePluginContext(
     )
       ? { ...baseCtx, consentPurposes: makePluginConsentPurposes() }
       : baseCtx;
-    // #635 — the gateway reads the private columns the manifest publishes
-    // to visitors (`visitorProjection`), read-only, as for a shipped plugin;
-    // a declared public operation is core code running on this handle.
+    // #635 — the gateway reads the released columns of the plugin's
+    // `publish: { when: "release" }` tables, read-only, as for a shipped
+    // plugin; a declared public operation is core code running on these
+    // handles.
     if (isPublicSideHost(infra)) {
-      const gatewayCtx: Mutable<PluginContextTier1> = { ...consentCtx };
-      if (
-        approval.capabilities.includes("cms_admin_schema") &&
-        Object.keys(plugin.definition.visitorProjection ?? {}).length > 0
-      ) {
-        gatewayCtx.adminQuery = makeProjectedAdminQuery(plugin, infra);
-      }
-      // #1729 — the declared mail blocks (double opt-in, visitor accounts)
-      // queue the plugin's reviewed templates; no plugin code runs here.
-      if (approval.capabilities.includes("email")) {
-        gatewayCtx.email = makePluginEmail(plugin, infra, {
-          publicAdapter: infra.adapter,
-          publicSide: true,
-          invocation,
-        });
-      }
+      const gatewayCtx: Mutable<PublicRunContext> = {
+        ...consentCtx,
+        query: makePluginQuery(plugin, infra, invocation, opts.publicOperation),
+      };
+      if (released) gatewayCtx.adminQuery = makeProjectedAdminQuery(plugin, infra);
       return gatewayCtx;
     }
     // #1729 (§7.1) — core operations through the cms_admin broker: only
@@ -262,9 +289,6 @@ export async function makePluginContext(
             cms: makePluginCms(plugin, infra, invocation, {
               allowed: new Set(approval.cmsOperations ?? []),
               ...(opts.sandboxKind ? { kind: opts.sandboxKind } : {}),
-              // #1495 — a live build's refusal is recorded host-side, so a
-              // plugin that catches the error cannot hide it from the build.
-              ...(opts.liveUrls ? { liveUrls: opts.liveUrls } : {}),
             }),
           }
         : consentCtx;
@@ -282,11 +306,14 @@ export async function makePluginContext(
     // journal batch on a chat's branch, whose writes land on that branch
     // and are staged with it (§5.2).
     const journalWork = opts.sandboxKind === "journal" || opts.sandboxKind === "rebuild";
+    // Its own tables need no grant (epic #1893); a plugin without any has
+    // nothing for the handle to reach, so it gets none on any call.
+    const ownTables = Object.keys(plugin.definition.tables).length > 0;
     if (
       !visitorContext &&
       ((UNATTENDED_ORIGINS.has(invocation.origin) && !invocation.chatBranchId) || journalWork)
     ) {
-      return approval.capabilities.includes("cms_admin_schema")
+      return ownTables
         ? {
             ...callCtx,
             adminQuery: makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind),
@@ -299,7 +326,7 @@ export async function makePluginContext(
     // refuse every write from a render (`assertAuthoring`, the cms
     // broker's pluginAccess rule), so a page view never changes data.
     if (!visitorContext && invocation.origin === "render") {
-      return approval.capabilities.includes("cms_admin_schema")
+      return ownTables
         ? {
             ...callCtx,
             adminQuery: makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind),
@@ -307,7 +334,7 @@ export async function makePluginContext(
         : callCtx;
     }
     if (visitorContext || !AUTHORING_ORIGINS.has(invocation.origin)) return nonAuthorCtx;
-    const wantsStorage = approval.capabilities.includes("cms_admin_schema");
+    const wantsStorage = ownTables;
     const wantsFiles = approval.capabilities.includes("private_files");
     // Image generation stores its results as private files, so it needs both.
     const wantsImages = wantsFiles && approval.capabilities.includes("image_generation");
@@ -340,45 +367,37 @@ export async function makePluginContext(
   // public gateway (which asks the provider for its rule) and the admin.
   if (requested.has("consent_provider")) tier1.consentPurposes = makePluginConsentPurposes();
   if (isPublicSideHost(infra)) {
-    // #635 — the public gateway has no cms_admin login. Private storage is
-    // the read-only published `visitorProjection`; `ctx.cms` reaches only
-    // the gateway's own registry (core ops backed by cms_public). Handles
-    // that need the authoring database (events, AI, files,
-    // fonts, media) are not attached at all, so a visitor operation that
-    // reaches for one fails at the plugin, by name.
-    if (requested.has("cms_admin")) tier1.cms = makePluginCms(plugin, infra, invocation, {});
-    if (requested.has("cms_admin_schema")) {
-      tier1.adminQuery = makeProjectedAdminQuery(plugin, infra);
-    }
-    if (requested.has("email")) {
-      tier1.email = makePluginEmail(plugin, infra, {
-        publicAdapter: infra.adapter,
-        publicSide: true,
-        invocation,
-      });
-    }
-    return tier1;
+    // #635 — the public gateway has no cms_admin login. The plugin's tables
+    // are their outside twins (`query`) and the read-only released rows
+    // (`adminQuery`); `ctx.cms` reaches only the gateway's own registry
+    // (core ops backed by cms_public). Handles that need the authoring
+    // database (events, AI, files, fonts, media) are not attached at all,
+    // so a run that reaches for one fails, by name. Neither is mail: the
+    // gateway sends a visitor write's declared mails itself.
+    const gatewayCtx: Mutable<PublicRunContext> = {
+      ...tier1,
+      query: makePluginQuery(plugin, infra, invocation, opts.publicOperation),
+    };
+    if (requested.has("cms_admin")) gatewayCtx.cms = makePluginCms(plugin, infra, invocation, {});
+    if (released) gatewayCtx.adminQuery = makeProjectedAdminQuery(plugin, infra);
+    return gatewayCtx;
   }
   if (requested.has("cms_admin")) {
+    // One plugin model (CLAUDE.md §2): a shipped plugin that names its core
+    // operations (`capabilityConstraints.cms_admin.operations`, part of the
+    // release the Owner approves) is held to them, as an installed plugin
+    // is held to its receipt's.
+    const declared = plugin.definition.capabilityConstraints?.cms_admin?.operations;
     tier1.cms = makePluginCms(plugin, infra, invocation, {
-      ...(opts.liveUrls ? { liveUrls: opts.liveUrls } : {}),
+      ...(declared ? { allowed: new Set(declared) } : {}),
       ...(opts.sandboxKind ? { kind: opts.sandboxKind } : {}),
     });
   }
-  if (requested.has("cms_admin_schema")) {
-    tier1.adminQuery = makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind);
-  }
+  tier1.adminQuery = makePluginAdminQuery(plugin, infra, invocation, opts.sandboxKind);
   if (requested.has("ai_provider") && infra.aiProvider) {
     tier1.ai = makePluginAi(plugin, infra, invocation);
   }
-  if (requested.has("email")) {
-    // #1337 — on the admin side a queued mail goes to the live outbox.
-    tier1.email = makePluginEmail(plugin, infra, {
-      publicAdapter: infra.adapter,
-      publicSide: false,
-      invocation,
-    });
-  }
+  if (requested.has("email")) tier1.email = makePluginEmail(plugin, infra, invocation);
   // Shipped plugins get private files on the same author terms as installed ones.
   if (
     requested.has("private_files") &&
@@ -412,13 +431,28 @@ export async function makePluginContext(
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
+/** #1990 — `ctx.config` of a source call: `get()` alone, answering the run's snapshot. */
+function sourceSettings(settings: Readonly<Record<string, unknown>>): PluginConfigReader {
+  const refuse = async (): Promise<never> => {
+    throw new Error(
+      "ctx.config in an external-source call reads the plugin's own settings only (ctx.config.get()): settings of a page, module or page type are not part of what a document is read by",
+    );
+  };
+  return Object.freeze({
+    get: async () => settings,
+    entity: refuse,
+    entities: refuse,
+    configured: refuse,
+  });
+}
+
 /**
  * #1729 — the brokered call handles of a runtime-installed plugin on the
  * admin side, from its receipts: `ctx.ai` (`ai_provider`) and `ctx.email`
- * (`email`, queue and unsubscribe link only, decision Q5 A). They hold the
- * same checks as a shipped plugin's (principle 1): the AI one refuses a
- * render and spends under the plugin's caps, the email one refuses the
- * origins no mail may come from.
+ * (`email`, its declared mails only, #1735). They hold the same checks as
+ * a shipped plugin's (principle 1): the AI one refuses a render and spends
+ * under the plugin's caps, the email one refuses the origins no mail may
+ * come from and sends within the plugin's daily cap.
  */
 function withExternalCallHandles(
   ctx: PluginContext,
@@ -431,13 +465,7 @@ function withExternalCallHandles(
   if (capabilities.includes("ai_provider") && infra.aiProvider) {
     handles.ai = makePluginAi(plugin, infra, invocation);
   }
-  if (capabilities.includes("email")) {
-    handles.email = makePluginEmail(plugin, infra, {
-      publicAdapter: infra.adapter,
-      publicSide: false,
-      invocation,
-    });
-  }
+  if (capabilities.includes("email")) handles.email = makePluginEmail(plugin, infra, invocation);
   return { ...ctx, ...handles };
 }
 
@@ -455,17 +483,19 @@ async function authorMayWrite(
 const AUTHORING_ORIGINS: ReadonlySet<string> = new Set(["chat", "owner-panel", "approved"]);
 
 /** Invocations the host starts on nobody's behalf (#1729 Q1). */
-const UNATTENDED_ORIGINS: ReadonlySet<string> = new Set(["worker", "system", "observer", "batch"]);
+const UNATTENDED_ORIGINS: ReadonlySet<string> = new Set(["worker", "system", "feed", "batch"]);
 
 // ---------------------------------------------------------------------------
-// PluginQuery (P12 PR1.1) — real cms_public dispatch.
-//
-// Routes against the public Postgres pool. Each call opens its own tx,
-// sets `caelo.plugin_id` + `caelo.actor_kind = 'plugin'` so the per-plugin
-// RLS policy emitted by plugin-sandbox/schema.ts gates every row read +
-// write. Identifiers (table + column names) are validated against the
-// plugin's manifest.schema before being interpolated; values flow through
-// parameterised SQL — no raw SQL crosses the boundary.
+// The plugin's storage handles (epic #1893): `ctx.adminQuery` on the admin
+// twins of the plugin's `tables` (admin pool), `ctx.query` on their outside
+// twins (public pool: the gateway's declared runs and blocks). Both broker
+// the `plugin_storage.*` / `plugin_public_storage.*` Query API operations
+// (storage-ops.ts); their transactions set `caelo.plugin_id` and
+// `caelo.actor_kind = 'plugin'`, so the per-plugin row security the table
+// emitters write (plugin-sandbox tables-schema.ts) scopes every row. Table
+// and column names are checked against the plugin's `tables` declaration
+// before a call reaches an operation; values travel as parameters, and no
+// SQL crosses the boundary.
 // ---------------------------------------------------------------------------
 
 const SAFE_IDENT_RE = /^[a-z_][a-z0-9_]*$/;
@@ -502,19 +532,47 @@ function assertUuid(value: string, label: string): void {
   }
 }
 
+/** Epic #1893 — the storage reads of a format-2 table, which filter imported rows. */
+const TABLE_READ_OPS: ReadonlySet<string> = new Set([
+  STORAGE_OPS.private.list,
+  BULK_STORAGE_OPS.readAll,
+  BULK_STORAGE_OPS.readByKeys,
+  BULK_STORAGE_OPS.distinct,
+]);
+/** Epic #1893 — the inserts an import's apply call writes its rows with. */
+const TABLE_INSERT_OPS: ReadonlySet<string> = new Set([
+  STORAGE_OPS.private.insert,
+  BULK_STORAGE_OPS.insertMany,
+]);
+/** Epic #1893 — every storage write of the private zone. */
+const TABLE_WRITE_OPS: ReadonlySet<string> = new Set([
+  STORAGE_OPS.private.insert,
+  STORAGE_OPS.private.update,
+  STORAGE_OPS.private.updateMany,
+  STORAGE_OPS.private.delete,
+  STORAGE_OPS.private.compareAndSwap,
+  STORAGE_OPS.private.upsert,
+  BULK_STORAGE_OPS.insertMany,
+  BULK_STORAGE_OPS.upsertMany,
+  BULK_STORAGE_OPS.deleteMany,
+]);
+
 interface QueryScope {
   /** Error-message prefix — "ctx.query" | "ctx.adminQuery". */
   readonly label: string;
   /** #1729 — the call's kind when its origin does not say it (MakePluginContextOpts.sandboxKind). */
   readonly kind?: SandboxKind;
-  /** Which manifest map declares the reachable tables. */
-  readonly schemaLabel: "schema" | "adminSchema";
+  /** Epic #1893 — the plugin's table rules (admin pool only, tables/broker.ts). */
+  readonly rules?: TableRules;
+  /**
+   * Epic #1893 — public pool: the plugin's tables, whose outside twins the
+   * handle reaches (the gateway's runs and blocks).
+   */
+  readonly outside?: PluginTables;
   readonly schemaMap: Readonly<Record<string, Readonly<Record<string, string>>>>;
   readonly pool: "public" | "admin";
   /** #1332 — on a visitor call, the contract bounding which tables it reaches. */
   readonly publicOperation?: PublicOperationDef;
-  /** #1333 — the adapter of the public database to use; the host's own unless given. */
-  readonly adapter?: DatabaseAdapter;
 }
 
 /**
@@ -529,7 +587,7 @@ function makeScopedQuery(
   infra: PluginHostInfra,
   invocation: PluginInvocation,
   scope: QueryScope,
-): PluginQuery & Partial<Pick<PluginAdminQuery, "upsert">> {
+): PluginQuery & Partial<Omit<HostAdminQuery, keyof PluginQuery>> {
   const schemaName = pluginSchemaName(plugin.slug);
   validateIdent(schemaName, "schema");
   // Validated at construction so a bad id fails the moment the handle is
@@ -583,35 +641,9 @@ function makeScopedQuery(
         `${scope.label}.${method}: plugin "${plugin.slug}" cannot write from a render call — render hooks only read; write from a chat tool, the Owner panel, a worker or onActivate`,
       );
     }
-    // #1729 (decision Q12) — a change-journal batch on main sees staged
-    // content, and a rebuild reads the whole source: copying either into a
-    // public table would show visitors what is not published. For every
-    // plugin, as for observers and batches below.
-    if (scope.pool !== "admin" && (scope.kind === "journal" || scope.kind === "rebuild")) {
-      throw new Error(
-        `${scope.label}.${method}: plugin "${plugin.slug}" cannot write its public tables from ${scope.kind === "journal" ? "a change-journal batch" : "a change-journal rebuild"} — it can see staged work, and visitors would see it before Publish live; keep derived state in private storage, or write public rows from a worker`,
-      );
-    }
-    if (
-      scope.pool !== "admin" &&
-      (invocation.origin === "observer" || invocation.origin === "batch")
-    ) {
-      throw new Error(
-        `${scope.label}.${method}: plugin "${plugin.slug}" cannot write its public tables from ${invocation.origin === "observer" ? "a page-output observer" : "a batch job"} — that is staged work, and visitors would see it before Publish live; write collections or private storage`,
-      );
-    }
-    if (scope.pool !== "admin") {
-      // Public tables hold visitor data and have no branch: a write from a
-      // chat would go live before publish. Installed plugins keep chat
-      // work in private storage (which branches); visitors, the Owner
-      // panel and actions approved by someone who may publish write live.
-      if (plugin.externalApproval && invocation.chatBranchId) {
-        throw new Error(
-          `${scope.label}.${method}: plugin "${plugin.slug}" cannot write its public tables from a chat — they are live visitor data; keep chat work in private storage (adminQuery)`,
-        );
-      }
-      return;
-    }
+    // The public pool exists only on the API gateway, where core's
+    // declared runs write visitors' rows into the outside twins.
+    if (scope.pool !== "admin") return;
     if (invocation.origin === "visitor") {
       throw new Error(
         `${scope.label}.${method}: plugin "${plugin.slug}" cannot write its private storage from a ${invocation.origin} call — write from a chat tool, the Owner panel, a worker or onActivate`,
@@ -622,7 +654,7 @@ function makeScopedQuery(
   /**
    * #1332 — a visitor call reaches only the tables its operation declares:
    * `reads` for `list`, `writes` for every write. The database grants by
-   * table kind are the boundary (the gateway is assumed compromised); this
+   * table direction are the boundary (the gateway is assumed compromised); this
    * keeps an honest plugin's declaration exact, so the manifest the Owner
    * reviewed says what the operation does.
    */
@@ -638,6 +670,21 @@ function makeScopedQuery(
     }
   }
 
+  /**
+   * #1659 — an upsert's own contract first (the key names 1–4 columns in
+   * their spelling, `id` is never written), so the plugin reads why its
+   * key cannot name one row, not only which value a column refuses.
+   */
+  function assertUpsertKey(
+    method: string,
+    columns: Record<string, string>,
+    key: Readonly<Record<string, unknown>>,
+    values: Readonly<Record<string, unknown>>,
+  ): void {
+    const checked = upsertKeyOf(`${scope.label}.${method}`, columns, key, values);
+    if (typeof checked === "string") throw new Error(checked);
+  }
+
   /** The table's declared column map, or a loud error naming the plugin. */
   function tableColumns(method: string, table: string): Record<string, string> {
     validateIdent(table, "table");
@@ -645,7 +692,7 @@ function makeScopedQuery(
     const declared = declaredColumnsIn(scope.schemaMap, table);
     if (!declared) {
       throw new Error(
-        `${scope.label}.${method}: table "${table}" not declared in plugin "${plugin.slug}".${scope.schemaLabel}`,
+        `${scope.label}.${method}: table "${table}" not declared in plugin "${plugin.slug}".tables${scope.pool === "public" ? " with an outside twin" : ""}`,
       );
     }
     return Object.fromEntries(declared);
@@ -660,24 +707,145 @@ function makeScopedQuery(
     for (const k of keys) {
       if (!(k in columns)) {
         throw new Error(
-          `${scope.label}.${method}: column "${k}" not declared in plugin "${plugin.slug}".${scope.schemaLabel}.${table}`,
+          `${scope.label}.${method}: column "${k}" not declared in plugin "${plugin.slug}".tables.${table}`,
         );
       }
       validateIdent(k, "column");
     }
   }
 
-  async function run<T>(opName: string, input: unknown): Promise<T> {
+  const rules = scope.pool === "admin" ? scope.rules : undefined;
+  const tablesInfra = {
+    adapter: infra.adapter,
+    ...(infra.stagingAdapter ? { stagingAdapter: infra.stagingAdapter } : {}),
+    registry: infra.registry,
+  };
+
+  /**
+   * Epic #1893 — an insert into an outside twin: the database numbers the
+   * row, and the table's `dailyCap` is counted at the door (storage-ops.ts).
+   */
+  function doorOf(table: string): { readonly dailyCap?: number; readonly returnId?: true } {
+    const decl = scope.outside?.[table];
+    if (!decl) return {};
+    return decl.dailyCap === undefined
+      ? { returnId: true }
+      : { dailyCap: decl.dailyCap, returnId: true };
+  }
+
+  /** Epic #1893 — an outside twin is read by the columns visitors may read. */
+  function selectOf(table: string): { readonly select?: string[] } {
+    const decl = scope.outside?.[table];
+    const columns = decl ? outsideReadableColumns(decl) : null;
+    return columns ? { select: [...columns] } : {};
+  }
+
+  /** Epic #1893 — `{ draft: false }` for a format-2 table without a draft. */
+  function draftOf(table: string): { readonly draft?: false } {
+    return rules ? rules.draftInput(table) : {};
+  }
+
+  /** Epic #1893 — values must fit their declared column kinds. */
+  function checkValues(method: string, table: string, values: Readonly<Record<string, unknown>>) {
+    rules?.checkValues(`${scope.label}.${method}`, table, values);
+  }
+
+  /**
+   * Epic #1893 — a table declared `writes: "approved"` takes a write only
+   * from a person's approved call or the Owner panel, and never from a
+   * data import (tables/approved-writes.ts). Asked before every write.
+   */
+  function assertApprovedWrite(method: string, table: string): void {
+    if (!rules) return;
+    const refusal = approvedWriteRefusal({
+      plugin,
+      table,
+      decl: rules.decl(table),
+      invocation,
+      call: `${scope.label}.${method}`,
+    });
+    if (refusal) throw new Error(refusal);
+  }
+
+  /**
+   * Epic #1893 — an owner panel, a chat or an approved call reads a
+   * collect or both table with what visitors just wrote: one batch per
+   * environment is collected first. Render, feed, worker and visitor
+   * calls read what the tick collected.
+   */
+  async function collectFirst(table: string): Promise<void> {
+    if (!rules?.collects(table) || !AUTHORING_ORIGINS.has(invocation.origin)) return;
+    await collectBeforeRead(tablesInfra, plugin, table, rules.decl(table));
+  }
+
+  /** Epic #1893 — a write to a now or both table is live outside before it returns. */
+  async function published<T>(table: string, write: Promise<T>): Promise<T> {
+    const out = await write;
+    if (rules?.publishes(table))
+      await publishAfterWrite(tablesInfra, plugin, rules.tables, scope.label);
+    return out;
+  }
+
+  /** Epic #1893 — whether this call is a data import's apply call writing a format-2 plugin's tables. */
+  const importing = rules !== undefined && invocation.importId !== undefined;
+
+  /**
+   * Epic #1893 — data imports and a format-2 plugin's tables
+   * (tables/imports.ts): a read shows imported rows as the call's view
+   * does (`importViewOfTableRead`); in an import's apply call an insert
+   * carries the import, an insert into a table visitors see without a
+   * release is refused, and so is every other write.
+   */
+  function withImports(opName: string, input: unknown): unknown {
+    if (!rules) return input;
+    const target = input as { readonly table: string };
+    if (TABLE_READ_OPS.has(opName))
+      return { ...target, importView: importViewOfTableRead(invocation) };
+    if (!importing || !TABLE_WRITE_OPS.has(opName)) return input;
+    if (!TABLE_INSERT_OPS.has(opName))
+      throw new Error(
+        `${scope.label}: plugin "${plugin.slug}" writes an import's rows with insert or insertMany only (each row may name its id, the import's rowId; inserting it again replaces the row) — an import's apply call changes no row it did not write`,
+      );
+    if (rules.publishes(target.table))
+      throw new Error(
+        `${scope.label}: "${target.table}" of plugin "${plugin.slug}" shows its rows to visitors without a release (publish now or both), so it takes no imported row — imported rows reach visitors only with Publish live; import into a collect, publish-release or adminOnly table`,
+      );
+    return { ...target, importId: invocation.importId };
+  }
+
+  async function run<T>(opName: string, rawInput: unknown): Promise<T> {
     // Registered on first use, not at construction: building a context
     // must not touch the registry (the handles are lazy by design).
     registerPluginStorageOps(infra.registry, { lockPluginRow: infra.lockPluginRow });
+    // #1990 — a table an external source fills is kept equal to that
+    // source's result by the host (source-sync.ts): no other call writes
+    // it, or the next fetch would undo the write without anyone noticing.
+    if (scope.pool === "admin" && TABLE_WRITE_OPS.has(opName)) {
+      const table = (rawInput as { readonly table: string }).table;
+      const source = (plugin.definition.externalSources ?? []).find((s) => s.fills === table);
+      if (source)
+        throw new Error(
+          `${scope.label}: "${table}" of plugin "${plugin.slug}" is filled by its external source "${source.name}", and Caelo keeps it equal to that source's document — no other call writes it. Change the document at its source, or keep this data in another table`,
+        );
+    }
+    const input = withImports(opName, rawInput);
+    // #1880 — a render call of a point that declares its reads reads only
+    // what the declaration allows (render-gate.ts).
+    const gate = STORAGE_READ_OPS.has(opName) ? renderGateOf(invocation) : undefined;
+    gate?.storageRead(opName, input);
+    // #1878 — a build's per-page render call notes the tables it read,
+    // through whichever read operation (storage-read-notes.ts).
+    const reads = invocationReads(invocation);
+    const read = reads ? storageReadOf(opName, input) : null;
+    if (reads && read !== null) reads.table(plugin.pluginId, plugin.slug, read);
     const r = await timedPluginOpCall(plugin.slug, opName, () =>
-      execute(infra.registry, scope.adapter ?? infra.adapter, ctx, opName, input),
+      execute(infra.registry, infra.adapter, ctx, opName, input),
     );
     if (!r.ok) {
       throw new Error("message" in r.error ? String(r.error.message) : r.error.kind);
     }
-    return r.value as T;
+    // #1880 — the rows as the declared point may see them (its `columns`).
+    return (gate ? gate.storageAnswer(opName, input, r.value) : r.value) as T;
   }
 
   /**
@@ -699,8 +867,7 @@ function makeScopedQuery(
       return perform();
     }
     registerPluginStorageOps(infra.registry, { lockPluginRow: infra.lockPluginRow });
-    const adapter = scope.adapter ?? infra.adapter;
-    return adapter.withAdminTransaction(
+    return infra.adapter.withAdminTransaction(
       ctx,
       () =>
         joinHeldTransaction(async () => {
@@ -718,23 +885,95 @@ function makeScopedQuery(
     );
   }
 
-  const handle: PluginQuery & Partial<Pick<PluginAdminQuery, "upsert">> = {
+  /** #1843 — bulk writes to a URL table would skip its per-row address checks. */
+  function assertNotUrlTable(method: string, table: string): void {
+    const tables = plugin.definition.urlTables;
+    if (tables && urlTableRole(tables, table) !== null)
+      throw new Error(
+        `${scope.label}.${method}: "${table}" is one of plugin "${plugin.slug}"'s URL tables, whose every write is checked against the site's addresses — write it one row at a time (insert, update, upsert)`,
+      );
+  }
+
+  const bulk = {
+    readAllPage: async <T>(
+      table: string,
+      filter: PluginBulkFilter | undefined,
+      afterId: string | null,
+      maxBytes: number | undefined,
+    ) => {
+      const columns = tableColumns("readAll", table);
+      if (afterId === null) await collectFirst(table);
+      return run<{ rows: T[]; next: string | null }>(BULK_STORAGE_OPS.readAll, {
+        schema: schemaName,
+        table,
+        columns,
+        ...(filter ? { filter } : {}),
+        ...(afterId ? { afterId } : {}),
+        ...(maxBytes ? { maxBytes } : {}),
+      });
+    },
+    readByKeysPage: async <T>(
+      table: string,
+      column: string,
+      values: readonly (string | number | boolean)[],
+      cursor: { chunk: number; afterId: string | null } | null,
+      maxBytes: number | undefined,
+    ) => {
+      const columns = tableColumns("readByKeys", table);
+      if (column !== "id") assertDeclared("readByKeys", table, columns, [column]);
+      if (values.length > BULK_KEYS_MAX)
+        throw new Error(
+          `${scope.label}.readByKeys: at most ${BULK_KEYS_MAX} values per call — split the list into several calls`,
+        );
+      if (cursor === null) await collectFirst(table);
+      return run<{ rows: T[]; next: { chunk: number; afterId: string | null } | null }>(
+        BULK_STORAGE_OPS.readByKeys,
+        {
+          schema: schemaName,
+          table,
+          columns,
+          column,
+          values: [...values],
+          ...(cursor ? { cursor } : {}),
+          ...(maxBytes ? { maxBytes } : {}),
+        },
+      );
+    },
+  };
+
+  const handle: PluginQuery & Partial<Omit<HostAdminQuery, keyof PluginQuery>> = {
     insert: async (table, data) => {
       const tableStr = table as string;
       assertAuthoring("insert");
       const columns = tableColumns("insert", tableStr);
-      assertDeclared("insert", tableStr, columns, Object.keys(data));
-      if (Object.keys(data).length === 0) {
+      assertApprovedWrite("insert", tableStr);
+      // An import's row may name its id (tables/imports.ts).
+      const keys = Object.keys(data).filter((k) => !(importing && k === "id"));
+      assertDeclared("insert", tableStr, columns, keys);
+      if (keys.length === 0) {
         throw new Error(`${scope.label}.insert: data must include at least one declared column`);
       }
-      return urlTableWrite({ method: "insert", table: tableStr, data }, () =>
-        run<{ id: string }>(ops.insert, {
-          schema: schemaName,
-          table: tableStr,
-          columns,
-          data,
-        }),
+      checkValues("insert", tableStr, data);
+      const values = rules ? rules.insertValues(tableStr, data) : data;
+      const stored = await published(
+        tableStr,
+        urlTableWrite({ method: "insert", table: tableStr, data: values }, () =>
+          run<{ id: string; capped?: boolean }>(ops.insert, {
+            schema: schemaName,
+            table: tableStr,
+            columns,
+            data: values,
+            ...draftOf(tableStr),
+            ...doorOf(tableStr),
+          }).then((r) => {
+            if (r.capped) throw new TooManyTodayError(plugin.slug, tableStr);
+            return { id: r.id };
+          }),
+        ),
       );
+      // Epic #1893 — the mails declared on this insert, once the row is stored.
+      if (rules) await sendTeamInsertMails(plugin, infra, invocation, tableStr, [data]);
+      return stored;
     },
 
     list: async <T = Record<string, unknown>>(
@@ -785,11 +1024,13 @@ function makeScopedQuery(
         }
         if (!reserved.has(k)) assertDeclared("list", table, columns, [k]);
       }
+      await collectFirst(table);
       const out = await run<{ rows: T[] }>(ops.list, {
         schema: schemaName,
         table,
         columns,
         ...(filter ? { filter } : {}),
+        ...selectOf(table),
       });
       // #635 — on the admin side, rows of a public table were written by
       // the public side: validated against the declaration before the
@@ -804,13 +1045,25 @@ function makeScopedQuery(
       const tableStr = table as string;
       assertAuthoring("update");
       const columns = tableColumns("update", tableStr);
+      assertApprovedWrite("update", tableStr);
       const keys = Object.keys(patch).filter((k) => k !== "id");
       assertDeclared("update", tableStr, columns, keys);
       if (keys.length === 0) {
         throw new Error(`${scope.label}.update: patch must include at least one declared column`);
       }
-      await urlTableWrite({ method: "update", table: tableStr, id, data: patch }, () =>
-        run(ops.update, { schema: schemaName, table: tableStr, columns, id, patch }),
+      checkValues("update", tableStr, patch);
+      await published(
+        tableStr,
+        urlTableWrite({ method: "update", table: tableStr, id, data: patch }, () =>
+          run(ops.update, {
+            schema: schemaName,
+            table: tableStr,
+            columns,
+            id,
+            patch,
+            ...draftOf(tableStr),
+          }),
+        ),
       );
     },
 
@@ -818,6 +1071,7 @@ function makeScopedQuery(
       const tableStr = table as string;
       assertAuthoring("updateMany");
       const columns = tableColumns("updateMany", tableStr);
+      assertApprovedWrite("updateMany", tableStr);
       const keys = Object.keys(patch).filter((k) => k !== "id");
       assertDeclared("updateMany", tableStr, columns, keys);
       if (keys.length === 0) {
@@ -831,14 +1085,19 @@ function makeScopedQuery(
           `${scope.label}.updateMany: at most ${UPDATE_MANY_MAX} ids per call — split the list into several calls`,
         );
       }
-      await urlTableWrite({ method: "updateMany", table: tableStr, data: patch }, () =>
-        run(ops.updateMany, {
-          schema: schemaName,
-          table: tableStr,
-          columns,
-          ids: [...ids],
-          patch,
-        }),
+      checkValues("updateMany", tableStr, patch);
+      await published(
+        tableStr,
+        urlTableWrite({ method: "updateMany", table: tableStr, data: patch }, () =>
+          run(ops.updateMany, {
+            schema: schemaName,
+            table: tableStr,
+            columns,
+            ids: [...ids],
+            patch,
+            ...draftOf(tableStr),
+          }),
+        ),
       );
     },
 
@@ -846,8 +1105,18 @@ function makeScopedQuery(
       const tableStr = table as string;
       assertAuthoring("delete");
       const columns = tableColumns("delete", tableStr);
-      await urlTableWrite({ method: "delete", table: tableStr, id }, () =>
-        run(ops.delete, { schema: schemaName, table: tableStr, columns, id }),
+      assertApprovedWrite("delete", tableStr);
+      await published(
+        tableStr,
+        urlTableWrite({ method: "delete", table: tableStr, id }, () =>
+          run(ops.delete, {
+            schema: schemaName,
+            table: tableStr,
+            columns,
+            id,
+            ...draftOf(tableStr),
+          }),
+        ),
       );
     },
 
@@ -855,9 +1124,11 @@ function makeScopedQuery(
       const tableStr = table as string;
       assertAuthoring("compareAndSwap");
       const columns = tableColumns("compareAndSwap", tableStr);
-      const out = await urlTableWrite(
-        { method: "compareAndSwap", table: tableStr, id, data: patch },
-        () =>
+      assertApprovedWrite("compareAndSwap", tableStr);
+      checkValues("compareAndSwap", tableStr, patch);
+      const out = await published(
+        tableStr,
+        urlTableWrite({ method: "compareAndSwap", table: tableStr, id, data: patch }, () =>
           run<{ swapped: boolean }>(ops.compareAndSwap, {
             schema: schemaName,
             table: tableStr,
@@ -865,7 +1136,9 @@ function makeScopedQuery(
             id,
             expected,
             patch,
+            ...draftOf(tableStr),
           }),
+        ),
       );
       return out.swapped;
     },
@@ -877,22 +1150,162 @@ function makeScopedQuery(
             const tableStr = table as string;
             assertAuthoring("upsert");
             const columns = tableColumns("upsert", tableStr);
+            assertApprovedWrite("upsert", tableStr);
+            assertUpsertKey("upsert", columns, key, values);
             assertDeclared("upsert", tableStr, columns, [
               ...Object.keys(key),
               ...Object.keys(values),
             ]);
-            return urlTableWrite(
-              { method: "upsert", table: tableStr, key, data: { ...key, ...values } },
-              () =>
-                run<PluginUpsertResult>(STORAGE_OPS.private.upsert, {
-                  schema: schemaName,
-                  table: tableStr,
-                  columns,
-                  key,
-                  values,
-                  ifExists: options?.ifExists ?? "update",
-                }),
+            checkValues("upsert", tableStr, { ...key, ...values });
+            const rowKey = rules ? rules.upsertKey(tableStr, key) : key;
+            return published(
+              tableStr,
+              urlTableWrite(
+                { method: "upsert", table: tableStr, key: rowKey, data: { ...rowKey, ...values } },
+                () =>
+                  run<PluginUpsertResult>(STORAGE_OPS.private.upsert, {
+                    schema: schemaName,
+                    table: tableStr,
+                    columns,
+                    key: rowKey,
+                    values,
+                    ifExists: options?.ifExists ?? "update",
+                    ...draftOf(tableStr),
+                  }),
+              ),
             );
+          },
+          // #1843 — bulk reads and writes (bulk-storage.ts). A shipped
+          // plugin's read is one call; the sandbox's handle pages through
+          // the byte-bounded forms below, so each answer fits its line.
+          readAll: async <T>(table: string, filter?: PluginBulkFilter) =>
+            (await bulk.readAllPage<T>(table, filter, null, undefined)).rows,
+          readByKeys: async <T>(
+            table: string,
+            column: string,
+            values: readonly (string | number | boolean)[],
+          ) => (await bulk.readByKeysPage<T>(table, column, values, null, undefined)).rows,
+          readAllPage: bulk.readAllPage,
+          readByKeysPage: bulk.readByKeysPage,
+          distinct: async (table: string, column: string, filter?: PluginBulkFilter) => {
+            const columns = tableColumns("distinct", table);
+            assertDeclared("distinct", table, columns, [column]);
+            return (
+              await run<{ values: Array<string | number | boolean | null> }>(
+                BULK_STORAGE_OPS.distinct,
+                { schema: schemaName, table, columns, column, ...(filter ? { filter } : {}) },
+              )
+            ).values;
+          },
+          insertMany: async (table: string, rows: readonly Record<string, unknown>[]) => {
+            assertAuthoring("insertMany");
+            assertNotUrlTable("insertMany", table);
+            const columns = tableColumns("insertMany", table);
+            assertApprovedWrite("insertMany", table);
+            for (const row of rows) {
+              // An import's row may name its id (tables/imports.ts).
+              assertDeclared(
+                "insertMany",
+                table,
+                columns,
+                Object.keys(row).filter((k) => !(importing && k === "id")),
+              );
+              checkValues("insertMany", table, row);
+            }
+            if (rows.length > BULK_WRITE_MAX)
+              throw new Error(
+                `${scope.label}.insertMany: at most ${BULK_WRITE_MAX} rows per call — split the rows into several calls`,
+              );
+            if (rows.length === 0) return { ids: [] };
+            const stored = await published(
+              table,
+              run<{ ids: string[] }>(BULK_STORAGE_OPS.insertMany, {
+                schema: schemaName,
+                table,
+                columns,
+                rows: rows.map((r) => (rules ? rules.insertValues(table, r) : r)),
+                ...draftOf(table),
+              }),
+            );
+            // Epic #1893 — the mails declared on these inserts, once the rows are stored.
+            if (rules) await sendTeamInsertMails(plugin, infra, invocation, table, rows);
+            return stored;
+          },
+          upsertMany: async (
+            table: string,
+            rows: readonly {
+              readonly key: Record<string, string | number | boolean>;
+              readonly values: Record<string, unknown>;
+            }[],
+            options?: PluginUpsertOptions,
+          ) => {
+            assertAuthoring("upsertMany");
+            assertNotUrlTable("upsertMany", table);
+            const columns = tableColumns("upsertMany", table);
+            assertApprovedWrite("upsertMany", table);
+            for (const r of rows) {
+              assertUpsertKey("upsertMany", columns, r.key, r.values);
+              assertDeclared("upsertMany", table, columns, [
+                ...Object.keys(r.key),
+                ...Object.keys(r.values),
+              ]);
+              checkValues("upsertMany", table, { ...r.key, ...r.values });
+            }
+            if (rows.length > BULK_WRITE_MAX)
+              throw new Error(
+                `${scope.label}.upsertMany: at most ${BULK_WRITE_MAX} rows per call — split the rows into several calls`,
+              );
+            if (rows.length === 0) return [];
+            return (
+              await published(
+                table,
+                run<{ rows: PluginUpsertResult[] }>(BULK_STORAGE_OPS.upsertMany, {
+                  schema: schemaName,
+                  table,
+                  columns,
+                  rows: rows.map((r) => ({
+                    key: rules ? rules.upsertKey(table, r.key) : r.key,
+                    values: r.values,
+                  })),
+                  ifExists: options?.ifExists ?? "update",
+                  ...draftOf(table),
+                }),
+              )
+            ).rows;
+          },
+          deleteMany: async (table: string, ids: readonly string[]) => {
+            assertAuthoring("deleteMany");
+            assertNotUrlTable("deleteMany", table);
+            const columns = tableColumns("deleteMany", table);
+            assertApprovedWrite("deleteMany", table);
+            if (ids.length > BULK_WRITE_MAX)
+              throw new Error(
+                `${scope.label}.deleteMany: at most ${BULK_WRITE_MAX} ids per call — split the list into several calls`,
+              );
+            if (ids.length === 0) return;
+            await published(
+              table,
+              run(BULK_STORAGE_OPS.deleteMany, {
+                schema: schemaName,
+                table,
+                columns,
+                ids: [...ids],
+                ...draftOf(table),
+              }),
+            );
+          },
+          // Epic #1893 — drain a collect or both table now (tables/broker.ts).
+          collectNow: async (table: string) => {
+            tableColumns("collectNow", table);
+            if (!rules?.collects(table))
+              throw new Error(
+                `${scope.label}.collectNow: "${table}" is not a collect or both table of plugin "${plugin.slug}" — only visitor rows are collected`,
+              );
+            if (invocation.origin === "render" || invocation.origin === "visitor")
+              throw new Error(
+                `${scope.label}.collectNow: plugin "${plugin.slug}" cannot collect from a ${invocation.origin} call — collect from a chat tool, the Owner panel, a worker or a batch`,
+              );
+            return collectNowFromBroker(tablesInfra, plugin, table, rules.decl(table), scope.label);
           },
         }
       : {}),
@@ -900,31 +1313,33 @@ function makeScopedQuery(
   return handle;
 }
 
+/**
+ * Epic #1893 — the gateway's handle on the outside twins of the plugin's
+ * tables, for core's declared runs and blocks ({@link PublicRunContext}).
+ * Built only on the public side.
+ */
 function makePluginQuery(
   plugin: LoadedPlugin,
   infra: PluginHostInfra,
   invocation: PluginInvocation,
   publicOperation: PublicOperationDef | undefined,
-  adapter?: DatabaseAdapter,
-  kind?: SandboxKind,
 ): PluginQuery {
+  const tables = plugin.definition.tables;
   return makeScopedQuery(plugin, infra, invocation, {
     label: "ctx.query",
-    schemaLabel: "schema",
-    schemaMap: plugin.definition.schema,
+    schemaMap: outsideSchemaMapOf(tables),
     pool: "public",
+    outside: tables,
     ...(publicOperation ? { publicOperation } : {}),
-    ...(adapter ? { adapter } : {}),
-    ...(kind ? { kind } : {}),
   });
 }
 
 /**
- * #389 — the plugin's OWN cms_admin schema handle. Identical surface to
- * ctx.query, routed through the ADMIN pool with the same per-plugin
- * session vars, reaching only tables declared in `adminSchema` (their
- * RLS policies scope rows to this plugin's id). Attached by
- * makePluginContext only when the manifest holds `cms_admin_schema`.
+ * The plugin's own `tables`: their admin twins in its cms_admin schema,
+ * routed through the ADMIN pool with the per-plugin session vars (their
+ * RLS policies scope rows to this plugin's id). Every plugin holds it
+ * without a grant (epic #1893); makePluginContext attaches it where the
+ * call may read or write the plugin's data.
  */
 function makePluginAdminQuery(
   plugin: LoadedPlugin,
@@ -932,17 +1347,68 @@ function makePluginAdminQuery(
   invocation: PluginInvocation,
   /** #1705 — the call's kind: a change-journal batch's writes are the system's. */
   kind: SandboxKind | undefined,
-): PluginAdminQuery {
+): HostAdminQuery {
+  const rules = tableRulesOf(plugin.definition);
   const handle = makeScopedQuery(plugin, infra, invocation, {
     label: "ctx.adminQuery",
-    schemaLabel: "adminSchema",
-    schemaMap: plugin.definition.adminSchema ?? {},
+    schemaMap: rules.schemaMap,
     pool: "admin",
+    rules,
     ...(kind ? { kind } : {}),
   });
-  const { upsert } = handle;
-  if (!upsert) throw new Error("ctx.adminQuery: the admin pool's handle has no upsert");
-  return { ...handle, upsert };
+  const {
+    upsert,
+    readAll,
+    readByKeys,
+    readAllPage,
+    readByKeysPage,
+    distinct,
+    insertMany,
+    upsertMany,
+    deleteMany,
+    collectNow,
+  } = handle;
+  if (
+    !collectNow ||
+    !upsert ||
+    !readAll ||
+    !readByKeys ||
+    !readAllPage ||
+    !readByKeysPage ||
+    !distinct ||
+    !insertMany ||
+    !upsertMany ||
+    !deleteMany
+  )
+    throw new Error("ctx.adminQuery: the admin pool's handle lacks its private-zone methods");
+  return {
+    ...handle,
+    upsert,
+    readAll,
+    readByKeys,
+    readAllPage,
+    readByKeysPage,
+    distinct,
+    insertMany,
+    upsertMany,
+    deleteMany,
+    collectNow,
+  };
+}
+
+/**
+ * #1843 — a plugin's private-storage handle for a call the host makes on
+ * its behalf (the content feed reads its own rows and stores its answers),
+ * held to the same checks as the plugin's own `ctx.adminQuery`.
+ */
+export function hostAdminQueryFor(
+  plugin: LoadedPlugin,
+  infra: PluginHostInfra,
+  invocation: PluginInvocation,
+  /** #1843 — a draft-feed batch or pass: its writes are derived state (#1705). */
+  kind?: "journal" | "rebuild",
+): HostAdminQuery {
+  return makePluginAdminQuery(plugin, infra, invocation, kind);
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,13 +1497,36 @@ function makePluginTheme(): PluginTheme {
 // ---------------------------------------------------------------------------
 
 /**
- * #1729 — `ctx.changes`: the plugin's own change consumer, asked as the
- * plugin actor (the op answers only about the caller's consumer).
- */
-/**
  * `ctx.imports` (docs/data-imports.md): a shipped plugin that declares
  * import kinds reads their rows. Its own rows, nothing to grant.
  */
+/**
+ * #1880 — `handles` (`{ collections }`, `{ chatTools }`, `{ imports }`) as a
+ * render call of a point that declares its reads gets them: the same names
+ * (a sandboxed plugin sees the same methods), every method refusing. What
+ * they answer is no row the declaration names, so a page built from it
+ * would not follow its change; the refusal fails the call even when the
+ * plugin catches it (render-gate.ts `refusals`).
+ */
+export function refusedInDeclaredRender<T extends object>(handles: T, gate: RenderGate): T {
+  const wrap = (value: unknown, path: string): unknown => {
+    if (typeof value === "function")
+      return () => {
+        throw gate.refuse(
+          `render point ${gate.declaration} of plugin "${gate.pluginSlug}": ctx.${path}() is not read in a render that declares its reads — what it answers is no row renderOwnRows declares, so no page would follow its change; read it in a tool or worker and keep the result in a declared table`,
+        );
+      };
+    if (value !== null && typeof value === "object")
+      return Object.freeze(
+        Object.fromEntries(
+          Object.entries(value).map(([k, v]) => [k, wrap(v, path ? `${path}.${k}` : k)]),
+        ),
+      );
+    return value;
+  };
+  return Object.fromEntries(Object.entries(handles).map(([k, v]) => [k, wrap(v, k)])) as T;
+}
+
 function importsHandle(
   plugin: LoadedPlugin,
   infra: PluginHostInfra,
@@ -1059,40 +1548,39 @@ function importsHandle(
   };
 }
 
-function makePluginChanges(plugin: LoadedPlugin, infra: PluginHostInfra): PluginChanges {
+/** #1843 — `ctx.feed`: the plugin asks for its own full pass (`content_feed.request_pass`). */
+function makePluginFeed(plugin: LoadedPlugin, infra: PluginHostInfra): PluginFeed {
   return Object.freeze({
-    cursorState: async () => {
-      registerPluginChangeOps(infra.registry);
+    requestFullPass: async () => {
       const r = await execute(
         infra.registry,
         infra.adapter,
         {
           actorId: plugin.pluginActorId,
           actorKind: "plugin",
-          requestId: `plugin-${plugin.slug}`,
           pluginId: plugin.pluginId,
+          requestId: `plugin-${plugin.slug}-feed`,
         },
-        "plugin_changes.cursor_state",
+        "content_feed.request_pass",
         {},
       );
       if (!r.ok) {
         const reason = "message" in r.error ? String(r.error.message) : r.error.kind;
-        throw new Error(`ctx.changes.cursorState() failed: ${reason}`);
+        throw new Error(`ctx.feed.requestFullPass() failed: ${reason}`);
       }
-      return r.value as { readonly continuous: boolean };
     },
   });
 }
 
 /** How a plugin's `ctx.cms` is bound beyond its invocation. */
 export interface PluginCmsOptions {
-  readonly liveUrls?: LiveBuildUrls;
   /** The call's kind when its origin does not say it (MakePluginContextOpts.sandboxKind). */
   readonly kind?: SandboxKind;
   /**
    * The operations the Owner approved for this artifact's `cms_admin`
-   * receipt (its `constraints.operations`). Absent for a plugin whose
-   * receipt carries no allowlist (a shipped plugin).
+   * receipt (its `constraints.operations`), or the ones a shipped
+   * plugin's manifest names there. Absent for a shipped plugin that names
+   * none.
    */
   readonly allowed?: ReadonlySet<string>;
 }
@@ -1133,7 +1621,13 @@ export function pluginCmsRefusal(
     return `${call}: the operation declares no pluginAccess, so no plugin may call it — this is a fault in Caelo; report it with bug_report`;
   }
   if (access === "handle") {
-    return `${call}: this operation backs one of the plugin's own handles (ctx.adminQuery, ctx.privateFiles, ctx.config, ctx.changes, ctx.email, …); call it through that handle`;
+    return `${call}: this operation backs one of the plugin's own handles (ctx.adminQuery, ctx.privateFiles, ctx.config, ctx.feed, ctx.email, …); call it through that handle`;
+  }
+  // #1843 — a feed handler receives what it subscribed to; Caelo reads it
+  // once for every plugin of the chunk. A read of its own would make the
+  // plugin's cost grow with every batch and retry again.
+  if (invocation.origin === "feed") {
+    return `${call}: a content-feed handler reads no core content itself — it receives what plugin "${slug}" subscribed to. Add what it needs to the subscription (contentFeed.subscriptions[].details, or runInputs), or name it in the answer's needs: Caelo fetches it for the whole chunk and calls the handler again with it`;
   }
   if (options.allowed && !options.allowed.has(opName)) {
     return `${call}: not among the operations the Owner approved for plugin "${slug}" (capabilityConstraints.cms_admin.operations) — add it there and ship a new version for the Owner to approve`;
@@ -1162,7 +1656,6 @@ function makePluginCms(
   invocation: PluginInvocation,
   options: PluginCmsOptions,
 ): PluginCms {
-  const { liveUrls } = options;
   const branch = invocation.chatBranchId
     ? {
         chatBranchId: invocation.chatBranchId,
@@ -1178,38 +1671,44 @@ function makePluginCms(
       registerPluginChangeOps(infra.registry);
       const refused = pluginCmsRefusal(infra.registry, plugin.slug, opName, invocation, options);
       if (refused) throw new Error(refused);
-      // #1390 — counted per plugin and operation for plugin health; never acted on.
-      const r = await timedPluginOpCall(plugin.slug, opName, () =>
-        execute(
-          infra.registry,
-          infra.adapter,
-          {
-            actorId: plugin.pluginActorId,
-            actorKind: "plugin",
-            requestId: `plugin-${plugin.slug}`,
-            pluginId: plugin.pluginId,
-            ...branch,
-            ...(invocation.origin === "render" && invocation.siteBaseUrl
-              ? { renderSiteBaseUrl: invocation.siteBaseUrl }
-              : {}),
-            ...(invocation.origin === "render" && invocation.importView
-              ? { renderImportView: invocation.importView }
-              : {}),
-            ...(liveUrls ? { renderLiveUrls: liveUrls } : {}),
-          },
-          opName,
-          input as unknown,
-        ),
-      );
-      if (!r.ok) {
-        const reason = "message" in r.error ? (r.error as { message: string }).message : "";
-        const failure = new Error(
-          `ctx.cms.call("${opName}") failed: ${r.error.kind}${reason ? `: ${reason}` : ""}`,
+      // #1880 — a declared render point asks core only what it declares.
+      const gate = renderGateOf(invocation);
+      gate?.coreRead(opName, input);
+      // #1878 — a build's per-page render call that asks core for data.
+      invocationReads(invocation)?.coreOp(plugin.pluginId, plugin.slug, opName);
+      const run = async (): Promise<Output> => {
+        // #1390 — counted per plugin and operation for plugin health; never acted on.
+        const r = await timedPluginOpCall(plugin.slug, opName, () =>
+          execute(
+            infra.registry,
+            infra.adapter,
+            {
+              actorId: plugin.pluginActorId,
+              actorKind: "plugin",
+              requestId: `plugin-${plugin.slug}`,
+              pluginId: plugin.pluginId,
+              ...branch,
+              ...(invocation.origin === "render" && invocation.siteBaseUrl
+                ? { renderSiteBaseUrl: invocation.siteBaseUrl }
+                : {}),
+            },
+            opName,
+            input as unknown,
+          ),
         );
-        if (reason.startsWith(LIVE_BUILD_REFUSAL)) liveUrls?.refusals.add(failure);
-        throw failure;
-      }
-      return r.value as Output;
+        if (!r.ok) {
+          const reason = "message" in r.error ? (r.error as { message: string }).message : "";
+          throw new Error(
+            `ctx.cms.call("${opName}") failed: ${r.error.kind}${reason ? `: ${reason}` : ""}`,
+          );
+        }
+        return r.value as Output;
+      };
+      // #1880 — a declared render call's site-wide core read is read once per pass.
+      if (!gate) return run();
+      const answer = async (): Promise<Output> => gate.coreAnswer(opName, await run());
+      const siteWide = RENDER_CORE_READS[opName]?.site !== undefined;
+      return passCoreRead(invocation, plugin.pluginId, siteWide, opName, input, answer);
     },
   };
 }

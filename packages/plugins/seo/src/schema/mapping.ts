@@ -24,7 +24,7 @@ import {
   type SourceKind,
 } from "./types.js";
 
-/** The plugin's table of mappings (its `adminSchema`). */
+/** The plugin's table of mappings (one of its `tables`). */
 export const MAPPINGS_TABLE = "type_mappings";
 
 /** One role's source: `prop:<name>` or a core field. */

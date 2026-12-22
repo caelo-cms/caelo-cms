@@ -369,6 +369,51 @@ describe("updatePageState (#861): one state, one primary action", () => {
     );
   });
 
+  it("#2021 scheduled: no promised time while the last check failed; the release stays to install by hand", () => {
+    const failure = {
+      at: minutesAgo(4),
+      message: "GitHub is limiting how often this server may ask until 17:40 UTC.",
+    };
+    const s = updatePageState(
+      input({
+        scheduler: WAITING,
+        status: {
+          installedVersion: INSTALLED,
+          latestVersion: LATEST,
+          upgradeAvailable: true,
+          checkedAt: minutesAgo(4),
+          listedAt: minutesAgo(64),
+          checkFailure: failure,
+          infraChange: false,
+        },
+      }),
+    );
+    // The scheduler installs nothing from this list, so no "installs automatically on …".
+    expect(s.kind).toBe("update_available");
+    expect(s.sentence).not.toContain("installs automatically on");
+    expect(s.action).toMatchObject({ kind: "install", version: LATEST });
+    expect(s.checkNote).toContain("last check for new releases failed 4 min ago");
+  });
+
+  it("#1910 scheduled: names an older release the scheduler installs first, and skips that one", () => {
+    const NEWEST = "0.10.55";
+    const newest = { status: { ...input({}).status, latestVersion: NEWEST } };
+    const s = updatePageState(input({ ...newest, scheduler: { ...WAITING, lastVersion: LATEST } }));
+    expect(s.kind).toBe("scheduled");
+    expect(s.sentence).toBe(`v${LATEST} installs automatically on Oct 20 at 03:00 UTC.`);
+    expect(s.detail).toContain(`v${NEWEST} is the newest release`);
+    expect(s.action).toEqual({
+      kind: "install",
+      version: NEWEST,
+      label: `Install v${NEWEST} now…`,
+    });
+    expect(s.secondary).toEqual({ kind: "skip", version: LATEST });
+    // Not newer than what runs: no promise.
+    expect(
+      updatePageState(input({ ...newest, scheduler: { ...WAITING, lastVersion: INSTALLED } })).kind,
+    ).toBe("update_available");
+  });
+
   it("#868 scheduled: offers Skip this time next to Install now, to the Owner only", () => {
     const s = updatePageState(input({ scheduler: WAITING }));
     expect(s.secondary).toEqual({ kind: "skip", version: LATEST });
@@ -446,7 +491,62 @@ describe("updatePageState (#861): one state, one primary action", () => {
     expect(never.action).toEqual({ kind: "check_now" });
     const failed = updatePageState(input({ status: { ...upToDate, latestVersion: null } }));
     expect(failed.badge.label).toBe("Last check failed");
-    expect(failed.sentence).toContain("couldn't reach GitHub");
+    expect(failed.sentence).toBe(
+      "Caelo couldn't check for new releases, so it doesn't know whether there is a new release. It tries again within the hour.",
+    );
+    expect(failed.checkNote).toBeNull();
+  });
+
+  const LIMITED = {
+    at: minutesAgo(4),
+    message:
+      "GitHub is limiting how often this server may ask until 17:40 UTC. Caelo checks again by itself every hour.",
+  };
+
+  it("#2021: a failed check keeps the update on offer and says what it stands on", () => {
+    // An earlier check found the release; the last one was refused.
+    const s = updatePageState(
+      input({
+        status: {
+          installedVersion: INSTALLED,
+          latestVersion: LATEST,
+          upgradeAvailable: true,
+          checkedAt: minutesAgo(4),
+          listedAt: minutesAgo(64),
+          checkFailure: LIMITED,
+          infraChange: false,
+        },
+      }),
+    );
+    expect(s.kind).toBe("update_available");
+    expect(s.action).toMatchObject({ kind: "install", version: LATEST });
+    expect(s.checkNote).toBe(
+      `Caelo's last check for new releases failed 4 min ago: ${LIMITED.message} This is what the check 1 h ago found; a newer release may be out.`,
+    );
+    // The same state without the failure carries no note.
+    expect(updatePageState(input()).checkNote).toBeNull();
+  });
+
+  it("#2021: nothing newer as of an earlier check is not 'up to date' after a failed one", () => {
+    const s = updatePageState(
+      input({
+        status: {
+          ...upToDate,
+          checkedAt: minutesAgo(4),
+          listedAt: minutesAgo(64),
+          checkFailure: LIMITED,
+        },
+      }),
+    );
+    expect(s.kind).toBe("unknown");
+    expect(s.badge.label).toBe("Last check failed");
+    expect(s.sentence).toBe(
+      "Caelo couldn't check for new releases, so it doesn't know whether a release came out since its check 1 h ago. It tries again within the hour.",
+    );
+    // The reason GitHub gave, once: as the state's detail, not as a note too.
+    expect(s.detail).toBe(LIMITED.message);
+    expect(s.checkNote).toBeNull();
+    expect(s.action).toEqual({ kind: "check_now" });
   });
 
   it("unknown: a day-old 'up to date' is no longer claimed (the check isn't running)", () => {
@@ -525,5 +625,85 @@ describe("section summaries (#861)", () => {
     expect(
       historySummary([{ requestedAt: "2026-10-17T09:12:00.000Z", status: "succeeded" }], [], false),
     ).toBe("Last attempt Oct 17 at 09:12 UTC: installed · 1 entry");
+  });
+});
+
+describe("updatePageState — the way to the newest release (#1993)", () => {
+  const base: UpdatePageInput = {
+    canInstall: true,
+    canUpgrade: true,
+    status: {
+      installedVersion: "0.12.22",
+      latestVersion: "0.12.32",
+      upgradeAvailable: true,
+      checkedAt: minutesAgo(2),
+      infraChange: true,
+    },
+    request: null,
+    events: [],
+    deadRunLogsUrl: null,
+    deadRunContinuable: false,
+    scheduler: {
+      lastRunAt: null,
+      lastAction: null,
+      lastVersion: null,
+      lastWaitUntil: null,
+      skippedVersion: null,
+    },
+    policy: { mode: "notify", paused: false, pausedUntil: null, updatedAt: minutesAgo(600) },
+    now: NOW,
+    installRoute: "in_product",
+    selfHosted: false,
+    convergeJob: true,
+    breakGlassAvailable: true,
+  };
+  const withPath = (updatePath: NonNullable<UpdatePageInput["status"]["updatePath"]>) => ({
+    ...base,
+    status: { ...base.status, updatePath },
+  });
+
+  it("names the stepping stone before the click, with the one Install button", () => {
+    const s = updatePageState(withPath({ via: ["0.12.28"] }));
+    expect(s.kind).toBe("update_available");
+    expect(s.action).toEqual({ kind: "install", version: "0.12.32", label: "Install v0.12.32…" });
+    expect(s.detail).toContain("installs v0.12.28 first, then v0.12.32, one after the other");
+  });
+
+  it("says up front that it stops at the stone for plugin approvals (#1993)", () => {
+    const s = updatePageState(withPath({ via: ["0.12.28"], holdForPlugins: ["forms", "search"] }));
+    expect(s.detail).toContain(
+      "installs v0.12.28, then asks you to approve the changes v0.12.32 makes to shipped plugins (forms, search); after that, Update installs v0.12.32",
+    );
+  });
+
+  it("after the stop: the stone is installed, approve below, then Update", () => {
+    const s = updatePageState({
+      ...base,
+      status: { ...base.status, installedVersion: "0.12.28" },
+      request: {
+        status: "refused",
+        targetVersion: "0.12.32",
+        fromVersion: "0.12.22",
+        statusReason: "Caelo 0.12.28 is installed and serves. …",
+        refusalCodes: ["plugin-approval"],
+      },
+    });
+    expect(s.sentence).toBe(
+      "v0.12.28 is installed. Approve the plugin changes below, then Update installs v0.12.32.",
+    );
+    expect(s.action).toEqual({ kind: "install", version: "0.12.32", label: "Install v0.12.32…" });
+  });
+
+  it("a direct update says nothing about a way", () => {
+    const s = updatePageState(withPath({ via: [] }));
+    expect(s.detail ?? "").not.toContain("first, then");
+  });
+
+  it("no way from here: no Install button, and the reason names the step that exists", () => {
+    const blocked =
+      "v0.12.32 applies directly only over v0.12.25 or newer, and no release between v0.12.22 and v0.12.32 applies over v0.12.22. Caelo has to publish a release that bridges the gap; the next release check offers it here.";
+    const s = updatePageState(withPath({ blocked }));
+    expect(s.action).toEqual({ kind: "none" });
+    expect(s.detail).toBe(blocked);
   });
 });

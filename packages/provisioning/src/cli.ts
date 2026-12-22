@@ -72,6 +72,7 @@ import {
   COMPOSE_STAGING_GATEWAY_UPSTREAM,
   type ComposeImages,
   composeProjectName,
+  GATEWAY_MAIL_DIR,
   generateDockerCompose,
   isPublishablePort,
   MEDIA_DIR,
@@ -374,16 +375,21 @@ function emitComposeFiles(cfg: CaeloConfig): void {
     // #1654 — the visitor AI's key per environment; no key until the Owner stores one.
     `${VISITOR_AI_DIR}/live`,
     `${VISITOR_AI_DIR}/staging`,
+    // #1896 — the gateways' mail key per environment, likewise.
+    `${GATEWAY_MAIL_DIR}/live`,
+    `${GATEWAY_MAIL_DIR}/staging`,
   ]) {
     mkdirSync(resolve(CAELO_DIR, dir), { recursive: true });
   }
-  for (const environment of ["live", "staging"]) {
-    const key = resolve(CAELO_DIR, VISITOR_AI_DIR, environment, "key.json");
-    // Created once and never overwritten: a stored key stays (exclusive create).
-    try {
-      writeFileSync(key, "{}", { mode: 0o640, flag: "wx" });
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+  for (const keyDir of [VISITOR_AI_DIR, GATEWAY_MAIL_DIR]) {
+    for (const environment of ["live", "staging"]) {
+      const key = resolve(CAELO_DIR, keyDir, environment, "key.json");
+      // Created once and never overwritten: a stored key stays (exclusive create).
+      try {
+        writeFileSync(key, "{}", { mode: 0o640, flag: "wx" });
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      }
     }
   }
 }
@@ -1698,7 +1704,7 @@ async function serveStagingHost(
   }
   if (edge.domainMappingKept) {
     console.log(
-      `${host} still points at its old Cloud Run route, which stays until those records are set; the next upgrade removes it.`,
+      `${host} still points at its old Cloud Run route, which stays, sending visitors on to the staging site, until those records are set; the next upgrade after that removes it.`,
     );
   }
   console.log(

@@ -240,8 +240,24 @@ async function save(page: Page, testId: string): Promise<void> {
   expect(response.ok(), await response.text()).toBe(true);
 }
 
-test("edit a menu: add, nest, reorder, save", async ({ page }) => {
+test("edit a menu: add, nest, reorder, save", async ({ page, browser }) => {
   await login(page, "dev-owner@example.com", "dev owner password");
+
+  // Until the page is hydrated the tree's buttons do nothing, so the server
+  // renders them disabled: a click waits for them instead of being lost (on
+  // a busy machine "Add menu entry" was clicked before hydration and the
+  // entry form never came).
+  const serverOnly = await browser.newContext({
+    javaScriptEnabled: false,
+    storageState: await page.context().storageState(),
+  });
+  const unhydrated = await serverOnly.newPage();
+  await unhydrated.goto(`${BASE}/content/lists/${MENU}`);
+  await expect(
+    unhydrated.getByRole("button", { name: "Add menu entry", exact: true }),
+  ).toBeDisabled();
+  await serverOnly.close();
+
   await page.goto("/content/lists");
   await expect(page.getByRole("link", { name: "E2E main menu" })).toBeVisible();
   await page.getByRole("link", { name: "E2E main menu" }).click();
@@ -278,35 +294,32 @@ test("edit a menu: add, nest, reorder, save", async ({ page }) => {
   await expect(entries).toHaveCount(3);
   await expect(entries.first()).toContainText("Blog");
 
-  // Drag and drop: drag "Docs" (with its nested "Guides") above "Blog".
-  // Upward on purpose: while dragging, the library moves a placeholder
-  // and animates the rows (FLIP). Aiming at the bottom edge of "Docs"
-  // (the earlier version) put the pointer over the nested "Guides" zone
-  // once the rows shifted, so "Blog" sometimes landed INSIDE "Docs".
-  // Dragging up, the shifted pointer lies inside the placeholder itself.
+  // Drag and drop: drag "Docs" (with its nested "Guides") onto "Blog"'s row,
+  // which places it above "Blog".
+  //
+  // The rows are server-rendered, so the checks above pass before the page
+  // is hydrated (in CI run 47328095845 the zone still had no drag handlers
+  // 20 ms after `load`). svelte-dnd-action gives a row the grab cursor in the
+  // same step that attaches its pointer handler: wait for it before pressing.
+  //
+  // The library decides where the drop goes from the pointer
+  // (ListTreeLevel's `useCursorForDetection`), sampled about every 130 ms, and
+  // it skips a sample less than 10 px away from the last one it decided on.
+  // So the pointer ends more than 10 px inside the target: in the middle of
+  // Blog's row (16 px from either edge) and, all the way, in the 24 px strip
+  // left of the indented child lists. Whichever sample the move ends on, the
+  // last decision is then made on Blog's row.
   const docsId = await row("Docs").getAttribute("data-entry-id");
-  const docs = row("Docs").locator("div").first();
-  const blog = row("Blog").locator("div").first();
-  const from = await docs.boundingBox();
-  const to = await blog.boundingBox();
+  const from = await row("Docs").locator("div").first().boundingBox();
+  const to = await row("Blog").locator("div").first().boundingBox();
   if (!from || !to || !docsId) throw new Error("rows have no box");
-  await page.mouse.move(from.x + 10, from.y + from.height / 2);
+  await expect(row("Docs")).toHaveCSS("cursor", "grab");
+  const x = from.x + 12;
+  await page.mouse.move(x, from.y + from.height / 2);
   await page.mouse.down();
-  await page.mouse.move(from.x + 10, from.y + from.height / 2 - 5, { steps: 5 });
-  await page.mouse.move(to.x + 10, to.y + 2, { steps: 15 });
-  // svelte-dnd-action places the placeholder from the rows' rectangles at
-  // each pointermove. When the last move lands while the rows are still in
-  // their FLIP animation, it measured mid-flight rectangles and nothing
-  // re-evaluates once they settle — the placeholder stays where it was
-  // (Playwright smoke on PR #1143 head 941091866). So keep nudging the
-  // pointer (1 px) until the placeholder sits first on the top level, and
-  // release only then.
+  await page.mouse.move(x, to.y + to.height / 2, { steps: 15 });
+  // Release only once the placeholder sits first on the top level.
   const firstTop = page.locator("ul[aria-label='Entries'] > li").first();
-  for (let i = 0; i < 40; i++) {
-    if ((await firstTop.getAttribute("data-entry-id")) === docsId) break;
-    await page.waitForTimeout(50);
-    await page.mouse.move(to.x + 10, to.y + 2 - (i % 2), { steps: 1 });
-  }
   await expect(firstTop).toHaveAttribute("data-entry-id", docsId);
   await page.mouse.up();
   await expect(page.getByTestId("save-list")).toBeEnabled();

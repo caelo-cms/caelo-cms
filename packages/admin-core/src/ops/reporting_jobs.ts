@@ -409,6 +409,7 @@ export const finishReportingJobOp = defineOperation({
 
 export const listExpiredReportingJobsOp = defineOperation({
   name: "reporting_jobs.list_expired",
+  readOnly: true,
   readScope: "request",
   // Why system-only: the tick's backstop reads it to restart dead jobs.
   actorScope: ["system"],

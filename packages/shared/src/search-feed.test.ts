@@ -2,8 +2,11 @@
 
 import { describe, expect, it } from "bun:test";
 import {
+  FINGERPRINT_VERSION,
   indexNowKeyFile,
+  isAnnouncedKind,
   isPublicSiteHost,
+  notLiveDate,
   pageChangeSchema,
   siteFeedLink,
   siteFeedTitle,
@@ -57,6 +60,7 @@ describe("pageChangeSchema", () => {
     kind: "changed",
     url: "https://example.com/a/",
     fingerprint: "a".repeat(64),
+    fingerprintVersion: 2,
     pluginFingerprint: null,
     title: "A",
     summary: "",
@@ -111,5 +115,60 @@ describe("pageChangeSchema", () => {
       false,
     );
     expect(pageChangeSchema.safeParse({ ...change, fingerprint: null }).success).toBe(false);
+  });
+});
+
+describe("isAnnouncedKind", () => {
+  it("announces what changed live, never a new date or a new fingerprint formula", () => {
+    expect(isAnnouncedKind("changed")).toBe(true);
+    expect(isAnnouncedKind("added")).toBe(true);
+    expect(isAnnouncedKind("baseline")).toBe(false);
+    expect(isAnnouncedKind("redated")).toBe(false);
+    expect(isAnnouncedKind("rehashed")).toBe(false);
+  });
+
+  it("refuses a fingerprint of a formula this release does not know", () => {
+    const change = {
+      pageId: "11111111-1111-4111-8111-111111111111",
+      kind: "rehashed",
+      url: "https://example.com/a/",
+      fingerprint: "a".repeat(64),
+      fingerprintVersion: FINGERPRINT_VERSION,
+      pluginFingerprint: null,
+      title: "A",
+      summary: "",
+      prevUrl: "https://example.com/a/",
+      changedAt: "2026-11-20T12:00:00.000Z",
+    };
+    expect(pageChangeSchema.safeParse(change).success).toBe(true);
+    expect(
+      pageChangeSchema.safeParse({ ...change, fingerprintVersion: FINGERPRINT_VERSION + 1 })
+        .success,
+    ).toBe(false);
+  });
+});
+
+describe("notLiveDate (#1954)", () => {
+  const RUN = "2026-12-09T10:00:00.000Z";
+
+  it("is the page's last content change when it is before the run's start", () => {
+    expect(notLiveDate("2026-12-01T08:30:00.123Z", RUN)).toBe("2026-12-01T08:30:00.123Z");
+    expect(notLiveDate(new Date("2026-12-01T08:30:00.123Z"), new Date(RUN))).toBe(
+      "2026-12-01T08:30:00.123Z",
+    );
+  });
+
+  it("is the run's start for a page edited while the build runs", () => {
+    expect(notLiveDate("2026-12-09T10:00:00.500Z", RUN)).toBe(RUN);
+  });
+
+  it("does not move with the run: the same page shows the same date at every Stage", () => {
+    expect(notLiveDate("2026-12-01T08:30:00.000Z", RUN)).toBe(
+      notLiveDate("2026-12-01T08:30:00.000Z", "2026-12-24T18:00:00.000Z"),
+    );
+  });
+
+  it("refuses what is not a date", () => {
+    expect(() => notLiveDate("", RUN)).toThrow("not a date");
   });
 });

@@ -43,6 +43,11 @@ export const stageOrderInputSchema = z
   .object({
     chatSessionIds: z.array(z.string().uuid()).min(1),
     stagedBy: stagedBySchema,
+    /** #1881 — "Build everything again", with its reason. */
+    rebuildAll: z
+      .object({ reason: z.string().trim().min(3).max(500) })
+      .strict()
+      .optional(),
   })
   .strict();
 

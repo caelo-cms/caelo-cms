@@ -11,13 +11,16 @@
  *   home page; editing it re-writes only that page's document;
  * - the Stage audit runs the test queries: a pinned result that is not
  *   first is an error, an expected page outside the first results a warning;
- * - the learning batch turns counted searches into a popular-query
- *   candidate and an insight; approving the candidate bakes it into the
- *   results page's region.
+ * - the learning batch collects the counted searches and turns the live
+ *   site's into a popular-query candidate and an insight (the staging
+ *   site's are test data: listed, marked, never learned from); an approved
+ *   query is page data of the results page from the next Stage on, shown
+ *   by the shipped results template only while counting is on (manifest
+ *   format 2, epic #1893).
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -29,27 +32,27 @@ import {
 } from "@caelo-cms/collection-index";
 import {
   bootstrap,
-  MAIN_RENDER,
-  renderInvocation,
   resetCollectionStores,
   resetPluginHost,
   resetPluginHostSync,
+  runContentFeedPasses,
   runPluginOperation,
-  runPluginStaticRender,
   syncPluginHost,
 } from "@caelo-cms/plugin-host";
 import siteSearch from "@caelo-cms/plugin-site-search";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { SQL } from "bun";
+import { collectionGateProblem } from "../collections/promote.js";
 import { setDeployBridge } from "../ops/deploy.js";
 import type { BatchRun } from "../plugin-batches/ops.js";
 import { stagingPublicAdapter } from "../public-projection.js";
 import { registerAdminOps } from "../register.js";
 import { inProcessJobLauncher } from "../reporting-jobs/in-process.js";
-import { setInProcessJobLauncher } from "../reporting-jobs/launcher.js";
+import { setInProcessJobLauncher, startReportingJob } from "../reporting-jobs/launcher.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
+import { clearStagedPageStore } from "./fixtures/staged-page-store.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -118,8 +121,10 @@ async function wipe(): Promise<void> {
   await sqlSystem(async (tx) => {
     await tx`DELETE FROM collection_changes`;
     await tx`DELETE FROM collection_releases`;
-    await tx`DELETE FROM plugin_page_observations`;
-    await tx`DELETE FROM plugin_page_observers`;
+    await tx`DELETE FROM plugin_feed_deliveries`;
+    await tx`DELETE FROM plugin_feed_states`;
+    await clearStagedPageStore(tx);
+    await tx`DELETE FROM stage_page_store`;
     await tx`DELETE FROM plugin_module_counts`;
     await tx`DELETE FROM plugin_batch_runs`;
     await tx`DELETE FROM quality_audit_runs`;
@@ -136,6 +141,9 @@ async function wipe(): Promise<void> {
     await tx`DELETE FROM pages WHERE slug LIKE 't1651-x%'`;
     await tx`DELETE FROM modules WHERE slug = 't1651-banner'`;
     await tx`DELETE FROM modules WHERE slug IN (${MOD}, ${TEASER})`;
+    // The copies of the shipped results template.
+    await tx`DELETE FROM page_modules WHERE module_id IN (SELECT id FROM modules WHERE slug LIKE 'search-results%')`;
+    await tx`DELETE FROM modules WHERE slug LIKE 'search-results%'`;
     await tx`DELETE FROM template_blocks WHERE template_id IN (SELECT id FROM templates WHERE slug = ${TPL})`;
     await tx`DELETE FROM templates WHERE slug = ${TPL}`;
     await tx`DELETE FROM audit_events WHERE actor_id IN (SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${SLUG}))`;
@@ -265,7 +273,48 @@ async function seed(): Promise<void> {
     });
 }
 
+/**
+ * A Stage as an operator sees it after the scheduler tick ran: a plugin
+ * whose settings moved is caught up by its full pass first (#1843), and
+ * the Stage indexes what the pass wrote. Before the first Stage the pass
+ * waits for one to read the pages.
+ */
 async function stage(): Promise<string> {
+  const pass = await runContentFeedPasses({ deadline: Date.now() + 120_000 });
+  expect(pass.failed).toEqual({});
+  if (pass.waitingForStage) {
+    // #1843 — the plugin was not caught up when this Stage was built: its
+    // index waits for the full pass, which delivers into it, and this
+    // Stage's index is built then: no second Stage.
+    const runId = await build({ catchingUp: true });
+    await catchUpInto(runId);
+    return runId;
+  }
+  return build();
+}
+
+/** The tick's content-feed task: the passes, then the index of the Stage that waited for them. */
+async function catchUpInto(runId: string): Promise<void> {
+  const after = await runContentFeedPasses({ deadline: Date.now() + 120_000 });
+  expect(after.failed).toEqual({});
+  expect(after.indexRuns).toEqual([runId]);
+  for (const id of after.indexRuns)
+    await startReportingJob({ adapter, registry }, "collection_index", id);
+  await indexed(runId);
+}
+
+/** Waits until the run's index job built every collection; throws on a failed one. */
+async function indexed(runId: string): Promise<void> {
+  for (let i = 0; i < 1200; i++) {
+    const s = await ok<{ collections: { state: string }[] }>("collections.run_state", { runId });
+    if (s.collections.length > 0 && s.collections.every((c) => c.state === "ready")) return;
+    if (s.collections.some((c) => c.state === "failed")) throw new Error(JSON.stringify(s));
+    await Bun.sleep(50);
+  }
+  throw new Error("the index job did not finish");
+}
+
+async function build(opts: { readonly catchingUp?: boolean } = {}): Promise<string> {
   const staged = await ok<{ runId: string }>("deploy.trigger", {
     targetName: "staging",
     repoRoot: root,
@@ -275,10 +324,17 @@ async function stage(): Promise<string> {
              VALUES (${staged.runId}::uuid, ${SYSTEM_ACTOR_ID}::uuid, 'passed', '{"auditNeeded":true,"reasons":[],"skipped":[]}'::jsonb, now())`;
   });
   for (let i = 0; i < 1200; i++) {
-    const s = await ok<{ collections: { state: string }[] }>("collections.run_state", {
-      runId: staged.runId,
-    });
+    const s = await ok<{ collections: { state: string; error?: string | null }[] }>(
+      "collections.run_state",
+      {
+        runId: staged.runId,
+      },
+    );
     if (s.collections.length > 0 && s.collections.every((c) => c.state !== "pending")) {
+      if (opts.catchingUp) {
+        expect(s.collections.every((c) => c.state === "waiting")).toBe(true);
+        return staged.runId;
+      }
       if (s.collections.some((c) => c.state === "failed")) throw new Error(JSON.stringify(s));
       return staged.runId;
     }
@@ -302,6 +358,47 @@ async function preview(query: string): Promise<Hit[]> {
   const r = await plugin<{ state: string; hits: Hit[] }>("preview", { query, lang: "de" });
   expect(r.state).toBe("ready");
   return r.hits;
+}
+
+/** One page of the last staging build, as visitors of the staging site get it. */
+async function stagedPage(pageId: string): Promise<string> {
+  const dir = join(root, "output", "staging", "current");
+  const manifest = JSON.parse(await readFile(join(dir, "routing-manifest.json"), "utf8")) as {
+    pages: { pageId?: string; outputPath: string }[];
+  };
+  const page = manifest.pages.find((p) => p.pageId === pageId);
+  if (!page) throw new Error(`page ${pageId} is not in the staging routing manifest`);
+  return readFile(join(dir, page.outputPath), "utf8");
+}
+
+/**
+ * Searches as the gateway's `record` inserts them: as a visitor, into the
+ * outside twin of the live or the staging site's public database.
+ */
+async function visitorSearches(
+  site: "live" | "staging",
+  rows: ReadonlyArray<{ text: string; day: string; results: number }>,
+): Promise<void> {
+  const url =
+    site === "live" ? process.env.PUBLIC_DATABASE_URL : process.env.PUBLIC_STAGING_DATABASE_URL;
+  if (!url) throw new Error("public DB URLs required");
+  const pluginId = await sqlSystem(
+    async (tx) =>
+      ((await tx`SELECT id::text AS id FROM plugins WHERE slug = ${SLUG}`) as { id: string }[])[0]
+        ?.id as string,
+  );
+  const sql = new SQL(url);
+  try {
+    await sql.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'visitor'");
+      await tx`SELECT set_config('caelo.plugin_id', ${pluginId}, true)`;
+      for (const r of rows)
+        await tx`INSERT INTO plugin_site_search.search_events (kind, text, lang, day, results, target, previous)
+                 VALUES ('search', ${r.text}, 'de', ${r.day}, ${r.results}, NULL, NULL)`;
+    });
+  } finally {
+    await sql.end();
+  }
 }
 
 async function list(slug: string, type: string, items: unknown[]): Promise<string> {
@@ -431,38 +528,46 @@ describe("the site search (#1651)", () => {
     expect((await preview("Team"))[0]).toMatchObject({ url: `/${PAGES[1]}`, pinned: true });
   });
 
-  it("learns from counted searches and bakes an approved popular query into the results page", async () => {
-    await ok("plugin_config.update", {
-      pluginSlug: SLUG,
-      patch: { results_page: pageIds.get("t1651-team") },
+  it("learns from the live site's searches; an approved query is page data of the results page from the next Stage on", async () => {
+    const resultsPage = pageIds.get("t1651-team") as string;
+    await ok("plugin_config.update", { pluginSlug: SLUG, patch: { results_page: resultsPage } });
+    // The shipped results section, copied onto the results page in one call.
+    const copy = await ok<{ moduleId: string }>("modules.insert_from_plugin_template", {
+      plugin: SLUG,
+      template: "search-results",
+      displayName: "Suchergebnisse",
+      place: {
+        target: { kind: "pages", pageIds: [resultsPage] },
+        blockName: "content",
+        position: "bottom",
+        values: { no_results: "Nichts gefunden.", more_label: "Mehr" },
+      },
     });
-    const pluginId = await sqlSystem(
-      async (tx) =>
-        ((await tx`SELECT id::text AS id FROM plugins WHERE slug = ${SLUG}`) as { id: string }[])[0]
-          ?.id as string,
+    expect(copy.moduleId).toBeTruthy();
+    const day = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10);
+    await visitorSearches("live", [
+      ...[0, 0, 1, 2, 2].map((d, i) => ({ text: "Preise Agentur", day: day(d), results: i + 1 })),
+      ...[0, 1, 2].map((d) => ({ text: "Rabattcode", day: day(d), results: 0 })),
+    ]);
+    // Asked often on the staging site too: test data, never a candidate.
+    await visitorSearches(
+      "staging",
+      [0, 0, 1, 2, 2].map((d) => ({ text: "Nur zum Testen", day: day(d), results: 2 })),
     );
-    // The rows the gateway's `record` writes, as the plugin's actor on the public database.
-    await sqlSystem(async (tx) => {
-      await tx.unsafe("SET LOCAL caelo.actor_kind = 'plugin'");
-      await tx`SELECT set_config('caelo.plugin_id', ${pluginId}, true)`;
-      const day = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10);
-      for (const [d, results] of [
-        [0, 3],
-        [0, 2],
-        [1, 3],
-        [2, 1],
-        [2, 4],
-      ] as const)
-        await tx.unsafe(
-          `INSERT INTO plugin_site_search.search_events (kind, text, lang, day, results, target, previous)
-           VALUES ('search', 'Preise Agentur', 'de', '${day(d)}', ${results}, '', '')`,
-        );
-      for (let i = 0; i < 3; i++)
-        await tx.unsafe(
-          `INSERT INTO plugin_site_search.search_events (kind, text, lang, day, results, target, previous)
-           VALUES ('search', 'Rabattcode', 'de', '${day(i)}', 0, '', '')`,
-        );
-    }, PUBLIC_URL as string);
+    // The Search queries view: an Owner-panel read collects the waiting
+    // rows of both sites first (the tick does the same within the hour).
+    type Searches = {
+      untrusted: boolean;
+      searches: { text: string; environment: string; results: number }[];
+      hasMore: boolean;
+      nextCursor: string | null;
+    };
+    const both = await plugin<Searches>("list_searches", {});
+    expect(both.untrusted).toBe(true);
+    expect(both.searches.length).toBe(13);
+    expect(both.searches.filter((r) => r.environment === "staging").map((r) => r.text)).toEqual(
+      Array(5).fill("Nur zum Testen"),
+    );
     const { run } = await ok<{ run: BatchRun }>("plugin_batches.start", {
       pluginSlug: SLUG,
       operation: "learn",
@@ -475,7 +580,8 @@ describe("the site search (#1651)", () => {
       else await Bun.sleep(50);
     }
     expect(done?.state).toBe("completed");
-    expect(done?.result).toMatchObject({ candidates: 1, insights: 1 });
+    // The batch learned from the 8 live searches only.
+    expect(done?.result).toMatchObject({ events: 8, candidates: 1, insights: 1 });
     const insights = await plugin<{ untrusted: boolean; insights: { query: string }[] }>(
       "list_insights",
       {},
@@ -487,6 +593,36 @@ describe("the site search (#1651)", () => {
       {},
     );
     expect(pending.queries.map((q) => [q.text, q.status])).toEqual([["Preise Agentur", "pending"]]);
+
+    // The staging rows are marked by their environment; filters and paging.
+    const staging = await plugin<Searches>("list_searches", { environment: "staging" });
+    expect(new Set(staging.searches.map((r) => r.environment))).toEqual(new Set(["staging"]));
+    const nothing = await plugin<Searches>("list_searches", {
+      environment: "live",
+      results: "none",
+    });
+    expect(nothing.searches.map((r) => r.text)).toEqual(Array(3).fill("Rabattcode"));
+    // Paged by 4: every row once.
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < 10; i++) {
+      const page: Searches = await plugin<Searches>("list_searches", {
+        limit: 4,
+        ...(cursor ? { cursor } : {}),
+      });
+      seen.push(...page.searches.map((r) => `${r.environment}:${r.text}:${r.results}`));
+      if (!page.hasMore) break;
+      cursor = page.nextCursor;
+    }
+    expect(seen.length).toBe(13);
+
+    // Counting is off: the results page carries neither the marker nor a query.
+    await stage();
+    const off = await stagedPage(resultsPage);
+    expect(off).toContain("data-caelo-search-results");
+    expect(off).not.toContain("data-caelo-search-counting");
+    expect(off).not.toContain("Preise Agentur");
+
     // Counting is approval-gated: proposed, then approved (the system acts as the Owner here).
     const proposed = await ok<{ proposalId: string }>("plugin_config.propose_update", {
       pluginSlug: SLUG,
@@ -501,22 +637,19 @@ describe("the site search (#1651)", () => {
       { proposalId: proposed.proposalId },
     );
     if (!approved.ok) throw new Error(JSON.stringify(approved.error));
-    const decided = await plugin<{ pageIds: string[] }>("decide_popular", {
+    const decided = await plugin<{ id: string; status: string }>("decide_popular", {
       id: pending.queries[0]?.id,
       decision: "approved",
     });
-    expect(decided.pageIds).toEqual([pageIds.get("t1651-team")]);
-    const html = await runPluginStaticRender({
-      pluginSlug: SLUG,
-      pageId: pageIds.get("t1651-team") as string,
-      pageUrlStyle: "directory",
-      lang: "de",
-      invocation: renderInvocation(MAIN_RENDER),
-    } as never);
-    expect(String(html)).toContain("Preise Agentur");
+    expect(decided).toEqual({ id: pending.queries[0]?.id as string, status: "approved" });
     // #1785 — the next Stage names it in the pages profile as a known query,
-    // whose vector the index carries when semantic search is on.
+    // whose vector the index carries when semantic search is on; and the
+    // results page it builds carries the query and the counting marker.
     const runId = await stage();
+    const on = await stagedPage(resultsPage);
+    expect(on).toContain('<li data-lang="de">Preise Agentur</li>');
+    expect(on).toContain("data-caelo-search-counting");
+    expect(on).not.toContain("Nur zum Testen");
     const state = await ok<{ collections: { collection: string; releaseKey: string | null }[] }>(
       "collections.run_state",
       { runId },
@@ -606,5 +739,38 @@ describe("the site search (#1651)", () => {
     await stage();
     // Reduced on all 11 of its pages (the preview shows ten).
     expect((await preview("Sonderaktion")).length).toBe(10);
+  });
+
+  it("a Stage built while the plugin re-reads every page waits for it; a newer one supersedes it (#1843)", async () => {
+    // New settings: the plugin's full pass is due, and a Stage built now
+    // delivers it nothing (it is not caught up).
+    await ok("plugin_config.update", {
+      pluginSlug: SLUG,
+      patch: { counting: { full_max: 3, reduced_max: 30 } },
+    });
+    const older = await build({ catchingUp: true });
+    // Publish live says whom the index waits for, with the pass's progress.
+    const said = await adapter.withAdminTransaction(HUMAN, (tx) =>
+      collectionGateProblem(tx, older),
+    );
+    expect(said).toMatch(
+      /waits for site-search is re-checking \d+ pages for its new settings, 0 done/,
+    );
+    // A newer Stage while it waits: the newer one waits too, the older one
+    // is superseded (only the newest Stage's index takes the pass's writes).
+    const newer = await build({ catchingUp: true });
+    const old = await ok<{ collections: { state: string; error: string | null }[] }>(
+      "collections.run_state",
+      { runId: older },
+    );
+    expect(old.collections.every((c) => c.state === "failed")).toBe(true);
+    expect(old.collections[0]?.error).toContain(`superseded: a newer Stage (run ${newer})`);
+    // The pass ends on the tick: the newer Stage's index is built from what
+    // it delivered, without a second Stage.
+    await catchUpInto(newer);
+    expect(
+      await adapter.withAdminTransaction(HUMAN, (tx) => collectionGateProblem(tx, newer)),
+    ).toBeNull();
+    expect((await preview("Sonderaktion")).length).toBeGreaterThan(0);
   });
 });

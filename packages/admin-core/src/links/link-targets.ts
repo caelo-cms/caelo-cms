@@ -98,9 +98,24 @@ export function linkTargetPagesOf(
 export async function loadLinkTargets(
   tx: TransactionRunner,
   chatBranchId: string | null,
-  opts: { readonly pageRows?: PageRows } = {},
+  opts: {
+    readonly pageRows?: PageRows;
+    /**
+     * The scope's target pages, when the caller read them already: the
+     * main line's chunked reference check reads them once without their
+     * properties and terms (#1882, `reference-chunks.ts`).
+     */
+    readonly targetPages?: readonly LinkTargetPage[];
+    /**
+     * Third review of #1926 — filled, on a branch, with the pages whose
+     * path the branch recomposes: its pending page rows, the pages below a
+     * pending rename or move, the pages a pending URL plugin row names.
+     */
+    readonly drift?: Set<string>;
+  } = {},
 ): Promise<LinkTargets> {
-  const pages = await loadLinkTargetPages(tx, chatBranchId, opts.pageRows);
+  const pages =
+    opts.targetPages ?? (await loadLinkTargetPages(tx, chatBranchId, opts.pageRows, opts.drift));
   const media = (await tx.execute(sql`
     SELECT id::text AS id, slug FROM media_assets WHERE deleted_at IS NULL
   `)) as unknown as LinkIndexMedia[];
@@ -112,6 +127,7 @@ async function loadLinkTargetPages(
   tx: TransactionRunner,
   chatBranchId: string | null,
   loaded?: PageRows,
+  drift?: Set<string>,
 ): Promise<LinkTargetPage[]> {
   const pageRows = loaded ?? (await loadPageRows(tx, chatBranchId));
   const annotated = await pendingUrlAnnotationPageIds(tx, chatBranchId);
@@ -127,6 +143,8 @@ async function loadLinkTargetPages(
       ...(await annotationDriftPaths(tx, tree, annotated, chatBranchId)),
       ...(await composePaths(tx, tree, drifted, { chatBranchId })),
     ]);
+    if (drift)
+      for (const id of [...pageRows.pending.keys(), ...drifted, ...annotated]) drift.add(id);
   }
   return linkTargetPagesOf(pageRows, driftPaths);
 }
@@ -241,10 +259,12 @@ async function chainHasPendingMove(
           kind: "page",
           table: "page_snapshots",
           branchId,
-          columns: sql`d.slug AS head_slug, d.parent_page_id AS head_parent`,
+          columns: sql`d.slug AS head_slug, d.parent_page_id AS head_parent, d.entity_id AS page_uuid`,
           where: sql`d.entity_id IN (SELECT id FROM chain)`,
         })}) h
-        JOIN pages p ON p.id = h.entity_id::uuid
+        -- #1853 — on the uuid: a cast of the text id is not leakproof, so
+        -- under row-level security it could not be an index condition.
+        JOIN pages p ON p.id = h.page_uuid
        WHERE h.head_slug IS DISTINCT FROM p.slug
           OR h.head_parent IS DISTINCT FROM p.parent_page_id
     ) AS moved

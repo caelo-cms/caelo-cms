@@ -48,6 +48,7 @@
 import { type DefaultTreeAdapterTypes, defaultTreeAdapter, html as H, parseFragment } from "parse5";
 import { type HtmlToken, htmlTokens } from "./html-tokens.js";
 import { type CorePlace, type Neighbours, placeholderContexts } from "./template-contexts.js";
+import { forgetOnNewStore, verdictStore } from "./verdict-store.js";
 
 export type { CorePlace } from "./template-contexts.js";
 
@@ -214,11 +215,112 @@ export function coreValueProblemAt(
     ) {
       continue;
     }
-    const problem = coreValueProblem(place, value);
+    const problem =
+      place.kind === "content" && value.includes("<")
+        ? rememberedContentProblem(place, value)
+        : coreValueProblem(place, value);
     if (problem !== null) return problem;
   }
   return null;
 }
+
+// ── Verdicts remembered by fingerprint (#1875, decision 4) ────────────
+
+/**
+ * How many characters of values the remembered verdicts hold, at most.
+ * A verdict is remembered per distinct value and place: the same rich
+ * text placed on a thousand pages (a shared content instance, a field
+ * default, chrome) is read once, and a value each page has of its own
+ * passes through without pushing the repeated ones out (they are used
+ * again on every page, so they stay recent).
+ */
+export const CORE_VERDICT_CACHE_CHARS = 4 * 1024 * 1024;
+/** A value longer than this is checked every time: it would push out many others. */
+const CORE_VERDICT_ENTRY_CHARS = CORE_VERDICT_CACHE_CHARS / 16;
+
+/**
+ * Remembered verdicts of values in element content holding markup (the
+ * reading that parses), keyed by the place's fingerprint and the value
+ * itself, least recently used first.
+ *
+ * The place stands for the template: it is the reading of one template
+ * text at one offset (`placeholderContexts`, cached per text), so a
+ * changed template is a new reading with new places, read again. Its
+ * verdict depends on nothing else (`contentProblem` reads only the place
+ * and the value), so a remembered verdict is the verdict: no check is
+ * skipped, it is not repeated.
+ */
+const contentVerdicts = new Map<string, CoreValueProblem | null>();
+let contentVerdictChars = 0;
+/** A small id per place object (the place's fingerprint), as long as the reading lives. */
+const placeIds = new WeakMap<CorePlace, number>();
+let nextPlaceId = 0;
+/** How many content verdicts were worked out (not remembered), for tests. */
+let contentChecks = 0;
+
+function rememberedContentProblem(
+  place: Extract<CorePlace, { kind: "content" }>,
+  value: string,
+): CoreValueProblem | null {
+  if (value.length > CORE_VERDICT_ENTRY_CHARS) return storedContentProblem(place, value);
+  let id = placeIds.get(place);
+  if (id === undefined) {
+    id = nextPlaceId;
+    nextPlaceId += 1;
+    placeIds.set(place, id);
+  }
+  const key = `${id}\u0000${value}`;
+  const hit = contentVerdicts.get(key);
+  if (hit !== undefined) {
+    contentVerdicts.delete(key);
+    contentVerdicts.set(key, hit);
+    return hit;
+  }
+  const verdict = storedContentProblem(place, value);
+  contentVerdicts.set(key, verdict);
+  contentVerdictChars += key.length;
+  for (const [oldest] of contentVerdicts) {
+    if (contentVerdictChars <= CORE_VERDICT_CACHE_CHARS) break;
+    contentVerdicts.delete(oldest);
+    contentVerdictChars -= oldest.length;
+  }
+  return verdict;
+}
+
+/**
+ * #1875 D2 — the verdict of a value in element content, from the build's
+ * stored clean verdicts when it has one (`verdict-store.ts`), else worked
+ * out (and handed to the store when clean). Its input is everything
+ * {@link contentProblem} reads: the place's `open`, `plain`, `after`,
+ * `valueAfter` and `inTable`, and the value.
+ */
+function storedContentProblem(
+  place: Extract<CorePlace, { kind: "content" }>,
+  value: string,
+): CoreValueProblem | null {
+  const store = verdictStore();
+  const input =
+    store === null
+      ? ""
+      : `${JSON.stringify([place.open, place.plain, place.after, place.valueAfter, place.inTable])}\u0000${value}`;
+  if (store?.knownClean("core-value-content", input)) return null;
+  contentChecks += 1;
+  const verdict = coreValueProblem(place, value);
+  if (store !== null && verdict === null) store.clean("core-value-content", input);
+  return verdict;
+}
+
+/** Test hook: how many content verdicts were worked out, and how many are remembered. */
+export function coreVerdictStats(): { readonly checks: number; readonly remembered: number } {
+  return { checks: contentChecks, remembered: contentVerdicts.size };
+}
+
+/** Test hook: forget every remembered verdict. */
+export function clearCoreVerdicts(): void {
+  contentVerdicts.clear();
+  contentVerdictChars = 0;
+}
+forgetOnNewStore(clearCoreVerdicts);
 
 // ── Element content ───────────────────────────────────────────────────
 

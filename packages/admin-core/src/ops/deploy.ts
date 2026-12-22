@@ -33,6 +33,7 @@ import {
 import { ok } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
+import { cloudBuildRefusal } from "../deploy/build-cleanup.js";
 import { rowToTarget, type TargetDbRow, targetRow } from "./deploy-common.js";
 import { settleOrphanedRuns } from "./deploy-run-lifecycle.js";
 
@@ -110,14 +111,26 @@ export const listDeployTargetsOp = defineOperation({
   actorScope: ["human", "ai", "system"],
   database: "cms_admin",
   input: z.object({}),
-  output: z.object({ targets: z.array(targetRow) }),
+  output: z.object({
+    targets: z.array(
+      targetRow.extend({
+        /** #1877 — why this install does not build the target (cloudBuildRefusal); null when it does. */
+        buildRefusal: z.string().nullable(),
+      }),
+    ),
+  }),
   handler: async (_ctx, _input, tx) => {
     const rows = (await tx.execute(sql`
       SELECT id::text AS id, name, env, out_dir, base_url, robots_default, is_default, page_url_style
       FROM deploy_targets
       ORDER BY env ASC, name ASC
     `)) as unknown as TargetDbRow[];
-    return ok({ targets: rows.map(rowToTarget) });
+    return ok({
+      targets: rows.map((row) => {
+        const target = rowToTarget(row);
+        return { ...target, buildRefusal: cloudBuildRefusal(process.env.CAELO_PROVIDER, target) };
+      }),
+    });
   },
 });
 
@@ -154,8 +167,23 @@ export const listDeployRunsOp = defineOperation({
              r.started_at, r.finished_at,
              r.page_count, r.file_count, r.error_message,
              r.build_id, r.progress, r.build_kind
-      FROM deploy_runs r JOIN deploy_targets t ON t.id = r.target_id
-      ${input.buildKind ? sql`WHERE r.build_kind = ${input.buildKind}` : sql``}
+      FROM ${
+        input.buildKind
+          ? // One ordered range of (build_kind, started_at DESC).
+            sql`deploy_runs r JOIN deploy_targets t ON t.id = r.target_id
+                WHERE r.build_kind = ${input.buildKind}`
+          : // The newest runs of all targets: each target's newest off
+            // (target_id, started_at DESC), merged. No index leads with
+            // started_at, so one ORDER BY over the table read and sorted
+            // every run for each call (searchVIU, 2026-12-01: 10,928
+            // sequential scans of 486 runs); and an index that did would
+            // lure "this target's newest run" reads into walking every
+            // target's runs (#1852).
+            sql`deploy_targets t CROSS JOIN LATERAL (
+                  SELECT * FROM deploy_runs x WHERE x.target_id = t.id
+                   ORDER BY x.started_at DESC LIMIT ${input.limit}
+                ) r`
+      }
       ORDER BY r.started_at DESC
       LIMIT ${input.limit}
     `)) as unknown as RunDbRow[];

@@ -19,11 +19,6 @@ export const PLUGIN_CAPABILITY_INFO: Readonly<Record<PluginCapability, PluginCap
     label: "Site content",
     allows: "Read and change your pages, modules and other content through Caelo's own operations.",
   },
-  cms_admin_schema: {
-    label: "Private data storage",
-    allows:
-      "Keep its own tables in the authoring database. Visitors reach only the fields it declares for them.",
-  },
   ai_provider: {
     label: "AI calls",
     allows: "Call your AI provider. These calls count towards your AI spend.",
@@ -42,7 +37,8 @@ export const PLUGIN_CAPABILITY_INFO: Readonly<Record<PluginCapability, PluginCap
   },
   email: {
     label: "Sending email",
-    allows: "Send email through the mail transport you configured.",
+    allows:
+      "Send the mails it declares, to the people each one names. It cannot send other text or mail other addresses.",
   },
   head_contributions: {
     label: "Page head and sitemap",
@@ -104,7 +100,7 @@ export const PLUGIN_CAPABILITY_INFO: Readonly<Record<PluginCapability, PluginCap
   page_output: {
     label: "What your pages show",
     allows:
-      "Receive the text, links and module structure of your pages at every Stage. It sees staged pages only, never unfinished work in a chat.",
+      "Receive the text, links and module structure of your staged pages: the changed ones at every Stage, all of them in the background once it is activated or its settings change. If it follows changes, it also receives each change to your pages, modules, shared content and lists as it is made: on the site's draft, and, when it declares that it follows chats, the unfinished work of every chat too.",
   },
   collections: {
     label: "Search index",
@@ -130,5 +126,10 @@ export const PLUGIN_CAPABILITY_INFO: Readonly<Record<PluginCapability, PluginCap
     label: "Structured data",
     allows:
       "Describe your pages to search engines in their structured data (an article and its authors, a person, a list of articles). Caelo checks every value and writes it; the plugin cannot add other markup.",
+  },
+  external_data: {
+    label: "Data from other websites",
+    allows:
+      "Have Caelo fetch the public web addresses it names, on the schedule it names, and keep one of its own tables equal to each document. Caelo makes the request and checks the rows; the plugin's code reads the document and never reaches the network.",
   },
 };

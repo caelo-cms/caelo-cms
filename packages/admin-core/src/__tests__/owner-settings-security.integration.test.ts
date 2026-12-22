@@ -244,14 +244,15 @@ describe("list_plugin_installations", () => {
       // The staging policy binds submitted_by to the session's actor.
       await tx.unsafe(`SET LOCAL caelo.actor_id = '${OWNER.actorId}'`);
       await tx`INSERT INTO plugin_installation_versions (plugin_id, artifact_digest, manifest_json, source_code, origin, submitted_by)
-               VALUES (${pluginId}::uuid, ${"a".repeat(64)}, '{}'::jsonb, 'const STAGED_SOURCE_MARKER = 1;', 'runtime-authored', ${OWNER.actorId}::uuid)`;
+               VALUES (${pluginId}::uuid, ${"a".repeat(64)}, '{"version":"2.0.0"}'::jsonb, 'const STAGED_SOURCE_MARKER = 1;', 'runtime-authored', ${OWNER.actorId}::uuid)`;
     });
     const r = await tools.dispatch("list_plugin_installations", { filter: PLUGIN }, AI, {
       adapter,
       registry,
     });
     expect(r.ok, r.content).toBe(true);
-    expect(r.content).toContain(`${PLUGIN},pending,runtime-authored`);
+    // #2047 — with the version, so the AI tells which of its updates waits.
+    expect(r.content).toContain(`${PLUGIN},2.0.0,pending,runtime-authored`);
     expect(JSON.stringify(r)).not.toContain("STAGED_SOURCE_MARKER");
   });
 });

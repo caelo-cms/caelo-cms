@@ -522,6 +522,16 @@ export function rendersFieldDefault(
 /** Partial-key prefix of a list entry's embedded module (`template-sections.ts`). */
 const LIST_PARTIAL_PREFIX = "list:";
 
+/**
+ * Whether a field of `kind` can name a nested ref the template dispatches
+ * ({@link nestedRefForPartial}): a `module` or `module-list` field, and a
+ * `list` field whose entries render (`withLists`: a list context was
+ * given; without one no entry renders, so none embeds a module).
+ */
+function canNameNestedRef(kind: TemplateField["kind"], withLists: boolean): boolean {
+  return kind === "module" || kind === "module-list" || (withLists && kind === "list");
+}
+
 /** A nested ref a module's template dispatches (see {@link dispatchedNestedRefs}). */
 export interface DispatchedNestedRef extends NestedRefValue {
   /** The `module` / `module-list` field holding it. */
@@ -537,6 +547,12 @@ export interface DispatchedNestedRef extends NestedRefValue {
  * links that never ship. This asks the template engine itself which
  * partials it dispatches, so it follows the grammar exactly.
  *
+ * Only a `module` or `module-list` field, or with `lists` an entry of a
+ * `list` field, can name a ref ({@link nestedRefForPartial}); a module
+ * without one dispatches none, so it is not rendered at all. The reference
+ * check asks this for every placement of the site, and rendering each one
+ * (core-value checks, Mustache) was most of a Stage's check time (#1873).
+ *
  * @returns one entry per dispatched ref, in render order, deduplicated.
  */
 export function dispatchedNestedRefs(
@@ -545,6 +561,7 @@ export function dispatchedNestedRefs(
   values: Readonly<Record<string, unknown>>,
   lists?: ListPageContext,
 ): DispatchedNestedRef[] {
+  if (!fields.some((f) => canNameNestedRef(f.kind, lists !== undefined))) return [];
   const fieldByName = new Map(fields.map((f) => [f.name, f]));
   const out: DispatchedNestedRef[] = [];
   const asked = new Set<string>();

@@ -16,8 +16,7 @@
  *
  *   stdin, first line — the config:
  *     { adminDatabaseUrl, publicDatabaseUrl, target, runId, repoRoot, publishAt,
- *       changedPageIds?, syncCurrent?, retainBuilds?,
- *       mediaDelivery? }
+ *       syncCurrent?, retainBuilds?, mediaDelivery? }
  *   stdout — progress and the outcome:
  *     {kind:"progress", pagesDone, pagesTotal}
  *     {kind:"serving"}  the build is being mirrored into current/: a
@@ -28,20 +27,26 @@
  *     {kind:"plugin-call", id, method, args}
  *     ← {kind:"plugin-result", id, ok:true, value} | {…, ok:false, message}
  *   stdout → stdin — #1271 with `outputMode: "stream"`, every served file
- *   goes to the admin's publisher instead of the build directory:
+ *   goes to the admin's publisher instead of the build directory, and so
+ *   does the build's description (`_caelo-asset-references.json`, #1877):
  *     {kind:"file", id, relPath, body (base64), contentType?}
+ *     {kind:"keep", id, relPath}  #1881: a file of the build staging serves,
+ *                                 taken over unread by the upload
  *     ← {kind:"file-ack", id, ok:true} | {…, ok:false, message}
- *   At most StreamOutput.WINDOW files are unacknowledged at once.
+ *   At most StreamOutput.WINDOW files are unacknowledged at once; the admin
+ *   acknowledges a file once its upload holds it, so the build goes on
+ *   while the uploads run (#1877).
  *
  * The plugin host runs in the admin, not here: every plugin answer the
  * build needs (data lists, head contributions, public URLs, content
- * variants, withheld modules, staticRender, client assets) is a call back
+ * variants, withheld modules, client assets) is a call back
  * to the admin's plugin host, so the published site gets exactly what
  * the editor preview shows (see plugin-host/build-services.ts).
  *
  * Exit: 0 on done, 1 on error.
  */
 
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
   type BuildPluginMethod,
@@ -50,10 +55,15 @@ import {
   remoteBuildPluginServices,
 } from "@caelo-cms/plugin-host";
 import { DatabaseAdapter } from "@caelo-cms/query-api";
-import { StreamOutput } from "./build-output.js";
+import { fileEventLine, StreamOutput } from "./build-output.js";
+import { assertRunHoldsLease } from "./build-record/record-io.js";
+import { RecordUnreadableError, SampleMismatchError } from "./build-record/sample.js";
 import { BuildRefusal } from "./build-refusal.js";
-import { type DeployTarget, generateSite } from "./generate.js";
+import { storeVerdictsAfterBuild } from "./check-verdicts.js";
+import { withChunkTransactions } from "./chunk-transactions.js";
+import { BuildStopped, type DeployTarget, generateSite } from "./generate.js";
 import type { MediaDelivery } from "./media-pass.js";
+import { MissingMetaDescriptionRefusal } from "./missing-meta-descriptions.js";
 import { RenderFailureError } from "./nested-modules-pass.js";
 import { installServingGuard } from "./serving-guard.js";
 
@@ -63,14 +73,8 @@ interface CliInput {
   target: DeployTarget;
   runId: string;
   repoRoot: string;
-  /** P13 ideas-pass — incremental rebuild whitelist (page ids).
-   *  Empty/missing = full-site rebuild. */
-  changedPageIds?: string[];
   /** Epic #1107 — first-publication time of never-live pages (see generateSite). */
   publishAt: string;
-  /** Epic #1107 — shared lists / list types changed since the last build. */
-  changedListIds?: string[];
-  changedListTypeIds?: string[];
   /** #650 — see generateSite's `syncCurrent`. */
   syncCurrent?: boolean;
   /** #1211 — see generateSite's `retainBuilds`. */
@@ -79,6 +83,17 @@ interface CliInput {
   mediaDelivery?: MediaDelivery;
   /** #1271 — "stream": hand every served file to the admin (see generateSite's `output`). */
   outputMode?: "stream";
+  /**
+   * #1878 — a Stage of a target with a build record (see generateSite's
+   * `record`); #1881, #1883 — `keepsFrom`: the runs whose files a streamed
+   * build's upload can keep (the served build's, a stopped Stage's).
+   */
+  record?: {
+    targetId: string;
+    force: string | null;
+    keepsFrom?: readonly string[];
+    keysThrough?: string | null;
+  };
 }
 
 interface FileAck {
@@ -117,11 +132,18 @@ function emitFinal(line: Record<string, unknown>): Promise<void> {
   });
 }
 
+/** #1883 — set when the admin asks the build to stop (it ends after the current chunk). */
+let stopRequested = false;
+
 async function main(): Promise<void> {
   const lines = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   let config: CliInput | null = null;
-  const stream = new StreamOutput((event) => emit({ ...event }));
+  const stream = new StreamOutput((event) =>
+    process.stdout.write(
+      event.kind === "file" ? fileEventLine(event) : `${JSON.stringify(event)}\n`,
+    ),
+  );
   let resolveConfig: (c: CliInput) => void = () => undefined;
   const configReady = new Promise<CliInput>((r) => {
     resolveConfig = r;
@@ -133,7 +155,13 @@ async function main(): Promise<void> {
       resolveConfig(config);
       return;
     }
-    const msg = decodeBuildPayload(line) as PluginResult | FileAck;
+    const msg = decodeBuildPayload(line) as PluginResult | FileAck | { kind: "stop" };
+    // #1883 — the admin asks the build to stop between two chunks.
+    if (msg.kind === "stop") {
+      stopRequested = true;
+      emit({ kind: "stopping" });
+      return;
+    }
     if (msg.kind === "file-ack") {
       stream.acknowledge(msg.id, msg.ok ? null : (msg.message ?? "the admin refused the file"));
       return;
@@ -157,6 +185,8 @@ async function main(): Promise<void> {
   });
 
   const input = await configReady;
+  // #1881 — the build the admin's upload can keep files from.
+  stream.keepsFrom(input.record?.keepsFrom ?? []);
   let nextId = 0;
   const plugins = remoteBuildPluginServices(
     (method: BuildPluginMethod, args: unknown[]) =>
@@ -176,40 +206,109 @@ async function main(): Promise<void> {
     publicDatabaseUrl: input.publicDatabaseUrl,
   });
   try {
-    const result = await adapter.withAdminTransaction(
-      { actorId: SYSTEM_ACTOR_ID, actorKind: "system", requestId: `gen-${input.runId}` },
-      (tx) =>
-        generateSite({
-          tx,
+    const ctx = {
+      actorId: SYSTEM_ACTOR_ID,
+      actorKind: "system" as const,
+      requestId: `gen-${input.runId}`,
+    };
+    // #1883 — one transaction per chunk of the build (chunk-transactions.ts).
+    // Each is named for the long-transaction allowlist (query-api
+    // pool-guard.ts): a chunk renders between its statements, so the 0392
+    // idle timeouts are lifted, and it allows no nested checkout.
+    let transactions = 0;
+    const result = await withChunkTransactions(
+      (fn) => adapter.withAdminTransaction(ctx, fn, { holder: "static-generator.build" }),
+      async (chunks) => {
+        const built = await generateSite({
+          tx: chunks.tx,
+          chunkBoundary: async () => {
+            // Tests pause before a transaction commits (CAELO_TEST_BUILD_PAUSE).
+            await pauseForTest(chunks.count);
+            await assertRunHoldsLease(chunks.tx, input.runId);
+            await chunks.next();
+          },
+          // Tests stop after a given transaction (CAELO_TEST_BUILD_STOP_AFTER).
+          shouldStop: () =>
+            stopRequested ||
+            (Number(process.env.CAELO_TEST_BUILD_STOP_AFTER) > 0 &&
+              chunks.count >= Number(process.env.CAELO_TEST_BUILD_STOP_AFTER)),
           plugins,
           target: input.target,
           runId: input.runId,
           repoRoot: input.repoRoot,
           publishAt: input.publishAt,
-          changedPageIds: input.changedPageIds,
-          changedListIds: input.changedListIds,
-          changedListTypeIds: input.changedListTypeIds,
           syncCurrent: input.syncCurrent,
           retainBuilds: input.retainBuilds,
           mediaDelivery: input.mediaDelivery,
           ...(input.outputMode === "stream" ? { output: stream } : {}),
+          ...(input.record
+            ? {
+                record: {
+                  targetId: input.record.targetId,
+                  force: input.record.force,
+                  keysThrough: input.record.keysThrough ?? null,
+                },
+              }
+            : {}),
           onProgress: (p) => emit({ kind: "progress", ...p }),
           onServing: () => {
             servingGuard.markServing();
             emit({ kind: "serving" });
           },
-        }),
-      // The whole build runs in this one transaction, so it lasts as long
-      // as the build: the name puts it on the
-      // long-transaction allowlist (query-api pool-guard.ts), which lifts
-      // the 0392 timeouts and allows no nested checkout.
-      { holder: "static-generator.build" },
+        });
+        // The last transaction commits after the build returns: fenced too.
+        await assertRunHoldsLease(chunks.tx, input.runId);
+        transactions = chunks.count;
+        return built;
+      },
     );
-    await emitFinal({ kind: "done", ...result });
+    // #1875 D2 — the checks' verdicts, in a short transaction of their own
+    // after the build's (check-verdicts.ts): never a lock a concurrent
+    // build could wait on.
+    // A failure there never fails the build, which has committed: it is
+    // reported with the run (`verdicts`) and logged, and the next build
+    // checks what this one could not store.
+    const { verdicts, ...done } = result;
+    const stored = await storeVerdictsAfterBuild(
+      (fn) =>
+        adapter.withAdminTransaction(
+          {
+            actorId: SYSTEM_ACTOR_ID,
+            actorKind: "system",
+            requestId: `gen-${input.runId}-verdicts`,
+          },
+          fn,
+        ),
+      verdicts,
+    );
+    if (!stored.stored) {
+      console.error(
+        `[static-generator] the build's check verdicts were not stored: ${stored.error}`,
+      );
+    }
+    await emitFinal({ kind: "done", ...done, verdicts: stored, transactions });
   } finally {
     lines.close();
     await adapter.close();
   }
+}
+
+/**
+ * #1883 — tests only: with `CAELO_TEST_BUILD_PAUSE=<dir>`, the build stops
+ * once, before its transaction number `CAELO_TEST_BUILD_PAUSE_AT` commits
+ * (2 when unset: the end of its first page batch), writes its pid to
+ * `<dir>/paused` and goes on when `<dir>/resume` exists, so a test can write
+ * to the site in the middle of a build, or kill it mid-transaction (3: the
+ * end of the second batch, which wrote the first batch's record rows).
+ */
+let pausedForTest = false;
+async function pauseForTest(transaction: number): Promise<void> {
+  const dir = process.env.CAELO_TEST_BUILD_PAUSE;
+  if (!dir || pausedForTest) return;
+  if (transaction !== Number(process.env.CAELO_TEST_BUILD_PAUSE_AT ?? "2")) return;
+  pausedForTest = true;
+  await Bun.write(join(dir, "paused"), String(process.pid));
+  while (!(await Bun.file(join(dir, "resume")).exists())) await Bun.sleep(25);
 }
 
 main()
@@ -224,6 +323,17 @@ main()
       message,
       ...(e instanceof RenderFailureError ? { renderFailures: e.failures } : {}),
       ...(e instanceof BuildRefusal ? { refusal: true } : {}),
+      // #1881 — the admin files it and builds every page in the same Stage.
+      ...(e instanceof SampleMismatchError ? { sampleMismatch: e.mismatches } : {}),
+      // Review of #1927 — a cause of its own: the admin files it and builds
+      // every page in the same Stage.
+      ...(e instanceof RecordUnreadableError ? { recordUnreadable: { pageId: e.pageId } } : {}),
+      // #1882 — the admin words the SEO refusal.
+      ...(e instanceof MissingMetaDescriptionRefusal ? { missingSeo: e.missing } : {}),
+      // #1883 — stopped between two chunks: the next Stage continues.
+      ...(e instanceof BuildStopped
+        ? { stopped: { pagesDone: e.pagesDone, pagesTotal: e.pagesTotal } }
+        : {}),
     });
     process.exit(1);
   });

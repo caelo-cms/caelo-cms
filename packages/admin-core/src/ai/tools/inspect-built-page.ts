@@ -24,9 +24,10 @@
  * `static` target when verifying a Confirm-publish), and proactively
  * flag drift to the operator before they click Confirm.
  *
- * Where the build is read from: plain gcp reads the staging / static
- * GCS buckets; gcp-firebase (#1088) reads a staged run from its staging
- * slot (#1330) and the live site over HTTP (firebase-built-file.ts).
+ * Where the build is read from: a staged run from its staging slot
+ * (#1330; on plain gcp too since #1877, where the slot is the only copy of
+ * a staged build); the live site from the static bucket on plain gcp and
+ * over HTTP on gcp-firebase (#1088, firebase-built-file.ts).
  * Off GCP the tool is not offered at all (install-availability.ts):
  * built HTML lives on the operator's local disk or another cloud's
  * storage, not behind a storage API the admin process can read
@@ -37,7 +38,6 @@ import { execute } from "@caelo-cms/query-api";
 import type { ExecutionContext } from "@caelo-cms/shared";
 import { z } from "zod";
 import { firebaseLiveChannelUrl, readFirebaseBuiltFile } from "../../deploy/firebase-built-file.js";
-import { readStagedBuildFiles, readStagedObject } from "../../deploy/staged-build-files.js";
 import { stagingSlotSource } from "../../quality/staged-origin.js";
 import { describeError, toolError } from "./_describe-error.js";
 import type { ToolContext, ToolDefinitionWithHandler } from "./dispatch.js";
@@ -46,9 +46,8 @@ import { isGcpInstall } from "./install-availability.js";
 const inspectBuiltInput = z
   .object({
     pageId: z.string().uuid(),
-    /** Which bucket to read from. `staging` reads
-     *  gs://<staging-bucket>/<runId>/<path>; `static` reads
-     *  gs://<static-bucket>/<path> (the live site). Default
+    /** Which build to read from. `staging` reads the staged run from
+     *  its staging slot; `static` reads the live site. Default
      *  `staging` because the typical use is verifying a fresh
      *  Stage. */
     target: z.enum(["staging", "static"]).default("staging"),
@@ -133,78 +132,48 @@ export const inspectBuiltPageTool: ToolDefinitionWithHandler<InspectBuiltPageInp
     const trimmedPath = page.currentPath.replace(/^\/+|\/+$/g, "");
     const objectKey = trimmedPath.length === 0 ? "index.html" : `${trimmedPath}/index.html`;
 
-    // #1088 — a Firebase install has no buckets: its builds live on
-    // Firebase Hosting channels.
-    if (process.env.CAELO_PROVIDER?.trim() === "gcp-firebase") {
-      const read = await readFromFirebase(ctx, toolCtx, input.target, runId, objectKey);
+    // #1330 / #1877 — a staged run is read from the staging slot it filled,
+    // on gcp and gcp-firebase alike.
+    if (input.target === "staging") {
+      const read = await readStagedFromSlot(ctx, toolCtx, runId, objectKey);
       if (!read.ok) return read;
       return builtPageResult(input, page.slug, runId, read.location, read.body);
     }
+    // #1088 — a Firebase install has no live bucket: its live site is read
+    // over HTTP from the live channel.
+    if (process.env.CAELO_PROVIDER?.trim() === "gcp-firebase") {
+      const origin = await firebaseLiveChannelUrl();
+      const file = await readFirebaseBuiltFile(origin, objectKey);
+      if (!file.found) {
+        return {
+          ok: false,
+          content: `Page not on the live site (${origin}/${objectKey} answered ${file.status}). Publish live may not have included this page yet — use target='staging' to read the staged build.`,
+        };
+      }
+      return builtPageResult(input, page.slug, runId, `${origin}/${objectKey}`, file.body);
+    }
 
     const staticBucketName = process.env.CAELO_STATIC_BUCKET;
-    const stagingBucketName = process.env.CAELO_STAGING_BUCKET;
-    if (!staticBucketName || !stagingBucketName) {
+    if (!staticBucketName) {
       return {
         ok: false,
         content:
-          "CAELO_STATIC_BUCKET / CAELO_STAGING_BUCKET not set. The GCP Pulumi stack should set these env vars on the admin Cloud Run service.",
+          "CAELO_STATIC_BUCKET not set. The GCP Pulumi stack should set this env var on the admin Cloud Run service.",
       };
     }
-    const stagingKey = `${runId}/${objectKey}`;
-
     // Lazy-load @google-cloud/storage so self-hosted runtimes don't
     // pull it. Same pattern as static-publisher-gcs.
     const { Storage } = await import("@google-cloud/storage");
-    const storage = new Storage();
-
-    let body: Buffer;
-    let location: string;
-    if (input.target === "staging") {
-      // Resolved above (or returned); TS does not carry that narrowing here.
-      if (!runId) throw new Error("inspect_built_page: staging runId unresolved");
-      // Hash-skipped files are only live; readStagedObject falls back to
-      // live for files the build contains, never for a page it dropped
-      // (#842 — that one is still live until Confirm-publish prunes it).
-      const staging = storage.bucket(stagingBucketName);
-      let object: Awaited<ReturnType<typeof readStagedObject>>;
-      try {
-        object = await readStagedObject({
-          staging,
-          live: storage.bucket(staticBucketName),
-          runId,
-          buildFiles: await readStagedBuildFiles(staging, runId),
-          key: objectKey,
-        });
-      } catch (e) {
-        // A run staged by an older release (no file list) or a live copy
-        // removed after Stage — the message names the fix (Run Stage again).
-        return { ok: false, content: (e as Error).message };
-      }
-      if (!object) {
-        return {
-          ok: false,
-          content: `Page not in staging build ${runId} (gs://${stagingBucketName}/${stagingKey}). The page was not published (still a draft) or not part of this build when it was staged — publish it and run Stage again.`,
-        };
-      }
-      body = object.body;
-      location = object.fromLive
-        ? `${object.location} (hash-skipped from staging — file is identical to live)`
-        : object.location;
-    } else {
-      const bucket = storage.bucket(staticBucketName);
-      const file = bucket.file(objectKey);
-      const [exists] = await file.exists();
-      if (!exists) {
-        return {
-          ok: false,
-          content: `Page not in live bucket gs://${staticBucketName}/${objectKey}. Confirm-publish may not have included this page yet.`,
-        };
-      }
-      [body] = await file.download();
-      location = `gs://${staticBucketName}/${objectKey}`;
+    const file = new Storage().bucket(staticBucketName).file(objectKey);
+    const [exists] = await file.exists();
+    if (!exists) {
+      return {
+        ok: false,
+        content: `Page not in live bucket gs://${staticBucketName}/${objectKey}. Confirm-publish may not have included this page yet.`,
+      };
     }
-
-    return builtPageResult(input, page.slug, runId, location, body);
+    const [body] = await file.download();
+    return builtPageResult(input, page.slug, runId, `gs://${staticBucketName}/${objectKey}`, body);
   },
 };
 
@@ -234,28 +203,15 @@ function builtPageResult(
 }
 
 /**
- * Read a built page on a gcp-firebase install: a staging run from its
- * staging slot (#1330), the live site from the live channel. The result
- * names the staging host.
+ * Read a page of a staged run from the staging slot it filled (#1330). The
+ * result names the staging host.
  */
-async function readFromFirebase(
+async function readStagedFromSlot(
   ctx: ExecutionContext,
   toolCtx: ToolContext,
-  target: "staging" | "static",
   runId: string | undefined,
   objectKey: string,
 ): Promise<{ ok: true; location: string; body: Buffer } | { ok: false; content: string }> {
-  if (target === "static") {
-    const origin = await firebaseLiveChannelUrl();
-    const file = await readFirebaseBuiltFile(origin, objectKey);
-    if (!file.found) {
-      return {
-        ok: false,
-        content: `Page not on the live site (${origin}/${objectKey} answered ${file.status}). Publish live may not have included this page yet — use target='staging' to read the staged build.`,
-      };
-    }
-    return { ok: true, location: `${origin}/${objectKey}`, body: file.body };
-  }
   // Resolved by the caller (or it returned); TS does not carry that here.
   if (!runId) throw new Error("inspect_built_page: staging runId unresolved");
   const runR = await execute(toolCtx.registry, toolCtx.adapter, ctx, "deploy.get_run_origin", {

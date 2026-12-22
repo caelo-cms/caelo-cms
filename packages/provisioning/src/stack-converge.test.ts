@@ -15,10 +15,13 @@ import {
   liveContainerEnv,
   liveDatabaseHost,
   liveDirectVpc,
+  liveLabels,
   liveMaxInstances,
+  liveMinInstances,
   liveServiceAccount,
   planContractEnv,
   planEnvUpdate,
+  planLabels,
   planMaxInstances,
   planNoVpc,
   policyGrants,
@@ -348,7 +351,7 @@ describe("planContractEnv", () => {
     // and gate key onto an install that predates it.
     expect(plan.services.admin.flags).toEqual([
       // #1329 — and the staging database's pool onto one that predates it.
-      "--update-env-vars=PUBLIC_STAGING_ADMIN_DATABASE_URL=postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem,CAELO_SITE_URL=https://acme.com,MEDIA_ROOT_DIR=/app/apps/admin/data/media,CAELO_MCP_IAP_SERVICE_ACCOUNT=caelo-mcp@acme.iam.gserviceaccount.com,CAELO_OPERATOR_ACCESS_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-operator-access-sync,CAELO_UPGRADER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-upgrader,CAELO_CONVERGE_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-converge,CAELO_AUDIT_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-audit,CAELO_AUDIT_RESULTS_BUCKET=acme-caelo-production-audit-results,CAELO_CAPTURE_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-capture,CAELO_CAPTURE_BUCKET=acme-caelo-production-capture,CAELO_MEDIA_BUCKET=acme-caelo-production-media,CAELO_AUDIT_RUNNER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-audit-run,CAELO_AUDIT_RUNNER_SERVICE_ACCOUNT=caelo-production-audit-run@acme.iam.gserviceaccount.com,CAELO_IMPORT_CRAWL_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-import,CAELO_IMPORT_CRAWL_SERVICE_ACCOUNT=caelo-production-import@acme.iam.gserviceaccount.com,CAELO_BUILD_CARRIER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-build,CAELO_BUILD_CARRIER_SERVICE_ACCOUNT=caelo-production-build@acme.iam.gserviceaccount.com,CAELO_COLLECTION_INDEX_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-index,CAELO_COLLECTION_INDEX_SERVICE_ACCOUNT=caelo-production-index@acme.iam.gserviceaccount.com,CAELO_PLUGIN_BATCH_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch,CAELO_PLUGIN_BATCH_JOB_M=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-m,CAELO_PLUGIN_BATCH_JOB_L=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-l,CAELO_PLUGIN_BATCH_SERVICE_ACCOUNT=caelo-production-plugin-batch@acme.iam.gserviceaccount.com,CAELO_COLLECTIONS_STAGING_STORE=gs://acme-caelo-production-coll-staging,CAELO_COLLECTIONS_LIVE_STORE=gs://acme-caelo-production-coll-live,CAELO_SCHEDULER_SERVICE_ACCOUNT=caelo-production-scheduler@acme.iam.gserviceaccount.com,CAELO_OPERATOR_OAUTH_CLIENT_STORE=projects/acme/secrets/caelo-production-operator-oauth-client,CAELO_VISITOR_AI_KEY_STORE=projects/acme/secrets/caelo-production-visitor-ai-key,CAELO_VISITOR_AI_STAGING_KEY_STORE=projects/acme/secrets/caelo-production-visitor-ai-staging-key,CAELO_STAGING_BUCKET=acme-caelo-production-staging,CAELO_FIREBASE_STAGING_SITE=caelo-production-stg-6eace1,CAELO_GATEWAY_SERVICE=caelo-production-data-gateway,CAELO_STAGING_HOST=staging.acme.com",
+      "--update-env-vars=PUBLIC_STAGING_ADMIN_DATABASE_URL=postgresql://admin_role@db1.p-label.europe-west1.sql-psa.goog:5432/cms_public_staging?sslmode=verify-full&sslrootcert=/etc/caelo/db-ca/cloudsql-global.pem,CAELO_SITE_URL=https://acme.com,MEDIA_ROOT_DIR=/app/apps/admin/data/media,CAELO_MCP_IAP_SERVICE_ACCOUNT=caelo-mcp@acme.iam.gserviceaccount.com,CAELO_OPERATOR_ACCESS_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-operator-access-sync,CAELO_UPGRADER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-upgrader,CAELO_CONVERGE_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-converge,CAELO_AUDIT_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-audit,CAELO_AUDIT_RESULTS_BUCKET=acme-caelo-production-audit-results,CAELO_CAPTURE_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-capture,CAELO_CAPTURE_BUCKET=acme-caelo-production-capture,CAELO_MEDIA_BUCKET=acme-caelo-production-media,CAELO_AUDIT_RUNNER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-audit-run,CAELO_AUDIT_RUNNER_SERVICE_ACCOUNT=caelo-production-audit-run@acme.iam.gserviceaccount.com,CAELO_IMPORT_CRAWL_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-import,CAELO_IMPORT_CRAWL_SERVICE_ACCOUNT=caelo-production-import@acme.iam.gserviceaccount.com,CAELO_BUILD_CARRIER_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-build,CAELO_BUILD_CARRIER_SERVICE_ACCOUNT=caelo-production-build@acme.iam.gserviceaccount.com,CAELO_COLLECTION_INDEX_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-index,CAELO_COLLECTION_INDEX_SERVICE_ACCOUNT=caelo-production-index@acme.iam.gserviceaccount.com,CAELO_PLUGIN_BATCH_JOB=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch,CAELO_PLUGIN_BATCH_JOB_M=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-m,CAELO_PLUGIN_BATCH_JOB_L=projects/acme/locations/europe-west1/jobs/caelo-production-plugin-batch-l,CAELO_PLUGIN_BATCH_SERVICE_ACCOUNT=caelo-production-plugin-batch@acme.iam.gserviceaccount.com,CAELO_COLLECTIONS_STAGING_STORE=gs://acme-caelo-production-coll-staging,CAELO_COLLECTIONS_LIVE_STORE=gs://acme-caelo-production-coll-live,CAELO_SCHEDULER_SERVICE_ACCOUNT=caelo-production-scheduler@acme.iam.gserviceaccount.com,CAELO_OPERATOR_OAUTH_CLIENT_STORE=projects/acme/secrets/caelo-production-operator-oauth-client,CAELO_VISITOR_AI_KEY_STORE=projects/acme/secrets/caelo-production-visitor-ai-key,CAELO_VISITOR_AI_STAGING_KEY_STORE=projects/acme/secrets/caelo-production-visitor-ai-staging-key,CAELO_GATEWAY_MAIL_KEY_STORE=projects/acme/secrets/caelo-production-gateway-mail-key,CAELO_GATEWAY_MAIL_STAGING_KEY_STORE=projects/acme/secrets/caelo-production-gateway-mail-staging-key,CAELO_STAGING_BUCKET=acme-caelo-production-staging,CAELO_FIREBASE_STAGING_SITE=caelo-production-stg-6eace1,CAELO_GATEWAY_SERVICE=caelo-production-data-gateway,CAELO_STAGING_HOST=staging.acme.com",
       "--update-secrets=PUBLIC_STAGING_ADMIN_DATABASE_PASSWORD=caelo-production-postgres-password:latest,CAELO_STAGING_GATE_SECRET=caelo-production-staging-gate-secret:latest",
     ]);
     // #1328 — the Firebase rewrite follows the data gateway (above), which
@@ -356,7 +359,7 @@ describe("planContractEnv", () => {
     expect(plan.services.gateway.flags).toEqual([
       // The gateway learns which forwarded address is the visitor (#845),
       // (#1329) that it is the live site's, and whose refresh pings it takes.
-      "--update-env-vars=CAELO_GATEWAY_ENVIRONMENT=live,CAELO_TRUSTED_PROXY_HOPS=1,CAELO_COLLECTIONS_LIVE_STORE=gs://acme-caelo-production-coll-live,CAELO_GATEWAY_REFRESH_ACCOUNT=caelo-production-run-sa@acme.iam.gserviceaccount.com,CAELO_VISITOR_AI_KEY_FILE=/secrets/visitor-ai/key.json",
+      "--update-env-vars=CAELO_GATEWAY_ENVIRONMENT=live,CAELO_TRUSTED_PROXY_HOPS=1,CAELO_COLLECTIONS_LIVE_STORE=gs://acme-caelo-production-coll-live,CAELO_GATEWAY_REFRESH_ACCOUNT=caelo-production-run-sa@acme.iam.gserviceaccount.com,CAELO_VISITOR_AI_KEY_FILE=/secrets/visitor-ai/key.json,CAELO_GATEWAY_MAIL_KEY_FILE=/secrets/gateway-mail/key.json",
     ]);
     // The old gateway service becomes the proxy in one revision: every
     // database and site var goes, its own contract arrives.
@@ -1130,6 +1133,8 @@ describe("ensureStackInvariants", () => {
         `secrets add-iam-policy-binding caelo-production-public-role-password --project=acme --member=${GW_SA} --role=roles/secretmanager.secretAccessor --quiet --format=none`,
         // #1654 — and the live site's visitor-AI key, which no admin reads.
         `secrets add-iam-policy-binding caelo-production-visitor-ai-key --project=acme --member=${GW_SA} --role=roles/secretmanager.secretAccessor --quiet --format=none`,
+        // #1896 — and the live site's mail key, which no admin reads either.
+        `secrets add-iam-policy-binding caelo-production-gateway-mail-key --project=acme --member=${GW_SA} --role=roles/secretmanager.secretAccessor --quiet --format=none`,
       ]);
       // #1328 — the remote-MCP broker's seal key and OAuth client file are
       // the MCP-Auth-Proxy's, and those two secrets are all its SA reads.
@@ -1143,13 +1148,16 @@ describe("ensureStackInvariants", () => {
       expect(
         calls.some((c) => c.startsWith("projects add-iam-policy-binding") && c.includes(PROXY_SA)),
       ).toBe(false);
-      // #806 — the admin may add versions to the OAuth client secret and
-      // (#1654) the two visitor-AI keys, and to no other.
+      // #806 — the admin may add versions to the OAuth client secret,
+      // (#1654) the two visitor-AI keys and (#1896) the two gateway mail
+      // keys, and to no other.
       const adders = calls.filter((c) => c.includes("roles/secretmanager.secretVersionAdder"));
       expect(adders).toEqual([
         `secrets add-iam-policy-binding caelo-production-operator-oauth-client --project=acme --member=${RUN_SA} --role=roles/secretmanager.secretVersionAdder --quiet --format=none`,
         `secrets add-iam-policy-binding caelo-production-visitor-ai-key --project=acme --member=${RUN_SA} --role=roles/secretmanager.secretVersionAdder --quiet --format=none`,
         `secrets add-iam-policy-binding caelo-production-visitor-ai-staging-key --project=acme --member=${RUN_SA} --role=roles/secretmanager.secretVersionAdder --quiet --format=none`,
+        `secrets add-iam-policy-binding caelo-production-gateway-mail-key --project=acme --member=${RUN_SA} --role=roles/secretmanager.secretVersionAdder --quiet --format=none`,
+        `secrets add-iam-policy-binding caelo-production-gateway-mail-staging-key --project=acme --member=${RUN_SA} --role=roles/secretmanager.secretVersionAdder --quiet --format=none`,
       ]);
       for (const secret of ["internal-secret", "tool-approval-secret", "secret-kek"]) {
         expect(calls).toContain(
@@ -1335,5 +1343,86 @@ describe("planMaxInstances (#1463)", () => {
   it("never raises what an operator lowered", () => {
     expect(planMaxInstances(3, 10).flags).toEqual([]);
     expect(planMaxInstances(10, 10).flags).toEqual([]);
+  });
+
+  it("#1772 — says what set the ceiling", () => {
+    expect(planMaxInstances(5, 1, { why: "the most db-f1-micro holds" }).changes).toEqual([
+      "max instances: 5 → 1 (the most db-f1-micro holds)",
+    ]);
+  });
+
+  it("#1772 — brings a minimum above the ceiling down in the same update", () => {
+    // Cloud Run refuses a maximum below the minimum: the roll would fail.
+    expect(liveMinInstances(described({ "autoscaling.knative.dev/minScale": "2" }))).toBe(2);
+    expect(liveMinInstances(described({}))).toBeNull();
+    expect(planMaxInstances(5, 1, { liveMin: 2 })).toEqual({
+      ok: true,
+      flags: ["--max-instances=1", "--min-instances=1"],
+      changes: ["max instances: 5 → 1", "min instances: 2 → 1 (no more than the maximum)"],
+    });
+    // A minimum within the ceiling stays, and so does one of a service that is not lowered.
+    expect(planMaxInstances(5, 1, { liveMin: 1 }).flags).toEqual(["--max-instances=1"]);
+    expect(planMaxInstances(5, 1, { liveMin: null }).flags).toEqual(["--max-instances=1"]);
+    expect(planMaxInstances(1, 1, { liveMin: 1 }).flags).toEqual([]);
+  });
+
+  it("#1772 — leaves a service-level minimum alone", () => {
+    // The console's service scaling and `--min` write the service's own
+    // annotation. Cloud Run caps it at the revision's maximum by itself
+    // ("If service min is 10 but revision max is 5, the revision is strictly
+    // capped at 5 instances"), so the roll neither reads nor lowers it: a
+    // lowered one would stay lowered after the database grew again.
+    const service = JSON.stringify({
+      metadata: { annotations: { "run.googleapis.com/minScale": "3" } },
+      spec: { template: { metadata: { annotations: {} } } },
+    });
+    expect(liveMinInstances(service)).toBeNull();
+    const plan = planMaxInstances(5, 1, { liveMin: liveMinInstances(service) });
+    expect(plan).toEqual({
+      ok: true,
+      flags: ["--max-instances=1"],
+      changes: ["max instances: 5 → 1"],
+    });
+    expect(JSON.stringify(plan)).not.toContain("--min");
+  });
+
+  it("#1772 — sets exactly the count when the caller decided whose value it is", () => {
+    // Caelo's own value follows the database both ways.
+    expect(planMaxInstances(1, 4, { exact: true, why: "what the server holds" })).toEqual({
+      ok: true,
+      flags: ["--max-instances=4"],
+      changes: ["max instances: 1 → 4 (what the server holds)"],
+    });
+    expect(planMaxInstances(4, 4, { exact: true }).flags).toEqual([]);
+    expect(planMaxInstances(null, 4, { exact: true }).flags).toEqual(["--max-instances=4"]);
+    // Raising the maximum leaves a minimum below it alone.
+    expect(planMaxInstances(1, 4, { exact: true, liveMin: 1 }).flags).toEqual([
+      "--max-instances=4",
+    ]);
+  });
+});
+
+describe("the budget's record labels (#1772)", () => {
+  it("reads a service's own labels", () => {
+    const service = JSON.stringify({
+      metadata: { labels: { "caelo-budget-pool": "4", "cloud.googleapis.com/location": "eu" } },
+    });
+    expect(liveLabels(service).get("caelo-budget-pool")).toBe("4");
+    expect(liveLabels("{}").size).toBe(0);
+  });
+
+  it("updates only the labels that are missing or different, in one flag", () => {
+    const live = new Map([
+      ["caelo-budget-pool", "4"],
+      ["caelo-budget-max-instances", "5"],
+    ]);
+    expect(
+      planLabels(live, {
+        "caelo-budget-max-instances": "1",
+        "caelo-budget-pool": "4",
+        "caelo-budget-public-pool": "4",
+      }),
+    ).toEqual(["--update-labels=caelo-budget-max-instances=1,caelo-budget-public-pool=4"]);
+    expect(planLabels(live, { "caelo-budget-pool": "4" })).toEqual([]);
   });
 });

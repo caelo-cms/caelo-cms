@@ -211,7 +211,8 @@ async function solvePow(challenge: string, scope: string, target: string): Promi
       enc.encode(`${challenge}|${scope}|${nonce}`),
     );
     const hex = bufferToHex(digest);
-    if (hex.startsWith(target)) return nonce;
+    // The gateway's `meetsPowTarget`: the first digits at most the target.
+    if (hex.slice(0, target.length) <= target) return nonce;
     counter += 1;
     // Safety valve so a wildly mis-tuned target doesn't lock the page.
     if (counter > 5_000_000) throw new Error("pow solve exceeded budget");

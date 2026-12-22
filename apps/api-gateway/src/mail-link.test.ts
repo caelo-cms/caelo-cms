@@ -8,30 +8,30 @@
 
 import { describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
+import type { PluginMails } from "@caelo-cms/plugin-sdk";
 import {
-  declaredMailLink,
+  declaredMailsLink,
   isOneClickBody,
   mailLinkOf,
   mailLinkPage,
+  PLAIN_MAIL_LINK,
   parseMailLinkPath,
 } from "./mail-link.js";
 
-const templates = {
-  confirm_subscription: {
-    subject: "Confirm",
-    body: ["Please confirm."],
-    link: { operation: "confirm", label: "Confirm <subscription>", done: 'Done "now"' },
-  },
-  password_reset: {
-    subject: "Reset",
-    body: ["Reset."],
-    link: {
-      operation: "reset_password",
-      label: "Set a new password",
-      done: "Changed.",
-      fields: [{ name: "newPassword", label: "New password", type: "password" as const }],
-    },
-  },
+/** The parts of a declared mail the page reads: its link. */
+const mail = (link: PluginMails[string]["link"]) => ({ link }) as unknown as PluginMails[string];
+
+const confirmLink = { operation: "confirm", label: "Confirm <subscription>", done: 'Done "now"' };
+const resetLink = {
+  operation: "reset_password",
+  label: "Set a new password",
+  done: "Changed.",
+  fields: [{ name: "newPassword", label: "New password", type: "password" as const }],
+};
+const mails: PluginMails = {
+  confirm_subscription: mail(confirmLink),
+  password_reset: mail(resetLink),
+  welcome: mail("welcome_done"),
 };
 
 describe("mail-link path and declaration", () => {
@@ -50,22 +50,23 @@ describe("mail-link path and declaration", () => {
     }
   });
 
-  it("finds a link only for an operation a template declares", () => {
-    expect(declaredMailLink(templates, "confirm")?.label).toBe("Confirm <subscription>");
-    expect(declaredMailLink(templates, "unsubscribe")).toBeUndefined();
-    expect(declaredMailLink(undefined, "confirm")).toBeUndefined();
+  it("finds a link only for an operation a declared mail links to", () => {
+    expect(declaredMailsLink(mails, "confirm")?.label).toBe("Confirm <subscription>");
+    // A link named by its operation alone gets the plain button and text.
+    expect(declaredMailsLink(mails, "welcome_done")).toEqual({
+      operation: "welcome_done",
+      ...PLAIN_MAIL_LINK,
+    });
+    expect(declaredMailsLink(mails, "unsubscribe")).toBeUndefined();
+    expect(declaredMailsLink(undefined, "confirm")).toBeUndefined();
   });
 });
 
 describe("the page", () => {
-  const link = templates.password_reset.link;
+  const link = resetLink;
 
   it("escapes the manifest's text and is built without the request", async () => {
-    const res = mailLinkPage(
-      { slug: "newsletter", operation: "confirm" },
-      templates.confirm_subscription.link,
-      "req-1",
-    );
+    const res = mailLinkPage({ slug: "newsletter", operation: "confirm" }, confirmLink, "req-1");
     const html = await res.text();
     expect(html).toContain("Confirm &lt;subscription&gt;");
     expect(html).toContain('data-done="Done &quot;now&quot;"');
@@ -115,10 +116,10 @@ describe("the unsubscribe link and RFC 8058's body (#1432)", () => {
   const form = "application/x-www-form-urlencoded";
   const bytes = (s: string) => new Response(s).arrayBuffer();
 
-  it("serves the page for a plugin's unsubscribe link as for a template link", () => {
+  it("serves the page for a plugin's unsubscribe link as for a declared mail's link", () => {
     const mailUnsubscribe = { operation: "unsubscribe", label: "Unsubscribe", done: "Out." };
     expect(mailLinkOf({ mailUnsubscribe }, "unsubscribe")).toEqual(mailUnsubscribe);
-    expect(mailLinkOf({ mailTemplates: templates }, "confirm")?.label).toContain("Confirm");
+    expect(mailLinkOf({ mails }, "confirm")?.label).toContain("Confirm");
     expect(mailLinkOf({ mailUnsubscribe }, "confirm")).toBeUndefined();
     expect(mailLinkOf(undefined, "unsubscribe")).toBeUndefined();
   });

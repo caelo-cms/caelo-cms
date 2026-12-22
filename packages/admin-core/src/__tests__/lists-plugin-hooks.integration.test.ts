@@ -240,7 +240,8 @@ beforeAll(async () => {
           slug: PLUGIN,
           version: "0.1.0",
           tier: 1,
-          schema: {},
+          manifestFormat: 2,
+          tables: {},
           requestedCapabilities: ["list_sources", "list_types", "list_resolve", "link_resolve"],
           listSources: [
             {
@@ -298,7 +299,7 @@ describe("plugin list sources", () => {
 
   it("hands valid entries to the page, typed by the source's node", async () => {
     sourceAnswer = (ids) => entries(ids, [{ id: "a", values: { text: "New", on: true } }]);
-    const r = await resolveListSources([pageId], MAIN_RENDER, "directory");
+    const r = await resolveListSources([pageId], MAIN_RENDER, "directory", "skip");
     expect(plainEntries(r.get(pageId)?.t1114_badges)).toEqual([
       { id: "a", values: { text: "New", on: true } },
     ]);
@@ -365,7 +366,9 @@ describe("plugin list sources", () => {
   for (const [what, answer, message] of refused) {
     it(`refuses ${what} loudly`, async () => {
       sourceAnswer = answer;
-      await expect(resolveListSources([pageId], MAIN_RENDER, "directory")).rejects.toThrow(message);
+      await expect(resolveListSources([pageId], MAIN_RENDER, "directory", "skip")).rejects.toThrow(
+        message,
+      );
     });
   }
 
@@ -380,7 +383,8 @@ describe("plugin list sources", () => {
             slug: NOGRANT,
             version: "0.1.0",
             tier: 1,
-            schema: {},
+            manifestFormat: 2,
+            tables: {},
             listSources: [
               {
                 name: "t1114_nogrant",
@@ -551,7 +555,7 @@ describe("list-resolve", () => {
       },
     });
     listResolveCalls.length = 0;
-    const sources = await resolveListSources([pageId], MAIN_RENDER, "directory");
+    const sources = await resolveListSources([pageId], MAIN_RENDER, "directory", "skip");
     expect(plainEntries(sources.get(pageId)?.t1114_badges)).toEqual([
       { id: "marketing", values: { ...original, text: "Advertising" } },
     ]);

@@ -24,7 +24,7 @@
  */
 
 import { type JsonLdBlock, type JsonLdProblem, jsonLdIntegrityProblems } from "@caelo-cms/shared";
-import type { SiteCheck, StagedPage } from "./check.js";
+import { type AuditPage, factsOf, type SiteCheck, type StagedPage } from "./check.js";
 import type { Finding } from "./findings.js";
 import { extractPageFacts } from "./page-facts.js";
 
@@ -51,12 +51,25 @@ function inModules(moduleIds: readonly string[]): string {
 const MODULE_HINT =
   "remove the hand-written <script type=\"application/ld+json\"> from the module's html; the page's structured data comes from its page type (the seo plugin's schema mapping), which core writes into the page's one graph";
 
+/**
+ * #1885 — what the check takes of a page: its JSON-LD problems and the
+ * modules that carry a block of their own. Null for a page staging
+ * answered with a redirect (the document is another page's).
+ */
+export type StructuredDataFacts = {
+  readonly problems: readonly JsonLdProblem[];
+  readonly moduleIds: readonly string[];
+} | null;
+
+/** The facts of one page (pure in its HTML). */
+export function structuredDataFacts(page: StagedPage): StructuredDataFacts {
+  if (page.redirectedTo !== undefined) return null;
+  const { blocks, moduleIds } = jsonLdBlocksOf(page);
+  return { problems: jsonLdIntegrityProblems(blocks), moduleIds: [...moduleIds] };
+}
+
 /** The finding of one problem on one page. */
-function findingOf(
-  page: StagedPage,
-  problem: JsonLdProblem,
-  moduleIds: readonly string[],
-): Finding {
+function findingOf(page: AuditPage, problem: JsonLdProblem, moduleIds: readonly string[]): Finding {
   const ruleId = `${STRUCTURED_DATA_CHECK_ID}/${problem.rule}`;
   const where = inModules(moduleIds);
   const moduleFix =
@@ -123,14 +136,17 @@ export function createStructuredDataCheck(): SiteCheck {
     id: STRUCTURED_DATA_CHECK_ID,
     title: "Structured data",
     scope: "site",
+    facts: {
+      prepare: async () => ({ extract: (page) => structuredDataFacts(page), digest: () => "" }),
+    },
     run({ pages }) {
       const findings: Finding[] = [];
       for (const page of pages) {
-        // Staging answered this page's URL with another document.
-        if (page.redirectedTo !== undefined) continue;
-        const { blocks, moduleIds } = jsonLdBlocksOf(page);
-        for (const problem of jsonLdIntegrityProblems(blocks)) {
-          findings.push(findingOf(page, problem, moduleIds));
+        // Null: staging answered this page's URL with another document.
+        const facts = factsOf<StructuredDataFacts>(page, STRUCTURED_DATA_CHECK_ID);
+        if (facts === null) continue;
+        for (const problem of facts.problems) {
+          findings.push(findingOf(page, problem, facts.moduleIds));
         }
       }
       return findings;

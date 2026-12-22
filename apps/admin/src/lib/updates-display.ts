@@ -9,11 +9,13 @@
  */
 
 import {
+  isNewerVersion,
   isPausedAt,
   PLATFORM_UPDATE_STALE_MINUTES,
   type PlatformUpdatePhase,
   type PlatformUpdateStatusValue,
   type UpdatePolicyMode,
+  updatePathText,
 } from "@caelo-cms/shared";
 
 /**
@@ -262,6 +264,13 @@ export interface UpdatePageState {
   readonly action: PrimaryAction;
   /** Shown next to the primary action; absent in every state that has none. */
   readonly secondary?: SecondaryAction;
+  /**
+   * #2021 — the last check for new releases failed while a release is
+   * known: the state above stands on what the check before it found, and
+   * this line says so. null when the last check got an answer, and in the
+   * state that is itself about the failed check.
+   */
+  readonly checkNote: string | null;
 }
 
 /** Everything {@link updatePageState} looks at. */
@@ -275,8 +284,21 @@ export interface UpdatePageInput {
     readonly latestVersion: string | null;
     readonly upgradeAvailable: boolean;
     readonly checkedAt: string | null;
+    /** When the newest release above was read (the last check that got an answer); null (or absent) = not recorded. */
+    readonly listedAt?: string | null;
+    /** The last check failed (#2021); null (or absent) when it got an answer. */
+    readonly checkFailure?: { readonly at: string; readonly message: string } | null;
     /** The newest release raises the infrastructure contract (#817); null = not known. */
     readonly infraChange: boolean | null;
+    /**
+     * #1993 — the way to the newest release: the stepping stones the update
+     * installs first (`via`), or why there is none (`blocked`); null (or
+     * absent) = not known.
+     */
+    readonly updatePath?:
+      | { readonly via: readonly string[]; readonly holdForPlugins?: readonly string[] }
+      | { readonly blocked: string }
+      | null;
   };
   /** The most recent update request, or null. */
   readonly request: {
@@ -346,15 +368,28 @@ export interface UpdatePageInput {
  * automatically, not be paused at `now`, and not have changed after the
  * decision was made, and the Owner must not have skipped the release.
  */
-function scheduledInstall(input: UpdatePageInput, latest: string): string | null {
+function scheduledInstall(
+  input: UpdatePageInput,
+  latest: string,
+): { readonly version: string; readonly at: string } | null {
   const { scheduler: s, policy } = input;
-  if (s.lastAction !== "wait" || s.lastVersion !== latest || s.lastWaitUntil === null) return null;
+  const v = s.lastVersion;
+  if (s.lastAction !== "wait" || v === null || s.lastWaitUntil === null) return null;
+  // #2021 — the wait was decided before the last check failed. The scheduler
+  // installs nothing from a list a failed check left behind, so the page
+  // does not promise a time; it offers the release to install by hand.
+  if (input.status.checkFailure) return null;
+  // The newest release, or (#1910) an older one between the installed and
+  // the newest whose wait ends first: the scheduler installs the newest
+  // release whose soak period is over.
+  const between = isNewerVersion(latest, v) && isNewerVersion(v, input.status.installedVersion);
+  if (v !== latest && !between) return null;
   // The Owner skipped it (#868): the skip op rewrites the decision too, but
   // the skip is what the scheduler acts on.
-  if (s.skippedVersion === latest) return null;
+  if (s.skippedVersion === v) return null;
   if (policy.mode !== "auto" || isPausedAt(policy, input.now)) return null;
   if (s.lastRunAt === null || Date.parse(policy.updatedAt) > Date.parse(s.lastRunAt)) return null;
-  return s.lastWaitUntil;
+  return { version: v, at: s.lastWaitUntil };
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -388,6 +423,25 @@ function installAction(input: UpdatePageInput, version: string, label: string): 
  * ones live in the history.
  */
 export function updatePageState(input: UpdatePageInput): UpdatePageState {
+  const state = stateOf(input);
+  const failure = input.status.checkFailure ?? null;
+  // The state about the failed check carries the reason itself.
+  if (failure === null || input.status.latestVersion === null || state.kind === "unknown") {
+    return { ...state, checkNote: null };
+  }
+  const listed = input.status.listedAt ?? null;
+  return {
+    ...state,
+    checkNote:
+      `Caelo's last check for new releases failed ${checkedAgo(failure.at, input.now)}: ${failure.message} ` +
+      (listed === null
+        ? "This is what an earlier check found; a newer release may be out."
+        : `This is what the check ${checkedAgo(listed, input.now)} found; a newer release may be out.`),
+  };
+}
+
+/** The state without its note about a failed check ({@link updatePageState}). */
+function stateOf(input: UpdatePageInput): Omit<UpdatePageState, "checkNote"> {
   const { status, request } = input;
   const installed = status.installedVersion;
   const latest = status.upgradeAvailable ? status.latestVersion : null;
@@ -450,6 +504,21 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
       action: { kind: "logs", url: input.deadRunLogsUrl },
     };
   }
+  // #1993 — the update stopped at a stepping stone on purpose: the newest
+  // release changes shipped plugins the Owner approves here first.
+  if (
+    latest !== null &&
+    attempt?.status === "refused" &&
+    attempt.refusalCodes.includes("plugin-approval")
+  ) {
+    return {
+      kind: "update_available",
+      badge: { label: "Approve plugin changes", tone: "warning" },
+      sentence: `v${installed} is installed. Approve the plugin changes below, then Update installs v${latest}.`,
+      detail: attempt.statusReason,
+      action: installAction(input, latest, `Install v${latest}…`),
+    };
+  }
   if (latest !== null && (attempt?.status === "failed" || attempt?.status === "refused")) {
     const nothing = stoppedBeforeChange(input.events);
     return {
@@ -473,6 +542,29 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
       action: installAction(input, latest, "Try again…"),
     };
   }
+
+  // #1993 — no way from here to the newest release: no Install button that
+  // would only be refused. The reason names the step that exists (the
+  // stepping stone's own installer), or says that none does yet.
+  const path = status.updatePath ?? null;
+  if (latest !== null && path !== null && "blocked" in path) {
+    return {
+      kind: "update_available",
+      badge: { label: "Update available", tone: "warning" },
+      sentence: `v${latest} is available, but Caelo can't install it on this site yet.`,
+      detail: path.blocked,
+      action: { kind: "none" },
+    };
+  }
+  // "It installs v0.12.28 first, then v0.12.32, one after the other." — one
+  // click; or, when the newest release changes shipped plugins, it stops at
+  // the stone so the Owner approves them there first (#1993).
+  const pathLine =
+    path === null || !("via" in path) || path.via.length === 0 || latest === null
+      ? null
+      : (path.holdForPlugins?.length ?? 0) > 0
+        ? `This site runs a release too old to take v${latest} directly. Install update installs ${path.via.map((v) => `v${v}`).join(", then ")}, then asks you to approve the changes v${latest} makes to shipped plugins (${(path.holdForPlugins ?? []).join(", ")}); after that, Update installs v${latest}.`
+        : `This site runs a release too old to take v${latest} directly, so the update installs ${updatePathText(path.via, latest)}, one after the other: one click, one password.`;
 
   // 5. Only the Owner's own account can do it: Cloud Shell (or, self-hosted,
   //    the server). Never next to an Install button for the same release.
@@ -533,8 +625,8 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
 
   // 6./7. A newer release: installed automatically at a known time, or by hand.
   if (latest !== null) {
-    const scheduledAt = scheduledInstall(input, latest);
-    if (scheduledAt === null) {
+    const scheduled = scheduledInstall(input, latest);
+    if (scheduled === null) {
       return {
         kind: "update_available",
         badge: { label: "Update available", tone: "warning" },
@@ -544,6 +636,7 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
             input.scheduler.skippedVersion === latest
               ? "You skipped its automatic install: it waits for you here, and the next newer release installs automatically again."
               : null,
+            pathLine,
             status.infraChange === true
               ? "This update also changes settings in your Google Cloud project, so it takes a little longer."
               : null,
@@ -553,22 +646,35 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
         action: installAction(input, latest, `Install v${latest}…`),
       };
     }
+    // #1910 — an older release can be the one that installs next.
+    const older = scheduled.version !== latest;
     return {
       kind: "scheduled",
       badge: { label: "Scheduled", tone: "secondary" },
-      sentence: `v${latest} installs automatically on ${utcDayTime(scheduledAt)}.`,
-      detail: null,
-      action: installAction(input, latest, "Install now…"),
+      sentence: `v${scheduled.version} installs automatically on ${utcDayTime(scheduled.at)}.`,
+      detail:
+        [
+          older
+            ? `It has been out longest without problems. v${latest} is the newest release; you can install it now.`
+            : null,
+          older ? null : pathLine,
+        ]
+          .filter((line): line is string => line !== null)
+          .join(" ") || null,
+      action: installAction(input, latest, older ? `Install v${latest} now…` : "Install now…"),
       // Skipping changes what installs unattended: the Owner's permission.
-      ...(input.canInstall ? { secondary: { kind: "skip" as const, version: latest } } : {}),
+      ...(input.canInstall
+        ? { secondary: { kind: "skip" as const, version: scheduled.version } }
+        : {}),
     };
   }
 
-  // 8. Nothing newer, and the check really reached GitHub — recently.
+  // 8. Nothing newer, and the last check really got an answer — recently.
+  const failure = status.checkFailure ?? null;
   const stale =
     status.checkedAt !== null &&
     input.now.getTime() - Date.parse(status.checkedAt) > RELEASE_CHECK_STALE_MS;
-  if (status.checkedAt !== null && status.latestVersion !== null && !stale) {
+  if (status.checkedAt !== null && status.latestVersion !== null && !stale && failure === null) {
     return {
       kind: "up_to_date",
       badge: { label: "Up to date", tone: "success" },
@@ -599,12 +705,19 @@ export function updatePageState(input: UpdatePageInput): UpdatePageState {
       action: { kind: "check_now" },
     };
   }
+  // The last check failed. With a release known from an earlier check
+  // (#2021), "nothing newer" holds only as of that check.
+  const since =
+    status.latestVersion === null
+      ? "whether there is a new release"
+      : status.listedAt
+        ? `whether a release came out since its check ${checkedAgo(status.listedAt, input.now)}`
+        : "whether a release came out since its last answered check";
   return {
     kind: "unknown",
     badge: { label: "Last check failed", tone: "destructive" },
-    sentence:
-      "Caelo couldn't reach GitHub, so it doesn't know whether there is a new release. It tries again within the hour.",
-    detail: null,
+    sentence: `Caelo couldn't check for new releases, so it doesn't know ${since}. It tries again within the hour.`,
+    detail: failure?.message ?? null,
     action: { kind: "check_now" },
   };
 }

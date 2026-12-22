@@ -19,7 +19,7 @@ import {
   type PublishReport,
   publishPublicProjection,
 } from "./public-projection.js";
-import { readShippedVisitorProjections } from "./shipped-declarations.js";
+import { readShippedReleaseProjections } from "./shipped-declarations.js";
 
 /** The connections {@link publishProjectionOver} publishes through; the caller closes them. */
 export interface ProjectionConnections {
@@ -29,7 +29,7 @@ export interface ProjectionConnections {
 }
 
 /**
- * Publish every projection section, comments included, as the `system`
+ * Publish every projection section as the `system`
  * actor, with the shipped plugins' declared visitor projections (an install
  * from before #1329 freezes its first release state here; with a
  * runtime-installed plugin active, the admin's boot does it instead).
@@ -53,5 +53,5 @@ export async function publishProjectionOver(
       }),
   };
   const plugins = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "plugins");
-  return publishPublicProjection(dbs, readShippedVisitorProjections(plugins), { comments: true });
+  return publishPublicProjection(dbs, readShippedReleaseProjections(plugins));
 }

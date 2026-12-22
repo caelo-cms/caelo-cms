@@ -2,9 +2,8 @@
 
 /**
  * Issue #1754 — page references (`docs/lists.md` §2, §6, §10): the `page`
- * field type, the `refers_to` page query, the render dependencies that
- * rebuild an author page when an article names it, and a term's overview
- * page in term chips and breadcrumbs.
+ * field type, the `refers_to` page query, and a term's overview page in
+ * term chips and breadcrumbs.
  *
  * The site: Home; a Team section with two author pages (Anna, Ben) and a
  * draft one (Cleo); a Blog with three articles naming them; a Topics
@@ -22,8 +21,7 @@ import { checkListTypeDef, type ListTypeDef } from "./list-type.js";
 import { pageListOverlayScope } from "./overlay-scope.js";
 import { pageRefsOfProperties } from "./page-refs.js";
 import type { PageTypeDef } from "./page-type.js";
-import type { ListPageRecord, ListRenderData, ListRenderDeps } from "./render-data.js";
-import { mergeRenderDeps, renderDepsAttrs, selectDependentPages } from "./render-deps.js";
+import type { ListPageRecord, ListRenderData } from "./render-data.js";
 import { createListRenderContext, type ListFieldSpec, type ListPageContext } from "./resolve.js";
 import type { ScopeEntry } from "./scope.js";
 
@@ -299,8 +297,6 @@ describe("rendering a page property's pages", () => {
     expect(r.html).toBe(
       '<a href="/team/ben/">Ben (Writer)</a><a href="/team/anna/">Anna (Editor)</a>',
     );
-    // Editing Ben's or Anna's page rebuilds the article.
-    expect(r.lists.deps().pages).toEqual(expect.arrayContaining([P.ben, P.anna]));
   });
 
   it("leaves out a page this build does not ship (a draft author)", () => {
@@ -386,99 +382,6 @@ describe("refers_to: pages naming a page", () => {
     });
     expect(r.ok ? "" : r.detail).toContain('no page type has a page property "author"');
   });
-
-  it("records the reference as a render dependency", () => {
-    const ctx = ctxFor(P.anna);
-    resolve(ctx, ARTICLES_OF_SELF);
-    expect(ctx.deps().queries).toEqual([
-      {
-        pageType: "article",
-        terms: [],
-        parent: null,
-        refersTo: { property: "authors", pages: [P.anna] },
-      },
-    ]);
-  });
-});
-
-describe("incremental builds", () => {
-  const NONE: ListRenderDeps = {
-    lists: [],
-    listTypes: [],
-    queries: [],
-    pageTree: false,
-    pages: [],
-  };
-  const authorDeps = (pageId: string): ListRenderDeps => {
-    const ctx = ctxFor(pageId);
-    resolve(ctx, ARTICLES_OF_SELF);
-    return { ...NONE, queries: ctx.deps().queries };
-  };
-  const file = mergeRenderDeps(
-    null,
-    new Map([
-      [P.anna, authorDeps(P.anna)],
-      [P.ben, authorDeps(P.ben)],
-      [P.post1, NONE],
-    ]),
-    PAGES,
-  );
-  const now = (pages: ListPageRecord[]) => new Map(pages.map((p) => [p.id, renderDepsAttrs(p)]));
-
-  it("a new article naming an author rebuilds that author's page", () => {
-    const post4 = page(id(14), "Post four", {
-      pageTypeSlug: "article",
-      properties: { authors: [ref(P.ben)] },
-    });
-    const got = selectDependentPages(
-      file,
-      { pageIds: [post4.id], listIds: [], listTypeSlugs: [] },
-      now([...PAGES, post4]),
-    );
-    expect([...got]).toEqual([P.ben]);
-  });
-
-  it("a property named like an Object member reads as naming no page", () => {
-    const deps = mergeRenderDeps(
-      null,
-      new Map([
-        [
-          P.anna,
-          {
-            ...NONE,
-            queries: [
-              {
-                pageType: null,
-                terms: [],
-                parent: null,
-                refersTo: { property: "constructor", pages: [P.anna] },
-              },
-            ],
-          },
-        ],
-      ]),
-      PAGES,
-    );
-    expect(() =>
-      selectDependentPages(
-        deps,
-        { pageIds: [P.post3], listIds: [], listTypeSlugs: [] },
-        now(PAGES),
-      ),
-    ).not.toThrow();
-  });
-
-  it("an article that stops naming an author rebuilds that author's page too", () => {
-    const pages = PAGES.map((p) =>
-      p.id === P.post1 ? { ...p, properties: { authors: [ref(P.ben)] } } : p,
-    );
-    const got = selectDependentPages(
-      file,
-      { pageIds: [P.post1], listIds: [], listTypeSlugs: [] },
-      now(pages),
-    );
-    expect([...got].sort()).toEqual([P.anna, P.ben].sort());
-  });
 });
 
 describe("a term's overview page", () => {
@@ -528,8 +431,6 @@ describe("a term's overview page", () => {
     expect(ctx.breadcrumbTrail()).toEqual([P.home, P.topics, P.seo, P.post2]);
     // "Technical" has no overview page; its parent "SEO" has.
     expect(titles(resolve(ctxFor(P.post1), CRUMBS))).toEqual(["Home", "Topics", "SEO", "Post one"]);
-    // A change of the vocabulary (a new overview page) rebuilds the page.
-    expect(ctx.deps().lists).toContain(TOPICS_LIST);
   });
 
   it("without a vocabulary, or a term that leads nowhere, the page tree decides", () => {

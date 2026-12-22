@@ -298,11 +298,16 @@ describe("#1323 consent categories in the page language", () => {
     // (locale_code, address) cannot drive, so the host refused it and every
     // Stage's audit errored: "operation "audit_findings" threw:
     // plugin_storage.list: no index covers this read of
-    // "list_value_translations" (it filters by address)".
+    // "list_value_translations" (it filters by address)". Since #1843 the
+    // read is the whole-site call's (`site_audit`), once per audit.
     const audit = await plugin<{ findings: { rule: string }[] }>(
       "international-site",
-      "audit_findings",
-      { pages: [{ pageId: ids.en, path: `/en/${PFX}-home` }] },
+      "site_audit",
+      {
+        pages: [{ pageId: ids.en, path: `/en/${PFX}-home` }],
+        runId: crypto.randomUUID(),
+        pageUrlStyle: "directory",
+      },
     );
     expect(Array.isArray(audit.findings)).toBe(true);
   });

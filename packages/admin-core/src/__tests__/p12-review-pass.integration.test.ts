@@ -4,25 +4,22 @@
  * P12 review-pass coverage:
  *  - email_config.get / .set ops round-trip + reject AI writes.
  *  - auth plugin's new get_auth_config + apply_auth_config ops.
- *  - forms plugin honeypot path lands as status='spam', not 'new'.
+ *
+ * The forms plugin's spam trap moved with its manifest format 2 (epic
+ * #1893): a visitor's submit runs on the gateway only, so it is tested
+ * there (`apps/api-gateway/src/forms-submit.integration.test.ts`).
  */
 
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import authPlugin from "@caelo-cms/plugin-auth";
-import formsPlugin from "@caelo-cms/plugin-forms";
 import {
   bootstrap as bootstrapPluginHost,
   resetPluginHost,
   runPluginOperation,
 } from "@caelo-cms/plugin-host";
-import { publicGrantTargets, schemaFromSpec } from "@caelo-cms/plugin-sandbox";
 import { DatabaseAdapter, execute, OperationRegistry } from "@caelo-cms/query-api";
-import { DEFAULT_INSTALL_NAMES } from "@caelo-cms/shared";
 import { SQL } from "bun";
-import { sql } from "drizzle-orm";
 import { registerAdminOps } from "../register.js";
-
-const LIVE_TARGET = publicGrantTargets(DEFAULT_INSTALL_NAMES.roles).live;
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -41,15 +38,18 @@ async function wipePlugins(): Promise<void> {
   try {
     await adminSql.begin(async (tx) => {
       await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
-      for (const s of ["forms", "auth"]) {
+      for (const s of ["auth"]) {
         // v0.2.16 — clear plugin-emitted audit rows before the actor.
         await tx`DELETE FROM audit_events WHERE actor_id IN (
           SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${s})
         )`;
+        await tx`DELETE FROM site_snapshots WHERE actor_id IN (SELECT id FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${s}))`;
         await tx`DELETE FROM actors WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${s})`;
         await tx`DELETE FROM plugin_schema_migrations WHERE plugin_id IN (SELECT id FROM plugins WHERE slug = ${s})`;
         await tx`DELETE FROM plugins WHERE slug = ${s}`;
       }
+      // Epic #1893 — auth's tables (manifest format 2) live in cms_admin too.
+      await tx.unsafe("DROP SCHEMA IF EXISTS plugin_auth CASCADE");
       // Reset email_config to its seeded default so test ordering
       // doesn't depend on previous-suite state.
       await tx`UPDATE email_config SET transport='none', from_address='', config_json='{}'::jsonb WHERE id=1`;
@@ -57,13 +57,17 @@ async function wipePlugins(): Promise<void> {
   } finally {
     await adminSql.end();
   }
-  const pub = new SQL(PUBLIC_URL);
-  try {
-    for (const s of ["forms", "auth"]) {
-      await pub.unsafe(`DROP SCHEMA IF EXISTS plugin_${s} CASCADE`);
+  // Both public databases: a format-2 table's outside twin is in each.
+  for (const url of [PUBLIC_URL, process.env.PUBLIC_STAGING_ADMIN_DATABASE_URL]) {
+    if (!url) continue;
+    const pub = new SQL(url);
+    try {
+      for (const s of ["auth"]) {
+        await pub.unsafe(`DROP SCHEMA IF EXISTS plugin_${s} CASCADE`);
+      }
+    } finally {
+      await pub.end();
     }
-  } finally {
-    await pub.end();
   }
 }
 
@@ -85,27 +89,8 @@ beforeAll(async () => {
     infra: { adapter, registry },
     pluginsRoot: "/dev/null/unused",
     systemActorId: SYSTEM_ACTOR_ID,
-    testPlugins: [{ definition: formsPlugin }, { definition: authPlugin }],
+    testPlugins: [{ definition: authPlugin }],
   });
-  // Provision schemas after rows exist.
-  for (const p of [formsPlugin, authPlugin]) {
-    const id = await adapter.withAdminTransaction(SYSTEM_CTX, async (tx) => {
-      const rows = (await tx.execute(
-        sql`SELECT id::text AS id FROM plugins WHERE slug = ${p.slug}`,
-      )) as unknown as { id: string }[];
-      return rows[0]?.id;
-    });
-    if (!id) throw new Error(`no plugin row for ${p.slug}`);
-    const emitted = schemaFromSpec({
-      target: LIVE_TARGET,
-      tableKinds: p.tableKinds,
-      pluginId: id,
-      slug: p.slug,
-      schema: p.schema,
-      indexes: p.indexes?.schema,
-    });
-    await adapter.provisionPluginPublicSchema({ pluginId: id, sql: emitted.sql });
-  }
 });
 
 afterAll(async () => {
@@ -320,68 +305,5 @@ describe("auth plugin: propose/execute split (§11.A)", () => {
     });
     if (!after.ok) return;
     expect((after.value as { passwordMinLength: number }).passwordMinLength).toBe(beforeMin);
-  });
-});
-
-describe("forms plugin: honeypot lands as spam", () => {
-  it("non-empty honeypot field marks the submission as spam", async () => {
-    // First, create a form so submit() finds a target.
-    const c = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "forms",
-      operationName: "create_form",
-      args: {
-        slug: "contact",
-        displayName: "Contact us",
-        schemaJson: { fields: [{ name: "email", label: "Email", type: "email" }] },
-      },
-    });
-    expect(c.ok).toBe(true);
-    const submit = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "forms",
-      operationName: "submit",
-      args: {
-        formSlug: "contact",
-        data: { email: "a@b.c" },
-        honeypot: "bot-fill",
-        captchaToken: "dev",
-      },
-    });
-    expect(submit.ok).toBe(true);
-    if (!submit.ok) return;
-    const v = submit.value as { honeypot?: boolean };
-    expect(v.honeypot).toBe(true);
-    // The status should be 'spam', not 'new'. List filtered by status='spam'
-    // should include the row.
-    const list = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "forms",
-      operationName: "list_submissions",
-      args: { status: "spam" },
-    });
-    expect(list.ok).toBe(true);
-    if (!list.ok) return;
-    const rows = (list.value as { submissions: Array<{ status: string }> }).submissions;
-    expect(rows.length).toBeGreaterThan(0);
-    expect(rows[0]?.status).toBe("spam");
-  });
-
-  it("empty honeypot lands as new", async () => {
-    const submit = await runPluginOperation({
-      invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
-      pluginSlug: "forms",
-      operationName: "submit",
-      args: {
-        formSlug: "contact",
-        data: { email: "real@user.com" },
-        honeypot: "",
-        captchaToken: "dev",
-      },
-    });
-    expect(submit.ok).toBe(true);
-    if (!submit.ok) return;
-    const v = submit.value as { honeypot?: boolean };
-    expect(v.honeypot).toBeUndefined();
   });
 });

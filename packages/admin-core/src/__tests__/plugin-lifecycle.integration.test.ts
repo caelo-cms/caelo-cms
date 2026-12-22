@@ -57,9 +57,15 @@ const lifecyclePlugin = definePlugin({
   slug: "t393-life",
   version: "0.1.0",
   tier: 1,
-  schema: {},
-  adminSchema: { notes: { body: "text" } },
-  requestedCapabilities: ["cms_admin_schema", "chat_runner_tools", "url_slots"],
+  manifestFormat: 2,
+  tables: {
+    notes: {
+      description: "notes.",
+      columns: { body: "text" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
+  requestedCapabilities: ["chat_runner_tools", "url_slots"],
   operations: {
     noop: async () => ({}),
     url_annotations: async (_ctx, args) => {

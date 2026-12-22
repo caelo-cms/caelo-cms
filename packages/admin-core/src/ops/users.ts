@@ -8,6 +8,10 @@ import { recordAudit, SYSTEM_ACTOR_ID } from "../audit.js";
 import { hashPassword, validatePasswordStrength, verifyPassword } from "../password.js";
 import { currentIdentityGate, identityGateMessage } from "../security/identity-gate.js";
 import { withSystemRls } from "./_helpers.js";
+import {
+  provenOrganisationSchema,
+  writeProvenOrganisation,
+} from "./security/google_organisation.js";
 
 /**
  * Create the first Owner (/setup). Once any bootstrap token was issued
@@ -30,6 +34,11 @@ export const createFirstOwnerOp = defineOperation({
     displayName: z.string().min(1).max(128),
     /** The `?token=` from the install output; required once any token was issued. */
     bootstrapToken: z.string().min(1).max(256).optional(),
+    /**
+     * The organisation the setup route proved from the Owner's verified IAP
+     * sign-in (security/organisation-proof.ts), recorded with the Owner.
+     */
+    organisation: provenOrganisationSchema.optional(),
   }),
   output: z.object({ userId: z.string() }),
   handler: async (ctx, input, tx) => {
@@ -121,6 +130,18 @@ export const createFirstOwnerOp = defineOperation({
         UPDATE owner_bootstrap_tokens SET used_by = ${actorId}::uuid
         WHERE token = ${input.bootstrapToken}
       `);
+    }
+    if (input.organisation) {
+      // The proof requires the typed address to be the asserted account;
+      // held here too, so the record never stands beside another Owner.
+      if (input.organisation.assertedEmail.toLowerCase() !== input.email.toLowerCase()) {
+        throw new OperationAbortError({
+          kind: "HandlerError",
+          operation: "users.create_first_owner",
+          message: `the Owner's address ${input.email} is not the IAP-asserted account ${input.organisation.assertedEmail}`,
+        });
+      }
+      await writeProvenOrganisation(tx, ctx, input.organisation);
     }
 
     await recordAudit(tx, {
@@ -294,8 +315,27 @@ export async function identityGateRefusal(tx: OpTx, email: string): Promise<stri
   const rows = (await tx.execute(
     sql`SELECT 1 AS configured FROM operator_oauth_client LIMIT 1`,
   )) as unknown as { configured: number }[];
-  const verdict = gate.check(email, { signInClientConfigured: rows.length > 0 });
+  const signInClientConfigured = rows.length > 0;
+  // Only an install whose provisioner recorded no organisation needs the
+  // domain a verified sign-in proved (identity-gate.ts, organisation-proof.ts).
+  const provenDomain =
+    !signInClientConfigured && gate.organisationDomains === "unknown"
+      ? await provenOrganisationDomainIn(tx)
+      : null;
+  const verdict = gate.check(email, { signInClientConfigured, provenDomain });
   return verdict.ok ? null : identityGateMessage(verdict);
+}
+
+/**
+ * The organisation domain a verified IAP sign-in proved
+ * (`google_organisation_record`, one row at most; readable by any session),
+ * or null.
+ */
+async function provenOrganisationDomainIn(tx: OpTx): Promise<string | null> {
+  const rows = (await tx.execute(
+    sql`SELECT domain FROM google_organisation_record WHERE id LIMIT 1`,
+  )) as unknown as { domain: string }[];
+  return rows[0]?.domain ?? null;
 }
 
 export const createUserOp = defineOperation({

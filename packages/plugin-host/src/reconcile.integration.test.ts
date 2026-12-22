@@ -118,7 +118,8 @@ const steady = definePlugin({
   slug: STEADY,
   version: "0.1.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: { noop: async () => ({}) },
 });
 
@@ -126,7 +127,8 @@ const flaky = definePlugin({
   slug: FLAKY,
   version: "0.1.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: { noop: async () => ({}) },
   onActivate: async () => {
     if (!flakyHealthy) throw new Error("upstream not configured yet");
@@ -137,7 +139,8 @@ const workered = definePlugin({
   slug: WORKERED,
   version: "0.1.0",
   tier: 1,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   requestedCapabilities: ["background_workers"],
   operations: { noop: async () => ({}) },
   workers: [{ name: "tick", cron: "0 0 * * *", operationName: "noop" }], // daily; never fires here
@@ -305,7 +308,7 @@ describe("#1008 — syncPluginHost follows the plugin rows", () => {
       mkdirSync(join(root, DISK, "dist"), { recursive: true });
       writeFileSync(
         join(root, DISK, "dist", "index.js"),
-        `export default { slug: "${DISK}", version: "0.1.0", tier: 1, schema: {}, operations: { noop: async () => ({}) } };\n`,
+        `export default { slug: "${DISK}", version: "0.1.0", tier: 1, manifestFormat: 2, tables: {}, operations: { noop: async () => ({}) } };\n`,
       );
       const signed = await ensureDevSignedManifests({
         pluginsRoot: root,
@@ -377,7 +380,7 @@ describe("#1633 — a boot of an unchanged release writes nothing", () => {
     mkdirSync(join(root, QUIET, "dist"), { recursive: true });
     writeFileSync(
       join(root, QUIET, "dist", "index.js"),
-      `export default { slug: "${QUIET}", version: "0.1.0", tier: 1, schema: {}, operations: { noop: async () => ({}) }, skills: [{ slug: "${SKILL}", displayName: "Quiet", description: "How to use it.", body: "Version ${release}." }] };\n`,
+      `export default { slug: "${QUIET}", version: "0.1.0", tier: 1, manifestFormat: 2, tables: {}, operations: { noop: async () => ({}) }, skills: [{ slug: "${SKILL}", displayName: "Quiet", description: "How to use it.", body: "Version ${release}." }] };\n`,
     );
     const signed = await ensureDevSignedManifests({
       pluginsRoot: root,
@@ -553,10 +556,15 @@ describe("#1077 — a load publishes the plugin's visitor projection from this i
     slug: PROJECTED,
     version: "0.1.0",
     tier: 1,
-    schema: {},
-    adminSchema: { settings: { label: "string" } },
-    visitorProjection: { settings: ["label"] },
-    requestedCapabilities: ["cms_admin_schema"],
+    manifestFormat: 2,
+    tables: {
+      settings: {
+        description: "settings.",
+        columns: { label: "string" },
+        direction: { publish: { when: "release", columns: ["label"] } },
+      },
+    },
+    requestedCapabilities: [],
     operations: { noop: async () => ({}) },
   });
 

@@ -18,6 +18,7 @@
   import { enhance, type SubmitFunction } from "$app/forms";
   import { Badge } from "#lib/components/ui/badge/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { cn } from "#lib/utils.js";
   import {
     changeCount,
@@ -62,19 +63,14 @@
 
   // The list mounts when the Staging menu opens, so every open starts from
   // the conversation on screen.
-  let selected = $state(initialSelection(chats, activeChatId));
+  // Bound with `bind:group`: Svelte takes over a box ticked before the page
+  // was hydrated, where a one-way `checked` would silently untick it (#1950).
+  let selectedIds = $state([...initialSelection(chats, activeChatId)]);
   let expanded = $state(new Set<string>());
 
   const ordered = $derived(orderForDisplay(chats, activeChatId));
   const several = $derived(chats.length > 1);
-  const selectedButton = $derived(stageSelectedLabel(chats, selected));
-
-  function toggleSelected(id: string, on: boolean): void {
-    const next = new Set(selected);
-    if (on) next.add(id);
-    else next.delete(id);
-    selected = next;
-  }
+  const selectedButton = $derived(stageSelectedLabel(chats, new Set(selectedIds)));
 
   function toggleDetails(id: string): void {
     const next = new Set(expanded);
@@ -108,8 +104,7 @@
             type="checkbox"
             name="chatSessionId"
             value={chat.chatSessionId}
-            checked={selected.has(chat.chatSessionId)}
-            onchange={(e) => toggleSelected(chat.chatSessionId, e.currentTarget.checked)}
+            bind:group={selectedIds}
             aria-label={`Select “${chat.title}”`}
             class="mt-1 size-4 shrink-0"
             data-testid="draft-chat-select"
@@ -157,6 +152,7 @@
             {#if chat.summary.rows.length > 0}
               <button
                 type="button"
+                disabled={untilHydrated()}
                 class="text-link underline-offset-2 hover:underline"
                 aria-expanded={open}
                 onclick={() => toggleDetails(chat.chatSessionId)}
@@ -166,9 +162,11 @@
               </button>
             {/if}
             {#if discardFormId}
+              <!-- Its form asks before it posts: wait for the dialog (#1950). -->
               <Button
                 type="submit"
                 form={discardFormId(chat.chatSessionId)}
+                disabled={untilHydrated()}
                 size="sm"
                 variant="ghost"
                 class="ml-auto h-7 px-2 text-red-700 dark:text-red-300"

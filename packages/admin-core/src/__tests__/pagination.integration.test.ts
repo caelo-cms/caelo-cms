@@ -24,6 +24,7 @@ import { SQL } from "bun";
 import { registerAdminOps } from "../register.js";
 import { pinSiteBaseUrl } from "./fixtures/site-base-url.js";
 import { pinSiteLanguage } from "./fixtures/site-language.js";
+import { wholeSitemap } from "./fixtures/sitemap.js";
 
 const ADMIN_URL = process.env.ADMIN_DATABASE_URL;
 const PUBLIC_URL = process.env.PUBLIC_ADMIN_DATABASE_URL;
@@ -105,7 +106,7 @@ async function createPage(slug: string, title: string, parentPageId?: string): P
   ).pageId;
 }
 
-async function build(runId: string, changedPageIds?: string[]) {
+async function build(runId: string) {
   return adapter.withAdminTransaction(SYS, (tx) =>
     generateSite({
       publishAt: new Date().toISOString(),
@@ -121,7 +122,6 @@ async function build(runId: string, changedPageIds?: string[]) {
       },
       runId,
       repoRoot: root,
-      ...(changedPageIds ? { changedPageIds } : {}),
     }),
   );
 }
@@ -278,7 +278,7 @@ describe("#1257 paginated overview — static build", () => {
     expect(await exists(fileOf(runId, "t1257-guides/page/4/index.html"))).toBe(false);
     expect(await exists(fileOf(runId, "t1257-guides/page/1/index.html"))).toBe(false);
 
-    const sitemap = await read(runId, "sitemap.xml");
+    const sitemap = (await wholeSitemap(fileOf(runId, ""))) ?? "";
     expect(sitemap).toContain(`<loc>${BASE}/t1257-guides/page/2/</loc>`);
     expect(sitemap).toContain(`<loc>${BASE}/t1257-guides/page/3/</loc>`);
     const manifest = JSON.parse(await read(runId, "routing-manifest.json")) as {
@@ -304,7 +304,7 @@ describe("#1257 paginated overview — static build", () => {
       expect(noindex(p2)).toBe(true);
       // Still self-canonical: noindex does not point page 2 at page 1.
       expect(canonicalOf(p2)).toBe(`${BASE}/t1257-guides/page/2/`);
-      const sitemap = await read(runId, "sitemap.xml");
+      const sitemap = (await wholeSitemap(fileOf(runId, ""))) ?? "";
       expect(sitemap).toContain(`<loc>${BASE}/t1257-guides/</loc>`);
       expect(sitemap).not.toContain("/t1257-guides/page/");
       const preview = await run<{ html: string }>("pages.render_preview", {
@@ -356,7 +356,7 @@ describe("#1257 paginated overview — static build", () => {
 
   it("reports a list cut at the query cap instead of cutting it silently", async () => {
     const runId = "t1257-capped";
-    const result = await build(runId, [ids.capped]);
+    const result = await build(runId);
     expect(result.truncatedLists).toEqual([
       {
         pageSlug: "t1257-capped",
@@ -399,6 +399,6 @@ describe("#1257 paginated overview — static build", () => {
       pageId: ids.noPager,
     });
     expect(preview.missingSlots).toContain("list-pager-missing:guides");
-    await expect(build("t1257-nopager", [ids.noPager])).rejects.toThrow(/renders no pager/);
+    await expect(build("t1257-nopager")).rejects.toThrow(/renders no pager/);
   });
 });

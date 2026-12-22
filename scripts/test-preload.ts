@@ -120,10 +120,13 @@ export const ADMIN_PRESERVE: ReadonlySet<string> = new Set([
   "ai_pricing",
   "deploy_targets",
   "email_config",
+  // #1896 — one seeded row per gateway environment; the settings publish
+  // refuses without them.
+  "gateway_mail_config",
   "layout_blocks",
   "layouts",
-  // Seed-bearing since 0611 (#1337): the Owner's caps on visitor mail.
-  // Tests that change them restore them (mail-outbox.integration.test.ts).
+  // Seed-bearing since 0611 (#1337): the Owner's caps on the admin's mail.
+  // Tests that change them restore them (mail-settings.integration.test.ts).
   "mail_delivery_caps",
   // Seed-bearing since 0740 (#1654): the Owner's visitor-AI settings.
   // Tests that change them restore them (visitor-ai*.integration.test.ts).
@@ -502,6 +505,52 @@ async function assertContentInstanceRefsExact(url: string): Promise<void> {
   }
 }
 
+/**
+ * #1882 — rule 3 for the content font texts of migration 1110: after each
+ * integration file `content_font_texts` equals what its definition derives
+ * from content_instances now. The SQL mirrors `contentFontTextsDrift`
+ * (admin-core ops/theme-font-content-texts.ts), which the rebuild op reports.
+ */
+async function assertContentFontTextsExact(url: string): Promise<void> {
+  const sql = new SQL(url, { max: 1 });
+  try {
+    const drift = (await sql.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+      return tx.unsafe(`
+        WITH expected AS (SELECT * FROM caelo_content_font_texts_expected()),
+             maintained AS (SELECT content_instance_id, label, text FROM content_font_texts)
+        SELECT (SELECT count(*)::int FROM (SELECT * FROM expected EXCEPT SELECT * FROM maintained) d) AS missing,
+               (SELECT count(*)::int FROM (SELECT * FROM maintained EXCEPT SELECT * FROM expected) d) AS extra`);
+    })) as { missing: number; extra: number }[];
+    const d = drift[0];
+    if (d && (d.missing > 0 || d.extra > 0)) {
+      throw new Error(
+        `content_font_texts drifted from content_instances (#1882): ${d.missing} missing, ${d.extra} extra. ` +
+          "A write went past the triggers of migration 1110 " +
+          "(a disabled trigger, a write into the table itself); themes.rebuild_content_font_texts repairs it.",
+      );
+    }
+  } finally {
+    await sql.end();
+  }
+}
+
+/**
+ * Third review of #1883 — the per-file reset, for a file that needs a fresh
+ * database more than once (the chain oracle starts every seed from one, so
+ * a seed that fails runs alone exactly as it ran among the others).
+ */
+export async function resetTestDatabases(): Promise<void> {
+  if (!ADMIN_URL || !PUBLIC_URL || !RESET_OPTED_IN)
+    throw new Error(
+      "resetTestDatabases: needs the database URLs and CAELO_TEST_DB_RESET=1 (bun run test sets both)",
+    );
+  await Promise.all([
+    resetDatabase(ADMIN_URL, ADMIN_PRESERVE),
+    resetDatabase(PUBLIC_URL, PUBLIC_PRESERVE),
+  ]);
+}
+
 if (ADMIN_URL && PUBLIC_URL && RESET_OPTED_IN) {
   beforeAll(async () => {
     await Promise.all([
@@ -518,6 +567,7 @@ if (ADMIN_URL && PUBLIC_URL && RESET_OPTED_IN) {
       assertSnapshotRefsExact(ADMIN_URL),
       assertPageSearchWordsExact(ADMIN_URL),
       assertContentValueHashesExact(ADMIN_URL),
+      assertContentFontTextsExact(ADMIN_URL),
     ]);
   });
 } else if (ADMIN_URL && PUBLIC_URL) {

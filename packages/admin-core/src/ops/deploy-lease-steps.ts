@@ -42,8 +42,8 @@ export type LeaseAcquisition<T> =
     };
 
 /**
- * Take a lease for `runId` through `op` (deploy.acquire_staging_publication
- * or deploy.acquire_live_release), polling outside any transaction while
+ * Take a lease for `runId` through `op` (deploy.acquire_staging_publication,
+ * deploy.acquire_live_release or deploy.acquire_staging_slot), polling outside any transaction while
  * someone else holds it, for at most `waitMs` (0: try once).
  *
  * @param args.busyMessage - the refusal once the wait ran out, given the
@@ -53,9 +53,14 @@ export async function acquireLeaseStep<T extends { acquired: boolean; heldByRunI
   steps: OperationSteps,
   sys: ExecutionContext,
   args: {
-    readonly op: "deploy.acquire_staging_publication" | "deploy.acquire_live_release";
+    readonly op:
+      | "deploy.acquire_staging_publication"
+      | "deploy.acquire_live_release"
+      | "deploy.acquire_staging_slot";
     readonly runId: string;
     readonly ttlMs: number;
+    /** deploy.acquire_staging_slot's slot. */
+    readonly slot?: "a" | "b";
     readonly stop: AbortSignal;
     readonly waitMs: number;
     readonly what: string;
@@ -69,6 +74,7 @@ export async function acquireLeaseStep<T extends { acquired: boolean; heldByRunI
     const r = await execute(steps.registry, steps.adapter, sys, args.op, {
       runId: args.runId,
       ttlMs: args.ttlMs,
+      ...(args.slot ? { slot: args.slot } : {}),
     });
     if (!r.ok) {
       return {
@@ -102,7 +108,12 @@ export async function fenceRunLeases(
   args: {
     readonly runId: string;
     readonly ttlMs: number;
-    readonly need: { readonly publication: boolean; readonly liveRelease: boolean };
+    readonly need: {
+      readonly publication: boolean;
+      readonly liveRelease: boolean;
+      /** #1877 — the staging-slot lease (staging-slot-pin.ts). */
+      readonly slotPin?: boolean;
+    };
     readonly lostMessage: (renewError: string | null) => string;
   },
 ): Promise<
@@ -118,7 +129,8 @@ export async function fenceRunLeases(
   const held =
     beat.running &&
     (!args.need.publication || beat.publication === "renewed") &&
-    (!args.need.liveRelease || beat.liveRelease === "renewed");
+    (!args.need.liveRelease || beat.liveRelease === "renewed") &&
+    (!args.need.slotPin || beat.slotPin === "renewed");
   if (!held) return { ok: false, message: args.lostMessage(null) };
   return { ok: true, until: startedAt + Math.floor(args.ttlMs / 2) };
 }

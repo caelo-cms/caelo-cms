@@ -16,6 +16,7 @@
   import { Combobox } from "bits-ui";
   import { tick } from "svelte";
   import { Search } from "lucide-svelte";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import { cn } from "#lib/utils.js";
   import { pageSearchGroups, type SearchablePage, searchPagesUntilFound } from "./page-search.js";
 
@@ -137,6 +138,7 @@
 
 <Combobox.Root
   type="single"
+  disabled={untilHydrated()}
   bind:open
   bind:value={picked}
   inputValue={query}
@@ -208,7 +210,7 @@
               type="button"
               class="w-full rounded-sm px-2 py-1.5 text-left text-xs text-muted-foreground hover:bg-accent"
               data-testid="page-search-more"
-              disabled={loadingMore}
+              disabled={untilHydrated(loadingMore)}
               onmousedown={(e) => e.preventDefault()}
               onclick={() => void showMore()}
             >

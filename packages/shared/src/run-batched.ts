@@ -7,8 +7,11 @@
  * file, unbounded `Promise.all` exhausts file descriptors and memory on
  * large sites.
  *
- * The first rejection rejects the whole call; workers already running
- * finish, no new item starts.
+ * The first rejection rejects the whole call, but only once every worker
+ * already running has finished: no new item starts, and nothing the call
+ * started is still running when it rejects. #1877 — a caller that releases
+ * a lease when this rejects (Publish live copying to the live bucket) must
+ * not leave writes behind that land after the release.
  */
 export async function runBatched<T>(
   items: ReadonlyArray<T>,
@@ -19,21 +22,22 @@ export async function runBatched<T>(
     throw new Error(`runBatched: parallelism must be a positive integer, got ${parallelism}`);
   }
   let cursor = 0;
-  let failed = false;
+  let failure: { readonly error: unknown } | null = null;
   const next = async (): Promise<void> => {
-    while (!failed && cursor < items.length) {
+    while (failure === null && cursor < items.length) {
       const i = cursor++;
       try {
         // biome-ignore lint/style/noNonNullAssertion: cursor < length checked
         await worker(items[i]!);
       } catch (e) {
-        failed = true;
-        throw e;
+        failure ??= { error: e };
       }
     }
   };
   const workers: Promise<void>[] = [];
   const n = Math.min(parallelism, items.length);
   for (let i = 0; i < n; i++) workers.push(next());
+  // `next` never rejects: this waits for every worker, the slow ones too.
   await Promise.all(workers);
+  if (failure !== null) throw (failure as { readonly error: unknown }).error;
 }

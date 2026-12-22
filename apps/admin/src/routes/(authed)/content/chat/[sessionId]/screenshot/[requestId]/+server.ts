@@ -19,11 +19,13 @@
  */
 
 import {
+  type ClippedTextResult,
   deliverScreenshot,
   failScreenshot,
   type ScreenshotCaptureMeta,
   type ScreenshotViewportSource,
 } from "@caelo-cms/admin-core";
+import { clippedTextMeasurementSchema } from "@caelo-cms/shared";
 import { error, json } from "@sveltejs/kit";
 import { requirePermission } from "#lib/server/guards.js";
 import type { RequestHandler } from "./$types";
@@ -51,6 +53,11 @@ interface UploadBody {
    *  tool result can state crop-vs-full-page as a fact instead of
    *  leaving it to vision judgment (run B4 selector-crop doubt). */
   meta?: ScreenshotCaptureMeta;
+  /** Text cut off in its box, measured on the capture frame
+   *  (`measureClippedText`); validated here like every browser upload. */
+  clippedText?: unknown;
+  /** Why the browser could not measure it (the measurement threw). */
+  clippedTextError?: string;
 }
 
 const VIEWPORT_SOURCES: ReadonlySet<string> = new Set<ScreenshotViewportSource>([
@@ -91,6 +98,24 @@ function sanitizeMeta(meta: UploadBody["meta"]): ScreenshotCaptureMeta | undefin
         }
       : {}),
   };
+}
+
+/**
+ * The browser's clipped-text measurement as the tool reads it: validated,
+ * or the reason it is missing. Absent when an older tab sent nothing.
+ */
+function sanitizeClippedText(body: UploadBody): ClippedTextResult | undefined {
+  if (typeof body.clippedTextError === "string" && body.clippedTextError.length > 0) {
+    return {
+      ok: false,
+      message: `the browser could not measure: ${body.clippedTextError.slice(0, 300)}`,
+    };
+  }
+  if (body.clippedText === undefined) return undefined;
+  const parsed = clippedTextMeasurementSchema.safeParse(body.clippedText);
+  return parsed.success
+    ? { ok: true, measurement: parsed.data }
+    : { ok: false, message: "the browser's measurement was malformed" };
 }
 
 export const POST: RequestHandler = async ({ params, request, locals }) => {
@@ -144,10 +169,12 @@ export const POST: RequestHandler = async ({ params, request, locals }) => {
   }
 
   const meta = sanitizeMeta(body.meta);
+  const clippedText = sanitizeClippedText(body);
   const matched = deliverScreenshot(requestId, {
     base64: body.base64,
     mediaType,
     ...(meta ? { meta } : {}),
+    ...(clippedText ? { clippedText } : {}),
   });
   if (!matched) {
     throw error(404, "no pending screenshot for this requestId");

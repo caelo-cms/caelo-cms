@@ -10,14 +10,21 @@
  * first would take gigabytes. So the generator hands each file to the admin
  * as it is written ({@link StreamOutput}, over the generator's stdio), the
  * admin's publisher puts it into the provider's staging version right away,
- * and only the build's description stays local: the asset references and
- * the parity digests (`BUILD_INTERNAL_FILES`).
+ * and nothing of the build lands on the admin's disk: its description (the
+ * asset references, `BUILD_INTERNAL_FILES`) goes over the stream too.
  *
- * Every pass writes through the one output, so the parity digests and the
- * list of served paths are complete by construction.
+ * #1877 — a write does not wait for its destination. It waits only for room
+ * in a bounded window of files in flight ({@link FilesInFlight}), so the
+ * build composes the next pages while the destination takes these: the
+ * upload of one chunk overlaps the compose of the next. {@link BuildOutput.flush}
+ * waits for the destination at the end, and the first failure of any file
+ * fails the next write or the flush.
+ *
+ * Every pass writes through the one output, so the list of served paths is
+ * complete by construction.
  */
 
-import { mkdir, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 /** One file the build writes. */
@@ -42,13 +49,114 @@ export interface BuildFileWrite {
 export interface BuildOutput {
   /** True when the files land in the build directory (self-hosted). */
   readonly local: boolean;
-  /** Write one served file. Resolves once the destination accepted it. */
+  /**
+   * Hand one file over. Resolves once the file is in the output's window of
+   * files in flight, not once its destination has it: the build goes on
+   * while the destination takes it. Rejects with the first failure of an
+   * earlier file.
+   */
   write(file: BuildFileWrite): Promise<void>;
+  /** Resolves once every file written is at its destination; rejects with the first failure. */
+  flush(): Promise<void>;
+  /**
+   * Epic #1872 (#1881) — whether this output can take a file over from an
+   * earlier build unread ({@link keep}); a Stage builds every page where it
+   * cannot. Undefined: it cannot.
+   */
+  canKeepFrom?(runId: string): Promise<boolean>;
+  /** Take `relPath` over, byte for byte, from the build of run `runId`. */
+  keep?(relPath: string, runId: string): Promise<void>;
+  /**
+   * #1883 — at a chunk's end: the files of the chunks before it are at
+   * their destination and recorded there (a provider slot's checkpoint),
+   * while the chunk's own files upload on; `final`: every file. The build
+   * commits a chunk's record one chunk later (or at the final one), so a
+   * stopped build's record never names a file its destination may lack.
+   */
+  checkpoint?(final: boolean): Promise<void>;
 }
 
-/** Writes every file into the build directory. */
+/**
+ * A bounded window of files on their way to a destination: at most
+ * `maxFiles` files and `maxBytes` bytes at once (a file larger than
+ * `maxBytes` still goes, alone). The first failure is kept: every later
+ * {@link enter} and {@link drain} rejects with it, so a build stops at its
+ * next file instead of composing the rest of the site for nothing.
+ */
+export class FilesInFlight {
+  #count = 0;
+  #bytes = 0;
+  #failure: Error | null = null;
+  readonly #waiting: (() => void)[] = [];
+
+  constructor(
+    readonly maxFiles: number,
+    readonly maxBytes: number,
+  ) {}
+
+  /** Files in flight now. */
+  get count(): number {
+    return this.#count;
+  }
+
+  /** Wait for room for a file of `size` bytes, then count it in. */
+  async enter(size: number): Promise<void> {
+    while (this.#failure === null && this.#full(size)) {
+      await new Promise<void>((r) => this.#waiting.push(r));
+    }
+    if (this.#failure !== null) throw this.#failure;
+    this.#count += 1;
+    this.#bytes += size;
+  }
+
+  /** A file of `size` bytes arrived (`error` null) or failed. */
+  leave(size: number, error: Error | null): void {
+    this.#count -= 1;
+    this.#bytes -= size;
+    if (error !== null) this.#failure ??= error;
+    this.#wake();
+  }
+
+  /** Fail the window: everything waiting, and every later call, rejects with `error`. */
+  fail(error: Error): void {
+    this.#failure ??= error;
+    this.#wake();
+  }
+
+  /** Resolves once nothing is in flight; rejects with the first failure. */
+  async drain(): Promise<void> {
+    while (this.#failure === null && this.#count > 0) {
+      await new Promise<void>((r) => this.#waiting.push(r));
+    }
+    if (this.#failure !== null) throw this.#failure;
+  }
+
+  #full(size: number): boolean {
+    if (this.#count >= this.maxFiles) return true;
+    return this.#count > 0 && this.#bytes + size > this.maxBytes;
+  }
+
+  /** Every waiter checks again: one arrival can make room for several. */
+  #wake(): void {
+    for (const w of this.#waiting.splice(0)) w();
+  }
+}
+
+function byteLengthOf(content: string | Uint8Array): number {
+  return typeof content === "string" ? Buffer.byteLength(content, "utf8") : content.byteLength;
+}
+
+/** Writes every file into the build directory, {@link DiskOutput.WINDOW} at a time. */
 export class DiskOutput implements BuildOutput {
+  /**
+   * Files being written at once. One at a time cost a full syscall round
+   * trip per file (#1003); the runtime writes on its worker threads, so the
+   * composer goes on meanwhile.
+   */
+  static readonly WINDOW = 32;
   readonly local = true;
+  readonly #window = new FilesInFlight(DiskOutput.WINDOW, 64 * 1024 * 1024);
+
   constructor(readonly buildDir: string) {}
 
   async write(file: BuildFileWrite): Promise<void> {
@@ -56,9 +164,79 @@ export class DiskOutput implements BuildOutput {
     if (!path.startsWith(`${this.buildDir}/`)) {
       throw new Error(`static-generator: output path "${file.relPath}" escapes build directory`);
     }
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, file.content);
+    const size = byteLengthOf(file.content);
+    await this.#window.enter(size);
+    // Bun.write creates the parent directories: one call per file instead of
+    // a mkdir and a write (#1877: 0.34 against 0.59 ms per 68 KB page).
+    Bun.write(path, file.content).then(
+      () => this.#window.leave(size, null),
+      (e: unknown) => this.#window.leave(size, e instanceof Error ? e : new Error(String(e))),
+    );
   }
+
+  flush(): Promise<void> {
+    return this.#window.drain();
+  }
+
+  /** The earlier build lies beside this one (`builds/<runId>/`), as self-hosted keeps them. */
+  #baseDir(runId: string): string {
+    if (!/^[a-zA-Z0-9_-]+$/.test(runId))
+      throw new Error(`static-generator: invalid run id "${runId}"`);
+    return resolve(this.buildDir, "..", runId);
+  }
+
+  async canKeepFrom(runId: string): Promise<boolean> {
+    try {
+      return (await stat(this.#baseDir(runId))).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * A hard link to the earlier build's file: no byte is read or written, and
+   * neither build directory is ever written in place, so both stay intact.
+   */
+  async keep(relPath: string, runId: string): Promise<void> {
+    const base = this.#baseDir(runId);
+    const from = resolve(base, relPath);
+    const to = resolve(this.buildDir, relPath);
+    if (!from.startsWith(`${base}/`) || !to.startsWith(`${this.buildDir}/`)) {
+      throw new Error(`static-generator: kept path "${relPath}" escapes its build directory`);
+    }
+    await mkdir(dirname(to), { recursive: true });
+    try {
+      await link(from, to);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === "EXDEV") {
+        await copyFile(from, to);
+        return;
+      }
+      if (code === "ENOENT") {
+        throw new Error(
+          `static-generator: the build record keeps ${relPath} from build ${runId}, but that file is gone. Next step: Stage again with "Build everything again" (AI: stage_changes with rebuildAll), which writes every file anew.`,
+        );
+      }
+      throw e;
+    }
+  }
+}
+
+/** #1881 — a file kept from the build staging serves: the admin takes it over unread. */
+export interface StreamedKeep {
+  readonly kind: "keep";
+  readonly id: number;
+  readonly relPath: string;
+  /** #1883 — the run whose files hold it (the served build's, or a stopped Stage's). */
+  readonly runId: string;
+}
+
+/** #1883 — the admin records what the upload took so far; answered like a file. */
+export interface StreamedCheckpoint {
+  readonly kind: "checkpoint";
+  readonly id: number;
+  readonly final: boolean;
 }
 
 /** A file event sent to the admin, and its answer. */
@@ -73,11 +251,24 @@ export interface StreamedFile {
 }
 
 /**
- * Hands each file to the admin over the generator's stdio and waits for the
- * admin's acknowledgement (the publisher accepted it). At most
+ * #1877 — a file event as the JSON line the admin reads, put together around
+ * its body instead of serialising it: base64 holds no character JSON would
+ * escape, and scanning a page's ~90 KB of it took most of the event's CPU
+ * (48 of ~65 µs for a 68 KB page). The admin parses it like any event line.
+ */
+export function fileEventLine(event: StreamedFile): string {
+  const { body, ...rest } = event;
+  const head = JSON.stringify(rest);
+  return `${head.slice(0, -1)},"body":"${body}"}\n`;
+}
+
+/**
+ * Hands each file to the admin over the generator's stdio. At most
  * {@link StreamOutput.WINDOW} files and {@link StreamOutput.WINDOW_BYTES}
- * bytes are in flight, so the bytes in the pipe and in both processes stay
- * bounded whatever the size of the site and of its pages.
+ * bytes are unacknowledged at once, so the bytes in the pipe and in both
+ * processes stay bounded whatever the size of the site and of its pages.
+ * The admin acknowledges a file once its publisher took it into its own
+ * bounded upload window, so this window covers the pipe, not the upload.
  */
 export class StreamOutput implements BuildOutput {
   /** Files sent but not yet acknowledged. */
@@ -90,40 +281,66 @@ export class StreamOutput implements BuildOutput {
    */
   static readonly WINDOW_BYTES = 8 * 1024 * 1024;
   readonly local = false;
-  readonly #send: (event: StreamedFile) => void;
-  readonly #pending = new Map<
-    number,
-    { resolve: () => void; reject: (e: Error) => void; bytes: number }
-  >();
-  readonly #waiting: (() => void)[] = [];
-  #inFlightBytes = 0;
+  readonly #send: (event: StreamedFile | StreamedKeep | StreamedCheckpoint) => void;
+  /** Size of each file sent and not yet acknowledged, by id. */
+  readonly #pending = new Map<number, number>();
+  readonly #window = new FilesInFlight(StreamOutput.WINDOW, StreamOutput.WINDOW_BYTES);
   #nextId = 0;
-  /** Why the channel closed, once it did. */
-  #closed: string | null = null;
+  /** #1881, #1883 — the runs whose files the admin's upload can keep. */
+  #keepFrom: readonly string[] = [];
+
+  /** #1883 — checkpoints sent and not yet answered, by id. */
+  readonly #checkpoints = new Map<number, { resolve: () => void; reject: (e: Error) => void }>();
 
   /** @param send writes one event line to the admin. */
-  constructor(send: (event: StreamedFile) => void) {
+  constructor(send: (event: StreamedFile | StreamedKeep | StreamedCheckpoint) => void) {
     this.#send = send;
   }
 
-  async write(file: BuildFileWrite): Promise<void> {
-    const size =
-      typeof file.content === "string"
-        ? Buffer.byteLength(file.content, "utf8")
-        : file.content.byteLength;
-    while (this.#closed === null && this.#full(size)) {
-      await new Promise<void>((r) => this.#waiting.push(r));
+  /** #1881, #1883 — the admin said which builds its upload can keep files from (cli.ts config). */
+  keepsFrom(runIds: readonly string[]): void {
+    this.#keepFrom = runIds;
+  }
+
+  async canKeepFrom(runId: string): Promise<boolean> {
+    return this.#keepFrom.includes(runId);
+  }
+
+  /** #1881 — ask the admin to take `relPath` over from build `runId`; counted in the window as nothing. */
+  async keep(relPath: string, runId: string): Promise<void> {
+    if (!this.#keepFrom.includes(runId)) {
+      throw new Error(
+        `static-generator: cannot keep ${relPath} from build ${runId}: the upload keeps from ${this.#keepFrom.join(", ") || "none"}`,
+      );
     }
-    if (this.#closed !== null) throw new Error(this.#closed);
+    await this.#window.enter(0);
+    const id = ++this.#nextId;
+    this.#pending.set(id, 0);
+    this.#send({ kind: "keep", id, relPath, runId });
+  }
+
+  /**
+   * #1883 — every file sent is taken (the pipe's window, not the upload's),
+   * then the admin records the earlier chunks' files in the slot.
+   */
+  async checkpoint(final: boolean): Promise<void> {
+    await this.flush();
+    const id = ++this.#nextId;
+    await new Promise<void>((resolve, reject) => {
+      this.#checkpoints.set(id, { resolve, reject });
+      this.#send({ kind: "checkpoint", id, final });
+    });
+  }
+
+  async write(file: BuildFileWrite): Promise<void> {
+    const size = byteLengthOf(file.content);
+    await this.#window.enter(size);
     const id = ++this.#nextId;
     const bytes =
       typeof file.content === "string"
         ? Buffer.from(file.content, "utf8")
-        : Buffer.from(file.content);
-    this.#inFlightBytes += size;
-    const done = new Promise<void>((resolve, reject) =>
-      this.#pending.set(id, { resolve, reject, bytes: size }),
-    );
+        : Buffer.from(file.content.buffer, file.content.byteOffset, file.content.byteLength);
+    this.#pending.set(id, size);
     this.#send({
       kind: "file",
       id,
@@ -132,33 +349,32 @@ export class StreamOutput implements BuildOutput {
       ...(file.contentType ? { contentType: file.contentType } : {}),
       ...(file.alwaysUpload ? { alwaysUpload: true } : {}),
     });
-    await done;
   }
 
-  /** True while a file of `size` bytes has to wait for acknowledgements. */
-  #full(size: number): boolean {
-    if (this.#pending.size >= StreamOutput.WINDOW) return true;
-    return this.#pending.size > 0 && this.#inFlightBytes + size > StreamOutput.WINDOW_BYTES;
+  flush(): Promise<void> {
+    return this.#window.drain();
   }
 
   /** The admin's answer to file `id`. */
   acknowledge(id: number, error: string | null): void {
-    const waiter = this.#pending.get(id);
-    if (!waiter) return;
+    const checkpoint = this.#checkpoints.get(id);
+    if (checkpoint) {
+      this.#checkpoints.delete(id);
+      if (error === null) checkpoint.resolve();
+      else checkpoint.reject(new Error(error));
+      return;
+    }
+    const size = this.#pending.get(id);
+    if (size === undefined) return;
     this.#pending.delete(id);
-    this.#inFlightBytes -= waiter.bytes;
-    if (error === null) waiter.resolve();
-    else waiter.reject(new Error(error));
-    // Every waiter checks again: one acknowledgement can make room for several.
-    for (const w of this.#waiting.splice(0)) w();
+    this.#window.leave(size, error === null ? null : new Error(error));
   }
 
-  /** The admin went away: fail everything in flight. */
+  /** The admin went away: fail everything in flight and every later write. */
   close(reason: string): void {
-    this.#closed = reason;
-    for (const w of this.#pending.values()) w.reject(new Error(reason));
     this.#pending.clear();
-    this.#inFlightBytes = 0;
-    for (const w of this.#waiting.splice(0)) w();
+    for (const c of this.#checkpoints.values()) c.reject(new Error(reason));
+    this.#checkpoints.clear();
+    this.#window.fail(new Error(reason));
   }
 }

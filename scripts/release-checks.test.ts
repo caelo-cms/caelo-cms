@@ -4,6 +4,16 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  RELEASE_DIRECT_FROM_VERSION,
+  RELEASE_MIN_FROM_VERSION,
+} from "../packages/provisioning/src/release-contract.ts";
+import { compareSemver } from "../packages/provisioning/src/release-manifest.ts";
+import {
+  LEGACY_ROLL_CONFIG,
+  ROLL_CONFIG_STEPS,
+  ROLL_CONFIG_VERSION,
+} from "../packages/shared/src/roll-config.ts";
 import { gitFixture } from "./git-fixture.test-helpers.ts";
 import {
   BREAKING_SUBJECT,
@@ -12,6 +22,8 @@ import {
   changelogBaseTag,
   checkInfraContract,
   checkOwnerAction,
+  checkRollConfig,
+  checkRollConfigSince,
   expectedLastContractVersion,
   infraContractVersionAt,
   LAST_CONTRACT_BEFORE_MANIFESTS,
@@ -22,7 +34,9 @@ import {
   RELEASE_COMMIT_SUBJECT,
   type ReleaseMeta,
   ReleaseMetaSchema,
+  ROLL_GOLDEN_PATH,
   readTags,
+  rollConfigVersionAt,
   setJsonVersionField,
   taggedAheadProblem,
   UNRELEASED_VERSION,
@@ -30,6 +44,8 @@ import {
   verifyAdvisoriesPublished,
 } from "./release-checks.ts";
 import { buildReleaseManifest, parseDigestFlags } from "./release-manifest.ts";
+import { checkWithdrawn, readWithdrawn } from "./release-withdrawn.ts";
+import { rollCheckBase } from "./roll-config-check.ts";
 
 const META: ReleaseMeta = {
   version: "0.11.0",
@@ -188,6 +204,285 @@ describe("expectedLastContractVersion", () => {
   });
 });
 
+/**
+ * A roll golden with `installs` (one recorded install per entry, its admin's
+ * arguments) and the live state each replays (`answers`, default: the
+ * admin's env as `ENV=1`).
+ */
+const golden = (
+  version: number,
+  installs: Record<string, readonly string[]>,
+  answers: Record<string, Record<string, { stdout: string; exitCode: number }>> = {},
+) =>
+  `${JSON.stringify(
+    {
+      rollConfigVersion: version,
+      installs: Object.fromEntries(
+        Object.entries(installs).map(([name, args]) => [name, { admin: args }]),
+      ),
+      answers: Object.fromEntries(
+        Object.keys(installs).map((name) => [
+          name,
+          answers[name] ?? { "run services describe admin": { stdout: "ENV=1", exitCode: 0 } },
+        ]),
+      ),
+    },
+    null,
+    2,
+  )}\n`;
+
+describe("checkRollConfig (#1993): a changed roll golden raises ROLL_CONFIG_VERSION", () => {
+  const appRoll = "packages/provisioning/src/upgrade/app-roll.ts";
+  const before = golden(4, { f1: ["--memory=2Gi"], big: ["--memory=2Gi"] });
+  const changedGolden = golden(4, { f1: ["--memory=4Gi"], big: ["--memory=2Gi"] });
+  const base = {
+    previous: 4,
+    current: 4,
+    steps: [{ version: 4 }],
+    changedPaths: [appRoll],
+    goldenBefore: before,
+  };
+
+  it("refuses a changed golden without a raise, names the install, and offers no acknowledgement", () => {
+    const r = checkRollConfig({ ...base, goldenNow: changedGolden });
+    expect(r.ok).toBe(false);
+    expect(r.message).toContain("changed for f1 without a ROLL_CONFIG_VERSION raise");
+    expect(r.message).toContain("No acknowledgement skips this rule");
+  });
+
+  it("accepts the change with a raise and its step", () => {
+    const r = checkRollConfig({
+      ...base,
+      current: 5,
+      steps: [{ version: 4 }, { version: 5 }],
+      goldenNow: golden(5, { f1: ["--memory=4Gi"], big: ["--memory=2Gi"] }),
+    });
+    expect(r).toMatchObject({ ok: true, refactor: false });
+  });
+
+  it("a roll file changed with the golden unchanged is a refactor: no raise, a reminder", () => {
+    const r = checkRollConfig({ ...base, goldenNow: before });
+    expect(r).toMatchObject({ ok: true, refactor: true });
+    expect(r.message).toContain("add that install to the golden");
+    // Tests next to the roll files are no roll change at all.
+    const tests = checkRollConfig({
+      ...base,
+      changedPaths: ["packages/shared/src/pool-budget.test.ts"],
+      goldenNow: before,
+    });
+    expect(tests).toMatchObject({ ok: true, refactor: false });
+  });
+
+  it("a new install in the golden is coverage, not a change; a dropped one counts as a change", () => {
+    const more = golden(4, { f1: ["--memory=2Gi"], big: ["--memory=2Gi"], gcp: ["x"] });
+    expect(checkRollConfig({ ...base, goldenNow: more }).ok).toBe(true);
+    const fewer = golden(4, { f1: ["--memory=2Gi"] });
+    expect(checkRollConfig({ ...base, goldenNow: fewer }).ok).toBe(false);
+  });
+
+  it("refuses a raise without its step, a number that went down, a missing or broken golden", () => {
+    expect(checkRollConfig({ ...base, current: 5, goldenNow: before }).ok).toBe(false);
+    expect(checkRollConfig({ ...base, previous: 5, current: 4, goldenNow: before }).ok).toBe(false);
+    expect(checkRollConfig({ ...base, goldenNow: null }).ok).toBe(false);
+    expect(checkRollConfig({ ...base, goldenNow: "{" }).ok).toBe(false);
+  });
+
+  it("an edited live state of a recorded install counts as a change; a new answer does not (round 4, 1)", () => {
+    // A PR adds CAELO_FOO to the contract AND to the recorded live env: the
+    // arguments stay the same, the change would pass as a refactor.
+    const live = (env: string) => ({
+      f1: { "run services describe admin": { stdout: env, exitCode: 0 } },
+      big: { "run services describe admin": { stdout: "ENV=1", exitCode: 0 } },
+    });
+    const hidden = golden(
+      4,
+      { f1: ["--memory=2Gi"], big: ["--memory=2Gi"] },
+      live("ENV=1,CAELO_FOO=1"),
+    );
+    const r = checkRollConfig({ ...base, goldenNow: hidden });
+    expect(r.ok).toBe(false);
+    expect(r.message).toContain("f1 (its recorded live state: run services describe admin)");
+    const more = golden(
+      4,
+      { f1: ["--memory=2Gi"], big: ["--memory=2Gi"] },
+      {
+        f1: {
+          "run services describe admin": { stdout: "ENV=1", exitCode: 0 },
+          "run jobs describe new": { stdout: "{}", exitCode: 0 },
+        },
+      },
+    );
+    expect(checkRollConfig({ ...base, goldenNow: more }).ok).toBe(true);
+  });
+
+  it("budget numbers that rise need a step that says it loosens the budget (round 4, 4)", () => {
+    const pools = (pool: number, max: number) =>
+      golden(4, {
+        f1: [
+          `--update-env-vars=CAELO_PROVIDER=gcp,CAELO_DB_POOL_MAX=${pool}`,
+          `--max-instances=${max}`,
+        ],
+        big: ["--memory=2Gi"],
+      });
+    const at = (pool: number, max: number, version: number) =>
+      pools(pool, max).replace('"rollConfigVersion": 4', `"rollConfigVersion": ${version}`);
+    const loosened = checkRollConfig({
+      ...base,
+      goldenBefore: pools(4, 1),
+      current: 5,
+      steps: [{ version: 4 }, { version: 5, loosensBudget: false }],
+      goldenNow: at(5, 1, 5),
+    });
+    expect(loosened.ok).toBe(false);
+    expect(loosened.message).toContain("f1/admin CAELO_DB_POOL_MAX 4 → 5");
+    expect(loosened.message).toContain("loosensBudget: true");
+    expect(
+      checkRollConfig({
+        ...base,
+        goldenBefore: pools(4, 1),
+        current: 5,
+        steps: [{ version: 4 }, { version: 5, loosensBudget: true }],
+        goldenNow: at(4, 2, 5),
+      }).ok,
+    ).toBe(true);
+    // Tighter numbers need no mark.
+    expect(
+      checkRollConfig({
+        ...base,
+        goldenBefore: pools(5, 2),
+        current: 5,
+        steps: [{ version: 4 }, { version: 5, loosensBudget: false }],
+        goldenNow: at(4, 1, 5),
+      }).ok,
+    ).toBe(true);
+  });
+
+  it("before the golden existed there is nothing to compare", () => {
+    expect(checkRollConfig({ ...base, goldenBefore: null, goldenNow: changedGolden }).ok).toBe(
+      true,
+    );
+  });
+
+  it("the shipped number is the last step's, and the legacy record ends where the field starts", () => {
+    expect(ROLL_CONFIG_STEPS.at(-1)?.version).toBe(ROLL_CONFIG_VERSION);
+    expect(LEGACY_ROLL_CONFIG.at(-1)?.version).toBeLessThanOrEqual(ROLL_CONFIG_VERSION);
+    // v0.12.26 (#1854) set the admin's pools without a contract bump: the
+    // record must show it as a roll-configuration change (B1 of the review).
+    expect(ROLL_CONFIG_STEPS.find((s) => s.version === 2)?.kind).toBe("budget");
+  });
+
+  it("the repo's golden is there and records this code's number", () => {
+    const text = readFileSync(resolve(import.meta.dir, "..", ROLL_GOLDEN_PATH), "utf8");
+    expect((JSON.parse(text) as { rollConfigVersion: number }).rollConfigVersion).toBe(
+      ROLL_CONFIG_VERSION,
+    );
+  });
+});
+
+describe("rollCheckBase: what CI compares the roll golden with (round 4, 3)", () => {
+  it("a PR: the merge commit's first parent", () => {
+    expect(rollCheckBase("pull_request", "")).toEqual({
+      ok: true,
+      base: "HEAD^1",
+      fetch: false,
+      merge: true,
+    });
+  });
+
+  it("a push: the main it replaced, fetched first — not HEAD^1, which a rebase merge makes a commit of the same PR", () => {
+    const before = "a".repeat(40);
+    expect(rollCheckBase("push", before)).toEqual({
+      ok: true,
+      base: before,
+      fetch: true,
+      merge: false,
+    });
+  });
+
+  it("never passes without something to compare with", () => {
+    const zero = rollCheckBase("push", "0".repeat(40));
+    expect(zero.ok ? "" : zero.error).toContain("all zeros");
+    expect(rollCheckBase("push", "").ok).toBe(false);
+    expect(rollCheckBase("push", "HEAD~1").ok).toBe(false);
+    expect(rollCheckBase("workflow_dispatch", "a".repeat(40)).ok).toBe(false);
+  });
+});
+
+describe("roll configuration per PR and per release (git, #1993)", () => {
+  const fixture = gitFixture("caelo-roll-config-");
+  afterAll(() => fixture.remove());
+  const { repo, git, write } = fixture;
+  const file = "packages/shared/src/roll-config.ts";
+  const appRoll = "packages/provisioning/src/upgrade/app-roll.ts";
+  const version = (n: number) => `export const ROLL_CONFIG_VERSION = ${n};\n`;
+
+  it("reads the number at a commit, else the legacy record of a release tag", () => {
+    write(file, version(4));
+    write(ROLL_GOLDEN_PATH, golden(4, { f1: ["a"] }));
+    write(appRoll, "// v1\n");
+    git("add", ".");
+    git("commit", "-qm", "base");
+    git("tag", "v0.13.0");
+    expect(rollConfigVersionAt("v0.13.0", repo)).toBe(4);
+    // A tag from before the constant: the legacy record (#1854 in v0.12.26),
+    // up to the last release it covers.
+    expect(rollConfigVersionAt("v0.12.25", repo)).toBe(1);
+    expect(rollConfigVersionAt("v0.12.26", repo)).toBe(2);
+    expect(rollConfigVersionAt("v0.12.32", repo)).toBe(4);
+    expect(rollConfigVersionAt("v0.12.33", repo)).toBeNull();
+    expect(rollConfigVersionAt("v0.9.0", repo)).toBeNull();
+    expect(rollConfigVersionAt("some-branch", repo)).toBeNull();
+  });
+
+  it("a raise earlier in the cycle covers nothing a later PR changes (S1 of the review)", () => {
+    // PR A raises the number with a golden change of its own and merges.
+    write(file, version(5));
+    write(ROLL_GOLDEN_PATH, golden(5, { f1: ["b"] }));
+    git("commit", "-qam", "PR A: budget change, raised to 5");
+    const mainAfterA = git("rev-parse", "HEAD").trim();
+    // PR B, branched off main after A, adds an env var: golden changes again.
+    write(appRoll, "// v2: a new env var on the admin\n");
+    write(ROLL_GOLDEN_PATH, golden(5, { f1: ["b", "--update-env-vars=NEW=1"] }));
+    const steps = [{ version: 4 }, { version: 5 }];
+    const pr = checkRollConfigSince(mainAfterA, repo, { current: 5, steps });
+    expect(pr.ok).toBe(false);
+    expect(pr.message).toContain(
+      "changed for f1 without a ROLL_CONFIG_VERSION raise (5 before, 5 now)",
+    );
+    // With its own raise it passes.
+    expect(
+      checkRollConfigSince(mainAfterA, repo, { current: 6, steps: [...steps, { version: 6 }] }).ok,
+    ).toBe(true);
+    // Per release, against the tag before A, both changes look covered by
+    // A's raise: why the rule runs per PR.
+    expect(
+      checkRollConfig({
+        changedPaths: changedPathsSince("v0.13.0", repo),
+        previous: 4,
+        current: 5,
+        steps: [{ version: 4 }, { version: 5 }],
+        goldenBefore: golden(4, { f1: ["a"] }),
+        goldenNow: golden(5, { f1: ["b", "--update-env-vars=NEW=1"] }),
+      }).ok,
+    ).toBe(true);
+  });
+
+  it("a PR that leaves the golden as main has it passes, a roll file changed or not", () => {
+    git("checkout", "-q", "--", ".");
+    write(appRoll, "// v3: a refactor\n");
+    const r = checkRollConfigSince("HEAD", repo, {
+      current: 5,
+      steps: [{ version: 4 }, { version: 5 }],
+    });
+    expect(r).toMatchObject({ ok: true, refactor: true });
+    expect(r.changedPaths).toEqual([appRoll]);
+  });
+
+  it("names a base that is not a commit instead of passing", () => {
+    expect(() => checkRollConfigSince("no-such-ref", repo)).toThrow(/fetch-depth: 2/);
+  });
+});
+
 describe("infra contract against a real previous tag (git)", () => {
   const fixture = gitFixture("caelo-infra-contract-");
   afterAll(() => fixture.remove());
@@ -241,6 +536,9 @@ describe("readTags: a failing git is an error, not an empty history (#814 review
       f.git("commit", "-q", "--allow-empty", "-m", "base");
       f.git("tag", "v0.1.0");
       f.git("tag", "not-a-release");
+      // A hand-pushed v-tag that is no SemVer release is left out, not fatal.
+      f.git("tag", "v0.1.01");
+      f.git("tag", "vnext");
       expect(readTags(f.repo)).toEqual(["0.1.0"]);
       // `git show` of a file the tag does not have stays "absent".
       expect(infraContractVersionAt("v0.1.0", f.repo)).toBeNull();
@@ -325,6 +623,8 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
       platformDigests,
       contractMigrations: true,
       migrationHead: "0262_x",
+      plugins: [],
+      withdrawn: [],
     });
     expect(m.channel).toBe("rc");
     expect(m.security).toBe(true);
@@ -339,6 +639,26 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
     expect("ownerAction" in m).toBe(false);
   });
 
+  it("signs both floors: the one every stage 1 judges, and the direct one stage 2 steps over", () => {
+    const m = buildReleaseManifest({
+      meta: META,
+      digests,
+      platformDigests,
+      contractMigrations: false,
+      migrationHead: "0262_x",
+      plugins: [],
+      withdrawn: [],
+    });
+    expect(m.minFromVersion).toBe(RELEASE_MIN_FROM_VERSION);
+    expect(m.directFromVersion).toBe(RELEASE_DIRECT_FROM_VERSION);
+    // The v0.12.29 dead end: an older install's stage 1 refuses below
+    // minFromVersion before this release's code (which installs the
+    // stepping stone) runs. The floor every stage 1 sees stays at the
+    // first release with in-product updates.
+    expect(compareSemver(RELEASE_MIN_FROM_VERSION, RELEASE_DIRECT_FROM_VERSION)).toBeLessThan(1);
+    expect(RELEASE_MIN_FROM_VERSION).toBe("0.10.0");
+  });
+
   it("#868: signs the owner action into the manifest when declared", () => {
     const m = buildReleaseManifest({
       meta: { ...META, ownerAction: "Re-enter the SMTP password in Settings → Email." },
@@ -346,6 +666,8 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
       platformDigests,
       contractMigrations: false,
       migrationHead: "0332_x",
+      plugins: [],
+      withdrawn: [],
     });
     expect(m.ownerAction).toBe("Re-enter the SMTP password in Settings → Email.");
   });
@@ -358,6 +680,8 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
         platformDigests,
         contractMigrations: false,
         migrationHead: "h",
+        plugins: [],
+        withdrawn: [],
       }),
     ).toThrow(/channel/);
     expect(() =>
@@ -367,6 +691,8 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
         platformDigests,
         contractMigrations: false,
         migrationHead: "h",
+        plugins: [],
+        withdrawn: [],
       }),
     ).toThrow();
   });
@@ -380,6 +706,8 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
         platformDigests,
         contractMigrations: false,
         migrationHead: "h",
+        plugins: [],
+        withdrawn: [],
       }),
     ).toThrow(/no digest for: mcp-auth-proxy/);
     const { "mcp-auth-proxy": _p, ...platformWithoutProxy } = platformDigests;
@@ -390,6 +718,8 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
         platformDigests: platformWithoutProxy as typeof platformDigests,
         contractMigrations: false,
         migrationHead: "h",
+        plugins: [],
+        withdrawn: [],
       }),
     ).toThrow(/no platform digest for: mcp-auth-proxy/);
     const m = buildReleaseManifest({
@@ -398,8 +728,33 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
       platformDigests,
       contractMigrations: false,
       migrationHead: "h",
+      plugins: [],
+      withdrawn: [],
     });
     expect(m.digests["mcp-auth-proxy"]).toBe(d("d"));
+  });
+
+  it("#1894: signs the shipped plugins into the manifest", () => {
+    const plugins = [
+      {
+        slug: "forms",
+        version: "2.0.0",
+        manifestDigest: "e".repeat(64),
+        manifest: { slug: "forms", version: "2.0.0", tier: 1 },
+      },
+    ];
+    const m = buildReleaseManifest({
+      meta: META,
+      digests,
+      platformDigests,
+      contractMigrations: false,
+      migrationHead: "h",
+      plugins,
+      withdrawn: [],
+    });
+    expect(m.plugins).toEqual(plugins);
+    // Still version 1: a reader without the field installs as before.
+    expect(m.manifestVersion).toBe(1);
   });
 
   it("parses --digest flags and rejects unknown images", () => {
@@ -417,6 +772,8 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
       platformDigests,
       contractMigrations: false,
       migrationHead: "h",
+      plugins: [],
+      withdrawn: [],
     });
     expect(m.platformDigests).toEqual(platformDigests);
     const argv = ["--digest", `admin=${d("a")}`, "--platform-digest", `admin=${d("1")}`];
@@ -425,6 +782,61 @@ describe("buildReleaseManifest / parseDigestFlags", () => {
     expect(() => parseDigestFlags(["--platform-digest", "admin"], "--platform-digest")).toThrow(
       /bad --platform-digest/,
     );
+  });
+});
+
+describe("#1910 — releases withdrawn from automatic installs", () => {
+  const reason = "Broke the site search on Cloud Run; v0.12.24 fixes it.";
+
+  it("signs the whole list into the manifest", () => {
+    const m = buildReleaseManifest({
+      meta: { ...META, version: "0.12.24" },
+      digests: { admin: d("a"), gateway: d("b"), ops: d("c"), "mcp-auth-proxy": d("d") },
+      platformDigests: { admin: d("1"), gateway: d("2"), ops: d("3"), "mcp-auth-proxy": d("4") },
+      contractMigrations: false,
+      migrationHead: "h",
+      plugins: [],
+      withdrawn: [{ version: "0.12.22", reason }],
+    });
+    expect(m.withdrawn).toEqual([{ version: "0.12.22", reason }]);
+  });
+
+  it("accepts earlier stable releases, once each", () => {
+    expect(checkWithdrawn([{ version: "0.12.22", reason }], "0.12.24")).toEqual([]);
+    expect(checkWithdrawn([], "0.12.24")).toEqual([]);
+  });
+
+  it("refuses the release itself, a later one, a pre-release and a repeat", () => {
+    const errors = checkWithdrawn(
+      [
+        { version: "0.12.24", reason },
+        { version: "0.13.0", reason },
+        { version: "0.12.23-rc.1", reason },
+        { version: "0.12.22", reason },
+        { version: "0.12.22", reason },
+      ],
+      "0.12.24",
+    );
+    expect(errors).toHaveLength(4);
+    expect(errors.join("\n")).toContain("v0.12.24, which is not older");
+    expect(errors.join("\n")).toContain("v0.13.0, which is not older");
+    expect(errors.join("\n")).toContain("pre-release v0.12.23-rc.1");
+    expect(errors.join("\n")).toContain("names v0.12.22 twice");
+  });
+
+  it("refuses dropping a release the previous release withdrew", () => {
+    const before = [{ version: "0.12.22", reason }];
+    expect(checkWithdrawn([], "0.12.25", before)).toEqual([
+      "release-withdrawn.json no longer names v0.12.22, which the previous release withdrew; the list only grows (a removed entry would make that release install automatically again).",
+    ]);
+    expect(checkWithdrawn([...before, { version: "0.12.23", reason }], "0.12.25", before)).toEqual(
+      [],
+    );
+  });
+
+  it("the repo's list parses and passes for the next release", () => {
+    const list = readWithdrawn(resolve(import.meta.dir, ".."));
+    expect(checkWithdrawn(list, "999.0.0")).toEqual([]);
   });
 });
 

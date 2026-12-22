@@ -12,7 +12,7 @@
  */
 
 import type { TransactionRunner } from "@caelo-cms/query-api";
-import { isPublicSiteHost } from "@caelo-cms/shared";
+import { isAnnouncedKind, isPublicSiteHost, PAGE_VERSION_KINDS } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 
 /** Why notifications are not sent at all on this install, or null when they are. */
@@ -24,13 +24,17 @@ export function searchNotifyDisabledReason(env: Record<string, string | undefine
 
 /** The distinct URLs a run announces: where its changed pages are live now and were before. */
 export async function announcedUrls(tx: TransactionRunner, runId: string): Promise<string[]> {
+  // The kinds search engines hear of, from the one definition (isAnnouncedKind).
+  const announced = JSON.stringify(PAGE_VERSION_KINDS.filter(isAnnouncedKind));
   const rows = (await tx.execute(sql`
     SELECT u FROM (
       SELECT url AS u FROM live_page_versions
-      WHERE run_id = ${runId}::uuid AND kind NOT IN ('baseline', 'redated') AND url IS NOT NULL
+      WHERE run_id = ${runId}::uuid AND url IS NOT NULL
+        AND kind IN (SELECT jsonb_array_elements_text((${announced}::text)::jsonb))
       UNION
       SELECT prev_url AS u FROM live_page_versions
-      WHERE run_id = ${runId}::uuid AND kind NOT IN ('baseline', 'redated') AND prev_url IS NOT NULL
+      WHERE run_id = ${runId}::uuid AND prev_url IS NOT NULL
+        AND kind IN (SELECT jsonb_array_elements_text((${announced}::text)::jsonb))
     ) x
     ORDER BY u
   `)) as unknown as { u: string }[];

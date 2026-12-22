@@ -132,6 +132,7 @@ function summarizeNodes(def: ListTypeDef): string[] {
 
 export const listListTypesOp = defineOperation({
   name: "list_types.list",
+  readOnly: true,
   pluginAccess: "read",
   readScope: "request",
   // Why plugin: the `lists` read grant (docs/lists.md §9) — a translation

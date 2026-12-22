@@ -21,8 +21,13 @@ import {
   STAGING_GATEWAY_ROLE_CONNECTION_LIMIT,
 } from "./pool-budget.js";
 
+/**
+ * The connection half on its own: a server whose memory the adapter does
+ * not state (`database: null`), four admin instances on 100 slots.
+ */
 const GCP_DEFAULT: PoolBudgetInput = {
   maxConnections: 100,
+  database: null,
   adminMaxInstances: 4,
   gatewayMaxInstances: 10,
   stagingGatewayMaxInstances: 1,
@@ -42,6 +47,9 @@ describe("computePoolBudget", () => {
     expect(b.adminPublicPoolMax).toBe(ADMIN_PUBLIC_POOL_MAX);
     expect(b.gatewayPoolMax).toBe(GATEWAY_POOL_MAX);
     expect(b.generatorPoolMax).toBe(GENERATOR_POOL_MAX);
+    // No stated memory: connections alone size the pool.
+    expect(b.memory).toBeNull();
+    expect(b.limitedBy).toBe("connections");
   });
 
   it("never hands out more than max_connections at full scale-out", () => {

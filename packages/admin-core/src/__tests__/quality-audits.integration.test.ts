@@ -743,7 +743,11 @@ describe("worker drain", () => {
           jobs.push(job);
           return {
             ok: true,
-            pages: job.pages.map((p) => ({ ...pageResult(p.pageId, {}), url: p.url })),
+            pages: job.pages.map((p) => ({
+              ...pageResult(p.pageId, {}),
+              url: p.url,
+              renderedText: { ok: true as const, differences: [] },
+            })),
             pageErrors: [],
           };
         },
@@ -796,6 +800,30 @@ describe("worker drain", () => {
                 scores: { ...reduced.scores, performance: scores[o.taskId] },
               }),
             ),
+            // The page's full run makes the browser's one pass (page-browser.ts):
+            // its layout and its rendered text (#1886).
+            ...(o.categories === "all"
+              ? {
+                  pageBrowser: {
+                    layout: {
+                      kind: "measured" as const,
+                      widths: [
+                        {
+                          width: 1280,
+                          measurement: {
+                            viewportWidth: 1280,
+                            clipped: [],
+                            pageOverflow: null,
+                            truncated: false,
+                          },
+                          settled: true,
+                        },
+                      ],
+                    },
+                    renderedText: { ok: true as const, differences: [] },
+                  },
+                }
+              : {}),
           };
           store.set(o.resultKey, JSON.stringify(result));
         }
@@ -1026,7 +1054,11 @@ describe("the audit's job: lease, restart and give-up (#1359)", () => {
   /** Lighthouse that measures every page at 100. */
   const allGood = async (job: AuditJob): Promise<AuditJobResult> => ({
     ok: true,
-    pages: job.pages.map((p) => ({ ...pageResult(p.pageId, {}), url: p.url })),
+    pages: job.pages.map((p) => ({
+      ...pageResult(p.pageId, {}),
+      url: p.url,
+      renderedText: { ok: true as const, differences: [] },
+    })),
     pageErrors: [],
   });
   const ADMIN = () => ({ adapter, registry });
@@ -1555,5 +1587,159 @@ describe("the audit's job: lease, restart and give-up (#1359)", () => {
     // The next tick tries again (and leaves no released work for the tests after).
     await runReportingJobBackstop(ADMIN(), refused);
     expect(refused.orders.filter((o) => o.subjectId === second).map((o) => o.attempt)).toEqual([1]);
+  });
+});
+
+describe("an open layout problem stays in the next Stage's sample (#1906)", () => {
+  const extras: string[] = [];
+  const moduleCode = (touchedPageIds: string[]) => ({
+    classification: {
+      auditNeeded: true,
+      reasons: [{ rule: "module_code", entityId: moduleId, label: "Card" }],
+      skipped: [],
+    },
+    touchedPageIds,
+  });
+  /**
+   * A completed audit whose browser pass found a problem on `problemPage`:
+   * clipped text (the `layout` check) or, with `renderedText`, a module
+   * whose text its scripts changed (#1886, a rule of the `structure` check).
+   */
+  const layoutOutcome = (
+    pageIds: readonly string[],
+    problemPage: string,
+    renderedText = false,
+  ) => ({
+    kind: "completed" as const,
+    pages: pageIds.map((id) => pageResult(id, {})),
+    pageErrors: [],
+    checks: {
+      ran: [
+        {
+          id: "layout",
+          title: "Layout",
+          scope: "rendered" as const,
+          source: { kind: "core" as const },
+          pageIds: [...pageIds],
+        },
+        {
+          id: "structure",
+          title: "Structure",
+          scope: "site" as const,
+          source: { kind: "core" as const },
+        },
+      ],
+      pages: [],
+      findings: [
+        renderedText
+          ? {
+              ruleId: "structure/rendered-text-differs",
+              severity: "error" as const,
+              pageId: problemPage,
+              message: 'Module "Board": its scripts add <site-data>"flight"</site-data>.',
+            }
+          : {
+              ruleId: "layout/clipped-text",
+              severity: "error" as const,
+              pageId: problemPage,
+              message: 'Clipped text: `.card` cuts <site-data>"x"</site-data> by 9px at 412px.',
+            },
+      ],
+      errors: [],
+    },
+  });
+  /** Stage once with a browser-measured problem on the about page; returns the audit run. */
+  async function stageWithProblem(
+    chat: string,
+    minutes: number,
+    renderedText = false,
+  ): Promise<string> {
+    const deployRunId = await deployRun("staging", minutes);
+    const queued = await op<{ targetPageIds: string[] }>(SYS, "quality_audits.enqueue", {
+      deployRunId,
+      chatSessionId: chat,
+      branch: moduleCode([aboutId]),
+    });
+    // Earlier tests left pages and audits behind; the Stage samples the page.
+    expect(queued.targetPageIds).toContain(aboutId);
+    const run = await claim();
+    expect(run?.deployRunId).toBe(deployRunId);
+    const recorded = await op<{ status: string }>(SYS, "quality_audits.record_result", {
+      auditRunId: run?.auditRunId,
+      baseUrl: "http://staging.test",
+      outcome: layoutOutcome(queued.targetPageIds, aboutId, renderedText),
+    });
+    expect(recorded.status).toBe("problems");
+    return run?.auditRunId as string;
+  }
+  async function nextStage(chat: string, minutes: number) {
+    return op<{ classification: Classified["classification"]; targetPageIds: string[] }>(
+      SYS,
+      "quality_audits.enqueue",
+      {
+        deployRunId: await deployRun("staging", minutes),
+        chatSessionId: chat,
+        branch: moduleCode(extras),
+      },
+    );
+  }
+
+  it("measures the page with the problem again, sharing the sample with the Stage's own pages", async () => {
+    // The layout check measures only the pages Lighthouse loads, and the
+    // gate reads the newest audit: a page that drops out of the sample
+    // drops its problem from the gate unfixed.
+    for (const n of [1, 2, 3, 4, 5]) {
+      extras.push(
+        (
+          await op<{ pageId: string }>(SYS, "pages.create", {
+            slug: `${PFX}extra-${n}`,
+            title: `Extra ${n}`,
+            templateId,
+            status: "published",
+          })
+        ).pageId,
+      );
+    }
+    const chat = (await newChat("layout-sample")).chatSessionId;
+    await stageWithProblem(chat, 2000);
+    // The next Stage changes a module on five other pages: they alone
+    // would fill the cap. The problem page keeps a place, and so do the
+    // Stage's own pages.
+    const next = await nextStage(chat, 2001);
+    expect(next.classification.reasons.map((r) => r.rule)).toContain("previous_not_clean");
+    expect(next.targetPageIds).toHaveLength(5);
+    expect(next.targetPageIds).toContain(aboutId);
+    expect(next.targetPageIds.filter((id) => extras.includes(id)).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("an accepted problem keeps the next Stage under Lighthouse but takes no place ahead of its pages", async () => {
+    const chat = (await newChat("layout-accepted")).chatSessionId;
+    const auditRunId = await stageWithProblem(chat, 2002);
+    // An editor accepts the clipped text on that page.
+    await withSql(async (tx) => {
+      await tx`
+        INSERT INTO quality_acceptances (page_id, kind, audit_id, accepted_count, reason, accepted_by, audit_run_id)
+        VALUES (${aboutId}::uuid, 'check', 'layout/clipped-text', 1, 'the shared header is fine like this', ${SYSTEM_ID}::uuid, ${auditRunId}::uuid)`;
+    });
+    const next = await nextStage(chat, 2003);
+    // Like an accepted Lighthouse problem (and #1886's rendered text): only
+    // a browser run sees it again, so the next Stage runs one.
+    expect(next.classification.reasons.map((r) => r.rule)).toContain("previous_not_clean");
+    // The sample does not freeze on it: the Stage's own pages come first.
+    expect(next.targetPageIds).not.toContain(aboutId);
+    expect(next.targetPageIds.filter((id) => !extras.includes(id) && id !== homeId)).toEqual([]);
+  });
+
+  it("treats an open rendered-text problem (#1886) the same: its page shares the next sample", async () => {
+    // One rule for every problem only the browser pass measures: without
+    // the place, a Stage that changes five other pages would push the page
+    // out, and the gate would lose the problem unfixed.
+    const chat = (await newChat("rendered-text-sample")).chatSessionId;
+    await stageWithProblem(chat, 2004, true);
+    const next = await nextStage(chat, 2005);
+    expect(next.classification.reasons.map((r) => r.rule)).toContain("previous_not_clean");
+    expect(next.targetPageIds).toHaveLength(5);
+    expect(next.targetPageIds).toContain(aboutId);
+    expect(next.targetPageIds.filter((id) => extras.includes(id)).length).toBeGreaterThanOrEqual(2);
   });
 });

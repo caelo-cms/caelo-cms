@@ -5,7 +5,8 @@
  *
  * The generator streams every served file through its stdout as one JSON
  * line (generator-subprocess.ts), and a few of those lines grow with the
- * site: the render deps were 3.5 MB of base64 at 10k pages. A line's bytes
+ * site: the sitemap and the routing manifest (the render deps builds wrote
+ * until #1812 were 3.5 MB of base64 at 10k pages). A line's bytes
  * stay the chunks that brought them until its newline arrives, then they are
  * decoded in one go. So:
  *   - a long line costs its bytes, not a copy per chunk (appending each chunk

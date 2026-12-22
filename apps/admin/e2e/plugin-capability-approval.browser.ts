@@ -62,7 +62,6 @@ test("a new permission waits for the Owner, shows on every screen, and is approv
   // What the previous release ran with: everything but change_journal.
   setApproved([
     "cms_admin",
-    "cms_admin_schema",
     "ai_provider",
     "chat_runner_tools",
     "background_workers",

@@ -21,8 +21,7 @@ The gateway still needs some authoring state:
 - the staging gate;
 - rate-limit overrides;
 - the active plugins;
-- the visitor-readable parts of plugin private storage;
-- approved comments.
+- the plugin rows visitors read through the release: the declared `columns` of each plugin's `publish: { when: "release" }` tables (the outside twins of the other directions are below).
 
 The admin **publishes** exactly that into `cms_public` and, since #1329, into its staging twin `cms_public_staging`. Data flows one way, admin to public, and every publish writes both databases from the same read of `cms_admin`:
 
@@ -31,10 +30,9 @@ The admin **publishes** exactly that into `cms_public` and, since #1329, into it
 | `settings` | `site_settings` (gateway columns; each environment its own cookie secret and mail link key) | `published_gateway_settings` | immediate |
 | `staging` | `staging_access` | `published_staging_access` | immediate |
 | `rate_limits` | `plugin_rate_limit_overrides`, `rate_limit_profiles` | `published_rate_limits` (profile already resolved) | immediate |
-| `comments` | `comment_archive`, approved rows (moderated comments and team posts) | `published_comments` | immediate |
 | `redirects` | `redirects` | `published_redirects`, staging database only (#1157: live redirects reach the provider at save) | immediate |
 | `plugins` | `plugins`, `actors`, `plugin_capability_grants`, `plugin_installation_versions` | `published_plugins`, `published_plugin_grants` | release |
-| `plugin:<id>` | the plugin's `visitorProjection` tables (main line only) | `published_plugin_rows` (readable only under that plugin's id) | release |
+| `plugin:<id>` | the plugin's `publish: { when: "release" }` tables and their `columns` (main line only) | `published_plugin_rows` (readable only under that plugin's id) | release |
 
 ### Release sections are frozen per Stage (#1329, epic #763 E10)
 
@@ -47,12 +45,12 @@ An **immediate** section is published from the current state, to both databases,
 - **A release-signed plugin's approval** is published as the Owner holds it now, on every publish, narrower or wider than at the freeze (#1587). Its code is not part of the release state: each gateway runs the release in its own image, which a Caelo update replaces at once. The approval frozen with the last Stage names the release before the update, so publishing it kept a plugin the Owner had approved again detached on the live gateway (every visitor call a 404, consent-manager's `record_consent` among them) until the next Publish live. The approval decides only whether the code in the image may run; which plugins run, their data and their settings still follow the release.
 - An install from before #1329 freezes its current state once as the first release of both environments (the bootstrap, in the admin's boot or the migration job, when it can read every active plugin's rows).
 - **A plugin's actor is not frozen** (#1587). A Stage freezes in the transaction of the person or AI who asked for it, and row security on `actors` shows a session only its own row, so a freeze cannot see a plugin's actor. The publisher, a `system` session, adds each published plugin's actor from `actors` on every publish. The actor is the plugin's identity, one per plugin and never replaced, so nothing reaches visitors ahead of Publish live. Every Stage before the fix froze the plugins without an actor, and a gateway attaches no plugin without one ("active but has no actor row"). Such a state heals with the next publish, the admin's boot included. The release test helper (`releaseMainLineForTests`) freezes as a person for the same reason.
-- At every Stage the staging inbox (plugin tables of kind `inbox`) is cleared (`stage/staging-inbox.ts`); visitor-state tables are kept.
+- What reviewers send on staging is collected into the admin as test data (`environment = 'staging'`, epic #1893) and deleted by retention after 7 days; a Stage does not clear it ([plugin-tables.md](../plugin-tables.md)).
 - The staging database gets its own cookie secret (`site_settings.gateway_staging_cookie_secret`), so the `settings` section never copies the live one there (staging is same-site with live); `projection-releases.integration.test.ts` asserts the two databases share none. A rotation replaces both.
 
 Where each piece lives:
 
-- **What crosses** is declared in `packages/migrations/src/public-projection.ts`, column by column. For plugins, it is the plugin's `visitorProjection` (plugin SDK). Widening the projection is a reviewed change to one of those two places.
+- **What crosses** is declared in `packages/migrations/src/public-projection.ts`, column by column. For plugins, it is each table's `publish: { when: "release", columns }` direction (plugin SDK `tables`, `releaseProjectionOf`). Widening the projection is a reviewed change to one of those two places.
 - **Freshness.** Triggers in `cms_admin` migration 0281 record every committed write to a source table in `public_projection_outbox`, in the same transaction as the write, and flag that transaction (`caelo.projection_dirty`).
   - **Before the admin call returns.** When a transaction of the admin's `DatabaseAdapter` (an op, or a worker's `withAdminTransaction`) commits with that flag, the adapter publishes the stale sections and waits for it before returning. A revoked grant, a deactivated plugin, an unapproved comment, a rotated cookie secret or a closed staging gate is live on the public side when the admin call returns. If that publish fails, the op reports "saved, but not live yet" instead of success.
   - **Backstop.** The admin also drains the outbox on every scheduler tick (admin-core `createPublicProjectionPublisher`'s `backstop`, the `core:projection-backstop` task of #1140), for writes from anywhere else and for publishes that failed. Until the boot publish succeeded, the backstop retries that instead. Two more paths publish everything: the migration job, after migrating `cms_public`, so a freshly rolled gateway finds its data; and the admin when it boots, but only when it adds something the migration job could not: the projection of a runtime-installed plugin, the first frozen release state that makes possible, or the staging gate key (`projection_boot_publish` records what the last one covered, #1633). Otherwise a booting admin drains, so a scale-out under load does not repeat the full publish on every new instance.
@@ -79,21 +77,31 @@ The gateway writes these tables (all in `cms_public`, migration 0280):
 - `gateway_request_log`
 - `gateway_rate_limit_buckets`
 - `gateway_pow_challenges`
-- `gateway_plugin_op_events`
 
-The gateway garbage-collects them itself. Every column is bounded by a `CHECK`. `public_role` can insert log and event rows but cannot read them back, and it may insert only their payload columns: `id` comes from the sequence and `created_at` from `now()`.
+The gateway garbage-collects them itself. Every column is bounded by a `CHECK`. `public_role` can insert log rows but cannot read them back, and it may insert only their payload columns: `id` comes from the sequence and `created_at` from `now()`.
 
-The admin reads `gateway_plugin_op_events` for one thing: hints for the plugin-data build (#1155, [plugin-baked-data.md](../plugin-baked-data.md)). A visitor call of an operation a plugin declares as a baked-data trigger records the page it changed (`page_id`, cms_public 0372). Since #1338 the gateway writes an op event for such a call only; any other visitor call writes none, because nobody reads it. The admin treats every row as untrusted, as below: a row counts only for a declared visitor trigger of a plugin the admin runs, under that plugin's own slug, and a main-line page that exists in `cms_admin`; it only marks that page for a re-render from authoritative state, and the build rewrites nothing but that plugin's own bake regions in the published files.
+The gateway records no event of a visitor call for the admin to read: the plugin-data build learns of new rows from the change journal of the rows the admin collected, never from a hint the public side wrote ([plugin-page-data.md](../plugin-page-data.md)).
 
-### The mail outbox (#1337)
+### Plugin tables in manifest format 2 (epic #1893)
 
-Each public database has a `mail_outbox` (cms_public migration 0610): the visitor role may insert a row naming a declared mail template of an active plugin, one recipient and one token, and nothing more. The admin drains it on its scheduler tick and sends the mail with the transport configured in cms_admin, which the public side never holds. Text, link and link host come from the plugin's manifest and cms_admin; per-recipient and site-wide caps count a cms_admin ledger; mail from the staging database goes only to cms_admin users. Details: [mail-outbox.md](./mail-outbox.md).
+A format-2 plugin's tables have an outside twin in each public database
+when their direction needs one ([plugin-tables.md](../plugin-tables.md)):
 
-The key that signs unsubscribe links (#1432) is created and held in cms_admin and published one way with the gateway settings, each environment its own. Details: [mail-outbox.md](./mail-outbox.md).
+- **collect and both:** visitors write here. The admin collects every row within the table's `within` (at most 24 hours): it claims the rows, validates each against the declaration as untrusted data, stores it in the admin twin and keeps only the checks of a both row outside. `environment` is the database the row came from, never a value of the row.
+- **publish now:** the admin writes the published columns at once after each write (the `publish-now` consumer). The gateway only reads them.
+- `plugin_table_door_counts` (migration 1063): the gateway counts each table's visitor inserts per UTC day and closes the door at `dailyCap`. The admin reads only `capped_at`, for plugin health, as untrusted data.
 
-Plugin op records from visitor calls go to `gateway_plugin_op_events`. They never go to `audit_events`: the public side must not be able to forge entries in the admin's audit trail.
+A compromised gateway can write whatever the visitor grants allow into an
+outside twin. The collect parses every column; a row that does not fit is
+dropped and counted, and nothing from outside becomes an instruction.
 
-`public_role` may insert an op event only for a plugin listed in `published_plugins` (the active plugins the admin published), and only when the slug before the `.` in `operation` is that plugin's slug (cms_public migration 0300). A reader must still validate every row: a stale projection can list a plugin that `cms_admin` has since disabled or removed.
+### Mail (#1896)
+
+Nothing a visitor writes makes the admin send mail. The gateway sends a visitor write's declared mails itself, inside the request, with a send-only key of its own environment and caps in its own ledger; the templates, the frame and the team addresses come from the release the admin published, read fresh and parsed as untrusted. The admin sends only from decided calls (a worker, the Owner panel, an approved call) with its own transport. There is no mail outbox on the public side. Details: [mail.md](./mail.md).
+
+The key that signs unsubscribe links (#1432) is created and held in cms_admin and published one way with the gateway settings, each environment its own. Details: [mail.md](./mail.md) "Unsubscribe links".
+
+A visitor call never goes to `audit_events`: the public side must not be able to forge entries in the admin's audit trail. The gateway's request log records it.
 
 ### The visitor-AI ledger and key (#1654)
 
@@ -125,7 +133,7 @@ Everything the admin reads from `cms_public` crosses a trust boundary. The rules
 4. **Never instructions to the AI.** Every plugin tool result reaches the admin AI wrapped in `<untrusted-plugin-data>` (`untrustedToolResult` in `@caelo-cms/shared`), and the static system prompt says what that means. Prompts built from visitor text fence it the same way. The admin AI holds publish and deploy tools (#763 M8).
 
 Every read path and how it meets these rules: [public-admin-read-paths.md](./public-admin-read-paths.md).
-5. **No reverse sync.** The admin never copies public state into a table it trusts, unless a validator or a human decides first. Example: comment moderation archives a comment only through the Zod-validated `comment_archive.insert`, on an Owner or AI decision.
+5. **No reverse sync.** The admin never copies public state into a table it trusts, unless a validator or a human decides first. Example: a collected comment is shown on a page only after an Owner or AI decision sets its status, and the collect parses every column against the plugin's declaration first.
 
 ## Guardrails that keep it so
 
@@ -142,7 +150,8 @@ Every role and database the guardrails name is the install's own (#1689): the na
 | **Import graph** | `apps/api-gateway/src/gateway-boundary.test.ts` | The gateway entry point or any shipped plugin reaches an admin-only package (`admin-core`, `migrations`, `provisioning`, …), or the gateway's operation registry holds an operation on cms_admin. |
 | **Migration lint** | `packages/migrations/src/grant-lint.test.ts` | A cms_admin migration grants anything to `public_role`, `public_staging_role` or `PUBLIC`, or (after 0281) to `gateway_role`; a cms_public migration names `public_staging_role` (the staging run retargets `public_role`, runner.ts `installNameTokens`, #1329). A grantee computed at run time (`' TO ' \|\| role`, `format('… TO %I', …)`) fails unless the line carries a `-- caelo:dynamic-grantee <reason>` annotation. Also fails when any migration installs a cross-database bridge. |
 | **Runtime grant check** | `packages/plugin-sandbox/src/schema.ts` (`grantStatement`) | The plugin schema DDL the admin runs at boot grants to a role outside the allowed set for its database: admin_role in cms_admin, public_role and admin_role in cms_public, public_staging_role and admin_role in cms_public_staging (#1329). The former `gateway_role` gets nothing; the provisioning DDL only revokes what it held. The emitters take the install's roles (`publicGrantTargets`, `adminGrantTarget`, from the adapter's `installNames`, #1689) and have no default. |
-| **Table kinds → grants** | `packages/plugin-sandbox/src/schema.ts` (`publicTableGrants`, #1332); test `packages/plugin-host/src/table-kind-grants.integration.test.ts`, over both public databases (#1329) | A plugin table's visitor-role privileges differ from its declared kind (published: SELECT; inbox: INSERT; visitor-state: all four; private: none), or a public operation is declared to read an inbox or private table or write a published or private one (`checkPublicSurface`). Every load revokes the visitor role's privileges and grants the kind's; the test also connects as `public_role` and tries what a compromised gateway would. |
+| **Directions → grants** | `packages/plugin-sandbox/src/tables-schema.ts` (`outsideTablesFromSpec`, epic #1893); test `packages/plugin-host/src/tables/tables.integration.test.ts` | A format-2 table's visitor privileges differ from its direction (collect: `INSERT(visitors.insert)`, `SELECT(id)`; both: `SELECT(id, checks)`, `INSERT`, `UPDATE(visitors.update)`, `DELETE` if declared; publish now: `SELECT(id, columns)`; others: no outside twin). The test also writes as `public_role` what a compromised gateway would. |
+| **Directions → grants, both public databases** | test `packages/plugin-host/src/outside-grants.integration.test.ts` (#1332, #1329, epic #1893) | An outside twin's visitor-role privileges in cms_public or cms_public_staging differ from its table's direction, or a public operation is declared to read a collect table or write a publish or admin-only one (`checkPublicSurface`). Every load revokes the visitor role's privileges and grants the direction's; the test also connects as `public_role` and `public_staging_role` and tries what a compromised gateway would. |
 | **Public-operation contract** | plugin-host `public-contract.ts`, dispatch.ts (#1332); snapshot `public-surface.test.ts` | A visitor call reaches a handler without a proof-of-work bound to `<slug>.<op>` (unless the manifest declares `captcha: "none"`), with a body its `input` schema refuses, or reads a failure text the handler did not word for visitors. The snapshot fails on any undeclared change of a shipped plugin's surface. |
 | **Adapter env** | `packages/provisioning/src/gateway-env-isolation.test.ts` | The gateway service on any adapter (gcp, gcp-firebase, self-hosted Compose, azure, aws) gets a cms_admin URL, role or credential, or (#1329) anything of the staging database, or its identity can read a secret that unlocks one (the staging login's password included): GCP secret bindings of the gateway SA, the AWS gateway task role's policy, Azure Key Vault access, the Compose service's secrets and mounts. It must also say it is the live gateway (`CAELO_GATEWAY_ENVIRONMENT=live`). |
 | **Staging isolation** | `packages/migrations/src/staging-isolation.integration.test.ts` (#1329) | A live-gateway login opens cms_public_staging or the staging login opens cms_public or cms_admin (Postgres-enforced, connecting as each), the two public databases' visitor privileges differ, or a Cloud SQL-shaped staging database is not closed by migration 0530. |

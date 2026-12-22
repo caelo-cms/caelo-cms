@@ -8,8 +8,8 @@
  * speakers. Only a `page` field stores an array of such strings (a `term`
  * field stores `caelo:term/…`, a `link` field an object), so the stored
  * shape alone says which properties reference pages. The resolver's
- * reverse index, the render dependencies and the overlay scope read them
- * through {@link pageRefsOfProperties}, without the page type at hand.
+ * reverse index and the overlay scope read them through
+ * {@link pageRefsOfProperties}, without the page type at hand.
  */
 
 import { PAGE_REF_RE } from "./fields.js";

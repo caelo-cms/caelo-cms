@@ -162,7 +162,15 @@ export async function installJobCommand(
     nonInteractive: true,
     setupLink: "secret",
     onPhase: (phase, detail) => record({ phase, detail }),
-    onDnsRecords: (dnsRecords) => record({ dnsRecords, detail: status.detail }),
+    onStagingHost: ({ records, problem }) => {
+      // This run's answer replaces an earlier run's, in both directions.
+      delete status.stagingProblem;
+      record({
+        ...(records.length > 0 ? { dnsRecords: [...records] } : {}),
+        ...(problem !== null ? { stagingProblem: problem } : {}),
+        detail: status.detail,
+      });
+    },
   });
   record({ state: "succeeded", phase: "Done" });
 }

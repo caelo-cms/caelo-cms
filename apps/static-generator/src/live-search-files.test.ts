@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { describe, expect, it } from "bun:test";
-import { FEED_ENTRY_LIMIT } from "@caelo-cms/shared";
+import { FEED_ENTRY_LIMIT, wrapSourceRegion } from "@caelo-cms/shared";
 import { renderAtomFeed } from "./atom-feed.js";
-import { bakeRegion } from "./bake-regions.js";
 import { pluginRegionsDigest } from "./content-fingerprint.js";
 import { parseAtomFeed, patchSitemapLastmod, updateAtomFeed } from "./live-search-files.js";
 
@@ -24,7 +23,7 @@ const FEED = renderAtomFeed({
   language: "de",
   hubUrl: "https://pubsubhubbub.appspot.com/",
   entries: [entry(P1, "2026-11-20T10:00:00.000Z"), entry(P2, "2026-11-19T10:00:00.000Z")],
-  emptyUpdated: "2026-11-20T12:00:00.000Z",
+  updated: "2026-11-20T12:00:00.000Z",
 });
 
 describe("parseAtomFeed", () => {
@@ -52,13 +51,37 @@ describe("parseAtomFeed", () => {
 
 describe("updateAtomFeed", () => {
   it("moves a changed page to the top with its new date, every other byte as rendered", () => {
-    const next = updateAtomFeed(FEED, [entry(P2, "2026-11-21T08:00:00.000Z")]);
+    const next = updateAtomFeed(
+      FEED,
+      [entry(P2, "2026-11-21T08:00:00.000Z")],
+      "2026-11-21T08:00:00.000Z",
+    );
     expect(parseAtomFeed(next).entries.map((e) => [e.pageId, e.changedAt])).toEqual([
       [P2, "2026-11-21T08:00:00.000Z"],
       [P1, "2026-11-20T10:00:00.000Z"],
     ]);
+    expect(parseAtomFeed(next).updated).toBe("2026-11-21T08:00:00.000Z");
     // A no-op update gives the published bytes back.
-    expect(updateAtomFeed(FEED, [])).toBe(FEED);
+    expect(updateAtomFeed(FEED, [], "2026-11-21T08:00:00.000Z")).toBe(FEED);
+  });
+
+  it("review of #1972 — keeps every other entry where a full build put it, never re-sorts by content date", () => {
+    // The full build ranked P2 first: it went live last, with an older date.
+    const ranked = renderAtomFeed({
+      ...parseAtomFeed(FEED),
+      entries: [entry(P2, "2026-11-01T00:00:00.000Z"), entry(P1, "2026-11-20T10:00:00.000Z")],
+      updated: "2026-11-20T12:00:00.000Z",
+    });
+    const P3 = "33333333-3333-4333-8333-333333333333";
+    const next = parseAtomFeed(
+      updateAtomFeed(ranked, [entry(P3, "2026-11-21T08:00:00.000Z")], "2026-11-21T08:00:00.000Z"),
+    );
+    expect(next.entries.map((e) => e.pageId)).toEqual([P3, P2, P1]);
+    // The feed's date never goes back, even for a release dated before it.
+    const earlier = parseAtomFeed(
+      updateAtomFeed(ranked, [entry(P3, "2026-11-19T00:00:00.000Z")], "2026-11-19T00:00:00.000Z"),
+    );
+    expect(earlier.updated).toBe("2026-11-20T12:00:00.000Z");
   });
 
   it("adds a page that was not among the newest and keeps the limit", () => {
@@ -70,9 +93,11 @@ describe("updateAtomFeed", () => {
           "2026-11-10T00:00:00.000Z",
         ),
       ),
-      emptyUpdated: "2026-11-10T00:00:00.000Z",
+      updated: "2026-11-10T00:00:00.000Z",
     });
-    const next = parseAtomFeed(updateAtomFeed(many, [entry(P2, "2026-11-21T08:00:00.000Z")]));
+    const next = parseAtomFeed(
+      updateAtomFeed(many, [entry(P2, "2026-11-21T08:00:00.000Z")], "2026-11-21T08:00:00.000Z"),
+    );
     expect(next.entries).toHaveLength(FEED_ENTRY_LIMIT);
     expect(next.entries[0]?.pageId).toBe(P2);
   });
@@ -108,22 +133,24 @@ describe("patchSitemapLastmod", () => {
 });
 
 describe("pluginRegionsDigest", () => {
-  const region = (text: string, bakedAt: string) =>
-    bakeRegion({ slug: "comments", pageId: P1, version: "1.0.0", bakedAt, html: `<p>${text}</p>` });
+  /** A page-data region; `tplHash` is the stored template a build rendered it from. */
+  const region = (text: string, tplHash: string) =>
+    wrapSourceRegion(
+      { slug: "comments", source: "approved_comments", pageId: P1, tplHash },
+      `<p>${text}</p>`,
+    );
 
   it("is null without a plugin region", () => {
     expect(pluginRegionsDigest("<main><p>no plugin</p></main>")).toBeNull();
   });
 
-  it("moves with what a plugin shows, not with a fresh bake of the same data", () => {
-    const one = pluginRegionsDigest(
-      `<main>${region("first comment", "2026-11-20T10:00:00Z")}</main>`,
-    );
+  it("moves with what a plugin shows, not with the markers around it", () => {
+    const one = pluginRegionsDigest(`<main>${region("first comment", "0123456789abcdef")}</main>`);
     const again = pluginRegionsDigest(
-      `<main>${region("first comment", "2026-11-21T10:00:00Z")}</main>`,
+      `<main>${region("first comment", "fedcba9876543210")}</main>`,
     );
     const more = pluginRegionsDigest(
-      `<main>${region("first comment second comment", "2026-11-21T10:00:00Z")}</main>`,
+      `<main>${region("first comment second comment", "fedcba9876543210")}</main>`,
     );
     expect(one).toMatch(/^[0-9a-f]{64}$/);
     expect(again).toBe(one);

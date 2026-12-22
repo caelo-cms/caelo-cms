@@ -28,11 +28,11 @@ import { sql } from "drizzle-orm";
 export const NOT_FOUND_PAGE_FILE = "404.html";
 
 /**
- * A designated 404 page missing from a full staging/production build is
- * a draft (or a deleted/branch-only page): shipping without it would
+ * A designated 404 page missing from a staging/production build is a
+ * draft (or a deleted/branch-only page): shipping without it would
  * silently put the host's generic page back. Fail loudly with the fix
- * (CLAUDE.md §2). Incremental builds and `dev` are exempt, like the
- * other whole-site guards in generate.ts.
+ * (CLAUDE.md §2). `dev` is exempt, like the other whole-site guards in
+ * generate.ts.
  *
  * @returns the error message to throw, or null when the build may proceed.
  */
@@ -40,9 +40,8 @@ export function notFoundPageBuildError(args: {
   notFoundPageId: string | null;
   builtPageIds: readonly string[];
   env: "dev" | "staging" | "production";
-  incremental: boolean;
 }): string | null {
-  if (args.notFoundPageId === null || args.env === "dev" || args.incremental) return null;
+  if (args.notFoundPageId === null || args.env === "dev") return null;
   if (args.builtPageIds.includes(args.notFoundPageId)) return null;
   return (
     `static-generator: the designated 404 page (${args.notFoundPageId}) is not part of this ${args.env} build — it is still a draft, or it was deleted. ` +

@@ -108,6 +108,7 @@ async function loadBlocks(
 
 export const listLayoutsOp = defineOperation({
   name: "layouts.list",
+  readOnly: true,
   readScope: "request",
   actorScope: ["human", "ai", "system"],
   database: "cms_admin",

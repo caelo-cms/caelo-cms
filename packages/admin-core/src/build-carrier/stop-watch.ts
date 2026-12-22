@@ -16,7 +16,9 @@
 
 import { execute } from "@caelo-cms/query-api";
 import { describeError } from "../ai/tools/_describe-error.js";
+import { GracefulBuildStop } from "../deploy/build-stop.js";
 import { type AdminJobDeps, REPORTING_JOB_CTX } from "../reporting-jobs/kind.js";
+import { GIVEN_UP_STOP_REASON } from "./order.js";
 
 /** How often a running build looks at its order for a stop. */
 const STOP_POLL_MS = 5_000;
@@ -42,7 +44,15 @@ export function watchForStop(
         if (!r.ok) throw new Error(describeError(r.error));
         const reason = (r.value as { order: { stopReason: string | null } | null }).order
           ?.stopReason;
-        if (reason) stop.abort(new Error(reason));
+        // The operator's Stop ends the chunk and keeps what was built; the
+        // backstop gave the order up because its carrier is gone, so the
+        // build ends at once (deploy/build-stop.ts).
+        if (reason)
+          stop.abort(
+            reason === GIVEN_UP_STOP_REASON
+              ? new Error(reason)
+              : new GracefulBuildStop("operator", reason),
+          );
       })
       .catch((e: unknown) => {
         console.error(

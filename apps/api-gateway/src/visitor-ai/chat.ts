@@ -61,7 +61,7 @@ import {
   type ToolRuntime,
   TurnSources,
 } from "./tools.js";
-import { type SignedTurn, signTurn, turnKey, verifyHistory } from "./turns.js";
+import { keepQuestion, type SignedTurn, signTurn, turnKey, verifyHistory } from "./turns.js";
 
 /** The largest request: a full history of long answers fits, nothing more. */
 export const AI_CHAT_MAX_BODY_BYTES = 256 * 1024;
@@ -503,6 +503,9 @@ export async function aiChatResponse(req: Request, c: AiChatContext): Promise<Re
           // The visitor left; the turn still settles below.
         }
       };
+      // Epic #1893 — runs beside the answer; awaited before the stream ends,
+      // so the request is still open (and billed CPU) while it writes.
+      const kept = keepQuestion(c.plugin.slug, c.op, question, body.lang, c.requestId);
       let answer = "";
       let answered = false;
       let steps = 0;
@@ -608,6 +611,7 @@ export async function aiChatResponse(req: Request, c: AiChatContext): Promise<Re
           conversation: { turn: history.turns.length + 1, maxTurns: limits.maxTurns },
         });
       }
+      await kept;
       try {
         controller.close();
       } catch {

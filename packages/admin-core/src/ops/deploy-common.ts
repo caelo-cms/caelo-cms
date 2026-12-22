@@ -14,14 +14,17 @@ import { resolveOutputRoot } from "../deploy/output-root.js";
 import { noteIncidentSignal } from "../incident/capture.js";
 
 /**
- * The directory a target's builds are written to. v0.2.78 — on Cloud Run
- * (gcp / aws / azure) the row's out_dir resolves to a read-only path, so
- * builds go to `/tmp/caelo-builds/<env>` (ephemeral: the publisher uploads
- * them right away, and #1211 deletes each one after its upload);
- * self-hosted keeps the row's out_dir.
+ * The directory a target's builds are named under. v0.2.78 — on Cloud Run
+ * (gcp / gcp-firebase / aws / azure) the row's out_dir resolves to a
+ * read-only path, so builds are named under `/tmp/caelo-builds/<env>`;
+ * self-hosted keeps the row's out_dir. #1877 — an uploading publisher's
+ * build streams every file, its description included, into the provider,
+ * so nothing is written there at all (the directory is never created; on
+ * Cloud Run the disk is memory).
  */
 export function effectiveOutDir(provider: string | undefined, env: string, outDir: string): string {
-  const isCloud = provider === "gcp" || provider === "aws" || provider === "azure";
+  const isCloud =
+    provider === "gcp" || provider === "gcp-firebase" || provider === "aws" || provider === "azure";
   return isCloud ? `/tmp/caelo-builds/${env}` : outDir;
 }
 

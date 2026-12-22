@@ -37,6 +37,7 @@ import {
 import { externalDeclarations } from "./external-plugin.js";
 import { renderPointDefinition } from "./render-points.js";
 import { runSandbox } from "./sandbox-runtime.js";
+import { makeSourceDocument } from "./source-document.js";
 import { declaredUrlAnnotationKey, declaredUrlContributions } from "./url-tables.js";
 
 const PLUGINS_ROOT = resolve(import.meta.dir, "../../plugins");
@@ -46,9 +47,9 @@ const probe: PluginManifest = {
   slug: "parity-probe",
   version: "1.0.0",
   tier: 2,
-  schema: {},
+  manifestFormat: 2,
+  tables: {},
   operations: ["run"],
-  hasStaticRender: false,
   hasBuildData: false,
   hasDeferrals: false,
   hasContentVariants: false,
@@ -126,15 +127,29 @@ async function fixtureManifest(): Promise<PluginManifest> {
   return {
     ...search,
     ...assistant,
-    mailTemplates: newsletter.mailTemplates,
     mailUnsubscribe: newsletter.mailUnsubscribe,
+    // Epic #1893 part C — the newsletter's declared mails (format 2).
+    mails: (
+      (await import(resolve(PLUGINS_ROOT, "newsletter", "src/mails.ts"))) as {
+        newsletterMails: PluginManifest["mails"];
+      }
+    ).newsletterMails,
     collections: search.collections,
     collectionOperations: search.collectionOperations,
-    pageOutputObserver: search.pageOutputObserver,
+    contentFeed: search.contentFeed,
     batchOperations: search.batchOperations,
     tools: search.tools,
     skills: search.skills,
-    adminSchema: search.adminSchema,
+    // Epic #1893 — the shipped plugins moved to manifest format 2 one by
+    // one, so the format-1 private storage is a literal of the same shape.
+    manifestFormat: 2,
+    tables: {
+      notes: {
+        description: "notes.",
+        columns: { title: "string", body: "string" },
+        direction: { adminOnly: { draft: true } },
+      },
+    },
     workers: search.workers,
     listTypes: search.listTypes,
     listSources: consent.listSources,
@@ -148,13 +163,17 @@ async function fixtureManifest(): Promise<PluginManifest> {
     deferralPlaceholders: consent.deferralPlaceholders,
     linkResolveReads: international.linkResolveReads,
     aiChatOperations: assistant.aiChatOperations,
-    changeConsumer: consent.changeConsumer,
+    // #1843 — the render hooks' own rows: consent-manager's.
+    renderOwnRows: consent.renderOwnRows,
     contributes: international.contributes,
     hasShareImages: international.hasShareImages,
     hasStructuredData: seo.hasStructuredData,
     hasSitemapEntries: seo.hasSitemapEntries,
     urlTables: URL_TABLES,
     urlContributions: [{ slot: "host" }, { slot: "path-prefix" }],
+    // #1990 — an external source: no shipped plugin declares one, so the
+    // declaration is a literal of the reviewed shape.
+    externalSources: [EXTERNAL_SOURCE],
     tier: 2,
   };
 }
@@ -177,6 +196,20 @@ const DEFINITION_KEY: Partial<Record<keyof PluginManifest, string>> = {
   // the host builds the encoders from them (url-tables.ts).
   urlContributions: "urlTables",
 };
+
+/** #1990 — an external source in the shape a runtime-installed plugin submits it. */
+const EXTERNAL_SOURCE = {
+  name: "updates",
+  description: "Updates of an outside feed.",
+  url: "https://example.org/updates.json",
+  schedule: "17 * * * *",
+  maxBytes: 100_000,
+  operation: "run",
+  fills: "notes",
+  key: "title",
+  mode: "mirror",
+  maxRows: 100,
+} as const;
 
 /** Declared URL tables in the shape a runtime-installed plugin submits them. */
 const URL_TABLES = {
@@ -216,31 +249,19 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
     });
     expect(calls).toEqual([["pages.list", { limit: 1 }]]);
   },
-  // #1729 — batches and rebuild chunks are host-initiated runs of the
-  // declared operations; the plugin asks about its consumer through ctx.changes.
+  // #1843 — the journal is followed through the content feed's draft
+  // subscriptions: host-initiated calls of the declared handler, carried
+  // like a shipped plugin's.
   change_journal: async () => {
-    const changeConsumer = {
-      operationName: "run",
-      rebuildOperationName: "run",
-      kinds: [],
-      ownTables: ["notes"],
-      lines: "all" as const,
+    const contentFeed = {
+      operation: "run",
+      subscriptions: [
+        { name: "notes", feed: "draft", items: "ownRows", tables: ["notes"], lines: "all" },
+      ],
     };
-    expect(externalDeclarations({ ...probe, changeConsumer }).changeConsumer).toEqual(
-      changeConsumer,
+    expect(externalDeclarations({ ...probe, contentFeed } as never).contentFeed).toEqual(
+      contentFeed,
     );
-    const fake = fakeHandle(["cursorState"], { continuous: true });
-    expect(await sandboxed(`return ctx.changes.cursorState()`, { changes: fake.handle })).toEqual({
-      continuous: true,
-    });
-    expect(fake.calls).toEqual(["cursorState"]);
-  },
-  cms_admin_schema: async () => {
-    const fake = fakeHandle(["list"], [{ id: ID }]);
-    expect(
-      await sandboxed(`return ctx.adminQuery.list("notes", {})`, { adminQuery: fake.handle }),
-    ).toEqual([{ id: ID }]);
-    expect(fake.calls).toEqual(["list"]);
   },
   font_assets: async () => {
     const fake = fakeHandle(["find"], { fonts: [], hasMore: false });
@@ -313,9 +334,9 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
       await sandboxed(
         `return ctx.invocation.origin`,
         {},
-        { origin: "observer", actorId: ID, stageRunId: ID },
+        { origin: "feed", feed: "stage", actorId: ID, stageRunId: ID },
       ),
-    ).toBe("observer");
+    ).toBe("feed");
   },
   background_workers: async () => {
     const workers = (await fixtureManifest()).workers;
@@ -331,7 +352,7 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
     expect(externalDeclarations({ ...probe, listTypes }).listTypes).toEqual(listTypes);
   },
   // #1729 — the install's AI through the host handle (which reserves under
-  // the plugin's caps), and its mail templates (queue and link, no send).
+  // the plugin's caps), and (#1735) its declared mails, nothing else.
   ai_provider: async () => {
     const fake = fakeHandle(["complete", "generateObject"], { text: "hi" });
     expect(
@@ -343,20 +364,28 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
     expect(fake.calls).toEqual(["complete"]);
   },
   email: async () => {
-    const fake = fakeHandle(["queue", "unsubscribeLink"], null);
+    const fake = fakeHandle(["send"], { sent: 1, skipped: {} });
     expect(
       await sandboxed(
-        `await ctx.email.queue({ template: "confirm_subscription", to: "a@example.com" });
-         return typeof ctx.email.send;`,
-        { email: { ...fake.handle, send: async () => ({ messageId: "never" }) } },
+        `return ctx.email.send({ mail: "campaign", to: "a@example.com", values: { subject: "Hi", body: "<p>Hi</p>" }, unsubscribeRecipientId: "${ID}" });`,
+        { email: fake.handle },
         { origin: "worker", actorId: ID },
       ),
-    ).toBe("undefined");
-    expect(fake.calls).toEqual(["queue"]);
-    const { mailTemplates, mailUnsubscribe } = await fixtureManifest();
-    expect(externalDeclarations({ ...probe, mailTemplates, mailUnsubscribe })).toMatchObject({
-      mailTemplates,
+    ).toEqual({ sent: 1, skipped: {} });
+    expect(fake.calls).toEqual(["send"]);
+    // #1735 — a free-form mail never crosses the wire: `send` takes a declared mail only.
+    await expect(
+      sandboxed(
+        `return ctx.email.send({ to: "a@example.com", subject: "x", html: "<p>x</p>", text: "x" });`,
+        { email: fake.handle },
+        { origin: "worker", actorId: ID },
+      ),
+    ).rejects.toThrow();
+    expect(fake.calls).toEqual(["send"]);
+    const { mailUnsubscribe, mails } = await fixtureManifest();
+    expect(externalDeclarations({ ...probe, mailUnsubscribe, mails })).toMatchObject({
       mailUnsubscribe,
+      mails,
     });
   },
   list_sources: async () => {
@@ -569,6 +598,29 @@ const SMOKES: Partial<Record<PluginCapability, () => Promise<void>>> = {
       ),
     ).toBe(ID);
   },
+  // #1990 — the document of a source call reaches the child in parts and
+  // is joined there; the declaration is carried as data.
+  external_data: async () => {
+    // Longer than one part, with a character of four bytes at a part's edge.
+    const text = `${"ä".repeat(128 * 1024 - 1)}🚀${"z".repeat(70_000)}`;
+    const source = makeSourceDocument({
+      name: "updates",
+      bytes: new TextEncoder().encode(text),
+      contentType: "text/plain",
+      settings: null,
+    });
+    expect(
+      await sandboxed(
+        `const t = await ctx.source.text(); return [ctx.source.name, ctx.source.contentType, ctx.source.bytes, t.length, t.slice(-3), ctx.invocation.source];`,
+        { source },
+        { origin: "source", actorId: ID, source: "updates" },
+      ),
+    ).toEqual(["updates", "text/plain", source.bytes, text.length, "zzz", "updates"]);
+    expect(
+      externalDeclarations({ ...probe, externalSources: [EXTERNAL_SOURCE] } as never)
+        .externalSources,
+    ).toEqual([EXTERNAL_SOURCE]);
+  },
 };
 
 describe("#1729 — every capability is brokered for external plugins or tracked", () => {
@@ -612,7 +664,6 @@ describe("#1729 — every capability is brokered for external plugins or tracked
     // A well-formed value per declaration: the refusal must come from the
     // record, not from a manifest that fails its shape.
     const sample: Readonly<Record<string, unknown>> = {
-      hasStaticRender: true,
       imports: [
         {
           kind: "probe_rows",
@@ -683,8 +734,20 @@ describe("#1729 — every capability is brokered for external plugins or tracked
   it("the definition carries the data declarations core reads for any plugin (§10)", () => {
     const declared = {
       listExt: { field: { type: "object", additionalProperties: false, properties: {} } },
-      visitorProjection: { notes: ["body"] },
       component: { tag: "parity-probe-widget", shadowMode: "open" },
+      // Epic #1893 — an installed plugin's module templates reach the AI
+      // like a shipped plugin's (one plugin model).
+      moduleTemplates: [
+        {
+          name: "parity-card",
+          description: "A card the parity probe offers.",
+          kind: "content",
+          html: "<section><h2>{{title}}</h2></section>",
+          css: "section{display:grid}",
+          fields: [{ name: "title", kind: "text", label: "Title", default: "Hello" }],
+          sources: [],
+        },
+      ],
     } as const;
     const declarations = externalDeclarations({
       ...probe,

@@ -193,7 +193,9 @@ function auditRunnerJob(place: ReportingJobPlace): ReportingKindJob {
     ],
     cpu: "1",
     memory: "2Gi",
-    // admin-core JOB_TIMING.quality_audit.maxRunSeconds.
+    // The default only: the admin passes admin-core
+    // JOB_TIMING.quality_audit.maxRunSeconds (two hours) with every execution
+    // (reporting-jobs/launcher.ts), so no converge is needed for it.
     taskTimeoutSeconds: 3600,
     readBuckets: [
       { bucket: staging, why: "it serves the staged build to the findings checks" },

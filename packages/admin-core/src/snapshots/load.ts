@@ -6,10 +6,11 @@
  * captured state matches what just landed on disk.
  */
 
-import type { TransactionRunner } from "@caelo-cms/query-api";
+import { type TransactionRunner, uuidArray } from "@caelo-cms/query-api";
 import type { ModuleKind } from "@caelo-cms/shared";
 import { sql } from "drizzle-orm";
 import { headOverlaySql } from "../draft.js";
+import { type ModuleOriginColumns, moduleOriginOf } from "./module-origin.js";
 import type {
   ContentInstanceState,
   ModuleState,
@@ -28,9 +29,10 @@ export async function loadModuleState(
   moduleId: string,
 ): Promise<ModuleState | null> {
   const rows = (await tx.execute(sql`
-    SELECT slug, display_name, description, kind, type, html, css, js, fields, deleted_at
+    SELECT slug, display_name, description, kind, type, html, css, js, fields, deleted_at,
+           source_plugin_id::text AS source_plugin_id, source_template, source_version, source_digest
     FROM modules WHERE id = ${moduleId}::uuid LIMIT 1
-  `)) as unknown as {
+  `)) as unknown as (ModuleOriginColumns & {
     slug: string;
     display_name: string;
     description: string;
@@ -41,7 +43,7 @@ export async function loadModuleState(
     js: string;
     fields: unknown;
     deleted_at: string | Date | null;
-  }[];
+  })[];
   const r = rows[0];
   if (!r) return null;
   const rawFields = r.fields;
@@ -59,6 +61,7 @@ export async function loadModuleState(
     js: r.js,
     fields: Array.isArray(rawFields) ? (rawFields as unknown[]) : [],
     deletedAt: iso(r.deleted_at),
+    origin: moduleOriginOf(r),
   };
 }
 
@@ -425,25 +428,65 @@ export async function loadContentInstanceBranchStates(
   return out;
 }
 
-export async function loadPageLayoutState(
+/**
+ * #1843 — the layout state of many pages as `chatBranchId` shows them: one
+ * read of the branch's pending layouts and one of the live placements of
+ * the rest, where {@link loadPageLayoutStateWithBranchOverlay} reads one
+ * page. A page with no placements has no blocks.
+ *
+ * @param pageIds lower-case page ids.
+ */
+export async function loadPageLayoutStatesWithBranchOverlay(
   tx: TransactionRunner,
-  pageId: string,
-): Promise<PageLayoutState> {
+  pageIds: readonly string[],
+  chatBranchId: string | null | undefined,
+): Promise<Map<string, PageLayoutState>> {
+  const out = new Map<string, PageLayoutState>();
+  if (pageIds.length === 0) return out;
+  if (chatBranchId) {
+    const rows = (await tx.execute(
+      headOverlaySql({
+        kind: "pageLayout",
+        table: "page_layout_snapshots",
+        branchId: chatBranchId,
+        ids: pageIds,
+      }),
+    )) as unknown as { entity_id: string; state: unknown }[];
+    for (const r of rows) out.set(r.entity_id, r.state as PageLayoutState);
+  }
+  const live = pageIds.filter((id) => !out.has(id));
+  if (live.length === 0) return out;
   const rows = (await tx.execute(sql`
-    SELECT block_name,
+    SELECT page_id::text AS page_id,
+           block_name,
            position,
            module_id::text AS module_id,
            content_instance_id::text AS content_instance_id,
            sync_mode
-    FROM page_modules WHERE page_id = ${pageId}::uuid
-    ORDER BY block_name ASC, position ASC
-  `)) as unknown as {
-    block_name: string;
-    position: number;
-    module_id: string;
-    content_instance_id: string;
-    sync_mode: "synced" | "unsynced";
-  }[];
+    FROM page_modules WHERE page_id = ANY(${uuidArray(live)})
+    ORDER BY page_id ASC, block_name ASC, position ASC
+  `)) as unknown as (LayoutRow & { page_id: string })[];
+  const byPage = new Map<string, LayoutRow[]>();
+  for (const r of rows) {
+    const list = byPage.get(r.page_id);
+    if (list) list.push(r);
+    else byPage.set(r.page_id, [r]);
+  }
+  for (const id of live) out.set(id, layoutStateOf(byPage.get(id) ?? []));
+  return out;
+}
+
+/** A `page_modules` row as the layout loaders read it. */
+interface LayoutRow {
+  block_name: string;
+  position: number;
+  module_id: string;
+  content_instance_id: string;
+  sync_mode: "synced" | "unsynced";
+}
+
+/** The layout state of one page's placements, given in (block, position) order. */
+function layoutStateOf(rows: readonly LayoutRow[]): PageLayoutState {
   const grouped = new Map<
     string,
     {
@@ -473,4 +516,20 @@ export async function loadPageLayoutState(
       placements: b.placements,
     })),
   };
+}
+
+export async function loadPageLayoutState(
+  tx: TransactionRunner,
+  pageId: string,
+): Promise<PageLayoutState> {
+  const rows = (await tx.execute(sql`
+    SELECT block_name,
+           position,
+           module_id::text AS module_id,
+           content_instance_id::text AS content_instance_id,
+           sync_mode
+    FROM page_modules WHERE page_id = ${pageId}::uuid
+    ORDER BY block_name ASC, position ASC
+  `)) as unknown as LayoutRow[];
+  return layoutStateOf(rows);
 }

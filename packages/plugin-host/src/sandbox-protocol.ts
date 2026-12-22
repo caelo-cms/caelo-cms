@@ -52,18 +52,20 @@ export const sandboxMethod = z.enum([
   "adminQuery.updateMany",
   "adminQuery.compareAndSwap",
   "adminQuery.delete",
-  // #1659 — private storage only: `query.upsert` does not exist.
   "adminQuery.upsert",
-  // #1729 — the plugin's own change consumer (change_journal grant).
-  "changes.cursorState",
+  // #1843 — bulk reads (byte-bounded pages the child pages through) and writes.
+  "adminQuery.readAllPage",
+  "adminQuery.readByKeysPage",
+  "adminQuery.distinct",
+  "adminQuery.insertMany",
+  "adminQuery.upsertMany",
+  "adminQuery.deleteMany",
+  // Epic #1893 — drain a collect or both table's outside twin now.
+  "adminQuery.collectNow",
+  // #1843 — the plugin asks for its own content-feed full pass.
+  "feed.requestFullPass",
   // #1729 — core operations through the cms_admin broker (§7.1).
   "cms.call",
-  "query.insert",
-  "query.list",
-  "query.update",
-  "query.updateMany",
-  "query.delete",
-  "query.compareAndSwap",
   "api.list",
   "api.get",
   "captcha.requireProof",
@@ -82,12 +84,14 @@ export const sandboxMethod = z.enum([
   "collections.setProfile",
   // #1655 — the declared tools of the plugin's own conversations.
   "chatTools.run",
-  // #1729 — the install's AI under the plugin's caps (`ai_provider`), and
-  // its reviewed mail templates (`email`). No `email.send` (decision Q5 A).
+  // #1729 — the install's AI under the plugin's caps (`ai_provider`).
   "ai.complete",
   "ai.generateObject",
-  "email.queue",
-  "email.unsubscribeLink",
+  // Epic #1893 part C (#1735) — one of the plugin's declared `mails`, sent
+  // by the host within the ledger's caps; never a free-form mail.
+  "email.send",
+  // #1990 — a part of the document of an external-source call.
+  "source.readChunk",
 ]);
 
 export const sandboxMessage = z.discriminatedUnion("kind", [

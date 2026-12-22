@@ -36,6 +36,7 @@
   import AutoUpdatePolicy from "#lib/components/updates/AutoUpdatePolicy.svelte";
   import CloudShellUpgrade from "#lib/components/updates/CloudShellUpgrade.svelte";
   import PasswordConfirmDialog from "#lib/components/updates/PasswordConfirmDialog.svelte";
+  import PluginChangesForUpdate from "#lib/components/updates/PluginChangesForUpdate.svelte";
   import StagingHostDns from "#lib/components/updates/StagingHostDns.svelte";
   import UpdateTimeline from "#lib/components/updates/UpdateTimeline.svelte";
   import { thrownErrorAsFailure } from "#lib/thrown-error-message.js";
@@ -48,6 +49,7 @@
     updatePageState,
   } from "#lib/updates-display.js";
   import { hasOwnerNotes, ownerReleaseNotes } from "#lib/owner-release-notes.js";
+  import { stoppingSentence } from "#lib/update-plugin-changes.js";
 
   let { data, form } = $props();
 
@@ -176,6 +178,11 @@
   );
   /** The release the Install dialog installs (only while Install is the action). */
   const installVersion = $derived(action.kind === "install" ? action.version : null);
+  /**
+   * #1894 — which plugins installing the offered release now would stop,
+   * said before the install (status card and install dialog).
+   */
+  const pluginsStopping = $derived(data.pluginChanges ? stoppingSentence(data.pluginChanges) : null);
   /** The last attempt's timeline belongs in the status card (it explains the state). */
   const attemptInCard = $derived(
     latestRequest !== null &&
@@ -334,7 +341,15 @@
         {#if pageState.detail}
           <p class="text-muted-foreground" data-testid="update-state-detail">{pageState.detail}</p>
         {/if}
+        {#if pageState.checkNote}
+          <p class="text-muted-foreground" data-testid="update-check-note">{pageState.checkNote}</p>
+        {/if}
 
+        {#if pluginsStopping && status.upgradeAvailable}
+          <p class="text-amber-800 dark:text-amber-300" data-testid="update-plugins-stopping">
+            {pluginsStopping}
+          </p>
+        {/if}
         {#if action.kind === "install"}
           <div class="flex flex-wrap items-center gap-3" data-testid="install-update">
             <Button data-testid="open-install-dialog" onclick={() => (confirmOpen = true)}>
@@ -472,7 +487,7 @@
             <AlertDescription>{data.upgrader.problem}</AlertDescription>
           </Alert>
         {/if}
-        {#if form?.error && !form?.policy && !form?.releaseCheck && !stepUpError}
+        {#if form?.error && !form?.policy && !form?.releaseCheck && !form?.preapproval && !stepUpError}
           <p class="text-destructive" data-testid="install-error">{form.error}</p>
         {/if}
         {#if attemptInCard && latestRequest}
@@ -493,11 +508,24 @@
           </details>
         {/if}
       {/if}
-      {#if form?.releaseCheck && form?.error}
+      <!-- The answer to "Check now". A failed check is stored, so its reason
+           shows above already, as the state's detail or in the note; a
+           refusal that is not stored (the one-minute cooldown) shows here. -->
+      {#if form?.releaseCheck && form?.error && form.error !== pageState.detail && !pageState.checkNote?.includes(form.error)}
         <p class="text-destructive" data-testid="release-check-error">{form.error}</p>
       {/if}
     </CardContent>
   </Card>
+
+  {#if data.pluginChanges && status.upgradeAvailable}
+    <PluginChangesForUpdate
+      offered={data.pluginChanges}
+      canApprove={data.canApprovePlugins}
+      autoInstall={data.policy.mode === "auto"}
+      csrfToken={data.csrfToken}
+      error={form?.preapproval ? (form.error ?? null) : null}
+    />
+  {/if}
 
   {#if data.agent?.installCommand && !data.upgrader.available && status.upgradeAvailable && pageState.kind === "update_available"}
     <AgentSetup
@@ -695,6 +723,11 @@
       <li>The admin and the public form service switch to v{installVersion} and are tested.</li>
       <li>If a test fails, both go back to v{status.installedVersion} automatically.</li>
     </ol>
+    {#if pluginsStopping}
+      <p class="text-sm text-amber-800 dark:text-amber-300" data-testid="install-dialog-plugins-stopping">
+        {pluginsStopping}
+      </p>
+    {/if}
     <p class="text-sm text-muted-foreground">
       {#if data.selfHosted}
         The update agent picks it up within a minute; the update takes about 5 to 15 minutes. Your

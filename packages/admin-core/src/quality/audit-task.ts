@@ -36,6 +36,7 @@ import {
 import { LighthouseRunError, type RunMeasurement } from "./lighthouse-extract.js";
 import { startLighthouseSession } from "./lighthouse-session.js";
 import { createLoopbackTls } from "./loopback-tls.js";
+import { cappedPageBrowser } from "./page-browser.js";
 import { QUALITY_CATEGORIES } from "./ratchet.js";
 import { onOrigin, readdressed } from "./readdress.js";
 import { serveStagedBuild, stagingSlotSource } from "./staged-origin.js";
@@ -47,7 +48,11 @@ import { serveStagedBuild, stagingSlotSource } from "./staged-origin.js";
  * its own loopback port reports as if it had used the admin's.
  */
 export function readdress(result: AuditTaskResult, from: string, to: string): AuditTaskResult {
-  return readdressed(result, from, to);
+  const moved = readdressed(result, from, to);
+  // A failed pass's messages name the URL and grow with the origin.
+  return moved.kind === "run" && moved.pageBrowser
+    ? { ...moved, pageBrowser: cappedPageBrowser(moved.pageBrowser) }
+    : moved;
 }
 
 async function measure(order: AuditTaskOrder): Promise<AuditTaskResult> {
@@ -99,7 +104,12 @@ async function runOnce(
       url,
       categories === "all" ? QUALITY_CATEGORIES : ["performance"],
     );
-    return { kind: "run", taskId, run: wireRun(run) };
+    if (categories !== "all") return { kind: "run", taskId, run: wireRun(run) };
+    // The page's full run also makes the browser's one pass over it (its
+    // text after the scripts ran, #1886, and its layout), once Lighthouse
+    // is done with the container's CPU.
+    const pageBrowser = await started.session.measurePage(url);
+    return { kind: "run", taskId, run: wireRun(run), pageBrowser };
   } catch (e) {
     return {
       kind: "run-error",

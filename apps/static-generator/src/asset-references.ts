@@ -93,6 +93,14 @@ export async function readAssetReferences(buildDir: string): Promise<AssetRefere
       `${join(buildDir, ASSET_REFERENCES_FILE)} is missing (${(e as Error).message}). The static generator writes it on every build; re-run the build instead of publishing a partial directory.`,
     );
   }
+  return parseAssetReferences(raw);
+}
+
+/**
+ * #1877 — parse the text of {@link ASSET_REFERENCES_FILE}: a streamed build
+ * hands it to the admin with its files instead of writing it to disk.
+ */
+export function parseAssetReferences(raw: string): AssetReferences {
   return assetReferencesFileSchema.parse(JSON.parse(raw));
 }
 

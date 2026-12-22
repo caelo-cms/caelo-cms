@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * P12 PR1.1 — ctx.query.* end-to-end against a real cms_public schema.
+ * P12 PR1.1 — a plugin's storage handle (`ctx.adminQuery`, epic #1893: a
+ * plugin reaches all its tables through it) end-to-end against a real
+ * admin twin.
  *
  * Asserts:
- *   - Plugin loads, its cms_public schema gets provisioned.
- *   - ctx.query.insert / list / update / delete round-trip.
+ *   - Plugin loads, its table gets provisioned.
+ *   - insert / list / update / delete round-trip.
  *   - Filter DSL: `since`, `limit`, `orderBy`, `orderDir` plus
  *     column-equality. Reserved + declared keys validated.
  *   - Cross-plugin RLS leak: plugin A cannot read plugin B's rows even
@@ -15,14 +17,10 @@
  */
 
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { publicGrantTargets, schemaFromSpec } from "@caelo-cms/plugin-sandbox";
-import { definePlugin } from "@caelo-cms/plugin-sdk";
+import { definePlugin, type PluginContextTier1, type PluginTables } from "@caelo-cms/plugin-sdk";
 import { DatabaseAdapter, OperationRegistry } from "@caelo-cms/query-api";
-import { DEFAULT_INSTALL_NAMES } from "@caelo-cms/shared";
 import { SQL } from "bun";
 import { bootstrap, resetPluginHost, runPluginOperation } from "./index.js";
-
-const LIVE_TARGET = publicGrantTargets(DEFAULT_INSTALL_NAMES.roles).live;
 
 // Every plugin dispatch names who acts (#509): these calls are system
 // work on main, and the visitor call comes through the gateway.
@@ -43,29 +41,31 @@ let registry: OperationRegistry;
 const PLUGIN_A = "test-p12-query-a";
 const PLUGIN_B = "test-p12-query-b";
 
-const greetingsSchema = {
+const TABLES = {
   greetings: {
-    id: "uuid",
-    page_id: "string",
-    message: "string",
-    tags: "jsonb",
-    created_at: "timestamp",
+    description: "Greetings.",
+    columns: { page_id: "string", message: "string", tags: "jsonb" },
+    direction: { adminOnly: { draft: false } },
+    // #1292 — the reads below filter by page and message and page by time.
+    indexes: [["page_id"], ["message", "id"], ["created_at"]],
   },
-} as const;
+} satisfies PluginTables;
+
+/** The plugin's storage handle (every plugin holds one, epic #1893). */
+const own = (ctx: unknown) =>
+  (ctx as PluginContextTier1).adminQuery as NonNullable<PluginContextTier1["adminQuery"]>;
 
 function makePlugin(slug: string) {
   return definePlugin({
     slug,
     version: "1.0.0",
     tier: 1,
-    schema: greetingsSchema,
-    tableKinds: { greetings: "visitor-state" },
-    // #1292 — the reads below filter by page and message and page by time.
-    indexes: { schema: { greetings: [["page_id"], ["message", "id"], ["created_at"]] } },
+    manifestFormat: 2,
+    tables: TABLES,
     operations: {
       add: async (ctx, args) => {
         const a = args as { pageId: string; message: string; tags?: unknown };
-        return ctx.query.insert("greetings", {
+        return own(ctx).insert("greetings", {
           page_id: a.pageId,
           message: a.message,
           ...(a.tags !== undefined ? { tags: a.tags } : {}),
@@ -73,15 +73,15 @@ function makePlugin(slug: string) {
       },
       list_all: async (ctx, args) => {
         const a = args as { pageId?: string };
-        return ctx.query.list("greetings", a.pageId ? { page_id: a.pageId } : {});
+        return own(ctx).list("greetings", a.pageId ? { page_id: a.pageId } : {});
       },
       list_recent: async (ctx, args) => {
         const a = args as { since: string };
-        return ctx.query.list("greetings", { since: a.since, orderBy: "created_at", limit: 5 });
+        return own(ctx).list("greetings", { since: a.since, orderBy: "created_at", limit: 5 });
       },
       list_older: async (ctx, args) => {
         const a = args as { before: string };
-        return ctx.query.list("greetings", {
+        return own(ctx).list("greetings", {
           before: a.before,
           orderBy: "created_at",
           orderDir: "desc",
@@ -91,7 +91,7 @@ function makePlugin(slug: string) {
       // #1213 — one keyset page by id, optionally narrowed with anyOf.
       list_keyset: async (ctx, args) => {
         const a = args as { afterId?: string; messages?: string[]; limit: number };
-        return ctx.query.list("greetings", {
+        return own(ctx).list("greetings", {
           orderBy: "id",
           orderDir: "asc",
           limit: a.limit,
@@ -101,24 +101,24 @@ function makePlugin(slug: string) {
       },
       change_tags: async (ctx, args) => {
         const a = args as { id: string; tags: unknown };
-        await ctx.query.update("greetings", a.id, { tags: a.tags });
+        await own(ctx).update("greetings", a.id, { tags: a.tags });
       },
       change_message: async (ctx, args) => {
         const a = args as { id: string; message: string };
-        await ctx.query.update("greetings", a.id, { message: a.message });
+        await own(ctx).update("greetings", a.id, { message: a.message });
         return { updated: a.id };
       },
       remove: async (ctx, args) => {
         const a = args as { id: string };
-        await ctx.query.delete("greetings", a.id);
+        await own(ctx).delete("greetings", a.id);
         return { deleted: a.id };
       },
       try_undeclared_table: async (ctx) => {
         // Should throw — table not declared.
-        return ctx.query.insert("rogue_table", { x: 1 });
+        return own(ctx).insert("rogue_table", { x: 1 });
       },
       try_undeclared_column: async (ctx) => {
-        return ctx.query.insert("greetings", { secret_field: "x" });
+        return own(ctx).insert("greetings", { secret_field: "x" });
       },
     },
   });
@@ -146,40 +146,21 @@ async function wipe(): Promise<void> {
   } finally {
     await sql.end();
   }
-  const pub = new SQL(PUBLIC_URL);
-  try {
-    await pub.unsafe(`DROP SCHEMA IF EXISTS plugin_test_p12_query_a CASCADE`);
-    await pub.unsafe(`DROP SCHEMA IF EXISTS plugin_test_p12_query_b CASCADE`);
-  } finally {
-    await pub.end();
+  for (const url of [ADMIN_URL, PUBLIC_URL]) {
+    const db = new SQL(url);
+    try {
+      await db.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL caelo.actor_kind = 'system'");
+        await tx.unsafe(`DROP SCHEMA IF EXISTS plugin_test_p12_query_a CASCADE`);
+        await tx.unsafe(`DROP SCHEMA IF EXISTS plugin_test_p12_query_b CASCADE`);
+        await tx.unsafe(
+          `DELETE FROM plugin_schema_provisions WHERE schema_name LIKE 'plugin_test_p12_query_%'`,
+        );
+      });
+    } finally {
+      await db.end();
+    }
   }
-}
-
-async function provisionPluginSchema(plugin: { slug: string }): Promise<void> {
-  // The host bootstrap upserts the plugins row; we read its id back and
-  // call the adapter's provisioner just like the activate path would.
-  const r = await adapter.withAdminTransaction(
-    { actorId: SYSTEM_ACTOR_ID, actorKind: "system", requestId: "provision" },
-    async (tx) => {
-      const { sql } = await import("drizzle-orm");
-      const rows = (await tx.execute(
-        sql`SELECT id::text AS id FROM plugins WHERE slug = ${plugin.slug} LIMIT 1`,
-      )) as unknown as { id: string }[];
-      return rows[0]?.id;
-    },
-  );
-  if (!r) throw new Error(`provisionPluginSchema: no plugin row for ${plugin.slug}`);
-  const emitted = schemaFromSpec({
-    target: LIVE_TARGET,
-    tableKinds: Object.fromEntries(
-      Object.keys(greetingsSchema).map((t) => [t, "visitor-state" as const]),
-    ),
-    pluginId: r,
-    slug: plugin.slug,
-    schema: greetingsSchema,
-    indexes: pluginA.indexes?.schema,
-  });
-  await adapter.provisionPluginPublicSchema({ pluginId: r, sql: emitted.sql });
 }
 
 beforeAll(async () => {
@@ -196,7 +177,7 @@ afterAll(async () => {
   await adapter.close();
 });
 
-describe("ctx.query.* end-to-end (P12 PR1.1)", () => {
+describe("ctx.adminQuery end-to-end (P12 PR1.1)", () => {
   it("insert + list round-trip with the plugin's actor + RLS scoping", async () => {
     await bootstrap({
       infra: { adapter, registry },
@@ -204,7 +185,6 @@ describe("ctx.query.* end-to-end (P12 PR1.1)", () => {
       systemActorId: SYSTEM_ACTOR_ID,
       testPlugins: [{ definition: pluginA }],
     });
-    await provisionPluginSchema(pluginA);
 
     const add = await runPluginOperation({
       invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
@@ -234,7 +214,6 @@ describe("ctx.query.* end-to-end (P12 PR1.1)", () => {
       systemActorId: SYSTEM_ACTOR_ID,
       testPlugins: [{ definition: pluginA }],
     });
-    await provisionPluginSchema(pluginA);
     const invocation = {
       origin: "system" as const,
       actorId: "00000000-0000-0000-0000-000000000000",
@@ -276,7 +255,6 @@ describe("ctx.query.* end-to-end (P12 PR1.1)", () => {
       systemActorId: SYSTEM_ACTOR_ID,
       testPlugins: [{ definition: pluginA }],
     });
-    await provisionPluginSchema(pluginA);
     const run = async (operationName: string, args: unknown) => {
       const r = await runPluginOperation({
         invocation: SYSTEM_INVOCATION,
@@ -323,7 +301,6 @@ describe("ctx.query.* end-to-end (P12 PR1.1)", () => {
       systemActorId: SYSTEM_ACTOR_ID,
       testPlugins: [{ definition: pluginA }],
     });
-    await provisionPluginSchema(pluginA);
 
     const add = await runPluginOperation({
       invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
@@ -375,7 +352,6 @@ describe("ctx.query.* end-to-end (P12 PR1.1)", () => {
       systemActorId: SYSTEM_ACTOR_ID,
       testPlugins: [{ definition: pluginA }],
     });
-    await provisionPluginSchema(pluginA);
     const add = await runPluginOperation({
       invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
       pluginSlug: PLUGIN_A,
@@ -424,7 +400,6 @@ describe("ctx.query.* end-to-end (P12 PR1.1)", () => {
       systemActorId: SYSTEM_ACTOR_ID,
       testPlugins: [{ definition: pluginA }],
     });
-    await provisionPluginSchema(pluginA);
     const r = await runPluginOperation({
       invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
       pluginSlug: PLUGIN_A,
@@ -442,7 +417,6 @@ describe("ctx.query.* end-to-end (P12 PR1.1)", () => {
       systemActorId: SYSTEM_ACTOR_ID,
       testPlugins: [{ definition: pluginA }],
     });
-    await provisionPluginSchema(pluginA);
     const r = await runPluginOperation({
       invocation: { origin: "system", actorId: "00000000-0000-0000-0000-000000000000" },
       pluginSlug: PLUGIN_A,
@@ -460,8 +434,6 @@ describe("ctx.query.* end-to-end (P12 PR1.1)", () => {
       systemActorId: SYSTEM_ACTOR_ID,
       testPlugins: [{ definition: pluginA }, { definition: pluginB }],
     });
-    await provisionPluginSchema(pluginA);
-    await provisionPluginSchema(pluginB);
 
     // Both insert one row each.
     const aAdd = await runPluginOperation({

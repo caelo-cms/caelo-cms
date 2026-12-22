@@ -164,13 +164,24 @@ export function plainJsonProblem(value: unknown, path = "data", depth = 0): stri
 }
 
 /**
- * JSON safe inside a data block: `<` escaped, so no `</script` or `<!--`
- * in the data can end or change the element, and the two line separators
- * JavaScript treats as line breaks escaped too.
+ * JSON safe inside a data block. `<`, `>` and `&` are escaped, so no
+ * `</script`, `<!--` or `-->` in the data can end or change the element,
+ * and nothing in it reads as markup or a character reference. As defence in
+ * depth (#1929 review) `'`, backtick, `$` and `/` are escaped too, so the
+ * data stays inside any JS string, template literal or comment it could
+ * ever land in (`*` + `/` cannot end a comment, `${` cannot open an
+ * expression), and the two line separators JavaScript treats as line breaks.
+ * Every escape is JSON's own, so the data parses to the same value.
  */
 export function dataBlockJson(value: unknown): string {
   return JSON.stringify(value)
     .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e")
+    .replaceAll("&", "\\u0026")
+    .replaceAll("'", "\\u0027")
+    .replaceAll("`", "\\u0060")
+    .replaceAll("$", "\\u0024")
+    .replaceAll("/", "\\/")
     .replaceAll("\u2028", "\\u2028")
     .replaceAll("\u2029", "\\u2029");
 }
@@ -409,7 +420,6 @@ export async function collectBuildAssets(scope: RenderScope): Promise<PluginClie
 }
 
 const HEAD_CLOSE_RE = /<\/head\s*>/i;
-const BODY_CLOSE_RE = /<\/body\s*>/i;
 
 /**
  * CSS files up to this size are inlined as `<style>` even on a deployed
@@ -434,6 +444,20 @@ function escapeAttr(s: string): string {
   return s.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
 }
 
+/** What {@link injectPluginAssets} did with one page. */
+export interface InjectedPluginAssets {
+  readonly html: string;
+  /**
+   * #1929 review — the page had scripts or data to take, but its reading
+   * says the body does not end in plain content: they were left out (a
+   * render failure, {@link PLUGIN_ASSETS_LEFT_OUT}).
+   */
+  readonly leftOut: boolean;
+}
+
+/** #1929 review — the render failure of a page whose plugin scripts and data were left out. */
+export const PLUGIN_ASSETS_LEFT_OUT = "plugin-assets-left-out:context-open-markup";
+
 /**
  * Reference the assets from one page's HTML.
  *
@@ -443,22 +467,49 @@ function escapeAttr(s: string): string {
  * rendering. `inline` embeds the identical bytes for the admin preview,
  * which has no build directory to serve from.
  *
- * A page with neither `</head>` nor `</body>` is returned untouched —
- * that is a fragment (the preview's module-only render), not a document
- * that could carry a runtime.
+ * #1929 review — the scripts and data blocks go exactly where the composer
+ * marked the end of the layout's own body (`bodyEnd.mark`, shared
+ * `PAGE_BODY_END`), read from the layout's structure, never at a `</body>`
+ * a search finds in the page: one inside a module's `<script>` string, or
+ * after the body (a slot, a comment or the layout's own script there),
+ * would put them in a script's source or a comment. The mark is always
+ * removed. Where the page's reading says that place is not plain content
+ * (`bodyEnd.inContent` false: a part before it left a script, a comment or
+ * raw text open), they are left out and `leftOut` says so, for the build to
+ * record as a render failure (#1604) and the preview to show.
  */
 export function injectPluginAssets(
   html: string,
   assets: ReadonlyArray<PluginClientAsset>,
   mode: "linked" | "inline",
-): string {
-  if (assets.length === 0) return html;
-
+  bodyEnd: { readonly mark: string; readonly inContent: boolean },
+): InjectedPluginAssets {
+  // The composer puts the mark once; nothing else can (it holds U+0000 and
+  // a token of this process).
+  const at = html.indexOf(bodyEnd.mark);
+  if (at === -1) {
+    throw new Error(
+      "injectPluginAssets: the page carries no body-end mark: compose it with markBodyEnd",
+    );
+  }
   const css = assets.filter((a) => a.kind === "css");
   const data = assets.filter((a) => a.kind === "data");
   const js = assets.filter((a) => a.kind === "js");
-
-  let out = html;
+  const scripts = js.length > 0 || data.length > 0;
+  const leftOut = scripts && !bodyEnd.inContent;
+  // Data blocks first: a deferred script runs after parsing, when every
+  // block is in the document.
+  const tail =
+    scripts && bodyEnd.inContent
+      ? `${[
+          ...data.map(
+            (a) =>
+              `<script type="application/json" data-caelo-plugin-data="${escapeAttr(a.pluginSlug)}">${a.content}</script>`,
+          ),
+          ...js.map((a) => scriptTag(a, mode)),
+        ].join("\n")}\n`
+      : "";
+  let out = `${html.slice(0, at)}${tail}${html.slice(at + bodyEnd.mark.length)}`;
   if (css.length > 0 && HEAD_CLOSE_RE.test(out)) {
     const block = css
       .map((a) =>
@@ -471,19 +522,7 @@ export function injectPluginAssets(
     // plugin content as replacement patterns.
     out = out.replace(HEAD_CLOSE_RE, () => `${block}\n</head>`);
   }
-  if ((js.length > 0 || data.length > 0) && BODY_CLOSE_RE.test(out)) {
-    // Data blocks first: a deferred script runs after parsing, when every
-    // block is in the document.
-    const block = [
-      ...data.map(
-        (a) =>
-          `<script type="application/json" data-caelo-plugin-data="${escapeAttr(a.pluginSlug)}">${a.content}</script>`,
-      ),
-      ...js.map((a) => scriptTag(a, mode)),
-    ].join("\n");
-    out = out.replace(BODY_CLOSE_RE, () => `${block}\n</body>`);
-  }
-  return out;
+  return { html: out, leftOut };
 }
 
 /**

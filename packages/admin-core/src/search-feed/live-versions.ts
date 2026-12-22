@@ -20,11 +20,17 @@
  * the build's changes no longer describe the step from what is live to what
  * it ships; the state the build ships is then rebuilt (the record at the
  * build's base, plus its changes) and compared with what is live now.
+ *
+ * Every row names the formula of its fingerprint (`fingerprint_version`,
+ * #1900). Fingerprints of two formulas cannot be compared; two states of
+ * the same page are then the same when they agree on everything else and
+ * on the date, because a change of content would have dated the page anew.
  */
 
 import type { TransactionRunner } from "@caelo-cms/query-api";
 import {
   type BuildSearchFeed,
+  FINGERPRINT_VERSION,
   isAnnouncedKind,
   type PageChange,
   type PageVersionKind,
@@ -35,6 +41,8 @@ import { sql } from "drizzle-orm";
 interface RecordState {
   readonly url: string | null;
   readonly fingerprint: string | null;
+  /** The formula that made `fingerprint` (`FINGERPRINT_VERSION`). */
+  readonly fingerprintVersion: number;
   readonly pluginFingerprint: string | null;
   readonly title: string | null;
   readonly summary: string | null;
@@ -47,6 +55,7 @@ interface VersionRow {
   readonly kind: PageVersionKind;
   readonly url: string | null;
   readonly fingerprint: string | null;
+  readonly fingerprintVersion: number;
   readonly pluginFingerprint: string | null;
   readonly title: string | null;
   readonly summary: string | null;
@@ -85,7 +94,7 @@ async function recordAt(
   if (head === null) return out;
   const rows = (await tx.execute(sql`
     SELECT DISTINCT ON (page_id) page_id::text AS page_id, url, fingerprint,
-           plugin_fingerprint, title, summary, changed_at
+           fingerprint_version, plugin_fingerprint, title, summary, changed_at
     FROM live_page_versions
     WHERE id <= ${head}
     ORDER BY page_id, id DESC
@@ -93,6 +102,7 @@ async function recordAt(
     page_id: string;
     url: string | null;
     fingerprint: string | null;
+    fingerprint_version: number | string;
     plugin_fingerprint: string | null;
     title: string | null;
     summary: string | null;
@@ -102,6 +112,7 @@ async function recordAt(
     out.set(r.page_id, {
       url: r.url,
       fingerprint: r.fingerprint,
+      fingerprintVersion: Number(r.fingerprint_version),
       pluginFingerprint: r.plugin_fingerprint,
       title: r.title,
       summary: r.summary,
@@ -123,6 +134,7 @@ async function appendRows(
       kind: r.kind,
       url: r.url,
       fingerprint: r.fingerprint,
+      fingerprint_version: r.fingerprintVersion,
       plugin_fingerprint: r.pluginFingerprint,
       title: r.title,
       summary: r.summary,
@@ -131,13 +143,13 @@ async function appendRows(
     }));
     await tx.execute(sql`
       INSERT INTO live_page_versions
-        (run_id, page_id, kind, url, fingerprint, plugin_fingerprint, title, summary, prev_url,
-         changed_at)
-      SELECT ${runId}::uuid, x.page_id, x.kind, x.url, x.fingerprint, x.plugin_fingerprint,
-             x.title, x.summary, x.prev_url, x.changed_at
+        (run_id, page_id, kind, url, fingerprint, fingerprint_version, plugin_fingerprint, title,
+         summary, prev_url, changed_at)
+      SELECT ${runId}::uuid, x.page_id, x.kind, x.url, x.fingerprint, x.fingerprint_version,
+             x.plugin_fingerprint, x.title, x.summary, x.prev_url, x.changed_at
       FROM jsonb_to_recordset((${JSON.stringify(batch)}::text)::jsonb) AS x(
-        page_id uuid, kind text, url text, fingerprint text, plugin_fingerprint text,
-        title text, summary text, prev_url text, changed_at timestamptz
+        page_id uuid, kind text, url text, fingerprint text, fingerprint_version smallint,
+        plugin_fingerprint text, title text, summary text, prev_url text, changed_at timestamptz
       )
     `);
   }
@@ -192,6 +204,7 @@ export async function recordStagedChanges(
       kind: c.kind,
       url: c.url,
       fingerprint: c.fingerprint,
+      fingerprint_version: c.fingerprintVersion,
       plugin_fingerprint: c.pluginFingerprint,
       title: c.title,
       summary: c.summary,
@@ -200,13 +213,14 @@ export async function recordStagedChanges(
     }));
     await tx.execute(sql`
       INSERT INTO staged_page_changes
-        (target_id, run_id, page_id, kind, url, fingerprint, plugin_fingerprint, title, summary,
-         prev_url, changed_at)
+        (target_id, run_id, page_id, kind, url, fingerprint, fingerprint_version,
+         plugin_fingerprint, title, summary, prev_url, changed_at)
       SELECT ${targetId}::uuid, ${runId}::uuid, x.page_id, x.kind, x.url, x.fingerprint,
-             x.plugin_fingerprint, x.title, x.summary, x.prev_url, x.changed_at
+             x.fingerprint_version, x.plugin_fingerprint, x.title, x.summary, x.prev_url,
+             x.changed_at
       FROM jsonb_to_recordset((${JSON.stringify(batch)}::text)::jsonb) AS x(
-        page_id uuid, kind text, url text, fingerprint text, plugin_fingerprint text,
-        title text, summary text, prev_url text, changed_at timestamptz
+        page_id uuid, kind text, url text, fingerprint text, fingerprint_version smallint,
+        plugin_fingerprint text, title text, summary text, prev_url text, changed_at timestamptz
       )
     `);
   }
@@ -243,8 +257,8 @@ export async function readStagedChanges(
   // Missing rows of such a Stage are not "every page removed".
   if (!run.page_changes_recorded) return null;
   const rows = (await tx.execute(sql`
-    SELECT page_id::text AS page_id, kind, url, fingerprint, plugin_fingerprint, title, summary,
-           prev_url, changed_at
+    SELECT page_id::text AS page_id, kind, url, fingerprint, fingerprint_version,
+           plugin_fingerprint, title, summary, prev_url, changed_at
     FROM staged_page_changes
     WHERE run_id = ${runId}::uuid
     ORDER BY page_id
@@ -253,6 +267,7 @@ export async function readStagedChanges(
     kind: PageChange["kind"];
     url: string | null;
     fingerprint: string | null;
+    fingerprint_version: number | string;
     plugin_fingerprint: string | null;
     title: string | null;
     summary: string | null;
@@ -266,6 +281,7 @@ export async function readStagedChanges(
       kind: r.kind,
       url: r.url,
       fingerprint: r.fingerprint,
+      fingerprintVersion: Number(r.fingerprint_version),
       pluginFingerprint: r.plugin_fingerprint,
       title: r.title,
       summary: r.summary,
@@ -284,34 +300,55 @@ function stepKind(from: RecordState | undefined, to: RecordState): PageVersionKi
   return from.url === to.url ? "changed" : "moved";
 }
 
-/** Same URL and fingerprints (both missing counts as the same: not live). */
+/**
+ * The same live state: the same URL and fingerprints (both missing counts
+ * as the same: not live). Fingerprints made by two formulas cannot be
+ * compared (#1900): then the same date stands for the same content, since a
+ * change would have dated the page anew.
+ */
 function sameState(a: RecordState | undefined, b: RecordState | undefined): boolean {
   const aUrl = a?.url ?? null;
   const bUrl = b?.url ?? null;
-  return (
-    aUrl === bUrl &&
-    (aUrl === null ||
-      (a?.fingerprint === b?.fingerprint && a?.pluginFingerprint === b?.pluginFingerprint))
-  );
+  if (aUrl !== bUrl) return false;
+  if (a === undefined || b === undefined || aUrl === null) return true;
+  if (a.pluginFingerprint !== b.pluginFingerprint) return false;
+  return a.fingerprintVersion === b.fingerprintVersion
+    ? a.fingerprint === b.fingerprint
+    : a.changedAt === b.changedAt;
 }
 
 /**
  * The row that makes the record match what is served when the content is
- * the same but the served files show another date (`redated`, never
- * announced); null when nothing differs.
+ * the same (`sameState`) but the record holds it otherwise; null when
+ * nothing differs. Never announced: nothing changed live.
+ *
+ *  - `redated` — the served files show another date;
+ *  - `rehashed` — they carry a newer fingerprint formula than the record
+ *    (#1900), so the next build compares like with like.
  */
-function redatedRow(
+function sameContentRow(
   pageId: string,
   from: RecordState | undefined,
   to: RecordState,
   servedAt: string,
 ): VersionRow | null {
-  if (from === undefined || to.url === null || from.changedAt === servedAt) return null;
+  if (from === undefined || to.url === null) return null;
+  const kind =
+    from.changedAt !== servedAt
+      ? "redated"
+      : to.fingerprintVersion > from.fingerprintVersion
+        ? "rehashed"
+        : null;
+  // Only `to` can be the newer formula here: two formulas count as the same
+  // state only on the same date (`sameState`), and a row never goes back to
+  // an older formula, so a `to` older than the record writes nothing.
+  if (kind === null) return null;
   return {
     pageId,
-    kind: "redated",
+    kind,
     url: to.url,
     fingerprint: to.fingerprint,
+    fingerprintVersion: to.fingerprintVersion,
     pluginFingerprint: to.pluginFingerprint,
     title: to.title,
     summary: to.summary,
@@ -324,6 +361,7 @@ function redatedRow(
 const notLive = (changedAt: string): RecordState => ({
   url: null,
   fingerprint: null,
+  fingerprintVersion: FINGERPRINT_VERSION,
   pluginFingerprint: null,
   title: null,
   summary: null,
@@ -384,6 +422,7 @@ async function reconcile(
     shipped.set(c.pageId, {
       url: c.url,
       fingerprint: c.fingerprint,
+      fingerprintVersion: c.fingerprintVersion,
       pluginFingerprint: c.pluginFingerprint,
       title: c.title,
       summary: c.summary,
@@ -398,8 +437,8 @@ async function reconcile(
     if (sameState(from, to)) {
       // Live already, as shipped — but the shipped files may date it
       // otherwise (an intervening build made the same change on its own date).
-      const redated = redatedRow(pageId, from, to, change?.changedAt ?? to.changedAt);
-      if (redated) rows.push(redated);
+      const same = sameContentRow(pageId, from, to, change?.changedAt ?? to.changedAt);
+      if (same) rows.push(same);
       continue;
     }
     // A page the record has never seen stays the baseline it was built as.
@@ -412,6 +451,7 @@ async function reconcile(
       kind,
       url: to.url,
       fingerprint: to.url === null ? null : to.fingerprint,
+      fingerprintVersion: to.fingerprintVersion,
       pluginFingerprint: to.url === null ? null : to.pluginFingerprint,
       title: to.url === null ? null : to.title,
       summary: to.url === null ? null : to.summary,
@@ -452,6 +492,8 @@ export interface PluginDataChange {
   readonly pageId: string;
   readonly url: string;
   readonly fingerprint: string;
+  /** The formula of `fingerprint`, as the record holds it. */
+  readonly fingerprintVersion: number;
   readonly pluginFingerprint: string | null;
   /** The title and summary it is published with (what its feed entry shows). */
   readonly title: string;
@@ -470,7 +512,7 @@ export async function pluginDataChanges(
   if (digests.length === 0) return [];
   const rows = (await tx.execute(sql`
     SELECT DISTINCT ON (v.page_id) v.page_id::text AS page_id, v.url, v.fingerprint,
-           v.plugin_fingerprint, v.title, v.summary
+           v.fingerprint_version, v.plugin_fingerprint, v.title, v.summary
     FROM live_page_versions v
     WHERE v.page_id IN (
       SELECT jsonb_array_elements_text((${JSON.stringify(digests.map((d) => d.pageId))}::text)::jsonb)::uuid
@@ -480,6 +522,7 @@ export async function pluginDataChanges(
     page_id: string;
     url: string | null;
     fingerprint: string | null;
+    fingerprint_version: number | string;
     plugin_fingerprint: string | null;
     title: string | null;
     summary: string | null;
@@ -495,6 +538,7 @@ export async function pluginDataChanges(
       pageId: d.pageId,
       url: r.url,
       fingerprint: r.fingerprint,
+      fingerprintVersion: Number(r.fingerprint_version),
       pluginFingerprint: d.pluginFingerprint,
       title: r.title,
       summary: r.summary,
@@ -530,6 +574,7 @@ export async function applyPluginDataChanges(
       kind: "changed" as const,
       url: c.url,
       fingerprint: c.fingerprint,
+      fingerprintVersion: c.fingerprintVersion,
       pluginFingerprint: c.pluginFingerprint,
       title: c.title,
       summary: c.summary,
@@ -592,8 +637,8 @@ export async function restoreLiveVersions(
     if (sameState(from, to)) {
       // The same content, but the restored files may date it otherwise (it
       // went live again later, after a change in between).
-      const redated = redatedRow(pageId, from, to, to.changedAt);
-      if (redated) rows.push(redated);
+      const same = sameContentRow(pageId, from, to, to.changedAt);
+      if (same) rows.push(same);
       continue;
     }
     if (to.url === null && (from === undefined || from.url === null)) continue;
@@ -602,6 +647,7 @@ export async function restoreLiveVersions(
       kind: to.url === null ? "removed" : "restored",
       url: to.url,
       fingerprint: to.url === null ? null : to.fingerprint,
+      fingerprintVersion: to.fingerprintVersion,
       pluginFingerprint: to.url === null ? null : to.pluginFingerprint,
       title: to.url === null ? null : to.title,
       summary: to.url === null ? null : to.summary,

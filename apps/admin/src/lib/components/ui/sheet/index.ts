@@ -4,10 +4,10 @@ import Description from "../dialog/dialog-description.svelte";
 import Footer from "../dialog/dialog-footer.svelte";
 import Header from "../dialog/dialog-header.svelte";
 import Title from "../dialog/dialog-title.svelte";
+import Trigger from "../dialog/dialog-trigger.svelte";
 import Content from "./sheet-content.svelte";
 
 const Root = DialogPrimitive.Root;
-const Trigger = DialogPrimitive.Trigger;
 const Close = DialogPrimitive.Close;
 
 export { type SheetSide, sheetVariants } from "./sheet-variants.js";

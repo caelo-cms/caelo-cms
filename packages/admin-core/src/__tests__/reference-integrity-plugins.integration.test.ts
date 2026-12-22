@@ -72,9 +72,15 @@ const plugin = definePlugin({
   slug: SLUG,
   version: "0.1.0",
   tier: 1,
-  schema: {},
-  adminSchema: { links: { label: "text", data: "jsonb" } },
-  requestedCapabilities: ["cms_admin_schema", "link_resolve"],
+  manifestFormat: 2,
+  tables: {
+    links: {
+      description: "links.",
+      columns: { label: "text", data: "jsonb" },
+      direction: { adminOnly: { draft: true } },
+    },
+  },
+  requestedCapabilities: ["link_resolve"],
   linkResolveOperation: "resolve",
   // The answer is a fixed table of the test, not stored rows.
   linkResolveReads: { tables: [] },

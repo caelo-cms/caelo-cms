@@ -15,8 +15,10 @@
  * The raw log of an integration run is about a gigabyte. This keeps only
  * the plans that (a) ran inside a Database Adapter transaction (tag
  * "caelo/<holder>", packages/query-api/src/statement-tag.ts) and (b) scan a
- * relation without an index condition — a Seq Scan, or an Index (Only) Scan
- * with a Filter but no Index Cond (a whole index walked for its order) —
+ * relation without an index condition — a Seq Scan, an Index (Only) Scan
+ * with no Index Cond (a whole index walked for its order, or a partial
+ * index read whole), or a Bitmap Index Scan with no Index Cond (#1853: the
+ * partial index whose predicate the query's filter implies, read whole) —
  * with costs, durations, parameters and output lists removed so repeats
  * collapse to one entry. Each kept entry ends with a line "@@END".
  *
@@ -35,12 +37,12 @@ const STATS_EVERY = 50_000_000;
 export const TRUNCATED_MARK = "\t@@TRUNCATED";
 const DROPPED = /^[ \t]*(Output|Query Identifier|Query Parameters|Buffers|Planning|Execution):/;
 const COST = / *\(cost=[^)]*\)/g;
-const INDEX_NODE = /Index (Only )?Scan (Backward )?using /;
-/** A scan node the analyzer reads (analyze.ts FULL_SCAN). */
-const SCAN_NODE = /Seq Scan on |Index (Only )?Scan (Backward )?using /;
+const INDEX_NODE = /Index (Only )?Scan (Backward )?using |Bitmap Index Scan on /;
+/** A scan node the analyzer reads (analyze.ts FULL_SCAN and its bitmap children). */
+const SCAN_NODE = /Seq Scan on |Index (Only )?Scan (Backward )?using |Bitmap (Heap|Index) Scan on /;
 /** A plan child starts with "->"; a JSON operator inside a Filter does not. */
 export const CHILD_NODE = /^[ \t]*->/;
-const SCAN_PROPERTY = /^[ \t]*(Filter|Index Cond):/;
+const SCAN_PROPERTY = /^[ \t]*(Filter|Index Cond|Recheck Cond):/;
 
 const indentOf = (s: string): number => s.search(/[^ \t]/);
 
@@ -64,7 +66,6 @@ export class SeqScanFilter {
   #inIndex = false;
   #nodeIndent = 0;
   #indexCond = false;
-  #indexFilter = false;
 
   constructor(emit: (entry: string) => void) {
     this.#emit = emit;
@@ -87,13 +88,11 @@ export class SeqScanFilter {
     if (this.#inIndex) {
       if (indentOf(g) <= this.#nodeIndent || CHILD_NODE.test(g)) this.#endIndexNode();
       else if (/^[ \t]*Index Cond:/.test(g)) this.#indexCond = true;
-      else if (/^[ \t]*Filter:/.test(g)) this.#indexFilter = true;
     }
     if (INDEX_NODE.test(g)) {
       this.#inIndex = true;
       this.#nodeIndent = indentOf(g);
       this.#indexCond = false;
-      this.#indexFilter = false;
     }
   }
 
@@ -170,7 +169,9 @@ export class SeqScanFilter {
   }
 
   #endIndexNode(): void {
-    if (this.#inIndex && !this.#indexCond && this.#indexFilter) this.#fullIndex = true;
+    // No Index Cond: the whole index is read, filtered or not (a partial
+    // index's predicate is the query's filter, unseen in the plan).
+    if (this.#inIndex && !this.#indexCond) this.#fullIndex = true;
     this.#inIndex = false;
   }
 }

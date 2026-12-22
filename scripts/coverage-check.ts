@@ -22,7 +22,8 @@
  * artifact, written even when the gate fails.
  *
  * Sharded in CI: `--shard <i>/<n>` runs one share of both tiers (the files
- * split by `shardFiles`) on its own database and writes its raw data —
+ * split by `shardFiles`, weighed by their measured run time from
+ * `scripts/test-timings.json`) on its own database and writes its raw data —
  * `coverage/shard-<i>/unit/lcov.info` and `…/op-coverage.jsonl` — without
  * judging; `--merge <dir>` then unites every shard's data (`mergeLcov`: the
  * lines of each source file, as one run would have counted them; the op
@@ -47,6 +48,7 @@ import {
 import { constants as osConstants } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import { fileWeights, loadTestTimings } from "./test-timings.js";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const COVERAGE_DIR = join(REPO_ROOT, "coverage");
@@ -146,25 +148,25 @@ export function parseShard(text: string): { index: number; count: number } {
 
 /**
  * The files of shard `index` of `count`: every file in exactly one shard,
- * the shards balanced by file size (the closest proxy for run time that
- * needs no history) — largest first into the lightest shard, ties by
- * path, so every shard computes the same split.
+ * the shards balanced by `weightOf` (in CI the measured run time of
+ * `scripts/test-timings.ts`) — heaviest first into the lightest shard, ties
+ * by path, so every shard computes the same split.
  */
 export function shardFiles(
   files: readonly string[],
-  sizeOf: (file: string) => number,
+  weightOf: (file: string) => number,
   index: number,
   count: number,
 ): string[] {
   const load = Array.from({ length: count }, () => 0);
   const out: string[] = [];
   const sorted = [...files]
-    .map((f) => ({ f, size: sizeOf(f) }))
-    .sort((a, b) => b.size - a.size || a.f.localeCompare(b.f));
-  for (const { f, size } of sorted) {
+    .map((f) => ({ f, weight: weightOf(f) }))
+    .sort((a, b) => b.weight - a.weight || a.f.localeCompare(b.f));
+  for (const { f, weight } of sorted) {
     let lightest = 0;
     for (let i = 1; i < count; i += 1) if ((load[i] ?? 0) < (load[lightest] ?? 0)) lightest = i;
-    load[lightest] = (load[lightest] ?? 0) + size;
+    load[lightest] = (load[lightest] ?? 0) + weight;
     if (lightest === index - 1) out.push(f);
   }
   return out.sort();
@@ -443,12 +445,20 @@ async function main(argv: readonly string[]): Promise<number> {
   if (shardArg !== null) {
     const { index, count } = parseShard(shardArg);
     const size = (f: string) => statSync(join(REPO_ROOT, f)).size;
+    const timings = loadTestTimings();
     const outDir = join(COVERAGE_DIR, `shard-${index}`);
     mkdirSync(outDir, { recursive: true });
-    const unitShare = shardFiles(unit, size, index, count);
-    const integrationShare = shardFiles(integration, size, index, count);
+    const unitShare = shardFiles(unit, fileWeights(unit, timings, size), index, count);
+    const integrationShare = shardFiles(
+      integration,
+      fileWeights(integration, timings, size),
+      index,
+      count,
+    );
+    const untimed = [...unit, ...integration].filter((f) => timings.files[f] === undefined);
     console.log(
-      `\n[coverage] shard ${index}/${count} — ${unitShare.length} unit + ${integrationShare.length} integration files (raw data only; the merge gates)`,
+      `\n[coverage] shard ${index}/${count} — ${unitShare.length} unit + ${integrationShare.length} integration files (raw data only; the merge gates)` +
+        `\n[coverage] split by measured time (scripts/test-timings.json); ${untimed.length} file(s) without one weighed by size`,
     );
     // Both tiers run even when the first fails, so one shard run reports
     // every failure of its files; the shard fails if either did.

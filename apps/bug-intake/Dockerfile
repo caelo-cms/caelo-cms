@@ -42,7 +42,7 @@ RUN bun install --frozen-lockfile --production --filter @caelo-cms/bug-intake
 RUN bun scripts/service-image.ts stage apps/bug-intake/image.ts /stage
 
 # ---------------------------------------------------------------------------
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2 AS runtime
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS runtime
 
 COPY --from=builder /usr/local/bin/bun /usr/local/bin/bun
 # Owned by root and not writable by the service user: the app is immutable

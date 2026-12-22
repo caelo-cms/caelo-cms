@@ -20,7 +20,7 @@
  *   - Reference to Deno.* (any property access).
  *   - Dynamic import() calls.
  *   - Template/string literals containing SQL *statements* (SELECT…FROM,
- *     INSERT INTO, DROP TABLE, …) — plugins go through query.* helpers.
+ *     INSERT INTO, DROP TABLE, …) — plugins go through adminQuery.* helpers.
  *   - eval / Function / new Function, by any reference (`(0, eval)(…)`,
  *     `const e = eval`), and calling a `.constructor` (the
  *     function-constructor escape), including constant-folded computed
@@ -46,6 +46,7 @@
 
 import {
   CONSENT_PROVIDER_SLUG,
+  EXTERNAL_SOURCE_MIN_INTERVAL_MINUTES,
   externalCapabilityHint,
   externalCapabilityRefusal,
   externalDeclarationRefusals,
@@ -127,12 +128,83 @@ function workerScheduleFailures(m: PluginManifest): ValidationFailure[] {
   return failures;
 }
 
+/** The occurrences of a source's schedule the gap check looks at. */
+const SOURCE_SCHEDULE_SAMPLE = 200;
+/** The check starts here on every day it runs, so a schedule is judged the same always. */
+const SOURCE_SCHEDULE_FROM = new Date(Date.UTC(2026, 0, 1));
+
+/**
+ * #1990 — why `schedule` cannot be an external source's schedule, or null
+ * when it can: a pattern the scheduler registers whose occurrences are at
+ * least {@link EXTERNAL_SOURCE_MIN_INTERVAL_MINUTES} minutes apart. Checked
+ * when a plugin is reviewed; the run's own cadence ({@link nextSourceRun})
+ * bounds a stored manifest an older check accepted.
+ *
+ * @example externalSourceScheduleProblem("* * * * *") // "fetches every 1 minute(s), …"
+ */
+export function externalSourceScheduleProblem(schedule: string): string | null {
+  const parsed = parseWorkerCron(schedule);
+  if (!parsed.ok)
+    return `is not a pattern the scheduler accepts (${parsed.problem}); write 5 fields (minute hour day month weekday) or a nickname such as "@hourly"`;
+  const runs = parsed.pattern.nextRuns(SOURCE_SCHEDULE_SAMPLE, SOURCE_SCHEDULE_FROM);
+  parsed.pattern.stop();
+  if (runs.length === 0) return "never runs";
+  let shortest = Number.POSITIVE_INFINITY;
+  for (let i = 1; i < runs.length; i++)
+    shortest = Math.min(shortest, (runs[i] as Date).getTime() - (runs[i - 1] as Date).getTime());
+  const minutes = shortest / 60_000;
+  return minutes < EXTERNAL_SOURCE_MIN_INTERVAL_MINUTES
+    ? `fetches every ${Math.max(1, Math.round(minutes))} minute(s) at its closest; a source fetches at most every ${EXTERNAL_SOURCE_MIN_INTERVAL_MINUTES} minutes (for example "17 * * * *", once an hour)`
+    : null;
+}
+
+/**
+ * The least time between the starts of two runs of one source, in minutes:
+ * a minute less than the shortest schedule, so a tick that comes a few
+ * seconds early for the quarter-hour does not push a quarter-hourly source
+ * to the tick after it.
+ */
+export const EXTERNAL_SOURCE_MIN_GAP_MINUTES = EXTERNAL_SOURCE_MIN_INTERVAL_MINUTES - 1;
+
+/**
+ * #1990 — when a source whose last run started at `from` is due next: at
+ * the schedule's next occurrence after that start, and no sooner than
+ * {@link EXTERNAL_SOURCE_MIN_GAP_MINUTES} minutes after it. The two are
+ * taken independently (the later of them): a run that started minutes
+ * after its occurrence, as every run on a scheduler tick does, still
+ * serves the next occurrence instead of skipping to the one after. Null
+ * when the pattern has no further occurrence.
+ *
+ * @example
+ * // "0,15,30,45 * * * *", last run started 00:02 (the tick after 00:00):
+ * // next occurrence 00:15, gap until 00:16, so it is due at 00:16, not 00:30.
+ */
+export function nextSourceRun(pattern: Cron, from: Date): Date | null {
+  const occurrence = pattern.nextRun(from);
+  if (occurrence === null) return null;
+  const gap = from.getTime() + EXTERNAL_SOURCE_MIN_GAP_MINUTES * 60_000;
+  return new Date(Math.max(occurrence.getTime(), gap));
+}
+
+function sourceScheduleFailures(m: PluginManifest): ValidationFailure[] {
+  const failures: ValidationFailure[] = [];
+  for (const s of m.externalSources ?? []) {
+    const problem = externalSourceScheduleProblem(s.schedule);
+    if (problem !== null)
+      failures.push({
+        kind: "source-schedule",
+        hint: `external source "${s.name}": schedule "${s.schedule}" ${problem}.`,
+      });
+  }
+  return failures;
+}
+
 /**
  * #1729 — a link resolver declares what its answer is computed from
  * (`linkResolveReads`), for every plugin: core keeps the answer per render
  * scope and asks only about what changed, so a preview stays O(request)
- * (CLAUDE.md §2). Every table must be one of the plugin's `adminSchema`
- * tables and every column one of theirs, or core would watch the journal
+ * (CLAUDE.md §2). Every table must be one of the plugin's own `tables`
+ * and every column one of theirs, or core would watch the journal
  * for changes that can never happen and serve the answer stale.
  */
 function linkResolveReadsFailures(m: PluginManifest): ValidationFailure[] {
@@ -150,19 +222,18 @@ function linkResolveReadsFailures(m: PluginManifest): ValidationFailure[] {
   if (!reads) {
     return [
       fail(
-        'the plugin answers the `link-resolve` point but does not declare `linkResolveReads`: name the `adminSchema` tables (and the columns of them) its answer is computed from, e.g. `linkResolveReads: { tables: ["page_variants"], columns: ["page_id", "group_id"], pageColumns: { page_variants: "page_id" } }` (`tables: []` when the answer depends on the page ids alone). Core keeps the answer and asks again only after a change to them.',
+        'the plugin answers the `link-resolve` point but does not declare `linkResolveReads`: name the `tables` entries (and the columns of them) its answer is computed from, e.g. `linkResolveReads: { tables: ["page_variants"], columns: ["page_id", "group_id"], pageColumns: { page_variants: "page_id" } }` (`tables: []` when the answer depends on the page ids alone). Core keeps the answer and asks again only after a change to them.',
       ),
     ];
   }
   const out: ValidationFailure[] = [];
-  const admin = m.adminSchema ?? {};
   const declared = new Set<string>();
   for (const table of reads.tables) {
-    const columns = admin[table];
+    const columns = m.tables[table]?.columns;
     if (!columns) {
       out.push(
         fail(
-          `linkResolveReads.tables: "${table}" is not one of the plugin's adminSchema tables (${Object.keys(admin).join(", ") || "none"}). The answer can be kept only for tables core sees change.`,
+          `linkResolveReads.tables: "${table}" is not one of the plugin's tables (${Object.keys(m.tables).join(", ") || "none"}). The answer can be kept only for tables core sees change.`,
         ),
       );
       continue;
@@ -178,7 +249,7 @@ function linkResolveReadsFailures(m: PluginManifest): ValidationFailure[] {
       );
   }
   for (const [table, column] of Object.entries(reads.pageColumns ?? {})) {
-    if (!reads.tables.includes(table) || !admin[table]?.[column])
+    if (!reads.tables.includes(table) || m.tables[table]?.columns[column] === undefined)
       out.push(
         fail(
           `linkResolveReads.pageColumns: "${table}.${column}" must be a column of a table listed in \`linkResolveReads.tables\` that holds the page id a row answers for.`,
@@ -193,11 +264,12 @@ function linkResolveReadsFailures(m: PluginManifest): ValidationFailure[] {
 // ---------------------------------------------------------------------------
 
 export type ValidationFailureKind =
+  /** #1843 — a writing hint, never a failure (`ValidationResult.warnings`). */
+  | "fetch-in-loop"
   | "manifest-shape"
   | "manifest-tier-mismatch"
   | "manifest-tier2-cap-leak"
   | "manifest-cap-missing"
-  | "schema-shape"
   | "forbidden-import"
   | "forbidden-call"
   | "forbidden-deno-access"
@@ -210,6 +282,7 @@ export type ValidationFailureKind =
   | "forbidden-globalthis-alias"
   | "parse-error"
   | "worker-schedule"
+  | "source-schedule"
   | "link-resolve-reads"
   | "client-assets"
   | "url-tables";
@@ -227,6 +300,12 @@ export interface ValidationResult {
   readonly ok: boolean;
   readonly failures: ReadonlyArray<ValidationFailure>;
   readonly manifest: PluginManifest | null;
+  /**
+   * #1843 — writing hints that refuse nothing (a fetch inside a loop): the
+   * measurement before activation decides; the hint says what to write
+   * instead before it has to.
+   */
+  readonly warnings: ReadonlyArray<ValidationFailure>;
 }
 
 // ---------------------------------------------------------------------------
@@ -256,24 +335,16 @@ export function validateManifest(
   // #1720 — the manifest schema checks only that `cron` is a string: stored
   // manifests are parsed with it on every load, so a stricter schema would
   // stop a plugin an older release approved from loading at all.
-  if ((opts.workerCron ?? "refuse") === "refuse") failures.push(...workerScheduleFailures(m));
+  if ((opts.workerCron ?? "refuse") === "refuse") {
+    failures.push(...workerScheduleFailures(m));
+    // #1990 — the same rule for a source's schedule: refused in a review,
+    // recorded for an artifact that is already approved.
+    failures.push(...sourceScheduleFailures(m));
+  }
   failures.push(...linkResolveReadsFailures(m));
   // #1729 — declared URL tables must name real tables and columns, claim
   // exactly the slots they fill and have the indexes the host reads by.
   for (const hint of urlTablesProblems(m)) failures.push({ kind: "url-tables", hint });
-
-  // #389 — `ref:` FK columns are an adminSchema-only vocabulary:
-  // cms_public tables cannot FK across databases into cms_admin.
-  for (const [table, cols] of Object.entries(m.schema)) {
-    for (const [col, spec] of Object.entries(cols)) {
-      if (typeof spec === "string" && spec.startsWith("ref:")) {
-        failures.push({
-          kind: "schema-shape",
-          hint: `schema.${table}.${col}: \`ref:\` columns are only valid in \`adminSchema\` (cms_public cannot FK into cms_admin). Store the id as a plain \`uuid\` column instead.`,
-        });
-      }
-    }
-  }
 
   // #388 — every capability is enforced, starting at the manifest:
   // declaring tools[] / workers[] without holding the matching
@@ -284,12 +355,6 @@ export function validateManifest(
       failures.push({
         kind: "manifest-cap-missing",
         hint: "image_generation requires private_files for private results and references; request and approve both capabilities.",
-      });
-    }
-    if (m.adminSchema && Object.keys(m.adminSchema).length > 0 && !caps.has("cms_admin_schema")) {
-      failures.push({
-        kind: "manifest-cap-missing",
-        hint: "manifest declares `adminSchema` but does not request the `cms_admin_schema` capability. Add it to `requestedCapabilities` (or drop the adminSchema).",
       });
     }
     if (m.contributes && m.contributes.length > 0 && !caps.has("head_contributions")) {
@@ -356,6 +421,12 @@ export function validateManifest(
         hint: "the plugin answers the `structured-data` point but does not request the `structured_data` capability. Add it to `requestedCapabilities` (or drop structuredDataOperation).",
       });
     }
+    if (m.externalSources && m.externalSources.length > 0 && !caps.has("external_data")) {
+      failures.push({
+        kind: "manifest-cap-missing",
+        hint: "manifest declares `externalSources` but does not request the `external_data` capability. Add it to `requestedCapabilities` (or drop the sources).",
+      });
+    }
     if (m.hasSitemapEntries && !caps.has("sitemap_entries")) {
       failures.push({
         kind: "manifest-cap-missing",
@@ -384,11 +455,11 @@ export function validateManifest(
           : externalCapabilityHint("url_slots", "urlContributions"),
       );
     } else if (m.urlTables) leak(externalCapabilityHint("url_slots", "urlTables"));
-    if (m.adminSchema && Object.keys(m.adminSchema).length > 0)
-      leak(externalCapabilityHint("cms_admin_schema", "adminSchema"));
     if (m.workers && m.workers.length > 0)
       leak(externalCapabilityHint("background_workers", "workers"));
     if (m.tools && m.tools.length > 0) leak(externalCapabilityHint("chat_runner_tools", "tools"));
+    if (m.externalSources && m.externalSources.length > 0)
+      leak(externalCapabilityHint("external_data", "externalSources"));
     // #1737 — declared for a runtime-installed plugin, nothing would run it.
     for (const refusal of externalDeclarationRefusals(m)) leak(refusal);
     if (m.requestedCapabilities && m.requestedCapabilities.length > 0) {
@@ -678,7 +749,7 @@ export function validateClientScript(opts: {
  * SQL *statements* flagged inside template literals + string literals.
  * Matches statement shapes (keyword + its mandatory companion), not lone
  * keywords: a lone `INSERT`/`DELETE`/`SELECT` word appears in legitimate
- * plugin strings (operation names like "comment_archive.insert", tool
+ * plugin strings (operation names like "plugin_storage.insert", tool
  * descriptions like "Delete a comment") and cannot execute as SQL anyway
  * — issue #387 root-caused the gateway marking every shipped plugin
  * `failed` partly on this false positive. A payload that WOULD execute
@@ -831,7 +902,7 @@ export function validateSource(opts: {
               nodeType: type,
               snippet: "{ Deno }",
               location: locOf(prop),
-              hint: "Deno.* is not accessible to plugins. Use ctx.query / ctx.api / ctx.theme.",
+              hint: "Deno.* is not accessible to plugins. Use ctx.adminQuery / ctx.api / ctx.theme.",
             });
             return;
           }
@@ -851,7 +922,7 @@ export function validateSource(opts: {
               nodeType: type,
               snippet: `{ ${keyName} }`,
               location: locOf(prop),
-              hint: `${keyName}() is not allowed. Use ctx.api / ctx.query for I/O.`,
+              hint: `${keyName}() is not allowed. Use ctx.api / ctx.adminQuery for I/O.`,
             });
             return;
           }
@@ -928,7 +999,7 @@ export function validateSource(opts: {
               nodeType: type,
               snippet: `${objName}.Deno`,
               location: locOf(node),
-              hint: "Deno.* is not accessible to plugins. Use ctx.query / ctx.api / ctx.theme.",
+              hint: "Deno.* is not accessible to plugins. Use ctx.adminQuery / ctx.api / ctx.theme.",
             });
             return;
           }
@@ -948,7 +1019,7 @@ export function validateSource(opts: {
               nodeType: type,
               snippet: `${objName}.${propName}`,
               location: locOf(node),
-              hint: `${objName}.${propName}() is not allowed. Use ctx.api / ctx.query for I/O.`,
+              hint: `${objName}.${propName}() is not allowed. Use ctx.api / ctx.adminQuery for I/O.`,
             });
             return;
           }
@@ -987,7 +1058,7 @@ export function validateSource(opts: {
             nodeType: type,
             snippet: calleeName,
             location: locOf(node),
-            hint: `${calleeName}() is not allowed. Use ctx.api / ctx.query for I/O.`,
+            hint: `${calleeName}() is not allowed. Use ctx.api / ctx.adminQuery for I/O.`,
           });
           return;
         }
@@ -1093,7 +1164,7 @@ export function validateSource(opts: {
           nodeType: type,
           snippet: "Deno",
           location: locOf(node),
-          hint: "Deno.* is not accessible to plugins. Use ctx.query / ctx.api / ctx.theme.",
+          hint: "Deno.* is not accessible to plugins. Use ctx.adminQuery / ctx.api / ctx.theme.",
         });
         return;
       }
@@ -1109,7 +1180,7 @@ export function validateSource(opts: {
               nodeType: type,
               snippet: raw.slice(0, 80),
               location: locOf(node),
-              hint: "Template literals containing SQL statements are not allowed. Use ctx.query.insert/list/update/delete instead of raw SQL.",
+              hint: "Template literals containing SQL statements are not allowed. Use ctx.adminQuery.insert/list/update/delete instead of raw SQL.",
             });
             return;
           }
@@ -1123,7 +1194,7 @@ export function validateSource(opts: {
             nodeType: type,
             snippet: v.slice(0, 80),
             location: locOf(node),
-            hint: "String literals containing SQL statements are not allowed. Use ctx.query.* helpers.",
+            hint: "String literals containing SQL statements are not allowed. Use ctx.adminQuery.* helpers.",
           });
           return;
         }
@@ -1183,7 +1254,62 @@ export function validatePlugin(opts: {
     source: opts.source,
   });
   const all = [...manifestFailures, ...sourceFailures];
-  return { ok: all.length === 0, failures: all, manifest };
+  return { ok: all.length === 0, failures: all, manifest, warnings: fetchInLoopHints(opts.source) };
+}
+
+/** Storage and core reads a call names by its method (`ctx.adminQuery.list`, `ctx.cms.call`, …). */
+const FETCHES = new Set(["list", "readAll", "readByKeys", "distinct", "get", "getMany", "call"]);
+const FETCH_HANDLES = new Set(["adminQuery", "cms", "pages", "anchors"]);
+const LOOPS = new Set([
+  "ForStatement",
+  "ForOfStatement",
+  "ForInStatement",
+  "WhileStatement",
+  "DoWhileStatement",
+]);
+const ITERATING = new Set(["map", "forEach", "flatMap", "filter", "reduce", "some", "every"]);
+
+/**
+ * #1843 — the AI's writing hint (decision 5: no rule list, the measurement
+ * decides): a read of storage or core data inside a loop or an iterating
+ * callback costs one round trip per item, and per page when the loop walks
+ * pages. A content-feed handler gets its pages' rows handed over; other
+ * code reads in bulk. Refuses nothing.
+ */
+export function fetchInLoopHints(source: string): ValidationFailure[] {
+  let ast: unknown;
+  try {
+    const parsed = parseSync("plugin.ts", source, { sourceType: "module" });
+    if (parsed.errors.length > 0) return [];
+    ast = parsed.program;
+  } catch {
+    return [];
+  }
+  const found = new Set<string>();
+  walk(ast, (node, parents) => {
+    const n = node as {
+      type?: string;
+      callee?: { type?: string; property?: { name?: string }; object?: unknown };
+    };
+    if (n.type !== "CallExpression" || n.callee?.type !== "MemberExpression") return;
+    const method = n.callee.property?.name;
+    const owner =
+      (n.callee.object as { property?: { name?: string }; name?: string } | undefined) ?? {};
+    const handle = owner.property?.name ?? owner.name;
+    if (!method || !FETCHES.has(method) || !handle || !FETCH_HANDLES.has(handle)) return;
+    const inLoop = parents.some((p) => {
+      const parent = p as { type?: string; callee?: { property?: { name?: string } } };
+      return (
+        (parent.type !== undefined && LOOPS.has(parent.type)) ||
+        (parent.type === "CallExpression" && ITERATING.has(parent.callee?.property?.name ?? ""))
+      );
+    });
+    if (inLoop) found.add(`${handle}.${method}`);
+  });
+  return [...found].sort().map((call) => ({
+    kind: "fetch-in-loop",
+    hint: `${call} runs inside a loop: that is one read per item, and per page when the loop walks pages, so its cost grows with the site and the measurement before activation refuses a feed handler whose cost per page grows. Read once for all items instead: readByKeys with every key, readAll once per call, or in a content-feed handler subscribe (ownRows keyed to the pages, runInputs.ownTables) or name what you need in the answer's needs.`,
+  }));
 }
 
 // ---------------------------------------------------------------------------

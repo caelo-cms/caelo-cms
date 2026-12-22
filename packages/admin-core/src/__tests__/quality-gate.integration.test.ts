@@ -194,6 +194,7 @@ function fakeLighthouse(
         url: p.url,
         measurement: { scores, failingAudits: f.failing ?? [], metrics: sampleMetrics() },
         performanceRuns: [scores.performance, scores.performance, scores.performance],
+        renderedText: { ok: true, differences: [] },
       });
     }
     return { ok: true, pages, pageErrors: [] };

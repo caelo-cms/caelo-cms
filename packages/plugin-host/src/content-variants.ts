@@ -52,9 +52,9 @@ import {
   isPluginDisabled,
   loadedPlugins,
   type RenderScope,
-  renderInvocation,
   runPluginOperation,
 } from "./dispatch.js";
+import { resolveLinkVariants } from "./link-resolve.js";
 import {
   checkPluginMedia,
   checkPluginValue,
@@ -62,6 +62,7 @@ import {
   pluginMediaId,
 } from "./plugin-values.js";
 import { reportPluginRenderFailure } from "./render-failures.js";
+import { runRenderCall } from "./render-own-rows.js";
 import { assertAnswerSize, chunkItems, type RenderPointCall } from "./render-points.js";
 
 /** #1729 — the largest answer one content-variants call returns, serialized. */
@@ -130,13 +131,23 @@ export async function resolveContentVariants(
     const resolutions: Record<string, Record<string, unknown>> = {};
     let failed = false;
     for (const chunk of chunkItems(pages)) {
-      const r = await runPluginOperation({
-        invocation: renderInvocation(scope),
-        pluginSlug: lp.slug,
-        operationName,
-        args: { pages: chunk },
-        maxAnswerBytes: CONTENT_VARIANTS_ANSWER_MAX_BYTES,
-      });
+      // #1880 — the plugin's declared rows for these pages (the rows of
+      // each page's language among them), read once per chunk.
+      const r = await runRenderCall(
+        lp,
+        "contentVariants",
+        chunk.map((p) => p.pageId),
+        scope,
+        (call) =>
+          runPluginOperation({
+            invocation: call.invocation,
+            pluginSlug: lp.slug,
+            operationName,
+            args: { pages: chunk, ...call.args },
+            maxAnswerBytes: CONTENT_VARIANTS_ANSWER_MAX_BYTES,
+          }),
+        { languagesOf: languagesIn(scope), callArgs: { pages: chunk } },
+      );
       if (!r.ok) {
         const reason = `${label} failed: ${r.error.kind}: ${r.error.message}`;
         // #1087 — a preview shows core's content for this plugin's
@@ -253,10 +264,17 @@ function walkStrings(value: unknown, visit: (s: string) => void): void {
     for (const v of Object.values(value)) walkStrings(v, visit);
 }
 
-/** A module field as the content-variants check reads it. */
+/**
+ * A module field as the content-variants point hands it over and its
+ * check reads it. A `list` field names its list type and binding (#1843),
+ * so a plugin reads a layout module's local list without asking core for
+ * the site's shared content first.
+ */
 export interface ContentVariantField {
   readonly name: string;
   readonly kind?: string;
+  readonly listType?: string;
+  readonly bind?: "local" | "shared" | "source";
 }
 
 /**
@@ -327,6 +345,7 @@ export function checkContentVariantValues(input: {
             "content-variants",
             `${input.key}/${name}`,
             checked.rule,
+            pluginMediaId(value),
           ),
         );
   }
@@ -389,4 +408,15 @@ function variantValueCheck(
  */
 export function contentVariantProblemMarker(pluginSlug: string, problem: string): string {
   return `content-variant:${pluginSlug}:${problem}`;
+}
+
+/**
+ * #1880 — each page's language as core resolves links with it (the
+ * link-resolve point): what a `byLanguage` declaration reads by.
+ */
+function languagesIn(scope: RenderScope) {
+  return async (pageIds: readonly string[]): Promise<ReadonlyMap<string, string>> => {
+    const variants = await resolveLinkVariants(pageIds, { ...scope, reads: undefined });
+    return new Map([...variants].map(([id, v]) => [id, v.variant]));
+  };
 }

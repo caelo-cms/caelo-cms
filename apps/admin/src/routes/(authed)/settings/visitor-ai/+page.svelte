@@ -120,7 +120,7 @@
     <CardContent>
       <form method="post" action="?/save" use:enhance class="grid max-w-xl gap-4">
         <label class="flex items-center gap-2 text-sm">
-          <input type="checkbox" name="enabled" checked={s.enabled} />
+          <input type="checkbox" name="enabled" defaultChecked={s.enabled} />
           Answer visitors
         </label>
         <div class="grid gap-3 sm:grid-cols-2">

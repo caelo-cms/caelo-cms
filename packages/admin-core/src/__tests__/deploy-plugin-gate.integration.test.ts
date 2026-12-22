@@ -186,7 +186,8 @@ beforeAll(async () => {
           slug: PLUGIN,
           version: "0.1.0",
           tier: 1,
-          schema: {},
+          manifestFormat: 2,
+          tables: {},
           operations: { noop: async () => ({}) },
           onActivate: async () => {
             if (!pluginHealthy) throw new Error("link service unreachable");

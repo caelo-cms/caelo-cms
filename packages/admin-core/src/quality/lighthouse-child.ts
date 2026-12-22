@@ -17,7 +17,10 @@
  * One Lighthouse session per audit (lighthouse-session.ts: the bundled
  * Chromium, calibrated to this host), closed before the process exits.
  * Each run is reduced where it ran and the page's runs are combined with
- * `combineRuns`, the same path the parallel audit tasks take (#875).
+ * `combineRuns`, the same path the parallel audit tasks take (#875). After
+ * a page's runs the same browser makes its one pass over the page
+ * (page-browser.ts): the `layout` check's measurement and the page's text
+ * after its scripts ran (#1886).
  */
 
 import {
@@ -33,6 +36,7 @@ import {
   wirePageMeasurement,
 } from "./lighthouse-protocol.js";
 import { startLighthouseSession } from "./lighthouse-session.js";
+import { cappedPageBrowser } from "./page-browser.js";
 import { QUALITY_CATEGORIES } from "./ratchet.js";
 import { onOrigin, readdressed } from "./readdress.js";
 import { confirmationRunsNeeded } from "./run-selection.js";
@@ -54,8 +58,16 @@ async function main(): Promise<void> {
   const browser = job.browserOrigin;
   const loadUrl = (url: string) =>
     browser ? onOrigin(url, browser.servedAt, browser.baseUrl) : url;
-  const report = (event: ChildEvent) =>
-    emit(browser ? readdressed(event, browser.baseUrl, browser.servedAt) : event);
+  const report = (event: ChildEvent) => {
+    if (!browser) return emit(event);
+    const moved = readdressed(event, browser.baseUrl, browser.servedAt);
+    // A failed pass's messages name the URL and grow with the origin.
+    emit(
+      moved.kind === "page"
+        ? { ...moved, pageBrowser: cappedPageBrowser(moved.pageBrowser) }
+        : moved,
+    );
+  };
   const started = await startLighthouseSession(browser ? { trustSpki: browser.trustSpki } : {});
   if (!started.ok) {
     emit({ kind: "fatal", code: started.code, message: started.message });
@@ -77,6 +89,10 @@ async function main(): Promise<void> {
           runs.push(await session.run(url, ["performance"]));
         }
         const { measurement, performanceRuns } = combineRuns(runs);
+        // After every Lighthouse run of the page: the browser's one pass
+        // (its layout and its text after the scripts ran, #1886) must not
+        // share the CPU with one.
+        const pageBrowser = await session.measurePage(url);
         const finalUrl = runs[0]?.finalUrl;
         report({
           kind: "page",
@@ -85,6 +101,7 @@ async function main(): Promise<void> {
           ...(finalUrl ? { finalUrl } : {}),
           measurement: wirePageMeasurement(measurement),
           performanceRuns,
+          pageBrowser,
         });
       } catch (e) {
         report({

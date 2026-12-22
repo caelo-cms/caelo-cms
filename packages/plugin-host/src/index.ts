@@ -34,16 +34,30 @@ export {
   settleAiSpend,
 } from "./ai-ledger.js";
 export { failureProvedUnbilled } from "./ai-unbilled.js";
+// #1843 — the page facts the Stage audit reads, extracted during the build
+// for the content feed's `audit` detail and by the audit's own checks.
+export { mediaOfPath, pixelDimension } from "./audit-facts/collectors.js";
 export {
-  auditFindingContributors,
-  type PluginAuditFindings,
-  pluginAuditFindingsCall,
-} from "./audit-findings.js";
-export { type BakedDataPlugin, bakedDataPlugin, bakedDataVisitorTrigger } from "./baked-data.js";
-export { bakedDataPageIds, MAX_BAKED_PAGES_PER_CALL } from "./baked-data-pages.js";
+  type AuditFactsPage,
+  extractPageFacts,
+  pageSitemapAlternates,
+  parseSitemapAlternates,
+  type SitemapAlternates,
+} from "./audit-facts/page-facts.js";
+export {
+  GATEWAY_PATH_PREFIX,
+  isRuntimePath,
+  pathKey,
+  resolveLink,
+  type SameSiteUrl,
+  type SiteHosts,
+  type SkipReason,
+  siteHostsOf,
+} from "./audit-facts/site-urls.js";
 export {
   branchOverlayJournalFilter,
   branchOverlayReadCount,
+  branchOverlayRowsRead,
   clearBranchOverlayCache,
   loadBranchOverlay,
 } from "./branch-overlay.js";
@@ -55,31 +69,40 @@ export {
   encodeBuildPayload,
   isBuildPluginMethod,
   localBuildPluginServices,
+  localBuildPluginServicesFor,
   remoteBuildPluginServices,
-  renderPluginOnLiveBuild,
-  type StaticRenderContext,
-  type StaticRenderPlugin,
   serveBuildPluginCall,
 } from "./build-services.js";
 export { makePluginContext } from "./capabilities.js";
-// #1267 — plugins react to the change journal (replaces #1214's module push).
+// #1267 — plugins follow the change journal (since #1843 through the content feed's draft subscriptions).
 export {
+  CHANGE_CONSUMER_HOLD_MAX_MS,
   type ChangeConsumersHandle,
+  continueDraftPassesOnTick,
+  draftPassesPending,
+  drainChangeConsumers,
+  drainChangeConsumersNow,
+  drainChangeConsumersOnTick,
+  ensureChangeConsumers,
+  type PassContinuation,
+  resumeDueChangeConsumers,
+  startChangeConsumers,
+  withChangeConsumersHeld,
+} from "./change-consumer-loop.js";
+export {
+  CLAIM_MS,
   changeConsumerName,
   type DrainLimits,
   type DrainReport,
-  drainChangeConsumers,
-  drainChangeConsumersOnTick,
-  ensureChangeConsumers,
-  pluginChangeFilter,
-  resumeDueChangeConsumers,
-  startChangeConsumers,
+  draftConsumerName,
 } from "./change-consumers.js";
 export {
   collectBuildAssets,
   dataBlockJson,
+  type InjectedPluginAssets,
   injectPluginAssets,
   PLUGIN_ASSET_DIR,
+  PLUGIN_ASSETS_LEFT_OUT,
   PLUGIN_DATA_FILE,
   type PluginClientAsset,
   withAssetContent,
@@ -127,6 +150,39 @@ export {
   pluginDeclaresConsentPurpose,
 } from "./consent-purposes.js";
 export {
+  type DraftAuditState,
+  draftAuditRefusal,
+  draftAuditStates,
+  draftAuditWait,
+  type FeedAuditContributor,
+  type FeedAuditFindings,
+  type FeedAuditWait,
+  type FeedStatus,
+  feedAuditContributors,
+  feedAuditWait,
+  feedFindingsForAudit,
+  feedStatuses,
+} from "./content-feed/audit.js";
+/** #1845 review — a page's item hash under placement steps, for the pass's sweep. */
+export { itemHashOf, stepsKeyOf } from "./content-feed/deliver.js";
+export { type PassSlice, runContentFeedPasses } from "./content-feed/pass.js";
+/** #1843 review (X3) — a Stage's answer rows, applied as the plugin at its commit. */
+export { applyStageRows } from "./content-feed/pending-rows.js";
+export {
+  type DeliveredChromePart,
+  type DeliveredPage,
+  type FeedStageFinish,
+  feedStageRunsInFlight,
+  forgetFeedStageRun,
+  type OfferedPage,
+  resetFeedStageRuns,
+} from "./content-feed/stage.js";
+export {
+  feedDigestOf,
+  hasGrantedCapability,
+  stagePageSubscribers,
+} from "./content-feed/subscribers.js";
+export {
   type ContentVariantField,
   checkContentVariantValues,
   contentVariantProblemMarker,
@@ -135,12 +191,34 @@ export {
   type ResolvedContentVariants,
   resolveContentVariants,
 } from "./content-variants.js";
+// #1843 — measurement before activation (decision 5).
+export {
+  type CostMeasurement,
+  type CostSample,
+  describeCost,
+  type HandlerCost,
+  MEASURE_SIZES,
+  measureFeedCost,
+  type OperationRunner,
+} from "./cost-measure/measure.js";
+export { measureSubmittedFeedCost } from "./cost-measure/sandboxed.js";
+export {
+  costMeasurement,
+  feedCostDigest,
+  measureShippedRelease,
+  readShippedFeedCost,
+  releaseEntryCost,
+  SHIPPED_FEED_COST_FILE,
+  shippedFeedCost,
+} from "./cost-measure/shipped.js";
+export { waitingReleaseCost } from "./cost-measure/waiting-release.js";
 export {
   hasDeferralContributors,
   type ResolvedDeferral,
   type ResolvedDeferrals,
   resolveModuleDeferrals,
 } from "./deferrals.js";
+export { inspectPluginDefinition } from "./definition-inspect.js";
 export {
   type DevKeyPair,
   type DevSignReport,
@@ -150,6 +228,7 @@ export {
 } from "./dev-signing.js";
 export {
   assertInvocationConsistent,
+  type DeclaredMailSender,
   type EmailTransport,
   hostInfra,
   hostSystemActorId,
@@ -165,15 +244,48 @@ export {
   type RunPluginOperationResult,
   renderInvocation,
   resetDisabledSet,
-  runPluginMetaSignature,
-  runPluginMetaSignatureBatch,
   runPluginOperation,
-  runPluginStaticRender,
   setPluginDisabled,
   toolArgsProblem,
   type VisitorDispatchContext,
 } from "./dispatch.js";
-export { operatorHasPermission } from "./external-authorization.js";
+export { operatorHasPermission, storedManifestOf } from "./external-authorization.js";
+// #1990 — external data sources: the host fetches, the plugin reads, the host applies.
+export type {
+  SourceFetcher,
+  SourceFetchRequest,
+  SourceFetchResult,
+} from "./external-sources/fetch.js";
+export { checkSourceRows } from "./external-sources/rows.js";
+export {
+  declaredSource,
+  readSourceStates,
+  runPluginSource,
+  type SourceRunCounts,
+  type SourceRunResult,
+  type SourceRunTrigger,
+  sourceReaderFingerprint,
+} from "./external-sources/run.js";
+export {
+  registerSourceStateOps,
+  SOURCE_HELD_STATES,
+  SOURCE_STATE_COLUMNS,
+  SOURCE_STATE_OPS,
+  type SourceHeldState,
+  type SourceHeldSummary,
+  type SourceStateRow,
+  sourceDigest,
+  sourceHeldSummary,
+  sourceName,
+  sourceStateRow,
+} from "./external-sources/state-ops.js";
+export {
+  pluginSourcesIdle,
+  type RunningSource,
+  runningSources,
+  runPluginSources,
+  sourceDueAt,
+} from "./external-sources/tick.js";
 export { resolvePreviewFonts } from "./font-preview.js";
 export {
   bootstrapDispatchOnly,
@@ -184,11 +296,6 @@ export {
   servesVisitorOperations,
   syncDispatchPlugins,
 } from "./gateway-attach.js";
-export {
-  commentArchiveListForPageOp,
-  importedCommentsClause,
-  registerGatewayOperations,
-} from "./gateway-ops.js";
 export {
   type CollectedContributions,
   collectContributions,
@@ -209,8 +316,10 @@ export {
 export { checkPluginRuntime, type PluginRuntimeReport } from "./image-self-check.js";
 export {
   type ImportView,
+  importedRowShownSql,
   importShownSql,
   importViewOf,
+  importViewOfTableRead,
   pluginImportRowsOp,
   registerImportRowOps,
 } from "./import-rows.js";
@@ -234,6 +343,8 @@ export {
   type PluginLinkLocationSet,
   pluginAdminSchemaName,
   readMainPluginRow,
+  referenceCheckPluginIds,
+  referenceCheckPlugins,
   writeMainPluginColumn,
 } from "./link-locations.js";
 export {
@@ -280,7 +391,9 @@ export {
   pluginFailedHereReason,
   pluginRunsHere,
 } from "./local-availability.js";
-export { verifyMailUnsubscribeToken } from "./mail-link-token.js";
+// Epic #1893 part C — the mail framework: renderer, signed links, transports, sending.
+export * from "./mail/index.js";
+export { signMailUnsubscribeToken, verifyMailUnsubscribeToken } from "./mail-link-token.js";
 // #1340 — a plugin as its manifest alone (the gateway's view).
 export {
   declarativeDefinition,
@@ -288,6 +401,18 @@ export {
   unapprovedCapabilities,
   verifyDiskManifest,
 } from "./manifest-definition.js";
+// Epic #1893 — after-success work of an admin-side plugin operation.
+export {
+  type OperationHook,
+  type OperationHookFailure,
+  type OperationSuccessEvent,
+  operationHookNames,
+  registerOperationHook,
+  runOperationHooks,
+  unregisterOperationHook,
+} from "./operation-hooks.js";
+// Epic #1893 part B — page data (declared list sources).
+export * from "./page-data/index.js";
 export {
   type ComposedModuleRef,
   extractPageHtmlFacts,
@@ -299,17 +424,6 @@ export {
   pageHtmlHash,
   sitePathOf,
 } from "./page-output-facts.js";
-export {
-  type DeliveredPage,
-  finishPageOutput,
-  hasGrantedCapability,
-  type OfferedPage,
-  observePageOutputs,
-  type PageOutputFinish,
-  pageOutputNeeds,
-  pageOutputObservers,
-  resetPageOutputRuns,
-} from "./page-output-host.js";
 export {
   applyApprovedConfig,
   CONFIG_OPS,
@@ -336,13 +450,7 @@ export {
 // Epic #1644 (R5, #1646) — plugin batches in a job container.
 export { notifyPluginRegistered, onPluginRegistered } from "./plugin-registered.js";
 export { type ListPlan, type PluginRowLocker, privateListSql } from "./private-storage.js";
-export {
-  type PromptContextRenderer,
-  pluginPromptContextRegistry,
-} from "./prompt-context-registry.js";
-export { COMMENT_THREAD_PAGE_SIZE } from "./public-blocks/comment-thread.js";
-export { optInEmailHash } from "./public-blocks/mail-blocks.js";
-export { argon2InFlight } from "./public-blocks/visitor-auth.js";
+export { argon2InFlight } from "./public-blocks/visitor-auth-core.js";
 export {
   GENERIC_VISITOR_FAILURE,
   refusePublicCall,
@@ -351,11 +459,6 @@ export {
 } from "./public-contract.js";
 // #1340 — public operations run as declarations (core code), never plugin code.
 export { runDeclaredPublicOperation } from "./public-run-host.js";
-export {
-  dropPluginPublicSchemas,
-  type PluginPublicSchemaSpec,
-  provisionPluginPublicSchemas,
-} from "./public-schemas.js";
 export {
   type PublicUrlContext,
   type PublicUrlPage,
@@ -384,6 +487,27 @@ export {
   pluginRenderFailedSlug,
   reportPluginRenderFailure,
 } from "./render-failures.js";
+// #1878 — what a build's per-page plugin calls read (the Stage's build record).
+export { renderGateOf } from "./render-gate.js";
+export {
+  type AddressKeyTemplate,
+  addressKeysFrom,
+  type ListOverlayUnitReads,
+  listOverlayUnitReads,
+  renderOwnRowsFor,
+  setListUnitReadsOffForTest,
+} from "./render-own-rows.js";
+export {
+  renderReadChangeKeys,
+  renderReadKindsByTable,
+  renderUnseenChanges,
+  type StampedImport,
+  setRenderReadMappingOffForTest,
+  setUnseenColumnsOffForTest,
+  stampedImportRenderKeys,
+  withoutRenderReadMappingOff,
+} from "./render-read-changes.js";
+export { type PluginPageRead, PluginRenderReads } from "./render-reads.js";
 // #1361 — the plugin host's part of every admin request's start.
 export { pluginHostRequestStart } from "./request-start.js";
 export {
@@ -424,11 +548,23 @@ export {
   SHARE_IMAGES_PAGES_PER_CALL,
 } from "./share-images.js";
 export {
+  type PluginSiteAuditFindings,
+  pluginSiteAuditCall,
+  siteAuditRelease,
+} from "./site-audit.js";
+export {
   type CollectedSitemapEntries,
   collectSitemapEntries,
   hasSitemapEntriesContributors,
   type ResolvedVideoEntry,
 } from "./sitemap-entries.js";
+// S3 (#1876) — a staged page's facts in one parse, cut into its own part and its chrome's.
+export {
+  extractStagedPageFacts,
+  type StagedChromePartFacts,
+  type StagedPageFacts,
+  type StagedPageInput,
+} from "./staged-page-facts.js";
 export {
   parseListFilter,
   publicListSql,
@@ -441,6 +577,8 @@ export {
   hasStructuredDataContributors,
   type StructuredDataInput,
 } from "./structured-data.js";
+// Epic #1893 — a format-2 plugin's tables: provisioning, collect, publish now, retention.
+export * from "./tables/index.js";
 export { recordExternalToolApproval } from "./tool-approval-binding.js";
 export {
   pluginToolsRegistry,
@@ -475,6 +613,17 @@ export {
   type VisitorConsentRule,
   visitorConsentGranted,
 } from "./visitor-consent.js";
+// Epic #1893 — after-write work of a visitor's write (the gateway's mails).
+export {
+  registerVisitorWriteHook,
+  runVisitorWriteHooks,
+  unregisterVisitorWriteHook,
+  type VisitorInsertedRow,
+  type VisitorWriteEvent,
+  type VisitorWriteHook,
+  type VisitorWriteHookFailure,
+  visitorWriteHookNames,
+} from "./visitor-write-hooks.js";
 export {
   collectPluginWriteHints,
   type PluginWriteHintsResult,

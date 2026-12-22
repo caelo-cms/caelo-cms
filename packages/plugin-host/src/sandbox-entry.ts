@@ -124,7 +124,6 @@ const writeResult = (value) => {
   write({ kind: "result", value: null, parts });
 };
 const RESERVED = ${reservedEntries};
-const announced = (value) => Array.isArray(value) ? value.length > 0 : value === true;
 const pending = new MapCtor();
 let nextId = 0;
 let callLimit = 1024;
@@ -137,7 +136,7 @@ const rpc = (method, ...args) => new PromiseCtor((resolve, reject) => {
   try {
     // An upsert's key names its row: a value JSON would drop or turn into
     // null names another row, so it is checked like a compare-and-swap.
-    write({ kind: "call", id, method, args }, StringEndsWith(method, ".compareAndSwap") || method === "adminQuery.upsert");
+    write({ kind: "call", id, method, args }, StringEndsWith(method, ".compareAndSwap") || method === "adminQuery.upsert" || method === "adminQuery.upsertMany");
     nextId++;
   } catch (error) {
     MapDelete(pending, id);
@@ -152,18 +151,47 @@ const handles = (prefix, names) => {
   }
   return ObjectFreeze(out);
 };
-const QUERY_METHODS = ["insert", "list", "update", "updateMany", "compareAndSwap", "delete"];
+const ROW_METHODS = ["insert", "list", "update", "updateMany", "compareAndSwap", "delete"];
 // #1659 — upsert is private storage only. Its call is checked like a
 // compare-and-swap (no undefined), so options left out stay out of the call.
 const adminQueryHandle = () => {
   const out = {};
-  for (let i = 0; i < QUERY_METHODS.length; i++) {
-    const name = QUERY_METHODS[i];
+  for (let i = 0; i < ROW_METHODS.length; i++) {
+    const name = ROW_METHODS[i];
     out[name] = (...args) => rpc("adminQuery." + name, ...args);
   }
   out.upsert = (table, key, values, options) => options === undefined
     ? rpc("adminQuery.upsert", table, key, values)
     : rpc("adminQuery.upsert", table, key, values, options);
+  // #1843 — bulk reads come back in pages that fit one message line; the
+  // host pages each one inside a single transaction.
+  out.readAll = async (table, filter) => {
+    const rows = [];
+    let after = null;
+    for (;;) {
+      const page = await rpc("adminQuery.readAllPage", table, filter || {}, after);
+      for (let i = 0; i < page.rows.length; i++) rows[rows.length] = page.rows[i];
+      if (page.next === null) return rows;
+      after = page.next;
+    }
+  };
+  out.readByKeys = async (table, column, values) => {
+    const rows = [];
+    let cursor = null;
+    for (;;) {
+      const page = await rpc("adminQuery.readByKeysPage", table, column, values, cursor);
+      for (let i = 0; i < page.rows.length; i++) rows[rows.length] = page.rows[i];
+      if (page.next === null) return rows;
+      cursor = page.next;
+    }
+  };
+  out.distinct = (table, column, filter) => rpc("adminQuery.distinct", table, column, filter || {});
+  out.insertMany = (table, rows) => rpc("adminQuery.insertMany", table, rows);
+  out.upsertMany = (table, rows, options) => options === undefined
+    ? rpc("adminQuery.upsertMany", table, rows)
+    : rpc("adminQuery.upsertMany", table, rows, options);
+  out.deleteMany = (table, ids) => rpc("adminQuery.deleteMany", table, ids);
+  out.collectNow = (table) => rpc("adminQuery.collectNow", table);
   return ObjectFreeze(out);
 };
 // Epic #1644 — config.entities answers entry pairs (JSON has no Map), and
@@ -222,6 +250,21 @@ const collectionHandle = (name) => ObjectFreeze({
   },
   setProfile: (profile) => rpc("collections.setProfile", name, profile),
 });
+// #1990 — the document of an external-source call: its text arrives in
+// parts that fit one message line each and is joined here.
+const sourceHandle = (source) => ObjectFreeze({
+  name: source.name,
+  bytes: source.bytes,
+  contentType: source.contentType,
+  text: async () => {
+    let text = "";
+    for (let index = 0; ; index++) {
+      const part = await rpc("source.readChunk", index);
+      text += part.text;
+      if (part.done) return text;
+    }
+  },
+});
 const collectionsOf = (names) => {
   const out = {};
   for (let i = 0; i < names.length; i++) out[names[i]] = collectionHandle(names[i]);
@@ -232,21 +275,21 @@ let buffer = "";
 const execute = async (message) => {
   if (NumberIsFinite(message.callLimit)) callLimit = message.callLimit;
   const ctx = ObjectFreeze({
-    query: handles("query", QUERY_METHODS),
     ...(message.hasAdminQuery ? { adminQuery: adminQueryHandle() } : {}),
     ...(message.hasImages ? { images: handles("images", ["describe", "get", "generate", "edit", "transform"]) } : {}),
     ...(message.hasFonts ? { fonts: handles("fonts", ["find", "inspect", "resolve", "readChunk"]) } : {}),
     ...(message.hasSiteMedia ? { siteMedia: handles("siteMedia", ["find", "inspect", "readChunk"]) } : {}),
     ...(message.hasConsentPurposes ? { consentPurposes: handles("consentPurposes", ["list"]) } : {}),
-    ...(message.hasChanges ? { changes: handles("changes", ["cursorState"]) } : {}),
+    ...(message.hasFeed ? { feed: handles("feed", ["requestFullPass"]) } : {}),
     ...(message.hasCms ? { cms: handles("cms", ["call"]) } : {}),
     ...(message.hasPrivateFiles ? { privateFiles: handles("privateFiles", ["begin", "writeChunk", "commit", "stat", "readChunk", "remove"]) } : {}),
     ...(message.hasConfig ? { config: configHandle() } : {}),
     ...(message.collections && message.collections.length > 0 ? { collections: collectionsOf(message.collections) } : {}),
     ...(message.hasChatTools ? { chatTools: ObjectFreeze({ run: (conversation, tool, input, opts) => rpc("chatTools.run", conversation, tool, input, opts || {}) }) } : {}),
-    // #1729 — no send: a runtime-installed plugin mails only its templates.
     ...(message.hasAi ? { ai: handles("ai", ["complete", "generateObject"]) } : {}),
-    ...(message.hasEmail ? { email: handles("email", ["queue", "unsubscribeLink"]) } : {}),
+    // #1735 — send takes one of the plugin's declared mails only (the host checks it).
+    ...(message.hasEmail ? { email: handles("email", ["send"]) } : {}),
+    ...(message.source ? { source: sourceHandle(message.source) } : {}),
     api: handles("api", ["list", "get"]),
     captcha: handles("captcha", ["requireProof"]),
     theme: ObjectFreeze(message.theme), visitor: ObjectFreeze(message.visitor),
@@ -258,14 +301,16 @@ const execute = async (message) => {
     const names = message.args.operations;
     for (let i = 0; i < names.length; i++)
       if (typeof plugin.operations?.[names[i]] !== "function") throw new ErrorCtor("SandboxOperationNotDeclared: " + names[i]);
-    if (message.args.hasStaticRender && typeof plugin.staticRender !== "function") throw new ErrorCtor("SandboxStaticRenderMissing");
     if ((message.args.hasOnActivate === true) !== (typeof plugin.onActivate === "function")) throw new ErrorCtor("SandboxOnActivateMismatch: the manifest's hasOnActivate must say whether the definition has an onActivate");
     // #1729 — each composition point the manifest announces must name an
     // operation of the definition, and the definition answers no other.
+    // Which points it announces the host decides (definition-inspect.ts):
+    // a declared list source (#1893) is read from data and announces none.
+    const points = message.args.announcedPoints;
     for (const name in RESERVED) {
       const key = RESERVED[name][0];
       const field = RESERVED[name][1];
-      if (announced(message.args[field]) !== (typeof plugin[key] === "string"))
+      if (ArrayIncludes(points, name) !== (typeof plugin[key] === "string"))
         throw new ErrorCtor("SandboxRenderPointMismatch: the manifest's " + field + " must say whether the definition sets " + key);
       if (typeof plugin[key] === "string" && typeof plugin.operations?.[plugin[key]] !== "function")
         throw new ErrorCtor("SandboxRenderPointMissing: " + key + " names no operation of the definition");
@@ -274,8 +319,7 @@ const execute = async (message) => {
     return;
   }
   let handler;
-  if (message.operation === "$staticRender") handler = plugin.staticRender;
-  else if (message.operation === "$onActivate") handler = plugin.onActivate;
+  if (message.operation === "$onActivate") handler = plugin.onActivate;
   else if (ObjectHasOwn(RESERVED, message.operation)) {
     const key = RESERVED[message.operation][0];
     handler = typeof plugin[key] === "string" && ObjectHasOwn(plugin.operations, plugin[key]) && plugin.operations[plugin[key]];

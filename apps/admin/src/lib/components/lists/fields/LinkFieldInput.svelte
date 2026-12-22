@@ -7,6 +7,7 @@
    * moves (epic #724).
    */
   import { Input } from "#lib/components/ui/input/index.js";
+  import { untilHydrated } from "#lib/hydration.svelte.js";
   import type { FieldEditorContext } from "#lib/lists/field-context.js";
   import type { FieldInputSpec } from "#lib/lists/field-form.js";
 
@@ -54,7 +55,7 @@
       <input
         type="checkbox"
         checked={link.target === "_blank"}
-        {disabled}
+        disabled={untilHydrated(disabled)}
         onchange={(e) =>
           set({ target: (e.currentTarget as HTMLInputElement).checked ? "_blank" : undefined })}
       />

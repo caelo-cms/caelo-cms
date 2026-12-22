@@ -4,7 +4,9 @@
  * Issue #553 / #1359 — audit one claimed run: resolve where the staged
  * build can be read, run the registered checks (#727,
  * quality/checks/registry.ts) — the cheap findings checks over every page,
- * and Lighthouse when the Stage needs it — and shape the outcome for
+ * and Lighthouse when the Stage needs it, followed by the rendered checks
+ * (the `layout` check) on the pages its browser measured — and shape the
+ * outcome for
  * `quality_audits.record_result`. Every failure path ends in an outcome
  * too: an audit never stays silently unrun.
  *
@@ -26,11 +28,17 @@ import { NOT_FOUND_PAGE_FILE } from "@caelo-cms/static-generator";
 import type { RenderFailure } from "../deploy/render-failures.js";
 import { trimTrailingSlashes, verifyStagedBuildServed } from "../deploy/verify-staged-serve.js";
 import { localBuildArchiveDir } from "../ops/deploy-common.js";
+import { findingChecksDeadline } from "./audit-time.js";
+import type { Finding } from "./checks/findings.js";
+import type { CheckRunErrorRecord } from "./checks/outcome.js";
+import type { FactsStore } from "./checks/page-facts-pipeline.js";
 import type { CheckRegistry, LighthouseRunner } from "./checks/registry.js";
 import { runChecksOnStagedBuild } from "./checks/run-staged.js";
+import { type MeasuredPage, runRenderedChecks } from "./checks/runner.js";
 import type { BrowserOrigin } from "./lighthouse-protocol.js";
-import type { AuditJobResult } from "./lighthouse-runner.js";
+import type { AuditedPage, AuditJobResult } from "./lighthouse-runner.js";
 import { createLoopbackTls } from "./loopback-tls.js";
+import { renderedTextFindings } from "./rendered-text.js";
 import type { StagedBuildSource } from "./staged-build-source.js";
 import {
   localBuildSource,
@@ -58,7 +66,7 @@ export interface ClaimedAuditRun {
   /** Lighthouse's pages; empty when the Stage needs no Lighthouse. */
   readonly pages: readonly ClaimedAuditPage[];
   /** #727 — every published page, for the findings checks. */
-  readonly checkPages: readonly ClaimedAuditPage[];
+  readonly checkPages: readonly ClaimedCheckPage[];
   /**
    * #1604 — the content the run's build could not render (the first of
    * them), for the `render` check. Absent in a claim from a release before
@@ -77,6 +85,16 @@ export interface ClaimedAuditPage {
   readonly isNotFoundPage: boolean;
 }
 
+/** A page the findings checks judge. */
+export interface ClaimedCheckPage extends ClaimedAuditPage {
+  /**
+   * #1885 — the hash of the file the audited Stage wrote for the page, from
+   * its build record; null (or absent, from an admin before #1885) when the
+   * record does not describe that Stage: the page is then read.
+   */
+  readonly outputHash?: string | null;
+}
+
 export type StagingOrigin =
   | {
       readonly ok: true;
@@ -92,6 +110,12 @@ export type StagingOrigin =
       readonly displayBaseUrl?: string;
       /** Set for a loopback origin this audit owns: close it afterwards. */
       readonly close?: () => Promise<void>;
+      /**
+       * #1885 — the origin serves the build's files as they are, never a
+       * redirect or a rewrite (the loopback origin): facts kept by a file's
+       * hash hold for what it serves. Absent for a staging host.
+       */
+      readonly servesBuildFiles?: true;
       /**
        * #875 — how a parallel audit task, which cannot open this admin's
        * loopback origin, reaches the same build. Absent when `baseUrl` is
@@ -215,6 +239,7 @@ export async function resolveStagingOrigin(
         : {}),
       ...(run.stagingOrigin ? { displayBaseUrl: run.stagingOrigin } : {}),
       close: origin.close,
+      servesBuildFiles: true as const,
       ...(slotted
         ? {
             stagedBuild: {
@@ -281,8 +306,29 @@ export interface AuditRunDeps {
   readonly runJob?: LighthouseRunner;
   /** Override the page fetch of the findings checks (tests). */
   readonly fetchPage?: typeof fetch;
+  /**
+   * #1885 — where the facts of the pages are kept (the admin, through the
+   * job's reports). Absent: every page is read and nothing is kept.
+   */
+  readonly factsStore?: FactsStore;
   /** Override provider env (tests). */
   readonly env?: OriginEnv;
+  /**
+   * #1839 — called after the findings checks, before Lighthouse starts:
+   * throws when the attempt is spoiled already, so it does not start
+   * minutes of Lighthouse runs whose result it would throw away.
+   */
+  readonly beforeLighthouse?: () => void;
+  /**
+   * #1886 — module id → display name, for the findings of the text the
+   * audit browser measured. Absent: the findings name the module by id.
+   */
+  readonly moduleNames?: () => Promise<ReadonlyMap<string, string>>;
+  /**
+   * When the audit job's run started (epoch ms): the findings checks end by
+   * the deadline its other phases leave (audit-time.ts). Absent: now.
+   */
+  readonly startedAt?: number;
 }
 
 /** What one audit ends with: `quality_audits.record_result`'s input without the run id. */
@@ -338,21 +384,34 @@ export async function auditClaimedRun(
   let result: AuditJobResult | null = null;
   let checked: Awaited<ReturnType<typeof runChecksOnStagedBuild>>;
   try {
-    checked = await runChecksOnStagedBuild(
-      checks.findingChecks(),
-      run.checkPages.map((p) => ({
+    checked = await runChecksOnStagedBuild(checks.findingChecks(), {
+      pages: run.checkPages.map((p) => ({
         pageId: p.pageId,
         path: p.currentPath,
         url: pageUrl(p),
         ...(p.isNotFoundPage ? { notFoundPage: true as const } : {}),
+        outputHash: p.outputHash ?? null,
       })),
-      {
+      origin: {
         baseUrl: origin.baseUrl,
         ...(origin.displayBaseUrl ? { displayBaseUrl: origin.displayBaseUrl } : {}),
       },
-      deps.fetchPage,
+      // Facts are kept only where the origin serves the files as built.
+      store: origin.servesBuildFiles ? (deps.factsStore ?? null) : null,
+      ...(deps.fetchPage ? { fetcher: deps.fetchPage } : {}),
+      deadline: {
+        at: findingChecksDeadline(
+          deps.startedAt ?? Date.now(),
+          run.pages.length,
+          run.performanceRuns,
+        ),
+      },
+    });
+    console.log(
+      `[quality-audit] ${run.auditRunId}: the findings checks read ${checked.stats.read} page(s) (${checked.stats.htmlBytes} bytes of HTML) and kept the facts of ${checked.stats.kept} (${checked.stats.keptBytes} bytes read, ${checked.stats.parts} distinct parts)`,
     );
     if (run.pages.length > 0 && runLighthouse) {
+      deps.beforeLighthouse?.();
       result = await runLighthouse({
         pages: run.pages.map((p) => ({ pageId: p.pageId, url: pageUrl(p) })),
         performanceRuns: run.performanceRuns,
@@ -372,6 +431,21 @@ export async function auditClaimedRun(
   if (result && !result.ok) {
     return failed(shown, result.failure.code, displayText(result.failure.message));
   }
+  // The rendered checks read what the audit browser measured after each
+  // page's Lighthouse runs: no Lighthouse, no rendered check (it is then
+  // not among the checks that ran, so nothing of it is ratcheted).
+  const pathOf = new Map(run.pages.map((p) => [p.pageId, p.currentPath]));
+  const measuredPages: MeasuredPage[] = (result?.pages ?? []).flatMap((p) =>
+    p.layout
+      ? [{ pageId: p.pageId, path: pathOf.get(p.pageId) ?? p.url, url: p.url, layout: p.layout }]
+      : [],
+  );
+  const rendered =
+    measuredPages.length > 0
+      ? await runRenderedChecks(checks.renderedChecks(), measuredPages)
+      : { ran: [], findings: [], errors: [] };
+  // #1886 — the same pass read each page's text after its scripts ran.
+  const measured = await measuredTextOutcome(result?.pages ?? [], deps.moduleNames);
   return {
     baseUrl: shown,
     outcome: {
@@ -402,10 +476,13 @@ export async function auditClaimedRun(
         message: displayText(e.message),
       })),
       checks: {
-        ...checked,
+        ran: [...checked.ran, ...rendered.ran],
         pages: checked.pages.map((p) => ({ ...p, url: display(p.url) })),
-        findings: checked.findings.map((f) => ({ ...f, message: displayText(f.message) })),
-        errors: checked.errors.map((e) => ({
+        findings: [...checked.findings, ...rendered.findings, ...measured.findings].map((f) => ({
+          ...f,
+          message: displayText(f.message),
+        })),
+        errors: [...checked.errors, ...rendered.errors, ...measured.errors].map((e) => ({
           ...e,
           ...(e.url ? { url: display(e.url) } : {}),
           message: displayText(e.message),
@@ -413,4 +490,38 @@ export async function auditClaimedRun(
       },
     },
   };
+}
+
+/**
+ * #1886 — the findings checks' share of what the audit browser measured:
+ * one `structure/rendered-text-differs` error per module whose text
+ * changed on an audited page, and a check error for a page whose text
+ * could not be read (an unread page is never a clean one).
+ */
+async function measuredTextOutcome(
+  pages: readonly AuditedPage[],
+  moduleNames: AuditRunDeps["moduleNames"],
+): Promise<{ findings: Finding[]; errors: CheckRunErrorRecord[] }> {
+  const findings: Finding[] = [];
+  const errors: CheckRunErrorRecord[] = [];
+  const differing = pages.filter((p) => p.renderedText.ok && p.renderedText.differences.length > 0);
+  const names =
+    differing.length > 0 && moduleNames ? await moduleNames() : new Map<string, string>();
+  for (const page of pages) {
+    const capture = page.renderedText;
+    if (capture.ok) {
+      findings.push(
+        ...renderedTextFindings(page.pageId, capture.differences, (id) => names.get(id)),
+      );
+    } else {
+      errors.push({
+        checkId: "structure",
+        pageId: page.pageId,
+        url: page.url,
+        code: "rendered-text-unread",
+        message: capture.message,
+      });
+    }
+  }
+  return { findings, errors };
 }

@@ -23,6 +23,7 @@ export {
 export {
   type AdapterConfig,
   AdminDatabaseUnavailableError,
+  CONNECTION_SETTINGS,
   DatabaseAdapter,
   type DatabaseTlsOptions,
   DatabaseUnresponsiveError,
@@ -31,6 +32,7 @@ export {
   type ListenHandle,
   type PluginSchemaProvisionOutcome,
   POOL_IDLE_TIMEOUT_SECONDS,
+  POOL_MAX_LIFETIME_SECONDS,
   type PublicDatabaseName,
   type TransactionOptions,
   thrownToQueryError,
@@ -38,6 +40,11 @@ export {
 export { recordAudit, recordAuditFromCtx, SYSTEM_ACTOR_ID } from "./audit.js";
 /** #1392 — one branch-visibility memory per HTTP request (the admin opens it). */
 export { withBranchVisibilityScope } from "./branch-access.js";
+export {
+  currentCancellation,
+  OperationCancelledError,
+  withCancellation,
+} from "./cancellation.js";
 export {
   beginConsumerRebuild,
   type ChangeBatch,
@@ -50,8 +57,10 @@ export {
   consumerCursorContinuous,
   consumerRebuildCursor,
   consumerRebuildPending,
+  consumerRebuildState,
   currentJournalCursor,
   dropConsumers,
+  executeWithCustomPlan,
   finishConsumerRebuild,
   finishConsumerRebuildIfHeld,
   JOURNAL_RETENTION_MS,
@@ -60,16 +69,21 @@ export {
   type JournalCheck,
   type JournalFilter,
   type JournalMark,
+  journalHeadSql,
+  journalHorizonSql,
+  journalSeenBy,
   pollChanges,
   readChanges,
   registerConsumer,
   releaseConsumer,
   saveConsumerRebuildCursor,
+  snapshotCoversJournal,
   snapshotFollows,
   textArray,
   uuidArray,
 } from "./change-journal.js";
 export { assertChatOpenForWrite } from "./chat-write-guard.js";
+export { callWithin } from "./composed-read.js";
 export {
   classifyDatabaseTrouble,
   type DatabaseTrouble,

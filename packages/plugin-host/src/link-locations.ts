@@ -18,7 +18,7 @@
  *     reverts with core's.
  *
  * Loud (CLAUDE.md §2): a failing hook, an ill-formed answer, or a
- * location outside the plugin's declared `adminSchema` throws — the
+ * location outside the plugin's declared `tables` throws — the
  * migration refuses rather than silently skipping a plugin's links.
  */
 
@@ -58,6 +58,32 @@ function contributors() {
     .sort((a, b) => a.slug.localeCompare(b.slug));
 }
 
+/**
+ * #1926 — the active plugins whose data the reference check reads, as this
+ * instance runs them: the ones naming link locations, and the ones
+ * answering the link-resolve point (a page's language and group). A change
+ * to any other plugin's data leaves every reference finding as it is. A
+ * plugin that did not load here is not among them, so a check's record
+ * says which plugins it read (review of #1926).
+ */
+export function referenceCheckPlugins(): { id: string; slug: string; version: string }[] {
+  return loadedPlugins
+    .all()
+    .filter((lp) => !isPluginDisabled(lp.slug))
+    .filter(
+      (lp) =>
+        typeof lp.definition.linkLocationsOperation === "string" ||
+        typeof lp.definition.linkResolveOperation === "string",
+    )
+    .map((lp) => ({ id: lp.pluginId, slug: lp.slug, version: lp.version }))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+/** #1926 — the ids of {@link referenceCheckPlugins}. */
+export function referenceCheckPluginIds(): string[] {
+  return referenceCheckPlugins().map((p) => p.id);
+}
+
 /** The private schema a plugin's admin tables live in. */
 export function pluginAdminSchemaName(slug: string): string {
   return `plugin_${slug.replace(/-/g, "_")}`;
@@ -93,16 +119,16 @@ export async function collectPluginLinkLocations(
           .join("; ")}`,
       );
     }
-    const adminSchema = lp.definition.adminSchema ?? {};
     for (const loc of parsed.data.locations) {
-      const columns = adminSchema[loc.table];
+      const columns = lp.definition.tables[loc.table]?.columns;
       if (!columns) {
         throw new Error(
-          `link migration: plugin "${lp.slug}" named table "${loc.table}", which is not in its adminSchema`,
+          `link migration: plugin "${lp.slug}" named table "${loc.table}", which is not one of its tables`,
         );
       }
+      // A form or list column is an object spec, never a link column.
       const type = columns[loc.column];
-      if (type === undefined || !LINK_COLUMN_TYPES.has(type)) {
+      if (typeof type !== "string" || !LINK_COLUMN_TYPES.has(type)) {
         throw new Error(
           `link migration: plugin "${lp.slug}" named ${loc.table}.${loc.column}, which is not a declared jsonb or text column`,
         );

@@ -140,7 +140,6 @@ describe("built page head order (#1017)", () => {
         },
         runId,
         repoRoot: root,
-        changedPageIds: [pageId],
       }),
     );
     const rows = await asSystem(

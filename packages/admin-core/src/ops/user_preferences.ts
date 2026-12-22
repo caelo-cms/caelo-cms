@@ -22,6 +22,7 @@ const keyShape = z
 
 export const getUserPreferenceOp = defineOperation({
   name: "user_preferences.get",
+  readOnly: true,
   readScope: "request",
   // Why human-only: Per-user UI state; AI uses chat session memory + chips instead.
   actorScope: ["human"],

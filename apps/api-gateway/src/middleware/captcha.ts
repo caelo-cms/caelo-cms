@@ -8,8 +8,10 @@
  *           gateway_pow_challenges (cms_public, #635) so the verify side can
  *           reject replays.
  *
- * Verify:   client computes nonce s.t. sha256(`<challenge>|<slug>.<op>|<nonce>`)
- *           starts with `target` ({@link powPreimage}) and submits
+ * Verify:   client computes nonce s.t. the first hex digits of
+ *           sha256(`<challenge>|<slug>.<op>|<nonce>`) ({@link powPreimage}),
+ *           as many as `target` has, are at most `target`
+ *           ({@link meetsPowTarget}), and submits
  *           {challenge, nonce} as the `_caelo_captcha` field of THAT
  *           operation's request (#1332: a proof is bound to one operation,
  *           so work done for a consent click cannot pay for a signup).
@@ -17,8 +19,12 @@
  *           rejected loudly.
  *
  * Costs:    issue = 1 INSERT; verify = 1 UPDATE + 1 SHA-256.
- *           Bot pays ~50ms of CPU per submission at target=0x000fff (24 bits).
- *           Real user pays the same 50ms once per submission, invisibly.
+ *           At the default target `000fff` one hash in 4,096 qualifies
+ *           (12 bits): a few thousand SHA-256s, a fraction of a second in a
+ *           browser, paid by a bot per submission and by a visitor once,
+ *           invisibly. Each leading `0` makes it 16 times harder. #1840: the
+ *           check was `startsWith(target)`, which made `000fff` mean 24 bits
+ *           (~16.7 million hashes) and every browser solver gave up first.
  *
  * Replay:   used_at flag prevents re-use; the gateway sweeps expired rows
  *           hourly itself (gc.ts).
@@ -43,7 +49,7 @@ export type CaptchaProvider = "off" | "pow" | "turnstile" | "hcaptcha";
 
 export interface CaptchaConfig {
   readonly provider: CaptchaProvider;
-  /** Hex prefix the SHA-256 must match. Default `000fff` ≈ 24-bit difficulty. */
+  /** Lower-case hex the SHA-256's first digits must not exceed ({@link meetsPowTarget}). Default `000fff`: 12 bits. */
   readonly powTargetPrefix: string;
 }
 
@@ -94,6 +100,23 @@ export function powPreimage(challenge: string, scope: string, nonce: string): st
 }
 
 /**
+ * Whether a proof's SHA-256 meets the challenge's target: its first hex
+ * digits, as many as the target has, read as a number, are at most the
+ * target. Equal-length lower-case hex compares as its numbers do. Every
+ * browser solver checks exactly this (plugin-component-kit `solvePow`, the
+ * comments, forms, site-search and site-assistant runtimes, the mail-link
+ * page); a proof that starts with the target meets it too, so a solver
+ * from before #1840 still passes.
+ *
+ * @param hex - the SHA-256 in lower-case hex
+ * @param target - the challenge's target, lower-case hex (1–16 digits)
+ */
+export function meetsPowTarget(hex: string, target: string): boolean {
+  const t = target.toLowerCase();
+  return t.length > 0 && hex.length >= t.length && hex.slice(0, t.length) <= t;
+}
+
+/**
  * Claim `proof`'s challenge (once) and check its work for `scope`.
  *
  * @param scope `<slug>.<operation>` of the request the proof came with
@@ -135,7 +158,7 @@ export async function verifyPowProof(
     if (!state || state.used || state.expired) {
       return { ok: false, reason: claimRejectionReason(state) };
     }
-    if (!hex.startsWith(state.target_hex)) {
+    if (!meetsPowTarget(hex, state.target_hex)) {
       return {
         ok: false,
         reason: `proof does not satisfy the target for "${scope}": solve the challenge for the operation it is sent with`,

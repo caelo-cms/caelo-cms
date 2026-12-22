@@ -9,8 +9,8 @@
  * `if: always()`, the gate stops protecting `main`. This test parses the
  * workflow and locks the wiring, mirroring `scripts/madge-ci-step.test.ts`.
  *
- * Since the suite is sharded (four `test` jobs, each with its own database,
- * each running `coverage:check --shard <i>/4`; `check` unites them with
+ * Since the suite is sharded (five `test` jobs, each with its own database,
+ * each running `coverage:check --shard <i>/5`; `check` unites them with
  * `coverage:check --merge`):
  *
  * CC1: every test shard runs `bun run coverage:check --shard`, one per matrix
@@ -25,8 +25,9 @@
  *      needs the real schema in place.
  * CC5: the gate steps and the upload steps have human-readable names.
  * CC6: `check` needs every shard and the static gates, runs even when one
- *      failed (`if: always()`), and fails unless all of them succeeded — a
- *      skipped required check would read as passing.
+ *      failed (`if: !cancelled()`), and fails unless all of them succeeded —
+ *      a skipped required check would read as passing. Not `always()`: a
+ *      run cancelled by a newer commit would still queue it for a runner.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -112,7 +113,8 @@ describe("coverage CI gate contract (issue #14)", () => {
   it("CC6: check needs lint and every shard, always runs, and fails unless both succeeded", () => {
     const needs = jobs.check?.needs;
     expect(Array.isArray(needs) ? [...needs].sort() : needs).toEqual(["lint", "test"]);
-    expect(jobs.check?.if).toBe("always()");
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal GitHub Actions expression we match against
+    expect(jobs.check?.if).toBe("${{ !cancelled() }}");
     const first = checkSteps[0];
     expect(first?.run).toContain('test "$LINT" = success');
     expect(first?.run).toContain('test "$TEST" = success');

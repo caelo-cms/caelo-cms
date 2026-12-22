@@ -297,7 +297,6 @@ describe("theme favicon is emitted into <head>", () => {
         plugins: localBuildPluginServices,
         runId: crypto.randomUUID(),
         repoRoot,
-        changedPageIds: [pageId],
         target: {
           id: crypto.randomUUID(),
           name: `favicon-${outDir}`,
@@ -512,7 +511,6 @@ describe("theme favicon is emitted into <head>", () => {
         plugins: localBuildPluginServices,
         runId: crypto.randomUUID(),
         repoRoot,
-        changedPageIds: [pageId],
         target: {
           id: crypto.randomUUID(),
           name: "favicon-ico-test",
