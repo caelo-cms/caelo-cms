@@ -614,7 +614,7 @@ jobs:
       # ──────────────────────────────────────────────────────────────
       - name: Authenticate to GCP via Workload Identity Federation
         if: (github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') && vars.GCP_PUBLIC_REGISTRY_WIF_PROVIDER != ''
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ vars.GCP_PUBLIC_REGISTRY_WIF_PROVIDER }}
           service_account: ${{ vars.GCP_PUBLIC_REGISTRY_SA_EMAIL }}
@@ -625,7 +625,7 @@ jobs:
 
       - name: Install oras (referrer-aware registry copy)
         if: (github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') && vars.GCP_PUBLIC_REGISTRY_WIF_PROVIDER != ''
-        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
 
       - name: Mirror image (+ signatures) to GCP public AR
         if: (github.event_name == 'push' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v') && vars.GCP_PUBLIC_REGISTRY_WIF_PROVIDER != ''
