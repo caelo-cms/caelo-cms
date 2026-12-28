@@ -11,9 +11,9 @@
 # CLAUDE.md §11.C: this image is published to ghcr.io/caelo-cms/admin
 # by .github/workflows/release-images.yml. End-users never build it.
 
-FROM denoland/deno:bin-2.9.8 AS deno
+FROM denoland/deno:bin-2.9.10 AS deno
 
-FROM node:26.14.0-bookworm-slim AS node
+FROM node:26.15.1-bookworm-slim AS node
 
 # #1650 — the core catalog's embedding models (packages/shared/src/
 # embedding-models.ts), fetched from their pinned revisions and verified by
@@ -27,7 +27,7 @@ FROM node:26.14.0-bookworm-slim AS node
 # the stage then derives the files a process loads (the graph without its
 # token table, the table, the compact tokenizer), checks them against the
 # catalog's pins, and `--runtime-only` drops the publisher's files.
-FROM oven/bun:1.4.5 AS models
+FROM oven/bun:1.5.0 AS models
 WORKDIR /repo
 COPY packages/shared/package.json packages/shared/
 COPY packages/shared/src/embedding-models.ts packages/shared/src/
@@ -38,7 +38,7 @@ RUN mkdir -p node_modules/@caelo-cms && \
     ln -s ../../packages/shared node_modules/@caelo-cms/shared && \
     bun packages/models/scripts/fetch-models.ts --dir /models --licenses licenses --runtime-only --epoch
 
-FROM oven/bun:1.4.5 AS builder
+FROM oven/bun:1.5.0 AS builder
 
 # Node + npm come from the official image, not Debian's apt package
 # (Node 18 on bookworm). Two consumers:
@@ -248,7 +248,7 @@ RUN cd apps/admin && bun x vite build
 # ---------------------------------------------------------------------------
 # Pinned by digest (Dependabot's docker entry bumps it), so the packages the
 # upgrade below starts from are the same on every build.
-FROM oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643 AS runtime
+FROM oven/bun:1.5.0-slim@sha256:87bb0c95059d336a4f0eeb75385e4035a6027e7323ac0d91587c2fa83e44123d AS runtime
 
 COPY --from=deno /deno /usr/local/bin/deno
 
