@@ -7,15 +7,15 @@
           "role": "default",
           "note": "recommended",
           "match": "^claude-sonnet-\\d+(-\\d+)?$",
-          "id": "claude-sonnet-5-5",
-          "label": "Claude Sonnet 5.5"
+          "id": "claude-sonnet-5-6",
+          "label": "Claude Sonnet 5.6"
         },
         {
           "role": "capable",
           "note": "most capable",
           "match": "^claude-opus-\\d+(-\\d+)?$",
-          "id": "claude-opus-5-5",
-          "label": "Claude Opus 5.5"
+          "id": "claude-opus-5-6",
+          "label": "Claude Opus 5.6"
         },
         {
           "role": "fast",
