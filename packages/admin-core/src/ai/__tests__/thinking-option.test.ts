@@ -39,10 +39,12 @@ describe("isAdaptiveModel — the class that rejects pre-4.6 sampling/thinking k
 describe("resolveThinkingOption", () => {
   it.each([
     "claude-sonnet-5",
+    "claude-sonnet-5-6",
     "claude-sonnet-4-6",
     "claude-opus-4-6",
     "claude-opus-4-7",
     "claude-opus-4-8",
+    "claude-opus-5-6",
     "claude-fable-5",
   ])("maps %s to adaptive thinking (budget_tokens would 400)", (model) => {
     expect(resolveThinkingOption(model, 4096)).toEqual({ type: "adaptive" });
@@ -59,23 +61,29 @@ describe("resolveThinkingOption", () => {
   );
 });
 
-describe("5.5 generation — opus-5 is adaptive, forced tool choice is dropped", () => {
+describe("5.x generation — opus-5 is adaptive, forced tool choice is dropped where required", () => {
   it.each([
     "claude-opus-5",
     "claude-opus-5-5",
+    "claude-opus-5-6",
     "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
     "claude-fable-5-1",
     "claude-haiku-5-5",
   ])("%s is adaptive", (model) => {
     expect(isAdaptiveModel(model)).toBe(true);
   });
 
-  it.each(["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-mythos-5-1"])(
-    "%s rejects forced tool choice",
-    (model) => {
-      expect(rejectsForcedToolChoice(model)).toBe(true);
-    },
-  );
+  it.each([
+    "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
+    "claude-opus-5-5",
+    "claude-opus-5-6",
+    "claude-fable-5-1",
+    "claude-mythos-5-1",
+  ])("%s rejects forced tool choice", (model) => {
+    expect(rejectsForcedToolChoice(model)).toBe(true);
+  });
 
   it.each([
     "claude-sonnet-5",
@@ -99,6 +107,19 @@ describe("5.5 generation — opus-5 is adaptive, forced tool choice is dropped",
       stopWhen: () => false,
     }) as unknown as ProviderLoopConfig;
   const step = { stepIndex: 0, steps: [] };
+
+  it.each(["claude-sonnet-5-6", "claude-opus-5-6"])(
+    "%s strips temperature and forced tool choice and uses adaptive thinking",
+    (model) => {
+      const adapted = adaptGenerateInput(
+        model,
+        baseInput({ temperature: 0, toolChoice: "required" }),
+      );
+      expect(adapted.temperature).toBeUndefined();
+      expect(adapted.toolChoice).toBeUndefined();
+      expect(resolveThinkingOption(model, 4096)).toEqual({ type: "adaptive" });
+    },
+  );
 
   it("RECOVER's forced first step becomes auto on Sonnet 5.5 (regression: 400 on tool_choice any)", async () => {
     const adapted = adaptGenerateInput(
